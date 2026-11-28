@@ -45,8 +45,8 @@ import {
 } from './migration-protocol';
 import {
   checkShardQuota,
+  deferredAlarmTimeMs,
   emitAppUsageMetric,
-  nextUtcDayStartMs,
   quotaLimitsForTier,
   resolveQuotaTier,
   rolloverShardQuotaState,
@@ -54,7 +54,7 @@ import {
 } from './quota-policy';
 
 const META_IDENTITY_KEY = '__chiridion_meta:identity';
-const META_QUOTA_KEY = '__chiridion_meta:quota';
+export const META_QUOTA_KEY = '__chiridion_meta:quota';
 const META_MIGRATION_KEY = '__chiridion_meta:migration';
 
 export interface SupervisorIdentity {
@@ -734,11 +734,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
       const quotaState = await this.loadQuotaState();
       const limits = quotaLimitsForTier(quotaTier);
-      quotaState.alarmsFired += 1;
-      await this.saveQuotaState(quotaState);
-
       const preCheck = checkShardQuota({ tier: quotaTier, daily: quotaState });
-      if (!preCheck.allowed || (limits && quotaState.alarmsFired > limits.alarmDailyBudget)) {
+      const alarmBudgetSpent = limits !== null && quotaState.alarmsFired >= limits.alarmDailyBudget;
+      if (!preCheck.allowed || alarmBudgetSpent) {
         emitAppUsageMetric(this.env.APP_USAGE_AE, {
           dispatchScriptName: identity.dispatchScriptName,
           orgId: accessInfo.org_id,
@@ -747,8 +745,25 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           quotaTier,
           quotaTripped: true,
         });
+        // The tenant handler did not run, so nothing else will schedule the next alarm:
+        // a self-rescheduling alarm chain would die here for good. Re-arm the native
+        // alarm where the daily counters roll over (same deferral as setFacetAlarm).
+        await this.ctx.storage.setAlarm(deferredAlarmTimeMs(Date.now()));
+        emitAppUsageMetric(this.env.APP_USAGE_AE, {
+          dispatchScriptName: identity.dispatchScriptName,
+          orgId: accessInfo.org_id,
+          className: identity.className,
+          eventKind: 'alarm_deferred',
+          quotaTier,
+          quotaTripped: true,
+        });
         return;
       }
+
+      // Only wakeups that reach the tenant handler consume the daily alarm budget.
+      // Gated wakeups (quota, migration pending, the deferred re-arm itself) do not.
+      quotaState.alarmsFired += 1;
+      await this.saveQuotaState(quotaState);
 
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
@@ -784,8 +799,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     let targetTime = Number.isFinite(scheduledTimeMs) ? scheduledTimeMs : now;
     if (limits) {
       if (quotaState.alarmsFired >= limits.alarmDailyBudget) {
-        // Defer to next UTC day with deterministic small jitter.
-        targetTime = Math.max(targetTime, nextUtcDayStartMs(now) + (Math.abs(now) % 60_000));
+        targetTime = Math.max(targetTime, deferredAlarmTimeMs(now));
       } else if (limits.alarmMinIntervalMs > 0) {
         targetTime = Math.max(targetTime, now + limits.alarmMinIntervalMs);
       }

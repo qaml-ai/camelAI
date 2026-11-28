@@ -3,7 +3,8 @@ import type { WorkerAccessInfo } from '../../dispatcher/src/access-control';
 import { clearBundleStoreCachesForTest, type ManagedAppEnvVar } from '../../dispatcher/src/dynamic/bundle-store';
 import { dispatchDynamicWorkerEdge } from '../../dispatcher/src/dynamic/edge-dispatch';
 import { TenantDoRouter, type TenantDoRouterProps } from '../../dispatcher/src/dynamic/entrypoints';
-import { TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
+import { currentUtcDayBucket, nextUtcDayStartMs, type PersistedShardQuotaState } from '../../dispatcher/src/dynamic/quota-policy';
+import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
 import { dynamicBundleObjectKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
 
@@ -712,5 +713,64 @@ describe('Dynamic Workers DO migration gate', () => {
       const codes = [...workerCodes].filter(([id]) => id.startsWith(kind)).map(([, code]) => code.env);
       expect(codes).toEqual([expect.objectContaining({ [key]: 'initial-token' }), expect.objectContaining({ [key]: 'fresh-token' })]);
     }
+  });
+});
+
+describe('TenantObjectSupervisorDO alarm budget', () => {
+  const dynamicAccess = { org_id: bundle.orgId, is_public: true, runtime_mode: 'dynamic', bundle_r2_key: bundleR2Key, bundle_sha: bundleSha } as const;
+  const epoch = Date.UTC(2026, 10, 28, 12, 0, 0);
+
+  function doRequest(): Request {
+    return new Request('https://migration-test.example', {
+      headers: { 'x-chiridion-app-id': appId, 'x-chiridion-do-class': className, 'x-chiridion-do-id': objectId },
+    });
+  }
+
+  function quotaState(overrides: Partial<PersistedShardQuotaState>, nowMs = epoch): PersistedShardQuotaState {
+    return { dayBucket: currentUtcDayBucket(nowMs), rowsRead: 0, rowsWritten: 0, alarmsFired: 0, trips: 0, lastTripReason: null, lastUpdatedAt: nowMs, ...overrides };
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { gate: 'daily alarm budget', spent: { alarmsFired: 3_000 } },
+    { gate: 'daily rows written quota', spent: { rowsWritten: 100_000 } },
+  ])('re-arms the alarm at the next UTC day when the $gate is spent, then runs the handler once the counters roll over', async ({ spent }) => {
+    const { supervisor, createSupervisor, facet, setAlarm, values, setAppAccessInfo } = setup();
+    setAppAccessInfo(dynamicAccess);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+
+    values.set(META_QUOTA_KEY, quotaState(spent));
+    const cold = createSupervisor();
+    await cold.alarm();
+
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+    const deferredTo = setAlarm.mock.calls[0]![0] as number;
+    expect(deferredTo).toBeGreaterThanOrEqual(nextUtcDayStartMs(epoch));
+    expect(deferredTo).toBeLessThan(nextUtcDayStartMs(epoch) + 60_000);
+    // A gated wakeup is not a handler run: it must not consume budget.
+    expect((values.get(META_QUOTA_KEY) as PersistedShardQuotaState)).toMatchObject(spent);
+
+    clock.mockReturnValue(deferredTo);
+    await cold.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+    expect(values.get(META_QUOTA_KEY)).toMatchObject({ dayBucket: currentUtcDayBucket(deferredTo), alarmsFired: 1, rowsWritten: 0 });
+  });
+
+  it('counts a handler run against the budget before the handler executes', async () => {
+    const { supervisor, facet, values, setAppAccessInfo } = setup();
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    facet.__chiridionRunAlarm.mockRejectedValueOnce(new Error('handler failed'));
+
+    await expect(supervisor.alarm()).rejects.toThrow('handler failed');
+    await supervisor.alarm();
+
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(2);
+    expect(values.get(META_QUOTA_KEY)).toMatchObject({ alarmsFired: 2 });
   });
 });

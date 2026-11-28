@@ -53,7 +53,7 @@ function safeWindowHours(windowHours: number): number {
  * - `index1`: dispatchScriptName
  * - `blob1`: orgId
  * - `blob2`: className
- * - `blob3`: eventKind ('http'|'asset'|'do_fetch'|'do_rpc'|'do_alarm'|'do_ws'|'quota_trip'|'quota_abort'|'outbound_blocked'|'lazy_migration_hit')
+ * - `blob3`: eventKind ('http'|'asset'|'do_fetch'|'do_rpc'|'do_alarm'|'do_ws'|'quota_trip'|'quota_abort'|'alarm_deferred'|'outbound_blocked'|'lazy_migration_hit')
  * - `blob4`: quotaTier
  * - `double1`: rowsRead
  * - `double2`: rowsWritten

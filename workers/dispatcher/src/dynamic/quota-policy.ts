@@ -89,6 +89,15 @@ export function nextUtcDayStartMs(nowMs = Date.now()): number {
   return (currentUtcDayBucket(nowMs) + 1) * UTC_DAY_MS;
 }
 
+/**
+ * When a shard's daily alarm budget (or another daily quota) is spent, alarms are
+ * deferred to the next UTC day, where the counters roll over, with a deterministic
+ * sub-minute jitter so a fleet of tripped shards does not wake on the same tick.
+ */
+export function deferredAlarmTimeMs(nowMs = Date.now()): number {
+  return nextUtcDayStartMs(nowMs) + (Math.abs(nowMs) % 60_000);
+}
+
 export interface PersistedShardQuotaState {
   dayBucket: number;
   rowsRead: number;
@@ -197,6 +206,7 @@ export type AppUsageEventKind =
   | 'do_ws'
   | 'quota_trip'
   | 'quota_abort'
+  | 'alarm_deferred'
   | 'outbound_blocked'
   | 'lazy_migration_hit';
 

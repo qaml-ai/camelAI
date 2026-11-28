@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
 import { DynamicAIVirtualBinding } from '../../dispatcher/src/dynamic/service-proxies';
 import { AnalysisAppService } from '../src/analysis-service';
-import { DynamicServiceBroker } from '../src/dynamic-service-broker';
+import {
+  DYNAMIC_SERVICE_BROKER_TIMEOUT_MS,
+  DynamicServiceBroker,
+  DynamicServiceBrokerTimeoutError,
+} from '../src/dynamic-service-broker';
 import { WarehouseService } from '../src/warehouse-service';
 
 const orgId = 'org-1';
@@ -29,11 +33,30 @@ function createBroker(records: IntegrationRow[] = [], ownerOrgId: string | null 
     getWorkspaceRecord, getWorkspaceIntegrations, ensureFreshWorkspaceIntegration,
   }));
   const idFromName = vi.fn((name: string) => name);
+  const observabilityWrites = vi.fn();
+  const errorWrites = vi.fn();
   const broker = Object.create(DynamicServiceBroker.prototype) as DynamicServiceBroker;
   Object.defineProperty(broker, 'env', {
-    value: { ORG: { get, idFromName }, INTEGRATION_SECRET_KEY: secretKey },
+    value: {
+      ORG: { get, idFromName },
+      INTEGRATION_SECRET_KEY: secretKey,
+      OBSERVABILITY_EVENTS: { writeDataPoint: observabilityWrites },
+      ERROR_ANALYTICS: { writeDataPoint: errorWrites },
+    },
   });
-  return { broker, idFromName, getWorkspaceRecord, getWorkspaceIntegrations, ensureFreshWorkspaceIntegration };
+  return {
+    broker, idFromName, getWorkspaceRecord, getWorkspaceIntegrations, ensureFreshWorkspaceIntegration,
+    observabilityWrites, errorWrites,
+  };
+}
+
+/** A minimal ExecutionContext whose waitUntil tasks can be awaited by the test. */
+function fakeCtx(extra: Record<string, unknown> = {}) {
+  const tasks: Promise<unknown>[] = [];
+  return {
+    ctx: { ...extra, waitUntil: (promise: Promise<unknown>) => { tasks.push(promise); } },
+    settled: () => Promise.allSettled(tasks),
+  };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -49,7 +72,7 @@ describe.each([
     forward: (result: unknown) => {
       const { broker } = createBroker();
       Object.defineProperty(broker, 'ctx', {
-        value: { exports: { AIVirtualBinding: () => ({ run: async () => result }) } },
+        value: fakeCtx({ exports: { AIVirtualBinding: () => ({ run: async () => result }) } }).ctx,
       });
       return broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['test-model', {}]);
     },
@@ -57,7 +80,10 @@ describe.each([
   {
     name: 'BrokeredServiceProxy',
     forward: (result: unknown) => {
-      const proxy = new DynamicAIVirtualBinding({ props: { orgId, workspaceId } } as ExecutionContext, {});
+      const proxy = new DynamicAIVirtualBinding(
+        fakeCtx({ props: { orgId, workspaceId } }).ctx as unknown as ExecutionContext,
+        {},
+      );
       Object.defineProperty(proxy, 'env', {
         value: { MAIN_APP_BROKER: { invoke: async () => result } },
       });
@@ -86,12 +112,16 @@ describe.each([
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 
-  it('forwards the AI byte stream by identity while keeping it readable', async () => {
+  it('re-homes the AI byte stream onto a local pump instead of forwarding it by identity', async () => {
     const { result, dispose } = disposableResult(new Response('streamed text').body!);
 
     const forwarded = await forward(result);
 
-    expect(forwarded).toBe(result);
+    // An RPC-received stream returned as-is leaves the forwarding invocation
+    // with no tracked work and the runtime cancels it as hung (prod incident
+    // 2026-11-27/28); the forwarded stream must be a locally pumped one.
+    expect(forwarded).toBeInstanceOf(ReadableStream);
+    expect(forwarded).not.toBe(result);
     expect(dispose).not.toHaveBeenCalled();
     await expect(new Response(forwarded as ReadableStream).text()).resolves.toBe('streamed text');
   });
@@ -135,7 +165,7 @@ describe('DynamicServiceBroker inner stub disposal', () => {
 
     const dtoStubDispose = vi.fn();
     Object.defineProperty(broker, 'ctx', {
-      value: {
+      value: fakeCtx({
         exports: {
           AIVirtualBinding: () =>
             Object.defineProperty(
@@ -144,7 +174,7 @@ describe('DynamicServiceBroker inner stub disposal', () => {
               { value: dtoStubDispose },
             ),
         },
-      },
+      }).ctx,
       configurable: true,
     });
     await expect(broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}])).resolves.toEqual({ ok: true });
@@ -152,7 +182,7 @@ describe('DynamicServiceBroker inner stub disposal', () => {
 
     const errStubDispose = vi.fn();
     Object.defineProperty(broker, 'ctx', {
-      value: {
+      value: fakeCtx({
         exports: {
           AIVirtualBinding: () =>
             Object.defineProperty(
@@ -161,7 +191,7 @@ describe('DynamicServiceBroker inner stub disposal', () => {
               { value: errStubDispose },
             ),
         },
-      },
+      }).ctx,
       configurable: true,
     });
     await expect(broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}])).rejects.toThrow('credits used up');
@@ -169,23 +199,121 @@ describe('DynamicServiceBroker inner stub disposal', () => {
 
     const streamStubDispose = vi.fn();
     const stream = new Response('chunk').body!;
+    const streamCtx = fakeCtx({
+      exports: {
+        AIVirtualBinding: () =>
+          Object.defineProperty(
+            { run: async () => stream },
+            Symbol.dispose,
+            { value: streamStubDispose },
+          ),
+      },
+    });
+    Object.defineProperty(broker, 'ctx', { value: streamCtx.ctx, configurable: true });
+    const out = await broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { stream: true }]);
+    expect(out).toBeInstanceOf(ReadableStream);
+    expect(out).not.toBe(stream);
+    // The loopback stub backs the source stream: it is released only once the
+    // local pump has settled, never while bytes may still flow.
+    expect(streamStubDispose).not.toHaveBeenCalled();
+    await expect(new Response(out as ReadableStream).text()).resolves.toBe('chunk');
+    await streamCtx.settled();
+    expect(streamStubDispose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('DynamicServiceBroker.invoke bounds and telemetry', () => {
+  function blobsOf(write: ReturnType<typeof vi.fn>, call = 0): string[] {
+    const point = write.mock.calls[call]?.[0] as { blobs: string[] } | undefined;
+    expect(point, `writeDataPoint call #${call}`).toBeDefined();
+    return point!.blobs;
+  }
+
+  it('records a stream_closed event once a forwarded stream has been fully pumped', async () => {
+    const { broker, observabilityWrites } = createBroker();
+    const streamCtx = fakeCtx({
+      exports: { AIVirtualBinding: () => ({ run: async () => new Response('a').body! }) },
+    });
+    Object.defineProperty(broker, 'ctx', { value: streamCtx.ctx, configurable: true });
+
+    const out = await broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { stream: true }]);
+    await new Response(out as ReadableStream).text();
+    await streamCtx.settled();
+
+    expect(observabilityWrites).toHaveBeenCalledTimes(1);
+    const blobs = blobsOf(observabilityWrites);
+    expect(blobs.slice(0, 5)).toEqual([
+      'dynamic_service_broker_stream_closed', 'info', 'dynamic_service_broker', 'AIVirtualBinding.run', 'ok',
+    ]);
+    expect(blobs).toContain(orgId);
+    expect(blobs).toContain(workspaceId);
+  });
+
+  it('rejects with a clear timeout error, releases the stub and logs when the service never returns', async () => {
+    const { broker, errorWrites } = createBroker();
+    const stubDispose = vi.fn();
     Object.defineProperty(broker, 'ctx', {
-      value: {
+      value: fakeCtx({
         exports: {
           AIVirtualBinding: () =>
             Object.defineProperty(
-              { run: async () => stream },
+              { run: () => new Promise(() => {}) },
               Symbol.dispose,
-              { value: streamStubDispose },
+              { value: stubDispose },
             ),
         },
-      },
+      }).ctx,
       configurable: true,
     });
-    const out = await broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { stream: true }]);
-    expect(out).toBe(stream);
-    expect(streamStubDispose).not.toHaveBeenCalled();
-    await expect(new Response(out as ReadableStream).text()).resolves.toBe('chunk');
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const previous = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.AIVirtualBinding;
+    DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.AIVirtualBinding = 25;
+    try {
+      const pending = broker.invoke('AIVirtualBinding', { orgId, workspaceId, userId: 'user-1' }, 'run', ['m', { prompt: 'secret prompt' }]);
+      await expect(pending).rejects.toBeInstanceOf(DynamicServiceBrokerTimeoutError);
+      await expect(pending).rejects.toThrow('DynamicServiceBroker: AIVirtualBinding.run did not return within 25 ms');
+    } finally {
+      DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.AIVirtualBinding = previous;
+    }
+
+    expect(stubDispose).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(consoleError.mock.calls[0]);
+    expect(logged).toContain('"status":"timeout"');
+    expect(logged).not.toContain('secret prompt');
+    expect(errorWrites).toHaveBeenCalledTimes(1);
+    const blobs = blobsOf(errorWrites);
+    expect(blobs.slice(0, 5)).toEqual([
+      'dynamic_service_broker_invoke_failed', 'dynamic_service_broker', 'AIVirtualBinding.run', 'timeout',
+      'DynamicServiceBrokerTimeoutError',
+    ]);
+    expect(JSON.stringify(blobs)).not.toContain('secret prompt');
+  });
+
+  it('logs a thrown service error with its name and message, without arguments', async () => {
+    const { broker, errorWrites } = createBroker();
+    Object.defineProperty(broker, 'ctx', {
+      value: fakeCtx({
+        exports: {
+          AIVirtualBinding: () => ({ run: async () => { throw new Error('Hosted model credits are used up.'); } }),
+        },
+      }).ctx,
+      configurable: true,
+    });
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { prompt: 'secret prompt' }]),
+    ).rejects.toThrow('Hosted model credits are used up.');
+
+    expect(consoleError).toHaveBeenCalledTimes(1);
+    expect(errorWrites).toHaveBeenCalledTimes(1);
+    const blobs = blobsOf(errorWrites);
+    expect(blobs.slice(0, 6)).toEqual([
+      'dynamic_service_broker_invoke_failed', 'dynamic_service_broker', 'AIVirtualBinding.run', 'exception',
+      'Error', 'Hosted model credits are used up.',
+    ]);
+    expect(JSON.stringify([blobs, consoleError.mock.calls])).not.toContain('secret prompt');
   });
 });
 

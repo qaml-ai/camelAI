@@ -21,7 +21,8 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { needsIntegrationTokenRefresh } from './integration-token-refresh.js';
 import { buildIntegrationEnvVars, getIntegrationEnvVarPrefix } from './legacy-integration-env.js';
-import { materializeRpcResult } from './rpc-result.js';
+import { recordErrorEvent, recordObservabilityEvent } from './observability.js';
+import { forwardRpcStream, materializeRpcResult } from './rpc-result.js';
 import type { Env } from './types.js';
 
 export type BrokeredVirtualServiceName =
@@ -59,6 +60,61 @@ const ALLOWED_METHODS_BY_SERVICE: Record<BrokeredVirtualServiceName, ReadonlySet
   AnalysisAppService: new Set(['runCode', 'listConnections']),
   WarehouseService: new Set(['runCode', 'listConnections']),
 };
+
+/**
+ * Upper bound on how long `invoke` waits for the brokered method to RETURN
+ * (for a streaming AI reply that is the time to the first byte; the stream
+ * itself is pumped afterwards and is not subject to this bound). Workers RPC
+ * has no wall-clock limit of its own, so without this a wedged service holds
+ * the dispatcher's call, and the user app's request, forever. Analysis and
+ * warehouse `runCode` execute notebooks in a sandbox container, hence the
+ * larger budgets; see `sandbox-exec-deadline.ts` for the container-side bounds.
+ */
+export const DYNAMIC_SERVICE_BROKER_TIMEOUT_MS: Record<BrokeredVirtualServiceName, number> = {
+  AIVirtualBinding: 180_000,
+  CamelAiService: 180_000,
+  ConnectionsService: 300_000,
+  DataProxyService: 300_000,
+  AnalysisAppService: 900_000,
+  WarehouseService: 900_000,
+};
+
+export class DynamicServiceBrokerTimeoutError extends Error {
+  constructor(serviceName: string, method: string, timeoutMs: number) {
+    super(
+      `DynamicServiceBroker: ${serviceName}.${method} did not return within ${timeoutMs} ms`,
+    );
+    this.name = 'DynamicServiceBrokerTimeoutError';
+  }
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  makeError: () => Error,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(makeError()), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function tenantScope(props: Record<string, unknown>): {
+  orgId: string | null;
+  workspaceId: string | null;
+  userId: string | null;
+} {
+  const pick = (key: string): string | null =>
+    typeof props[key] === 'string' ? (props[key] as string) : null;
+  return { orgId: pick('orgId'), workspaceId: pick('workspaceId'), userId: pick('userId') };
+}
 
 type ExportFactoryMap = Record<
   string,
@@ -183,16 +239,67 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
       disposeQuietly(stub);
       throw new Error(`Method ${method} not found on ${serviceName}`);
     }
+    const scope = tenantScope(props);
+    const operation = `${serviceName}.${method}`;
+    const timeoutMs = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS[serviceName];
+    const startedAt = Date.now();
     let releaseStub = true;
     try {
       // IMPORTANT: Call directly as `stub[method](...args)` — never `fn.apply(stub, args)`.
       // On Cloudflare Workers JSRPC stubs, `.apply` is intercepted as a remote RPC method name.
-      const raw = await stub[method](...args);
+      const raw = await withTimeout(
+        stub[method](...args),
+        timeoutMs,
+        () => new DynamicServiceBrokerTimeoutError(serviceName, method, timeoutMs),
+      );
+      if (raw instanceof ReadableStream) {
+        // The stream is backed by the loopback stub: keep the stub until the
+        // pump settles, and make the pump this invocation's own tracked work.
+        releaseStub = false;
+        return forwardRpcStream(this.ctx, raw, (error) => {
+          disposeQuietly(stub);
+          recordObservabilityEvent(this.env, {
+            event: 'dynamic_service_broker_stream_closed',
+            severity: error ? 'warn' : 'info',
+            component: 'dynamic_service_broker',
+            operation,
+            status: error ? 'error' : 'ok',
+            ...scope,
+            durationMs: Date.now() - startedAt,
+            errorName: error instanceof Error ? error.name : error ? 'Error' : null,
+            errorMessage: error instanceof Error ? error.message : error ? String(error) : null,
+          });
+        });
+      }
       const materialized = materializeRpcResult(raw);
       if (materialized === raw && isLiveRpcCapability(raw)) {
         releaseStub = false;
       }
       return materialized;
+    } catch (error) {
+      const durationMs = Date.now() - startedAt;
+      const status = error instanceof DynamicServiceBrokerTimeoutError ? 'timeout' : 'exception';
+      // Args and results are never logged: they carry prompts, rows and credentials.
+      console.error('[DynamicServiceBroker] invoke failed', {
+        serviceName,
+        method,
+        status,
+        durationMs,
+        orgId: scope.orgId,
+        workspaceId: scope.workspaceId,
+        errorName: error instanceof Error ? error.name : typeof error,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      recordErrorEvent(this.env, {
+        event: 'dynamic_service_broker_invoke_failed',
+        component: 'dynamic_service_broker',
+        operation,
+        status,
+        ...scope,
+        durationMs,
+        error,
+      });
+      throw error;
     } finally {
       if (releaseStub) {
         disposeQuietly(stub);

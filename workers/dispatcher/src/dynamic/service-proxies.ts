@@ -13,7 +13,7 @@ import type {
   BrokeredVirtualServiceName,
   DynamicServiceBroker,
 } from '../../../main/src/dynamic-service-broker';
-import { materializeRpcResult } from '../../../main/src/rpc-result';
+import { forwardRpcStream, materializeRpcResult } from '../../../main/src/rpc-result';
 
 export interface ServiceProxyEnv {
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
@@ -42,7 +42,14 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
       workspaceId: this.ctx.props.workspaceId,
       ...(this.ctx.props.userId ? { userId: this.ctx.props.userId } : {}),
     };
-    return materializeRpcResult(await this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args));
+    const raw = await this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args);
+    if (raw instanceof ReadableStream) {
+      // Same hazard as in DynamicServiceBroker.invoke: a stream received over
+      // RPC and returned over RPC again leaves this invocation with no tracked
+      // work, so pump it locally for as long as it flows.
+      return forwardRpcStream(this.ctx, raw);
+    }
+    return materializeRpcResult(raw);
   }
 }
 

@@ -1,3 +1,37 @@
+export interface RpcStreamForwardScope {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+/**
+ * Re-home a ReadableStream received over RPC onto this invocation before it is
+ * returned over RPC again.
+ *
+ * Handing an RPC-received stream straight back as an RPC result leaves this
+ * invocation with no work of its own: the bytes flow between the two remote
+ * peers, so once the reply is sent the runtime sees no pending I/O and cancels
+ * the invocation as hung ("Worker's code had hung and would never generate a
+ * response"), which kills the stream for the caller. Pumping the stream through
+ * a local IdentityTransformStream under `waitUntil` makes the forwarding an
+ * explicit, tracked task that lives exactly as long as the stream does.
+ *
+ * `onSettled` runs once the pump finishes (closed, cancelled or errored) so the
+ * caller can release the upstream stub that still backs the source stream.
+ */
+export function forwardRpcStream(
+  scope: RpcStreamForwardScope,
+  stream: ReadableStream,
+  onSettled?: (error: unknown | null) => void,
+): ReadableStream {
+  const { readable, writable } = new IdentityTransformStream();
+  scope.waitUntil(
+    stream.pipeTo(writable).then(
+      () => onSettled?.(null),
+      (error: unknown) => onSettled?.(error ?? new Error('stream pump failed')),
+    ),
+  );
+  return readable;
+}
+
 /** Copy a data-only RPC reply and release its upstream result pipeline. */
 export function materializeRpcResult<T>(result: T): T {
   if (

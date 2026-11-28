@@ -666,6 +666,8 @@ export interface ThreadRuntimeAgentUpdate {
   model: string | null;
   keyScope: string | null;
   configured?: Record<string, unknown> | null;
+  /** The runtime the agent is on; "v2" stamps the row (a row never goes back to v1). Absent: the row keeps its version. */
+  runtimeVersion?: "v1" | "v2";
 }
 
 export interface ThreadUiStateRecord {
@@ -9257,13 +9259,14 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!this.getThread(threadId)) return null;
     const now = Date.now();
     const written = this.sql.exec(
-      `INSERT INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, runtime_version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(thread_id) DO UPDATE SET
          agent_id = excluded.agent_id,
          model = excluded.model,
          key_scope = excluded.key_scope,
          configured_json = excluded.configured_json,
+         runtime_version = CASE WHEN excluded.runtime_version = 'v2' THEN 'v2' ELSE thread_runtime.runtime_version END,
          updated_at = excluded.updated_at
        WHERE thread_runtime.runtime_version <> 'v2'
           OR thread_runtime.agent_id IS NULL
@@ -9274,6 +9277,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       update.model,
       update.keyScope,
       update.configured === undefined || update.configured === null ? null : JSON.stringify(update.configured),
+      update.runtimeVersion ?? "v1",
       now,
       now,
     );
@@ -9292,7 +9296,8 @@ export class OrgDO extends DurableObject<DOEnv> {
   claimThreadRuntimeAgent(
     threadId: string,
     agentId: string,
-    configuration?: Omit<ThreadRuntimeAgentUpdate, "agentId">,
+    configuration?: Omit<ThreadRuntimeAgentUpdate, "agentId" | "runtimeVersion">,
+    runtimeVersion: "v1" | "v2" = "v1",
   ): { row: ThreadRuntimeRecord; claimed: boolean } | null {
     if (!this.getThread(threadId)) return null;
     const now = Date.now();
@@ -9300,23 +9305,26 @@ export class OrgDO extends DurableObject<DOEnv> {
     const keyScope = configuration?.keyScope ?? null;
     const configured = configuration?.configured ? JSON.stringify(configuration.configured) : null;
     this.sql.exec(
-      `INSERT OR IGNORE INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, runtime_version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       threadId,
       agentId,
       model,
       keyScope,
       configured,
+      runtimeVersion,
       now,
       now,
     );
     this.sql.exec(
-      `UPDATE thread_runtime SET agent_id = ?, model = ?, key_scope = ?, configured_json = ?, updated_at = ?
+      `UPDATE thread_runtime SET agent_id = ?, model = ?, key_scope = ?, configured_json = ?,
+         runtime_version = CASE WHEN runtime_version = 'v2' THEN 'v2' ELSE ? END, updated_at = ?
        WHERE thread_id = ? AND agent_id IS NULL`,
       agentId,
       model,
       keyScope,
       configured,
+      runtimeVersion,
       now,
       threadId,
     );
@@ -9324,6 +9332,25 @@ export class OrgDO extends DurableObject<DOEnv> {
     return row ? { row, claimed: row.agentId === agentId } : null;
   }
 
+  /**
+   * Threads promoted from a v1 agent to v2 (their row says which v1 agent:
+   * `configured.migratedFromV1AgentId`), in id order after `after`, at most
+   * `limit`: the page the empty-promotion repair walks (thread-runtime.ts).
+   */
+  listPromotedV2Threads(after: string | null, limit: number): ThreadRuntimeRecord[] {
+    const size = Math.max(1, Math.min(Math.floor(limit) || 1, 200));
+    return this.sql
+      .exec<ThreadRuntimeRow>(
+        `SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at
+         FROM thread_runtime
+         WHERE runtime_version = 'v2' AND agent_id IS NOT NULL AND configured_json LIKE '%"migratedFromV1AgentId"%' AND thread_id > ?
+         ORDER BY thread_id LIMIT ?`,
+        after ?? "",
+        size,
+      )
+      .toArray()
+      .map(threadRuntimeRecord);
+  }
   /** Promote a retired v1 runtime thread to a v2 agent so users never hit HTTP 410. */
   promoteLegacyThreadToV2(
     threadId: string,

@@ -18,7 +18,8 @@ import type { AgentMessage } from "../../../../src/lib/agent-messages.js";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import type { OrgMember, OrgThread, ThreadRuntimeRecord } from "../identity/org-do.js";
 import type { RelayRuntimeAgent } from "./channel-turns.js";
-import { RuntimeRunRefused, resolveThreadRuntimeRoute, runtimeAgentModel, syncRouteKeyScope, type RuntimeAgentModel } from "./run-gates.js";
+import { RuntimeRunRefused, resolveThreadRuntimeRoute, runtimeAgentModel, syncRouteKeyScope, syncV2RouteKeyScope, type RuntimeAgentModel } from "./run-gates.js";
+import { v2RuntimeConfigured } from "../../../../src/lib/agent-runtime-shared.js";
 import { runtimeApi } from "./runtime-api.js";
 import { runtimeDirectThreadsEnabled } from "./thread-runtime.js";
 import { recordRuntimeMigration } from "./runtime-thread-telemetry.js";
@@ -335,7 +336,23 @@ export interface DoMigrationRequest {
   subject: string | null;
   /** The model the agent runs, as a new thread's agent is made with it (its key scope synced first). */
   agentModel?: RuntimeAgentModel;
+  /** Which runtime the agent is made on: camelRun v2 (the default where it is configured) or self-host v1. */
+  runtimeVersion?: RuntimeMoveVersion;
   dryRun?: boolean;
+}
+
+export type RuntimeMoveVersion = "v1" | "v2";
+
+/**
+ * Where a move makes its agent, and what is missing for it: camelRun v2 when
+ * its tenant is configured, else self-host v1 (its URL, token, tenant and
+ * definition). A thread is asked for nothing (no export) until this is whole.
+ */
+export function runtimeMoveTarget(env: Partial<ChatEnv>): { version: RuntimeMoveVersion; missing: string | null } {
+  if (v2RuntimeConfigured(env)) return { version: "v2", missing: null };
+  const missing = (["AGENT_RUNTIME_URL", "AGENT_RUNTIME_API_TOKEN", "AGENT_RUNTIME_TENANT", "AGENT_RUNTIME_DEFINITION"] as const)
+    .filter((name) => !env[name]?.trim());
+  return { version: "v1", missing: missing.length ? `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not configured` : null };
 }
 
 function orgStub(env: ChatEnv, orgId: string) {
@@ -442,6 +459,11 @@ export async function migrateThreadToRuntime(
   } = {},
 ): Promise<RuntimeMigrationResult> {
   if (!runtimeDirectThreadsEnabled(env)) return { status: "skipped", reason: "the agent runtime is not configured" };
+  // Checked before the thread is asked for anything: a move that cannot make
+  // its agent must not export the history (up to 12M characters) every time
+  // the thread is opened, and it backs off like a refusal, not a blip.
+  const target = runtimeMoveTarget(env);
+  if (target.missing) return { status: "skipped", reason: `not_configured: ${target.missing}` };
   const org = orgStub(env, context.orgId);
   const thread = await org.getThread(context.threadId);
   if (!thread || thread.workspace_id !== context.workspaceId) return { status: "skipped", reason: "not a thread of this workspace" };
@@ -463,7 +485,7 @@ export async function migrateThreadToRuntime(
     if (state === "moving") return { status: "busy", reason: "moving" };
     if (state === "moved") return { status: "skipped", reason: "moved" };
     if (state === "backoff") {
-      const permanent = error !== undefined && PERMANENT_REFUSAL.test(error);
+      const permanent = error !== undefined && KEPT_BACKOFF.test(error);
       if (!options.retryBackoff || permanent || !await chat.clearRuntimeMigrationBackoff()) {
         return { status: "skipped", reason: error ? `backoff: ${error}` : "backoff", ...(retryAt !== undefined ? { retryAt } : {}) };
       }
@@ -481,16 +503,17 @@ export async function migrateThreadToRuntime(
   // The agent is made on its model's key scope, as a send's would be: the
   // runtime refuses a create under a scope it does not have. Dry runs check it too.
   try {
-    await syncRouteKeyScope(env, context, resolved);
+    if (target.version === "v2") await syncV2RouteKeyScope(env, context, resolved);
+    else await syncRouteKeyScope(env, context, resolved);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return error instanceof RuntimeRunRefused
       ? { status: "skipped", reason: `${error.code}: ${message}` }
       : { status: "failed", error: `key scope: ${message}` };
   }
-  const agentModel = runtimeAgentModel(context, route, resolved.threadModel);
+  const agentModel = runtimeAgentModel(context, route, resolved.threadModel, target.version);
   const subject = await migrationSubject(env, thread, context);
-  const result = await chat.migrateToRuntime({ context, subject, agentModel, dryRun: options.dryRun });
+  const result = await chat.migrateToRuntime({ context, subject, agentModel, runtimeVersion: target.version, dryRun: options.dryRun });
   if (result.status === "dry_run") return { ...result, model: agentModel.model, keyScope: agentModel.keyScope };
   if (result.status !== "relay") return result;
   if (options.dryRun) return { status: "skipped", reason: "relay (adopted, no import)" };
@@ -607,8 +630,12 @@ export async function reconcileRuntimeMigrationOrphans(
 const MOVING_WAIT_MS = 10_000;
 const MOVING_POLL_MS = 500;
 
-/** A refusal the runtime gives a history every time (the DO backs off a day on it). */
-const PERMANENT_REFUSAL = /^(too_large|invalid_history)\b/;
+/**
+ * A backoff a person opening the thread does not end: a refusal the runtime
+ * gives this history every time (the DO backs off a day on it), or a runtime
+ * that is not configured (nothing a retry changes until it is).
+ */
+const KEPT_BACKOFF = /^(too_large|invalid_history|not_configured)\b/;
 
 /** Why a thread cannot move for good: it is shown read-only (a channel or schedule re-homes it). */
 export type UnmovableReason = "too_large" | "invalid_history" | "no_route";

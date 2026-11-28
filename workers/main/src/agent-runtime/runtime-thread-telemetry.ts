@@ -174,6 +174,17 @@ export function recordRuntimeMigration(
   durationMs?: number,
 ): void {
   const stats = "stats" in result ? result.stats : null;
+  if (result.status === "failed") {
+    // Also in ERROR_ANALYTICS: a move that fails is a thread nobody can use.
+    recordErrorEvent(env, {
+      event: "runtime_thread_migration_failed",
+      component: "runtime_thread",
+      operation,
+      ...ids(context),
+      status: "failed",
+      error: new Error(result.error),
+    });
+  }
   recordObservabilityEvent(env, {
     event: "runtime_thread_migration",
     severity: result.status === "failed" ? "warn" : "info",

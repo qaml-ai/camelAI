@@ -40,7 +40,20 @@ const agentModel = {
 };
 const user = (text: string, timestamp = 1) => ({ role: "user", content: text, timestamp });
 
-function harness() {
+const V1_ENV = {
+  AGENT_RUNTIME_URL: "https://runtime.test",
+  AGENT_RUNTIME_API_TOKEN: "operator",
+  AGENT_RUNTIME_TENANT: "chiridion",
+  AGENT_RUNTIME_DEFINITION: "def_1",
+};
+const V2_ENV = {
+  WORKER_BASE_URL: "https://camelai.dev",
+  AGENT_RUNTIME_V2_TENANT: "chiridion-prod",
+  AGENT_RUNTIME_V2_API_TOKEN: "cr_live_test",
+  AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "whsec",
+};
+
+function harness(options: { runtimeEnv?: Record<string, string> } = {}) {
   const store = new Map<string, unknown>();
   const state = {
     busy: null as string | null,
@@ -63,10 +76,7 @@ function harness() {
   const onUndone = vi.fn();
   const migration = new ChatThreadRuntimeMigration({
     env: {
-      AGENT_RUNTIME_URL: "https://runtime.test",
-      AGENT_RUNTIME_API_TOKEN: "operator",
-      AGENT_RUNTIME_TENANT: "chiridion",
-      AGENT_RUNTIME_DEFINITION: "def_1",
+      ...(options.runtimeEnv ?? V1_ENV),
       ORG: { idFromName: (name: string) => name, get: () => org },
     } as never,
     kv: { get: <T>(key: string) => store.get(key) as T | undefined, put: (key, value) => { store.set(key, structuredClone(value)); } },
@@ -145,7 +155,7 @@ describe("ChatThreadRuntimeMigration", () => {
       model: agentModel.model,
       keyScope: "hosted",
       configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION },
-    });
+    }, "v1");
     expect(h.org.setThreadUiState).toHaveBeenCalledWith("t1", { tabs: [{ kind: "app", scriptName: "shop", isPublic: true }], activeTabId: "app:shop" });
     expect(h.record()).toMatchObject({ phase: "moved", agentId: "agt_new" });
     expect(h.migration.state()).toBe("moved");
@@ -637,5 +647,98 @@ describe("renderArchiveToPiMessages (H2)", () => {
     // What the runtime's import validator takes.
     const converted = convertTranscript(messages as never);
     expect(converted.stats.normalized).toBe(0);
+  });
+});
+
+describe("ChatThreadRuntimeMigration on camelRun v2", () => {
+  const v2AgentModel = { model: "openrouter/anthropic/claude-sonnet-5", keyScope: "hosted", modelHeaders: null, thinkingLevel: "medium" as const };
+  type V2Call = { method: string; path: string; body: unknown };
+
+  /** camelRun v2 as the DO sees it: every call recorded, answered by path. */
+  function fakeV2(answers: Record<string, (call: V2Call) => Response> = {}) {
+    const calls: V2Call[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const call = { method: init?.method ?? "GET", path: url.pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined };
+      calls.push(call);
+      const answer = answers[`${call.method} ${call.path}`];
+      if (answer) return answer(call);
+      if (call.method === "PUT" && call.path === "/v2/agents/chiridion-thread-t1") return Response.json({ id: "agt_v2" });
+      if (call.method === "POST" && call.path === "/v2/agents/agt_v2/import-history") {
+        return Response.json({ imported: (call.body as { messages: unknown[] }).messages.length, appendedFromSource: 0, alreadyImported: false, messageCount: (call.body as { messages: unknown[] }).messages.length });
+      }
+      if (call.method === "PUT" && call.path === "/v2/agents/agt_v2/repo") return Response.json({ repoId: "repo_1", branch: "main" });
+      if (call.method === "POST" && call.path === "/v2/repos/repo_1/write") return Response.json({ commit: "c1" });
+      return new Response(JSON.stringify({ error: { code: "not_found", message: `no fake for ${call.method} ${call.path}` } }), { status: 404 });
+    });
+    return calls;
+  }
+
+  it("makes the agent under the thread's own key, imports its history as v2 messages, and claims the row as v2", async () => {
+    const h = harness({ runtimeEnv: V2_ENV });
+    h.state.history = [user("hi"), { role: "assistant", content: [{ type: "text", text: "hello" }, { type: "toolCall", id: "call_1", name: "camel__ls", arguments: { path: "/" } }], timestamp: 2 }, { role: "toolResult", toolCallId: "call_1", toolName: "camel__ls", content: [{ type: "text", text: "a b" }], isError: false, timestamp: 3 }];
+    const calls = fakeV2();
+    const result = await h.migration.migrate({ context, subject: "u1", agentModel: v2AgentModel, runtimeVersion: "v2" });
+    expect(result).toMatchObject({ status: "migrated", archived: false });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["PUT /v2/agents/chiridion-thread-t1", "POST /v2/agents/agt_v2/import-history"]);
+    expect(calls[0].body).toMatchObject({ model: v2AgentModel.model, instructions: "append", toolIdentity: { subject: "u1", context: { org: "org1", workspace: "ws1", thread: "t1" } } });
+    expect(calls[0].body).not.toHaveProperty("keyScope");
+    const imported = calls[1].body as { messages: Array<Record<string, unknown>>; append: boolean };
+    expect(imported.append).toBe(false);
+    expect(imported.messages.map((message) => message.role)).toEqual(["user", "user", "assistant", "tool"]);
+    expect((imported.messages[0].content as { text: string }).text).toContain("with all of its messages");
+    expect(imported.messages[1]).toMatchObject({ seq: 2, role: "user", content: { text: "hi" }, createdAt: 1 });
+    expect(imported.messages[2]).toMatchObject({ role: "assistant", content: { text: "hello", toolCalls: [{ id: "call_1", name: "camel__ls", argumentsJson: '{"path":"/"}', args: { path: "/" } }] } });
+    expect(imported.messages[3]).toMatchObject({ role: "tool", content: { toolCallId: "call_1", toolName: "camel__ls", text: "a b", isError: false } });
+    expect(h.org.claimThreadRuntimeAgent).toHaveBeenCalledWith("t1", "agt_v2", {
+      model: v2AgentModel.model,
+      keyScope: "hosted",
+      configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION, agentKey: "chiridion-thread-t1" },
+    }, "v2");
+    expect(h.record()).toMatchObject({ phase: "moved", agentId: "agt_v2" });
+  });
+
+  it("archives the original into the agent's repo when the import is not all of it", async () => {
+    const h = harness({ runtimeEnv: V2_ENV });
+    h.state.whole = false;
+    const calls = fakeV2();
+    const outcome = await h.migration.migrate({ context, subject: "u1", agentModel: v2AgentModel, runtimeVersion: "v2" });
+    if (outcome.status === "failed") throw new Error(`move failed: ${outcome.error}`);
+    expect(outcome).toMatchObject({ status: "migrated", archived: true });
+    const writes = calls.filter((call) => call.path === "/v2/repos/repo_1/write").map((call) => (call.body as { puts: Array<{ path: string; base64: string }> }).puts[0]);
+    expect(writes.map((put) => put.path)).toEqual(["uploads/camel-migration/original-transcript.0001.jsonl", "uploads/camel-migration/original-transcript.jsonl"]);
+    expect(atob(writes[0].base64)).toBe('{"role":"user","content":"hi"}\n{"role":"assistant"}\n');
+    expect(JSON.parse(atob(writes[1].base64))).toEqual({ note: "The original transcript is in 1 part: uploads/camel-migration/original-transcript.0001.jsonl." });
+  });
+
+  it("exports nothing, and backs off an hour, for a runtime that is not configured", async () => {
+    // Asked for a v2 move with no v2 tenant: refused before the export.
+    const v1 = harness();
+    expect(await v1.migration.migrate({ context, subject: "u1", agentModel: v2AgentModel, runtimeVersion: "v2" }))
+      .toEqual({ status: "skipped", reason: "not_configured: the v2 agent runtime is not configured" });
+    expect(v1.loadHistory).not.toHaveBeenCalled();
+    // The runtime itself says it is not configured (its create): the backoff is an hour, kept by the worker.
+    const h = harness({ runtimeEnv: { ...V2_ENV, AGENT_RUNTIME_V2_TENANT: "" } });
+    h.state.history = [user("hi")];
+    fakeV2();
+    expect(await h.migration.migrate({ context, subject: "u1", agentModel: v2AgentModel, runtimeVersion: "v2" })).toMatchObject({ status: "skipped", reason: /^not_configured: / });
+    expect(h.loadHistory).not.toHaveBeenCalled();
+  });
+
+  it("seeds a v2 agent made elsewhere with the DO's history, once, and says when there is none", async () => {
+    const h = harness({ runtimeEnv: V2_ENV });
+    const calls = fakeV2();
+    expect(await h.migration.seedHistory("agt_v2")).toEqual({ status: "seeded", imported: 2, messageCount: 2, archived: false });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["POST /v2/agents/agt_v2/import-history"]);
+    expect((calls[0].body as { messages: Array<{ content: { text: string } }> }).messages[1].content.text).toBe("hi");
+    // The agent already has its history: nothing is doubled.
+    const again = fakeV2({ "POST /v2/agents/agt_v2/import-history": () => Response.json({ imported: 0, appendedFromSource: 0, alreadyImported: true, messageCount: 2 }) });
+    expect(await h.migration.seedHistory("agt_v2")).toEqual({ status: "already", messageCount: 2 });
+    expect(again).toHaveLength(1);
+    // A DO that never held the thread (born on the runtime): nothing to seed, nothing called.
+    h.state.history = [];
+    const none = fakeV2();
+    expect(await h.migration.seedHistory("agt_v2")).toEqual({ status: "empty" });
+    expect(none).toHaveLength(0);
   });
 });

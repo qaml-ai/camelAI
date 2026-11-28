@@ -48,6 +48,12 @@ import {
   type DoMigrationResult,
 } from "../src/agent-runtime/thread-migration";
 import type { ChatEnv } from "../src/chat-thread/types";
+import { runtimeAgentModel } from "../src/agent-runtime/run-gates";
+
+/** A self-host v1 runtime, whole. */
+const V1_ENV = { AGENT_RUNTIME_URL: "https://runtime.test", AGENT_RUNTIME_API_TOKEN: "operator", AGENT_RUNTIME_TENANT: "chiridion", AGENT_RUNTIME_DEFINITION: "def_1" };
+/** camelRun v2 only (production since 17a70c4b2): no v1 runtime at all. */
+const V2_ENV = { WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "chiridion-prod", AGENT_RUNTIME_V2_API_TOKEN: "cr_live_test", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "whsec" };
 import { hostedModelHeaders } from "../src/agent-runtime/key-scopes";
 
 const user = (text: string, extra: Record<string, unknown> = {}) => ({ role: "user", content: text, timestamp: 1, ...extra });
@@ -273,7 +279,7 @@ describe("migrateThreadToRuntime", () => {
 
   function fakeEnv(
     answer: DoMigrationResult,
-    options: { row?: typeof ROW | null; rows?: Array<typeof ROW | null>; thread?: Record<string, unknown> | null; connectionOwner?: string | null; legacyConnectionOwner?: string | null; relay?: object | null; flags?: Record<string, string>; status?: { state: string | null } } = {},
+    options: { row?: typeof ROW | null; rows?: Array<typeof ROW | null>; thread?: Record<string, unknown> | null; connectionOwner?: string | null; legacyConnectionOwner?: string | null; relay?: object | null; flags?: Record<string, string>; runtimeEnv?: Record<string, string>; status?: { state: string | null } } = {},
   ) {
     const chat = {
       migrateToRuntime: vi.fn(async () => answer),
@@ -291,7 +297,7 @@ describe("migrateThreadToRuntime", () => {
     const workspace = { getIntegration: vi.fn(async () => (options.legacyConnectionOwner ? { created_by: options.legacyConnectionOwner } : null)) };
     const env = {
       ...options.flags,
-      AGENT_RUNTIME_DEFINITION: "def_1",
+      ...(options.runtimeEnv ?? V1_ENV),
       ORG: { idFromName: (name: string) => name, get: () => org },
       CHAT_THREAD: { idFromName: (name: string) => name, get: () => chat },
       WORKSPACE: { idFromName: (name: string) => name, get: () => workspace },
@@ -322,7 +328,7 @@ describe("migrateThreadToRuntime", () => {
     const migrated = { status: "migrated", row: ROW, archived: false, stats: {} } as unknown as DoMigrationResult;
     const { env, chat } = fakeEnv(migrated);
     expect(await migrateThreadToRuntime(env, context)).toBe(migrated);
-    expect(chat.migrateToRuntime).toHaveBeenCalledWith({ context, subject: "u1", agentModel: HOSTED_AGENT, dryRun: undefined });
+    expect(chat.migrateToRuntime).toHaveBeenCalledWith({ context, subject: "u1", agentModel: HOSTED_AGENT, runtimeVersion: "v1", dryRun: undefined });
   });
 
   describe("the agent's model and key scope (canary 1)", () => {
@@ -435,6 +441,34 @@ describe("migrateThreadToRuntime", () => {
     expect(await migrateThreadToRuntime(fakeEnv({ status: "relay" }).env, context)).toEqual({ status: "skipped", reason: "its model did not resolve: unknown model" });
   });
 
+  describe("on camelRun v2 (the only runtime in production)", () => {
+    it("makes the agent on v2, with v2's model and key scope, and claims it as v2", async () => {
+      const migrated = { status: "migrated", row: { ...ROW, runtimeVersion: "v2" }, archived: false, stats: {} } as unknown as DoMigrationResult;
+      const { env, chat } = fakeEnv(migrated, { runtimeEnv: V2_ENV });
+      expect(await migrateThreadToRuntime(env, context)).toBe(migrated);
+      expect(chat.migrateToRuntime).toHaveBeenCalledWith({
+        context,
+        subject: "u1",
+        agentModel: runtimeAgentModel(context, HOSTED_ROUTE.route as never, HOSTED_ROUTE.threadModel as never, "v2"),
+        runtimeVersion: "v2",
+        dryRun: undefined,
+      });
+      // v2's hosted models run on the tenant's own credentials: the v1 hosted scope is never asked for.
+      expect(hostedScopeMock).not.toHaveBeenCalled();
+      expect(chat.migrateToRuntime.mock.calls[0][0]).toMatchObject({ agentModel: { modelHeaders: null, keyScope: "hosted" } });
+    });
+
+    it("asks the thread for nothing (no status, no export) when the runtime it would need is not configured", async () => {
+      // v1 is only partly configured and v2 not at all: like production between 17a70c4b2 and this fix.
+      const { env, chat } = fakeEnv({ status: "migrated", row: ROW, archived: false, stats: {} } as unknown as DoMigrationResult, { runtimeEnv: { AGENT_RUNTIME_DEFINITION: "def_1" } });
+      const result = await migrateThreadToRuntime(env, context, { retryBackoff: true });
+      expect(result).toEqual({ status: "skipped", reason: "not_configured: AGENT_RUNTIME_URL, AGENT_RUNTIME_API_TOKEN, AGENT_RUNTIME_TENANT are not configured" });
+      expect(chat.runtimeMigrationStatus).not.toHaveBeenCalled();
+      expect(chat.migrateToRuntime).not.toHaveBeenCalled();
+      expect(classifyMove(result)).toMatchObject({ state: "blocked", code: "not_configured" });
+    });
+  });
+
   it("does nothing for a thread already on the runtime, or where the agent runtime is not configured", async () => {
     const onRuntime = fakeEnv({ status: "relay" }, { row: ROW });
     expect(await migrateThreadToRuntime(onRuntime.env, context)).toMatchObject({ status: "runtime" });
@@ -463,7 +497,7 @@ describe("migrateThreadOnSend", () => {
       relayRuntimeAgent: vi.fn(async () => null),
     };
     return {
-      env: { ...flags, AGENT_RUNTIME_DEFINITION: "def_1", ORG: { idFromName: (n: string) => n, get: () => org }, CHAT_THREAD: { idFromName: (n: string) => n, get: () => thread } } as unknown as ChatEnv,
+      env: { ...flags, ...V1_ENV, ORG: { idFromName: (n: string) => n, get: () => org }, CHAT_THREAD: { idFromName: (n: string) => n, get: () => thread } } as unknown as ChatEnv,
       getThreadRuntime,
       thread,
     };
@@ -539,7 +573,7 @@ describe("a person retrying a move", () => {
     };
     return {
       chat,
-      env: { AGENT_RUNTIME_DEFINITION: "def_1", ORG: { idFromName: (n: string) => n, get: () => org }, CHAT_THREAD: { idFromName: (n: string) => n, get: () => chat } } as unknown as ChatEnv,
+      env: { ...V1_ENV, ORG: { idFromName: (n: string) => n, get: () => org }, CHAT_THREAD: { idFromName: (n: string) => n, get: () => chat } } as unknown as ChatEnv,
     };
   }
 
@@ -564,6 +598,13 @@ describe("a person retrying a move", () => {
     expect(await migrateThreadToRuntime(refused.env, context, { retryBackoff: true })).toMatchObject({ status: "skipped", reason: "backoff: too_large: HTTP 413" });
     expect(refused.chat.clearRuntimeMigrationBackoff).not.toHaveBeenCalled();
     expect(refused.chat.migrateToRuntime).not.toHaveBeenCalled();
+    // A runtime that was not configured when the move failed: opening the thread does not retry it either.
+    const unconfigured = env({ state: "backoff", retryAt: at, error: "not_configured: Chiridion's v2 tenant key is missing" });
+    const outcome = await migrateThreadToRuntime(unconfigured.env, context, { retryBackoff: true });
+    expect(outcome).toMatchObject({ status: "skipped", reason: "backoff: not_configured: Chiridion's v2 tenant key is missing" });
+    expect(classifyMove(outcome)).toMatchObject({ state: "blocked", code: "not_configured" });
+    expect(unconfigured.chat.clearRuntimeMigrationBackoff).not.toHaveBeenCalled();
+    expect(unconfigured.chat.migrateToRuntime).not.toHaveBeenCalled();
   });
 });
 
@@ -578,7 +619,7 @@ describe("moveThreadForSend", () => {
       getMembers: vi.fn(async () => []),
     };
     const chat = { migrateToRuntime: vi.fn(async () => answer), runtimeMigrationStatus: vi.fn(async () => ({ state: null })) };
-    return { AGENT_RUNTIME_DEFINITION: "def_1", ORG: { idFromName: (n: string) => n, get: () => org }, CHAT_THREAD: { idFromName: (n: string) => n, get: () => chat } } as unknown as ChatEnv;
+    return { ...V1_ENV, ORG: { idFromName: (n: string) => n, get: () => org }, CHAT_THREAD: { idFromName: (n: string) => n, get: () => chat } } as unknown as ChatEnv;
   }
 
   beforeEach(() => {

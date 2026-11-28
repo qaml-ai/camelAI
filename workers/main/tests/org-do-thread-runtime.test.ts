@@ -254,3 +254,42 @@ describe('OrgDO runtime thread previews', () => {
     expect(await orgStub.setThreadPreviewAppVisibility(threadId, 'shop', false)).toBeNull();
   });
 });
+
+describe('OrgDO thread_runtime: runtime_version on v2 writes', () => {
+  it('claims a moved thread as v2 when told, keeps a v2 pin as v2 under a default claim, and never writes v1 over v2', async () => {
+    const moved = await freshThread();
+    const claimed = await moved.orgStub.claimThreadRuntimeAgent(moved.threadId, 'agt_v2', { model: 'm', keyScope: null, configured: { agentKey: `chiridion-thread-${moved.threadId}` } }, 'v2');
+    expect(claimed).toMatchObject({ claimed: true, row: { runtimeVersion: 'v2', agentId: 'agt_v2', configured: { agentKey: `chiridion-thread-${moved.threadId}` } } });
+    // A v2-pinned new thread whose prewarm claims without saying so stays v2.
+    const pinned = await freshThread();
+    expect(await pinned.orgStub.pinThreadRuntime(pinned.threadId, null, 'v2')).toBe(true);
+    expect(await pinned.orgStub.claimThreadRuntimeAgent(pinned.threadId, 'agt_p', { model: 'm', keyScope: null, configured: null })).toMatchObject({ claimed: true, row: { runtimeVersion: 'v2' } });
+    // setThreadRuntimeAgent stamps v2 when told, and a later write without a version keeps it.
+    const set = await freshThread();
+    expect(await set.orgStub.setThreadRuntimeAgent(set.threadId, { agentId: 'agt_s', model: 'm', keyScope: null, runtimeVersion: 'v2' })).toMatchObject({ runtimeVersion: 'v2' });
+    expect(await set.orgStub.setThreadRuntimeAgent(set.threadId, { agentId: 'agt_s', model: 'm2', keyScope: null })).toMatchObject({ runtimeVersion: 'v2', model: 'm2' });
+    // The default (no version) still records v1 for a row made by it.
+    const legacy = await freshThread();
+    expect(await legacy.orgStub.claimThreadRuntimeAgent(legacy.threadId, 'client_1', { model: 'm', keyScope: null, configured: null })).toMatchObject({ row: { agentId: 'client_1' } });
+    expect((await legacy.orgStub.getThreadRuntime(legacy.threadId))?.runtimeVersion).toBeUndefined();
+  });
+
+  it('lists the threads promoted from a v1 agent, in id order, a page at a time', async () => {
+    const { orgStub, threadId, userId } = await freshThread();
+    const workspaceId = (await orgStub.getThread(threadId))!.workspace_id;
+    const other = await orgStub.createThread(workspaceId, 'Second', userId);
+    const fresh = await orgStub.createThread(workspaceId, 'Third (born on v2)', userId);
+    for (const id of [threadId, other.id]) {
+      await orgStub.setThreadRuntimeAgent(id, { agentId: `client_${id}`, model: 'm', keyScope: null });
+      await orgStub.promoteLegacyThreadToV2(id, { agentId: `agt_${id}`, model: 'm', keyScope: null, configured: { migratedFromV1AgentId: `client_${id}` } });
+    }
+    await orgStub.pinThreadRuntime(fresh.id, null, 'v2');
+    await orgStub.setThreadRuntimeAgent(fresh.id, { agentId: 'agt_fresh', model: 'm', keyScope: null, runtimeVersion: 'v2' });
+    const expected = [threadId, other.id].sort();
+    const first = await orgStub.listPromotedV2Threads(null, 1);
+    expect(first.map((row) => row.threadId)).toEqual([expected[0]]);
+    const rest = await orgStub.listPromotedV2Threads(first[0].threadId, 10);
+    expect(rest.map((row) => row.threadId)).toEqual([expected[1]]);
+    expect(rest[0]).toMatchObject({ runtimeVersion: 'v2', configured: { migratedFromV1AgentId: `client_${expected[1]}` } });
+  });
+});

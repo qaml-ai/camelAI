@@ -27,7 +27,10 @@ import type { ChatEnv } from "./types.js";
 import type { PreviewTarget } from "../../../../src/types.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import type { PiCoreRevision } from "./pi-core-store.js";
+import { Buffer } from "node:buffer";
 import { RuntimeApiError, provisionedAgentId, retryAfterMs, runtimeApi, runtimeUrl } from "../agent-runtime/runtime-api.js";
+import { createV2ThreadAgent, v2AgentPath, v2Json } from "../agent-runtime/runtime-v2.js";
+import { V2_ARCHIVE_DIR, importV2History, toV2ImportMessages, type DoHistorySeedResult } from "../agent-runtime/v2-history.js";
 import { runtimeSystemPromptAppend, type RuntimeAgentModel } from "../agent-runtime/run-gates.js";
 import { RUNTIME_PROMPT_VERSION } from "../agent-runtime/runtime-prompt.js";
 import {
@@ -35,9 +38,11 @@ import {
   ARCHIVE_REQUEST_ID,
   convertTranscript,
   runtimeMigrationKey,
+  runtimeMoveTarget,
   withImportNote,
   type DoMigrationRequest,
   type DoMigrationResult,
+  type RuntimeMoveVersion,
 } from "../agent-runtime/thread-migration.js";
 import { renderArchiveToPiMessages, type RenderMessage } from "./render-archive-export.js";
 
@@ -52,6 +57,12 @@ export const RUNTIME_MIGRATION_EXPORT_MAX_CHARS = 12_000_000;
 export const RUNTIME_MIGRATION_RENDER_ARCHIVE_MAX_CHARS = 4_000_000;
 /** How long a thread the runtime will not take (too large, content it refuses) waits before it is tried again. */
 export const PERMANENT_FAILURE_RETRY_MS = 24 * 60 * 60_000;
+/** How long a move waits when the runtime it needs is not configured (nothing a retry changes until it is). */
+export const NOT_CONFIGURED_RETRY_MS = 60 * 60_000;
+/** A v2 archive part (one repo write): the original transcript is split into parts this large. */
+export const V2_ARCHIVE_PART_BYTES = 3 * 1024 * 1024;
+/** The most parts a v2 archive may take; over it the move goes on without the rest, and the index says so. */
+export const V2_ARCHIVE_MAX_PARTS = 20;
 /**
  * How long an agent made under a key a cut-off create used may still appear
  * (the runtime finishing the create after chiridion stopped waiting): until
@@ -66,6 +77,8 @@ export const RUNTIME_MIGRATION_ARCHIVE_TIMEOUT_MS = 15 * 60_000;
 interface MoveIdentity {
   orgId: string;
   threadId: string;
+  /** Which runtime the move's agent is (being) made on; absent on records from before v2 moves (v1). */
+  runtimeVersion?: RuntimeMoveVersion;
 }
 
 export type RuntimeMigrationRecord =
@@ -155,6 +168,7 @@ interface OrgStub {
     threadId: string,
     agentId: string,
     configuration?: { model: string | null; keyScope: string | null; configured: Record<string, unknown> | null },
+    runtimeVersion?: RuntimeMoveVersion,
   ): Promise<{ row: ThreadRuntimeRecord; claimed: boolean } | null>;
   getThreadRuntime(threadId: string): Promise<ThreadRuntimeRecord | null>;
 }
@@ -177,6 +191,11 @@ function permanentRefusal(error: unknown): string | null {
   if (error.code === "INVALID_HISTORY" || /INVALID_HISTORY/.test(error.message)) return "invalid_history";
   if (error.status === 413 || error.code === "HISTORY_TOO_LARGE") return "too_large";
   return null;
+}
+
+/** The runtime the move needs is not configured here (chiridion's configuration, not the history): an hour's backoff. */
+function configurationRefusal(error: unknown): boolean {
+  return error instanceof RuntimeApiError && (error.code === "not_configured" || error.code === "v2_not_configured");
 }
 
 /** A fetch with the move's per-call deadline. */
@@ -302,6 +321,13 @@ export class ChatThreadRuntimeMigration {
     const busy = this.deps.busyReason();
     if (busy) return { status: "busy", reason: busy };
     if (this.deps.hasRelayAgent()) return { status: "relay" };
+    // Nothing is exported for a runtime that cannot take the agent: the worker
+    // checks this too, but a stale caller must not cost the thread its export.
+    const version = request.runtimeVersion ?? "v1";
+    const target = runtimeMoveTarget(this.deps.env);
+    if (target.missing || target.version !== version) {
+      return { status: "skipped", reason: `not_configured: ${target.missing ?? `the ${version} agent runtime is not configured`}` };
+    }
 
     if (request.dryRun) {
       const history = await this.exportHistory();
@@ -324,6 +350,7 @@ export class ChatThreadRuntimeMigration {
       leaseId,
       orgId: context.orgId,
       threadId: context.threadId,
+      runtimeVersion: version,
       startedAt: now,
       expiresAt: now + RUNTIME_MIGRATION_LEASE_MS,
       revision: this.deps.revision(),
@@ -370,13 +397,13 @@ export class ChatThreadRuntimeMigration {
       return await this.commit({ ...prepared, stats: converted.stats, archived, ...(archive === "too_large" ? { archiveNote: "archive too large; the move went on without it" } : {}) });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      const permanent = permanentRefusal(error);
+      const permanent = permanentRefusal(error) ?? (configurationRefusal(error) ? "not_configured" : null);
       // The runtime asked for a pause (429, 503): the thread waits at least that long, and so does a sweep.
       const asked = error instanceof RuntimeApiError ? error.retryAfterMs : null;
       this.fail(
         leaseId,
         permanent ? `${permanent}: ${message}` : message,
-        permanent ? PERMANENT_FAILURE_RETRY_MS : asked !== null ? Math.max(asked, migrationBackoffMs(1)) : undefined,
+        permanent === "not_configured" ? NOT_CONFIGURED_RETRY_MS : permanent ? PERMANENT_FAILURE_RETRY_MS : asked !== null ? Math.max(asked, migrationBackoffMs(1)) : undefined,
       );
       if (permanent) return { status: "skipped", reason: `${permanent}: ${message}` };
       // When the next attempt is due (the backoff just written), for a page that says so.
@@ -503,6 +530,7 @@ export class ChatThreadRuntimeMigration {
       agentId,
       orgId,
       threadId,
+      ...(record.runtimeVersion ? { runtimeVersion: record.runtimeVersion } : {}),
       previewTabs: tabs,
       previewActiveTabId: activeTabId,
       attempts: 0,
@@ -532,10 +560,14 @@ export class ChatThreadRuntimeMigration {
         ? {
           model: record.agentModel.model,
           keyScope: record.agentModel.keyScope,
-          configured: { thinkingLevel: record.agentModel.thinkingLevel, promptVersion: RUNTIME_PROMPT_VERSION },
+          configured: {
+            thinkingLevel: record.agentModel.thinkingLevel,
+            promptVersion: RUNTIME_PROMPT_VERSION,
+            ...(record.runtimeVersion === "v2" ? { agentKey: v2MoveAgentKey(record.threadId) } : {}),
+          },
         }
         : undefined;
-      outcome = await withTimeout(org.claimThreadRuntimeAgent(record.threadId, record.agentId, configuration));
+      outcome = await withTimeout(org.claimThreadRuntimeAgent(record.threadId, record.agentId, configuration, record.runtimeVersion ?? "v1"));
     } catch (error) {
       const row = await withTimeout(org.getThreadRuntime(record.threadId)).catch(() => undefined);
       if (!row) {
@@ -593,6 +625,7 @@ export class ChatThreadRuntimeMigration {
       error,
       orgId: record.orgId,
       threadId: record.threadId,
+      ...(record.runtimeVersion ? { runtimeVersion: record.runtimeVersion } : {}),
       ...(orphanAgentId ? { orphanAgentId } : {}),
       ...(orphanKey ? { orphanKey, orphanKeyAt: orphanKeyAt ?? Date.now() } : {}),
     };
@@ -612,6 +645,7 @@ export class ChatThreadRuntimeMigration {
       error: "an earlier attempt's agent is not deleted yet",
       orgId: record.orgId,
       threadId: record.threadId,
+      ...(record.runtimeVersion ? { runtimeVersion: record.runtimeVersion } : {}),
       ...(record.orphanAgentId ? { orphanAgentId: record.orphanAgentId } : {}),
       ...(record.orphanKey ? { orphanKey: record.orphanKey, orphanKeyAt: record.orphanKeyAt ?? Date.now() } : {}),
     });
@@ -627,7 +661,7 @@ export class ChatThreadRuntimeMigration {
    */
   private cleanUpFailed(record: Failed): void {
     if (!record.orgId || !record.threadId) return;
-    const identity = { orgId: record.orgId, threadId: record.threadId };
+    const identity: MoveIdentity = { orgId: record.orgId, threadId: record.threadId, ...(record.runtimeVersion ? { runtimeVersion: record.runtimeVersion } : {}) };
     const same = (current: RuntimeMigrationRecord | undefined): current is Failed =>
       current?.phase === "failed" && current.orphanAgentId === record.orphanAgentId && current.orphanKey === record.orphanKey;
     this.deps.waitUntil(this.deleteLeftovers(identity, record, () => same(this.read())).then((outcome) => {
@@ -661,7 +695,15 @@ export class ChatThreadRuntimeMigration {
     const agentId = leftovers.orphanAgentId ?? leftovers.agentId;
     if (agentId) candidates.push({ id: agentId, byKey: false });
     const tenant = this.deps.env.AGENT_RUNTIME_TENANT?.trim();
-    if (leftovers.orphanKey && tenant) {
+    if (leftovers.orphanKey && identity.runtimeVersion === "v2") {
+      // A v2 key resolves on the runtime (PUT by key is the create): the agent under it, if one was made.
+      const byKey = await this.resolveV2AgentId(leftovers.orphanKey);
+      if (byKey === "failed") return "failed";
+      if (byKey && byKey !== agentId) candidates.push({ id: byKey, byKey: true });
+      if (!byKey && candidates.length === 0) {
+        return Date.now() < (leftovers.orphanKeyAt ?? 0) + ORPHAN_KEY_SETTLE_MS ? "settling" : "done";
+      }
+    } else if (leftovers.orphanKey && tenant) {
       const byKey = await provisionedAgentId(tenant, leftovers.orphanKey);
       if (byKey !== agentId) candidates.push({ id: byKey, byKey: true });
     }
@@ -680,7 +722,7 @@ export class ChatThreadRuntimeMigration {
         continue;
       }
       if (!stillOwned()) return "failed";
-      const deleted = await this.deleteAgent(candidate.id);
+      const deleted = await this.deleteAgent(candidate.id, identity.runtimeVersion);
       if (deleted === "failed") outcome = "failed";
       else if (deleted === "absent" && candidate.byKey && outcome === "done"
         && Date.now() < (leftovers.orphanKeyAt ?? 0) + ORPHAN_KEY_SETTLE_MS) outcome = "settling";
@@ -688,9 +730,25 @@ export class ChatThreadRuntimeMigration {
     return outcome;
   }
 
-  private async deleteAgent(agentId: string): Promise<"deleted" | "absent" | "failed"> {
+  /** The v2 agent made under `key`, or null when none; "failed" when the runtime did not answer. */
+  private async resolveV2AgentId(key: string): Promise<string | null | "failed"> {
     try {
-      await runtimeApi(this.deps.env, "DELETE", `/v1/agents/${encodeURIComponent(agentId)}`, undefined, {}, timedFetch);
+      const state = await v2Json<{ id?: unknown }>(this.deps.env, v2AgentPath(key), { signal: AbortSignal.timeout(RUNTIME_MIGRATION_CALL_TIMEOUT_MS) });
+      return typeof state.id === "string" && state.id ? state.id : null;
+    } catch (error) {
+      if (error instanceof RuntimeApiError && (error.status === 404 || error.status === 410)) return null;
+      console.warn("[runtime-migration] could not look up the agent a cut-off v2 create may have made", error);
+      return "failed";
+    }
+  }
+
+  private async deleteAgent(agentId: string, runtimeVersion: RuntimeMoveVersion = "v1"): Promise<"deleted" | "absent" | "failed"> {
+    try {
+      if (runtimeVersion === "v2") {
+        await v2Json(this.deps.env, v2AgentPath(agentId), { method: "DELETE", signal: AbortSignal.timeout(RUNTIME_MIGRATION_CALL_TIMEOUT_MS) });
+      } else {
+        await runtimeApi(this.deps.env, "DELETE", `/v1/agents/${encodeURIComponent(agentId)}`, undefined, {}, timedFetch);
+      }
       return "deleted";
     } catch (error) {
       if (error instanceof RuntimeApiError && (error.status === 404 || error.status === 410)) return "absent";
@@ -707,6 +765,7 @@ export class ChatThreadRuntimeMigration {
    * deleted exactly, and no two attempts ever share an agent.
    */
   private async createAgent(leaseId: string, request: DoMigrationRequest, held: { messages: AgentMessage[] }): Promise<string | null> {
+    if ((request.runtimeVersion ?? "v1") === "v2") return await this.createV2Agent(leaseId, request, held);
     const { env } = this.deps;
     const { context } = request;
     // The history is serialized and encoded once, then only its bytes are kept.
@@ -756,6 +815,7 @@ export class ChatThreadRuntimeMigration {
    * newest first), renewing the lease as it goes.
    */
   private async archive(leaseId: string, agentId: string): Promise<"saved" | "too_large"> {
+    if (this.lease(leaseId)?.runtimeVersion === "v2") return await this.archiveToV2Repo(agentId, () => this.renew(leaseId));
     const { env } = this.deps;
     const encoder = new TextEncoder();
     // Render rows older than anything stored: the only copy of what a rewrite cut.
@@ -797,4 +857,138 @@ export class ChatThreadRuntimeMigration {
     if (!this.renew(leaseId)) throw new Error("the move's lease ran out");
     return "saved";
   }
+
+  /**
+   * The v2 agent, made under the thread's own key (what every later
+   * reconfigure PUTs to), then its history imported in one call. The key is
+   * recorded in the lease before the create, like a v1 attempt's: a create
+   * cut off is found by it and deleted before the next attempt makes one.
+   */
+  private async createV2Agent(leaseId: string, request: DoMigrationRequest, held: { messages: AgentMessage[] }): Promise<string | null> {
+    const { env } = this.deps;
+    const { context } = request;
+    const agentModel = request.agentModel;
+    if (!agentModel) throw new Error("the move has no model for its agent");
+    const key = v2MoveAgentKey(context.threadId);
+    if (!this.renew(leaseId, { pendingKey: key })) return null;
+    const subject = request.subject ?? context.userId ?? context.orgId;
+    const agentId = await createV2ThreadAgent(env, context, subject, agentModel.model, key, agentModel.keyScope, {
+      signal: AbortSignal.timeout(RUNTIME_MIGRATION_CALL_TIMEOUT_MS),
+    });
+    if (!this.renew(leaseId, { agentId })) return null;
+    if (held.messages.length > 0) {
+      const { messages } = toV2ImportMessages(held.messages);
+      held.messages = [];
+      let result: Awaited<ReturnType<typeof importV2History>>;
+      try {
+        result = await importV2History(env, agentId, messages, { signal: AbortSignal.timeout(RUNTIME_MIGRATION_CREATE_TIMEOUT_MS) });
+      } catch (error) {
+        // What v2's import validator refuses, it refuses every time.
+        if (error instanceof RuntimeApiError && error.status === 400) throw new RuntimeApiError(error.message, 400, "INVALID_HISTORY", error.retryAfterMs);
+        throw error;
+      }
+      if (result.alreadyImported && result.messageCount !== messages.length) {
+        throw new RuntimeApiError(`camelRun v2 agent ${agentId} already holds a different history (${result.messageCount} messages)`, 409, "history_mismatch");
+      }
+    }
+    return this.renew(leaseId) ? agentId : null;
+  }
+
+  /**
+   * The whole original into the v2 agent's repo, in parts of at most
+   * V2_ARCHIVE_PART_BYTES (a repo write each; a repo file cannot be appended
+   * to), original-transcript.0001.jsonl and so on under V2_ARCHIVE_DIR, with
+   * original-transcript.jsonl (the file the import note names) an index of
+   * them. Over V2_ARCHIVE_MAX_PARTS the move goes on without the rest, and
+   * the index says so. `renew` is asked before each write (the lease, where there is one).
+   */
+  private async archiveToV2Repo(agentId: string, renew: () => boolean): Promise<"saved" | "too_large"> {
+    const { env } = this.deps;
+    const pages = this.deps.renderArchivePages(this.deps.firstStoredAtMs() ?? Date.now() + 60_000);
+    const lines = (function* (payloads: Iterable<string[]>): Generator<string> {
+      for (const batch of payloads) yield `${batch.join("\n")}\n`;
+      for (const page of pages) {
+        if (page.length) yield `${page.map((message) => JSON.stringify({ archivedRenderMessage: message })).join("\n")}\n`;
+      }
+    })(this.deps.payloadBatches());
+    const repo = await v2Json<{ repoId: string; branch: string }>(env, `${v2AgentPath(agentId)}/repo`, { method: "PUT", signal: AbortSignal.timeout(RUNTIME_MIGRATION_CALL_TIMEOUT_MS) });
+    const write = async (path: string, bytes: Uint8Array, message: string) => {
+      if (!renew()) throw new Error("the move's lease ran out");
+      await v2Json(env, `/repos/${encodeURIComponent(repo.repoId)}/write`, {
+        method: "POST",
+        body: { ref: repo.branch, puts: [{ path, base64: Buffer.from(bytes).toString("base64") }], message },
+        signal: AbortSignal.timeout(RUNTIME_MIGRATION_ARCHIVE_TIMEOUT_MS),
+      });
+    };
+    const partPath = (index: number) => `${V2_ARCHIVE_DIR}/${ARCHIVE_FILE_NAME.replace(/\.jsonl$/, "")}.${String(index).padStart(4, "0")}.jsonl`;
+    const encoder = new TextEncoder();
+    let chunks: Uint8Array[] = [];
+    let bytes = 0;
+    let parts = 0;
+    let truncated = false;
+    const flush = async () => {
+      if (!chunks.length) return;
+      parts += 1;
+      const joined = new Uint8Array(bytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        joined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      chunks = [];
+      bytes = 0;
+      await write(partPath(parts), joined, `Chiridion migration archive, part ${parts}`);
+    };
+    for (const line of lines) {
+      const encoded = encoder.encode(line);
+      if (bytes > 0 && bytes + encoded.byteLength > V2_ARCHIVE_PART_BYTES) {
+        await flush();
+        if (parts >= V2_ARCHIVE_MAX_PARTS) {
+          truncated = true;
+          break;
+        }
+      }
+      chunks.push(encoded);
+      bytes += encoded.byteLength;
+    }
+    if (!truncated) await flush();
+    const note = truncated
+      ? `The original transcript was too large to save here whole; its first ${parts} parts (${partPath(1)} to ${partPath(parts)}) are, and the rest stays in camelAI's previous chat engine's storage.`
+      : parts === 0
+        ? "The original transcript was empty."
+        : `The original transcript is in ${parts} part${parts === 1 ? "" : "s"}: ${partPath(1)}${parts > 1 ? ` to ${partPath(parts)}` : ""}.`;
+    await write(`${V2_ARCHIVE_DIR}/${ARCHIVE_FILE_NAME}`, encoder.encode(`${JSON.stringify({ note })}\n`), "Chiridion migration archive index");
+    return truncated ? "too_large" : "saved";
+  }
+
+  /**
+   * Seed a v2 agent made for this thread elsewhere (a v1 thread promoted to
+   * v2: thread-runtime.ts) with the history the DO holds, as a move would
+   * import it, and archive the original when the import is not all of it.
+   * No lease: nothing runs here, and the import refuses to double a history
+   * (`already`). "empty": the DO holds no transcript for the thread.
+   */
+  async seedHistory(agentId: string): Promise<DoHistorySeedResult> {
+    const history = await this.exportHistory();
+    const converted = convertTranscript(history.messages);
+    history.messages = [];
+    if (converted.tooLarge) return { status: "too_large" };
+    if (converted.messages.length === 0) return { status: "empty" };
+    const archived = history.archived || converted.lossy;
+    const { messages } = toV2ImportMessages(withImportNote(converted.messages, archived));
+    converted.messages = [];
+    const result = await importV2History(this.deps.env, agentId, messages, { signal: AbortSignal.timeout(RUNTIME_MIGRATION_CREATE_TIMEOUT_MS) });
+    if (result.alreadyImported) return { status: "already", messageCount: result.messageCount };
+    if (archived) {
+      await this.archiveToV2Repo(agentId, () => true).catch((error: unknown) => {
+        console.warn("[runtime-migration] the seeded thread's original transcript was not archived", error);
+      });
+    }
+    return { status: "seeded", imported: result.imported, messageCount: result.messageCount, archived };
+  }
+}
+
+/** The v2 key a moved thread's agent is made under: the thread's own, as a new thread's agent is. */
+export function v2MoveAgentKey(threadId: string): string {
+  return `chiridion-thread-${threadId}`;
 }

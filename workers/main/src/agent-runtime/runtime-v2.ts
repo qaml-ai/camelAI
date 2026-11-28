@@ -163,6 +163,7 @@ export async function createV2ThreadAgent(
   model: string,
   key = `chiridion-thread-${context.threadId}`,
   keyScope?: string | null,
+  options: { signal?: AbortSignal } = {},
 ) {
   if (!env.WORKER_BASE_URL || !env.AGENT_RUNTIME_V2_TENANT || !env.AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET) {
     throw new RuntimeApiError("Chiridion's v2 tenant and callback URLs are required", 503, "v2_not_configured");
@@ -171,6 +172,7 @@ export async function createV2ThreadAgent(
   const wireKeyScope = v2WireKeyScope(keyScope);
   const agent = await v2Json<{ id: string }>(env, v2AgentPath(key), {
     method: "PUT",
+    signal: options.signal,
     body: {
       model,
       ...(wireKeyScope ? { keyScope: wireKeyScope } : keyScope === null ? { keyScope: null } : {}),

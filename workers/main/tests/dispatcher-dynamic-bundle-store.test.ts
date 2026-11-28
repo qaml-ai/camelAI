@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   clearBundleStoreCachesForTest,
+  DynamicEnvOverlayError,
   DYNAMIC_LOGS_TAIL_KV_PREFIX,
   isDynamicLogsTailEnabled,
   loadDynamicBundleRecord,
@@ -242,6 +243,81 @@ describe("dispatcher migrated secrets overlay", () => {
   });
 });
 
+describe("dispatcher env overlay read failures", () => {
+  const ENV_TTL_MS = 60_000;
+  beforeEach(clearBundleStoreCachesForTest);
+  afterEach(() => vi.restoreAllMocks());
+
+  function orgEnv(getAppEnvVarsForDeploy: (name: string) => Promise<ManagedAppEnvVar[]>) {
+    const writeDataPoint = vi.fn();
+    const env: BundleStoreEnv = {
+      ORG: { idFromName: (id: string) => id, get: () => ({ getAppEnvVarsForDeploy }) } as unknown as BundleStoreEnv["ORG"],
+      ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    };
+    return { env, writeDataPoint };
+  }
+
+  it("fails a cold managed env read and never rotates the facet on an empty overlay", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const getAppEnvVarsForDeploy = vi.fn(async () => [{ key: "APP_SETTING", value: "configured", isSecret: false }]);
+    getAppEnvVarsForDeploy.mockRejectedValueOnce(new Error("OrgDO unavailable"));
+    const { env, writeDataPoint } = orgEnv(getAppEnvVarsForDeploy);
+    const record = makeRecord([]);
+
+    await expect(loadDynamicEnvOverlay(env, record, 3)).rejects.toThrow(/managed_env overlay for demo--acme85/);
+    expect(writeDataPoint.mock.calls[0]![0].blobs.slice(2, 4)).toEqual(["managed_env", "failed"]);
+
+    const recovered = await loadDynamicEnvOverlay(env, record, 3);
+    expect(recovered.vars).toEqual([{ key: "APP_SETTING", value: "configured", isSecret: false }]);
+  });
+
+  it("serves the last-good managed env past its TTL when OrgDO fails and keeps the env hash", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const epoch = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+    const getAppEnvVarsForDeploy = vi.fn(async () => [{ key: "APP_SETTING", value: "configured", isSecret: false }]);
+    const { env, writeDataPoint } = orgEnv(getAppEnvVarsForDeploy);
+    const record = makeRecord([]);
+
+    const original = await loadDynamicEnvOverlay(env, record, 3);
+    clock.mockReturnValue(epoch + ENV_TTL_MS);
+    getAppEnvVarsForDeploy.mockRejectedValueOnce(new Error("OrgDO unavailable"));
+    const stale = await loadDynamicEnvOverlay(env, record, 3);
+    expect(stale).toEqual(original);
+    expect(stale.envHash).not.toBe("0");
+    expect(writeDataPoint.mock.calls[0]![0].blobs.slice(2, 4)).toEqual(["managed_env", "stale_served"]);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails a cold migrated-secrets read and serves the last-good secrets past their TTL", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const epoch = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+    const masterSecret = "test-migration-key";
+    const envelope = await encryptSecretsPayload(masterSecret, { APP_SECRET: "migrated" });
+    const get = vi.fn(async () => ({ json: async () => envelope }));
+    const writeDataPoint = vi.fn();
+    const env = {
+      MIGRATION_HMAC_SECRET: masterSecret,
+      R2_BUCKET: { get } as unknown as R2Bucket,
+      ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    };
+    const record = makeRecord([redacted("APP_SECRET")]);
+
+    get.mockRejectedValueOnce(new Error("R2 unavailable"));
+    await expect(loadDynamicEnvOverlay(env, record)).rejects.toThrow(/migrated_secrets overlay/);
+    expect(writeDataPoint.mock.calls[0]![0].blobs.slice(2, 4)).toEqual(["migrated_secrets", "failed"]);
+
+    const original = await loadDynamicEnvOverlay(env, record);
+    expect(original.vars).toEqual([secret("APP_SECRET", "migrated")]);
+    clock.mockReturnValue(epoch + CACHE_TTL_MS);
+    get.mockRejectedValueOnce(new Error("R2 unavailable"));
+    const stale = await loadDynamicEnvOverlay(env, record);
+    expect(stale).toEqual(original);
+    expect(writeDataPoint.mock.calls[1]![0].blobs.slice(2, 4)).toEqual(["migrated_secrets", "stale_served"]);
+  });
+});
+
 describe("dispatcher legacy integration env overlay", () => {
   beforeEach(clearBundleStoreCachesForTest);
   afterEach(() => vi.restoreAllMocks());
@@ -423,23 +499,58 @@ describe("dispatcher legacy integration env overlay", () => {
     expect(populated.envHash).not.toEqual(empty.envHash);
   });
 
-  it("logs broker failures, leaves bundle fallbacks usable, and retries on the next request", async () => {
+  it("fails a cold broker read instead of booting the app without its integration secrets", async () => {
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     const record = makeRecord([redacted(KEY)]);
     const resolveLegacyIntegrationEnvVars = vi.fn(async () => [secret(KEY, "restored-secret")]);
     resolveLegacyIntegrationEnvVars.mockRejectedValueOnce(new Error("broker unavailable"));
-    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars } };
+    const writeDataPoint = vi.fn();
+    const env = {
+      MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars },
+      ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    };
 
-    const withoutBinding = await loadDynamicEnvOverlay({}, record);
-    const rpcFailure = await loadDynamicEnvOverlay(env, record);
-    expect(withoutBinding).toEqual({ vars: [], envHash: "0" });
-    expect(rpcFailure).toEqual(withoutBinding);
-    expect(captureWorkerConfig(record, rpcFailure).code.env).toHaveProperty(KEY, "");
+    // A missing binding is a configuration state, not a read failure.
+    await expect(loadDynamicEnvOverlay({}, record)).resolves.toEqual({ vars: [], envHash: "0" });
+    await expect(loadDynamicEnvOverlay(env, record)).rejects.toThrow(DynamicEnvOverlayError);
     expect(errorLog).toHaveBeenCalledTimes(2);
+    expect(writeDataPoint).toHaveBeenCalledTimes(1);
+    // ERROR_ANALYTICS blobs: event, component, operation, status, errorName, ...
+    expect(writeDataPoint.mock.calls[0]![0].blobs.slice(0, 4)).toEqual([
+      "dynamic_env_overlay_read_failed", "dispatcher_bundle_store", "legacy_integration_env", "failed",
+    ]);
 
     const recovered = await loadDynamicEnvOverlay(env, record);
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledTimes(2);
     expect(recovered.vars).toEqual([secret(KEY, "restored-secret")]);
+  });
+
+  it("serves the last-good integration tokens past their TTL when the broker fails, without rotating the isolate", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const epoch = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+    const record = makeRecord([redacted(KEY)]);
+    const resolveLegacyIntegrationEnvVars = vi.fn(async () => [secret(KEY, "restored-secret")]);
+    const writeDataPoint = vi.fn();
+    const env = {
+      MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars },
+      ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    };
+
+    const original = await loadDynamicEnvOverlay(env, record);
+    clock.mockReturnValue(epoch + CACHE_TTL_MS);
+    resolveLegacyIntegrationEnvVars.mockRejectedValueOnce(new Error("broker unavailable"));
+    const stale = await loadDynamicEnvOverlay(env, record);
+    expect(stale).toEqual(original);
+    expect(captureWorkerConfig(record, stale).isolateId).toBe(captureWorkerConfig(record, original).isolateId);
+    expect(writeDataPoint.mock.calls[0]![0].blobs[3]).toBe("stale_served");
+
+    // The failure did not refresh the cache: the next request retries the broker.
+    resolveLegacyIntegrationEnvVars.mockResolvedValueOnce([secret(KEY, "rotated-secret")]);
+    const refreshed = await loadDynamicEnvOverlay(env, record);
+    expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledTimes(3);
+    expect(refreshed.vars).toEqual([secret(KEY, "rotated-secret")]);
+    expect(refreshed.envHash).not.toBe(original.envHash);
   });
 
   it("changes both HTTP and DO isolate IDs when quotaTier changes with an unchanged bundle", () => {

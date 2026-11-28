@@ -118,6 +118,8 @@ interface Env {
   USER_APP_LOADER?: WorkerLoader;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_USAGE_AE?: AnalyticsEngineDataset;
+  // Structured errors from the Dynamic Workers runtime (env overlay reads, secrets).
+  ERROR_ANALYTICS?: AnalyticsEngineDataset;
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
   SELFHOST_WORKER_LOADER?: WorkerLoader;
   SELFHOST_APP_RUNNER?: DurableObjectNamespace<SelfhostAppRunner>;

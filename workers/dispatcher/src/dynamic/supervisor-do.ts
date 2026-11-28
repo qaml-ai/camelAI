@@ -81,6 +81,7 @@ export interface SupervisorEnv {
   ORG?: DurableObjectNamespace<OrgDO>;
   USER_APP_LOADER?: WorkerLoader;
   APP_USAGE_AE?: AnalyticsEngineDataset;
+  ERROR_ANALYTICS?: AnalyticsEngineDataset;
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
   MAIN_APP_URL?: string;
   MIGRATION_HMAC_SECRET?: string;

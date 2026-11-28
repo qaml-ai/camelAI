@@ -12,6 +12,7 @@ import {
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
 } from '../../../main/src/dynamic-worker-registry';
+import { recordErrorEvent, type ObservabilityEnv } from '../../../main/src/observability';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import {
@@ -45,7 +46,7 @@ export interface DynamicRuntimeExports {
   UserLogsTail?: (options: { props: Record<string, unknown> }) => unknown;
 }
 
-export interface BundleStoreEnv {
+export interface BundleStoreEnv extends ObservabilityEnv {
   APP_KV?: KVNamespace;
   R2_BUCKET?: R2Bucket;
   ORG?: DurableObjectNamespace<OrgDO>;
@@ -86,6 +87,56 @@ function setMetadataCacheEntry<T>(cache: Map<string, T>, key: string, entry: T):
   }
 }
 
+/**
+ * A live env overlay (managed env vars, migrated secrets, legacy integration
+ * tokens) could not be read and no last-good value was available to serve.
+ *
+ * The overlays are part of the isolate's identity: serving an empty overlay in
+ * their place would boot the app without its secrets AND rotate the live facet
+ * (its env hash changes), so a read failure must surface as an error instead.
+ */
+export class DynamicEnvOverlayError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'DynamicEnvOverlayError';
+  }
+}
+
+type OverlayOperation = 'managed_env' | 'migrated_secrets' | 'legacy_integration_env';
+
+/**
+ * Recover from a failed overlay read: serve the last-good cached entry past its
+ * TTL when there is one, otherwise fail the load. Never returns an empty overlay.
+ */
+function recoverOverlayRead<T>(
+  env: BundleStoreEnv,
+  context: { operation: OverlayOperation; dispatchScriptName: string; orgId: string },
+  error: unknown,
+  stale: T | undefined,
+): T {
+  const { operation, dispatchScriptName, orgId } = context;
+  const status = stale === undefined ? 'failed' : 'stale_served';
+  console.error(`[bundle-store] ${operation} overlay read failed`, {
+    dispatchScriptName,
+    status,
+    error: error instanceof Error ? error.message : String(error),
+  });
+  recordErrorEvent(env, {
+    event: 'dynamic_env_overlay_read_failed',
+    component: 'dispatcher_bundle_store',
+    operation,
+    status,
+    orgId,
+    path: dispatchScriptName,
+    error,
+  });
+  if (stale !== undefined) return stale;
+  throw new DynamicEnvOverlayError(
+    `Failed to load ${operation} overlay for ${dispatchScriptName}: ${error instanceof Error ? error.message : String(error)}`,
+    { cause: error },
+  );
+}
+
 function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
   return (
     binding.type === 'secret_text' &&
@@ -96,7 +147,7 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
-  record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'bindings'>,
+  record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
 ): Promise<ManagedAppEnvVar[]> {
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
@@ -111,9 +162,11 @@ export async function loadMigratedSecretsOverlay(
     return cached.vars;
   }
 
+  const context = { operation: 'migrated_secrets', dispatchScriptName: record.dispatchScriptName, orgId: record.orgId } as const;
   try {
     const obj = await env.R2_BUCKET.get(dynamicSecretsR2Key(record.dispatchScriptName));
     if (!obj) {
+      // A genuine absence (R2 errors throw): nothing was exported for this app.
       setMetadataCacheEntry(migratedSecretsCache, record.dispatchScriptName, {
         expiresAt: now + 30_000,
         vars: [],
@@ -132,8 +185,8 @@ export async function loadMigratedSecretsOverlay(
       vars,
     });
     return vars;
-  } catch {
-    return [];
+  } catch (error) {
+    return recoverOverlayRead(env, context, error, cached?.vars);
   }
 }
 
@@ -275,6 +328,7 @@ export async function loadManagedEnvOverlay(
   orgId: string,
   scriptName: string,
   envVersion = 0,
+  dispatchScriptName = scriptName,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   if (!env.ORG) return { vars: [], envHash: '0' };
   const cacheKey = `${orgId}:${scriptName}:${envVersion}`;
@@ -295,8 +349,9 @@ export async function loadManagedEnvOverlay(
     const envHash = await computeEnvHash(vars);
     setMetadataCacheEntry(envVarCache, cacheKey, { expiresAt: now + ENV_CACHE_TTL_MS, vars, envHash });
     return { vars, envHash };
-  } catch {
-    return { vars: [], envHash: '0' };
+  } catch (error) {
+    const stale = cached ? { vars: cached.vars, envHash: cached.envHash } : undefined;
+    return recoverOverlayRead(env, { operation: 'managed_env', dispatchScriptName, orgId }, error, stale);
   }
 }
 
@@ -344,9 +399,9 @@ async function loadLegacyIntegrationEnvOverlay(
       envHash,
     });
     return { vars, envHash };
-  } catch {
-    console.error('Failed to hydrate legacy integration env vars via MAIN_APP_BROKER', dispatchScriptName);
-    return { vars: [], envHash: '0' };
+  } catch (error) {
+    const stale = cached ? { vars: cached.vars, envHash: cached.envHash } : undefined;
+    return recoverOverlayRead(env, { operation: 'legacy_integration_env', dispatchScriptName, orgId }, error, stale);
   }
 }
 
@@ -356,7 +411,7 @@ export async function loadDynamicEnvOverlay(
   envVersion = 0,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
-    loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion),
+    loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName),
     loadMigratedSecretsOverlay(env, record),
   ]);
   const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars);

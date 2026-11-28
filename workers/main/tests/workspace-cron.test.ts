@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
 import type { OrgDO } from '../src/auth';
 import { CodeModeDeterministicAutomations } from '../src/code-mode-deterministic-automations';
-import type { AutomationRunCursor, WorkspaceCronDO } from '../src/workspace-cron';
+import { scheduledPromptRunId, type AutomationRunCursor, type WorkspaceCronDO } from '../src/workspace-cron';
 import { createOrg, createUser, listUserWorkspaces, type TestEnv } from './test-helpers';
 
 interface TestEnvWithCron extends TestEnv {
@@ -1142,5 +1142,39 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     expect(after.last_run_error).toBe('billing_limits_unavailable');
     expect(after.run_count).toBe(1);
     expect(await armedAlarm(cronStub)).toBeGreaterThan(nextRun);
+  });
+  it('advances the schedule before dispatching, under a run id fixed by the slot', async () => {
+    const { userId } = await createUser(testEnv, testEmail(), 'password123', 'Cron Owner');
+    const { org } = await createOrg(testEnv, 'Cron Org', userId);
+    const workspaceId = (await listUserWorkspaces(testEnv, userId, org.id))[0]!.id;
+    const cronStub = testEnv.WORKSPACE_CRON.get(testEnv.WORKSPACE_CRON.idFromName(workspaceId)) as DurableObjectStub<WorkspaceCronDO>;
+    const created = await cronStub.createScheduledPrompt({ workspaceId, name: 'Hourly', prompt: 'Go.', cronExpression: '0 * * * *', createdBy: userId });
+    const nextRun = created.next_run_at!;
+
+    // What the row looks like at the moment of dispatch.
+    let seen: Record<string, unknown> | null = null;
+    await runInDurableObject(cronStub, async (instance: unknown) => {
+      const cron = instance as { ctx: DurableObjectState; dispatchPrompt: unknown };
+      cron.dispatchPrompt = async (prompt: { id: string }, _workspace: unknown, scheduledFor: number, trigger: string, runId: string) => {
+        const row = cron.ctx.storage.sql.exec('SELECT next_run_at, last_run_status, run_count FROM scheduled_prompts WHERE id = ?', prompt.id).one();
+        seen = { ...row, scheduledFor, trigger, runId };
+        return { status: 'success', threadId: 'thread-dispatched', accepted: true };
+      };
+    });
+    useFixedTime(new Date(nextRun).toISOString());
+    await cronStub.runDueAutomationsForTest(workspaceId);
+
+    const slotRunId = await scheduledPromptRunId(created.id, nextRun);
+    expect(seen).toMatchObject({ scheduledFor: nextRun, trigger: 'schedule', last_run_status: 'started', run_count: 1, runId: slotRunId });
+    expect(seen!.next_run_at).toBeGreaterThan(nextRun);
+    const after = (await cronStub.listScheduledPrompts(workspaceId))[0]!;
+    expect(after.last_run_status).toBe('success');
+    expect(after.thread_id).toBe('thread-dispatched');
+    expect(after.run_count).toBe(1);
+    expect(after.next_run_at).toBe(seen!.next_run_at);
+
+    expect(slotRunId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(await scheduledPromptRunId(created.id, nextRun)).toBe(slotRunId);
+    expect(await scheduledPromptRunId(created.id, nextRun + 3_600_000)).not.toBe(slotRunId);
   });
 });

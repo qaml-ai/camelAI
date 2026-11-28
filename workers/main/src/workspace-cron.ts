@@ -237,7 +237,8 @@ export interface WorkspaceScheduledPrompt {
   updated_at: number;
   next_run_at: number | null;
   last_run_at: number | null;
-  last_run_status: RunStatus | null;
+  /** `started` while this run is being dispatched (the schedule has already advanced). */
+  last_run_status: RunStatus | "started" | null;
   last_run_error: string | null;
   run_count: number;
 }
@@ -354,6 +355,20 @@ export interface WorkspaceCronEnv {
   SELFHOST_AI_API?: string;
   SELFHOST_AI_AWS_REGION?: string;
   WORKER_BASE_URL?: string;
+}
+
+/**
+ * One run id per (prompt, slot). The runtime dedupes a turn on it
+ * (scheduled-turns.ts passes it as the clientMessageId / idempotency key), so
+ * a slot dispatched twice (an alarm retried after a crash, an overlapping
+ * wake) starts one turn, not two. UUID-shaped, like every other run id.
+ */
+export async function scheduledPromptRunId(promptId: string, scheduledForMs: number): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`scheduled_prompt:${promptId}:${scheduledForMs}`)),
+  );
+  const hex = Array.from(digest.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
@@ -2545,7 +2560,7 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
       const prompt = this.toPrompt(row);
       const runStartedAt = Date.now();
       const scheduledFor = prompt.next_run_at ?? runStartedAt;
-      const runId = crypto.randomUUID();
+      const runId = await scheduledPromptRunId(prompt.id, scheduledFor);
       try {
         await this.runDueScheduledPrompt(prompt, workspace, limits, { runId, runStartedAt, scheduledFor });
       } catch (error) {
@@ -2624,6 +2639,26 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
       return;
     }
 
+    // Advance first: the schedule moves to its next slot, and the row shows
+    // this run as started, before anything that can fail or take long. The
+    // slot can then never be dispatched twice: a re-run of this alarm (a
+    // retry after a crash, an overlapping wake) finds the row not due. The
+    // deterministic automations below have always worked this way.
+    const nextRunAt = getNextCronRunAt(prompt.cron_expression, runStartedAt);
+    const enabledAfterRun = Boolean(nextRunAt);
+    this.sql.exec(
+      `UPDATE scheduled_prompts
+       SET updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = 'started', last_run_error = ?, run_count = run_count + 1
+       WHERE id = ?`,
+      Date.now(),
+      enabledAfterRun ? 1 : 0,
+      nextRunAt,
+      runStartedAt,
+      runId,
+      !enabledAfterRun ? "No future run found" : null,
+      prompt.id,
+    );
+
     const dispatch = await this.dispatchPrompt(
       prompt,
       workspace,
@@ -2640,22 +2675,17 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
         message: dispatch.error ?? null,
       });
     }
-    const nextRunAt = getNextCronRunAt(prompt.cron_expression, runStartedAt);
-    const enabledAfterRun = Boolean(nextRunAt);
-
+    // Settle this run only: a manual run that interleaved owns the row now.
     this.sql.exec(
       `UPDATE scheduled_prompts
-       SET thread_id = ?, updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = ?, last_run_error = ?, run_count = run_count + 1
-       WHERE id = ?`,
+       SET thread_id = ?, updated_at = ?, last_run_status = ?, last_run_error = ?
+       WHERE id = ? AND last_run_id = ?`,
       dispatch.threadId,
       Date.now(),
-      enabledAfterRun ? 1 : 0,
-      nextRunAt,
-      runStartedAt,
-      runId,
       dispatch.status,
       dispatch.error ?? (!enabledAfterRun ? "No future run found" : null),
       prompt.id,
+      runId,
     );
   }
 
@@ -2690,6 +2720,18 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
         message,
       });
     }
+    // The row normally advanced (and took this run id) before the throw; then
+    // only its outcome is missing. A throw before the advance advances it here.
+    const settled = this.sql.exec(
+      `UPDATE scheduled_prompts
+       SET updated_at = ?, last_run_status = 'error', last_run_error = ?
+       WHERE id = ? AND last_run_id = ?`,
+      Date.now(),
+      message,
+      prompt.id,
+      run.runId,
+    );
+    if (settled.rowsWritten > 0) return;
     const nextRunAt = getNextCronRunAt(prompt.cron_expression, run.runStartedAt);
     this.sql.exec(
       `UPDATE scheduled_prompts

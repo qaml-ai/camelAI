@@ -53,9 +53,9 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
       throw error;
     }
     if (raw instanceof ReadableStream) {
-      // Same hazard as in DynamicServiceBroker.invoke: a stream received over
-      // RPC and returned over RPC again leaves this invocation with no tracked
-      // work, so pump it locally for as long as it flows.
+      // MAIN_APP_BROKER returns this stream over RPC. Forwarding it over RPC
+      // again leaves this invocation with no tracked work, so keep a local
+      // pump running for as long as it flows.
       return forwardRpcStream(this.ctx, raw);
     }
     return materializeRpcResult(raw);

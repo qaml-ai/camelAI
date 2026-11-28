@@ -5,10 +5,9 @@ import {
   withWarehouseParams,
 } from '../src/warehouse-service.js';
 
-// WarehouseService is now a source-compat shim delegating runCode/listConnections
-// to AnalysisService (see warehouse-service.ts); the session machinery it used to
-// own lives in analysis-service.ts and is covered by analysis-service.test.ts.
-// Only the pure helpers remain here.
+// WarehouseService is a source-compat shim sharing the in-process analysis
+// implementation. Its app-container and catalog gates are covered alongside
+// AnalysisAppService in analysis-service.test.ts; pure compatibility helpers live here.
 
 describe('withWarehouseParams', () => {
   it('returns code unchanged when there are no params', () => {

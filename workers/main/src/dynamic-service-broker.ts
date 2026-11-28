@@ -22,7 +22,14 @@ import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { needsIntegrationTokenRefresh } from './integration-token-refresh.js';
 import { buildIntegrationEnvVars, getIntegrationEnvVarPrefix } from './legacy-integration-env.js';
 import { recordErrorEvent, recordObservabilityEvent } from './observability.js';
-import { disposeRpcResource, forwardRpcStream, materializeRpcResult } from './rpc-result.js';
+import { materializeRpcResult } from './rpc-result.js';
+import { executeVirtualAiRun, type AIVirtualBindingProps } from './ai-virtual-binding.js';
+import { createCamelAiService } from './camelai-service.js';
+import { createConnectionsService } from './connections-service.js';
+import { createDataProxyService } from './data-proxy-service.js';
+import { createAnalysisAppService } from './analysis-service.js';
+import { createWarehouseService } from './warehouse-service.js';
+import type { VirtualServiceScope } from './virtual-service-scope.js';
 import type { Env } from './types.js';
 
 export type BrokeredVirtualServiceName =
@@ -127,22 +134,117 @@ function tenantScope(props: Record<string, unknown>): {
   return { orgId: pick('orgId'), workspaceId: pick('workspaceId'), userId: pick('userId') };
 }
 
-type ExportFactoryMap = Record<
-  string,
-  ((options: { props: Record<string, unknown> }) => Record<string, (...args: unknown[]) => Promise<unknown>>) | undefined
->;
+type BrokerScope = VirtualServiceScope<Env, Record<string, unknown>>;
+type InProcessDispatch = (
+  scope: BrokerScope,
+  serviceName: BrokeredVirtualServiceName,
+  method: string,
+  args: unknown[],
+) => Promise<unknown>;
 
-function isLiveRpcCapability(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  if (
-    value instanceof ReadableStream ||
-    value instanceof WritableStream ||
-    value instanceof Request ||
-    value instanceof Response
-  ) {
-    return true;
+/** No WorkerEntrypoint instances or loopback RPC stubs are created here. */
+const dispatchInProcess: InProcessDispatch = async (scope, serviceName, method, args) => {
+  // Tenant props are supplied by the trusted dispatcher, as for legacy bindings.
+  const serviceScope = { ...scope, props: scope.props as AIVirtualBindingProps };
+  const service = (() => {
+    switch (serviceName) {
+      case 'AIVirtualBinding':
+        return { run: (model: string, input: unknown, options?: unknown) =>
+          executeVirtualAiRun(serviceScope, model, input, options) };
+      case 'CamelAiService': return createCamelAiService(serviceScope);
+      case 'ConnectionsService': return createConnectionsService(serviceScope);
+      case 'DataProxyService': return createDataProxyService(serviceScope);
+      case 'AnalysisAppService': return createAnalysisAppService(serviceScope);
+      case 'WarehouseService': return createWarehouseService(serviceScope);
+    }
+  })();
+  const invoke = Reflect.get(service, method);
+  if (typeof invoke !== 'function') {
+    throw new Error(`Method ${method} not found on ${serviceName}`);
   }
-  return typeof (value as Partial<Disposable>)[Symbol.dispose] === 'function';
+  return Reflect.apply(invoke, service, args);
+};
+
+/**
+ * Shared invocation boundary. Tests may explicitly supply a dispatcher to exercise
+ * deadlines and stream failures; the RPC entrypoint always uses dispatchInProcess.
+ */
+export async function invokeBrokeredVirtualService(
+  scope: BrokerScope,
+  serviceName: BrokeredVirtualServiceName,
+  method: string,
+  args: unknown[],
+  dispatch: InProcessDispatch = dispatchInProcess,
+): Promise<unknown> {
+  if (!ALLOWED_BROKERED_SERVICES.has(serviceName)) {
+    throw new Error(`Unsupported brokered virtual service: ${String(serviceName)}`);
+  }
+  const allowedMethods = ALLOWED_METHODS_BY_SERVICE[serviceName];
+  if (!allowedMethods.has(method)) {
+    throw new Error(`Unsupported method ${String(method)} on ${serviceName}`);
+  }
+  const tenant = tenantScope(scope.props);
+  const operation = `${serviceName}.${method}`;
+  const timeoutMs = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS[serviceName];
+  const startedAt = Date.now();
+  try {
+    const raw = await withTimeout(
+      dispatch(scope, serviceName, method, args),
+      timeoutMs,
+      () => new DynamicServiceBrokerTimeoutError(serviceName, method, timeoutMs),
+    );
+    if (raw instanceof ReadableStream) {
+      // AI returns a local fetch stream (with usage tracked by scope.waitUntil).
+      // No RPC forwarding is needed here. Keep a standard local TransformStream
+      // solely for completion telemetry: unlike the native IdentityTransformStream
+      // forwarding helper, it propagates cancellation even while the source is idle.
+      const { readable, writable } = new TransformStream();
+      const onSettled = (error: unknown | null) => {
+        recordObservabilityEvent(scope.env, {
+          event: 'dynamic_service_broker_stream_closed',
+          severity: error ? 'warn' : 'info',
+          component: 'dynamic_service_broker',
+          operation,
+          status: error ? 'error' : 'ok',
+          ...tenant,
+          durationMs: Date.now() - startedAt,
+          errorName: error instanceof Error ? error.name : error ? 'Error' : null,
+          errorMessage: error instanceof Error ? error.message : error ? String(error) : null,
+        });
+      };
+      scope.waitUntil(raw.pipeTo(writable).then(
+        () => onSettled(null),
+        (error: unknown) => onSettled(error ?? new Error('stream pump failed')),
+      ));
+      return readable;
+    }
+    // A service may return a DTO obtained from a Durable Object RPC subcall.
+    return materializeRpcResult(raw);
+  } catch (error) {
+    const durationMs = Date.now() - startedAt;
+    const status = error instanceof DynamicServiceBrokerTimeoutError ? 'timeout' : 'exception';
+    // Args and results are never logged: they carry prompts, rows and credentials.
+    console.error('[DynamicServiceBroker] invoke failed', {
+      serviceName,
+      method,
+      status,
+      durationMs,
+      orgId: tenant.orgId,
+      workspaceId: tenant.workspaceId,
+      errorName: error instanceof Error ? error.name : typeof error,
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
+    recordErrorEvent(scope.env, {
+      event: 'dynamic_service_broker_invoke_failed',
+      component: 'dynamic_service_broker',
+      operation,
+      status,
+      ...tenant,
+      durationMs,
+      error,
+    });
+    throw error;
+  }
 }
 
 export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
@@ -225,95 +327,11 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     method: string,
     args: unknown[],
   ): Promise<unknown> {
-    if (!ALLOWED_BROKERED_SERVICES.has(serviceName)) {
-      throw new Error(`Unsupported brokered virtual service: ${String(serviceName)}`);
-    }
-    const allowedMethods = ALLOWED_METHODS_BY_SERVICE[serviceName];
-    if (!allowedMethods.has(method)) {
-      throw new Error(`Unsupported method ${String(method)} on ${serviceName}`);
-    }
-    const exportsMap = (this.ctx as unknown as { exports?: ExportFactoryMap }).exports;
-    const factory = exportsMap?.[serviceName];
-    if (typeof factory !== 'function') {
-      throw new Error(`Virtual service entrypoint is not exported on chiridion-app: ${serviceName}`);
-    }
-    const stub = factory({ props });
-    if (!stub || typeof stub[method] !== 'function') {
-      disposeRpcResource(stub);
-      throw new Error(`Method ${method} not found on ${serviceName}`);
-    }
-    const scope = tenantScope(props);
-    const operation = `${serviceName}.${method}`;
-    const timeoutMs = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS[serviceName];
-    const startedAt = Date.now();
-    let releaseStub = true;
-    let call: Promise<unknown> | undefined;
-    try {
-      // IMPORTANT: Call directly as `stub[method](...args)` — never `fn.apply(stub, args)`.
-      // On Cloudflare Workers JSRPC stubs, `.apply` is intercepted as a remote RPC method name.
-      call = stub[method](...args);
-      const raw = await withTimeout(
-        call,
-        timeoutMs,
-        () => new DynamicServiceBrokerTimeoutError(serviceName, method, timeoutMs),
-      );
-      if (raw instanceof ReadableStream) {
-        // The stream is backed by the loopback stub: keep the stub until the
-        // pump settles, and make the pump this invocation's own tracked work.
-        releaseStub = false;
-        return forwardRpcStream(this.ctx, raw, (error) => {
-          disposeRpcResource(stub);
-          recordObservabilityEvent(this.env, {
-            event: 'dynamic_service_broker_stream_closed',
-            severity: error ? 'warn' : 'info',
-            component: 'dynamic_service_broker',
-            operation,
-            status: error ? 'error' : 'ok',
-            ...scope,
-            durationMs: Date.now() - startedAt,
-            errorName: error instanceof Error ? error.name : error ? 'Error' : null,
-            errorMessage: error instanceof Error ? error.message : error ? String(error) : null,
-          });
-        });
-      }
-      const materialized = materializeRpcResult(raw);
-      if (materialized === raw && isLiveRpcCapability(raw)) {
-        releaseStub = false;
-      }
-      return materialized;
-    } catch (error) {
-      // A rejected JsRpcPromise can retain the callee's response pipeline even
-      // after await throws (cloudflare/workerd commit 1efc2db). Releasing the
-      // service stub alone does not release this pipeline. Dispose on failures
-      // and timeouts only; successful streams still need their call's lifetime.
-      disposeRpcResource(call);
-      const durationMs = Date.now() - startedAt;
-      const status = error instanceof DynamicServiceBrokerTimeoutError ? 'timeout' : 'exception';
-      // Args and results are never logged: they carry prompts, rows and credentials.
-      console.error('[DynamicServiceBroker] invoke failed', {
-        serviceName,
-        method,
-        status,
-        durationMs,
-        orgId: scope.orgId,
-        workspaceId: scope.workspaceId,
-        errorName: error instanceof Error ? error.name : typeof error,
-        errorMessage: error instanceof Error ? error.message : String(error),
-      });
-      recordErrorEvent(this.env, {
-        event: 'dynamic_service_broker_invoke_failed',
-        component: 'dynamic_service_broker',
-        operation,
-        status,
-        ...scope,
-        durationMs,
-        error,
-      });
-      throw error;
-    } finally {
-      if (releaseStub) {
-        disposeRpcResource(stub);
-      }
-    }
+    return invokeBrokeredVirtualService(
+      { env: this.env, props, waitUntil: (promise) => this.ctx.waitUntil(promise) },
+      serviceName,
+      method,
+      args,
+    );
   }
 }

@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
 import { DynamicAIVirtualBinding } from '../../dispatcher/src/dynamic/service-proxies';
-import { AnalysisAppService } from '../src/analysis-service';
 import {
   DYNAMIC_SERVICE_BROKER_TIMEOUT_MS,
   DynamicServiceBroker,
   DynamicServiceBrokerTimeoutError,
+  invokeBrokeredVirtualService,
 } from '../src/dynamic-service-broker';
-import { WarehouseService } from '../src/warehouse-service';
+import type { Env } from '../src/types';
 
 const orgId = 'org-1';
 const workspaceId = 'workspace-1';
@@ -35,27 +35,29 @@ function createBroker(records: IntegrationRow[] = [], ownerOrgId: string | null 
   const idFromName = vi.fn((name: string) => name);
   const observabilityWrites = vi.fn();
   const errorWrites = vi.fn();
-  const broker = Object.create(DynamicServiceBroker.prototype) as DynamicServiceBroker;
-  Object.defineProperty(broker, 'env', {
-    value: {
-      ORG: { get, idFromName },
-      INTEGRATION_SECRET_KEY: secretKey,
-      OBSERVABILITY_EVENTS: { writeDataPoint: observabilityWrites },
-      ERROR_ANALYTICS: { writeDataPoint: errorWrites },
-    },
-  });
-  return {
-    broker, idFromName, getWorkspaceRecord, getWorkspaceIntegrations, ensureFreshWorkspaceIntegration,
-    observabilityWrites, errorWrites,
+  const env = {
+    ORG: { get, idFromName },
+    INTEGRATION_SECRET_KEY: secretKey,
+    OBSERVABILITY_EVENTS: { writeDataPoint: observabilityWrites },
+    ERROR_ANALYTICS: { writeDataPoint: errorWrites },
+  } as unknown as Env;
+  // Call the methods on an explicit receiver; no platform class is constructed.
+  const receiver = { env } as unknown as DynamicServiceBroker;
+  const broker = {
+    invoke: DynamicServiceBroker.prototype.invoke.bind(receiver),
+    resolveLegacyIntegrationEnvVars:
+      DynamicServiceBroker.prototype.resolveLegacyIntegrationEnvVars.bind(receiver),
   };
-}
-
-/** A minimal ExecutionContext whose waitUntil tasks can be awaited by the test. */
-function fakeCtx(extra: Record<string, unknown> = {}) {
   const tasks: Promise<unknown>[] = [];
+  const scope = {
+    env,
+    props: { orgId, workspaceId, userId: 'user-1' },
+    waitUntil: (task: Promise<unknown>) => { tasks.push(task); },
+  };
   return {
-    ctx: { ...extra, waitUntil: (promise: Promise<unknown>) => { tasks.push(promise); } },
-    settled: () => Promise.allSettled(tasks),
+    broker, scope, settled: () => Promise.allSettled(tasks),
+    idFromName, getWorkspaceRecord, getWorkspaceIntegrations, ensureFreshWorkspaceIntegration,
+    observabilityWrites, errorWrites,
   };
 }
 
@@ -66,60 +68,51 @@ function disposableResult<T extends object>(result: T, cleanup?: () => void) {
   return { result: Object.defineProperty(result, Symbol.dispose, { value: dispose }), dispose };
 }
 
+function createProxy(invoke: (...args: unknown[]) => Promise<unknown>) {
+  const receiver = {
+    env: { MAIN_APP_BROKER: { invoke } },
+    ctx: { props: { orgId, workspaceId }, waitUntil: (task: Promise<unknown>) => { void task; } },
+    serviceName: 'AIVirtualBinding',
+    callBroker: Reflect.get(DynamicAIVirtualBinding.prototype, 'callBroker'),
+  } as unknown as DynamicAIVirtualBinding;
+  return { run: DynamicAIVirtualBinding.prototype.run.bind(receiver) };
+}
+
 describe.each([
   {
     name: 'DynamicServiceBroker',
     forward: (result: unknown) => {
-      const { broker } = createBroker();
-      Object.defineProperty(broker, 'ctx', {
-        value: fakeCtx({ exports: { AIVirtualBinding: () => ({ run: async () => result }) } }).ctx,
-      });
-      return broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['test-model', {}]);
+      const { scope } = createBroker();
+      return invokeBrokeredVirtualService(scope, 'AIVirtualBinding', 'run', ['test-model', {}],
+        async () => result);
     },
   },
   {
     name: 'BrokeredServiceProxy',
-    forward: (result: unknown) => {
-      const proxy = new DynamicAIVirtualBinding(
-        fakeCtx({ props: { orgId, workspaceId } }).ctx as unknown as ExecutionContext,
-        {},
-      );
-      Object.defineProperty(proxy, 'env', {
-        value: { MAIN_APP_BROKER: { invoke: async () => result } },
-      });
-      return proxy.run('test-model', {});
-    },
+    forward: (result: unknown) => createProxy(async () => result).run('test-model', {}),
   },
-])('$name RPC result lifetime', ({ forward }) => {
-  it('clones the complete DTO before disposing the upstream result', async () => {
+])('$name result lifetime', ({ forward }) => {
+  it('clones a DTO received from a downstream RPC before disposing it', async () => {
     const payload = { items: [{ id: 1 }], bytes: new Uint8Array([2, 3]) };
     const { result, dispose } = disposableResult(payload, () => { payload.items[0].id = 9; });
-
     const forwarded = await forward(result);
-
     expect(forwarded).not.toBe(result);
     expect(forwarded).toEqual({ items: [{ id: 1 }], bytes: new Uint8Array([2, 3]) });
     expect(Object.getOwnPropertySymbols(forwarded as object)).not.toContain(Symbol.dispose);
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 
-  it('disposes the upstream result even when reading its data fails', async () => {
+  it('disposes an RPC result even when reading its data fails', async () => {
     const { result, dispose } = disposableResult({
       get broken() { throw new Error('cannot read result'); },
     });
-
     await expect(forward(result)).rejects.toThrow('cannot read result');
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 
-  it('re-homes the AI byte stream onto a local pump instead of forwarding it by identity', async () => {
+  it('pumps a byte stream without disposing it before consumption', async () => {
     const { result, dispose } = disposableResult(new Response('streamed text').body!);
-
     const forwarded = await forward(result);
-
-    // An RPC-received stream returned as-is leaves the forwarding invocation
-    // with no tracked work and the runtime cancels it as hung (prod incident
-    // 2026-11-27/28); the forwarded stream must be a locally pumped one.
     expect(forwarded).toBeInstanceOf(ReadableStream);
     expect(forwarded).not.toBe(result);
     expect(dispose).not.toHaveBeenCalled();
@@ -130,9 +123,7 @@ describe.each([
     const { result, dispose } = disposableResult(new Response('response body', {
       status: 202, headers: { 'X-Test': 'forwarded' },
     }));
-
     const forwarded = await forward(result) as Response;
-
     expect(forwarded).toBe(result);
     expect(forwarded.status).toBe(202);
     expect(forwarded.headers.get('X-Test')).toBe('forwarded');
@@ -152,46 +143,20 @@ describe.each([
   it('keeps ownership of a stream embedded in an RPC object with the reply', async () => {
     const stream = new Response('nested stream').body!;
     const { result, dispose } = disposableResult({ stream });
-
     expect(await forward(result)).toBe(result);
     expect(dispose).not.toHaveBeenCalled();
     await expect(new Response(stream).text()).resolves.toBe('nested stream');
   });
 });
 
-describe.each([
-  {
-    name: 'DynamicServiceBroker',
-    forward: (call: Promise<unknown>) => {
-      const { broker } = createBroker();
-      Object.defineProperty(broker, 'ctx', {
-        value: fakeCtx({ exports: { AIVirtualBinding: () => ({ run: () => call }) } }).ctx,
-      });
-      return broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}]);
-    },
-  },
-  {
-    name: 'BrokeredServiceProxy',
-    forward: (call: Promise<unknown>) => {
-      const proxy = new DynamicAIVirtualBinding(
-        fakeCtx({ props: { orgId, workspaceId } }).ctx as unknown as ExecutionContext,
-        {},
-      );
-      Object.defineProperty(proxy, 'env', {
-        value: { MAIN_APP_BROKER: { invoke: () => call } },
-      });
-      return proxy.run('m', {});
-    },
-  },
-])('$name RPC call lifetime', ({ forward }) => {
+describe('BrokeredServiceProxy RPC call lifetime', () => {
+  const forward = (call: Promise<unknown>) => createProxy(() => call).run('m', {});
+
   it.each(['object', 'function'] as const)(
     'releases a rejected %s call pipeline and preserves the credit error',
     async (kind) => {
-      vi.spyOn(console, 'error').mockImplementation(() => {});
       const error = new Error('Hosted model credits are used up. You have used 0.00 of 0.00 credits.');
       const rejected = Promise.reject(error);
-      // JsRpcPromise is a callable thenable, distinct from both the service
-      // stub and the ordinary Promise returned by its .then() method.
       const call = kind === 'function'
         ? Object.assign(() => {}, {
           then: rejected.then.bind(rejected),
@@ -201,220 +166,114 @@ describe.each([
         })
         : rejected;
       const { result, dispose } = disposableResult(call);
-
       await expect(forward(result)).rejects.toBe(error);
-
       expect(dispose).toHaveBeenCalledTimes(1);
     },
   );
 
   it('preserves the service error when disposing the call also throws', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
     const error = new Error('credits used up');
     const { result, dispose } = disposableResult(Promise.reject(error), () => {
       throw new Error('already disconnected');
     });
-
     await expect(forward(result)).rejects.toBe(error);
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 
   it('does not dispose the successful call that owns a streaming response', async () => {
-    const stream = new Response('stream remains usable').body!;
-    const { result, dispose } = disposableResult(Promise.resolve(stream));
-
+    const { result, dispose } = disposableResult(Promise.resolve(new Response('stream remains usable').body!));
     const forwarded = await forward(result);
-
     expect(dispose).not.toHaveBeenCalled();
     await expect(new Response(forwarded as ReadableStream).text()).resolves.toBe('stream remains usable');
   });
 });
 
-describe('DynamicServiceBroker inner stub disposal', () => {
-  it('disposes the inner ctx.exports stub on DTO return and on thrown error, but keeps it for streams', async () => {
-    const { broker } = createBroker();
-
-    const dtoStubDispose = vi.fn();
-    Object.defineProperty(broker, 'ctx', {
-      value: fakeCtx({
-        exports: {
-          AIVirtualBinding: () =>
-            Object.defineProperty(
-              { run: async () => ({ ok: true }) },
-              Symbol.dispose,
-              { value: dtoStubDispose },
-            ),
-        },
-      }).ctx,
-      configurable: true,
-    });
-    await expect(broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}])).resolves.toEqual({ ok: true });
-    expect(dtoStubDispose).toHaveBeenCalledTimes(1);
-
-    const errStubDispose = vi.fn();
-    Object.defineProperty(broker, 'ctx', {
-      value: fakeCtx({
-        exports: {
-          AIVirtualBinding: () =>
-            Object.defineProperty(
-              { run: async () => { throw new Error('credits used up'); } },
-              Symbol.dispose,
-              { value: errStubDispose },
-            ),
-        },
-      }).ctx,
-      configurable: true,
-    });
-    await expect(broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}])).rejects.toThrow('credits used up');
-    expect(errStubDispose).toHaveBeenCalledTimes(1);
-
-    const streamStubDispose = vi.fn();
-    const stream = new Response('chunk').body!;
-    const streamCtx = fakeCtx({
-      exports: {
-        AIVirtualBinding: () =>
-          Object.defineProperty(
-            { run: async () => stream },
-            Symbol.dispose,
-            { value: streamStubDispose },
-          ),
-      },
-    });
-    Object.defineProperty(broker, 'ctx', { value: streamCtx.ctx, configurable: true });
-    const out = await broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { stream: true }]);
-    expect(out).toBeInstanceOf(ReadableStream);
-    expect(out).not.toBe(stream);
-    // The loopback stub backs the source stream: it is released only once the
-    // local pump has settled, never while bytes may still flow.
-    expect(streamStubDispose).not.toHaveBeenCalled();
-    await expect(new Response(out as ReadableStream).text()).resolves.toBe('chunk');
-    await streamCtx.settled();
-    expect(streamStubDispose).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe('DynamicServiceBroker.invoke bounds and telemetry', () => {
-  function blobsOf(write: ReturnType<typeof vi.fn>, call = 0): string[] {
-    const point = write.mock.calls[call]?.[0] as { blobs: string[] } | undefined;
-    expect(point, `writeDataPoint call #${call}`).toBeDefined();
-    return point!.blobs;
+  function blobsOf(write: ReturnType<typeof vi.fn>): string[] {
+    expect(write).toHaveBeenCalledTimes(1);
+    return write.mock.calls[0][0].blobs;
   }
 
-  it('records a stream_closed event once a forwarded stream has been fully pumped', async () => {
-    const { broker, observabilityWrites } = createBroker();
-    const streamCtx = fakeCtx({
-      exports: { AIVirtualBinding: () => ({ run: async () => new Response('a').body! }) },
+  it.each(['closed', 'errored', 'cancelled'] as const)('records stream completion when %s', async (state) => {
+    const { scope, settled, observabilityWrites } = createBroker();
+    const cancelled = vi.fn();
+    const stream = new ReadableStream({
+      start(controller) {
+        if (state === 'closed') {
+          controller.enqueue(new TextEncoder().encode('a'));
+          controller.close();
+        } else if (state === 'errored') {
+          controller.error(new Error('upstream disconnected'));
+        }
+      },
+      cancel: cancelled,
     });
-    Object.defineProperty(broker, 'ctx', { value: streamCtx.ctx, configurable: true });
-
-    const out = await broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { stream: true }]);
-    await new Response(out as ReadableStream).text();
-    await streamCtx.settled();
-
-    expect(observabilityWrites).toHaveBeenCalledTimes(1);
+    const out = await invokeBrokeredVirtualService(scope, 'AIVirtualBinding', 'run', ['m', {}], async () => stream);
+    if (state === 'cancelled') {
+      await (out as ReadableStream).cancel('client disconnected');
+    } else if (state === 'errored') {
+      await expect(new Response(out as ReadableStream).text()).rejects.toThrow('upstream disconnected');
+    } else {
+      await expect(new Response(out as ReadableStream).text()).resolves.toBe('a');
+    }
+    await settled();
+    if (state === 'cancelled') expect(cancelled).toHaveBeenCalledOnce();
     const blobs = blobsOf(observabilityWrites);
-    expect(blobs.slice(0, 5)).toEqual([
-      'dynamic_service_broker_stream_closed', 'info', 'dynamic_service_broker', 'AIVirtualBinding.run', 'ok',
+    expect([blobs[0], blobs[2], blobs[3]]).toEqual([
+      'dynamic_service_broker_stream_closed', 'dynamic_service_broker', 'AIVirtualBinding.run',
     ]);
-    expect(blobs).toContain(orgId);
-    expect(blobs).toContain(workspaceId);
+    // workerd may treat a client cancellation as a clean pipe completion.
+    // Either way it must cancel the source and settle telemetry exactly once.
+    if (state !== 'cancelled') {
+      expect([blobs[1], blobs[4]]).toEqual(state === 'closed' ? ['info', 'ok'] : ['warn', 'error']);
+    }
   });
 
-  it('rejects with a clear timeout error, releases the stub and logs when the service never returns', async () => {
-    const { broker, errorWrites } = createBroker();
-    const stubDispose = vi.fn();
-    const { result: call, dispose: callDispose } = disposableResult(new Promise(() => {}));
-    Object.defineProperty(broker, 'ctx', {
-      value: fakeCtx({
-        exports: {
-          AIVirtualBinding: () =>
-            Object.defineProperty(
-              { run: () => call },
-              Symbol.dispose,
-              { value: stubDispose },
-            ),
-        },
-      }).ctx,
-      configurable: true,
-    });
+  it('bounds a stuck in-process call without logging arguments', async () => {
+    const { scope, errorWrites } = createBroker();
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     const previous = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.AIVirtualBinding;
     DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.AIVirtualBinding = 25;
     try {
-      const pending = broker.invoke('AIVirtualBinding', { orgId, workspaceId, userId: 'user-1' }, 'run', ['m', { prompt: 'secret prompt' }]);
+      const pending = invokeBrokeredVirtualService(scope, 'AIVirtualBinding', 'run',
+        ['m', { prompt: 'secret prompt' }], () => new Promise(() => {}));
       await expect(pending).rejects.toBeInstanceOf(DynamicServiceBrokerTimeoutError);
       await expect(pending).rejects.toThrow('DynamicServiceBroker: AIVirtualBinding.run did not return within 25 ms');
     } finally {
       DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.AIVirtualBinding = previous;
     }
-
-    expect(stubDispose).toHaveBeenCalledTimes(1);
-    expect(callDispose).toHaveBeenCalledTimes(1);
-    expect(consoleError).toHaveBeenCalledTimes(1);
-    const logged = JSON.stringify(consoleError.mock.calls[0]);
-    expect(logged).toContain('"status":"timeout"');
-    expect(logged).not.toContain('secret prompt');
-    expect(errorWrites).toHaveBeenCalledTimes(1);
-    const blobs = blobsOf(errorWrites);
-    expect(blobs.slice(0, 5)).toEqual([
+    expect(consoleError).toHaveBeenCalledOnce();
+    expect(blobsOf(errorWrites).slice(0, 5)).toEqual([
       'dynamic_service_broker_invoke_failed', 'dynamic_service_broker', 'AIVirtualBinding.run', 'timeout',
       'DynamicServiceBrokerTimeoutError',
     ]);
-    expect(JSON.stringify(blobs)).not.toContain('secret prompt');
+    expect(JSON.stringify([errorWrites.mock.calls, consoleError.mock.calls])).not.toContain('secret prompt');
   });
 
-  it('logs a thrown service error with its name and message, without arguments', async () => {
-    const { broker, errorWrites } = createBroker();
-    Object.defineProperty(broker, 'ctx', {
-      value: fakeCtx({
-        exports: {
-          AIVirtualBinding: () => ({ run: async () => { throw new Error('Hosted model credits are used up.'); } }),
-        },
-      }).ctx,
-      configurable: true,
-    });
+  it.each([false, true])('logs and propagates an in-process error (synchronous: %s)', async (sync) => {
+    const { scope, errorWrites } = createBroker();
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    await expect(
-      broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { prompt: 'secret prompt' }]),
-    ).rejects.toThrow('Hosted model credits are used up.');
-
-    expect(consoleError).toHaveBeenCalledTimes(1);
-    expect(errorWrites).toHaveBeenCalledTimes(1);
-    const blobs = blobsOf(errorWrites);
-    expect(blobs.slice(0, 6)).toEqual([
+    const error = new Error('Hosted model credits are used up.');
+    await expect(invokeBrokeredVirtualService(scope, 'AIVirtualBinding', 'run',
+      ['m', { prompt: 'secret prompt' }], () => {
+        if (sync) throw error;
+        return Promise.reject(error);
+      })).rejects.toBe(error);
+    expect(blobsOf(errorWrites).slice(0, 6)).toEqual([
       'dynamic_service_broker_invoke_failed', 'dynamic_service_broker', 'AIVirtualBinding.run', 'exception',
       'Error', 'Hosted model credits are used up.',
     ]);
-    expect(JSON.stringify([blobs, consoleError.mock.calls])).not.toContain('secret prompt');
+    expect(JSON.stringify([errorWrites.mock.calls, consoleError.mock.calls])).not.toContain('secret prompt');
   });
-});
 
-describe.each([
-  { name: 'AnalysisAppService', Entrypoint: AnalysisAppService },
-  { name: 'WarehouseService', Entrypoint: WarehouseService },
-])('$name AnalysisService result lifetime', ({ Entrypoint }) => {
-  it('disposes runCode and listConnections replies while retaining their data', async () => {
-    const run = disposableResult({ ok: true, stdout: 'result' });
-    const connections = disposableResult([{ id: 'connection' }]);
-    const AnalysisService = vi.fn(() => ({
-      runCodeForApps: async () => run.result,
-      listConnections: async () => connections.result,
-    }));
-    const props = { orgId, workspaceId };
-    const entrypoint = new Entrypoint({ props, exports: { AnalysisService } } as unknown as ExecutionContext, {});
-
-    const codeResult = await entrypoint.runCode({ code: 'print(1)' });
-    const catalog = await entrypoint.listConnections();
-
-    expect(codeResult).not.toBe(run.result);
-    expect(codeResult).toMatchObject({ ok: true, stdout: 'result' });
-    expect(catalog).not.toBe(connections.result);
-    expect(catalog).toEqual([{ id: 'connection' }]);
-    expect(run.dispose).toHaveBeenCalledTimes(1);
-    expect(connections.dispose).toHaveBeenCalledTimes(1);
-    expect(AnalysisService).toHaveBeenNthCalledWith(1, { props });
-    expect(AnalysisService).toHaveBeenNthCalledWith(2, { props });
+  it('rejects services and methods before invoking any implementation', async () => {
+    const { scope } = createBroker();
+    const dispatch = vi.fn();
+    await expect(invokeBrokeredVirtualService(scope, 'NoSuchService' as never, 'run', [], dispatch))
+      .rejects.toThrow('Unsupported brokered virtual service');
+    await expect(invokeBrokeredVirtualService(scope, 'AnalysisAppService', 'runNotebook', [], dispatch))
+      .rejects.toThrow('Unsupported method runNotebook on AnalysisAppService');
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });
 

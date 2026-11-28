@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
+import type { VirtualServiceScope } from './virtual-service-scope.js';
 import { assertConnectionsBindingEnabled } from '../../../src/lib/connections-binding';
 import {
   getConnection,
@@ -18,13 +19,65 @@ import {
   type ConnectionsRuntimeEnv,
 } from './connections-runtime.js';
 
-interface ConnectionsServiceProps {
+export interface ConnectionsServiceProps {
   orgId: string;
   workspaceId: string;
   userId?: string;
 }
 
-const LEGACY_CONNECTION_INVOKE_METHOD = ["_", "_", "invoke"].join("");
+const LEGACY_CONNECTION_INVOKE_METHOD = ["_", "_", "invoke"].join("") as "__invoke";
+
+/** The same implementation serves the broker and legacy service bindings. */
+export function createConnectionsService(
+  scope: VirtualServiceScope<ConnectionsRuntimeEnv, ConnectionsServiceProps>,
+) {
+  const { env, props } = scope;
+  return {
+    async list(): Promise<ConnectionSummary[]> {
+      assertConnectionsBindingEnabled(env);
+      return listConnections(env, props);
+    },
+
+    async get(connection: string): Promise<ConnectionSummary> {
+      assertConnectionsBindingEnabled(env);
+      return getConnection(env, props, connection);
+    },
+
+    async tools(connection: string): Promise<unknown[]> {
+      assertConnectionsBindingEnabled(env);
+      return listConnectionTools(env, props, connection);
+    },
+
+    async methods(): Promise<ConnectionMethodCatalogEntry[]> {
+      assertConnectionsBindingEnabled(env);
+      return listConnectionMethods(env, props);
+    },
+
+    async find(query: ConnectionFindQuery): Promise<ConnectionMethodCatalogEntry> {
+      assertConnectionsBindingEnabled(env);
+      return findConnectionMethodEntry(env, props, query);
+    },
+
+    async test(query: ConnectionFindQuery): Promise<ConnectionSmokeTestResult> {
+      assertConnectionsBindingEnabled(env);
+      return testConnectionMethodEntry(env, props, query);
+    },
+
+    async verify(query: ConnectionFindQuery): Promise<ConnectionVerificationResult> {
+      assertConnectionsBindingEnabled(env);
+      return verifyConnection(env, props, query);
+    },
+
+    async invoke<T = unknown>(request: ConnectionInvokeRequest): Promise<T> {
+      assertConnectionsBindingEnabled(env);
+      return invokeConnectionMethod(env, props, request) as Promise<T>;
+    },
+
+    async [LEGACY_CONNECTION_INVOKE_METHOD](request: ConnectionInvokeRequest): Promise<unknown> {
+      return this.invoke(request);
+    },
+  };
+}
 
 /**
  * Virtual service binding entrypoint for user uploaded workers.
@@ -39,65 +92,48 @@ export class ConnectionsService extends WorkerEntrypoint<
   ConnectionsRuntimeEnv,
   ConnectionsServiceProps
 > {
-  private get context(): ConnectionsServiceProps {
-    return this.ctx.props;
-  }
-
-  private assertEnabled(): void {
-    assertConnectionsBindingEnabled(this.env);
+  get #service() {
+    return createConnectionsService({
+      env: this.env,
+      props: this.ctx.props,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
   }
 
   async list(): Promise<ConnectionSummary[]> {
-    this.assertEnabled();
-    return listConnections(this.env, this.context);
+    return this.#service.list();
   }
 
   async get(connection: string): Promise<ConnectionSummary> {
-    this.assertEnabled();
-    return getConnection(this.env, this.context, connection);
+    return this.#service.get(connection);
   }
 
   async tools(connection: string): Promise<unknown[]> {
-    this.assertEnabled();
-    return listConnectionTools(this.env, this.context, connection);
+    return this.#service.tools(connection);
   }
 
-  /**
-   * Lists every workspace connection plus the method names and JSON schemas
-   * exposed on the method facade, e.g. `connections.stripeProd.listCustomers`.
-   */
+  /** Lists connection method names and JSON schemas for the method facade. */
   async methods(): Promise<ConnectionMethodCatalogEntry[]> {
-    this.assertEnabled();
-    return listConnectionMethods(this.env, this.context);
+    return this.#service.methods();
   }
 
-  /**
-   * Finds one connection method catalog entry by alias, id, type, or name.
-   * Throws on missing or ambiguous matches so callers fail loudly.
-   */
+  /** Finds a method by alias, id, type, or name, rejecting missing/ambiguous matches. */
   async find(query: ConnectionFindQuery): Promise<ConnectionMethodCatalogEntry> {
-    this.assertEnabled();
-    return findConnectionMethodEntry(this.env, this.context, query);
+    return this.#service.find(query);
   }
 
-  /**
-   * Runs a safe smoke test for a connection. Database-style connections run
-   * `SELECT 1 AS ok`; other providers validate that the method catalog resolves.
-   */
+  /** Runs a safe database query or validates the provider's method catalog. */
   async test(query: ConnectionFindQuery): Promise<ConnectionSmokeTestResult> {
-    this.assertEnabled();
-    return testConnectionMethodEntry(this.env, this.context, query);
+    return this.#service.test(query);
   }
 
   /** Performs the adapter's normalized live or configuration verification. */
   async verify(query: ConnectionFindQuery): Promise<ConnectionVerificationResult> {
-    this.assertEnabled();
-    return verifyConnection(this.env, this.context, query);
+    return this.#service.verify(query);
   }
 
   async invoke<T = unknown>(request: ConnectionInvokeRequest): Promise<T> {
-    this.assertEnabled();
-    return invokeConnectionMethod(this.env, this.context, request) as Promise<T>;
+    return this.#service.invoke<T>(request);
   }
 
   async [LEGACY_CONNECTION_INVOKE_METHOD](request: ConnectionInvokeRequest): Promise<unknown> {

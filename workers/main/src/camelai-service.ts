@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import type { VirtualServiceScope } from "./virtual-service-scope.js";
 import {
   executeVirtualAiRun,
   type AIVirtualBindingEnv,
@@ -26,6 +27,66 @@ export type TranscribeAudioInput =
       path?: string;
     };
 
+/** The same implementation serves the broker and legacy service bindings. */
+export function createCamelAiService(
+  scope: VirtualServiceScope<AIVirtualBindingEnv, CamelAiServiceProps>,
+) {
+  async function readMountedAudioObject(path: string): Promise<ArrayBuffer> {
+    const bucket = scope.env.R2_BUCKET;
+    if (!bucket) {
+      throw new Error("Workspace file storage is not configured");
+    }
+    const resolved = resolveMountedAudioPath(path);
+    if (!resolved) {
+      throw new Error("path must start with uploads/ or outputs/");
+    }
+    const object = await bucket.get(
+      buildWorkspaceScopedR2Key(
+        scope.props.orgId,
+        scope.props.workspaceId,
+        `${resolved.bucketDir}/${resolved.relativePath}`,
+      ),
+    );
+    if (!object) {
+      throw new Error(`Audio file not found: ${path}`);
+    }
+    return object.arrayBuffer();
+  }
+
+  return {
+    async generateImage(
+      input: string | GenerateImageOptions,
+    ): Promise<GenerateImageResult> {
+      return generateImage(
+        { run: (model, runInput) => executeVirtualAiRun(scope, model, runInput) },
+        input,
+      );
+    },
+
+    async transcribeAudio(
+      input: TranscribeAudioInput,
+    ): Promise<AudioTranscriptionResult> {
+      const ai = scope.env.AI;
+      if (!ai) {
+        throw new Error("Audio transcription is not configured");
+      }
+
+      const path = typeof input === "object" && input !== null
+        ? input.path?.trim()
+        : "";
+      if (path) {
+        const object = await readMountedAudioObject(path);
+        return transcribeAudioBytes(ai, object);
+      }
+
+      const audio = typeof input === "string"
+        ? input
+        : input?.audio || input?.base64 || input?.data || "";
+      return transcribeAudioBase64(ai, audio);
+    },
+  };
+}
+
 /**
  * Virtual service binding for camelAI helpers (image generation).
  *
@@ -36,70 +97,24 @@ export class CamelAiService extends WorkerEntrypoint<
   AIVirtualBindingEnv,
   CamelAiServiceProps
 > {
+  get #service() {
+    return createCamelAiService({
+      env: this.env,
+      props: this.ctx.props,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
+  }
+
   async generateImage(
     input: string | GenerateImageOptions,
   ): Promise<GenerateImageResult> {
-    return generateImage(
-      {
-        run: (model, runInput) =>
-          executeVirtualAiRun(
-            {
-              env: this.env,
-              props: this.ctx.props,
-              waitUntil: (promise) => this.ctx.waitUntil(promise),
-            },
-            model,
-            runInput,
-          ),
-      },
-      input,
-    );
+    return this.#service.generateImage(input);
   }
 
   async transcribeAudio(
     input: TranscribeAudioInput,
   ): Promise<AudioTranscriptionResult> {
-    const ai = this.env.AI;
-    if (!ai) {
-      throw new Error("Audio transcription is not configured");
-    }
-
-    const path = typeof input === "object" && input !== null
-      ? input.path?.trim()
-      : "";
-    if (path) {
-      const object = await this.readMountedAudioObject(path);
-      return transcribeAudioBytes(ai, object);
-    }
-
-    const audio = typeof input === "string"
-      ? input
-      : input?.audio || input?.base64 || input?.data || "";
-    return transcribeAudioBase64(ai, audio);
-  }
-
-  private async readMountedAudioObject(path: string): Promise<ArrayBuffer> {
-    const bucket = this.env.R2_BUCKET;
-    if (!bucket) {
-      throw new Error("Workspace file storage is not configured");
-    }
-    const resolved = resolveMountedAudioPath(path);
-    if (!resolved) {
-      throw new Error(
-        "path must start with uploads/ or outputs/",
-      );
-    }
-    const object = await bucket.get(
-      buildWorkspaceScopedR2Key(
-        this.ctx.props.orgId,
-        this.ctx.props.workspaceId,
-        `${resolved.bucketDir}/${resolved.relativePath}`,
-      ),
-    );
-    if (!object) {
-      throw new Error(`Audio file not found: ${path}`);
-    }
-    return object.arrayBuffer();
+    return this.#service.transcribeAudio(input);
   }
 }
 

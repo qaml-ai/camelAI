@@ -1,9 +1,9 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { assertConnectionsBindingEnabled } from '../../../src/lib/connections-binding';
 import { isSqlDatabaseMcpIntegration } from './sql-database-mcp.js';
 import { isBigQueryMcpIntegration } from './bigquery-mcp.js';
 import { isClickHouseMcpIntegration } from './clickhouse-mcp.js';
-import { materializeRpcResult } from './rpc-result.js';
+import { createAnalysisAppService, type AnalysisEnv } from './analysis-service.js';
+import type { VirtualServiceScope } from './virtual-service-scope.js';
 
 /**
  * Source-compat shim for the pre-merge WAREHOUSE virtual binding.
@@ -129,41 +129,38 @@ export function withWarehouseParams(code: string, params?: Record<string, unknow
   return `import json as _wh_json\nparams = _wh_json.loads(${literal})\ndel _wh_json\n${code}`;
 }
 
-interface WarehouseServiceProps {
+export interface WarehouseServiceProps {
   workspaceId: string;
   orgId: string;
 }
 
-/** The AnalysisService surface the shim delegates to, via ctx.exports. */
-interface AnalysisDelegate {
-  /** App-scoped runCode: separate container, export mounts only. */
-  runCodeForApps(request: WarehouseRunRequest): Promise<WarehouseRunResult>;
-  listConnections(): Promise<WarehouseConnection[]>;
+/** Shares the app-scoped analysis implementation without a same-worker RPC hop. */
+export function createWarehouseService(scope: VirtualServiceScope<AnalysisEnv, WarehouseServiceProps>) {
+  const analysis = createAnalysisAppService(scope);
+  return {
+    async runCode(request: WarehouseRunRequest): Promise<WarehouseRunResult> {
+      return toWarehouseCompatResult(await analysis.runCode(request));
+    },
+    listConnections(): Promise<WarehouseConnection[]> {
+      return analysis.listConnections();
+    },
+  };
 }
 
-export class WarehouseService extends WorkerEntrypoint<unknown, WarehouseServiceProps> {
+export class WarehouseService extends WorkerEntrypoint<AnalysisEnv, WarehouseServiceProps> {
+  get #service() {
+    return createWarehouseService({
+      env: this.env,
+      props: this.ctx.props,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
+  }
+
   async runCode(request: WarehouseRunRequest): Promise<WarehouseRunResult> {
-    // App-scoped by definition: this entrypoint is only reachable from deployed
-    // apps' baked WAREHOUSE bindings, which were always export-mounts-only.
-    const result = materializeRpcResult(await this.analysis().runCodeForApps(request));
-    return toWarehouseCompatResult(result);
+    return this.#service.runCode(request);
   }
 
   async listConnections(): Promise<WarehouseConnection[]> {
-    // Legacy deployed-app WAREHOUSE binding — same kill switch as CONNECTIONS /
-    // AnalysisAppService so connection catalogs cannot leak when disabled.
-    assertConnectionsBindingEnabled(this.env as { CONNECTIONS_BINDING_ENABLED?: string });
-    return materializeRpcResult(await this.analysis().listConnections());
-  }
-
-  private analysis(): AnalysisDelegate {
-    return (this.ctx.exports as unknown as {
-      AnalysisService: (options: { props: WarehouseServiceProps }) => AnalysisDelegate;
-    }).AnalysisService({
-      props: {
-        orgId: this.ctx.props.orgId,
-        workspaceId: this.ctx.props.workspaceId,
-      },
-    });
+    return this.#service.listConnections();
   }
 }

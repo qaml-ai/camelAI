@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
+import type { VirtualServiceScope } from './virtual-service-scope.js';
 import {
   mysqlQuery as dataProxyMysqlQuery,
   mssqlQuery as dataProxyMssqlQuery,
@@ -12,7 +13,7 @@ import {
   type PostgresQueryResponse,
 } from './data-proxy.js';
 
-interface DataProxyServiceProps {
+export interface DataProxyServiceProps {
   orgId: string;
   workspaceId: string;
 }
@@ -43,6 +44,33 @@ function toServiceError(error: unknown, fallbackMessage: string): DataProxyServi
   };
 }
 
+/** The same implementation serves the broker and legacy service bindings. */
+export function createDataProxyService(
+  scope: VirtualServiceScope<DataProxyEnv, DataProxyServiceProps>,
+) {
+  async function query<T>(execute: () => Promise<T>): Promise<DataProxyServiceResult<T>> {
+    try {
+      return { ok: true, data: await execute() };
+    } catch (error) {
+      return { ok: false, error: toServiceError(error, 'Data proxy query failed') };
+    }
+  }
+
+  return {
+    async mssqlQuery(request: MssqlQueryRequest): Promise<DataProxyServiceResult<MssqlQueryResponse>> {
+      return query(() => dataProxyMssqlQuery(scope.env, scope.props, request));
+    },
+
+    async postgresQuery(request: PostgresQueryRequest): Promise<DataProxyServiceResult<PostgresQueryResponse>> {
+      return query(() => dataProxyPostgresQuery(scope.env, scope.props, request));
+    },
+
+    async mysqlQuery(request: MysqlQueryRequest): Promise<DataProxyServiceResult<MysqlQueryResponse>> {
+      return query(() => dataProxyMysqlQuery(scope.env, scope.props, request));
+    },
+  };
+}
+
 /**
  * Virtual service binding entrypoint for user uploaded workers.
  *
@@ -50,44 +78,23 @@ function toServiceError(error: unknown, fallbackMessage: string): DataProxyServi
  * binding to this entrypoint with workspace/org props for tenant isolation.
  */
 export class DataProxyService extends WorkerEntrypoint<DataProxyEnv, DataProxyServiceProps> {
-  private get context(): DataProxyServiceProps {
-    return this.ctx.props;
+  get #service() {
+    return createDataProxyService({
+      env: this.env,
+      props: this.ctx.props,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
   }
 
   async mssqlQuery(request: MssqlQueryRequest): Promise<DataProxyServiceResult<MssqlQueryResponse>> {
-    try {
-      const data = await dataProxyMssqlQuery(this.env, this.context, request);
-      return { ok: true, data };
-    } catch (error) {
-      return {
-        ok: false,
-        error: toServiceError(error, 'Data proxy query failed'),
-      };
-    }
+    return this.#service.mssqlQuery(request);
   }
 
   async postgresQuery(request: PostgresQueryRequest): Promise<DataProxyServiceResult<PostgresQueryResponse>> {
-    try {
-      const data = await dataProxyPostgresQuery(this.env, this.context, request);
-      return { ok: true, data };
-    } catch (error) {
-      return {
-        ok: false,
-        error: toServiceError(error, 'Data proxy query failed'),
-      };
-    }
+    return this.#service.postgresQuery(request);
   }
 
   async mysqlQuery(request: MysqlQueryRequest): Promise<DataProxyServiceResult<MysqlQueryResponse>> {
-    try {
-      const data = await dataProxyMysqlQuery(this.env, this.context, request);
-      return { ok: true, data };
-    } catch (error) {
-      return {
-        ok: false,
-        error: toServiceError(error, 'Data proxy query failed'),
-      };
-    }
+    return this.#service.mysqlQuery(request);
   }
-
 }

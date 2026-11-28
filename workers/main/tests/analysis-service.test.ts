@@ -10,7 +10,9 @@ import {
   type AnalysisExecOptions,
 } from "../src/analysis-container.js";
 import {
-  AnalysisService,
+  createAnalysisService,
+  createAnalysisAppService,
+  type AnalysisEnv,
   ANALYSIS_DEFAULT_EXEC_TIMEOUT_MS,
   ANALYSIS_MAX_PERSIST_BYTES,
   clampOutputTail,
@@ -27,6 +29,7 @@ import {
   treeManifestCommand,
   validateNotebookCommand,
 } from "../src/analysis-service.js";
+import { createWarehouseService } from "../src/warehouse-service.js";
 import type { WorkspaceFileStoreLike } from "../src/workspace-filesystem-do.js";
 
 // ---------------------------------------------------------------------------
@@ -611,18 +614,22 @@ function serviceWith(
 ) {
   const events: Array<{ blobs: unknown[]; doubles: unknown[] }> = [];
   const stub = fakeStub(answer);
-  const service = Object.create(AnalysisService.prototype) as AnalysisService & {
-    env: unknown;
-    ctx: unknown;
-  };
-  service.env = {
+  const opened: string[] = [];
+  const env: AnalysisEnv = {
     OBSERVABILITY_EVENTS: {
       writeDataPoint: (point: { blobs: unknown[]; doubles: unknown[] }) => events.push(point),
-    },
+    } as unknown as AnalyticsEngineDataset,
+    ANALYSIS_SANDBOX: {
+      getByName(name: string) {
+        opened.push(name);
+        expect(name).toBe(scope === "app" ? "app-ws-1" : "ws-1");
+        return stub;
+      },
+    } as unknown as NonNullable<AnalysisEnv["ANALYSIS_SANDBOX"]>,
   };
-  service.ctx = { props: { orgId: "org-1", workspaceId: "ws-1" } };
-  (service as unknown as { sandboxes: Map<string, AnalysisContainerStub> }).sandboxes = new Map([[scope, stub]]);
-  return { service, stub, events };
+  const serviceScope = { env, props: { orgId: "org-1", workspaceId: "ws-1" }, waitUntil: () => {} };
+  const service = createAnalysisService(serviceScope);
+  return { service, serviceScope, stub, events, opened };
 }
 
 const eventsNamed = (events: Array<{ blobs: unknown[] }>, name: string) =>
@@ -645,6 +652,18 @@ describe("AnalysisService container access", () => {
     expect(stub.flushes).toBe(0);
   });
 
+  it("initializes and reuses request-scoped sandbox state without crossing service instances", async () => {
+    const first = serviceWith(async () => exited(0));
+    const second = serviceWith(async () => exited(0));
+    await first.service.runCode({ code: "print(1)" });
+    await first.service.runCode({ code: "print(2)" });
+    await second.service.runCode({ code: "print(3)" });
+    expect(first.opened).toEqual(["ws-1"]);
+    expect(second.opened).toEqual(["ws-1"]);
+    expect(first.stub.calls).toHaveLength(2);
+    expect(second.stub.calls).toHaveLength(1);
+  });
+
   it("names the containers after the workspace (agent) and app-<workspace> (app)", () => {
     expect(analysisContainerName({ mode: "agent", orgId: "o", workspaceId: "ws-1" })).toBe("ws-1");
     expect(analysisContainerName({ mode: "app", workspaceId: "ws-1" })).toBe("app-ws-1");
@@ -656,6 +675,34 @@ describe("AnalysisService container access", () => {
     });
     await expect(service.exec({ command: "python main.py" })).rejects.toThrow(ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE);
     expect(stub.flushes).toBe(1);
+  });
+});
+
+describe.each([
+  { name: "AnalysisAppService", createService: createAnalysisAppService },
+  { name: "WarehouseService", createService: createWarehouseService },
+])("$name in-process analysis", ({ createService, name }) => {
+  it("uses only the app-scoped container and preserves the public result shape", async () => {
+    const { serviceScope, stub, opened } = serviceWith(async () => exited(0, "42\n"), "app");
+    const service = createService(serviceScope);
+    const result = await service.runCode({ code: "print(params['n'])", params: { n: 42 } });
+    expect(result).toMatchObject({ ok: true, stdout: "42\n", stderr: "" });
+    expect(stub.prepared).toEqual([{ mode: "app", workspaceId: "ws-1" }]);
+    expect(opened).toEqual(["app-ws-1"]);
+    expect(stub.calls[0].options.env?.CAMELAI_CONNECTIONS_RPC_URL).toBeUndefined();
+    expect(stub.flushes).toBe(0);
+    if (name === "WarehouseService") {
+      expect(result).toHaveProperty("result.logs.stdout", ["42\n"]);
+    }
+  });
+
+  it("fails the connection-catalog kill switch before accessing any bindings", async () => {
+    const service = createService({
+      env: { CONNECTIONS_BINDING_ENABLED: "false" },
+      props: { orgId: "org-1", workspaceId: "ws-1" },
+      waitUntil: () => {},
+    });
+    await expect(service.listConnections()).rejects.toThrow(/disabled/i);
   });
 });
 
@@ -767,17 +814,16 @@ describe("persist delete failures", () => {
 
 describe("AnalysisService project scoping", () => {
   it("refuses a projectId that is not in the bound workspace's registry", async () => {
-    const service = Object.create(AnalysisService.prototype) as AnalysisService & {
-      env: unknown;
-      ctx: unknown;
-    };
-    service.env = {
-      WORKSPACE_FS: {
-        idFromName: (name: string) => name,
-        get: () => ({ getProject: async () => null }),
+    const service = createAnalysisService({
+      env: {
+        WORKSPACE_FS: {
+          idFromName: (name: string) => name,
+          get: () => ({ getProject: async () => null }),
+        } as unknown as NonNullable<AnalysisEnv["WORKSPACE_FS"]>,
       },
-    };
-    service.ctx = { props: { workspaceId: "ws-a", orgId: "org-a" } };
+      props: { workspaceId: "ws-a", orgId: "org-a" },
+      waitUntil: () => {},
+    });
 
     await expect(
       service.runNotebook({ projectId: "ca-other-workspace-proj", path: "analysis.ipynb" }),

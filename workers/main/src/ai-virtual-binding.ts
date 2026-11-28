@@ -24,6 +24,7 @@ import { getHostedVllmPriority } from "./hosted-vllm-priority";
 import { materializeRpcResult } from "./rpc-result";
 import { assertUserLlmUsageAccess } from "./user-llm-usage-policy";
 import { recordObservabilityEvent } from "./observability";
+import type { VirtualServiceScope } from "./virtual-service-scope";
 
 export interface AIVirtualBindingEnv extends SelfhostAiProviderEnv {
   ORG: DurableObjectNamespace<OrgDO>;
@@ -44,10 +45,7 @@ export interface AIVirtualBindingProps {
   userId?: string;
 }
 
-export interface VirtualAiRunScope {
-  env: AIVirtualBindingEnv;
-  props: AIVirtualBindingProps;
-  waitUntil: (promise: Promise<unknown>) => void;
+export interface VirtualAiRunScope extends VirtualServiceScope<AIVirtualBindingEnv, AIVirtualBindingProps> {
   runBedrock?: typeof runBedrockViaPi;
 }
 

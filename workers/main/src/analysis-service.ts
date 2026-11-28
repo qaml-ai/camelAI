@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-import { assertConnectionsBindingEnabled } from "../../../src/lib/connections-binding";
+import { assertConnectionsBindingEnabled, type ConnectionsBindingEnv } from "../../../src/lib/connections-binding";
 import { getMimeType } from "../../../src/lib/file-content-headers";
 import {
   ANALYSIS_CONNECTIONS_HOST,
@@ -14,7 +14,7 @@ import {
 import { listConnections, type ConnectionsRuntimeEnv } from "./connections-runtime.js";
 import { annotateWarehouseConnections, withWarehouseParams, type WarehouseConnection } from "./warehouse-service.js";
 import { recordObservabilityEvent, type ObservabilityEnv } from "./observability.js";
-import { materializeRpcResult } from "./rpc-result.js";
+import type { VirtualServiceScope } from "./virtual-service-scope.js";
 import { SANDBOX_EXEC_TIMEOUT_EVENT, sandboxExecTimeoutMessage } from "./sandbox-exec-deadline.js";
 import { ProjectFilesystemClient, type WorkspaceFileStoreLike } from "./workspace-filesystem-do.js";
 
@@ -855,20 +855,27 @@ function shellQuote(value: string): string {
 // WorkerEntrypoint
 // ---------------------------------------------------------------------------
 
-interface AnalysisEnv extends ObservabilityEnv {
+export interface AnalysisEnv extends ObservabilityEnv, ConnectionsBindingEnv {
   ANALYSIS_SANDBOX?: DurableObjectNamespace<AnalysisContainer>;
   WORKSPACE_FS?: DurableObjectNamespace<import("./workspace-filesystem-do.js").WorkspaceFilesystemDO>;
 }
 
-interface AnalysisServiceProps {
+export interface AnalysisServiceProps {
   workspaceId: string;
   orgId: string;
 }
 
 type AnalysisScope = "agent" | "app";
 
-export class AnalysisService extends WorkerEntrypoint<AnalysisEnv, AnalysisServiceProps> {
+/** Shared implementation for RPC entrypoints and the in-process service broker. */
+class InProcessAnalysisService {
   private readonly sandboxes = new Map<AnalysisScope, AnalysisContainerStub>();
+
+  constructor(private readonly scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>) {}
+
+  private get env(): AnalysisEnv {
+    return this.scope.env;
+  }
 
   /** Test seam (agent-scoped container). */
   setSandbox(sandbox: AnalysisContainerStub): void {
@@ -931,8 +938,8 @@ export class AnalysisService extends WorkerEntrypoint<AnalysisEnv, AnalysisServi
 
   async listConnections(): Promise<WarehouseConnection[]> {
     const summaries = await listConnections(this.env as unknown as ConnectionsRuntimeEnv, {
-      orgId: this.ctx.props.orgId,
-      workspaceId: this.ctx.props.workspaceId,
+      orgId: this.scope.props.orgId,
+      workspaceId: this.scope.props.workspaceId,
     });
     return annotateWarehouseConnections(summaries);
   }
@@ -982,13 +989,13 @@ export class AnalysisService extends WorkerEntrypoint<AnalysisEnv, AnalysisServi
       operation,
       status: "timed_out",
       durationMs: typeof result.durationMs === "number" ? result.durationMs : undefined,
-      workspaceId: this.ctx?.props?.workspaceId,
-      orgId: this.ctx?.props?.orgId,
+      workspaceId: this.scope.props.workspaceId,
+      orgId: this.scope.props.orgId,
     });
   }
 
   private access(scope: AnalysisScope): AnalysisAccess {
-    const { orgId, workspaceId } = this.ctx.props;
+    const { orgId, workspaceId } = this.scope.props;
     if (!workspaceId) throw new Error("Analysis service requires workspace scope");
     if (scope === "app") return { mode: "app", workspaceId };
     if (!orgId) throw new Error("Analysis service requires org scope");
@@ -1005,9 +1012,9 @@ export class AnalysisService extends WorkerEntrypoint<AnalysisEnv, AnalysisServi
    * uses); fail closed on any miss.
    */
   private async projectFiles(projectId: string): Promise<WorkspaceFileStoreLike> {
-    if (!this.ctx.props.workspaceId) throw new Error("Analysis service requires workspace scope");
+    if (!this.scope.props.workspaceId) throw new Error("Analysis service requires workspace scope");
     if (!this.env.WORKSPACE_FS) throw new Error("WORKSPACE_FS binding is not configured");
-    const registry = this.env.WORKSPACE_FS.get(this.env.WORKSPACE_FS.idFromName(this.ctx.props.workspaceId));
+    const registry = this.env.WORKSPACE_FS.get(this.env.WORKSPACE_FS.idFromName(this.scope.props.workspaceId));
     const project = await registry.getProject(projectId);
     if (!project) {
       throw new Error(`Project ${projectId} not found in this workspace`);
@@ -1030,37 +1037,86 @@ export class AnalysisService extends WorkerEntrypoint<AnalysisEnv, AnalysisServi
   }
 }
 
+/** Creates ordinary request-scoped state; no WorkerEntrypoint is constructed. */
+export function createAnalysisService(scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>) {
+  return new InProcessAnalysisService(scope);
+}
+
+/** Legacy/platform RPC surface, backed by the same implementation as the broker. */
+export class AnalysisService extends WorkerEntrypoint<AnalysisEnv, AnalysisServiceProps> {
+  #serviceInstance: InProcessAnalysisService | undefined;
+
+  get #service(): InProcessAnalysisService {
+    return (this.#serviceInstance ??= createAnalysisService({
+      env: this.env,
+      props: this.ctx.props,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    }));
+  }
+
+  setSandbox(sandbox: AnalysisContainerStub): void {
+    this.#service.setSandbox(sandbox);
+  }
+
+  runNotebook(request: Parameters<InProcessAnalysisService["runNotebook"]>[0]): Promise<AnalysisNotebookResult> {
+    return this.#service.runNotebook(request);
+  }
+
+  exec(request: Parameters<InProcessAnalysisService["exec"]>[0]): Promise<AnalysisExecResult> {
+    return this.#service.exec(request);
+  }
+
+  addDependency(request: Parameters<InProcessAnalysisService["addDependency"]>[0]): Promise<AnalysisDependencyResult> {
+    return this.#service.addDependency(request);
+  }
+
+  runCode(request: Parameters<InProcessAnalysisService["runCode"]>[0]): Promise<AnalysisRunCodeResult> {
+    return this.#service.runCode(request);
+  }
+
+  runCodeForApps(request: Parameters<InProcessAnalysisService["runCodeForApps"]>[0]): Promise<AnalysisRunCodeResult> {
+    return this.#service.runCodeForApps(request);
+  }
+
+  listConnections(): Promise<WarehouseConnection[]> {
+    return this.#service.listConnections();
+  }
+}
+
 /**
- * The deployed-app entrypoint for the virtualized ANALYSIS binding — the
- * code-string + export-mounts capability ONLY. A deployed app has no project
- * working tree and must not reach the project filesystem, notebooks, shell,
- * uploads, or the connections RPC, so this class exposes exactly `runCode` +
- * `listConnections` and delegates to AnalysisService.runCodeForApps, which runs
- * in a separate app-scoped container with only the export-prefix mount (the
- * full AnalysisService stays reachable only via ctx.exports with
- * platform-attached props — never bindable by user workers).
+ * The deployed-app ANALYSIS surface only exposes code strings and the connection
+ * catalog. It always uses the separate app container with export-prefix mounts;
+ * project files, agent mounts and connections RPC are never exposed to app code.
  */
+export function createAnalysisAppService(scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>) {
+  const analysis = createAnalysisService(scope);
+  return {
+    runCode(request: { code: string; params?: Record<string, unknown> }): Promise<AnalysisRunCodeResult> {
+      return analysis.runCodeForApps(request);
+    },
+    async listConnections(): Promise<WarehouseConnection[]> {
+      // Honor the same catalog kill switch as the CONNECTIONS binding.
+      assertConnectionsBindingEnabled(scope.env);
+      return analysis.listConnections();
+    },
+  };
+}
+
 export class AnalysisAppService extends WorkerEntrypoint<AnalysisEnv, AnalysisServiceProps> {
+  get #service() {
+    return createAnalysisAppService({
+      env: this.env,
+      props: this.ctx.props,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
+  }
+
   async runCode(request: { code: string; params?: Record<string, unknown> }): Promise<AnalysisRunCodeResult> {
-    return materializeRpcResult(await this.full().runCodeForApps(request));
+    return this.#service.runCode(request);
   }
 
   async listConnections(): Promise<WarehouseConnection[]> {
-    // Honor CONNECTIONS_BINDING_ENABLED so deployed apps cannot read the
-    // connection catalog through ANALYSIS when the CONNECTIONS broker is off.
-    assertConnectionsBindingEnabled(this.env as { CONNECTIONS_BINDING_ENABLED?: string });
-    return materializeRpcResult(await this.full().listConnections());
-  }
-
-  private full(): Pick<AnalysisService, "runCodeForApps" | "listConnections"> {
-    return (this.ctx.exports as unknown as {
-      AnalysisService: (options: { props: AnalysisServiceProps }) => AnalysisService;
-    }).AnalysisService({
-      props: {
-        orgId: this.ctx.props.orgId,
-        workspaceId: this.ctx.props.workspaceId,
-      },
-    });
+    return this.#service.listConnections();
   }
 }
 

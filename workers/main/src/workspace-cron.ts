@@ -2502,7 +2502,32 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
       return;
     }
 
-    const limits = await this.getWorkspaceBillingLimits(workspace);
+    // Whatever the due work does, the alarm is re-armed. A throw used to
+    // escape alarm(): once the platform's retries ran out the alarm was
+    // gone for good, since nothing re-arms a WorkspaceCronDO but its own alarm.
+    try {
+      await this.runDueWork(workspace, now);
+    } finally {
+      await this.scheduleNextAlarm();
+    }
+  }
+
+  /** Run every due scheduled prompt and deterministic automation; one row's failure is recorded on that row only. */
+  private async runDueWork(workspace: WorkspaceInfo, now: number): Promise<void> {
+    let limits: BillingPlanLimits;
+    try {
+      limits = await this.getWorkspaceBillingLimits(workspace);
+    } catch (error) {
+      // The org's plan is unreadable (an OrgDO call failed): like an
+      // unavailable workspace, the due rows record a failed attempt and
+      // advance, so the alarm neither spins nor dies.
+      console.warn("[WorkspaceCronDO] billing limits unavailable", {
+        workspaceId: workspace.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await this.recordDueWorkspaceUnavailable(now, "billing_limits_unavailable");
+      return;
+    }
     const dueRows = this.sql
       .exec(
         `SELECT * FROM scheduled_prompts
@@ -2521,77 +2546,11 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
       const runStartedAt = Date.now();
       const scheduledFor = prompt.next_run_at ?? runStartedAt;
       const runId = crypto.randomUUID();
-      const billingViolation = this.getRuntimeBillingViolation(
-        "scheduled_prompt",
-        prompt.id,
-        prompt.cron_expression,
-        prompt.created_by,
-        limits,
-      );
-      if (billingViolation) {
-        const errorMessage = `Blocked by billing plan: ${billingViolation}`;
-        const nextRunAt = getNextCronRunAt(
-          prompt.cron_expression,
-          runStartedAt + BILLING_BLOCK_RECHECK_MS,
-        );
-        this.insertAutomationRun({
-          id: runId,
-          kind: "scheduled_prompt",
-          automationId: prompt.id,
-          trigger: "schedule",
-          status: "error",
-          startedAt: scheduledFor,
-          completedAt: Date.now(),
-          message: errorMessage,
-        });
-        this.sql.exec(
-          `UPDATE scheduled_prompts
-           SET updated_at = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = ?, last_run_error = ?, run_count = run_count + 1
-           WHERE id = ?`,
-          Date.now(),
-          nextRunAt,
-          runStartedAt,
-          runId,
-          "error",
-          errorMessage,
-          prompt.id,
-        );
-        continue;
+      try {
+        await this.runDueScheduledPrompt(prompt, workspace, limits, { runId, runStartedAt, scheduledFor });
+      } catch (error) {
+        this.recordScheduledPromptRunFailure(prompt, { runId, runStartedAt, scheduledFor }, error);
       }
-
-      const dispatch = await this.dispatchPrompt(
-        prompt,
-        workspace,
-        scheduledFor,
-        "schedule",
-        runId,
-      );
-      if (!dispatch.accepted) {
-        this.updateAutomationRunById({
-          id: runId,
-          kind: "scheduled_prompt",
-          automationId: prompt.id,
-          status: dispatch.status,
-          message: dispatch.error ?? null,
-        });
-      }
-      const nextRunAt = getNextCronRunAt(prompt.cron_expression, runStartedAt);
-      const enabledAfterRun = Boolean(nextRunAt);
-
-      this.sql.exec(
-        `UPDATE scheduled_prompts
-         SET thread_id = ?, updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = ?, last_run_error = ?, run_count = run_count + 1
-         WHERE id = ?`,
-        dispatch.threadId,
-        Date.now(),
-        enabledAfterRun ? 1 : 0,
-        nextRunAt,
-        runStartedAt,
-        runId,
-        dispatch.status,
-        dispatch.error ?? (!enabledAfterRun ? "No future run found" : null),
-        prompt.id,
-      );
     }
 
     const dueAutomationRows = this.sql
@@ -2609,130 +2568,274 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
 
     for (const row of dueAutomationRows) {
       const automation = this.toAutomation(row);
-      const runStartedAt = Date.now();
-      const scheduledFor = automation.next_run_at ?? runStartedAt;
-      const billingViolation = this.getRuntimeBillingViolation(
-        "deterministic_automation",
-        automation.id,
-        automation.cron_expression,
-        automation.created_by,
-        limits,
-      );
-
-      if (billingViolation) {
-        const errorMessage = `Blocked by billing plan: ${billingViolation}`;
-        const nextRunAt = getNextCronRunAt(
-          automation.cron_expression,
-          runStartedAt + BILLING_BLOCK_RECHECK_MS,
-        );
-        this.insertAutomationRun({
-          id: crypto.randomUUID(),
-          kind: "deterministic_automation",
+      try {
+        await this.runDueDeterministicAutomation(automation, workspace, limits);
+      } catch (error) {
+        console.error("[WorkspaceCronDO] deterministic automation run failed", {
           automationId: automation.id,
-          trigger: "schedule",
-          status: "error",
-          startedAt: scheduledFor,
-          completedAt: Date.now(),
-          message: errorMessage,
+          error: error instanceof Error ? error.message : String(error),
         });
-        this.sql.exec(
-          `UPDATE deterministic_automations
-           SET updated_at = ?, next_run_at = ?, last_run_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = NULL, run_count = run_count + 1
-           WHERE id = ?`,
-          Date.now(),
-          nextRunAt,
-          runStartedAt,
-          "error",
-          errorMessage,
-          automation.id,
-        );
-        continue;
-      }
-
-      const nextRunAt = getNextCronRunAt(
-        automation.cron_expression,
-        runStartedAt,
-      );
-      const enabledAfterRun = Boolean(nextRunAt);
-
-      if (!this.env.DETERMINISTIC_AUTOMATION_WORKFLOWS) {
-        this.insertAutomationRun({
-          id: crypto.randomUUID(),
-          kind: "deterministic_automation",
-          automationId: automation.id,
-          trigger: "schedule",
-          status: "error",
-          startedAt: scheduledFor,
-          completedAt: Date.now(),
-          message:
-            "Deterministic automation workflow binding is not configured",
-        });
-        this.sql.exec(
-          `UPDATE deterministic_automations
-           SET updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = ?, run_count = run_count + 1
-           WHERE id = ?`,
-          Date.now(),
-          enabledAfterRun ? 1 : 0,
-          nextRunAt,
-          runStartedAt,
-          "error",
-          "Deterministic automation workflow binding is not configured",
-          null,
-          automation.id,
-        );
-      } else {
-        const instanceId = crypto.randomUUID();
-        this.insertAutomationRun({
-          id: crypto.randomUUID(),
-          kind: "deterministic_automation",
-          automationId: automation.id,
-          trigger: "schedule",
-          status: "started",
-          startedAt: scheduledFor,
-          message: !enabledAfterRun ? "No future run found" : null,
-          instanceId,
-        });
-        this.sql.exec(
-          `UPDATE deterministic_automations
-           SET updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = ?, run_count = run_count + 1
-           WHERE id = ?`,
-          Date.now(),
-          enabledAfterRun ? 1 : 0,
-          nextRunAt,
-          runStartedAt,
-          "started",
-          !enabledAfterRun ? "No future run found" : null,
-          instanceId,
-          automation.id,
-        );
-        const dispatch = await this.dispatchDeterministicAutomation(
-          automation,
-          workspace,
-          scheduledFor,
-          "schedule",
-          instanceId,
-        );
-        if (dispatch.status === "error") {
-          this.updateDeterministicRunByInstance({
-            automationId: automation.id,
-            instanceId,
-            status: "error",
-            message: dispatch.error ?? "Workflow start failed",
-          });
-          this.sql.exec(
-            `UPDATE deterministic_automations
-             SET updated_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = NULL
-             WHERE id = ? AND last_instance_id = ? AND last_run_status = 'started'`,
-            Date.now(),
-            dispatch.status,
-            dispatch.error ?? "Workflow start failed",
-            automation.id,
-            instanceId,
-          );
-        }
       }
     }
+  }
 
-    await this.scheduleNextAlarm();
+  private async runDueScheduledPrompt(
+    prompt: WorkspaceScheduledPrompt,
+    workspace: WorkspaceInfo,
+    limits: BillingPlanLimits,
+    run: { runId: string; runStartedAt: number; scheduledFor: number },
+  ): Promise<void> {
+    const { runId, runStartedAt, scheduledFor } = run;
+    const billingViolation = this.getRuntimeBillingViolation(
+      "scheduled_prompt",
+      prompt.id,
+      prompt.cron_expression,
+      prompt.created_by,
+      limits,
+    );
+    if (billingViolation) {
+      const errorMessage = `Blocked by billing plan: ${billingViolation}`;
+      const nextRunAt = getNextCronRunAt(
+        prompt.cron_expression,
+        runStartedAt + BILLING_BLOCK_RECHECK_MS,
+      );
+      this.insertAutomationRun({
+        id: runId,
+        kind: "scheduled_prompt",
+        automationId: prompt.id,
+        trigger: "schedule",
+        status: "error",
+        startedAt: scheduledFor,
+        completedAt: Date.now(),
+        message: errorMessage,
+      });
+      this.sql.exec(
+        `UPDATE scheduled_prompts
+         SET updated_at = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = ?, last_run_error = ?, run_count = run_count + 1
+         WHERE id = ?`,
+        Date.now(),
+        nextRunAt,
+        runStartedAt,
+        runId,
+        "error",
+        errorMessage,
+        prompt.id,
+      );
+      return;
+    }
+
+    const dispatch = await this.dispatchPrompt(
+      prompt,
+      workspace,
+      scheduledFor,
+      "schedule",
+      runId,
+    );
+    if (!dispatch.accepted) {
+      this.updateAutomationRunById({
+        id: runId,
+        kind: "scheduled_prompt",
+        automationId: prompt.id,
+        status: dispatch.status,
+        message: dispatch.error ?? null,
+      });
+    }
+    const nextRunAt = getNextCronRunAt(prompt.cron_expression, runStartedAt);
+    const enabledAfterRun = Boolean(nextRunAt);
+
+    this.sql.exec(
+      `UPDATE scheduled_prompts
+       SET thread_id = ?, updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = ?, last_run_error = ?, run_count = run_count + 1
+       WHERE id = ?`,
+      dispatch.threadId,
+      Date.now(),
+      enabledAfterRun ? 1 : 0,
+      nextRunAt,
+      runStartedAt,
+      runId,
+      dispatch.status,
+      dispatch.error ?? (!enabledAfterRun ? "No future run found" : null),
+      prompt.id,
+    );
+  }
+
+  /**
+   * A due prompt whose run threw (an OrgDO call, typically): the attempt is
+   * recorded as an error and the schedule advances like any other finished
+   * run, so the other due rows and the alarm are unaffected.
+   */
+  private recordScheduledPromptRunFailure(
+    prompt: WorkspaceScheduledPrompt,
+    run: { runId: string; runStartedAt: number; scheduledFor: number },
+    error: unknown,
+  ): void {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[WorkspaceCronDO] scheduled prompt run failed", { promptId: prompt.id, runId: run.runId, error: message });
+    const recorded = this.updateAutomationRunById({
+      id: run.runId,
+      kind: "scheduled_prompt",
+      automationId: prompt.id,
+      status: "error",
+      message,
+    });
+    if (!recorded) {
+      this.insertAutomationRun({
+        id: run.runId,
+        kind: "scheduled_prompt",
+        automationId: prompt.id,
+        trigger: "schedule",
+        status: "error",
+        startedAt: run.scheduledFor,
+        completedAt: Date.now(),
+        message,
+      });
+    }
+    const nextRunAt = getNextCronRunAt(prompt.cron_expression, run.runStartedAt);
+    this.sql.exec(
+      `UPDATE scheduled_prompts
+       SET updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_id = ?, last_run_status = 'error', last_run_error = ?, run_count = run_count + 1
+       WHERE id = ?`,
+      Date.now(),
+      nextRunAt ? 1 : 0,
+      nextRunAt,
+      run.runStartedAt,
+      run.runId,
+      message,
+      prompt.id,
+    );
+  }
+
+  private async runDueDeterministicAutomation(
+    automation: WorkspaceDeterministicAutomation,
+    workspace: WorkspaceInfo,
+    limits: BillingPlanLimits,
+  ): Promise<void> {
+    const runStartedAt = Date.now();
+    const scheduledFor = automation.next_run_at ?? runStartedAt;
+    const billingViolation = this.getRuntimeBillingViolation(
+      "deterministic_automation",
+      automation.id,
+      automation.cron_expression,
+      automation.created_by,
+      limits,
+    );
+
+    if (billingViolation) {
+      const errorMessage = `Blocked by billing plan: ${billingViolation}`;
+      const nextRunAt = getNextCronRunAt(
+        automation.cron_expression,
+        runStartedAt + BILLING_BLOCK_RECHECK_MS,
+      );
+      this.insertAutomationRun({
+        id: crypto.randomUUID(),
+        kind: "deterministic_automation",
+        automationId: automation.id,
+        trigger: "schedule",
+        status: "error",
+        startedAt: scheduledFor,
+        completedAt: Date.now(),
+        message: errorMessage,
+      });
+      this.sql.exec(
+        `UPDATE deterministic_automations
+         SET updated_at = ?, next_run_at = ?, last_run_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = NULL, run_count = run_count + 1
+         WHERE id = ?`,
+        Date.now(),
+        nextRunAt,
+        runStartedAt,
+        "error",
+        errorMessage,
+        automation.id,
+      );
+      return;
+    }
+
+    const nextRunAt = getNextCronRunAt(
+      automation.cron_expression,
+      runStartedAt,
+    );
+    const enabledAfterRun = Boolean(nextRunAt);
+
+    if (!this.env.DETERMINISTIC_AUTOMATION_WORKFLOWS) {
+      this.insertAutomationRun({
+        id: crypto.randomUUID(),
+        kind: "deterministic_automation",
+        automationId: automation.id,
+        trigger: "schedule",
+        status: "error",
+        startedAt: scheduledFor,
+        completedAt: Date.now(),
+        message:
+          "Deterministic automation workflow binding is not configured",
+      });
+      this.sql.exec(
+        `UPDATE deterministic_automations
+         SET updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = ?, run_count = run_count + 1
+         WHERE id = ?`,
+        Date.now(),
+        enabledAfterRun ? 1 : 0,
+        nextRunAt,
+        runStartedAt,
+        "error",
+        "Deterministic automation workflow binding is not configured",
+        null,
+        automation.id,
+      );
+    } else {
+      const instanceId = crypto.randomUUID();
+      this.insertAutomationRun({
+        id: crypto.randomUUID(),
+        kind: "deterministic_automation",
+        automationId: automation.id,
+        trigger: "schedule",
+        status: "started",
+        startedAt: scheduledFor,
+        message: !enabledAfterRun ? "No future run found" : null,
+        instanceId,
+      });
+      this.sql.exec(
+        `UPDATE deterministic_automations
+         SET updated_at = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = ?, run_count = run_count + 1
+         WHERE id = ?`,
+        Date.now(),
+        enabledAfterRun ? 1 : 0,
+        nextRunAt,
+        runStartedAt,
+        "started",
+        !enabledAfterRun ? "No future run found" : null,
+        instanceId,
+        automation.id,
+      );
+      // A throw here (an OrgDO or Workflows call) leaves the run "started"
+      // for good unless it is recorded like a refused start.
+      const dispatch = await this.dispatchDeterministicAutomation(
+        automation,
+        workspace,
+        scheduledFor,
+        "schedule",
+        instanceId,
+      ).catch((error: unknown): DeterministicAutomationDispatchResult => ({
+        status: "error",
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      if (dispatch.status === "error") {
+        this.updateDeterministicRunByInstance({
+          automationId: automation.id,
+          instanceId,
+          status: "error",
+          message: dispatch.error ?? "Workflow start failed",
+        });
+        this.sql.exec(
+          `UPDATE deterministic_automations
+           SET updated_at = ?, last_run_status = ?, last_run_error = ?, last_instance_id = NULL
+           WHERE id = ? AND last_instance_id = ? AND last_run_status = 'started'`,
+          Date.now(),
+          dispatch.status,
+          dispatch.error ?? "Workflow start failed",
+          automation.id,
+          instanceId,
+        );
+      }
+    }
   }
 }

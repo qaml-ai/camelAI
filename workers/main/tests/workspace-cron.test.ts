@@ -1069,4 +1069,78 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     expect(runs.runs[0]?.status).toBe('error');
     expect(runs.runs[0]?.message).toBe('workspace_unavailable');
   });
+  /** The cron DO's OrgDO stub, with one method made to throw: an OrgDO RPC failure as the alarm sees it. */
+  async function breakOrgCall(cronStub: DurableObjectStub<WorkspaceCronDO>, method: string, message: string): Promise<void> {
+    await runInDurableObject(cronStub, async (instance: unknown) => {
+      const cron = instance as { getOrgStub: (orgId: string) => object };
+      const real = cron.getOrgStub.bind(cron);
+      cron.getOrgStub = (orgId: string) =>
+        new Proxy(real(orgId), {
+          get(target, prop) {
+            if (prop === method) return async () => { throw new Error(message); };
+            // An RPC stub's methods are called through the stub itself (no bind: that is a remote call too).
+            return (...args: unknown[]) => (target as unknown as Record<string | symbol, (...a: unknown[]) => unknown>)[prop](...args);
+          },
+        });
+    });
+  }
+
+  async function armedAlarm(cronStub: DurableObjectStub<WorkspaceCronDO>): Promise<number | null> {
+    return await runInDurableObject(cronStub, async (instance: { ctx: DurableObjectState }) => instance.ctx.storage.getAlarm());
+  }
+
+  it('records a due prompt whose run throws, advances it, and keeps the alarm armed', async () => {
+    const { userId } = await createUser(testEnv, testEmail(), 'password123', 'Cron Owner');
+    const { org } = await createOrg(testEnv, 'Cron Org', userId);
+    const workspaceId = (await listUserWorkspaces(testEnv, userId, org.id))[0]!.id;
+    const cronStub = testEnv.WORKSPACE_CRON.get(testEnv.WORKSPACE_CRON.idFromName(workspaceId)) as DurableObjectStub<WorkspaceCronDO>;
+    const first = await cronStub.createScheduledPrompt({ workspaceId, name: 'First', prompt: 'One.', cronExpression: '0 * * * *', createdBy: userId });
+    const second = await cronStub.createScheduledPrompt({ workspaceId, name: 'Second', prompt: 'Two.', cronExpression: '0 * * * *', createdBy: userId });
+    const nextRun = first.next_run_at!;
+    expect(second.next_run_at).toBe(nextRun);
+
+    // ensureRunnableThread's OrgDO read throws for every due row.
+    await breakOrgCall(cronStub, 'getThread', 'OrgDO unavailable');
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    useFixedTime(new Date(nextRun).toISOString());
+    await expect(cronStub.runDueAutomationsForTest(workspaceId)).resolves.toBeUndefined();
+    consoleError.mockRestore();
+
+    for (const prompt of await cronStub.listScheduledPrompts(workspaceId)) {
+      expect(prompt.enabled).toBe(true);
+      expect(prompt.next_run_at).toBeGreaterThan(nextRun);
+      expect(prompt.last_run_at).toBe(nextRun);
+      expect(prompt.last_run_status).toBe('error');
+      expect(prompt.last_run_error).toBe('OrgDO unavailable');
+      expect(prompt.run_count).toBe(1);
+      const runs = await cronStub.listAutomationRunsPage(workspaceId, { kind: 'scheduled_prompt', automationId: prompt.id, limit: 5 });
+      expect(runs.runs.map((run) => [run.status, run.message])).toEqual([['error', 'OrgDO unavailable']]);
+    }
+    const alarm = await armedAlarm(cronStub);
+    expect(alarm).toBeTypeOf('number');
+    expect(alarm!).toBeGreaterThan(nextRun);
+  });
+
+  it('advances due prompts and keeps the alarm armed when the org plan cannot be read', async () => {
+    const { userId } = await createUser(testEnv, testEmail(), 'password123', 'Cron Owner');
+    const { org } = await createOrg(testEnv, 'Cron Org', userId);
+    const workspaceId = (await listUserWorkspaces(testEnv, userId, org.id))[0]!.id;
+    const cronStub = testEnv.WORKSPACE_CRON.get(testEnv.WORKSPACE_CRON.idFromName(workspaceId)) as DurableObjectStub<WorkspaceCronDO>;
+    const created = await cronStub.createScheduledPrompt({ workspaceId, name: 'Hourly', prompt: 'Go.', cronExpression: '0 * * * *', createdBy: userId });
+    const nextRun = created.next_run_at!;
+
+    await breakOrgCall(cronStub, 'getInfo', 'OrgDO unavailable');
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    useFixedTime(new Date(nextRun).toISOString());
+    await expect(cronStub.runDueAutomationsForTest(workspaceId)).resolves.toBeUndefined();
+    consoleWarn.mockRestore();
+
+    const after = (await cronStub.listScheduledPrompts(workspaceId))[0]!;
+    expect(after.enabled).toBe(true);
+    expect(after.next_run_at).toBeGreaterThan(nextRun);
+    expect(after.last_run_status).toBe('error');
+    expect(after.last_run_error).toBe('billing_limits_unavailable');
+    expect(after.run_count).toBe(1);
+    expect(await armedAlarm(cronStub)).toBeGreaterThan(nextRun);
+  });
 });

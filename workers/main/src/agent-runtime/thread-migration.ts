@@ -22,6 +22,7 @@ import { RuntimeRunRefused, resolveThreadRuntimeRoute, runtimeAgentModel, syncRo
 import { runtimeApi } from "./runtime-api.js";
 import { runtimeDirectThreadsEnabled } from "./thread-runtime.js";
 import { recordRuntimeMigration } from "./runtime-thread-telemetry.js";
+import { recordErrorEvent } from "../observability.js";
 
 /** Tool results longer than this are shortened (their head and tail kept). */
 export const MAX_TOOL_RESULT_CHARS = 64 * 1024;
@@ -349,6 +350,7 @@ function orgStub(env: ChatEnv, orgId: string) {
     }): Promise<ThreadRuntimeRecord | null>;
     getMember(userId: string): Promise<OrgMember | null>;
     getMembers(): Promise<OrgMember[]>;
+    getWorkspaceIntegration(workspaceId: string, integrationId: string): Promise<{ created_by?: string | null } | null>;
   };
 }
 
@@ -376,6 +378,34 @@ export async function directRuntimeRow(
 }
 
 /**
+ * Who connected a channel: the OrgDO integration row (where every install and
+ * reauth writes), else the WorkspaceDO row a connection installed before OrgDO
+ * owned workspace integrations still has.
+ */
+async function channelConnectionOwner(
+  env: ChatEnv,
+  org: ReturnType<typeof orgStub>,
+  context: ChatContextState,
+  connectionId: string,
+): Promise<string | null> {
+  const scope = { component: "thread_migration", orgId: context.orgId, workspaceId: context.workspaceId, threadId: context.threadId, sampleIndex: connectionId };
+  try {
+    const owner = (await org.getWorkspaceIntegration(context.workspaceId, connectionId))?.created_by?.trim();
+    if (owner) return owner;
+  } catch (error) {
+    recordErrorEvent(env, { ...scope, event: "channel_connection_owner_lookup_failed", operation: "org_integration", status: "failed", error });
+  }
+  if (!env.WORKSPACE) return null;
+  try {
+    const owner = (await env.WORKSPACE.get(env.WORKSPACE.idFromName(context.workspaceId)).getIntegration(connectionId))?.created_by?.trim();
+    if (owner) return owner;
+  } catch (error) {
+    recordErrorEvent(env, { ...scope, event: "channel_connection_owner_lookup_failed", operation: "workspace_integration", status: "failed", error });
+  }
+  return null;
+}
+
+/**
  * Who a moved thread's agent acts for: its creator when that is a member;
  * for a channel thread (created by "slack", "telegram", …) the member who
  * connected the channel; else (a "system" scheduled thread) the org's owner.
@@ -384,11 +414,8 @@ export async function migrationSubject(env: ChatEnv, thread: OrgThread, context:
   const org = orgStub(env, context.orgId);
   const creator = thread.created_by?.trim();
   if (creator && await org.getMember(creator)) return creator;
-  if (thread.channel_connection_id && env.WORKSPACE) {
-    const integration = await env.WORKSPACE.get(env.WORKSPACE.idFromName(context.workspaceId))
-      .getIntegration(thread.channel_connection_id)
-      .catch(() => null);
-    const owner = integration?.created_by?.trim();
+  if (thread.channel_connection_id) {
+    const owner = await channelConnectionOwner(env, org, context, thread.channel_connection_id);
     if (owner) return owner;
   }
   const members = await org.getMembers();

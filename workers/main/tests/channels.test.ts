@@ -616,4 +616,64 @@ describe("channels", () => {
       userId: "user-org-owner-1",
     }));
   });
+
+  it("falls back to the legacy WorkspaceDO row, and records the failure, when OrgDO cannot answer", async () => {
+    getOrgStubMock.mockReturnValue({
+      getWorkspaceIntegration: vi.fn(async () => { throw new Error("org down"); }),
+    });
+    const getIntegration = vi.fn(async () => ({ id: "int-slack-legacy", created_by: "user-legacy-owner" }));
+    const errorPoints: Array<{ blobs?: unknown[] }> = [];
+    const eventPoints: Array<{ blobs?: unknown[] }> = [];
+    const env = {
+      WORKSPACE: { idFromName: (name: string) => name, get: () => ({ getIntegration }) },
+      ERROR_ANALYTICS: { writeDataPoint: (point: { blobs?: unknown[] }) => { errorPoints.push(point); } },
+      OBSERVABILITY_EVENTS: { writeDataPoint: (point: { blobs?: unknown[] }) => { eventPoints.push(point); } },
+    } as never;
+    startChannelRuntimeTurnMock.mockResolvedValue({ status: "accepted" } as never);
+
+    const result = await enqueueChannelMessage(env, {
+      channelKind: "slack",
+      threadId: "thread-slack-1",
+      workspaceId: "workspace-1",
+      orgId: "org-1",
+      connectionId: "int-slack-legacy",
+      userName: "Alice",
+      userEmail: null,
+      message: "hi from slack",
+      clientMessageId: "slack:123",
+    });
+
+    expect(result).toEqual({ status: "accepted" });
+    expect(getIntegration).toHaveBeenCalledWith("int-slack-legacy");
+    expect(startChannelRuntimeTurnMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: "user-legacy-owner" }));
+    expect(errorPoints.map((point) => point.blobs?.[0])).toEqual(["channel_connection_owner_lookup_failed"]);
+    expect(errorPoints[0]?.blobs?.[2]).toBe("org_integration");
+    expect(eventPoints.map((point) => point.blobs?.[0])).not.toContain("channel_connection_owner_missing");
+  });
+
+  it("records a missing owner when neither OrgDO nor WorkspaceDO knows the connection", async () => {
+    getOrgStubMock.mockReturnValue({ getWorkspaceIntegration: vi.fn(async () => null) });
+    const eventPoints: Array<{ blobs?: unknown[] }> = [];
+    const env = {
+      WORKSPACE: { idFromName: (name: string) => name, get: () => ({ getIntegration: vi.fn(async () => null) }) },
+      OBSERVABILITY_EVENTS: { writeDataPoint: (point: { blobs?: unknown[] }) => { eventPoints.push(point); } },
+    } as never;
+    startChannelRuntimeTurnMock.mockResolvedValue({ status: "error", error: "No workspace member to act for this channel message" } as never);
+
+    await enqueueChannelMessage(env, {
+      channelKind: "discord",
+      threadId: "thread-discord-1",
+      workspaceId: "workspace-1",
+      orgId: "org-1",
+      connectionId: "int-discord-1",
+      userName: "Alice",
+      userEmail: null,
+      message: "hi from discord",
+      clientMessageId: "discord:123",
+    });
+
+    expect(startChannelRuntimeTurnMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: null }));
+    const missing = eventPoints.find((point) => point.blobs?.[0] === "channel_connection_owner_missing");
+    expect(missing?.blobs?.slice(9, 11)).toEqual(["workspace-1", "org-1"]);
+  });
 });

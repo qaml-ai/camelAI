@@ -23,6 +23,7 @@ import type { ChatEnv } from "./chat-thread/types.js";
 import { RUNTIME_TOOL_PREFIX } from "../../../src/lib/agent-runtime-shared.js";
 import { startChannelRuntimeTurn } from "./agent-runtime/channel-turns.js";
 import { pinNewThreadToRuntime } from "./agent-runtime/thread-runtime.js";
+import { recordErrorEvent, recordObservabilityEvent } from "./observability.js";
 import {
   readOrgModelPickerConfig,
   readWorkspaceModelPickerConfig,
@@ -372,26 +373,33 @@ async function channelConnectionOwner(
   connectionId: string | undefined,
 ): Promise<string | null> {
   if (!workspaceId || !connectionId) return null;
+  const scope = { component: "channels", orgId: orgId ?? null, workspaceId, sampleIndex: connectionId };
+  // Every install and reauth path writes the connection to OrgDO
+  // (getWorkspaceIntegration); that is where a current connection lives.
   if (orgId) {
     try {
-      const orgStub = getOrgStub(env, orgId);
-      const integration = typeof orgStub?.getWorkspaceIntegration === "function"
-        ? await orgStub.getWorkspaceIntegration(workspaceId, connectionId)
-        : null;
-      const orgOwner = integration?.created_by?.trim();
-      if (orgOwner) return orgOwner;
+      const integration = await getOrgStub(env, orgId).getWorkspaceIntegration(workspaceId, connectionId);
+      const owner = integration?.created_by?.trim();
+      if (owner) return owner;
     } catch (error) {
-      console.warn("[channels] could not read the channel connection's owner from OrgDO", error);
+      recordErrorEvent(env, { ...scope, event: "channel_connection_owner_lookup_failed", operation: "org_integration", status: "failed", error });
     }
   }
-  if (!env.WORKSPACE) return null;
-  try {
-    const integration = await env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId)).getIntegration(connectionId);
-    return integration?.created_by?.trim() || null;
-  } catch (error) {
-    console.warn("[channels] could not read the channel connection's owner", error);
-    return null;
+  // Legacy rows: a connection installed before OrgDO owned workspace
+  // integrations has only a WorkspaceDO row.
+  if (env.WORKSPACE) {
+    try {
+      const integration = await env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId)).getIntegration(connectionId);
+      const owner = integration?.created_by?.trim();
+      if (owner) return owner;
+    } catch (error) {
+      recordErrorEvent(env, { ...scope, event: "channel_connection_owner_lookup_failed", operation: "workspace_integration", status: "failed", error });
+    }
   }
+  // Without an owner the turn fails downstream ("No workspace member to act
+  // for this channel message"); this is the countable signal for that.
+  recordObservabilityEvent(env, { ...scope, event: "channel_connection_owner_missing", severity: "warn", operation: "resolve_owner", status: "missing" });
+  return null;
 }
 
 /** Where a conversation that had to leave a thread (it could never move to the runtime) continues. */

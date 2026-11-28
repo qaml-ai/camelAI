@@ -273,7 +273,7 @@ describe("migrateThreadToRuntime", () => {
 
   function fakeEnv(
     answer: DoMigrationResult,
-    options: { row?: typeof ROW | null; rows?: Array<typeof ROW | null>; thread?: Record<string, unknown> | null; connectionOwner?: string | null; relay?: object | null; flags?: Record<string, string>; status?: { state: string | null } } = {},
+    options: { row?: typeof ROW | null; rows?: Array<typeof ROW | null>; thread?: Record<string, unknown> | null; connectionOwner?: string | null; legacyConnectionOwner?: string | null; relay?: object | null; flags?: Record<string, string>; status?: { state: string | null } } = {},
   ) {
     const chat = {
       migrateToRuntime: vi.fn(async () => answer),
@@ -286,8 +286,9 @@ describe("migrateThreadToRuntime", () => {
       setThreadRuntimeAgent: vi.fn(async () => ROW),
       getMember: vi.fn(async (id: string) => MEMBERS.find((member) => member.user_id === id) ?? null),
       getMembers: vi.fn(async () => MEMBERS),
+      getWorkspaceIntegration: vi.fn(async () => (options.connectionOwner ? { created_by: options.connectionOwner } : null)),
     };
-    const workspace = { getIntegration: vi.fn(async () => (options.connectionOwner ? { created_by: options.connectionOwner } : null)) };
+    const workspace = { getIntegration: vi.fn(async () => (options.legacyConnectionOwner ? { created_by: options.legacyConnectionOwner } : null)) };
     const env = {
       ...options.flags,
       AGENT_RUNTIME_DEFINITION: "def_1",
@@ -403,9 +404,14 @@ describe("migrateThreadToRuntime", () => {
   });
 
   it("acts for the channel's connection owner, or the org's owner, when the creator is no member", async () => {
-    const channel = fakeEnv({ status: "busy", reason: "running" }, { thread: { workspace_id: "ws1", created_by: "slack", channel_connection_id: "conn1" }, connectionOwner: "connector" });
+    const channel = fakeEnv({ status: "busy", reason: "running" }, { thread: { workspace_id: "ws1", created_by: "slack", channel_connection_id: "conn1" }, connectionOwner: "connector", legacyConnectionOwner: "stale" });
     await migrateThreadToRuntime(channel.env, context);
     expect(channel.chat.migrateToRuntime).toHaveBeenCalledWith(expect.objectContaining({ subject: "connector" }));
+    expect(channel.org.getWorkspaceIntegration).toHaveBeenCalledWith("ws1", "conn1");
+    // A connection installed before OrgDO owned workspace integrations has only its WorkspaceDO row.
+    const legacy = fakeEnv({ status: "busy", reason: "running" }, { thread: { workspace_id: "ws1", created_by: "slack", channel_connection_id: "conn1" }, legacyConnectionOwner: "legacy-connector" });
+    await migrateThreadToRuntime(legacy.env, context);
+    expect(legacy.chat.migrateToRuntime).toHaveBeenCalledWith(expect.objectContaining({ subject: "legacy-connector" }));
     const scheduled = fakeEnv({ status: "busy", reason: "running" }, { thread: { workspace_id: "ws1", created_by: "system" } });
     await migrateThreadToRuntime(scheduled.env, context);
     expect(scheduled.chat.migrateToRuntime).toHaveBeenCalledWith(expect.objectContaining({ subject: "owner1" }));

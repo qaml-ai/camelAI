@@ -161,8 +161,47 @@ export function classifyOutboundUrl(rawUrl: string): { allowed: true; url: URL }
   return { allowed: true, url };
 }
 
+/** Same ceiling as the Fetch standard's redirect limit. */
+const MAX_OUTBOUND_REDIRECTS = 20;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function discardBody(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => {});
+  } catch {}
+}
+
 export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGateProps> {
   private requestCount = 0;
+
+  private blockedResponse(
+    quotaTier: AppQuotaTier,
+    maxSubrequests: number,
+    detail: { reason: string; redirectedFrom?: string } | 'budget',
+  ): Response {
+    emitAppUsageMetric(this.env.APP_USAGE_AE, {
+      dispatchScriptName: this.ctx.props?.dispatchScriptName ?? 'unknown',
+      orgId: this.ctx.props?.orgId ?? '',
+      eventKind: 'outbound_blocked',
+      quotaTier,
+      subrequests: detail === 'budget' ? this.requestCount : 1,
+      quotaTripped: true,
+    });
+    if (detail === 'budget') {
+      return new Response(
+        JSON.stringify({ error: 'Outbound subrequest budget exceeded', limit: maxSubrequests }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        error: 'Outbound request blocked by platform egress policy',
+        reason: detail.reason,
+        ...(detail.redirectedFrom ? { redirected_from: detail.redirectedFrom } : {}),
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
 
   async fetch(request: Request): Promise<Response> {
     const quotaTier = resolveQuotaTier(this.ctx.props?.quotaTier);
@@ -170,54 +209,78 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
     const maxSubrequests = this.ctx.props?.maxSubrequests ?? limits?.maxSubrequestsPerRequest ?? 0;
 
     if (maxSubrequests > 0 && this.requestCount >= maxSubrequests) {
-      emitAppUsageMetric(this.env.APP_USAGE_AE, {
-        dispatchScriptName: this.ctx.props?.dispatchScriptName ?? 'unknown',
-        orgId: this.ctx.props?.orgId ?? '',
-        eventKind: 'outbound_blocked',
-        quotaTier,
-        subrequests: this.requestCount,
-        quotaTripped: true,
-      });
-      return new Response(
-        JSON.stringify({
-          error: 'Outbound subrequest budget exceeded',
-          limit: maxSubrequests,
-        }),
-        { status: 429, headers: { 'Content-Type': 'application/json' } },
-      );
+      return this.blockedResponse(quotaTier, maxSubrequests, 'budget');
     }
 
     const check = classifyOutboundUrl(request.url);
     if (!check.allowed) {
-      emitAppUsageMetric(this.env.APP_USAGE_AE, {
-        dispatchScriptName: this.ctx.props?.dispatchScriptName ?? 'unknown',
-        orgId: this.ctx.props?.orgId ?? '',
-        eventKind: 'outbound_blocked',
-        quotaTier,
-        subrequests: 1,
-        quotaTripped: true,
-      });
-      return new Response(
-        JSON.stringify({
-          error: 'Outbound request blocked by platform egress policy',
-          reason: check.reason,
-        }),
-        { status: 403, headers: { 'Content-Type': 'application/json' } },
-      );
+      return this.blockedResponse(quotaTier, maxSubrequests, { reason: check.reason });
     }
 
     this.requestCount += 1;
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-do-bridge');
     headers.delete('x-camelai-migration-sig');
-    const init: RequestInit = {
-      method: request.method,
-      headers,
-      redirect: request.redirect,
-    };
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      init.body = request.body;
+    let method = request.method;
+    let body: ReadableStream | null = method !== 'GET' && method !== 'HEAD' ? request.body : null;
+    let url = check.url;
+
+    // Redirects are followed here, not by the network fetch, so every hop is classified
+    // against the same egress policy as the first URL: a public host answering with
+    // `Location: http://169.254.169.254/...` must not reach the metadata service.
+    for (let hop = 0; ; hop += 1) {
+      const response = await fetch(new Request(url.toString(), { method, headers, body, redirect: 'manual' }));
+      const location = response.headers.get('location');
+      if (!REDIRECT_STATUSES.has(response.status) || !location) return response;
+      // workerd only implements "follow" and "manual".
+      if (request.redirect === 'manual') return response;
+
+      let next: URL;
+      try {
+        next = new URL(location, url);
+      } catch {
+        // An unparseable Location is the origin's problem: hand the redirect to the app.
+        return response;
+      }
+      const nextCheck = classifyOutboundUrl(next.toString());
+      if (!nextCheck.allowed) {
+        discardBody(response);
+        return this.blockedResponse(quotaTier, maxSubrequests, {
+          reason: nextCheck.reason,
+          redirectedFrom: url.toString(),
+        });
+      }
+      if (hop + 1 >= MAX_OUTBOUND_REDIRECTS) {
+        discardBody(response);
+        throw new TypeError(`Too many redirects following ${request.url}`);
+      }
+      // Each followed hop is a subrequest of its own.
+      if (maxSubrequests > 0 && this.requestCount >= maxSubrequests) {
+        discardBody(response);
+        return this.blockedResponse(quotaTier, maxSubrequests, 'budget');
+      }
+
+      const switchToGet =
+        response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST');
+      if (switchToGet) {
+        method = 'GET';
+        body = null;
+        for (const name of ['content-type', 'content-length', 'content-encoding', 'content-language', 'content-location', 'transfer-encoding']) {
+          headers.delete(name);
+        }
+      } else if (body) {
+        // 307/308 must replay the body and the stream was consumed by the first hop.
+        // The app gets the redirect itself and can re-issue the request.
+        return response;
+      }
+      if (next.origin !== url.origin) {
+        // Match the Fetch standard: credentials do not follow a cross-origin redirect.
+        headers.delete('authorization');
+        headers.delete('cookie');
+      }
+      discardBody(response);
+      this.requestCount += 1;
+      url = nextCheck.url;
     }
-    return fetch(new Request(check.url.toString(), init));
   }
 }

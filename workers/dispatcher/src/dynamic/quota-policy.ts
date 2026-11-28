@@ -53,7 +53,7 @@ export const QUOTA_LIMITS_BY_TIER: Record<Exclude<AppQuotaTier, 'exempt'>, Shard
     alarmMinIntervalMs: 10_000,
     alarmDailyBudget: 10_000,
   },
-  // Enterprise tier (e.g. SECLOCK, BrandRank.ai, Rubicon9): 100x Free limits +
+  // Enterprise tier: 100x Free limits +
   // 8 GiB SQLite DB cap so high-volume enterprise analytics & DO workloads run
   // with full real-time visibility and zero disruption.
   enterprise: {

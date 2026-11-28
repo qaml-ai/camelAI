@@ -3,10 +3,8 @@
  * Resumable WfP -> Dynamic Workers Migration CLI (Cohorts A, B, and C).
  *
  * Enterprise & VIP Zero-Disruption Safeguards:
- * - By default, ALL Enterprise orgs — including SECLOCK (`gmie6a`, `seclock`, `qn5nuk`),
- *   BrandRank.ai (`brandrankai-bc3`), Rubicon9 (`rubicon9-c7c`, `rubicon9-e75`), SCX (`r17qk2`),
- *   and Sanjay (`sanjay-05a`, `6itpbw`) — are PROTECTED and SKIPPED unless explicitly opted in
- *   via `--include-enterprise` or `--script <exact-dispatch-name>`.
+ * - By default, every org in PROTECTED_ENTERPRISE_ORG_SLUGS is PROTECTED and SKIPPED unless explicitly
+ *   opted in via `--include-enterprise` or `--script <exact-dispatch-name>`.
  * - When an Enterprise org IS migrated, it automatically receives `quota_tier: "enterprise"`
  *   (100x Free SQLite limits + 8 GiB shard DB cap + no CPU clamp).
  * - Always supports instant `<1s` rollback via `--rollback <dispatchScriptName>`.
@@ -41,19 +39,19 @@ import {
 } from '../workers/dispatcher/src/dynamic/migration-protocol.ts';
 
 /**
- * Protected Enterprise / VIP org slugs (including SECLOCK).
+ * Protected Enterprise org slugs.
  * Never touched by batch migration waves unless `--include-enterprise` is explicitly passed.
  */
 export const PROTECTED_ENTERPRISE_ORG_SLUGS = new Set([
-  'gmie6a',          // SECLOCK (enterprise, highest-paying VIP customer)
-  'seclock',         // John Della Vecchia (SECLOCK)
-  'qn5nuk',          // Lalique SECLOCK
-  'brandrankai-bc3', // BrandRank.ai (enterprise)
-  'rubicon9-c7c',    // TMC x Rubicon9 (enterprise)
-  'rubicon9-e75',    // R9 PoC (enterprise)
-  'r17qk2',          // SCX (enterprise)
-  'sanjay-05a',      // Sanjay (enterprise)
-  '6itpbw',          // Sanjay Lohani (enterprise)
+  'gmie6a',
+  'seclock',
+  'qn5nuk',
+  'brandrankai-bc3',
+  'rubicon9-c7c',
+  'rubicon9-e75',
+  'r17qk2',
+  'sanjay-05a',
+  '6itpbw',
 ]);
 
 interface CliOptions {

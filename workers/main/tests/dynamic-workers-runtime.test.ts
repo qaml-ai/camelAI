@@ -468,7 +468,7 @@ describe("dispatcher edge routing for runtime_mode=dynamic", () => {
 });
 
 describe("enterprise tier & zero-data-loss migration protocol", () => {
-  it("maps enterprise billing plans (e.g. SECLOCK) to 100x high-limit enterprise quota tier", () => {
+  it("maps enterprise billing plans to 100x high-limit enterprise quota tier", () => {
     expect(billingPlanToQuotaTier("enterprise")).toBe("enterprise");
     expect(billingPlanToQuotaTier("pro")).toBe("pro");
     expect(billingPlanToQuotaTier("team")).toBe("pro");
@@ -480,7 +480,7 @@ describe("enterprise tier & zero-data-loss migration protocol", () => {
     expect(enterpriseLimits.maxRowsReadPerDay).toBe(2_500_000_000);
     expect(enterpriseLimits.maxDbSizeBytes).toBe(8 * 1024 * 1024 * 1024);
 
-    // Heavy SECLOCK-scale query (5M reads / 200k writes) passes enterprise tier effortlessly
+    // Heavy enterprise-scale query (5M reads / 200k writes) passes enterprise tier effortlessly
     const state = {
       ...createEmptyShardQuotaState(),
       rowsWritten: 200_000,

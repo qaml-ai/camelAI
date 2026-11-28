@@ -5,6 +5,8 @@ description: Safely query PlanetScale Postgres across camel-bots, camelRun, and 
 
 # PlanetScale Postgres
 
+**For high-volume ad-hoc event/product/error/latency/cost queries across CamelRun v2, camel-bots, and camelAI, default to the `cloudflare-analytics-engine` skill.** Use this Postgres skill for read-only inspection of mutable relational state or joins in camel-bots. CamelRun v2 uses SQLite-backed Cloudflare Durable Objects plus WAE, not Postgres; the `camelrun-proto` entry below is a separate prototype.
+
 ## Golden safety rules
 
 1. **Read-only by default.** Every investigation query runs inside `BEGIN TRANSACTION READ ONLY`, followed by `SET LOCAL statement_timeout = '15s'`, then the query and `COMMIT`. Never run `INSERT`, `UPDATE`, `DELETE`, `ALTER`, `DROP`, `TRUNCATE`, or `CREATE` during ad-hoc investigation. A migration or repair requires an explicit user request and verification of the exact target and SQL; this helper never enables writes.
@@ -80,6 +82,34 @@ node .agents/skills/planetscale-postgres/scripts/query.mjs --via env --env TEAM_
 ```
 
 Default lookup is `PLANETSCALE_DATABASE_URL`, then `DATABASE_URL`; `--env NAME` selects a specific variable. An alias labels the intended target but does not override a supplied URL. Check that an existing `DATABASE_URL` belongs to the requested environment. `--via auto` tries the selected environment variable(s), then AWS when the alias has a secret, then PlanetScale CLI; use an explicit backend when investigating an authentication failure or when target ambiguity matters.
+
+### Granting teammate access to camel-bots
+
+An organization admin can invite a teammate from [PlanetScale organization members](https://app.planetscale.com/miguel-vercantez/settings/members). After accepting the invitation with appropriate database access, the teammate runs:
+
+```bash
+pscale auth login
+node .agents/skills/planetscale-postgres/scripts/query.mjs --via pscale --db camel-bots --tables
+```
+
+Alternatively, create or use a dedicated read-only role such as `team-readonly` for `miguel-vercantez` / `camel-bots` / `main` (host `aws-us-west-2-3.pg.psdb.cloud`, logical database `postgres`). Share its complete connection URL through the team's secret manager. To enter that URL privately in Bash and query with the helper:
+
+```bash
+IFS= read -r -s -p 'Read-only database URL: ' PLANETSCALE_DATABASE_URL
+printf '\n'
+export PLANETSCALE_DATABASE_URL
+node .agents/skills/planetscale-postgres/scripts/query.mjs --via env --db camel-bots --tables
+unset PLANETSCALE_DATABASE_URL
+```
+
+Keep the one-time password and credential-bearing URL out of this skill and shared output. `team-readonly` is a named credential role, not a valid `pscale shell --role` value; the CLI login path uses `reader`. A role's name alone does not establish read privileges.
+
+For an explicitly requested initial setup by an owner, the read-only role creation command is below. Check existing roles with `pscale role list camel-bots main --org miguel-vercantez` first so you do not duplicate an existing role, then capture the one-time output and save it to the team's secret manager without echoing it:
+
+```bash
+role_credentials="$(pscale role create camel-bots main team-readonly \
+  --org miguel-vercantez --inherited-roles pg_read_all_data --format json)"
+```
 
 ## Query workflows
 

@@ -111,11 +111,12 @@ workers/main/src/embedded-skills.ts
 .admin_key
 .bedrock_key
 .slack_token
-# Keep local Claude state private while sharing this portable skill entrypoint.
+# Keep local Claude state private while sharing these portable skill entrypoints.
 .claude/*
 !.claude/skills/
 .claude/skills/*
 !.claude/skills/planetscale-postgres
+!.claude/skills/cloudflare-analytics-engine
 .codex/
 .selfhost/
 .env.selfhost

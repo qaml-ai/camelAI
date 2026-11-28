@@ -30,6 +30,7 @@ import {
 } from "./chat-thread/render-archive-export";
 import { piMessagesToParsedMessages } from "./pi-message-export";
 import type { DoMigrationRequest, DoMigrationResult } from "./agent-runtime/thread-migration";
+import type { DoHistorySeedResult } from "./agent-runtime/v2-history";
 import type { RelayRuntimeAgent } from "./agent-runtime/channel-turns";
 import type {
   AgentEvalParsedMessage,
@@ -184,6 +185,15 @@ export class ChatThreadDO extends DurableObject<ChatEnv> {
   /** End a failed move's backoff (the admin retry route): the next open or send may move the thread. */
   clearRuntimeMigrationBackoff(): boolean {
     return this.migration.clearBackoff();
+  }
+  /**
+   * Seed a camelRun v2 agent made for this thread (a v1 thread promoted to v2,
+   * or one promoted empty being repaired: agent-runtime/thread-runtime.ts)
+   * with the history this DO holds, as a move imports it. The import never
+   * doubles a history the agent already has.
+   */
+  async seedRuntimeAgentHistory(agentId: string): Promise<DoHistorySeedResult> {
+    return await this.migration.seedHistory(agentId);
   }
 
   /** The move's alarm: undo an abandoned one, finish a commit, delete a failed attempt's agent. */

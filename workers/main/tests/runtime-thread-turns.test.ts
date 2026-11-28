@@ -18,6 +18,7 @@ import { getOrCreateChannelThread } from "../src/channels";
 import {
   abortRuntimeThread,
   answerRuntimeInput,
+  ensureLegacyThreadPromotedToV2,
   mintRuntimeBrowserToken,
   pinNewThreadToRuntime,
   prewarmThreadAgent,
@@ -789,5 +790,38 @@ describe("runtime seed request options", () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ token: "t", expiresAt: 1 }));
     await mintRuntimeBrowserToken(runtimeEnv, { agentId: "agent", keyScope: null } as never, "u", undefined, signal);
     expect(fetcher).toHaveBeenCalledWith(expect.stringContaining("/browser-tokens"), expect.objectContaining({ signal }));
+  });
+});
+
+describe("a v1 thread promoted to camelRun v2", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("gets a v2 agent under its -v2 key, seeded from what ChatThreadDO holds, and a row that says so", async () => {
+    const { userId } = await createUser(testEnv, `promote-${crypto.randomUUID()}@example.com`, "password", "Promoted");
+    const { org, defaultWorkspaceId } = await createOrg(testEnv, "Promote Org", userId);
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const thread = await orgStub.createThread(defaultWorkspaceId as string, "Old v1 thread", userId);
+    await orgStub.setThreadRuntimeAgent(thread.id, { agentId: "client_old", model: CAMEL_CODE_RUNTIME_MODEL, keyScope: "hosted", configured: { thinkingLevel: "low", promptVersion: RUNTIME_PROMPT_VERSION } });
+    const hostedEnv = {
+      ...runtimeEnv, CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "gw-token",
+      WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2", AGENT_RUNTIME_V2_API_TOKEN: "test-key",
+      AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+    } as ChatEnv;
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/chiridion-thread-${thread.id}-v2`]: () => Response.json({ id: "agt_promoted" }),
+    }, "https://run.camelai.com");
+    const context = { orgId: org.id, workspaceId: defaultWorkspaceId as string, threadId: thread.id, userId, userName: null, userEmail: null };
+    const row = (await orgStub.getThreadRuntime(thread.id))!;
+    expect(row.runtimeVersion).toBeUndefined();
+    const promoted = await ensureLegacyThreadPromotedToV2(hostedEnv, context, row, userId);
+    expect(promoted).toMatchObject({ runtimeVersion: "v2", agentId: "agt_promoted" });
+    // The DO never held this thread: nothing to seed, and the row says so (the repair skips it).
+    expect(promoted.configured).toMatchObject({
+      agentKey: `chiridion-thread-${thread.id}-v2`,
+      migratedFromV1AgentId: "client_old",
+      historySeed: { status: "empty" },
+    });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([`PUT /v2/agents/chiridion-thread-${thread.id}-v2`]);
+    expect(await orgStub.getThreadRuntime(thread.id)).toMatchObject({ runtimeVersion: "v2", agentId: "agt_promoted" });
   });
 });

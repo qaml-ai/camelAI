@@ -41,6 +41,8 @@ import {
   type ThreadModelFallback,
 } from "./run-gates";
 import { recordRuntimeAgentPrewarm, recordRuntimeSendTiming } from "./runtime-thread-telemetry";
+import { recordErrorEvent, recordObservabilityEvent } from "../observability";
+import { v2ThreadAgentKey, type DoHistorySeedResult, type HistorySeedRecord } from "./v2-history";
 import { recordWorkspaceThreadStreaming } from "../thread-status";
 
 /** How long a browser token lives; the watcher renews it a minute before. */
@@ -146,6 +148,11 @@ export async function ensureLegacyThreadPromotedToV2(
     agentKey,
     v2WireKeyScope(keyScope),
   );
+  // The v1 agent's own history went with v1. What ChatThreadDO still holds
+  // (the thread up to its move to v1) seeds the v2 agent, so the thread is
+  // not promoted empty; the row records what was seeded (the repair path
+  // finds the ones that were not).
+  const historySeed = await seedV2AgentHistory(env, context, agentId, "promote");
   const promoted = await onceMore("promote_v2", () =>
     org.promoteLegacyThreadToV2(context.threadId, {
       agentId,
@@ -154,10 +161,64 @@ export async function ensureLegacyThreadPromotedToV2(
       configured: {
         thinkingLevel,
         promptVersion: RUNTIME_PROMPT_VERSION,
+        agentKey,
+        historySeed,
         ...(v1AgentId ? { migratedFromV1AgentId: v1AgentId } : {}),
       },
     }));
   return promoted ?? { ...row, runtimeVersion: "v2", agentId, model, keyScope };
+}
+
+/**
+ * Seed a v2 agent with the history ChatThreadDO holds for its thread
+ * (seedRuntimeAgentHistory). Never throws: a seed that failed is recorded on
+ * the row (and in ERROR_ANALYTICS) for repairPromotedThreadHistory, and the
+ * thread stays usable meanwhile.
+ */
+export async function seedV2AgentHistory(
+  env: ChatEnv,
+  context: ChatContextState,
+  agentId: string,
+  operation: "promote" | "repair",
+): Promise<HistorySeedRecord> {
+  const at = Date.now();
+  const ids = { orgId: context.orgId, workspaceId: context.workspaceId, threadId: context.threadId };
+  try {
+    const chat = env.CHAT_THREAD.get(env.CHAT_THREAD.idFromName(context.threadId)) as unknown as {
+      seedRuntimeAgentHistory(agentId: string): Promise<DoHistorySeedResult>;
+    };
+    const result = await chat.seedRuntimeAgentHistory(agentId);
+    recordObservabilityEvent(env, {
+      event: "runtime_v2_history_seed",
+      component: "runtime_thread",
+      operation,
+      ...ids,
+      status: result.status,
+      count: "messageCount" in result ? result.messageCount : 0,
+    });
+    switch (result.status) {
+      case "seeded":
+        return { status: "seeded", source: "do", imported: result.imported, messageCount: result.messageCount, archived: result.archived, at };
+      case "already":
+        return { status: "already", messageCount: result.messageCount, at };
+      case "empty":
+        return { status: "empty", at };
+      case "too_large":
+        return { status: "failed", error: "too_large", at };
+    }
+  } catch (error) {
+    recordErrorEvent(env, { event: "runtime_v2_history_seed_failed", component: "runtime_thread", operation, ...ids, status: "failed", error });
+    return { status: "failed", error: error instanceof Error ? error.message : String(error), at };
+  }
+}
+
+/** What a row's `configured` carries from one configuration to the next: the agent's key, origin and history seed. */
+function carriedConfiguration(row: ThreadRuntimeRecord): Record<string, unknown> {
+  const carried: Record<string, unknown> = {};
+  for (const name of ["agentKey", "migratedFromV1AgentId", "historySeed"]) {
+    if (row.configured?.[name] !== undefined) carried[name] = row.configured[name];
+  }
+  return carried;
 }
 
 function orgStub(env: ChatEnv, orgId: string) {
@@ -170,12 +231,13 @@ function orgStub(env: ChatEnv, orgId: string) {
       model: string | null;
       keyScope: string | null;
       configured?: Record<string, unknown> | null;
-    }): Promise<{ row: ThreadRuntimeRecord; claimed: boolean } | null>;
+    }, runtimeVersion?: "v1" | "v2"): Promise<{ row: ThreadRuntimeRecord; claimed: boolean } | null>;
     setThreadRuntimeAgent(threadId: string, update: {
       agentId: string;
       model: string | null;
       keyScope: string | null;
       configured?: Record<string, unknown> | null;
+      runtimeVersion?: "v1" | "v2";
     }): Promise<ThreadRuntimeRecord | null>;
     promoteLegacyThreadToV2(threadId: string, update: {
       agentId: string;
@@ -366,8 +428,14 @@ export async function prewarmThreadAgent(
     createMs = Date.now() - createStartedAt;
     // Recorded compare-and-set: a send that recorded the agent first keeps its
     // row as it wrote it.
+    const made = madeConfiguration(run);
     await onceMore("prewarm_record_agent", () =>
-      org.claimThreadRuntimeAgent(context.threadId, agentId, madeConfiguration(run)));
+      org.claimThreadRuntimeAgent(
+        context.threadId,
+        agentId,
+        row.runtimeVersion === "v2" ? { ...made, configured: { ...made.configured, agentKey: v2ThreadAgentKey(context.threadId) } } : made,
+        row.runtimeVersion ?? "v1",
+      ));
     recordRuntimeAgentPrewarm(env, context, { status: "created", durationMs: Date.now() - startedAt, createMs });
     return agentId;
   } catch (error) {
@@ -403,23 +471,37 @@ async function ensureConfiguredAgent(
   const org = orgStub(env, context.orgId);
   if (!row.agentId) {
     const agentId = await createThreadAgent(env, context, run, row.runtimeVersion);
-    await org.setThreadRuntimeAgent(context.threadId, { agentId, ...madeConfiguration(run) });
+    const made = madeConfiguration(run);
+    await org.setThreadRuntimeAgent(context.threadId, {
+      agentId,
+      ...made,
+      ...(row.runtimeVersion === "v2"
+        ? { runtimeVersion: "v2", configured: { ...made.configured, agentKey: v2ThreadAgentKey(context.threadId) } }
+        : {}),
+    });
     return agentId;
   }
   const id = row.agentId;
   if (row.runtimeVersion === "v2") {
     if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION) {
       const clearScope = Boolean(v2WireKeyScope(row.keyScope)) && !v2WireKeyScope(run.keyScope);
+      // PUT under the key the agent was made with (a promoted agent's is not the thread's default).
       const updated = await createV2ThreadAgent(
         env,
         context,
         context.userId ?? context.orgId,
         run.model,
-        undefined,
+        v2ThreadAgentKey(context.threadId, row),
         clearScope ? null : (v2WireKeyScope(run.keyScope) ?? undefined),
       );
       if (updated !== id) throw new RuntimeApiError("Chiridion's pinned v2 agent changed", 409, "v2_agent_mismatch");
-      await org.setThreadRuntimeAgent(context.threadId, { agentId: id, ...madeConfiguration(run) });
+      const made = madeConfiguration(run);
+      await org.setThreadRuntimeAgent(context.threadId, {
+        agentId: id,
+        ...made,
+        configured: { ...carriedConfiguration(row), ...made.configured },
+        runtimeVersion: "v2",
+      });
     }
     return id;
   }

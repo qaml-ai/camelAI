@@ -21,6 +21,7 @@ import {
   type AppRuntimeMode,
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
+import { forwardRpcStream } from '../../../main/src/rpc-result';
 import { getWorkerAccessInfo, type WorkerAccessInfo } from '../access-control';
 import { createQuotaExceededResponse } from '../error-pages';
 import {
@@ -704,6 +705,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
             'do_rpc',
             startedAt,
           );
+          // A stream received from the facet over RPC and returned over RPC again leaves
+          // this invocation with no pending work; pump it locally (see forwardRpcStream).
+          if (result instanceof ReadableStream) return forwardRpcStream(this.ctx, result);
           return result;
         } catch (error) {
           console.error('[supervisor] rpcCall failed', {

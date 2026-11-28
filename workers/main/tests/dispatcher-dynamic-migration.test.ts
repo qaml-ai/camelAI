@@ -89,7 +89,10 @@ function setup(
     if (mountedFacet) mountedFacet.abortReason = reason;
     mountedFacet = undefined;
   });
+  const backgroundTasks: Promise<unknown>[] = [];
+  const settled = async () => { await Promise.allSettled(backgroundTasks.splice(0)); };
   const ctx = {
+    waitUntil: (task: Promise<unknown>) => { backgroundTasks.push(task); },
     storage: {
       get: async (key: string) => values.get(key),
       kv: { get: (key: string) => values.get(key) },
@@ -166,7 +169,7 @@ function setup(
     target: Pick<TenantObjectSupervisorDO, 'fetch' | 'rpcCall'> = supervisor,
   ): TenantDoRouter =>
     Object.create(TenantDoRouter.prototype, {
-      ctx: { value: { props } },
+      ctx: { value: { props, waitUntil: ctx.waitUntil } },
       env: { value: { APP_KV: appKv, TENANT_DO_SUPERVISOR: { idFromName: (name: string) => name, get: () => target } } },
       hopCount: { value: 0, writable: true },
     });
@@ -183,7 +186,7 @@ function setup(
   });
   return {
     edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm, sourceFetch, tenantDoRouter, values,
-    workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo,
+    workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled,
   };
 }
 
@@ -192,12 +195,53 @@ describe('TenantDoRouter result lifetime', () => {
   const bufferLimit = 4 * 1024 * 1024;
 
   function setupRouter() {
-    const { makeRouter } = setup();
+    const { makeRouter, backgroundTasks, settled } = setup();
     const fetch = vi.fn<TenantObjectSupervisorDO['fetch']>();
     const rpcCall = vi.fn<TenantObjectSupervisorDO['rpcCall']>();
     const router = makeRouter({ dispatchScriptName: appId, orgId: bundle.orgId }, { fetch, rpcCall });
-    return { router, fetch, rpcCall };
+    return { router, fetch, rpcCall, backgroundTasks, settled };
   }
+
+  it.each([
+    { kind: 'event stream', headers: { 'Content-Type': 'text/event-stream' } },
+    { kind: 'oversized', headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bufferLimit + 1) } },
+  ])('re-homes a streamed $kind response body on a local pump instead of forwarding it by identity', async ({ headers }) => {
+    const { router, fetch, backgroundTasks, settled } = setupRouter();
+    const upstream = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: one\n\n'));
+        controller.enqueue(new TextEncoder().encode('data: two\n\n'));
+        controller.close();
+      },
+    }), { status: 200, headers });
+    const upstreamBody = upstream.body!;
+    fetch.mockResolvedValue(upstream);
+
+    const response = await router.fetchObject(appId, className, objectId, new Request(url));
+
+    // An RPC-received stream returned as-is leaves this invocation with no pending
+    // work, so the runtime cancels it as hung and the stream dies for the app.
+    expect(response).not.toBe(upstream);
+    expect(response.body).not.toBe(upstreamBody);
+    expect(upstreamBody.locked).toBe(true);
+    expect(backgroundTasks).toHaveLength(1);
+    expect(response.headers.get('content-type')).toBe(headers['Content-Type']);
+    await expect(response.text()).resolves.toBe('data: one\n\ndata: two\n\n');
+    await settled();
+  });
+
+  it('re-homes a streamed RPC result on a local pump', async () => {
+    const { router, rpcCall, backgroundTasks } = setupRouter();
+    const stream = new Response('rpc stream').body!;
+    rpcCall.mockResolvedValue(stream);
+
+    const result = await router.rpcObject(appId, className, objectId, 'read', []);
+
+    expect(result).toBeInstanceOf(ReadableStream);
+    expect(result).not.toBe(stream);
+    expect(backgroundTasks).toHaveLength(1);
+    await expect(new Response(result as ReadableStream).text()).resolves.toBe('rpc stream');
+  });
 
   it.each([
     { contentType: 'application/json', knownLength: true, payload: '{"account":"é"}' },
@@ -243,9 +287,8 @@ describe('TenantDoRouter result lifetime', () => {
     { method: 'GET', contentType: 'text/event-stream; charset=utf-8', contentLength: undefined },
     { method: 'GET', contentType: 'application/x-ndjson', contentLength: undefined },
     { method: 'GET', contentType: 'application/octet-stream', contentLength: bufferLimit + 1 },
-    { method: 'HEAD', contentType: 'text/plain', contentLength: 5 },
-  ])('passes through $method $contentType without reading its body', async ({ method, contentType, contentLength }) => {
-    const { router, fetch } = setupRouter();
+  ])('pipes $method $contentType through without buffering it', async ({ method, contentType, contentLength }) => {
+    const { router, fetch, backgroundTasks } = setupRouter();
     const headers = new Headers({ 'Content-Type': contentType });
     if (contentLength !== undefined) headers.set('Content-Length', String(contentLength));
     const upstream = new Response('hello', { headers });
@@ -253,8 +296,23 @@ describe('TenantDoRouter result lifetime', () => {
 
     const response = await router.fetchObject(appId, className, objectId, new Request(url, { method }));
 
+    expect(response).not.toBe(upstream);
+    expect(response.status).toBe(200);
+    expect([...response.headers]).toEqual([...headers]);
+    expect(backgroundTasks).toHaveLength(1);
+    expect(new TextDecoder().decode(await response.arrayBuffer())).toBe('hello');
+  });
+
+  it('passes a HEAD response through by identity', async () => {
+    const { router, fetch, backgroundTasks } = setupRouter();
+    const upstream = new Response('hello', { headers: { 'Content-Type': 'text/plain', 'Content-Length': '5' } });
+    fetch.mockResolvedValue(upstream);
+
+    const response = await router.fetchObject(appId, className, objectId, new Request(url, { method: 'HEAD' }));
+
     expect(response).toBe(upstream);
     expect(upstream.bodyUsed).toBe(false);
+    expect(backgroundTasks).toHaveLength(0);
     expect(new TextDecoder().decode(await response.arrayBuffer())).toBe('hello');
   });
 
@@ -287,7 +345,7 @@ describe('TenantDoRouter result lifetime', () => {
   });
 
   it('cancels an overflowing upstream response when its downstream body is canceled', async () => {
-    const { router, fetch } = setupRouter();
+    const { router, fetch, settled } = setupRouter();
     const cancel = vi.fn();
     const upstream = new Response(new ReadableStream<Uint8Array>({
       start(controller) {
@@ -300,6 +358,7 @@ describe('TenantDoRouter result lifetime', () => {
     const response = await router.fetchObject(appId, className, objectId, new Request(url));
     expect(response).not.toBe(upstream);
     await response.body!.cancel();
+    await settled();
 
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(upstream.body!.locked).toBe(false);
@@ -511,6 +570,20 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect((await cold.fetch(request(bundleR2Key))).status).toBe(200);
     expect(r2Get.mock.calls).toEqual([[bundleR2Key], [nextKey], [nextKey]]);
     expect(abortFacet).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-homes a streamed facet RPC result before returning it over RPC', async () => {
+    const { supervisor, facet, backgroundTasks, setAppAccessInfo } = setup();
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
+    const stream = new Response('facet stream').body!;
+    facet.__chiridionCallMethod.mockResolvedValueOnce(stream as never);
+
+    const result = await supervisor.rpcCall(identity, 'read', []);
+
+    expect(result).toBeInstanceOf(ReadableStream);
+    expect(result).not.toBe(stream);
+    expect(backgroundTasks).toHaveLength(1);
+    await expect(new Response(result as ReadableStream).text()).resolves.toBe('facet stream');
   });
 
   it('starts a fresh facet when the platform drops the prior mount', async () => {

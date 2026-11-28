@@ -14,7 +14,7 @@ import {
   type AppQuotaTier,
   type AppRuntimeMode,
 } from '../../../main/src/dynamic-worker-registry';
-import { materializeRpcResult } from '../../../main/src/rpc-result';
+import { forwardRpcStream, materializeRpcResult, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 
@@ -76,7 +76,17 @@ function replayBody(
   });
 }
 
-async function materializeDoResponse(response: Response, method: string): Promise<Response> {
+/**
+ * A streamed reply crosses two RPC hops here (facet → supervisor → this entrypoint →
+ * user worker). Returned as-is, its bytes flow between the remote peers and this
+ * invocation has no work of its own, so the runtime cancels it as hung and tears
+ * the stream down (see forwardRpcStream). Re-home the body on a local pump.
+ */
+function pumpResponseBody(scope: RpcStreamForwardScope, response: Response, body: ReadableStream): Response {
+  return new Response(forwardRpcStream(scope, body), response);
+}
+
+async function materializeDoResponse(scope: RpcStreamForwardScope, response: Response, method: string): Promise<Response> {
   const body = response.body;
   if (!body || method === 'HEAD' || response.status === 101 || response.webSocket) return response;
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
@@ -84,7 +94,7 @@ async function materializeDoResponse(response: Response, method: string): Promis
     contentType.includes('text/event-stream') || contentType.includes('application/x-ndjson') ||
     Number(response.headers.get('content-length')) > MAX_BUFFERED_DO_RESPONSE_BYTES
   ) {
-    return response;
+    return pumpResponseBody(scope, response, body);
   }
 
   // Drain small replies before returning them through RPC so the caller can drop
@@ -102,7 +112,7 @@ async function materializeDoResponse(response: Response, method: string): Promis
       if (nextSize > MAX_BUFFERED_DO_RESPONSE_BYTES) {
         // Replay the bytes already read, then stream the rest from the same reader.
         const prefix = size ? [buffer.subarray(0, size), value] : [value];
-        const forwarded = new Response(replayBody(reader, prefix), response);
+        const forwarded = pumpResponseBody(scope, response, replayBody(reader, prefix));
         streaming = true;
         return forwarded;
       }
@@ -223,7 +233,7 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
         init.signal = uploadAbort.signal;
       }
       const response = await stub.fetch(new Request(request.url, init));
-      return await materializeDoResponse(response, request.method);
+      return await materializeDoResponse(this.ctx, response, request.method);
     } catch (error) {
       // The outgoing fetch may still hold the request body lock when reading the reply fails.
       uploadAbort?.abort();
@@ -248,7 +258,10 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
       throw new Error(`Disallowed Durable Object RPC method: ${method}`);
     }
     const { stub, identity } = await this.getSupervisor(appId, className, objectId);
-    return materializeRpcResult(await stub.rpcCall(identity, method, args));
+    const result: unknown = await stub.rpcCall(identity, method, args);
+    // The supervisor already re-homed the facet's stream once; this hop must do the same.
+    if (result instanceof ReadableStream) return forwardRpcStream(this.ctx, result);
+    return materializeRpcResult(result);
   }
 }
 
@@ -332,6 +345,18 @@ function disposeQuietly(resource: unknown): void {
   }
 }
 
+/** A value that still reaches back into the stub that produced it. */
+function isLiveRpcCapability(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (
+    value instanceof ReadableStream || value instanceof WritableStream ||
+    value instanceof Request || value instanceof Response
+  ) {
+    return true;
+  }
+  return typeof (value as Partial<Disposable>)[Symbol.dispose] === 'function';
+}
+
 export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, CodemodeLoaderProxyProps> {
   private spawn(id: string | null, spec: CodemodeWorkerSpec): WorkerStub {
     if (!this.env.USER_APP_LOADER) {
@@ -377,18 +402,27 @@ export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, Codemo
     args: unknown[],
   ): Promise<unknown> {
     const worker = this.spawn(id, spec);
-    try {
-      const ep = worker.getEntrypoint(entrypointName) as unknown as Record<
-        string,
-        (...a: unknown[]) => Promise<unknown>
-      >;
-      try {
-        return await ep[method]!(...args);
-      } finally {
-        disposeQuietly(ep);
-      }
-    } finally {
+    let ep: Record<string, (...a: unknown[]) => Promise<unknown>> | undefined;
+    const release = () => {
+      disposeQuietly(ep);
       disposeQuietly(worker);
+    };
+    let releaseNow = true;
+    try {
+      ep = worker.getEntrypoint(entrypointName) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+      const raw = await ep[method]!(...args);
+      if (raw instanceof ReadableStream) {
+        // The nested stub backs the stream: keep it until the pump settles, and make
+        // the pump this invocation's own tracked work (see forwardRpcStream).
+        releaseNow = false;
+        return forwardRpcStream(this.ctx, raw, release);
+      }
+      const materialized = materializeRpcResult(raw);
+      // A result that still carries a live capability keeps its stub with it.
+      if (materialized === raw && isLiveRpcCapability(raw)) releaseNow = false;
+      return materialized;
+    } finally {
+      if (releaseNow) release();
     }
   }
 
@@ -399,15 +433,25 @@ export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, Codemo
     request: Request,
   ): Promise<Response> {
     const worker = this.spawn(id, spec);
-    try {
-      const ep = worker.getEntrypoint(entrypointName);
-      try {
-        return await ep.fetch(request);
-      } finally {
-        disposeQuietly(ep);
-      }
-    } finally {
+    let ep: Fetcher | undefined;
+    const release = () => {
+      disposeQuietly(ep);
       disposeQuietly(worker);
+    };
+    let releaseNow = true;
+    try {
+      ep = worker.getEntrypoint(entrypointName);
+      const response = await ep.fetch(request);
+      if (response.webSocket || response.status === 101) {
+        releaseNow = false;
+        return response;
+      }
+      const body = response.body;
+      if (!body) return response;
+      releaseNow = false;
+      return new Response(forwardRpcStream(this.ctx, body, release), response);
+    } finally {
+      if (releaseNow) release();
     }
   }
 }

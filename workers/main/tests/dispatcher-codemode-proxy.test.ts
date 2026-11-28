@@ -1,0 +1,88 @@
+import { describe, expect, it, vi } from 'vitest';
+import { CodemodeLoaderProxy, type CodemodeWorkerSpec } from '../../dispatcher/src/dynamic/entrypoints';
+
+const spec: CodemodeWorkerSpec = {
+  compatibilityDate: '2026-07-13',
+  mainModule: 'index.js',
+  modules: { 'index.js': 'export default {}' },
+};
+
+function setup(entrypoint: Record<string, unknown>) {
+  const tasks: Promise<unknown>[] = [];
+  const disposeEntrypoint = vi.fn();
+  const disposeWorker = vi.fn();
+  const ep = Object.defineProperty({ ...entrypoint }, Symbol.dispose, { value: disposeEntrypoint });
+  const worker = Object.defineProperty({ getEntrypoint: vi.fn(() => ep) }, Symbol.dispose, { value: disposeWorker });
+  const proxy: CodemodeLoaderProxy = Object.create(CodemodeLoaderProxy.prototype, {
+    ctx: { value: { props: { dispatchScriptName: 'demo--acme85', orgId: 'org-1' }, waitUntil: (task: Promise<unknown>) => { tasks.push(task); } } },
+    env: { value: { USER_APP_LOADER: { get: vi.fn(() => worker) } } },
+  });
+  const settled = async () => { await Promise.allSettled(tasks.splice(0)); };
+  return { proxy, disposeEntrypoint, disposeWorker, tasks, settled };
+}
+
+describe('CodemodeLoaderProxy result lifetime', () => {
+  it('copies a data result and releases the nested stubs right away', async () => {
+    const data = Object.defineProperty({ rows: [1, 2] }, Symbol.dispose, { value: vi.fn() });
+    const { proxy, disposeEntrypoint, disposeWorker, tasks } = setup({ evaluate: vi.fn(async () => data) });
+
+    const result = await proxy.invokeEntrypoint('run-1', spec, undefined, 'evaluate', ['1 + 1']);
+
+    expect(result).toEqual({ rows: [1, 2] });
+    expect(result).not.toBe(data);
+    expect(disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(disposeWorker).toHaveBeenCalledTimes(1);
+    expect(tasks).toHaveLength(0);
+  });
+
+  it('releases the nested stubs when the method throws', async () => {
+    const { proxy, disposeEntrypoint, disposeWorker } = setup({ evaluate: vi.fn(async () => { throw new Error('boom'); }) });
+    await expect(proxy.invokeEntrypoint('run-1', spec, undefined, 'evaluate', [])).rejects.toThrow('boom');
+    expect(disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(disposeWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('pumps a streamed result locally and keeps the nested stubs until the pump settles', async () => {
+    const stream = new Response('streamed result').body!;
+    const { proxy, disposeEntrypoint, disposeWorker, tasks, settled } = setup({ evaluate: vi.fn(async () => stream) });
+
+    const result = await proxy.invokeEntrypoint('run-1', spec, undefined, 'evaluate', []);
+
+    expect(result).toBeInstanceOf(ReadableStream);
+    expect(result).not.toBe(stream);
+    expect(tasks).toHaveLength(1);
+    expect(disposeEntrypoint).not.toHaveBeenCalled();
+    expect(disposeWorker).not.toHaveBeenCalled();
+
+    await expect(new Response(result as ReadableStream).text()).resolves.toBe('streamed result');
+    await settled();
+    expect(disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(disposeWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('pumps a fetched response body locally and releases the stubs once it is consumed', async () => {
+    const upstream = new Response('fetched body', { status: 201, headers: { 'X-Test': 'kept' } });
+    const upstreamBody = upstream.body!;
+    const { proxy, disposeEntrypoint, disposeWorker, settled } = setup({ fetch: vi.fn(async () => upstream) });
+
+    const response = await proxy.fetchEntrypoint(null, spec, undefined, new Request('https://codemode.internal/run'));
+
+    expect(response.status).toBe(201);
+    expect(response.headers.get('x-test')).toBe('kept');
+    expect(response.body).not.toBe(upstreamBody);
+    expect(disposeWorker).not.toHaveBeenCalled();
+    await expect(response.text()).resolves.toBe('fetched body');
+    await settled();
+    expect(disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(disposeWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the stubs immediately for a body-less response', async () => {
+    const { proxy, disposeEntrypoint, disposeWorker, tasks } = setup({ fetch: vi.fn(async () => new Response(null, { status: 204 })) });
+    const response = await proxy.fetchEntrypoint(null, spec, undefined, new Request('https://codemode.internal/run'));
+    expect(response.status).toBe(204);
+    expect(tasks).toHaveLength(0);
+    expect(disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(disposeWorker).toHaveBeenCalledTimes(1);
+  });
+});

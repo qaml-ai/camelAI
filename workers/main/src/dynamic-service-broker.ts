@@ -65,6 +65,27 @@ type ExportFactoryMap = Record<
   ((options: { props: Record<string, unknown> }) => Record<string, (...args: unknown[]) => Promise<unknown>>) | undefined
 >;
 
+function disposeQuietly(resource: unknown): void {
+  if (typeof resource === 'object' && resource !== null && Symbol.dispose in resource) {
+    try {
+      (resource as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
+    } catch {}
+  }
+}
+
+function isLiveRpcCapability(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (
+    value instanceof ReadableStream ||
+    value instanceof WritableStream ||
+    value instanceof Request ||
+    value instanceof Response
+  ) {
+    return true;
+  }
+  return typeof (value as Partial<Disposable>)[Symbol.dispose] === 'function';
+}
+
 export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
   // Trusted dispatcher hydration, outside the virtual service invoke allowlist.
   async resolveLegacyIntegrationEnvVars(
@@ -86,9 +107,9 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     const org = this.env.ORG.get(this.env.ORG.idFromName(orgId));
     // The OrgDO integration read can migrate rows from a legacy WorkspaceDO.
     // Verify ownership before that read so it can only migrate this org's rows.
-    const workspace = await org.getWorkspaceRecord(workspaceId);
+    const workspace = materializeRpcResult(await org.getWorkspaceRecord(workspaceId));
     if (workspace?.org_id !== orgId) return [];
-    const records = await org.getWorkspaceIntegrations(workspaceId);
+    const records = materializeRpcResult(await org.getWorkspaceIntegrations(workspaceId));
     const resolved = new Map<string, string>();
     for (let record of records) {
       const prefix = getIntegrationEnvVarPrefix(record.name, record.integration_type);
@@ -99,7 +120,9 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
           : {};
         if (needsIntegrationTokenRefresh(record, credentials)) {
           try {
-            const refreshed = await org.ensureFreshWorkspaceIntegration(workspaceId, record.id);
+            const refreshed = materializeRpcResult(
+              await org.ensureFreshWorkspaceIntegration(workspaceId, record.id),
+            );
             if (!refreshed) continue;
             if (refreshed.credentials_encrypted !== record.credentials_encrypted) {
               credentials = refreshed.credentials_encrypted
@@ -157,10 +180,23 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     }
     const stub = factory({ props });
     if (!stub || typeof stub[method] !== 'function') {
+      disposeQuietly(stub);
       throw new Error(`Method ${method} not found on ${serviceName}`);
     }
-    // IMPORTANT: Call directly as `stub[method](...args)` — never `fn.apply(stub, args)`.
-    // On Cloudflare Workers JSRPC stubs, `.apply` is intercepted as a remote RPC method name.
-    return materializeRpcResult(await stub[method](...args));
+    let releaseStub = true;
+    try {
+      // IMPORTANT: Call directly as `stub[method](...args)` — never `fn.apply(stub, args)`.
+      // On Cloudflare Workers JSRPC stubs, `.apply` is intercepted as a remote RPC method name.
+      const raw = await stub[method](...args);
+      const materialized = materializeRpcResult(raw);
+      if (materialized === raw && isLiveRpcCapability(raw)) {
+        releaseStub = false;
+      }
+      return materialized;
+    } finally {
+      if (releaseStub) {
+        disposeQuietly(stub);
+      }
+    }
   }
 }

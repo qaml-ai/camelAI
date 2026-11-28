@@ -4,6 +4,7 @@ import type {
   UserLlmUsageLimitStatus,
 } from "./identity/org/usage-controls";
 import { recordObservabilityEvent, type ObservabilityEnv } from "./observability";
+import { materializeRpcResult } from "./rpc-result";
 
 export type UserLlmUsageLimitErrorCode =
   | "limit_exceeded"
@@ -59,11 +60,13 @@ export async function assertUserLlmUsageAccess(
 ): Promise<UserLlmUsageAccessResult> {
   let access: UserLlmUsageAccessResult;
   try {
-    access = await stub.checkUserLlmUsageAccess({
-      user_id: context.userId,
-      provider: context.provider,
-      model: context.model,
-    });
+    access = materializeRpcResult(
+      await stub.checkUserLlmUsageAccess({
+        user_id: context.userId,
+        provider: context.provider,
+        model: context.model,
+      }),
+    );
   } catch {
     recordObservabilityEvent(context.env, {
       event: "user_llm_usage_limit_denied",

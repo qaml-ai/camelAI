@@ -129,6 +129,66 @@ describe.each([
   });
 });
 
+describe('DynamicServiceBroker inner stub disposal', () => {
+  it('disposes the inner ctx.exports stub on DTO return and on thrown error, but keeps it for streams', async () => {
+    const { broker } = createBroker();
+
+    const dtoStubDispose = vi.fn();
+    Object.defineProperty(broker, 'ctx', {
+      value: {
+        exports: {
+          AIVirtualBinding: () =>
+            Object.defineProperty(
+              { run: async () => ({ ok: true }) },
+              Symbol.dispose,
+              { value: dtoStubDispose },
+            ),
+        },
+      },
+      configurable: true,
+    });
+    await expect(broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}])).resolves.toEqual({ ok: true });
+    expect(dtoStubDispose).toHaveBeenCalledTimes(1);
+
+    const errStubDispose = vi.fn();
+    Object.defineProperty(broker, 'ctx', {
+      value: {
+        exports: {
+          AIVirtualBinding: () =>
+            Object.defineProperty(
+              { run: async () => { throw new Error('credits used up'); } },
+              Symbol.dispose,
+              { value: errStubDispose },
+            ),
+        },
+      },
+      configurable: true,
+    });
+    await expect(broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}])).rejects.toThrow('credits used up');
+    expect(errStubDispose).toHaveBeenCalledTimes(1);
+
+    const streamStubDispose = vi.fn();
+    const stream = new Response('chunk').body!;
+    Object.defineProperty(broker, 'ctx', {
+      value: {
+        exports: {
+          AIVirtualBinding: () =>
+            Object.defineProperty(
+              { run: async () => stream },
+              Symbol.dispose,
+              { value: streamStubDispose },
+            ),
+        },
+      },
+      configurable: true,
+    });
+    const out = await broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', { stream: true }]);
+    expect(out).toBe(stream);
+    expect(streamStubDispose).not.toHaveBeenCalled();
+    await expect(new Response(out as ReadableStream).text()).resolves.toBe('chunk');
+  });
+});
+
 describe.each([
   { name: 'AnalysisAppService', Entrypoint: AnalysisAppService },
   { name: 'WarehouseService', Entrypoint: WarehouseService },

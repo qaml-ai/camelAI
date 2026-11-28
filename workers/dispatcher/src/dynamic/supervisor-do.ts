@@ -299,7 +299,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     onMissing: () => T,
   ): Promise<T> {
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
-    const effectiveBundleKey = identity.bundleR2Key || accessInfo?.bundle_r2_key;
+    // KV is the deploy's source of truth for which bundle an app runs. The identity's key
+    // is what the calling isolate was booted from (or what a request last reported) and
+    // is only a fallback for records without one (cutover pointers, local runs): a DO
+    // that is woken by alarms alone never sees another request header, so pinning its
+    // stored key here would keep it on the pre-redeploy bundle indefinitely.
+    const effectiveBundleKey = accessInfo?.bundle_r2_key || identity.bundleR2Key;
     if (!effectiveBundleKey) return onMissing();
     const runWithMeta = async (bundleMeta: BundleMeta) => {
       try {

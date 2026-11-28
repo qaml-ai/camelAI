@@ -481,6 +481,38 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect(loaderGet).toHaveBeenCalledTimes(3);
   });
 
+  it('runs the redeployed bundle from an alarm-only wakeup instead of the key pinned in its identity', async () => {
+    const { supervisor, createSupervisor, facet, abortFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo } = setup(undefined, { record: largeBundle() });
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
+    // The caller's isolate reports the bundle it was booted from; the identity pins it.
+    expect((await supervisor.fetch(request(bundleR2Key))).status).toBe(200);
+    expect(r2Get.mock.calls).toEqual([[bundleR2Key]]);
+
+    const nextBundle = largeBundle('0123456789abcdef');
+    const nextKey = dynamicBundleObjectKey(appId, nextBundle.bundleSha);
+    bundleBodies.set(nextKey, JSON.stringify(nextBundle));
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: nextKey, bundle_sha: nextBundle.bundleSha });
+
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
+    expect(abortFacet).toHaveBeenCalledExactlyOnceWith('main', expect.any(Error));
+    expect(r2Get.mock.calls).toEqual([[bundleR2Key], [nextKey]]);
+    expect(loaderGet).toHaveBeenCalledTimes(2);
+    expect(loaderGet.mock.calls[1]![0]).toContain(nextBundle.bundleSha);
+
+    // A cold isolate that only has the stored identity converges on KV too
+    // (it re-reads the current bundle once; the old key is never touched again).
+    const cold = createSupervisor();
+    await cold.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(2);
+    expect(r2Get.mock.calls).toEqual([[bundleR2Key], [nextKey], [nextKey]]);
+
+    // A warm caller still on the old bundle does not drag the DO back.
+    expect((await cold.fetch(request(bundleR2Key))).status).toBe(200);
+    expect(r2Get.mock.calls).toEqual([[bundleR2Key], [nextKey], [nextKey]]);
+    expect(abortFacet).toHaveBeenCalledTimes(1);
+  });
+
   it('starts a fresh facet when the platform drops the prior mount', async () => {
     const { supervisor, abortFacet, startFacet, r2Get, loaderGet, setAppAccessInfo } = setup(undefined, { record: largeBundle() });
     setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });

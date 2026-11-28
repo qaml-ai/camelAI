@@ -598,7 +598,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const { bundleSha, dispatchScriptName } = 'record' in opts ? opts.record : opts.bundleIdentity;
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${enableLogsTail ? 't1' : 't0'}`
-    : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${enableLogsTail ? 't1' : 't0'}`;
+    : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${enableLogsTail ? 't1' : 't0'}`;
   const isolateId = runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase;
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {

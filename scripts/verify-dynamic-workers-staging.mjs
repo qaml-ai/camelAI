@@ -67,6 +67,15 @@ async function r2Put(key, body, contentType = 'application/json') {
   if (!resp.ok) throw new Error(`R2 PUT ${key} failed (${resp.status}): ${await resp.text()}`);
 }
 
+async function r2Get(key) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${R2_BUCKET}/objects/${encodeURIComponent(key)}`;
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${API_TOKEN}` },
+  });
+  return { status: resp.status, body: resp.ok ? Buffer.from(await resp.arrayBuffer()) : null };
+}
+
 async function r2Delete(key) {
   const url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${R2_BUCKET}/objects/${encodeURIComponent(key)}`;
   await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${API_TOKEN}` } }).catch(() => {});
@@ -89,6 +98,27 @@ export class CanaryDO extends DurableObject {
     this.ctx = ctx;
     this.env = env;
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT NOT NULL, v TEXT NOT NULL)");
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS synthetic_blobs (id INTEGER PRIMARY KEY, byte_len INTEGER NOT NULL, sha256 TEXT NOT NULL, data BLOB NOT NULL)");
+  }
+
+  async sha256Hex(bytes) {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  makeChunk(id, chunkBytes) {
+    const buf = new Uint8Array(chunkBytes);
+    // Deterministic non-zero pattern with unique header + trailer per row id.
+    for (let i = 0; i < chunkBytes; i += 4096) {
+      buf[i] = (id + i) & 0xff;
+      buf[i + 1] = ((id * 7) ^ (i >> 8)) & 0xff;
+    }
+    const view = new DataView(buf.buffer);
+    view.setUint32(0, id, false);
+    view.setUint32(4, chunkBytes, false);
+    view.setUint32(chunkBytes - 8, id ^ 0xa5a55a5a, false);
+    view.setUint32(chunkBytes - 4, 0x50444631, false);
+    return buf;
   }
 
   async addItem(k, v) {
@@ -152,6 +182,86 @@ export class CanaryDO extends DurableObject {
       const out = await this.env.LOADER.load(spec).getEntrypoint().evaluate(dispatcher);
       return Response.json({ ok: true, out });
     }
+    if (url.pathname === "/db-status") {
+      const stats = this.ctx.storage.sql
+        .exec("SELECT count(*) AS rowCount, COALESCE(SUM(byte_len), 0) AS totalBytes FROM synthetic_blobs")
+        .one();
+      const itemCount = this.ctx.storage.sql.exec("SELECT count(*) AS c FROM items").one();
+      return Response.json({
+        ok: true,
+        version: ${JSON.stringify(versionTag)},
+        databaseSize: Number(this.ctx.storage.sql.databaseSize) || 0,
+        rowCount: Number(stats.rowCount) || 0,
+        totalBytes: Number(stats.totalBytes) || 0,
+        itemCount: Number(itemCount.c) || 0,
+      });
+    }
+    if (url.pathname === "/seed-blobs" && request.method === "POST") {
+      const start = Number(url.searchParams.get("start") || 0);
+      const count = Math.min(32, Math.max(1, Number(url.searchParams.get("count") || 16)));
+      const chunkBytes = Math.min(1024 * 1024, Math.max(4096, Number(url.searchParams.get("chunkBytes") || 524288)));
+      const hashes = [];
+      for (let i = 0; i < count; i += 1) {
+        const id = start + i;
+        const buf = this.makeChunk(id, chunkBytes);
+        const sha = await this.sha256Hex(buf);
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO synthetic_blobs (id, byte_len, sha256, data) VALUES (?, ?, ?, ?)",
+          id,
+          chunkBytes,
+          sha,
+          buf,
+        );
+        hashes.push({ id, sha });
+      }
+      return Response.json({
+        ok: true,
+        inserted: count,
+        firstId: start,
+        lastId: start + count - 1,
+        databaseSize: Number(this.ctx.storage.sql.databaseSize) || 0,
+        hashes,
+      });
+    }
+    if (url.pathname === "/verify-blobs") {
+      const start = Number(url.searchParams.get("start") || 0);
+      const count = Math.min(32, Math.max(1, Number(url.searchParams.get("count") || 20)));
+      const rows = this.ctx.storage.sql
+        .exec(
+          "SELECT id, byte_len, sha256, data FROM synthetic_blobs WHERE id >= ? AND id < ? ORDER BY id ASC",
+          start,
+          start + count,
+        )
+        .toArray();
+      let verified = 0;
+      let verifiedBytes = 0;
+      const mismatches = [];
+      const hashes = [];
+      for (const row of rows) {
+        const raw = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
+        const actualSha = await this.sha256Hex(raw);
+        if (actualSha !== row.sha256 || raw.byteLength !== Number(row.byte_len)) {
+          mismatches.push({ id: row.id, expectedSha: row.sha256, actualSha, expectedLen: row.byte_len, actualLen: raw.byteLength });
+        } else {
+          verified += 1;
+          verifiedBytes += raw.byteLength;
+        }
+        hashes.push({ id: Number(row.id), sha: actualSha });
+      }
+      return Response.json({
+        ok: mismatches.length === 0,
+        verified,
+        verifiedBytes,
+        mismatches,
+        databaseSize: Number(this.ctx.storage.sql.databaseSize) || 0,
+        hashes,
+      });
+    }
+    if (url.pathname === "/cleanup" && request.method === "POST") {
+      this.ctx.storage.sql.exec("DROP TABLE IF EXISTS synthetic_blobs");
+      await this.ctx.storage.deleteAll();
+      return Response.json({ ok: true, cleaned: true });
+    }
     return new Response("Not Found", { status: 404 });
   }
 }
@@ -178,21 +288,69 @@ export default {
       subUrl.pathname = url.pathname.slice(3);
       return stub.fetch(new Request(subUrl.toString(), request));
     }
+    if (url.pathname.startsWith("/do-global/")) {
+      const stub = env.CANARY.get(env.CANARY.idFromName("global"));
+      const subUrl = new URL(request.url);
+      subUrl.pathname = url.pathname.slice(10);
+      return stub.fetch(new Request(subUrl.toString(), request));
+    }
+    if (url.pathname === "/r2-put" && request.method === "POST") {
+      const key = url.searchParams.get("key") || "";
+      const body = new Uint8Array(await request.arrayBuffer());
+      const contentType = request.headers.get("content-type") || "application/pdf";
+      try {
+        const obj = await env.PRIVATE_FILES.put(key, body, {
+          httpMetadata: { contentType },
+          customMetadata: { source: "staging-rehearsal" },
+        });
+        const digest = await crypto.subtle.digest("SHA-256", body);
+        const sha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+        return Response.json({ ok: true, key: obj?.key ?? key, size: obj?.size ?? body.byteLength, sha256 });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+    }
+    if (url.pathname === "/r2-get") {
+      const key = url.searchParams.get("key") || "";
+      try {
+        const obj = await env.PRIVATE_FILES.get(key);
+        if (!obj) return Response.json({ ok: false, found: false }, { status: 404 });
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        const sha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+        return Response.json({
+          ok: true,
+          found: true,
+          key: obj.key,
+          size: bytes.byteLength,
+          sha256,
+          contentType: obj.httpMetadata?.contentType ?? null,
+          customMetadata: obj.customMetadata ?? null,
+        });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+    }
+    if (url.pathname === "/r2-delete" && request.method === "DELETE") {
+      const key = url.searchParams.get("key") || "";
+      await env.PRIVATE_FILES.delete(key);
+      return Response.json({ ok: true, deleted: true });
+    }
     return new Response("hello from " + ${JSON.stringify(versionTag)});
   },
 };
 `;
 }
 
-function buildBundle(versionTag, sha) {
+function buildBundle(versionTag, sha, overrides = {}) {
   return {
     schemaVersion: 2,
-    appId: DISPATCH_NAME,
-    scriptName: SCRIPT_NAME,
-    dispatchScriptName: DISPATCH_NAME,
+    appId: overrides.appId ?? DISPATCH_NAME,
+    scriptName: overrides.scriptName ?? SCRIPT_NAME,
+    dispatchScriptName: overrides.dispatchScriptName ?? DISPATCH_NAME,
     orgId: 'd9eeb1b9-e5a1-4f54-bf9b-2a98360e3627',
     orgSlug: ORG_SLUG,
-    workspaceId: 'ws-e2e',
+    workspaceId: overrides.workspaceId ?? 'ws-e2e',
     bundleSha: sha,
     createdAt: new Date().toISOString(),
     compatibilityDate: '2026-07-13',
@@ -205,6 +363,7 @@ function buildBundle(versionTag, sha) {
       { type: 'durable_object_namespace', name: 'CANARY', class_name: 'CanaryDO' },
       { type: 'assets', name: 'ASSETS' },
       { type: 'worker_loader', name: 'LOADER' },
+      { type: 'r2_bucket', name: 'PRIVATE_FILES', bucket_name: overrides.r2BucketName ?? 'pdf-rehearsal' },
     ],
     doBindings: { CANARY: 'CanaryDO' },
     doClasses: ['CanaryDO'],
@@ -401,6 +560,233 @@ async function run() {
     const listAfterAlarm = await (await fetch(`https://${alarmHost}/do/list`)).json();
     const alarmFired = listAfterAlarm.rows.some((row) => row.k === 'alarm_fired');
     assert('7b_alarm_fired_in_facet', alarmFired, { rowCount: listAfterAlarm.rows.length, alarmFired });
+
+    // 8. Quota Tier Rehearsal (Pro -> >400 MiB SQLite -> Free db_size_bytes error -> Pro recovery + checksum parity)
+    //    plus Private Tenant-Scoped R2 Write & Readback.
+    //    Holds app, DO object ("global"), facet ("main"), and bundle constant across every tier switch.
+    const quotaScriptName = `dw-quota-${RUN_ID}`;
+    const quotaDispatchName = `${quotaScriptName}--${ORG_SLUG}`;
+    const quotaHost = `${quotaDispatchName}.staging.camelai.app`;
+    const quotaWorkspaceId = `ws-e2e-quota-${RUN_ID}`;
+    const quotaR2BucketName = 'pdf-rehearsal';
+    const quotaSha = `q1${RUN_ID}00000000`.slice(0, 16);
+    const quotaBundleKey = `dynamic-bundles/${encodeURIComponent(quotaDispatchName)}/${quotaSha}.json`;
+    const quotaBundle = buildBundle('v1-quota', quotaSha, {
+      appId: quotaDispatchName,
+      scriptName: quotaScriptName,
+      dispatchScriptName: quotaDispatchName,
+      workspaceId: quotaWorkspaceId,
+      r2BucketName: quotaR2BucketName,
+    });
+    await r2Put(quotaBundleKey, JSON.stringify(quotaBundle));
+    cleanupKeys.r2.push(quotaBundleKey);
+
+    const quotaRegistryKey = `script:${quotaDispatchName}`;
+    const putQuotaRegistry = async (tier) => {
+      await kvPut(
+        quotaRegistryKey,
+        JSON.stringify({
+          org_id: 'd9eeb1b9-e5a1-4f54-bf9b-2a98360e3627',
+          org_slug: ORG_SLUG,
+          is_public: true,
+          runtime_mode: 'dynamic',
+          bundle_r2_key: quotaBundleKey,
+          bundle_sha: quotaSha,
+          quota_tier: tier,
+          do_classes: ['CanaryDO'],
+          has_assets: false,
+        }),
+      );
+    };
+    await putQuotaRegistry('pro');
+    cleanupKeys.kv.push(quotaRegistryKey);
+
+    // Poll until dispatcher serves the newly published staging canary on Pro.
+    let initStatus = null;
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const r = await fetch(`https://${quotaHost}/do-global/db-status`);
+      if (r.status === 200) {
+        initStatus = await r.json();
+        break;
+      }
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+    assert('8a_quota_canary_ready_on_pro', initStatus?.ok === true, initStatus);
+
+    // Seed sentinel account/transaction metadata rows + >400 MiB synthetic blobs on object "global".
+    const FREE_DB_CAP_BYTES = 400 * 1024 * 1024;
+    const CHUNK_BYTES = 512 * 1024; // 512 KiB per row -> 820 rows = 410 MiB (> 400 MiB cap)
+    const BATCH_COUNT = 20; // 10 MiB per request
+    const TOTAL_ROWS = 820;
+    const expectedHashes = new Map();
+    let seededDbSize = 0;
+    let quotaCleanupNeeded = true;
+    try {
+      const rSentinel1 = await (await fetch(`https://${quotaHost}/do-global/write?k=account:acct_1&v=active`)).json();
+      const rSentinel2 = await (await fetch(`https://${quotaHost}/do-global/write?k=tx:tx_1&v=settled_100`)).json();
+      assert('8b_sentinel_rows_written', rSentinel1.count === 1 && rSentinel2.count === 2, { rSentinel1, rSentinel2 });
+
+      for (let start = 0; start < TOTAL_ROWS; start += BATCH_COUNT) {
+        const count = Math.min(BATCH_COUNT, TOTAL_ROWS - start);
+        const rSeed = await fetch(
+          `https://${quotaHost}/do-global/seed-blobs?start=${start}&count=${count}&chunkBytes=${CHUNK_BYTES}`,
+          { method: 'POST' },
+        );
+        const seedJson = await rSeed.json().catch(async () => ({ status: rSeed.status, text: await rSeed.text() }));
+        if (rSeed.status !== 200 || !seedJson?.ok) {
+          throw new Error(`Seeding batch start=${start} failed: ${JSON.stringify(seedJson)}`);
+        }
+        for (const h of seedJson.hashes) expectedHashes.set(h.id, h.sha);
+        seededDbSize = seedJson.databaseSize;
+      }
+
+      const preSwitchStatus = await (await fetch(`https://${quotaHost}/do-global/db-status`)).json();
+      assert(
+        '8c_seeded_over_400mib_under_pro',
+        preSwitchStatus.rowCount === TOTAL_ROWS &&
+          preSwitchStatus.totalBytes === TOTAL_ROWS * CHUNK_BYTES &&
+          preSwitchStatus.databaseSize > FREE_DB_CAP_BYTES,
+        {
+          rowCount: preSwitchStatus.rowCount,
+          totalBytes: preSwitchStatus.totalBytes,
+          databaseSize: preSwitchStatus.databaseSize,
+          freeCap: FREE_DB_CAP_BYTES,
+        },
+      );
+
+      // Switch to Free (holding app, object "global", facet "main", and bundle constant) and poll dispatcher!
+      const switchedToFreeAt = Date.now();
+      await putQuotaRegistry('free');
+      let freeTrip = null;
+      for (let attempt = 0; attempt < 35; attempt += 1) {
+        const r = await fetch(`https://${quotaHost}/do-global/db-status`);
+        const bodyText = await r.text();
+        if (r.status === 429 && bodyText.includes('db_size_bytes') && bodyText.includes(String(FREE_DB_CAP_BYTES))) {
+          freeTrip = {
+            attempt: attempt + 1,
+            propagationMs: Date.now() - switchedToFreeAt,
+            status: r.status,
+            quotaHeader: r.headers.get('x-camelai-quota-exceeded'),
+            body: bodyText,
+          };
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+      assert('8d_free_tier_blocks_over_400mib_with_db_size_bytes', Boolean(freeTrip), freeTrip ?? { seededDbSize });
+
+      // Switch back to Pro (same constant app, object, facet, bundle) and poll dispatcher until reopened!
+      const switchedToProAt = Date.now();
+      await putQuotaRegistry('pro');
+      let recoveredStatus = null;
+      for (let attempt = 0; attempt < 35; attempt += 1) {
+        const r = await fetch(`https://${quotaHost}/do-global/db-status`);
+        if (r.status === 200) {
+          recoveredStatus = {
+            attempt: attempt + 1,
+            propagationMs: Date.now() - switchedToProAt,
+            ...(await r.json()),
+          };
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+      assert(
+        '8e_pro_tier_reopens_same_facet_with_data_intact',
+        recoveredStatus?.ok === true &&
+          recoveredStatus.rowCount === TOTAL_ROWS &&
+          recoveredStatus.itemCount === 2 &&
+          recoveredStatus.databaseSize > FREE_DB_CAP_BYTES,
+        recoveredStatus,
+      );
+
+      // Verify EVERY SINGLE ROW and SHA-256 checksum across all 410 MiB + sentinel rows!
+      let verifiedRows = 0;
+      let verifiedBytes = 0;
+      const hashMismatches = [];
+      for (let start = 0; start < TOTAL_ROWS; start += BATCH_COUNT) {
+        const count = Math.min(BATCH_COUNT, TOTAL_ROWS - start);
+        const rVer = await fetch(`https://${quotaHost}/do-global/verify-blobs?start=${start}&count=${count}`);
+        const verJson = await rVer.json();
+        if (rVer.status !== 200 || !verJson.ok) {
+          throw new Error(`Checksum verify failed at start=${start}: ${JSON.stringify(verJson)}`);
+        }
+        verifiedRows += verJson.verified;
+        verifiedBytes += verJson.verifiedBytes;
+        for (const h of verJson.hashes) {
+          if (expectedHashes.get(h.id) !== h.sha) {
+            hashMismatches.push({ id: h.id, expected: expectedHashes.get(h.id), actual: h.sha });
+          }
+        }
+      }
+      const sentinelAfter = await (await fetch(`https://${quotaHost}/do-global/list`)).json();
+      assert(
+        '8f_all_rows_and_sha256_checksums_verified_after_toggle',
+        verifiedRows === TOTAL_ROWS &&
+          verifiedBytes === TOTAL_ROWS * CHUNK_BYTES &&
+          hashMismatches.length === 0 &&
+          sentinelAfter.rows?.length === 2 &&
+          sentinelAfter.rows[0]?.k === 'account:acct_1' &&
+          sentinelAfter.rows[1]?.k === 'tx:tx_1',
+        { verifiedRows, verifiedBytes, hashMismatches: hashMismatches.length, sentinelRows: sentinelAfter.rows },
+      );
+
+      // 8g. Exercise private, tenant-scoped R2 write, readback, and prefix isolation in staging.
+      const pdfSample = Buffer.from(`%PDF-1.4\n% synthetic staging PDF rehearsal ${RUN_ID}\n` + 'A'.repeat(64 * 1024));
+      const expectedPdfSha = crypto.createHash('sha256').update(pdfSample).digest('hex');
+      const r2LogicalKey = `documents/${RUN_ID}/sample.pdf`;
+      const r2ScopedKey = `user-data/${quotaWorkspaceId}/${quotaR2BucketName}/${r2LogicalKey}`;
+      cleanupKeys.r2.push(r2ScopedKey);
+
+      const rPut = await fetch(`https://${quotaHost}/r2-put?key=${encodeURIComponent(r2LogicalKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/pdf' },
+        body: pdfSample,
+      });
+      const putJson = await rPut.json();
+      const rGet = await fetch(`https://${quotaHost}/r2-get?key=${encodeURIComponent(r2LogicalKey)}`);
+      const getJson = await rGet.json();
+      const directScoped = await r2Get(r2ScopedKey);
+      const directScopedSha = directScoped.body ? crypto.createHash('sha256').update(directScoped.body).digest('hex') : null;
+      const directUnscoped = await r2Get(r2LogicalKey);
+      const traversalResp = await fetch(`https://${quotaHost}/r2-get?key=${encodeURIComponent('../other-tenant/secret.pdf')}`);
+
+      assert(
+        '8g_private_tenant_scoped_r2_write_and_readback',
+        rPut.status === 200 &&
+          putJson.sha256 === expectedPdfSha &&
+          rGet.status === 200 &&
+          getJson.sha256 === expectedPdfSha &&
+          getJson.size === pdfSample.byteLength &&
+          getJson.contentType === 'application/pdf' &&
+          directScoped.status === 200 &&
+          directScopedSha === expectedPdfSha &&
+          directUnscoped.status === 404 &&
+          traversalResp.status === 400,
+        {
+          putStatus: rPut.status,
+          getStatus: rGet.status,
+          shaMatch: getJson.sha256 === expectedPdfSha && directScopedSha === expectedPdfSha,
+          scopedStatus: directScoped.status,
+          unscopedStatus: directUnscoped.status,
+          traversalStatus: traversalResp.status,
+        },
+      );
+
+      // Clean up the staging R2 object via binding and confirm 404 readback.
+      const rDel = await fetch(`https://${quotaHost}/r2-delete?key=${encodeURIComponent(r2LogicalKey)}`, { method: 'DELETE' });
+      const rAfterDel = await fetch(`https://${quotaHost}/r2-get?key=${encodeURIComponent(r2LogicalKey)}`);
+      assert('8h_r2_cleanup_verified', rDel.status === 200 && rAfterDel.status === 404, {
+        delStatus: rDel.status,
+        afterDelStatus: rAfterDel.status,
+      });
+    } finally {
+      if (quotaCleanupNeeded) {
+        // Ensure we are on Pro so cleanup sql.exec isn't blocked if an earlier assertion threw while on Free.
+        await putQuotaRegistry('pro').catch(() => {});
+        await fetch(`https://${quotaHost}/do-global/cleanup`, { method: 'POST' }).catch(() => {});
+      }
+    }
 
     console.log('\nALL LIVE STAGING E2E CHECKS PASSED!');
   } finally {

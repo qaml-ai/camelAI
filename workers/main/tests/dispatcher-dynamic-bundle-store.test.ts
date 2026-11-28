@@ -441,4 +441,32 @@ describe("dispatcher legacy integration env overlay", () => {
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledTimes(2);
     expect(recovered.vars).toEqual([secret(KEY, "restored-secret")]);
   });
+
+  it("changes both HTTP and DO isolate IDs when quotaTier changes with an unchanged bundle", () => {
+    const record = makeRecord([]);
+    const capture = (quotaTier: "free" | "pro", supervisorKey?: string) => {
+      let isolateId = "";
+      loadDynamicUserWorker({
+        loader: {
+          get: (id: string, makeCode: () => WorkerLoaderWorkerCode) => {
+            isolateId = id;
+            makeCode();
+            return {};
+          },
+        } as unknown as WorkerLoader,
+        record,
+        exports: {},
+        managedOverlay: [],
+        envHash: "0",
+        quotaTier,
+        supervisorKey,
+      });
+      return isolateId;
+    };
+
+    expect(capture("free")).not.toEqual(capture("pro"));
+    expect(capture("free")).toContain(":free:");
+    expect(capture("pro")).toContain(":pro:");
+    expect(capture("free", "facet-1")).not.toEqual(capture("pro", "facet-1"));
+  });
 });

@@ -354,7 +354,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           ...accessInfo,
           runtime_mode: runtimeMode,
           bundle_r2_key: bundleR2Key,
-          ...(identity.quotaTier ? { quota_tier: identity.quotaTier } : {}),
+          quota_tier: accessInfo.quota_tier ?? identity.quotaTier ?? 'free',
           ...(identity.envVersion !== undefined ? { env_version: identity.envVersion } : {}),
         }
       : {

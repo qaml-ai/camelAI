@@ -19,6 +19,7 @@ import {
 } from "./selfhost-worker-registry.js";
 import {
   dynamicBundleObjectKey,
+  dynamicCutoverPointerKey,
   extractHasAssetsBinding,
   extractHasCodemodeLoaderBinding,
   extractLocalDoBindings,
@@ -674,21 +675,63 @@ async function deploySelfhostWorkerModulesDirect(
   };
 }
 
+/**
+ * Which runtime an existing app is on. This decides whether a deploy publishes a
+ * Dynamic Workers bundle (and in which mode) or uploads a WfP script, so it must
+ * never guess: a guess of "no record" on a `dynamic_migrating` app republishes it
+ * as plain `dynamic` and orphans the Durable Object data that was still being
+ * migrated, and a guess of "wfp" on a cut-over app uploads a WfP script over the
+ * export shim. Read failures therefore fail the deploy.
+ */
 async function resolveExistingRuntimeState(
   env: DirectDispatchDeployEnv,
   dispatchScriptName: string,
 ): Promise<{ exists: boolean; dynamicMode: "dynamic" | "dynamic_migrating" | null }> {
   if (!env.APP_KV) return { exists: false, dynamicMode: null };
+  let raw: string | null;
   try {
-    const raw = await env.APP_KV.get(`script:${dispatchScriptName}`);
-    if (!raw) return { exists: false, dynamicMode: null };
-    const parsed = JSON.parse(raw) as { runtime_mode?: string };
-    return {
-      exists: true,
-      dynamicMode: isDynamicRuntimeMode(parsed.runtime_mode) ? parsed.runtime_mode : null,
-    };
-  } catch {
-    return { exists: false, dynamicMode: null };
+    raw = await env.APP_KV.get(`script:${dispatchScriptName}`);
+  } catch (error) {
+    throw new Error(
+      `Deploy blocked: could not read the app runtime registry for ${dispatchScriptName}: ${errorMessage(error)}`,
+    );
+  }
+  let exists = false;
+  if (raw) {
+    exists = true;
+    let parsed: { runtime_mode?: string };
+    try {
+      parsed = JSON.parse(raw) as { runtime_mode?: string };
+    } catch (error) {
+      throw new Error(
+        `Deploy blocked: app runtime registry record for ${dispatchScriptName} is unreadable: ${errorMessage(error)}`,
+      );
+    }
+    if (isDynamicRuntimeMode(parsed.runtime_mode)) {
+      return { exists: true, dynamicMode: parsed.runtime_mode };
+    }
+  }
+  // KV lags the WfP→dynamic cutover: the migration writes the R2 pointer first and KV is
+  // eventually consistent. The pointer is authoritative while KV still says `wfp`.
+  const pointerMode = await readDynamicCutoverPointerMode(env, dispatchScriptName);
+  if (pointerMode) return { exists: true, dynamicMode: pointerMode };
+  return { exists, dynamicMode: null };
+}
+
+async function readDynamicCutoverPointerMode(
+  env: DirectDispatchDeployEnv,
+  dispatchScriptName: string,
+): Promise<"dynamic" | "dynamic_migrating" | null> {
+  if (!env.R2_BUCKET) return null;
+  try {
+    const object = await env.R2_BUCKET.get(dynamicCutoverPointerKey(dispatchScriptName));
+    if (!object) return null;
+    const pointer = JSON.parse(await object.text()) as { runtime_mode?: string; bundle_r2_key?: string };
+    return isDynamicRuntimeMode(pointer.runtime_mode) && pointer.bundle_r2_key ? pointer.runtime_mode : null;
+  } catch (error) {
+    throw new Error(
+      `Deploy blocked: could not read the Dynamic Workers cutover pointer for ${dispatchScriptName}: ${errorMessage(error)}`,
+    );
   }
 }
 

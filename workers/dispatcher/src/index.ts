@@ -55,7 +55,7 @@ import { parseSignedSession } from '../../main/src/signed-session';
 import type { OrgDO } from '../../main/src/auth';
 import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
-import { isDynamicRuntimeMode } from '../../main/src/dynamic-worker-registry';
+import { dynamicCutoverPointerKey, isDynamicRuntimeMode } from '../../main/src/dynamic-worker-registry';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
@@ -1933,7 +1933,7 @@ function quarantinedAppResponse(
 
 async function readDynamicCutoverPointer(bucket: R2Bucket, dispatchScriptName: string) {
   try {
-    const object = await bucket.get(`dynamic-bundles/${encodeURIComponent(dispatchScriptName)}/latest.json`);
+    const object = await bucket.get(dynamicCutoverPointerKey(dispatchScriptName));
     const pointer = await object?.json<Partial<WorkerAccessInfo>>();
     if (isDynamicRuntimeMode(pointer?.runtime_mode) && pointer?.bundle_r2_key) return pointer;
   } catch {

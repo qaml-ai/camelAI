@@ -75,8 +75,8 @@ describe("deployWorkerModulesDirect", () => {
     const result = await deployWorkerModulesDirect({
       CF_ACCOUNT_ID: "selfhost",
       CF_DISPATCH_NAMESPACE: "selfhost",
-      APP_KV: { put: putKv } as unknown as KVNamespace,
-      R2_BUCKET: { put: putR2 } as unknown as R2Bucket,
+      APP_KV: { get: vi.fn(async () => null), put: putKv } as unknown as KVNamespace,
+      R2_BUCKET: { get: vi.fn(async () => null), put: putR2 } as unknown as R2Bucket,
     }, {
       scriptName: "guestbook",
       hostname: "apps.example.test",
@@ -442,8 +442,8 @@ describe("deployWorkerModulesDirect", () => {
     });
     const assetEnv = {
       ...env,
-      APP_KV: { put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
-      R2_BUCKET: { put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
+      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
     };
 
     const result = await deployWorkerModulesDirect(assetEnv, {
@@ -536,8 +536,8 @@ describe("deployWorkerModulesDirect", () => {
 
     const result = await deployWorkerModulesDirect({
       ...env,
-      APP_KV: { put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
-      R2_BUCKET: { put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
+      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -687,8 +687,8 @@ describe("deployWorkerModulesDirect", () => {
 
     const result = await deployWorkerModulesDirect({
       ...env,
-      APP_KV: { put: kvPut },
-      R2_BUCKET: { put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
+      APP_KV: { get: vi.fn(async () => null), put: kvPut },
+      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -720,8 +720,8 @@ describe("deployWorkerModulesDirect", () => {
 
     const result = await deployWorkerModulesDirect({
       ...env,
-      APP_KV: { put: vi.fn(async () => undefined) },
-      R2_BUCKET: { put: r2Put },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
+      R2_BUCKET: { get: vi.fn(async () => null), put: r2Put },
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -760,8 +760,8 @@ describe("deployWorkerModulesDirect", () => {
 
     await expect(deployWorkerModulesDirect({
       ...env,
-      APP_KV: { put: vi.fn(async () => undefined) },
-      R2_BUCKET: { put: vi.fn(async () => undefined) },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
+      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -788,7 +788,7 @@ describe("deployWorkerModulesDirect", () => {
     });
     const rollbackEnv = {
       ...env,
-      APP_KV: { put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
       R2_BUCKET: {
         put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })),
         get: vi.fn(async (key: string) => {
@@ -857,7 +857,7 @@ describe("deployWorkerModulesDirect", () => {
       });
       const rollbackEnv = {
         ...env,
-        APP_KV: { put: vi.fn(async () => undefined) },
+        APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
         R2_BUCKET: {
           put: vi.fn(async () => undefined),
           get: vi.fn(async (key: string) => (r2.has(key) ? { text: async () => r2.get(key)! } : null)),
@@ -895,7 +895,7 @@ describe("deployWorkerModulesDirect", () => {
     const rollbackEnv = {
       ...env,
       TAIL_WORKER_NAME: "chiridion-user-logs-tail",
-      APP_KV: { put: vi.fn(async () => undefined) },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
       R2_BUCKET: {
         put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })),
         get: vi.fn(async (key: string) => {
@@ -969,7 +969,7 @@ describe("deployWorkerModulesDirect", () => {
     const fetcher = vi.fn(async () => Response.json({ success: true, result: { id: "version-1" } }));
     const rollbackEnv = {
       ...env,
-      APP_KV: { put: vi.fn(async () => undefined) },
+      APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
       R2_BUCKET: {
         put: vi.fn(async () => undefined),
         get: vi.fn(async (key: string) => {
@@ -1063,6 +1063,7 @@ describe("deployWorkerModulesDirect", () => {
         }),
       },
       R2_BUCKET: {
+        get: vi.fn(async () => null),
         put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => {
           r2Puts.push(key);
           r2.set(key, { body, options });

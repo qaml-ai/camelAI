@@ -81,6 +81,15 @@ export function dynamicBundleObjectKey(
   return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/${bundleSha}.json`;
 }
 
+/**
+ * R2 key of the WfP→Dynamic Workers cutover pointer. The migration writes it
+ * before the KV registry record; a reader that finds it must treat the app as
+ * dynamic even while KV still says `wfp`.
+ */
+export function dynamicCutoverPointerKey(dispatchScriptName: string): string {
+  return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/latest.json`;
+}
+
 export function dynamicDoAliasKey(
   appId: string,
   className: string,

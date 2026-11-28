@@ -6,6 +6,11 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [main]
+  schedule:
+    # Nightly full run of the self-host jobs (the only jobs that run on this
+    # event), so a change the path gate did not attribute to self-host, e.g. in
+    # src/ or workers/main/src/, still surfaces within a day.
+    - cron: '17 6 * * *'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -16,6 +21,10 @@ permissions:
 
 jobs:
   changes:
+    # Path gate for the two self-host jobs (~4 min of wall time, the longest in
+    # the workflow). They run only when the diff touches what they build and
+    # smoke; on every other change they are skipped, on pushes to main as well
+    # as on PRs. The nightly schedule and workflow_dispatch always run them.
     name: detect self-host changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -23,63 +32,94 @@ jobs:
       selfhost: ${{ steps.filter.outputs.selfhost }}
       selfhost_runtime: ${{ steps.filter.outputs.selfhost_runtime }}
     steps:
-      - if: github.event_name == 'pull_request'
+      - if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: actions/checkout@v4
         with:
           fetch-depth: 2
 
       - name: Classify changed paths
         id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "Non-PR event (${{ github.event_name }}): enabling self-host jobs."
+          enable_all() {
+            echo "$1"
             echo "selfhost=true" >> "$GITHUB_OUTPUT"
             echo "selfhost_runtime=true" >> "$GITHUB_OUTPUT"
             exit 0
+          }
+
+          case "$EVENT_NAME" in
+            pull_request)
+              # HEAD is the PR merged onto its base; HEAD^1 is the base tip.
+              base="HEAD^1"
+              ;;
+            push)
+              # Everything the push added. The before-SHA is all zeros for a new
+              # branch and unreachable after a force-push; then classify the head
+              # commit alone (a squash merge is one commit anyway).
+              base="HEAD^1"
+              if [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ && "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]] \
+                && git fetch --quiet --depth=1 origin "$PUSH_BEFORE" 2>/dev/null; then
+                base="$PUSH_BEFORE"
+              else
+                echo "::notice::Push before-SHA unavailable; classifying the head commit only."
+              fi
+              ;;
+            *)
+              enable_all "Non-diff event ($EVENT_NAME): enabling self-host jobs."
+              ;;
+          esac
+
+          if ! git rev-parse --verify "$base" >/dev/null 2>&1; then
+            enable_all "::warning::Could not resolve $base for the diff; running self-host jobs."
           fi
 
-          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            echo "::warning::Could not resolve HEAD^1 for PR diff; running self-host jobs."
-            echo "selfhost=true" >> "$GITHUB_OUTPUT"
-            echo "selfhost_runtime=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          changed="$(git diff --name-only HEAD^1 HEAD)"
+          changed="$(git diff --name-only "$base" HEAD)"
+          echo "Changed files (vs $base):"
+          printf '  %s\n' $changed
           selfhost="false"
           selfhost_runtime="false"
 
           while IFS= read -r file; do
             [ -z "$file" ] && continue
+            # "self-host Docker and workerd": compose config + bundled runtime and
+            # Pomerium smoke (docker-compose.selfhost*, infra/selfhost, the
+            # selfhost-* scripts) and `test:selfhost`, which builds the app and
+            # the dispatcher (build-selfhost-dispatcher.mjs <- workers/dispatcher)
+            # and generates the workerd config from the built wrangler.json.
             case "$file" in
               docker-compose.selfhost*|\
               infra/selfhost/*|\
-              scripts/*|\
-              wrangler*.jsonc|\
-              migrations/*|\
+              scripts/selfhost-*|\
+              scripts/test-selfhost-*|\
+              scripts/build-selfhost-*|\
               workers/dispatcher/*|\
+              wrangler*.jsonc|\
               package.json|\
               bun.lock|\
               vite.config.*|\
               react-router.config.*|\
               .github/workflows/ci.yml|\
-              .github/workflows/selfhost-images.yml|\
               .github/actions/setup-bun/*)
                 selfhost="true"
                 ;;
             esac
+            # "self-host attached container runtimes": the three container images
+            # (Dockerfiles + the assets they COPY), the egress wrapper image, and
+            # selfhost-container-smoke.mjs with the worker modules it imports.
             case "$file" in
               workers/main/*-container.Dockerfile|\
               workers/main/analysis-sandbox-assets/*|\
               workers/main/db-query-sandbox-assets/*|\
               workers/main/project-build-sandbox-warmup/*|\
-              workers/main/project-build-sandbox-assets/*|\
               workers/main/eval-egress-fix/*|\
-              infra/selfhost/*|\
-              docker-compose.selfhost*|\
-              scripts/selfhost-*|\
-              scripts/test-selfhost-*|\
+              workers/main/src/*-container.ts|\
+              workers/main/src/db-query-service.ts|\
+              scripts/selfhost-container-smoke.mjs|\
+              scripts/selfhost-db-query-smoke-worker.ts|\
               package.json|\
               bun.lock|\
               .github/workflows/ci.yml|\
@@ -96,6 +136,7 @@ jobs:
 
   build:
     name: typecheck and build
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -247,9 +288,14 @@ jobs:
     # into separate jobs AND shard each suite across runners with vitest --shard.
     # vitest distributes test FILES across shards, so the per-file jsdom/workerd
     # boot cost (the bottleneck) parallelizes near-linearly: ~11min sequential ->
-    # ~2-3min. Workers (~402s) gets 4 shards; client (~256s) gets 2.
+    # ~2-3min. Workers (~500s) gets 4 shards; client (~145s) gets 2. Files are
+    # assigned to shards by measured per-file time (config/vitest-shard-timings.json,
+    # via vitest-shard-timings.ts); each shard uploads its fresh timings as a
+    # `shard-timings-*` artifact, and `node scripts/update-shard-timings.mjs <run-id>`
+    # refreshes the committed file when the shards drift apart.
     # Only trusted branch workflows can use azure-ci; PRs always use GitHub-hosted runners.
     name: tests (${{ matrix.suite }} ${{ matrix.shard }}/${{ matrix.total }})
+    if: github.event_name != 'schedule'
     timeout-minutes: 30
     runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production') && vars.CI_RUNNER_LABELS || '["ubuntu-latest"]') }}
     strategy:
@@ -269,3 +315,10 @@ jobs:
           node-version: '22'
       - uses: ./.github/actions/setup-bun
       - run: bun run ${{ matrix.command }} -- --shard=${{ matrix.shard }}/${{ matrix.total }} --maxWorkers=2
+        env:
+          VITEST_SHARD_TIMINGS_OUT: ${{ runner.temp }}/shard-timings/${{ matrix.suite }}-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-timings-${{ matrix.suite }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-timings/
+          retention-days: 30

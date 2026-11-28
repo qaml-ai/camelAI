@@ -14,6 +14,7 @@ import {
 import {
   dynamicSecretsR2Key,
   encryptSecretsPayload,
+  secretsMasterKeyId,
 } from "../../dispatcher/src/dynamic/secret-crypto";
 import type { DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
 
@@ -315,6 +316,60 @@ describe("dispatcher env overlay read failures", () => {
     const stale = await loadDynamicEnvOverlay(env, record);
     expect(stale).toEqual(original);
     expect(writeDataPoint.mock.calls[1]![0].blobs.slice(2, 4)).toEqual(["migrated_secrets", "stale_served"]);
+  });
+});
+
+describe("dispatcher migrated secrets decrypt failures", () => {
+  beforeEach(clearBundleStoreCachesForTest);
+  afterEach(() => vi.restoreAllMocks());
+
+  function secretsEnv(envelope: () => unknown, masterSecret: string) {
+    const writeDataPoint = vi.fn();
+    const env = {
+      MIGRATION_HMAC_SECRET: masterSecret,
+      R2_BUCKET: { get: vi.fn(async () => ({ json: async () => envelope() })) } as unknown as R2Bucket,
+      ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    };
+    return { env, writeDataPoint };
+  }
+
+  it("refuses to boot the app when the envelope was written with another master key, naming the key ids", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const envelope = await encryptSecretsPayload("old-master-key", { APP_SECRET: "migrated" });
+    const { env, writeDataPoint } = secretsEnv(() => envelope, "new-master-key");
+    const record = makeRecord([redacted("APP_SECRET")]);
+
+    const failure = loadDynamicEnvOverlay(env, record);
+    await expect(failure).rejects.toThrow(DynamicEnvOverlayError);
+    await expect(failure).rejects.toThrow(
+      `encrypted with master key ${await secretsMasterKeyId("old-master-key")} but the dispatcher runs with ${await secretsMasterKeyId("new-master-key")}`,
+    );
+    expect(writeDataPoint.mock.calls[0]![0].blobs.slice(2, 5)).toEqual(["migrated_secrets", "failed", "SecretsKeyMismatchError"]);
+    // The failure is not cached: the next load retries R2.
+    await expect(loadDynamicEnvOverlay(env, record)).rejects.toThrow(DynamicEnvOverlayError);
+    expect(env.R2_BUCKET.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("still fails closed for a pre-kid envelope under the wrong key and decrypts it under the right key", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { kid: _kid, ...legacyEnvelope } = await encryptSecretsPayload("old-master-key", { APP_SECRET: "migrated" });
+    expect(legacyEnvelope).not.toHaveProperty("kid");
+    const record = makeRecord([redacted("APP_SECRET")]);
+
+    const wrongKey = secretsEnv(() => legacyEnvelope, "new-master-key");
+    await expect(loadDynamicEnvOverlay(wrongKey.env, record)).rejects.toThrow(DynamicEnvOverlayError);
+    expect(wrongKey.writeDataPoint.mock.calls[0]![0].blobs.slice(2, 4)).toEqual(["migrated_secrets", "failed"]);
+
+    const rightKey = secretsEnv(() => legacyEnvelope, "old-master-key");
+    const overlay = await loadDynamicEnvOverlay(rightKey.env, record);
+    expect(overlay.vars).toEqual([secret("APP_SECRET", "migrated")]);
+    expect(captureWorkerConfig(record, overlay).code.env).toHaveProperty("APP_SECRET", "migrated");
+  });
+
+  it("fails on a corrupt envelope instead of injecting empty secrets", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { env } = secretsEnv(() => ({ v: 1, iv: "not-base64!", ct: "", names: [], updatedAt: "" }), "key");
+    await expect(loadDynamicEnvOverlay(env, makeRecord([redacted("APP_SECRET")]))).rejects.toThrow(DynamicEnvOverlayError);
   });
 });
 

@@ -173,6 +173,8 @@ export async function loadMigratedSecretsOverlay(
       });
       return [];
     }
+    // A parse or decrypt failure (wrong master key, corrupt envelope) must never
+    // degrade into an empty overlay: the app would boot without its secrets.
     const envelope = (await obj.json()) as EncryptedSecretsEnvelope;
     const decrypted = await decryptSecretsPayload(masterSecret, envelope);
     const vars: ManagedAppEnvVar[] = Object.entries(decrypted).map(([key, value]) => ({

@@ -31,10 +31,23 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AlertTriangle, LayoutGrid, Sparkles } from 'lucide-react';
 
-const FREE_DB_WARN_BYTES = 280 * 1024 * 1024; // 70% of 400 MiB
+const FREE_DB_CAP_MB = 500;
+const FREE_DB_WARN_BYTES = 350 * 1024 * 1024; // 70% of 500 MiB
+const STARTER_DB_CAP_MB = 1024;
+const STARTER_DB_WARN_BYTES = 716 * 1024 * 1024; // 70% of 1 GiB
 
 function formatMb(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+function getDbCapForTier(tier: string): { capMb: number; warnBytes: number; label: string } | null {
+  if (tier === 'free') {
+    return { capMb: FREE_DB_CAP_MB, warnBytes: FREE_DB_WARN_BYTES, label: '500 MB Free' };
+  }
+  if (tier === 'starter') {
+    return { capMb: STARTER_DB_CAP_MB, warnBytes: STARTER_DB_WARN_BYTES, label: '1 GB Starter' };
+  }
+  return null;
 }
 
 interface AppsClientProps {
@@ -168,14 +181,16 @@ export default function AppsClient({
   );
   const nearDbCapApps = useMemo(
     () =>
-      apps.filter(
-        (app) =>
-          (app.usage?.quotaTrips ?? 0) === 0 &&
-          (app.usage?.maxDbSizeBytes ?? 0) >= FREE_DB_WARN_BYTES &&
-          (app.usage?.quotaTier === 'free' || isFreeQuotaTier),
-      ),
-    [apps, isFreeQuotaTier],
+      apps.filter((app) => {
+        if ((app.usage?.quotaTrips ?? 0) > 0) return false;
+        const effectiveTier = app.usage?.quotaTier || orgQuotaTier;
+        const cap = getDbCapForTier(effectiveTier);
+        if (!cap) return false;
+        return (app.usage?.maxDbSizeBytes ?? 0) >= cap.warnBytes;
+      }),
+    [apps, orgQuotaTier],
   );
+  const nearDbCapLabel = getDbCapForTier(orgQuotaTier)?.label ?? '500 MB Free';
 
   const handleFilterChange = useCallback(
     (value: 'this-workspace' | 'all-workspaces') => {
@@ -267,7 +282,7 @@ export default function AppsClient({
                         : `${trippedApps.length} apps hit a hosted app limit in the last 24h`}
                     </p>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Upgrade to Starter or Pro for 2 GB app databases and 10× higher daily usage limits — your apps recover automatically with no redeploy required.
+                      Upgrade to Starter (1 GB database, 5× limits) or Pro (4 GB database, 20× limits) — your apps recover automatically with no redeploy required.
                     </p>
                   </div>
                 </div>
@@ -301,11 +316,11 @@ export default function AppsClient({
                   <div className="min-w-0">
                     <p className="font-medium text-foreground">
                       {nearDbCapApps.length === 1
-                        ? `${nearDbCapApps[0].script_name} is using ${formatMb(nearDbCapApps[0].usage?.maxDbSizeBytes ?? 0)} of its 400 MB Free database limit`
-                        : `${nearDbCapApps.length} apps are approaching the 400 MB Free database limit`}
+                        ? `${nearDbCapApps[0].script_name} is using ${formatMb(nearDbCapApps[0].usage?.maxDbSizeBytes ?? 0)} of its ${nearDbCapLabel} database limit`
+                        : `${nearDbCapApps.length} apps are approaching the ${nearDbCapLabel} database limit`}
                     </p>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Upgrade to Starter or Pro to expand app databases to 2 GB and increase daily usage limits 10×.
+                      Upgrade to Starter (1 GB, 5× limits) or Pro (4 GB, 20× limits) to expand app database and daily usage capacity automatically.
                     </p>
                   </div>
                 </div>

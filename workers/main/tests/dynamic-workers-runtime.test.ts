@@ -27,7 +27,10 @@ import {
   UTC_DAY_MS,
 } from "../../dispatcher/src/dynamic/quota-policy";
 import { classifyOutboundUrl } from "../../dispatcher/src/dynamic/outbound-gate";
-import { generateDynamicWorkerWrapperSource } from "../../dispatcher/src/dynamic/wrapper-generator";
+import {
+  generateDynamicWorkerWrapperSource,
+  isDbReclaimSql,
+} from "../../dispatcher/src/dynamic/wrapper-generator";
 import { clearBundleStoreCachesForTest, loadDynamicUserWorker } from "../../dispatcher/src/dynamic/bundle-store";
 import {
   decodeTypedValue,
@@ -111,15 +114,31 @@ describe("quota-policy", () => {
       checkShardQuota({
         tier: "free",
         daily: freeState,
-        dbSizeBytes: 500 * 1024 * 1024,
+        dbSizeBytes: 500 * 1024 * 1024 + 1,
       }),
     ).toMatchObject({ allowed: false, reason: "db_size_bytes" });
 
-    // Pro tier allows 10x free writes
+    // Starter tier allows 5x free writes (500k/day) and 1 GiB DB
+    expect(
+      checkShardQuota({
+        tier: "starter",
+        daily: { ...freeState, rowsWritten: 499_999 },
+        dbSizeBytes: 1024 * 1024 * 1024,
+      }).allowed,
+    ).toBe(true);
+    expect(
+      checkShardQuota({
+        tier: "starter",
+        daily: { ...freeState, rowsWritten: 500_001 },
+      }),
+    ).toMatchObject({ allowed: false, reason: "daily_rows_written" });
+
+    // Pro tier allows 20x free writes (2M/day) and 4 GiB DB
     expect(
       checkShardQuota({
         tier: "pro",
-        daily: { ...freeState, rowsWritten: 500_000 },
+        daily: { ...freeState, rowsWritten: 1_500_000 },
+        dbSizeBytes: 3 * 1024 * 1024 * 1024,
       }).allowed,
     ).toBe(true);
 
@@ -711,14 +730,43 @@ describe("virtual binding props hydration & zero-drift broker routing", () => {
 });
 
 describe("quota tier mapping and 429 upgrade responses", () => {
-  it("maps org billing plan and enterprise billing status to quota tier", () => {
+  it("maps org billing plan and enterprise billing status to tiered quota levels", () => {
     expect(orgBillingToQuotaTier("free", "inactive")).toBe("free");
     expect(orgBillingToQuotaTier("payg", "inactive")).toBe("free");
-    expect(orgBillingToQuotaTier("starter", "active")).toBe("pro");
+    expect(orgBillingToQuotaTier("starter", "active")).toBe("starter");
     expect(orgBillingToQuotaTier("pro", "active")).toBe("pro");
     expect(orgBillingToQuotaTier("team", "trialing")).toBe("pro");
     expect(orgBillingToQuotaTier("payg", "enterprise")).toBe("enterprise");
     expect(orgBillingToQuotaTier("enterprise", "active")).toBe("enterprise");
+
+    expect(resolveQuotaTier("starter")).toBe("starter");
+    expect(quotaLimitsForTier("free")?.maxDbSizeBytes).toBe(500 * 1024 * 1024);
+    expect(quotaLimitsForTier("starter")?.maxDbSizeBytes).toBe(1 * 1024 * 1024 * 1024);
+    expect(quotaLimitsForTier("starter")?.maxRowsWrittenPerDay).toBe(500_000);
+    expect(quotaLimitsForTier("pro")?.maxDbSizeBytes).toBe(4 * 1024 * 1024 * 1024);
+    expect(quotaLimitsForTier("pro")?.maxRowsWrittenPerDay).toBe(2_000_000);
+    expect(quotaLimitsForTier("enterprise")?.maxDbSizeBytes).toBe(8 * 1024 * 1024 * 1024);
+  });
+
+  it("allows single-statement DELETE/VACUUM/DROP/safe PRAGMA when over db_size_bytes and blocks growth or multi-statement smuggling", () => {
+    expect(isDbReclaimSql("DELETE FROM blobs WHERE id = ?")).toBe(true);
+    expect(isDbReclaimSql("  -- cleanup\nDELETE FROM blobs WHERE created_at < ?;")).toBe(true);
+    expect(isDbReclaimSql("/* reclaim */ VACUUM;")).toBe(true);
+    expect(isDbReclaimSql("DROP TABLE old_blobs")).toBe(true);
+    expect(isDbReclaimSql("DROP INDEX idx_old")).toBe(true);
+    expect(isDbReclaimSql("PRAGMA incremental_vacuum(100)")).toBe(true);
+    expect(isDbReclaimSql("PRAGMA freelist_count")).toBe(true);
+
+    // Growth, reads, and multi-statement smuggling stay blocked over db_size_bytes
+    expect(isDbReclaimSql("INSERT INTO blobs VALUES (1, 'x')")).toBe(false);
+    expect(isDbReclaimSql("UPDATE blobs SET data = 'big'")).toBe(false);
+    expect(isDbReclaimSql("SELECT * FROM blobs")).toBe(false);
+    expect(isDbReclaimSql("CREATE TABLE foo (id INT)")).toBe(false);
+    expect(isDbReclaimSql("DELETE FROM blobs WHERE 1=0; INSERT INTO blobs VALUES (1)")).toBe(false);
+    expect(isDbReclaimSql("PRAGMA journal_mode = WAL")).toBe(false);
+    expect(isDbReclaimSql("/* unterminated comment DELETE FROM blobs")).toBe(false);
+    expect(isDbReclaimSql("")).toBe(false);
+    expect(isDbReclaimSql(null)).toBe(false);
   });
 
   it("returns JSON with upgrade_url for API clients and branded HTML with upgrade CTA for browsers", async () => {

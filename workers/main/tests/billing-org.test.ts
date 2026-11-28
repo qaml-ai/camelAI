@@ -1097,7 +1097,7 @@ describe("OrgDO billing grant idempotency", () => {
       }),
     );
 
-    // Upgrade via updateBillingState -> Starter/Pro maps to "pro"
+    // Upgrade via updateBillingState -> Starter maps to "starter"
     await orgStub.updateBillingState({
       billing_plan: "starter",
       billing_status: "active",
@@ -1112,9 +1112,19 @@ describe("OrgDO billing grant idempotency", () => {
     expect(dynamicAfterUpgrade).toMatchObject({
       runtime_mode: "dynamic",
       bundle_r2_key: "dynamic-bundles/dynamic-app/sha1.json",
-      quota_tier: "pro",
+      quota_tier: "starter",
     });
     expect(exemptAfterUpgrade.quota_tier).toBe("exempt");
+
+    // Upgrade Starter -> Pro maps to "pro"
+    await orgStub.updateBillingState({
+      billing_plan: "pro",
+      billing_status: "active",
+    });
+    const dynamicAfterPro = JSON.parse(
+      (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
+    );
+    expect(dynamicAfterPro.quota_tier).toBe("pro");
 
     // Visibility toggle must preserve dynamic fields and quota_tier in APP_KV
     await orgStub.setWorkerScriptPublic("dynamic-app", true, ownerId);

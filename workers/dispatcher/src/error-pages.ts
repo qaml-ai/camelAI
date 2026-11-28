@@ -135,14 +135,19 @@ export function quotaExceededPage(
   const combinedReason = `${opts.reason ?? ''} ${opts.errorMessage ?? ''}`.toLowerCase();
   const isDbSize = combinedReason.includes('db_size_bytes');
   const isFree = opts.tier === 'free';
+  const isStarter = opts.tier === 'starter';
 
   const description = isDbSize
     ? isFree
-      ? "This app's database reached the 400 MB Free plan limit. Upgrade to Starter or Pro for 2 GB database storage and 10\u00d7 higher daily usage limits \u2014 your app will recover automatically with no data loss."
-      : "This app's database reached its current plan storage limit. Upgrade your plan in camelAI for higher database storage limits \u2014 your app will recover automatically with no data loss."
+      ? "This app's database reached the 500 MB Free plan limit. Upgrade to Starter (1 GB) or Pro (4 GB) for larger databases and up to 20\u00d7 higher daily usage limits \u2014 your app will recover automatically with no data loss."
+      : isStarter
+        ? "This app's database reached the 1 GB Starter plan limit. Upgrade to Pro for 4 GB database storage and 4\u00d7 higher daily usage limits \u2014 your app will recover automatically with no data loss."
+        : "This app's database reached its current plan storage limit. Upgrade your plan in camelAI for higher database storage limits \u2014 your app will recover automatically with no data loss."
     : isFree
-      ? 'This app reached its daily database usage limit on the Free plan. Upgrade to Starter or Pro for 10\u00d7 higher daily limits and 2 GB database storage \u2014 your app will recover automatically.'
-      : 'This app reached its daily database usage limit on the current plan. Upgrade your plan in camelAI for higher limits, or wait for the daily counter to reset at midnight UTC.';
+      ? 'This app reached its daily database usage limit on the Free plan. Upgrade to Starter (5\u00d7 limits, 1 GB database) or Pro (20\u00d7 limits, 4 GB database) \u2014 your app will recover automatically.'
+      : isStarter
+        ? 'This app reached its daily database usage limit on the Starter plan. Upgrade to Pro for 4\u00d7 higher daily limits and 4 GB database storage \u2014 your app will recover automatically.'
+        : 'This app reached its daily database usage limit on the current plan. Upgrade your plan in camelAI for higher limits, or wait for the daily counter to reset at midnight UTC.';
 
   return {
     statusCode: 429,

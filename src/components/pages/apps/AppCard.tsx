@@ -25,7 +25,8 @@ import {
   Settings,
 } from 'lucide-react';
 
-const FREE_DB_WARN_BYTES = 280 * 1024 * 1024; // 70% of 400 MiB
+const FREE_DB_WARN_BYTES = 350 * 1024 * 1024; // 70% of 500 MiB
+const STARTER_DB_WARN_BYTES = 716 * 1024 * 1024; // 70% of 1 GiB
 
 interface AppCardProps {
   app: WorkerScriptWithCreator;
@@ -331,13 +332,16 @@ export function AppCard({
             ) : null}
           </div>
         ) : app.usage &&
-          app.usage.maxDbSizeBytes >= FREE_DB_WARN_BYTES &&
-          (app.usage.quotaTier === 'free' || orgQuotaTier === 'free') ? (
+          ((app.usage.maxDbSizeBytes >= FREE_DB_WARN_BYTES &&
+            (app.usage.quotaTier === 'free' || orgQuotaTier === 'free')) ||
+            (app.usage.maxDbSizeBytes >= STARTER_DB_WARN_BYTES &&
+              (app.usage.quotaTier === 'starter' || orgQuotaTier === 'starter'))) ? (
           <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs">
             <span className="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300 min-w-0 truncate">
               <Database className="size-3.5 shrink-0" />
               <span className="truncate">
-                DB {Math.round(app.usage.maxDbSizeBytes / (1024 * 1024))} / 400 MB
+                DB {Math.round(app.usage.maxDbSizeBytes / (1024 * 1024))} /{' '}
+                {(app.usage.quotaTier || orgQuotaTier) === 'starter' ? '1,024 MB' : '500 MB'}
               </span>
             </span>
             {isAdmin && onUpgrade ? (

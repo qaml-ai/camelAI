@@ -26,6 +26,39 @@ function assertValidClassIdentifier(className: string): void {
   }
 }
 
+/**
+ * Returns true if `query` is a single space-reclaiming / maintenance statement
+ * (`DELETE`, `VACUUM`, `DROP TABLE|INDEX|TRIGGER|VIEW`, or safe reclaim/inspect
+ * `PRAGMA`) that should remain allowed when `sql.databaseSize` is over cap so
+ * apps can delete data and recover without getting wedged.
+ *
+ * Rejects multi-statement queries (`;`) to prevent smuggling `INSERT`/`UPDATE`.
+ */
+export function isDbReclaimSql(query: unknown): boolean {
+  if (typeof query !== 'string') return false;
+  let s = query;
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      s = nl === -1 ? '' : s.slice(nl + 1);
+      continue;
+    }
+    if (s.startsWith('/*')) {
+      const end = s.indexOf('*/');
+      if (end === -1) return false;
+      s = s.slice(end + 2);
+      continue;
+    }
+    break;
+  }
+  const trimmed = s.replace(/;+\s*$/, '');
+  if (!trimmed || trimmed.includes(';')) return false;
+  return /^(?:DELETE\b|VACUUM\b|DROP\s+(?:TABLE|INDEX|TRIGGER|VIEW)\b|PRAGMA\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\b)/i.test(
+    trimmed,
+  );
+}
+
 export function generateDynamicWorkerWrapperSource(
   record: DynamicWorkerBundleRecord,
 ): string {
@@ -294,6 +327,29 @@ function createMeteredSqlCursor(rawCursor, meter) {
   return cursor;
 }
 
+function isDbReclaimSql(query) {
+  if (typeof query !== "string") return false;
+  let s = query;
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\\n");
+      s = nl === -1 ? "" : s.slice(nl + 1);
+      continue;
+    }
+    if (s.startsWith("/*")) {
+      const end = s.indexOf("*/");
+      if (end === -1) return false;
+      s = s.slice(end + 2);
+      continue;
+    }
+    break;
+  }
+  const trimmed = s.replace(/;+\\s*$/, "");
+  if (!trimmed || trimmed.includes(";")) return false;
+  return /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i.test(trimmed);
+}
+
 function installNativeStoragePatches(ctx, env, meter) {
   const storage = ctx.storage;
   if (!storage) return;
@@ -307,7 +363,7 @@ function installNativeStoragePatches(ctx, env, meter) {
         configurable: true,
         writable: true,
         value: function meteredExec(query, ...bindings) {
-          meter.checkDbSize(sql);
+          meter.checkDbSize(sql, query);
           const rawCursor = origExec(query, ...bindings);
           return createMeteredSqlCursor(rawCursor, meter);
         },
@@ -365,11 +421,11 @@ class ChiridionMeteredDurableObject extends DurableObject {
 
     const self = this;
     this.__meter = {
-      checkDbSize(sql) {
+      checkDbSize(sql, query) {
         const limits = self.__limits;
         if (!limits || !limits.maxDbSizeBytes) return;
         const size = Number(sql.databaseSize) || 0;
-        if (size > limits.maxDbSizeBytes) {
+        if (size > limits.maxDbSizeBytes && !isDbReclaimSql(query)) {
           self.__trip("db_size_bytes", limits.maxDbSizeBytes, size);
         }
       },

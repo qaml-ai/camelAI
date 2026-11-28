@@ -6,12 +6,13 @@
  */
 
 export type AppRuntimeMode = "wfp" | "dynamic" | "dynamic_migrating";
-export type AppQuotaTier = "free" | "pro" | "enterprise" | "exempt";
+export type AppQuotaTier = "free" | "starter" | "pro" | "enterprise" | "exempt";
 
 export function billingPlanToQuotaTier(billingPlan: string | null | undefined): AppQuotaTier {
   const normalized = billingPlan?.trim().toLowerCase();
   if (normalized === "enterprise") return "enterprise";
-  if (normalized === "pro" || normalized === "team" || normalized === "starter") return "pro";
+  if (normalized === "pro" || normalized === "team") return "pro";
+  if (normalized === "starter") return "starter";
   return "free";
 }
 

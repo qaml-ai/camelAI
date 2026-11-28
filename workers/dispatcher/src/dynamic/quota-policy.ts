@@ -25,18 +25,29 @@ export const QUOTA_LIMITS_BY_TIER: Record<Exclude<AppQuotaTier, 'exempt'>, Shard
     maxRowsReadPerDay: 25_000_000,
     maxRowsWrittenPerEvent: 10_000,
     maxRowsReadPerEvent: 500_000,
-    maxDbSizeBytes: 400 * 1024 * 1024, // 400 MiB
+    maxDbSizeBytes: 500 * 1024 * 1024, // 500 MiB
     maxSubrequestsPerRequest: 200,
     maxDoHopsPerRequest: 64,
     alarmMinIntervalMs: 30_000,
     alarmDailyBudget: 3_000,
   },
+  starter: {
+    maxRowsWrittenPerDay: 500_000,
+    maxRowsReadPerDay: 125_000_000,
+    maxRowsWrittenPerEvent: 50_000,
+    maxRowsReadPerEvent: 2_500_000,
+    maxDbSizeBytes: 1 * 1024 * 1024 * 1024, // 1 GiB
+    maxSubrequestsPerRequest: 500,
+    maxDoHopsPerRequest: 96,
+    alarmMinIntervalMs: 15_000,
+    alarmDailyBudget: 6_000,
+  },
   pro: {
-    maxRowsWrittenPerDay: 1_000_000,
-    maxRowsReadPerDay: 250_000_000,
-    maxRowsWrittenPerEvent: 100_000,
-    maxRowsReadPerEvent: 5_000_000,
-    maxDbSizeBytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+    maxRowsWrittenPerDay: 2_000_000,
+    maxRowsReadPerDay: 500_000_000,
+    maxRowsWrittenPerEvent: 200_000,
+    maxRowsReadPerEvent: 10_000_000,
+    maxDbSizeBytes: 4 * 1024 * 1024 * 1024, // 4 GiB
     maxSubrequestsPerRequest: 1_000,
     maxDoHopsPerRequest: 128,
     alarmMinIntervalMs: 10_000,
@@ -59,7 +70,9 @@ export const QUOTA_LIMITS_BY_TIER: Record<Exclude<AppQuotaTier, 'exempt'>, Shard
 };
 
 export function resolveQuotaTier(tier: string | undefined): AppQuotaTier {
-  if (tier === 'pro' || tier === 'enterprise' || tier === 'exempt') return tier;
+  if (tier === 'starter' || tier === 'pro' || tier === 'enterprise' || tier === 'exempt') {
+    return tier;
+  }
   return 'free';
 }
 

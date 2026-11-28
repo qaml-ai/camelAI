@@ -613,11 +613,11 @@ async function run() {
     }
     assert('8a_quota_canary_ready_on_pro', initStatus?.ok === true, initStatus);
 
-    // Seed sentinel account/transaction metadata rows + >400 MiB synthetic blobs on object "global".
-    const FREE_DB_CAP_BYTES = 400 * 1024 * 1024;
-    const CHUNK_BYTES = 512 * 1024; // 512 KiB per row -> 820 rows = 410 MiB (> 400 MiB cap)
+    // Seed sentinel account/transaction metadata rows + >500 MiB synthetic blobs on object "global".
+    const FREE_DB_CAP_BYTES = 500 * 1024 * 1024;
+    const CHUNK_BYTES = 512 * 1024; // 512 KiB per row -> 1020 rows = 510 MiB (> 500 MiB cap)
     const BATCH_COUNT = 20; // 10 MiB per request
-    const TOTAL_ROWS = 820;
+    const TOTAL_ROWS = 1020;
     const expectedHashes = new Map();
     let seededDbSize = 0;
     let quotaCleanupNeeded = true;

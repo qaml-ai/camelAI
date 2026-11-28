@@ -585,4 +585,35 @@ describe("channels", () => {
     expect(third.systemMessage).not.toContain("earlier thread");
     expect(createThread).toHaveBeenCalledOnce();
   });
+
+  it("resolves channel connection owner from OrgDO.getWorkspaceIntegration when userId is omitted", async () => {
+    const getWorkspaceIntegration = vi.fn(async () => ({ id: "int-tg-1", created_by: "user-org-owner-1" }));
+    getOrgStubMock.mockReturnValue({
+      getWorkspaceIntegration,
+    });
+    startChannelRuntimeTurnMock.mockResolvedValue({ status: "accepted" } as never);
+    const env = {} as never;
+
+    const result = await enqueueChannelMessage(env, {
+      channelKind: "telegram",
+      threadId: "thread-tg-1",
+      workspaceId: "workspace-1",
+      orgId: "org-1",
+      connectionId: "int-tg-1",
+      userName: "Alice",
+      userEmail: null,
+      message: "hi from telegram",
+      clientMessageId: "telegram:123",
+    });
+
+    expect(result).toEqual({ status: "accepted" });
+    expect(getWorkspaceIntegration).toHaveBeenCalledWith("workspace-1", "int-tg-1");
+    expect(startChannelRuntimeTurnMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      threadId: "thread-tg-1",
+      workspaceId: "workspace-1",
+      orgId: "org-1",
+      channelKind: "telegram",
+      userId: "user-org-owner-1",
+    }));
+  });
 });

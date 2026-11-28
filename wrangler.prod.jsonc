@@ -8,6 +8,13 @@
   "upload_source_maps": true,
   "observability": {
     "enabled": true,
+    "issues": {
+      "enabled": true,
+    },
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+    },
     "traces": {
       "enabled": true,
       "head_sampling_rate": 0.1,

@@ -12,6 +12,9 @@
 	"compatibility_flags": ["nodejs_compat"],
 	"observability": {
 		"enabled": true,
+		"issues": {
+			"enabled": true
+		},
 		"logs": {
 			"enabled": true,
 			"invocation_logs": true

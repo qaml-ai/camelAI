@@ -366,11 +366,25 @@ type ChannelInitialUserMessageRequest = InitialUserMessageRequest & {
  * each tool call (the reply's send tool included) as its acting member.
  */
 async function channelConnectionOwner(
-  env: Pick<Env, "WORKSPACE">,
+  env: Env,
+  orgId: string | undefined,
   workspaceId: string | undefined,
   connectionId: string | undefined,
 ): Promise<string | null> {
-  if (!workspaceId || !connectionId || !env.WORKSPACE) return null;
+  if (!workspaceId || !connectionId) return null;
+  if (orgId) {
+    try {
+      const orgStub = getOrgStub(env, orgId);
+      const integration = typeof orgStub?.getWorkspaceIntegration === "function"
+        ? await orgStub.getWorkspaceIntegration(workspaceId, connectionId)
+        : null;
+      const orgOwner = integration?.created_by?.trim();
+      if (orgOwner) return orgOwner;
+    } catch (error) {
+      console.warn("[channels] could not read the channel connection's owner from OrgDO", error);
+    }
+  }
+  if (!env.WORKSPACE) return null;
   try {
     const integration = await env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId)).getIntegration(connectionId);
     return integration?.created_by?.trim() || null;
@@ -448,7 +462,7 @@ export async function enqueueChannelMessage(
 ): Promise<InitialUserMessageResult> {
   const { channelKind, connectionId, ...messageRequest } = request;
   if (!messageRequest.userId) {
-    const owner = await channelConnectionOwner(env, messageRequest.workspaceId, connectionId);
+    const owner = await channelConnectionOwner(env, messageRequest.orgId, messageRequest.workspaceId, connectionId);
     if (owner) messageRequest.userId = owner;
   }
   const runtimeSystemMessage = buildChannelReplySystemMessage(channelKind, request, { runtime: true });

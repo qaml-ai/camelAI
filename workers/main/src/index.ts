@@ -13,6 +13,11 @@
 import { createRequestHandler } from 'react-router';
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Route } from './types.js';
+import {
+  createRequestObservabilityContext,
+  normalizePathForObservability,
+  recordErrorEvent,
+} from './observability.js';
 import { handleSlackEventsQueue } from './slack-events-queue.js';
 import type { AppScreenshotJob } from './screenshot-queue.js';
 import type { SlackEventQueueMessage } from './slack-types.js';
@@ -267,31 +272,88 @@ const reactRouterHandler = createRequestHandler(
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const startedAt = Date.now();
     const url = new URL(req.url);
     const method = req.method;
+    const normalizedPath = normalizePathForObservability(url.pathname);
+    const obsCtx = createRequestObservabilityContext(req);
     // Only explicitly marked routes accept upgrades: chat. Other upgrade paths,
     // including retired workspace status and log-tail sockets, remain 404s.
     const isWebSocket = req.headers.get('Upgrade') === 'websocket';
 
-    for (const route of routes) {
-      if (isWebSocket && !route.websocket) continue;
-      if (route.websocket && !isWebSocket) continue;
-      if (route.method !== 'ALL' && route.method !== method) continue;
+    const dispatch = async (): Promise<Response> => {
+      for (const route of routes) {
+        if (isWebSocket && !route.websocket) continue;
+        if (route.websocket && !isWebSocket) continue;
+        if (route.method !== 'ALL' && route.method !== method) continue;
 
-      const match = url.pathname.match(route.path);
-      if (!match) continue;
+        const match = url.pathname.match(route.path);
+        if (!match) continue;
 
-      const result = await route.handler({ req, env, ctx, url, match });
-      if (result !== null) return result;
+        const result = await route.handler({ req, env, ctx, url, match });
+        if (result !== null) return result;
+      }
+
+      if (isWebSocket) {
+        return new Response('Not Found', { status: 404 });
+      }
+
+      const originError = rejectCrossOriginMutation(req);
+      if (originError) return originError;
+      return reactRouterHandler(req, { cloudflare: { env, ctx } });
+    };
+
+    try {
+      const response = await dispatch();
+      if (response.status >= 500) {
+        const durationMs = Date.now() - startedAt;
+        recordErrorEvent(env, {
+          event: 'http_5xx',
+          component: 'main_router',
+          operation: `${method} ${normalizedPath}`,
+          status: String(response.status),
+          route: normalizedPath,
+          method,
+          path: normalizedPath,
+          requestId: obsCtx.requestId,
+          statusCode: response.status,
+          durationMs,
+          error: new Error(`HTTP ${response.status} on ${method} ${normalizedPath}`),
+        });
+        console.error(JSON.stringify({
+          event: 'http_5xx',
+          status: response.status,
+          method,
+          path: normalizedPath,
+          requestId: obsCtx.requestId,
+          durationMs,
+        }));
+      }
+      return response;
+    } catch (error) {
+      const durationMs = Date.now() - startedAt;
+      recordErrorEvent(env, {
+        event: 'http_unhandled_exception',
+        component: 'main_router',
+        operation: `${method} ${normalizedPath}`,
+        status: '500',
+        route: normalizedPath,
+        method,
+        path: normalizedPath,
+        requestId: obsCtx.requestId,
+        statusCode: 500,
+        durationMs,
+        error,
+      });
+      console.error('[main_router] unhandled exception', {
+        method,
+        path: normalizedPath,
+        requestId: obsCtx.requestId,
+        durationMs,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
     }
-
-    if (isWebSocket) {
-      return new Response('Not Found', { status: 404 });
-    }
-
-    const originError = rejectCrossOriginMutation(req);
-    if (originError) return originError;
-    return reactRouterHandler(req, { cloudflare: { env, ctx } });
   },
 
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {

@@ -4,33 +4,58 @@ Keep this file concise and durable. Add details here only when they help future 
 
 ## What This Is
 
-camelAI is an AI coding assistant platform on Cloudflare Workers + Durable Objects with Cloudflare sandbox containers for builds/analysis. Users chat with persistent coding workspaces; each thread runs camelAI's pi-based coding harness in `ChatThreadDO`, and generated apps publish to `*.camelai.app` / environment-specific app hosts.
+camelAI is an AI coding assistant platform on Cloudflare Workers + Durable Objects with Cloudflare sandbox containers for builds/analysis. Users chat with persistent coding workspaces; each thread's agent runs on the hosted agent runtime, camelRun (`qaml-ai/run`), with this repo (internal codename `chiridion`) serving its tools, keys, billing and UI; generated apps publish to `*.camelai.app` / environment-specific app hosts.
 
 ## High-Level Architecture
 
 ```text
-React Router SSR + browser WS
+React Router SSR + browser (reads the runtime agent directly with a short-lived token)
         |
         v
-Cloudflare main Worker + Durable Objects
+Cloudflare main Worker + Durable Objects (OrgDO, UserDO, WorkspaceDO, WorkspaceFilesystemDO, ...)
+        |                      ^
+        | sends / config       | tool calls over MCP (/mcp/agent), usage webhooks
+        v                      |
+camelRun agent runtime (v2 API for hosted; v1 container on self-host) — model loop, history, compaction
         |
         v
 Project files in WorkspaceFilesystemDO + R2 (do-r2 backend)
-Builds/deploys + analysis in Cloudflare sandbox containers
+Builds/deploys + analysis + SQL in Cloudflare sandbox containers
 
-Dispatcher Worker routes published user apps.
-R2 stores uploads/assets/previews.
-Cloudflare AI Gateway and BYOK credentials back model access.
+Dispatcher Worker serves published user apps (Workers for Platforms and hosted Dynamic Workers).
+R2 stores uploads/assets/previews; D1 mirrors identity for admin indexes.
+The runtime calls model providers with keys from chiridion's key scopes (hosted or per-org BYOK).
 ```
 
-Agent turns run in `ChatThreadDO` (Pi coding agent). Project source files live
-in `WorkspaceFilesystemDO` + R2 (every project is `backend: "do-r2"`); builds,
-deploys, and analysis run in Cloudflare sandbox containers (`ProjectBuildContainer`,
-`AnalysisContainer`, `DbQueryContainer`). The legacy Azure project-runtime-service VM
-and its `PROJECT_RUNTIME_HOST` bridge are gone; the only remaining VM is the
-static-IP database egress relay (`infra/db-egress-relay/`, see `docs/db-egress-relay.md`).
-SQL queries/exports run in `DbQueryContainer` (the `DATA_PROXY` binding is served
-worker-side). There is no in-repo Go sandbox-host or data-proxy tree.
+Project source files live in `WorkspaceFilesystemDO` + R2 (every project is
+`backend: "do-r2"`); builds, deploys, and analysis run in Cloudflare sandbox
+containers (`ProjectBuildContainer`, `AnalysisContainer`, `DbQueryContainer`). The
+legacy Azure project-runtime-service VM and its `PROJECT_RUNTIME_HOST` bridge are
+gone; the only remaining VM is the static-IP database egress relay
+(`infra/db-egress-relay/`). SQL queries/exports run in `DbQueryContainer` (the
+`DATA_PROXY` binding is served worker-side). There is no in-repo Go sandbox-host or
+data-proxy tree.
+
+## Where Things Stand (2026-11-28)
+
+- **Chat runs on camelRun.** The in-DO Pi loop was deleted (2026-09-29); hosted
+  threads moved to the camelRun v2 API in 2026-11 (staged route 11-18, rollout across
+  production workspaces 11-19, lazy v1→v2 promotion 11-21). `ChatThreadDO` is a
+  read-only exporter for threads not yet moved. See **Chat And Runtime Flow**.
+- **Hosted Dynamic Workers** (2026-11-26 on): new user apps deploy as Dynamic Workers
+  inside the dispatcher (sharded SQLite Durable Objects, per-tier quotas) instead of
+  Workers for Platforms scripts; existing WfP apps migrate by cohort. See **Hosted Apps**.
+- **Per-app secrets/env vars and quota tiers** (2026-11-27/28): self-serve runtime
+  env vars, the `prompt_app_secrets` agent flow, Starter/Pro/Enterprise app quota
+  tiers synced from billing, usage dashboards and limit alerts.
+- **Branches.** `main` deploys to staging on push; production is a manual
+  `workflow_dispatch` (`.github/workflows/deploy-production.yml`) and the `production`
+  branch records what is deployed. Feature branches are prefixed by origin
+  (`codex/`, `camelfs/`, `claude/`, `cursor/`, `fix/`, `feat/`, `chore/`). CI gates
+  `lint`, `typecheck`, unit, worker and self-host tests.
+- **Open threads:** PR #180 (hosted chats on camelRun platform OpenRouter keys, drop
+  AI Gateway) and PR #173 (plan: project files on camelRun projects) are open and old.
+  `plans/agent-runtime-migration.md` is the historical design, not current status.
 
 ## Repository Map
 
@@ -38,24 +63,25 @@ worker-side). There is no in-repo Go sandbox-host or data-proxy tree.
 - `src/routes.ts` - Imperative React Router route config. Add page/API routes here.
 - `src/routes/api/` - React Router API routes for most user-facing REST (billing checkout, workspaces, chat groups, etc.).
 - `src/components/ui/` - shadcn/ui components.
-- `workers/main/` - Main Cloudflare Worker, Durable Objects, HTTP/SSE transports, admin MCP, admin APIs, proxies, container image Dockerfiles.
-- `workers/main/src/identity/` - `UserDO` / `OrgDO` and related identity helpers (`auth.ts` is a compatibility barrel).
-- `workers/main/src/routes/` - Worker-native HTTP (SSE streams, Stripe webhook, admin MCP, most `/api/admin/*` on Hono). Prefer documenting new paths here vs `src/routes/api/` — see **API routing** below.
-- `workers/dispatcher/` - Workers for Platforms dispatcher for deployed user apps.
-- `workers/app-usage-guard/` - Account-wide Durable Object SQLite usage monitor and reversible app quarantine Worker; see `docs/deployed-app-usage-guard-design.md`.
+- `workers/main/` - Main Cloudflare Worker (`chiridion-app`), Durable Objects, agent MCP server, runtime webhooks, admin MCP, admin APIs, proxies, container image Dockerfiles.
+- `workers/main/src/identity/` - `UserDO` / `OrgDO`, the DO→D1 identity mirror outbox, and identity helpers (`auth.ts` is a compatibility barrel).
+- `workers/main/src/agent-runtime/` - Everything chiridion does for threads on camelRun: turns, model routes, key scopes, usage webhooks, channel/scheduled turns, v2 reads, DO→runtime thread migration.
+- `workers/main/src/routes/` - Worker-native HTTP (`/mcp/agent`, `/agent-runtime/events*`, workspace status SSE, Stripe webhook, OAuth, admin MCP, most `/api/admin/*`). Prefer documenting new paths here vs `src/routes/api/` — see **API routing** below.
+- `workers/dispatcher/` - Serves deployed user apps: Workers for Platforms dispatch plus the hosted Dynamic Workers runtime (`src/dynamic/`).
+- `workers/discord-bridge/` - Discord gateway/control Durable Objects (`bun run test:discord-bridge`).
+- `workers/app-usage-guard/` - Account-wide Durable Object SQLite usage monitor and reversible app quarantine Worker.
 - `workers/user-logs-tail/` - Tail worker for deployed app logs.
 - `workers/e2e-reports/` - Public viewer at `e2e-reports.camelai.dev` serving Playwright E2E reports from R2 (uploaded by the E2E workflow); deploy with `bun run deploy:e2e-reports`.
 - `workers/eval-reports/` - Read-only results store + viewer for agent evals at `evals.camelai.dev` (evals run locally; `EVAL_REPORT=1` publishes them); deploy with `bun run deploy:eval-reports`.
-- The Go data-proxy (external `qaml-ai/project-runtime-service` `cmd/data-proxy`) is **retired**: SQL queries and warehouse exports now run in the `DbQueryContainer` Cloudflare container (`workers/main/src/db-query-service.ts` + `data-proxy.ts` compat surface), and the `SANDBOX_HOST` VPC binding is gone. Do not reintroduce either. Decommission checklist: `docs/db-egress-relay.md`.
-- `sandbox/` - Agent skills, project scaffold templates (`create-worker/`), and the canonical `validate-notebook.py` (byte-copied into `workers/main/analysis-sandbox-assets/` for the analysis image build context). Not the agent control plane or harness — those live in `workers/main` (`chat-thread-do.ts`, Pi tools, Dockerfiles).
-- `scripts/` - Deploy, eval, self-host, and maintenance scripts.
-- `docs/` - Supporting documentation; see `docs/README.md` for the canonical index (many `*-plan.md` / feedback files are historical).
-- `plans/` - Active cross-cutting architecture plans (e.g. OrgDO split, no-VM build/deploy).
-- `infra/` - Terraform for the static-IP database egress relay VM (`infra/db-egress-relay/`); `infra/selfhost/` for self-host cloud templates. See `infra/README.md`.
+- The Go data-proxy (external `qaml-ai/project-runtime-service` `cmd/data-proxy`) is **retired**: SQL queries and warehouse exports now run in the `DbQueryContainer` Cloudflare container (`workers/main/src/db-query-service.ts` + `data-proxy.ts` compat surface), and the `SANDBOX_HOST` VPC binding is gone. Do not reintroduce either.
+- `sandbox/` - Agent skills, project scaffold templates (`create-worker/`), and the canonical `validate-notebook.py` (byte-copied into `workers/main/analysis-sandbox-assets/` for the analysis image build context). Not the agent harness — the model loop is camelRun's; the tools are `workers/main/src/code-mode-tools.ts`.
+- `scripts/` - Deploy, eval, self-host, migration (`migrate-dynamic-workers.ts`) and maintenance scripts.
+- `docs/` and `plans/` are **gitignored** (`.gitignore`): anything under them is a local-only note, except the two tracked plans `plans/agent-runtime-migration.md` (historical) and `plans/opus-5-upgrade.md`. Do not point this guide at `docs/*`. Tracked top-level docs: `README.md`, `SELF_HOSTING.md`, `ORG_EXPORT.md`, `CUSTOMER_SSO_SETUP_GUIDE.md`, `MARKETING_ATTRIBUTION.md`, `SECURITY_REVIEW.md`.
+- `infra/` - Terraform for the static-IP database egress relay VM (`infra/db-egress-relay/`), the Codex egress proxy, and `infra/selfhost/` cloud templates. See `infra/README.md`.
 - `tests/` - Vitest UI / `src/lib` unit tests (`vitest.config.ts`).
 - `workers/main/tests/` - Worker / Durable Object / Miniflare tests + `evals/` (`vitest.workers.config.ts`).
 - `e2e/` - Playwright end-to-end specs.
-- `.agents/skills/` - Agent skills for this repo (evals and shadcn).
+- `.agents/skills/` - Agent skills for this repo (`running-agent-evals`, `shadcn-components`, Stripe).
 
 ### API routing
 
@@ -64,7 +90,7 @@ Two HTTP surfaces share the main worker:
 | Surface | Location | Typical contents |
 | --- | --- | --- |
 | React Router | `src/routes/api/` | Session-cookie user REST (workspaces, billing checkout, uploads, chat groups) |
-| Worker-native | `workers/main/src/routes/` | SSE streams, Stripe webhook, admin MCP, most bearer admin REST |
+| Worker-native | `workers/main/src/routes/` | Agent MCP (`/mcp/agent`), runtime webhooks, workspace status SSE, Stripe webhook, OAuth callbacks, admin MCP, most bearer admin REST |
 
 `workers/main/src/index.ts` routes some paths (e.g. `/api/admin/*`) to worker modules before React Router SSR. When adding an API, match an existing neighbor; do not invent a third pattern.
 
@@ -114,7 +140,7 @@ usable. The agent deploys with the normal `deploy_project` tool, which uploads v
 the worker, so nothing eval-specific sits in the deploy path. It publishes to the
 `chiridion-platform-evals` dispatch namespace and registers in OrgDO exactly like production —
 so `list_apps` / `set_preview` and `AgentEvalSessionResult.deployedApps` surface the app through
-the normal app path with no eval-specific branches in `chat-thread-do`. The testing-grounds host
+the normal app path with no eval-specific branches in the agent MCP tool path. The testing-grounds host
 comes from the eval env's `WORKER_BASE_URL` / `LOCAL_APP_VANITY_DOMAIN` (`*.evals.camelai.app`),
 and virtual bindings resolve against the staging main worker (`CF_WORKER_NAME`); these are
 pinned in `wrangler.test.jsonc`. Real deploy is the default for agent eval runs whenever
@@ -196,13 +222,14 @@ runs evals concurrently must set `EVAL_MANAGED_CLEANUP=1` to skip it and own cle
 
 Important DOs and runtime classes live primarily in `workers/main/src/`:
 
-- `identity/` (`auth.ts` barrel) - `UserDO`, `OrgDO`, and identity helpers. OrgDO domain extraction is in progress (`plans/split-auth-durable-objects.md`); prefer new org logic in `identity/org/` modules rather than growing `org-do.ts`.
+- `identity/` (`auth.ts` barrel) - `UserDO`, `OrgDO`, and identity helpers; prefer new org logic in `identity/org/` modules rather than growing `org-do.ts`. `OrgDO` also owns per-thread runtime rows (`thread_runtime`) and app records.
 - `workspace.ts` - `WorkspaceDO`, workspace metadata, integration state, token refresh alarms.
-- `chat-thread-do.ts` - `ChatThreadDO` compatibility façade and chat transport/turn orchestration (the shared connection bridge is `chat-thread/sse-connection.ts`, with WebSocket and HTTP polling sinks). Focused collaborators live in `chat-thread/` (Pi persistence, model/tool setup, UI mirroring, recovery journals, verified completion evidence, metadata, preview/access/automation, and streaming activity); verify this surface with `bun run test:workers -- chat-thread`.
-- `workspace-cron.ts` - `WorkspaceCronDO`, scheduled prompt storage and dispatch.
+- `chat-thread-do.ts` - `ChatThreadDO`, now only a read-only exporter for threads the deleted in-DO loop ran (see **Chat And Runtime Flow**); collaborators in `chat-thread/` are the pi_core readers, the migration state machine, titles/summaries and preview state. Tests: `bun run test:workers -- chat-thread`.
+- `workspace-cron.ts` - `WorkspaceCronDO`, scheduled prompt storage and dispatch (turns start via `agent-runtime/scheduled-turns.ts`).
 - `worker-logs-do.ts` - `WorkerLogsDO`, recent deployed-app logs written by the tail worker and read over RPC (in-memory ring buffer; not SQLite-persisted).
-- `admin-index-do.ts` - `AdminIndexDO`, admin indexes and dashboard-style aggregates.
-- `email-handle-registry.ts` - `EmailHandleDO`, email handle ownership.
+- `app-index-db.ts` + `identity/d1-mirror-outbox.ts` + `d1-mirror-cron.ts` - the DO→D1 identity mirror (`APP_DB`) behind admin indexes and dashboards: DOs mark entities dirty in the same transaction as the fact write, alarms drain to versioned D1 upserts, a 5-minute cron backfills and reconciles. `AdminIndexDO` is gone. Tests: `bun run test:workers -- d1-mirror`.
+- `dynamic-worker-registry.ts` / `dynamic-service-broker.ts` - shared schema for hosted Dynamic Workers and the single trusted entrypoint the dispatcher calls back into (see **Hosted Apps**).
+- `email-handle-registry.ts` - `EmailHandleDO`, email handle ownership. `channel-registries.ts` - Slack team / Telegram registries.
 - `*-mcp.ts` / `connections-runtime.ts` - Per-provider connection MCP wrappers and shared connection runtime (candidate for an `integrations/` folder).
 - `observability.ts` - Shared Cloudflare Analytics Engine event/error writer. New structured instrumentation should go through this helper instead of calling `writeDataPoint` directly.
 - `lake-streams.ts` - Tool-call telemetry export (one row per CodeModeToolsBinding call) to an Iceberg table in R2 Data Catalog via Cloudflare Pipelines. The binding is optional and the helper no-ops without it. Setup and queries: `config/pipelines/README.md`.
@@ -231,7 +258,7 @@ waitUntil(
 
 - Cloudflare Workers Observability and source-map uploads are enabled in deployed Wrangler configs.
 - Structured operational events go to `OBSERVABILITY_EVENTS`; structured errors are mirrored through `ERROR_ANALYTICS`. Use `recordObservabilityEvent` / `recordErrorEvent` from `workers/main/src/observability.ts` for new instrumentation.
-- Keep observability payloads diagnostic but not transcript-like: include ids, counts, status, durations, routes, and error metadata; do not store chat message contents, secrets, request bodies, or auth headers. The one deliberate exception is the transcript data lake (`config/pipelines/README.md`), which exports transcript text on purpose and is governed by its own access/retention rules — it is not a licence to widen Analytics Engine payloads.
+- Keep observability payloads diagnostic but not transcript-like: include ids, counts, status, durations, routes, and error metadata; do not store chat message contents, secrets, request bodies, or auth headers. The tool-call lake (`config/pipelines/README.md`) carries timings only; the old transcript lake is no longer written.
 - The main app workers attach Tail Consumers to `workers/user-logs-tail/`, which forwards raw Worker trace/log/exception events into `WorkerLogsDO`.
 - Production datasets are `chiridion_observability_prod` and `chiridion_errors_prod`; staging uses the corresponding `_staging` datasets. Verify bindings in the environment-specific `wrangler*.jsonc` files before changing collection paths.
 - Query Analytics Engine through Cloudflare's SQL API with an account token that has Account Analytics Read. The account id is `CF_ACCOUNT_ID` in Wrangler vars. Example:
@@ -242,7 +269,7 @@ curl "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/analytics_eng
   --data "SELECT timestamp, blob1 AS event, blob3 AS component, blob5 AS status, blob9 AS thread_id, double2 AS duration_ms FROM chiridion_observability_staging WHERE timestamp > NOW() - INTERVAL '1' HOUR ORDER BY timestamp DESC LIMIT 100 FORMAT JSON"
 ```
 
-- `OBSERVABILITY_EVENTS` schema: `blob1 event`, `blob2 severity`, `blob3 component`, `blob4 operation`, `blob5 status`, `blob6 route`, `blob7 method`, `blob8 path`, `blob9 threadId`, `blob10 workspaceId`, `blob11 orgId`, `blob12 userId`, `blob13 requestId`, `blob14 provider`, `blob15 model`, `blob16 errorName`, `blob17 errorMessage`, `blob18 errorStack`; `double1 timestamp_ms`, `double2 duration_ms`, `double3 status_code`, `double4 count`, `double5 size`; `index1 sample key`. A few events carry extra numeric dimensions (`extraCounts`) appended from `double6` on, so the fixed positions above never move; each such event documents its own order — `pi_context_budget` is `double6 image_count`, `double7 image_chars`, `double8 message_count`, `double9 result_bytes` (payload bytes of the view that actually shipped), with `double4` the estimated context tokens and `double5` the estimated payload bytes going in. Its `blob5 status` is one of `unchanged` / `memo_hit` / `row_hit` / `summarized` / `no_cut`; more than one `summarized` per turn is a regression, and any `no_cut` means an over-budget context shipped whole.
+- `OBSERVABILITY_EVENTS` schema: `blob1 event`, `blob2 severity`, `blob3 component`, `blob4 operation`, `blob5 status`, `blob6 route`, `blob7 method`, `blob8 path`, `blob9 threadId`, `blob10 workspaceId`, `blob11 orgId`, `blob12 userId`, `blob13 requestId`, `blob14 provider`, `blob15 model`, `blob16 errorName`, `blob17 errorMessage`, `blob18 errorStack`; `double1 timestamp_ms`, `double2 duration_ms`, `double3 status_code`, `double4 count`, `double5 size`; `index1 sample key`. A few events carry extra numeric dimensions (`extraCounts`) appended from `double6` on, so the fixed positions above never move; each such event documents its own order at its call site.
 - `ERROR_ANALYTICS` has the error-focused subset: `blob1 event`, `blob2 component`, `blob3 operation`, `blob4 status`, `blob5 errorName`, `blob6 errorMessage`, `blob7 threadId`, `blob8 workspaceId`, `blob9 orgId`, `blob10 userId`, `blob11 requestId`, `blob12 route`, `blob13 path`, `blob14 errorStack`; doubles match the same timestamp/duration/status/count/size order.
 - Runtime-thread events (`OBSERVABILITY_EVENTS` positions; `blob9-11` thread/workspace/org where known):
   - `runtime_thread_send_failed`: component `runtime_thread`, `blob4` `send`/`first_send`, `blob5` `refused` (`blob16` the refusal code, e.g. `usage_limit`) / `busy` / `runtime_4xx` / `runtime_5xx` / `exception`, `double3` the runtime's HTTP status. Thrown ones also go to `ERROR_ANALYTICS`.
@@ -255,20 +282,14 @@ curl "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/analytics_eng
 
 ## Chat And Runtime Flow
 
-- Chat uses native WebSockets with immediate HTTP polling fallback on socket errors or unexpected closes (including open-then-close). There is no added WebSocket connection timeout. Protocol, limits and tests: `workers/main/src/chat-thread/transport.md`.
-
-- Browser chat transport is native WebSocket at `/agents/chat-thread/:threadId`, including RPCs and resume frames. A socket error or unexpected close immediately switches that view to completed HTTP polling responses at `GET /agents/chat-thread/:threadId/sse?transport=poll`; sends then use `POST /agents/chat-thread/:threadId/call`. The old SSE receive mode remains server-side for already-open older bundles. `SseAgentClient` / `useSseAgent` retain their historical export names but new browser connections use WebSockets. Explicit policy denials stay terminal; unmounts do not trigger fallback. Workspace status remains SSE at `/api/workspaces/:id/status/stream`; the old workspace socket remains removed. Client opens are `chat_ws_open` or `chat_poll_open`; existing error telemetry names remain for continuity.
-- The main worker validates access (`authorizeChatTransportRequest`) and routes to `ChatThreadDO`, which bridges WebSocket and HTTP receive sessions into the partyserver connection model via a synthetic `SseConnection` (`workers/main/src/chat-thread/sse-connection.ts`) — the wrapped `onConnect`/`onMessage`/`onClose` chains and the resume handshake run unchanged. Design + invariants: `plans/sse-migration/DESIGN.md` (untracked, kept in the repo checkout).
-- `ChatThreadDO` runs the Pi coding agent in the Durable Object. Project file operations go to `WorkspaceFilesystemDO` + R2 (`do-r2` backend); builds/deploys/analysis run in Cloudflare sandbox containers. There is no shell/`bash` tool — the agent uses the DO-backed file tools plus `deploy_project`/`add_dependency` and `js_exec`. `deploy_project` builds, publishes, returns the live URL, and opens preview; no manual `set_preview` is needed, though the tool remains available for explicit preview switches. `run_notebook` likewise opens a clean successful notebook run in preview automatically and leaves preview unchanged on failure. `dry_run: true` validates a deploy without publishing.
-- Transport + render history are owned by `@cloudflare/ai-chat` (`ChatThreadDO extends AIChatAgent`). A turn is a resumable UIMessage stream: `onChatMessage` runs the Pi prompt (or the recovery/resume branch) and relays Pi runtime events through the encoder as native UIMessage chunks; `chatRecovery` owns bounded re-drives of an interrupted turn and `chatStreamStallTimeoutMs` bounds a stalled turn (its stream-cancel disposes the hung Pi session and routes the turn into recovery). `chatRecovery`'s budget is PROGRESS-GATED, so a turn that journals a checkpoint and then kills the isolate every pass renews it forever: the `piActiveTurn` marker additionally carries progress-independent re-drive counters that abandon such a turn — commit the journal tail, teardown, durable terminal — instead of resuming it. They are split by cause: `isolateDeathResumeAttempts` (`PI_TURN_RESUME_BUDGET`, charged only when nothing in-process observed the interruption), `voluntaryResumeAttempts` (`PI_TURN_VOLUNTARY_RESUME_BUDGET`, for transient-provider-retry / config-change re-drives) and a loose total (`PI_TURN_TOTAL_RESUME_BUDGET`), so ordinary deploy resets and provider 529s cannot abandon a healthy turn. The isolate-death count also picks a RECOVERY LADDER rung (`piTurnResumeRung`), each cheaper in memory than the last: deaths 1-2 resume normally, the 3rd resumes DEGRADED (eager compaction + a hard image-hydration budget, applied per provider request via `transformPiProviderContext`; the compaction is EPHEMERAL — no `pi_core_compaction` row — and floored at `PI_DEGRADED_COMPACTION_FLOOR_FRACTION` of the real threshold, so a recovery can never permanently truncate a thread), the 4th skips the provider entirely and SALVAGES the journal (settled work + an "ask me to continue" note committed as the final assistant message, turn closed out normally), and anything past that is the terminal abandonment. The client renders from `useAgentChat` (`resume: true`); no bespoke websocket transcript fan-out.
-- Two message stores: **`pi_core_*`** tables are Pi's model-side transcript (authoritative for the agent and repair/eval tooling); the **ai-chat message table** is the browser render history. A high-water-mark backfill (`topUpUiMessagesFromPiCore` / `getUiMessages` RPC) mirrors new pi_core rows into render history. Same-content-same-id invariant: every pi_core row is stamped with the render message id it streams into (`uiMetadata.renderMessageId` — turnId for assistant rows, the persisted skeleton's id for user rows), so the mirror is an idempotent upsert and a whole turn folds into the one live message id. The chat-route loader calls `getUiMessages` for cold load only; live sync rides the stream + CHAT_MESSAGES broadcasts. See `docs/chat-transcript-simplification.md` for the invariants and the derive-on-read roadmap.
-- Settled render history is derived AT THE STORAGE BOUNDARY (`workers/main/src/chat-thread/derived-render-page.ts`): pi_core rows are paged newest-first by `idx` (metadata first, then payloads one at a time), derived incrementally, and the walk stops once the 50-message / 4MB window is covered. On that SETTLED READ path peak memory is bounded by the page (a window admits at most `CHAT_RENDER_WINDOW_MAX_BYTES * PI_DERIVE_MAX_WINDOW_BYTE_FACTOR` = 8MB of stored payload plus one oversized row), not by the thread. It is NOT an end-to-end O(page) claim: the compaction WRITE path (`materializeSettledRenderArchiveFromPiCore`) and the mirror rebuild (`ChatThreadUiMirror.topUpUiMessagesFromPiCore`, reachable only via `uiRender: "rebuild"` / admin resync / fork seeding) still load the whole transcript, as does the pi session's own provider context — see open_issues. It replaced a path that materialized the whole transcript plus the whole ai-chat archive table before paginating, which OOM-killed the DO on every load of a 5,232-row thread. Two invariants govern it: a page NEVER cuts a `renderMessageId` fold below the window byte ceiling (a turn is atomic for pagination); past that ceiling the window closes mid-fold, reports `foldCuts` at warn severity, and the two halves are reunited by `prependOlderRenderMessages`, which MERGES parts for a duplicate id instead of dropping the arrival, and windowed rows reconstruct their absolute position in the legacy full load, because an unstamped user row's derived id embeds it. Older-page cursors are `dp:p:<piRowIdx>` while the derived tail lasts and `dp:a:<aiChatChronologyCursor>` once a page reaches back past it — the pre-compaction archive is paged lazily from `created_at` — the seam is the MINIMUM pi timestamp in the derived window (never `messages[0]`, which after a preserve-compaction is the wall-clock-stamped "[Context Summary]" row) and archive rows are additionally filtered against the derive's ids and `role+createdAtMs` keys, because `pi_user_<ts>_<index>` ids renumber across a compaction — so an ordinary load never reads it (legacy `d:<index>` cursors are accepted and degrade to "serve the newest page"). `getDerivedUiMessagePage` is the one seam; the golden pagination-equivalence test against the old full-thread pager is `workers/main/tests/chat-thread-derive-pagination.test.ts`.
-- The Pi event → UIMessage chunk encoder is `src/lib/pi-chunk-encoder.ts`; the UIMessage → legacy `Message` render adapter (both directions) is `src/lib/ui-message-adapter.ts`. Steering appends via RPC + `persistMessages`. The Agent-state payload (`src/lib/chat-agent-state.ts`, shared DO/client) now carries only coarse fields (preview, todos, title, model, terminal error) — streaming and turn duration/completion are derived from the hook + `message-metadata.pi`.
-- Client seed/stream ownership seam: on a tab switch, the snapshot-derived `useAgentChat` seed EXCLUDES the mid-stream assistant message (`resolveDisplayChatData`); the resumed stream rebuilds it from scratch and Chat bridges the paint gap (`bridgedStreamingMessageId`). Don't reintroduce hydrated in-flight content into the seed — replay onto it duplicates parts (upstream `ai`/`agents` merge is replace-last-or-push).
-- Thread records store provider/model state on org thread data. Verify current fields in `OrgDO` before changing related behavior.
-- Slash commands are allowlisted in `ChatThreadDO`; check `SLASH_COMMANDS` before adding or changing one.
-- Clarifying questions use the Pi `AskUserQuestion`/`ask_user_question` tools.
-- Hosted agent runtime migration (in progress, `plans/agent-runtime-migration.md`): when a deployment has a runtime tenant (`AGENT_RUNTIME_API_TOKEN`, `AGENT_RUNTIME_TENANT`, `AGENT_RUNTIME_DEFINITION`), each new thread whose model has a runtime route (`agent-runtime/model-routes.ts`) is pinned to the hosted runtime (`agent_backend_pinned` records the backend and any fallback reason); other threads keep the in-DO loop. `chat-thread/runtime-agent.ts` stands in for the Pi Agent and relays the runtime's Pi events; `/mcp/agent` (`routes/agent-mcp.ts`) serves `CodeModeToolsBinding` tools; the runtime calls providers with key scopes (`agent-runtime/key-scopes.ts`) and reports usage as `usage.recorded` events to `/agent-runtime/events` (`routes/agent-runtime-events.ts`, `agent-runtime/usage.ts`); only Codex goes through chiridion (`/agent-runtime/llm/openai-codex/*`, `agent-runtime/codex-forwarder.ts`). Tests: `bun run test:workers -- agent-mcp agent-runtime code-mode-capability-tools`.
+- Every chat thread runs on the hosted agent runtime, camelRun (`qaml-ai/run`; SDK `@camelai/run`), which owns the model loop, history, compaction, retries and turn handoff. Hosted deployments use its v2 API (`AGENT_RUNTIME_V2_*` secrets; `agent-runtime/runtime-v2.ts`, `v2RuntimeUrl` in `runtime-api.ts`); self-host runs the v1 runtime container described in `SELF_HOSTING.md` (`AGENT_RUNTIME_*`). `runtimeDirectThreadsEnabled` in `src/lib/agent-runtime-shared.ts` is the switch. There is no in-DO agent loop, no chat WebSocket and no `/agents/*` route (it answers 404).
+- Chiridion keeps one `thread_runtime` row per thread in `OrgDO` (the agent id and the configuration last applied) and no transcript. A send is `POST /api/threads/:id/messages` → `agent-runtime/thread-runtime.ts` (`startRuntimeTurn`: access, bans, file safety, mention context, model route, key scope, spend limit, uploads) → the runtime; stop, preview, human-input answers and fork have sibling routes in `src/routes.ts`. A retry with the same `clientMessageId` is the same request.
+- The browser watches the agent itself: `POST /api/threads/:id/token` mints a short-lived read-only token (404 until the first message created the agent); the chat page (`src/components/Chat.tsx`) streams events/state/history from the runtime, and `agent-runtime/v2-thread-read.ts` shapes v2 reads. A private self-host runtime is read through `/api/threads/:id/runtime/...`. Workspace status stays SSE at `/api/workspaces/:id/status/stream`.
+- Tools: the runtime calls `ALL /mcp/agent` (v2 agents: `/mcp/agent/v2`; `routes/agent-mcp.ts`), which verifies the runtime's identity token and runs `CodeModeToolsBinding.callToolEnvelope` — the same `code-mode-tools.ts` tools a `js_exec` program sees. There is no shell/`bash` tool; `deploy_project` builds, publishes, returns the live URL and opens preview (`dry_run: true` validates only); `run_notebook` opens a clean run in preview. UI-state tools (todos, preview) write to OrgDO. Usage and lifecycle events arrive as webhooks on `POST /agent-runtime/events` (v1) and `/agent-runtime/events/v2`; `agent-runtime/usage.ts` writes usage_log and charges credits.
+- Models: `agent-runtime/model-routes.ts` decides how a resolved model runs — the runtime calls the provider itself with the keys of a key scope (`hosted`, or the org's `org_<id>`; `key-scopes.ts`), or the org's ChatGPT (Codex) subscription goes through chiridion's forwarder (`codex-forwarder.ts`, `infra/codex-egress-proxy/`). A model with no route refuses new threads and opens old ones read-only. Channel threads (Discord, Slack, Telegram, email) and scheduled prompts start turns the same way (`channel-turns.ts`, `scheduled-turns.ts`).
+- `ChatThreadDO` is only the exporter for threads the deleted in-DO loop ran: it holds their `pi_core_*` history read-only and moves each thread lazily when opened or sent to, or by a sweep (`chat-thread/runtime-migration.ts` drives the leased/committing/moved state machine; `agent-runtime/thread-migration.ts` builds the import; admin endpoints in `routes/admin/runtime-migration-routes.ts`). The class must stay bound and never appear in a migration's `deleted_classes`. `scripts/check-unbounded-pi-core-callers.mjs` (CI) pins the only callers allowed to read a whole transcript.
+- Slash commands are allowlisted in `src/lib/slash-commands.ts`; clarifying questions are runtime human inputs answered through `/api/threads/:id/inputs/:inputId`.
+- Tests: `bun run test:workers -- agent-mcp agent-runtime runtime-thread thread-migration chat-thread channel-runtime-turns scheduled-runtime-turns`; browser side `bun run test:run -- runtime-thread use-runtime-thread agent-runtime-shared`. `plans/agent-runtime-migration.md` is the design history; its status line predates the cutover.
 
 ### Adding a new chat model
 
@@ -282,7 +303,7 @@ if any of them drift apart.
 - Chat uploads use multipart R2 upload APIs under `/api/workspaces/:id/upload`.
 - Workspace file API routes live under `/api/workspaces/:id/fs/*`.
 - File safety logic lives in `workers/main/src/file-safety.ts` and is applied before agent turns for suspicious uploaded-file/deploy/bridge workflows.
-- The Pi system prompt is assembled in `workers/main/src/chat-thread-do.ts`; keep security-relevant prompt changes explicit and tested.
+- The agent system prompt is assembled by `workers/main/src/pi-system-prompt.ts` and appended per run from `agent-runtime/run-gates.ts` (`runtimeSystemPromptAppend`); print it with `bun run print:pi-system-prompt`. Keep security-relevant prompt changes explicit and tested.
 
 ## Proxies And Bindings
 
@@ -290,7 +311,7 @@ if any of them drift apart.
 - BYOK credentials are scoped by org/thread and should not be placed into container environment variables.
 - User app deploys can rewrite internal service bindings such as the data proxy, virtual AI binding, and virtual R2 bucket. Relevant files include `workers/main/src/cf-api-proxy.ts`, `data-proxy-service.ts`, `ai-virtual-binding.ts`, and `r2-virtual-bucket.ts`.
 - Outbound database traffic egresses from the sandbox host VM IP `20.46.233.68` (surfaced in direct database connection setup UIs for firewall/VPC allowlisting; constant in `src/lib/sandbox-network.ts`).
-- `DbQueryContainer` (bound as `DB_QUERY_SANDBOX`; native Durable Object container, Sandbox SDK 1.0, no user code) is THE SQL query/export path — the connection MCP and the `DATA_PROXY` user-app binding both go through the legacy-contract surface in `workers/main/src/data-proxy.ts` → `db-query-compat.ts` → `db-query-service.ts`. It keeps the static-IP guarantee by dialing databases through a SOCKS relay on the sandbox host VM (`infra/db-egress-relay/`; design + smoke + decommission checklist in `docs/db-egress-relay.md`); with no relay configured it dials from the container's own IP. The query logic is shipped from the worker per call (not baked): the runner `workers/main/db-query-sandbox-assets/runner/db-query-runner.mjs` is embedded through the `virtual:db-query-runner-source` alias (Vite `?raw` for the main worker, Wrangler `Text` for dispatchers) and piped into node over stdin in one stateless run (`DbQueryContainer.runRunner`); exports write Parquet straight into the workspace's warehouse R2 prefix (an `S3Mount` over an R2 API token on Cloudflare; a copy into the `WAREHOUSE_EXPORT_BUCKET` binding after the run on self-host). The relay forwarder (`cloudflared access tcp`) is a background process started under flock (`startRelayForwarder`); the container has `enableInternet` and no outbound interception. Keep the SSRF denylists in that runner and `infra/db-egress-relay/gost.yaml.example` in sync.
+- `DbQueryContainer` (bound as `DB_QUERY_SANDBOX`; native Durable Object container, Sandbox SDK 1.0, no user code) is THE SQL query/export path — the connection MCP and the `DATA_PROXY` user-app binding both go through the legacy-contract surface in `workers/main/src/data-proxy.ts` → `db-query-compat.ts` → `db-query-service.ts`. It keeps the static-IP guarantee by dialing databases through a SOCKS relay on the egress relay VM (`infra/db-egress-relay/`); with no relay configured it dials from the container's own IP. The query logic is shipped from the worker per call (not baked): the runner `workers/main/db-query-sandbox-assets/runner/db-query-runner.mjs` is embedded through the `virtual:db-query-runner-source` alias (Vite `?raw` for the main worker, Wrangler `Text` for dispatchers) and piped into node over stdin in one stateless run (`DbQueryContainer.runRunner`); exports write Parquet straight into the workspace's warehouse R2 prefix (an `S3Mount` over an R2 API token on Cloudflare; a copy into the `WAREHOUSE_EXPORT_BUCKET` binding after the run on self-host). The relay forwarder (`cloudflared access tcp`) is a background process started under flock (`startRelayForwarder`); the container has `enableInternet` and no outbound interception. Keep the SSRF denylists in that runner and `infra/db-egress-relay/gost.yaml.example` in sync.
 
 ## Stripe Billing And Credits
 
@@ -305,7 +326,7 @@ if any of them drift apart.
 ## Auth, Onboarding, And Admin
 
 - Session/auth helpers are split between app-side loaders/actions in `src/lib/` and Worker-side helpers in `workers/main/src/helpers/`.
-- Reverse-proxy identity providers (auto-login behind Cloudflare Access or Pomerium) share one engine in `workers/main/src/helpers/proxy-auth-core.ts` (JWT verify, JWKS, org mapping, revalidation); per-provider adapters are `access-session.ts` (RS256, get-identity endpoint) and `pomerium-session.ts` (ES256, inline-group claims). The registry/dispatcher is `proxy-auth-providers.ts`; app-side silent login/provisioning is `src/lib/proxy-auth.server.ts`. To add a provider, implement `ProxyAuthProvider` and register it. Tests: `tests/{pomerium,cloudflare-access}-*.test.ts`. Docs: `docs/pomerium-auth.md`, `docs/cloudflare-access-auth.md`.
+- Reverse-proxy identity providers (auto-login behind Cloudflare Access or Pomerium) share one engine in `workers/main/src/helpers/proxy-auth-core.ts` (JWT verify, JWKS, org mapping, revalidation); per-provider adapters are `access-session.ts` (RS256, get-identity endpoint) and `pomerium-session.ts` (ES256, inline-group claims). The registry/dispatcher is `proxy-auth-providers.ts`; app-side silent login/provisioning is `src/lib/proxy-auth.server.ts`. To add a provider, implement `ProxyAuthProvider` and register it. Tests: `tests/{pomerium,cloudflare-access}-*.test.ts`. Enterprise OIDC SSO per org is separate (`workers/main/src/org-sso.ts`; operator guide `CUSTOMER_SSO_SETUP_GUIDE.md`).
 - Self-host Compose uses containerized Caddy as its ingress/TLS service. Bundled Pomerium is plaintext on loopback `127.0.0.1:5444`; do not restore direct Pomerium TLS or a host-installed Caddy service. TLS modes are `automatic` (Cloudflare/Route 53 DNS validation), `external`, and `provided`.
 - Self-host agent customization (additive skills + prompt append/prepend) loads from `.selfhost/agent/` at workerd-config generation; see `SELF_HOSTING.md` and `scripts/selfhost-agent-pack.mjs`. Verify with `bun run test:workers -- selfhost-agent-pack` and `bun run test:run -- selfhost-agent-pack-loader`.
 - Password auth, OAuth account creation, email verification, onboarding, bans, and blocked signup policies all have tests in `workers/main/tests/`; update or add focused tests when touching these flows.
@@ -313,19 +334,20 @@ if any of them drift apart.
 - There is no superuser web UI; admin work goes through the admin REST API and admin MCP below.
 - Bearer-auth admin APIs live under `/api/admin/*`; implementation is in `workers/main/src/routes/admin/` (entity detail/management endpoints in `management-routes.ts`); the spec is served at `/api/admin/openapi.json`.
 - Admin MCP is served at `/api/admin/mcp` (`https://staging.camelai.dev/api/admin/mcp` in staging) and uses OAuth scope `admin:mcp`. Staging is also behind Cloudflare Access; pass `CF-Access-Token: $(cloudflared access token -app=https://staging.camelai.dev)` when connecting with `mcporter`. If an MCP client opens an authorize URL with `scope=openid+email+profile`, the flow will fail with `invalid_scope`; force `admin:mcp` with `oauthScope` or a pre-registered static OAuth client.
-- `admin_js_exec` is the generic superuser remote Worker console for staging/production (binding RPC/fetch, Durable Objects, admin/self/outbound HTTP, assertions, and checked-in smoke suites). See `docs/admin-js-exec.md`; primitive env values and secrets are intentionally non-readable.
+- `admin_js_exec` is the generic superuser remote Worker console for staging/production (binding RPC/fetch, Durable Objects, admin/self/outbound HTTP, assertions, and checked-in smoke suites); its controls live in `workers/main/src/admin-js-exec-controls.ts`, and primitive env values and secrets are intentionally non-readable.
+- One hosted org can be exported to a standalone backup with the `ORG_EXPORT.md` workflow (`workers/main/src/org-export.ts`, `routes/admin/org-export-routes.ts`); never use a camelRun tenant export for this, hosted orgs share one tenant.
 - A reliable staging smoke path for admin MCP is: register or provide an OAuth client for the chosen localhost callback with `scope: "admin:mcp"`, set `ACCESS_TOKEN=$(cloudflared access token -app=https://staging.camelai.dev)`, then add a private `mcporter` config entry with `baseUrl: "https://staging.camelai.dev/api/admin/mcp"`, `auth: "oauth"`, `oauthScope: "admin:mcp"`, and `headers: { "CF-Access-Token": "$env:ACCESS_TOKEN" }`. Run `npx mcporter auth <server-name>` followed by `npx mcporter list <server-name> --json`. The browser session must be a camelAI superuser, otherwise authorization fails with `Admin access required`.
 - Admin and moderation flows often involve durable tombstones in KV plus destructive cleanup. Avoid changing ordering without tests.
 
 ## Integrations And Ingress
 
-- Slack ingress starts in `workers/main/src/slack-events-queue.ts` and routes turns into `ChatThreadDO`.
+- Slack ingress starts in `workers/main/src/slack-events-queue.ts`; Discord in `discord-events-queue.ts` (gateway in `workers/discord-bridge/`); Telegram on `/api/integrations/telegram/webhook`. All of them start runtime turns through `agent-runtime/channel-turns.ts`.
 - Email ingress starts in `workers/main/src/email-ingress.ts`; workspace addresses are subaddressed by org/workspace slug.
 - Local Email Worker ingress can be simulated with `POST /cdn-cgi/handler/email` on the local dev server, passing `from` and `to` query params plus a raw RFC 822-style body. Real MX-routed inbound email always reaches the deployed Worker route, not localhost.
 - Local outbound email uses the `send_email` binding from Wrangler config. For agent email, sender addresses must resolve to workspace email handles on `WORKSPACE_EMAIL_DOMAIN`; do not fall back to `EMAIL_FROM_ADDRESS`/`no-reply` for agent sends.
 - OAuth integration code is split across `workers/main/src/services/oauth.ts`, route files, and workspace integration storage. Admin MCP OAuth is implemented separately in `workers/main/src/admin-mcp-oauth.ts`.
-- Imported API definitions, typed operation policies, generic HTTP fallback, and GA4 behavior are documented in `docs/integrations-runtime.md`; use `docs/connections-improvement-guide.md` for the living UX, quality, safety, and evaluation strategy.
-- Scheduled prompts are owned by `WorkspaceCronDO` and exposed through MCP tools.
+- Imported API definitions, typed operation policies and the generic HTTP fallback live in `workers/main/src/connections-runtime.ts` / `connections-service.ts` and the per-provider `*-mcp.ts` wrappers; tests `bun run test:workers -- connections`.
+- Scheduled prompts are owned by `WorkspaceCronDO` and exposed through MCP tools; deterministic (no-model) automations run as Cloudflare Workflows (`deterministic-automation-workflow.ts`).
 
 ## Project Runtime
 
@@ -336,14 +358,20 @@ if any of them drift apart.
 - `AnalysisContainer` (native `ctx.container`) has no session layer or zombie heal either: every command is its own `bash -c` under GNU `timeout` with the stack's env passed explicitly (`ANALYSIS_BASE_ENV`: `exec()` sees no image `ENV` and starts in `/`), a command stopped at its timeout comes back `timedOut: true` (the service turns that into `error: "Command timed out after <ms>ms"` plus a `sandbox_exec_timeout` event; a program exiting 124 by itself stays an ordinary failure), and a container that stops under a command throws `ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE` (plus `analysis_container_stopped`), never re-run. `prepare(access)` starts the container with the internet off and registers, in this order, the R2 mounts (`sandbox-mounts.ts`: S3Mount + S3Gateway with an R2 API token on Cloudflare, a copy through the binding on self-host), `connections.internal` → `AnalysisConnectionsGateway` (agent only; org/workspace in its props) and a catch-all → `AnalysisEgress` (PyPI over HTTPS for the agent, 520 for everything else). A hostname intercept registered after the catch-all gets nothing, so a live mount that needs repair on a running container replaces the container instead. The agent container is named `<workspaceId>`, the deployed-app one `app-<workspaceId>` (export mount only, no egress); the class refuses access that does not match its name.
 - A probe on a stopped build container blocks while it boots, so every probe carries its own deadline (`PROJECT_BUILD_PROBE_TIMEOUT_MS`, below `PROJECT_BUILD_COLD_START_BUDGET_MS`) and the probe command a container-side bound.
 - Permanent build-container startup failures never wait (`isProjectBuildPermanentStartupError`: the build image missing from the deployment, or no container application for the class). Transient causes are the probe's own failures, the exec deadline, `ProjectBuildContainerUnavailableError`, and Durable Object errors the runtime marks `retryable`.
-- While a cold boot is in progress the tools stream `Build environment is starting…` to the client via `ChatThreadDO.streamToolProgress` (an `item/commandExecution/outputDelta` on the parent `js_exec` call), and stamp `buildEnvironment` onto the result so the agent does not re-deploy into the same boot window.
+- While a cold boot is in progress the tools stamp `buildEnvironment` onto the result so the agent does not re-deploy into the same boot window.
 - When a build FINISHES the tools call `noteBuildSessionActivity`, which stretches the container's inactivity timeout (`setInactivityTimeout`) to `PROJECT_BUILD_ACTIVE_SESSION_WINDOW_MS` so a second deploy in the same chat does not pay another cold boot. The `durable_object` scheduling policy has no `max_instances`: warm build containers count only toward the account's concurrent container limits, so widen the window with that in mind.
 - Every sandbox exec-class call is bounded CLIENT-side by `createSandboxExecDeadline` (`sandbox-exec-deadline.ts`): op-class default/max (the same constants the services forward container-side) + an op-class IO overhead + a 15s marshalling grace. That covers the whole exec-class surface, including preludes — db-query's relay-forwarder probes and mount ensures run through the same deadline, since their `timeout` is enforced container-side only. The container's own `timeout` stays primary and its error still wins inside the grace; the deadline only stops a wedged container from holding a turn to the 20-minute `PI_TURN_TOOL_HARD_TIMEOUT`. The analysis project legs size their IO overhead to the tree (`analysisProjectIoOverheadMs`) because materialize/persist is one RPC round trip per file.
 - The SDK exposes no way to cancel an in-flight `exec` (the `signal` option is only checked before dispatch; `killProcess` covers `startProcess` only), so nothing is killed container-side — re-check on SDK upgrade. Two consequences are load-bearing: `deploy_project`/`add_dependency` share ONE budget across the retry ladder and an EXHAUSTED budget is terminal (`run` refuses to dispatch rather than starting a build it would abandon into the same per-project workdir; the ladder stops on it), and cold-boot waits and backoff sleeps are charged OUTSIDE that budget via `deadline.excluding` so a container wake cannot eat the build's own time.
-- Stop interrupts a RUNNING tool: `requestStop` → `piSession.abort()` → the tool's abort signal, which `pi-tools` passes INTO `keepPiTurnToolProgressAliveWhile`. The wrapper rejects with `Operation aborted` and releases the heartbeat immediately rather than waiting for the abandoned RPC (which keeps running until its own deadline).
+- Stop (`POST /api/threads/:id/stop`) aborts the run on the runtime; a sandbox RPC already in flight keeps running until its own deadline, since nothing is killed container-side.
 - Code-mode tool failures are recorded at the `callToolEnvelope` seam as `code_mode_project_tool_call_failed`, for BOTH surfaces: a throw, and an operational failure returned as a value (`{ success: false }` / `{ ok: false }`). The `provider` column carries `throw`/`value`. Value-shaped failures used to be invisible — a gated deploy failing every attempt showed nothing in telemetry. Two value shapes are deliberately NOT failures (`toolValueFailureMessage`): a SHELL OUTCOME (`exitCode`/`stdout`/`stderr` present — `analysis_exec`/`run_code`/`run_notebook`/`add_python_dependency` set `ok:false` for any non-zero exit of user code, whose `error` field is the container's raw stderr and must never reach ERROR_ANALYTICS), and a `cancelled: true` user-declined confirmation. Events are deduped on tool+message and capped per binding instance (`CODE_MODE_TOOL_FAILURE_EVENT_BUDGET`); the value-path message is bounded (`CODE_MODE_VALUE_FAILURE_MESSAGE_MAX`) so it cannot inflate that key, and carries no fabricated stack. Arguments and program output are never logged.
-- Subagent tools (`Agent`/`Explore`/`Research`/`Oracle`) get `PI_SUBAGENT_ABORT_GRACE_MS` in `keepPiTurnToolProgressAliveWhile`: they CAN cancel, and `child.prompt()` returns the accumulated answer after `child.abort()`, so a stop keeps that work instead of persisting an empty `Operation aborted` result. Sandbox-backed tools keep zero grace.
 - The legacy Azure `project-runtime-service` VM, its `PROJECT_RUNTIME_HOST` bridge, the VM `bash`/`vm_exec`/`clone_project` tools, and all their deploy/dev/migration scripts have been removed. The only remaining VM is the static-IP database egress relay (`infra/db-egress-relay/`). Do not reintroduce a project VM runtime.
+
+## Hosted Apps
+
+- Apps deploy from the worker straight to the Cloudflare API (`direct-dispatch-deploy.ts`, `services/deploy.ts`); nothing in the deploy path runs in a container. Two app runtimes coexist, recorded per app as `AppRuntimeMode` (`wfp` / `dynamic` / `dynamic_migrating`, `dynamic-worker-registry.ts`): Workers for Platforms scripts in `CF_DISPATCH_NAMESPACE`, and hosted **Dynamic Workers** loaded inside `workers/dispatcher/` (`src/dynamic/`: `TenantObjectSupervisorDO` hosts each tenant Durable Object as a sharded SQLite facet, `quota-policy.ts` tiers, `outbound-gate.ts`, R2 `bundle-store.ts`, encrypted secrets). `DYNAMIC_WORKERS_NEW_APPS_ENABLED` selects the runtime for new apps. Dynamic Workers reach platform services (AI, connections, data proxy, analysis, warehouse, logs) only through `DynamicServiceBroker`, the one trusted entrypoint the main worker exports as `MAIN_APP_BROKER`.
+- WfP → Dynamic Workers migration is by cohort with dry run and sub-second rollback: `scripts/migrate-dynamic-workers.ts`, `scripts/backfill-wfp-assets.ts`, and the staging verifiers `scripts/verify-dynamic-workers-staging.mjs` / `verify-wfp-do-migration-staging.mjs`. Tests: `bun run test:workers -- dynamic-workers-runtime dispatcher-dynamic dynamic-service-broker`.
+- Quotas and cost: the app quota tier (`AppQuotaTier`: free / starter / pro / enterprise / exempt) follows the org's billing plan (`billingPlanToQuotaTier`) and is re-synced on billing changes; WfP apps get deploy-time cost controls (`user-app-cost-controls.ts`); fleet-wide alerts, usage dashboards and limit emails come from one 15-minute Analytics Engine query (`app-quota-alerts.ts`, dataset `APP_USAGE_AE`); the account-wide quarantine is `workers/app-usage-guard/`.
+- Per-app runtime secrets and env vars: `/api/workspaces/:id/apps/:scriptName/env-vars` plus the agent tools `prompt_app_secrets` / `list_app_secrets` (the user enters values in a dialog; the agent never sees them). Custom domains: `code-mode-custom-domains.ts`. Tests: `bun run test:workers -- org-do-app-env-vars user-app-cost-controls app-quota-alerts`.
 
 ## Testing Guidance
 
@@ -374,17 +402,6 @@ Common local secret/config files:
 Useful local variables include `CF_GATEWAY_TOKEN`, OAuth client IDs/secrets, `INTEGRATION_SECRET_KEY`, `TOKEN_SIGNING_SECRET`, and email provider settings.
 
 
-### SSH to shared hosts
-
-Use Tailscale SSH as user `chiridion`; do not rely on shared private keys for normal access:
-
-```bash
-tailscale ssh chiridion@chiridion-sandbox-staging
-tailscale ssh chiridion@chiridion-sandbox-prod
-```
-
-Tailscale host IPs are staging `100.115.221.105` and prod `100.112.135.2`. Public SSH ingress should remain closed except temporary break-glass access.
-
 ## Maintenance Rules
 
 - Keep this guide short. Prefer pointers to files and tests over duplicating implementation details.
@@ -403,5 +420,5 @@ Durable, non-obvious notes for running this repo inside a Cursor Cloud VM (no Cl
   TEST_LLM_REPLAY_URL=http://localhost:8788 E2E_LOCAL=1 bun run dev:local-auth
   ```
 - **Local Playwright E2E:** `E2E_LOCAL=1 bun run test:e2e` reuses an already-running `:3001` dev server (and `:8788` fake LLM) via `reuseExistingServer`; if you want Playwright to own both, stop your manual servers first. Chromium + system deps are already installed in the snapshot (`bunx playwright install --with-deps chromium` to refresh). The two `connections-local` specs can flake against a live Vite dev server (dialog open timing); the app page itself loads fine.
-- **CI does not gate `typecheck` or `lint`** (`.github/workflows/ci.yml` runs only `test:run`, `test:workers`, and self-host checks). As a result `bun run typecheck` and `bun run lint` currently report pre-existing failures on `main` (e.g. `tests/container-sizing.test.ts` TS5097; a `no-unused-vars` warning in `chat-thread-do.ts`) that are unrelated to environment setup — do not treat them as regressions you introduced.
+- **CI gates `lint`, `typecheck`, `check:unbounded-pi-core`, `build`, unit, worker, discord-bridge and self-host tests** (`.github/workflows/ci.yml`, sharded). Keep all of them green locally before pushing; `bun run check:unused` is the stricter optional sweep.
 - **Bun** is installed at `~/.bun/bin/bun` and symlinked to `/usr/local/bin/bun` so it resolves in non-login shells (the update script's `bun install --frozen-lockfile` depends on this).

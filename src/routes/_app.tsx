@@ -36,6 +36,38 @@ import {
   PINNED_GROUPS_COOKIE_NAME,
   readPinnedGroupCountHint,
 } from "@/lib/pinned-groups-cookie";
+import {
+  ORG_QUOTA_ALERT_KV_PREFIX,
+  type OrgAppQuotaAlertSummary,
+} from "../../workers/main/src/app-quota-alert-types";
+
+async function readOrgQuotaAlertSummary(
+  kv: KVNamespace | undefined,
+  orgId: string,
+): Promise<OrgAppQuotaAlertSummary | null> {
+  if (!kv || !orgId) return null;
+  try {
+    const raw = await kv.get(`${ORG_QUOTA_ALERT_KV_PREFIX}${orgId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as OrgAppQuotaAlertSummary;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      (!Array.isArray(parsed.trippedApps) && !Array.isArray(parsed.nearLimitApps))
+    ) {
+      return null;
+    }
+    if (
+      (parsed.trippedApps?.length ?? 0) === 0 &&
+      (parsed.nearLimitApps?.length ?? 0) === 0
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state";
 
@@ -126,6 +158,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       billingAccessMode: null,
       isOrgAdmin: false,
       paywallContext: null,
+      appQuotaAlert: null as OrgAppQuotaAlertSummary | null,
       embedMode: true,
     };
 
@@ -199,6 +232,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         throw error;
       })
     : Promise.resolve([]);
+  const appQuotaAlert = await readOrgQuotaAlertSummary(env.APP_KV, currentOrg.id);
   const responseData = {
     authState,
     defaultSidebarOpen,
@@ -209,6 +243,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     billingAccessMode,
     isOrgAdmin,
     paywallContext,
+    appQuotaAlert,
     embedMode: false,
   };
 
@@ -236,6 +271,7 @@ export default function AppLayout() {
     billingAccessMode,
     isOrgAdmin,
     paywallContext,
+    appQuotaAlert,
     embedMode,
   } =
     useLoaderData<typeof loader>();
@@ -250,6 +286,8 @@ export default function AppLayout() {
                 billingAccessMode={billingAccessMode}
                 isOrgAdmin={isOrgAdmin}
                 orgId={authState.currentOrg?.id ?? null}
+                currentBillingPlan={authState.currentOrg?.billing_plan ?? null}
+                appQuotaAlert={appQuotaAlert}
               />
             )}
             <SidebarInset className="h-svh overflow-hidden flex flex-col">

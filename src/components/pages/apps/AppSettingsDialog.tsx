@@ -15,23 +15,41 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
-import { AlertCircle, ExternalLink, Trash2 } from 'lucide-react';
+import { Progress } from '@/components/ui/progress';
+import { AlertCircle, AlertTriangle, Database, ExternalLink, Sparkles, Trash2 } from 'lucide-react';
 import { AppSecretsSection } from './AppSecretsSection';
 import { type AppUrlInput, getPreferredAppUrl } from '@/lib/app-url';
 import { getContrastTextColor } from '@/lib/avatar';
 import { buildSetAppPublicPayload } from '@/lib/app-visibility';
+
+const TIER_LIMIT_DISPLAY: Record<string, { label: string; dbCapBytes: number; writesCap: number }> = {
+  free: { label: 'Free', dbCapBytes: 500 * 1024 * 1024, writesCap: 100_000 },
+  starter: { label: 'Starter', dbCapBytes: 1 * 1024 * 1024 * 1024, writesCap: 500_000 },
+  pro: { label: 'Pro', dbCapBytes: 4 * 1024 * 1024 * 1024, writesCap: 2_000_000 },
+  enterprise: { label: 'Enterprise', dbCapBytes: 8 * 1024 * 1024 * 1024, writesCap: 10_000_000 },
+};
+
+function formatMbOrGb(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
 
 interface AppSettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   app: WorkerScriptWithCreator;
   orgSlug: string;
+  orgQuotaTier?: string;
   isAdmin: boolean;
   hostname?: AppUrlInput;
   orgCustomDomain?: string | null;
   onSuccess: () => void;
+  onUpgrade?: () => void;
 }
 
 type PendingAppAction = 'save' | 'delete' | null;
@@ -83,10 +101,12 @@ export function AppSettingsDialog({
   onOpenChange,
   app,
   orgSlug,
+  orgQuotaTier = 'free',
   isAdmin,
   hostname,
   orgCustomDomain,
   onSuccess,
+  onUpgrade,
 }: AppSettingsDialogProps) {
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const [dialogState, setDialogState] = useState(() => getInitialDialogState(app));
@@ -228,6 +248,82 @@ export function AppSettingsDialog({
                   </div>
                 </div>
               </div>
+
+              {app.usage ? (() => {
+                const effectiveTier = app.usage.quotaTier || orgQuotaTier;
+                const limits = TIER_LIMIT_DISPLAY[effectiveTier] ?? TIER_LIMIT_DISPLAY.free;
+                const dbPct =
+                  limits.dbCapBytes > 0
+                    ? Math.min(100, Math.round((app.usage.maxDbSizeBytes / limits.dbCapBytes) * 100))
+                    : 0;
+                const writesPct =
+                  limits.writesCap > 0
+                    ? Math.min(100, Math.round((app.usage.rowsWritten / limits.writesCap) * 100))
+                    : 0;
+                const isTripped = app.usage.quotaTrips > 0;
+                const canUpgradeTier = effectiveTier === 'free' || effectiveTier === 'starter';
+                return (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">Database &amp; Usage (24h)</p>
+                      <Badge variant={isTripped ? 'destructive' : 'secondary'}>
+                        {limits.label} tier
+                      </Badge>
+                    </div>
+                    <div className="grid gap-3.5 rounded-lg border p-4 text-sm">
+                      {isTripped ? (
+                        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                          <span>
+                            This app hit its hosted limit {app.usage.quotaTrips}× in the last 24h. Upgrading raises limits automatically with no redeploy needed.
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                            <Database className="size-3.5" />
+                            SQLite database size
+                          </span>
+                          <span className="font-mono font-medium">
+                            {formatMbOrGb(app.usage.maxDbSizeBytes)} / {formatMbOrGb(limits.dbCapBytes)} ({dbPct}%)
+                          </span>
+                        </div>
+                        <Progress value={dbPct} className="h-1.5" />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-muted-foreground">Rows written (24h)</span>
+                          <span className="font-mono font-medium">
+                            {Math.round(app.usage.rowsWritten).toLocaleString()} / {limits.writesCap.toLocaleString()} ({writesPct}%)
+                          </span>
+                        </div>
+                        <Progress value={writesPct} className="h-1.5" />
+                      </div>
+                      {canUpgradeTier && isAdmin && onUpgrade ? (
+                        <div className="flex items-center justify-between gap-3 pt-1 border-t">
+                          <span className="text-xs text-muted-foreground">
+                            Need more database storage or daily capacity?
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={isTripped ? 'destructive' : 'default'}
+                            className="shrink-0 gap-1.5 cursor-pointer"
+                            onClick={() => {
+                              handleClose();
+                              onUpgrade();
+                            }}
+                          >
+                            <Sparkles className="size-3.5" />
+                            Upgrade plan
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })() : null}
 
               <div className="space-y-3">
                 <p className="text-sm font-medium">Access</p>

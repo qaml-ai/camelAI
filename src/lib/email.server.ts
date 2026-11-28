@@ -85,6 +85,26 @@ interface HelpSupportEmailArgs {
   referer: string | null;
 }
 
+interface AppQuotaAlertEmailArgs {
+  env: EmailEnvBindings;
+  to: string;
+  orgName: string;
+  tierLabel: string;
+  severity: 'limit_hit' | 'near_limit';
+  apps: Array<{
+    scriptName: string;
+    status: 'limit_hit' | 'near_limit';
+    dbSizeLabel: string;
+    dbCapLabel: string;
+    dbPercent: number;
+    rowsWrittenLabel: string;
+    rowsWrittenCapLabel: string;
+    quotaTrips: number;
+  }>;
+  upgradeUrl: string;
+  appsUrl: string;
+}
+
 function sanitizeHeaderValue(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
@@ -481,6 +501,52 @@ export async function sendHelpSupportEmail({
       screenSize,
       referer,
     })
+  );
+
+  return deliverEmail({
+    env,
+    to: normalizedTo,
+    subject: emailSubject,
+    htmlBody,
+    textBody,
+  });
+}
+
+export async function sendAppQuotaAlertEmail({
+  env,
+  to,
+  orgName,
+  tierLabel,
+  severity,
+  apps,
+  upgradeUrl,
+  appsUrl,
+}: AppQuotaAlertEmailArgs): Promise<EmailDeliveryResult> {
+  const normalizedTo = to.trim().toLowerCase();
+  const primaryApp = apps[0]?.scriptName ?? 'your app';
+  const emailSubject = sanitizeHeaderValue(
+    severity === 'limit_hit'
+      ? apps.length === 1
+        ? `Action needed: ${primaryApp} hit its ${tierLabel} limit on camelAI`
+        : `Action needed: ${apps.length} apps hit their ${tierLabel} limits on camelAI`
+      : apps.length === 1
+        ? `Heads up: ${primaryApp} is approaching its ${tierLabel} limit on camelAI`
+        : `Heads up: ${apps.length} apps are approaching their ${tierLabel} limits on camelAI`,
+  );
+
+  const [{ createElement }, { AppQuotaAlertEmailTemplate }] = await Promise.all([
+    import('react'),
+    import('./email/templates/app-quota-alert-email'),
+  ]);
+  const { htmlBody, textBody } = await renderEmailElement(
+    createElement(AppQuotaAlertEmailTemplate, {
+      orgName,
+      tierLabel,
+      severity,
+      apps,
+      upgradeUrl,
+      appsUrl,
+    }),
   );
 
   return deliverEmail({

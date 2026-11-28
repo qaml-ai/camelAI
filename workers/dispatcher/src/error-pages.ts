@@ -391,8 +391,8 @@ body{
       <p class="desc">${esc(description)}</p>
       ${detail ? `<p class="detail">${esc(detail)}</p>` : ''}
       <div class="actions">
-        <a href="${esc(primary.href)}" class="btn btn-primary">${esc(primary.label)}</a>
-        <a href="${esc(secondary.href)}" class="btn btn-ghost">${esc(secondary.label)}</a>
+        <a href="${esc(primary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-primary">${esc(primary.label)}</a>
+        <a href="${esc(secondary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-ghost">${esc(secondary.label)}</a>
       </div>
     </div>
     <div class="code-col">

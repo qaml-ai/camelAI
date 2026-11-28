@@ -169,11 +169,14 @@ export default function AppsClient({
   const currentWorkspaceId = currentWorkspace?.id ?? null;
   const isFreeQuotaTier = orgQuotaTier === 'free';
 
-  const handleUpgradeClick = useCallback(() => {
-    if (!openPlanUpgrade()) {
-      navigate('/settings/organization/billing');
-    }
-  }, [navigate, openPlanUpgrade]);
+  const handleUpgradeClick = useCallback(
+    (reason: 'default' | 'app_limit' = 'default') => {
+      if (!openPlanUpgrade(reason)) {
+        navigate('/settings/organization/billing');
+      }
+    },
+    [navigate, openPlanUpgrade],
+  );
 
   const trippedApps = useMemo(
     () => apps.filter((app) => (app.usage?.quotaTrips ?? 0) > 0),
@@ -255,12 +258,12 @@ export default function AppsClient({
                   Manage your deployed applications and their access settings.
                 </p>
               </div>
-              {isFreeQuotaTier && isAdmin ? (
+              {(isFreeQuotaTier || orgQuotaTier === 'starter') && isAdmin ? (
                 <Button
                   type="button"
                   size="sm"
                   className="gap-1.5 cursor-pointer"
-                  onClick={handleUpgradeClick}
+                  onClick={() => handleUpgradeClick('app_limit')}
                 >
                   <Sparkles className="size-4" />
                   Upgrade plan
@@ -292,7 +295,7 @@ export default function AppsClient({
                     size="sm"
                     variant="destructive"
                     className="shrink-0 gap-1.5 cursor-pointer"
-                    onClick={handleUpgradeClick}
+                    onClick={() => handleUpgradeClick('app_limit')}
                   >
                     <Sparkles className="size-3.5" />
                     Upgrade plan
@@ -329,7 +332,7 @@ export default function AppsClient({
                     type="button"
                     size="sm"
                     className="shrink-0 gap-1.5 cursor-pointer"
-                    onClick={handleUpgradeClick}
+                    onClick={() => handleUpgradeClick('app_limit')}
                   >
                     <Sparkles className="size-3.5" />
                     Upgrade plan
@@ -400,7 +403,7 @@ export default function AppsClient({
                       now={referenceTime}
                       onOpenSettings={handleOpenSettings}
                       onStartChat={handleStartChat}
-                      onUpgrade={handleUpgradeClick}
+                      onUpgrade={() => handleUpgradeClick('app_limit')}
                     />
                   ))}
                 </div>
@@ -416,10 +419,12 @@ export default function AppsClient({
           onOpenChange={handleSettingsDialogOpenChange}
           app={selectedApp}
           orgSlug={orgSlug}
+          orgQuotaTier={orgQuotaTier}
           isAdmin={isAdmin}
           hostname={hostname}
           orgCustomDomain={orgCustomDomain}
           onSuccess={handleSettingsSuccess}
+          onUpgrade={() => handleUpgradeClick('app_limit')}
         />
       )}
 

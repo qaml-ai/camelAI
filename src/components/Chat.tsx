@@ -19,7 +19,7 @@ import {
   useRevalidator,
   useSubmit,
 } from "react-router";
-import { ArrowDown } from "lucide-react";
+import { AlertTriangle, ArrowDown, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
 import type {
   AtMentionEntity,
@@ -81,7 +81,10 @@ import {
   type TopUpDialogPack,
 } from "@/components/billing/top-up-dialog";
 import { UnlockPremiumModal } from "@/components/billing/unlock-premium-modal";
-import { PlanUpgradeDialog } from "@/components/billing/plan-upgrade-dialog";
+import {
+  PlanUpgradeDialog,
+  type PlanUpgradeDialogReason,
+} from "@/components/billing/plan-upgrade-dialog";
 import { OpenAiSignInDialog } from "@/components/billing/openai-sign-in-dialog";
 import { ByokKeyDialog } from "@/components/onboarding/byok-key-dialog";
 import { CamelCodeWelcomeDialog } from "@/components/camel-code-welcome-dialog";
@@ -971,9 +974,19 @@ export default function Chat({
     transitionBillingDialog,
     user?.id,
   ]);
-  const openPlanUpgrade = useCallback(() => {
-    transitionBillingDialog({ kind: "plans" });
-  }, [transitionBillingDialog]);
+  const [planUpgradeReason, setPlanUpgradeReason] =
+    useState<PlanUpgradeDialogReason>("default");
+  const [previewQuotaAlert, setPreviewQuotaAlert] = useState<{
+    tabId: string;
+    scriptName: string;
+  } | null>(null);
+  const openPlanUpgrade = useCallback(
+    (reason: PlanUpgradeDialogReason = "default") => {
+      setPlanUpgradeReason(reason);
+      transitionBillingDialog({ kind: "plans" });
+    },
+    [transitionBillingDialog],
+  );
   const openBillingTopUp = useCallback(() => {
     transitionBillingDialog({ kind: "topup" });
     if (
@@ -1770,7 +1783,6 @@ export default function Chat({
       )
         return;
       const status = event.data.status as number;
-      if (status !== 404 && status !== 500 && status !== 503) return;
 
       // Match the message origin to an app tab
       const tabs = previewTabsRef.current;
@@ -1786,6 +1798,17 @@ export default function Chat({
         : null;
       const tabId = matchedTab?.id ?? activeTabIdRef.current;
       if (!tabId) return;
+
+      if (status === 429) {
+        const scriptName =
+          matchedTab?.target.kind === "app"
+            ? matchedTab.target.scriptName
+            : "This app";
+        setPreviewQuotaAlert({ tabId, scriptName });
+        return;
+      }
+
+      if (status !== 404 && status !== 500 && status !== 503) return;
       if (tabId !== activeTabIdRef.current) return;
 
       const retries = iframeRetryCountsRef.current[tabId] ?? 0;
@@ -4650,12 +4673,59 @@ export default function Chat({
                     Reconnecting…
                   </p>
                 ) : null}
+                {previewQuotaAlert ? (
+                  <div
+                    role="alert"
+                    className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="size-4 shrink-0 text-destructive" />
+                      <span className="truncate font-medium text-foreground">
+                        {previewQuotaAlert.scriptName} hit its hosted app limit — upgrade to recover automatically with no data loss.
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isOrgAdmin ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          className="h-7 gap-1 px-2.5 text-xs cursor-pointer"
+                          onClick={() => openPlanUpgrade("app_limit")}
+                        >
+                          <Sparkles className="size-3" />
+                          Upgrade plan
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2.5 text-xs cursor-pointer"
+                          onClick={() => navigate("/settings/organization/billing")}
+                        >
+                          View billing
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="Dismiss app limit alert"
+                        className="size-7 cursor-pointer"
+                        onClick={() => setPreviewQuotaAlert(null)}
+                      >
+                        <X className="size-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
                 <ModelFallbackBanner
                   notice={modelFallbackNotice}
                   activeModel={selectedThreadModel}
                   isOrgAdmin={isOrgAdmin}
                   onTopUp={openBillingTopUp}
-                  onUpgrade={openPlanUpgrade}
+                  onUpgrade={() => openPlanUpgrade("default")}
                   onAddKey={openByokDialog}
                   onOpenAiSignIn={openOpenAiSignIn}
                   className="mb-2 shrink-0"
@@ -4919,6 +4989,8 @@ export default function Chat({
       <PlanUpgradeDialog
         open={billingDialog.kind === "plans"}
         onOpenChange={handleBillingDialogOpenChange}
+        reason={planUpgradeReason}
+        currentPlan={currentOrg?.billing_plan ?? null}
         onTopUp={openBillingTopUp}
         onAddKey={openByokDialog}
         onOpenAiSignIn={openOpenAiSignIn}

@@ -4034,6 +4034,11 @@ export class OrgDO extends DurableObject<DOEnv> {
         });
       }
     }
+    try {
+      await this.env.APP_KV.delete(`quota_alert_org:${org.id}`);
+    } catch {
+      // Non-fatal: alert summary also auto-expires via TTL.
+    }
   }
 
   async updateBillingState(

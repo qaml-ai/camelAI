@@ -301,6 +301,12 @@ export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const { handleD1MirrorCron } = await import('./d1-mirror-cron.js');
     await handleD1MirrorCron(env, controller.scheduledTime);
+    try {
+      const { handleAppQuotaAlertsCron } = await import('./app-quota-alerts.js');
+      await handleAppQuotaAlertsCron(env, controller.scheduledTime);
+    } catch (error) {
+      console.error('[scheduled] app quota alerts cron failed:', error);
+    }
   },
 
   async queue(

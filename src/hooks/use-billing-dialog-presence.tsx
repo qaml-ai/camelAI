@@ -9,12 +9,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import type { PlanUpgradeDialogReason } from "@/components/billing/plan-upgrade-dialog";
 
 interface BillingDialogPresenceContextValue {
   isSidebarBillingDialogOpen: boolean;
   setSidebarBillingDialogOpen: (open: boolean) => void;
-  openPlanUpgrade: () => boolean;
-  registerOpenPlanUpgrade: (handler: (() => void) | null) => void;
+  openPlanUpgrade: (reason?: PlanUpgradeDialogReason) => boolean;
+  registerOpenPlanUpgrade: (
+    handler: ((reason?: PlanUpgradeDialogReason) => void) | null,
+  ) => void;
 }
 
 const BillingDialogPresenceContext =
@@ -32,15 +35,20 @@ export function BillingDialogPresenceProvider({
 }) {
   const [isSidebarBillingDialogOpen, setSidebarBillingDialogOpen] =
     useState(false);
-  const openPlanUpgradeRef = useRef<(() => void) | null>(null);
+  const openPlanUpgradeRef = useRef<
+    ((reason?: PlanUpgradeDialogReason) => void) | null
+  >(null);
 
-  const registerOpenPlanUpgrade = useCallback((handler: (() => void) | null) => {
-    openPlanUpgradeRef.current = handler;
-  }, []);
+  const registerOpenPlanUpgrade = useCallback(
+    (handler: ((reason?: PlanUpgradeDialogReason) => void) | null) => {
+      openPlanUpgradeRef.current = handler;
+    },
+    [],
+  );
 
-  const openPlanUpgrade = useCallback(() => {
+  const openPlanUpgrade = useCallback((reason?: PlanUpgradeDialogReason) => {
     if (!openPlanUpgradeRef.current) return false;
-    openPlanUpgradeRef.current();
+    openPlanUpgradeRef.current(reason);
     return true;
   }, []);
 

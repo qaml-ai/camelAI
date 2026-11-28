@@ -4,6 +4,7 @@ import {
   redirect,
   useFetcher,
   useLoaderData,
+  useNavigate,
   useSearchParams,
 } from "react-router";
 import type { Route } from "./+types/_app.settings.organization.usage";
@@ -13,6 +14,23 @@ import {
   getAuthEnv,
 } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
+import { useBillingDialogPresence } from "@/hooks/use-billing-dialog-presence";
+import { Badge } from "@/components/ui/badge";
+import { AlertTriangle, Sparkles } from "lucide-react";
+import {
+  queryDynamicAppUsage,
+  type DynamicAppUsageSummary,
+} from "../../workers/main/src/dynamic-usage-analytics";
+import { orgBillingToQuotaTier } from "../../workers/main/src/dynamic-worker-registry";
+import {
+  evaluateAppQuotaHealth,
+  extractShortScriptName,
+  formatBytesShort,
+  formatCountShort,
+  quotaTierDisplayLabel,
+  resolveAppUsageDataset,
+} from "../../workers/main/src/app-quota-alert-types";
+import { quotaLimitsForTier } from "../../workers/dispatcher/src/dynamic/quota-policy";
 import {
   createCreditsCheckoutSession,
   fetchConfiguredCreditPacks,
@@ -100,7 +118,13 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   const stripeConfigured = !selfhostRuntime && isStripeBillingConfigured(env);
 
-  const [overview, log, creditPacks, llmProviderConfig] = await Promise.all([
+  const appUsageDataset = resolveAppUsageDataset(env);
+  const orgQuotaTier = orgBillingToQuotaTier(
+    authContext.currentOrg.billing_plan,
+    authContext.currentOrg.billing_status,
+  );
+
+  const [overview, log, creditPacks, llmProviderConfig, hostedAppUsage] = await Promise.all([
     getOrgBillingOverview(env, authContext.currentOrg).catch(() => null),
     (async () => {
       try {
@@ -130,12 +154,39 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         return null;
       }
     })(),
+    (async (): Promise<DynamicAppUsageSummary[]> => {
+      if (selfhostRuntime || !appUsageDataset || !env.CF_ACCOUNT_ID || !env.CF_API_TOKEN) {
+        return [];
+      }
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race<DynamicAppUsageSummary[]>([
+          queryDynamicAppUsage(
+            {
+              accountId: env.CF_ACCOUNT_ID,
+              apiToken: env.CF_API_TOKEN,
+              dataset: appUsageDataset,
+            },
+            { orgId, windowHours: 24, limit: 50 },
+          ),
+          new Promise<DynamicAppUsageSummary[]>((resolve) => {
+            timeoutId = setTimeout(() => resolve([]), 2500);
+          }),
+        ]);
+      } catch {
+        return [];
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      }
+    })(),
   ]);
 
   return {
     orgName: authContext.currentOrg.name,
+    orgQuotaTier,
     overview,
     log,
+    hostedAppUsage,
     stripeConfigured,
     selfhostRuntime,
     isOrgAdmin,
@@ -184,8 +235,10 @@ export async function action({ request, context }: Route.ActionArgs) {
 export default function OrganizationUsagePage() {
   const {
     orgName,
+    orgQuotaTier,
     overview,
     log,
+    hostedAppUsage,
     stripeConfigured,
     selfhostRuntime,
     isOrgAdmin,
@@ -193,11 +246,19 @@ export default function OrganizationUsagePage() {
     llmProviderConfig,
   } = useLoaderData<typeof loader>();
 
+  const navigate = useNavigate();
+  const { openPlanUpgrade } = useBillingDialogPresence();
   const topUpFetcher = useFetcher();
   const timeZone = useHydratedTimeZone();
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const topUpSubmitting = topUpFetcher.state !== "idle";
+
+  const handleUpgradeClick = () => {
+    if (!openPlanUpgrade("app_limit")) {
+      navigate("/settings/organization/billing");
+    }
+  };
 
   useEffect(() => {
     if (selfhostRuntime) return;
@@ -334,6 +395,127 @@ export default function OrganizationUsagePage() {
         )}
       </section>
       )}
+
+      {!selfhostRuntime ? (() => {
+        const tierLimits = quotaLimitsForTier(orgQuotaTier);
+        const tierLabel = quotaTierDisplayLabel(orgQuotaTier);
+        const canUpgradeApps =
+          isOrgAdmin && (orgQuotaTier === "free" || orgQuotaTier === "starter");
+        const hasAnyAppAlert = hostedAppUsage.some(
+          (row) => evaluateAppQuotaHealth(row, orgQuotaTier).status !== "ok",
+        );
+        return (
+          <>
+            <Separator />
+            <section className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base font-semibold">
+                      Hosted apps &amp; databases (24h)
+                    </h2>
+                    <Badge variant="secondary">{tierLabel} tier</Badge>
+                  </div>
+                  <p className="text-sm text-muted-foreground">
+                    {tierLimits
+                      ? `Per-app database limit: ${formatBytesShort(tierLimits.maxDbSizeBytes)} · Daily writes: ${formatCountShort(tierLimits.maxRowsWrittenPerDay)}/day · Daily reads: ${formatCountShort(tierLimits.maxRowsReadPerDay)}/day.`
+                      : "Custom unlimited hosted app database and usage quotas."}
+                  </p>
+                </div>
+                {canUpgradeApps ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={hasAnyAppAlert ? "destructive" : "default"}
+                    className="gap-1.5 cursor-pointer"
+                    onClick={handleUpgradeClick}
+                  >
+                    <Sparkles className="size-3.5" />
+                    Upgrade plan
+                  </Button>
+                ) : null}
+              </div>
+
+              {hostedAppUsage.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  No hosted app database activity recorded in the last 24 hours.
+                </p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>App</TableHead>
+                      <TableHead>Database size</TableHead>
+                      <TableHead>Writes (24h)</TableHead>
+                      <TableHead>Reads (24h)</TableHead>
+                      <TableHead>Status</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {hostedAppUsage.map((row) => {
+                      const health = evaluateAppQuotaHealth(row, orgQuotaTier);
+                      const shortName = extractShortScriptName(row.dispatchScriptName);
+                      return (
+                        <TableRow key={row.dispatchScriptName}>
+                          <TableCell className="font-medium text-xs">
+                            {shortName}
+                          </TableCell>
+                          <TableCell className="min-w-[160px]">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-xs font-mono">
+                                <span>{formatBytesShort(row.maxDbSizeBytes)}</span>
+                                {health.dbCapBytes > 0 ? (
+                                  <span className="text-muted-foreground">
+                                    / {formatBytesShort(health.dbCapBytes)} ({Math.min(health.dbPercent, 100)}%)
+                                  </span>
+                                ) : null}
+                              </div>
+                              {health.dbCapBytes > 0 ? (
+                                <Progress
+                                  value={Math.min(100, health.dbPercent)}
+                                  className="h-1.5"
+                                />
+                              ) : null}
+                            </div>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {formatCountShort(row.rowsWritten)}
+                            {health.rowsWrittenCap > 0
+                              ? ` / ${formatCountShort(health.rowsWrittenCap)}`
+                              : ""}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {formatCountShort(row.rowsRead)}
+                          </TableCell>
+                          <TableCell>
+                            {health.status === "limit_hit" ? (
+                              <Badge variant="destructive" className="gap-1 text-[11px]">
+                                <AlertTriangle className="size-3" />
+                                Limit hit ({Math.round(row.quotaTrips)}×)
+                              </Badge>
+                            ) : health.status === "near_limit" ? (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px]"
+                              >
+                                Near limit
+                              </Badge>
+                            ) : (
+                              <Badge variant="secondary" className="text-[11px]">
+                                Healthy
+                              </Badge>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              )}
+            </section>
+          </>
+        );
+      })() : null}
 
       {!selfhostRuntime && !isEnterprise && isOrgAdmin ? (
         <>

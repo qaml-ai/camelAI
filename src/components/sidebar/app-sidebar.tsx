@@ -3,12 +3,16 @@
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import { useCallback, useEffect, useState } from "react"
-import { Cable, CircleHelp, Clock, LayoutGrid, MessagesSquare, Plus, Sparkles } from "lucide-react"
+import { AlertTriangle, Cable, CircleHelp, Clock, LayoutGrid, MessagesSquare, Plus, Sparkles } from "lucide-react"
 import { Link, useFetcher, useLocation, useNavigate, useRevalidator, useRouteLoaderData } from "react-router"
-import type { ChatGroupThreadSummary, ChatGroupView } from "@/types"
+import type { BillingPlan, ChatGroupThreadSummary, ChatGroupView } from "@/types"
+import type { OrgAppQuotaAlertSummary } from "../../../workers/main/src/app-quota-alert-types"
 
 import { OpenAiSignInDialog } from "@/components/billing/openai-sign-in-dialog"
-import { PlanUpgradeDialog } from "@/components/billing/plan-upgrade-dialog"
+import {
+  PlanUpgradeDialog,
+  type PlanUpgradeDialogReason,
+} from "@/components/billing/plan-upgrade-dialog"
 import {
   TopUpDialog,
   type TopUpDialogPack,
@@ -61,6 +65,8 @@ type AppSidebarProps = React.ComponentProps<typeof Sidebar> & {
   billingAccessMode?: BillingAccessMode | null
   isOrgAdmin?: boolean
   orgId?: string | null
+  currentBillingPlan?: BillingPlan | null
+  appQuotaAlert?: OrgAppQuotaAlertSummary | null
 }
 
 interface CreditPacksResourceData {
@@ -119,10 +125,14 @@ export function AppSidebar({
   billingAccessMode = null,
   isOrgAdmin = false,
   orgId = null,
+  currentBillingPlan = null,
+  appQuotaAlert = null,
   ...props
 }: AppSidebarProps) {
   const [helpOpen, setHelpOpen] = useState(false)
   const [planUpgradeOpen, setPlanUpgradeOpen] = useState(false)
+  const [planUpgradeReason, setPlanUpgradeReason] =
+    useState<PlanUpgradeDialogReason>("default")
   const [topUpOpen, setTopUpOpen] = useState(false)
   const [byokDialogOpen, setByokDialogOpen] = useState(false)
   const [openAiSignInOpen, setOpenAiSignInOpen] = useState(false)
@@ -175,11 +185,15 @@ export function AppSidebar({
     setProviderError(null)
   }, [setSidebarBillingDialogOpen])
 
-  const openPlanUpgrade = useCallback(() => {
-    closeBillingDialogs()
-    setPlanUpgradeOpen(true)
-    setSidebarBillingDialogOpen(true)
-  }, [closeBillingDialogs, setSidebarBillingDialogOpen])
+  const openPlanUpgrade = useCallback(
+    (reason: PlanUpgradeDialogReason = "default") => {
+      closeBillingDialogs()
+      setPlanUpgradeReason(reason)
+      setPlanUpgradeOpen(true)
+      setSidebarBillingDialogOpen(true)
+    },
+    [closeBillingDialogs, setSidebarBillingDialogOpen],
+  )
 
   useEffect(() => {
     if (!isOrgAdmin) {
@@ -379,9 +393,20 @@ export function AppSidebar({
             </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip="Apps" isActive={isApps}>
-                <Link to="/apps">
+                <Link to="/apps" className="relative">
                   <LayoutGrid />
-                  <span>Apps</span>
+                  <span className="flex-1">Apps</span>
+                  {(appQuotaAlert?.trippedApps.length ?? 0) > 0 ? (
+                    <span
+                      aria-label="App limit reached"
+                      className="size-2 shrink-0 rounded-full bg-destructive"
+                    />
+                  ) : (appQuotaAlert?.nearLimitApps.length ?? 0) > 0 ? (
+                    <span
+                      aria-label="App approaching limit"
+                      className="size-2 shrink-0 rounded-full bg-amber-500"
+                    />
+                  ) : null}
                 </Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
@@ -450,11 +475,37 @@ export function AppSidebar({
       </SidebarContent>
       <SidebarFooter className="[--safe-area-padding-left:0.5rem] [--safe-area-padding-right:0.5rem] [--safe-area-padding-bottom:0.5rem] pl-safe pr-safe pb-safe">
         <SidebarMenu>
-          {(billingAccessMode === "camel_free" || billingAccessMode === "credits") && isOrgAdmin ? (
+          {((appQuotaAlert?.trippedApps.length ?? 0) > 0 ||
+            (appQuotaAlert?.nearLimitApps.length ?? 0) > 0) &&
+          isOrgAdmin ? (
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                tooltip={
+                  (appQuotaAlert?.trippedApps.length ?? 0) > 0
+                    ? "App limit reached — Upgrade plan"
+                    : "App near limit — Upgrade plan"
+                }
+                onClick={() => openPlanUpgrade("app_limit")}
+                className={
+                  (appQuotaAlert?.trippedApps.length ?? 0) > 0
+                    ? "bg-destructive text-destructive-foreground font-medium shadow-xs hover:bg-destructive/90 hover:text-destructive-foreground active:bg-destructive/90 active:text-destructive-foreground"
+                    : "bg-amber-500 text-zinc-950 font-medium shadow-xs hover:bg-amber-500/90 hover:text-zinc-950 active:bg-amber-500/90 active:text-zinc-950"
+                }
+              >
+                <AlertTriangle />
+                <span className="truncate">
+                  {(appQuotaAlert?.trippedApps.length ?? 0) > 0
+                    ? "App limit hit · Upgrade"
+                    : "Near app limit · Upgrade"}
+                </span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          ) : (billingAccessMode === "camel_free" || billingAccessMode === "credits") &&
+            isOrgAdmin ? (
             <SidebarMenuItem>
               <SidebarMenuButton
                 tooltip="Upgrade plan"
-                onClick={openPlanUpgrade}
+                onClick={() => openPlanUpgrade("default")}
                 className="bg-primary text-primary-foreground font-medium shadow-xs hover:bg-primary/90 hover:text-primary-foreground active:bg-primary/90 active:text-primary-foreground"
               >
                 <Sparkles />
@@ -480,6 +531,8 @@ export function AppSidebar({
         onOpenChange={(open) => {
           if (!open) closeBillingDialogs()
         }}
+        reason={planUpgradeReason}
+        currentPlan={currentBillingPlan}
         onTopUp={openTopUp}
         onAddKey={openByok}
         onOpenAiSignIn={openOpenAiSignIn}

@@ -88,7 +88,8 @@ jobs:
             # "self-host Docker and workerd": compose config + bundled runtime and
             # Pomerium smoke (docker-compose.selfhost*, infra/selfhost, the
             # selfhost-* scripts) and `test:selfhost`, which builds the app and
-            # the dispatcher (build-selfhost-dispatcher.mjs <- workers/dispatcher)
+            # the dispatcher (build-selfhost-dispatcher.mjs <- workers/dispatcher/src;
+            # its wrangler*.jsonc files are the hosted deploys, not used here)
             # and generates the workerd config from the built wrangler.json.
             case "$file" in
               docker-compose.selfhost*|\
@@ -96,7 +97,8 @@ jobs:
               scripts/selfhost-*|\
               scripts/test-selfhost-*|\
               scripts/build-selfhost-*|\
-              workers/dispatcher/*|\
+              workers/dispatcher/src/*|\
+              workers/dispatcher/tsconfig.json|\
               wrangler*.jsonc|\
               package.json|\
               bun.lock|\

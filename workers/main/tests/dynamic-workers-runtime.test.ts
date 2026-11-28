@@ -8,6 +8,7 @@ import {
   extractHasAssetsBinding,
   extractLocalDoBindings,
   isDynamicRuntimeMode,
+  orgBillingToQuotaTier,
   type DynamicWorkerBundleRecord,
 } from "../src/dynamic-worker-registry";
 import {
@@ -39,6 +40,10 @@ import { MIGRATION_IMPORTER_FACET_SOURCE } from "../../dispatcher/src/dynamic/im
 import { buildDynamicAppUsageSql, queryDynamicAppUsage } from "../src/dynamic-usage-analytics";
 import { hydrateMigratedBindings } from "../src/dynamic-migration-bindings";
 import { handleWorkerRequest } from "../../dispatcher/src/index";
+import {
+  createQuotaExceededResponse,
+  prefersHtmlResponse,
+} from "../../dispatcher/src/error-pages";
 
 function makeAsset(path: string, body: string, contentType?: string): DirectDeployAsset {
   const bytes = new TextEncoder().encode(body);
@@ -702,5 +707,74 @@ describe("virtual binding props hydration & zero-drift broker routing", () => {
     expect(capturedCode?.env?.ANALYSIS).toEqual({ kind: "broker-analysis", props: { orgId: "org-1", workspaceId: "ws-1" } });
     expect(capturedCode?.env?.FILES).toEqual({ kind: "local-r2", props: { workspaceId: "ws-1", bucketName: "uploads" } });
     expect(capturedCode?.env?.KV).toEqual({ kind: "local-kv", props: { workspaceId: "ws-1", appId: "app--acme", namespaceId: "cache" } });
+  });
+});
+
+describe("quota tier mapping and 429 upgrade responses", () => {
+  it("maps org billing plan and enterprise billing status to quota tier", () => {
+    expect(orgBillingToQuotaTier("free", "inactive")).toBe("free");
+    expect(orgBillingToQuotaTier("payg", "inactive")).toBe("free");
+    expect(orgBillingToQuotaTier("starter", "active")).toBe("pro");
+    expect(orgBillingToQuotaTier("pro", "active")).toBe("pro");
+    expect(orgBillingToQuotaTier("team", "trialing")).toBe("pro");
+    expect(orgBillingToQuotaTier("payg", "enterprise")).toBe("enterprise");
+    expect(orgBillingToQuotaTier("enterprise", "active")).toBe("enterprise");
+  });
+
+  it("returns JSON with upgrade_url for API clients and branded HTML with upgrade CTA for browsers", async () => {
+    expect(prefersHtmlResponse(new Request("https://app.camelai.app/"))).toBe(false);
+    expect(
+      prefersHtmlResponse(
+        new Request("https://app.camelai.app/api/docs", {
+          headers: { Accept: "application/json, text/html" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      prefersHtmlResponse(
+        new Request("https://app.camelai.app/", {
+          headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+        }),
+      ),
+    ).toBe(true);
+
+    const apiResp = createQuotaExceededResponse({
+      request: new Request("https://app.camelai.app/api/docs"),
+      mainAppUrl: "https://camelai.dev",
+      tier: "free",
+      error: "Quota exceeded (db_size_bytes): observed 450000000 > limit 419430400",
+      reason: "db_size_bytes",
+      limit: 419_430_400,
+      observed: 450_000_000,
+      headerReason: "runtime_trip",
+    });
+    expect(apiResp.status).toBe(429);
+    expect(apiResp.headers.get("Content-Type")).toContain("application/json");
+    expect(apiResp.headers.get("X-CamelAI-Quota-Exceeded")).toBe("runtime_trip");
+    const apiBody = (await apiResp.json()) as Record<string, unknown>;
+    expect(apiBody).toMatchObject({
+      tier: "free",
+      reason: "db_size_bytes",
+      upgrade_url: "https://camelai.dev/settings/organization/billing",
+    });
+
+    const browserResp = createQuotaExceededResponse({
+      request: new Request("https://app.camelai.app/", {
+        headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+      }),
+      mainAppUrl: "https://camelai.dev/",
+      tier: "free",
+      error: "Quota exceeded (db_size_bytes): observed 450000000 > limit 419430400",
+      reason: "db_size_bytes",
+      headerReason: "runtime_trip",
+    });
+    expect(browserResp.status).toBe(429);
+    expect(browserResp.headers.get("Content-Type")).toContain("text/html");
+    expect(browserResp.headers.get("X-CamelAI-Quota-Exceeded")).toBe("runtime_trip");
+    const html = await browserResp.text();
+    expect(html).toContain("App database limit reached");
+    expect(html).toContain("https://camelai.dev/settings/organization/billing");
+    expect(html).toContain("Upgrade plan in camelAI");
+    expect(html).toContain("Quota exceeded (db_size_bytes)");
   });
 });

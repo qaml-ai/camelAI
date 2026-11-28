@@ -548,8 +548,17 @@ export interface AppCreator {
   avatar: Avatar | null;
 }
 
+export interface AppUsageSummary {
+  quotaTier: string;
+  maxDbSizeBytes: number;
+  quotaTrips: number;
+  rowsRead: number;
+  rowsWritten: number;
+}
+
 export interface WorkerScriptWithCreator extends WorkerScript {
   creator?: AppCreator;
+  usage?: AppUsageSummary;
 }
 
 // LLM Provider BYOK types

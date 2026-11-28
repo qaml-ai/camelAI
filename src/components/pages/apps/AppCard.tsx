@@ -12,9 +12,11 @@ import { Input } from '@/components/ui/input';
 import { type AppUrlInput, getPreferredAppUrl } from '@/lib/app-url';
 import { getContrastTextColor } from '@/lib/avatar';
 import {
+  AlertTriangle,
   Check,
   Clock,
   Copy,
+  Database,
   ExternalLink,
   FileCode,
   Globe,
@@ -23,18 +25,22 @@ import {
   Settings,
 } from 'lucide-react';
 
+const FREE_DB_WARN_BYTES = 280 * 1024 * 1024; // 70% of 400 MiB
+
 interface AppCardProps {
   app: WorkerScriptWithCreator;
   creator?: AppCreator;
   workspace?: WorkspaceWithAccess | null;
   showWorkspaceBadge?: boolean;
   isAdmin: boolean;
+  orgQuotaTier?: string;
   hostname?: AppUrlInput;
   orgSlug: string;
   orgCustomDomain?: string | null;
   now?: number;
   onOpenSettings: (app: WorkerScriptWithCreator) => void;
   onStartChat: (app: WorkerScriptWithCreator) => void;
+  onUpgrade?: () => void;
 }
 
 function getCreatorLabel(creator: AppCreator | undefined, createdBy: string): string {
@@ -78,12 +84,14 @@ export function AppCard({
   workspace,
   showWorkspaceBadge,
   isAdmin,
+  orgQuotaTier,
   hostname,
   orgSlug,
   orgCustomDomain,
   now,
   onOpenSettings,
   onStartChat,
+  onUpgrade,
 }: AppCardProps) {
   const [copied, setCopied] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
@@ -304,6 +312,45 @@ export function AppCard({
             </Tooltip>
           )}
         </div>
+
+        {/* Quota / DB storage warning pill */}
+        {(app.usage?.quotaTrips ?? 0) > 0 ? (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs">
+            <span className="flex items-center gap-1.5 font-medium text-destructive min-w-0 truncate">
+              <AlertTriangle className="size-3.5 shrink-0" />
+              <span className="truncate">Limit reached (24h)</span>
+            </span>
+            {isAdmin && onUpgrade ? (
+              <button
+                type="button"
+                onClick={onUpgrade}
+                className="shrink-0 font-semibold text-destructive underline underline-offset-2 hover:opacity-80 cursor-pointer"
+              >
+                Upgrade
+              </button>
+            ) : null}
+          </div>
+        ) : app.usage &&
+          app.usage.maxDbSizeBytes >= FREE_DB_WARN_BYTES &&
+          (app.usage.quotaTier === 'free' || orgQuotaTier === 'free') ? (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs">
+            <span className="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300 min-w-0 truncate">
+              <Database className="size-3.5 shrink-0" />
+              <span className="truncate">
+                DB {Math.round(app.usage.maxDbSizeBytes / (1024 * 1024))} / 400 MB
+              </span>
+            </span>
+            {isAdmin && onUpgrade ? (
+              <button
+                type="button"
+                onClick={onUpgrade}
+                className="shrink-0 font-semibold text-amber-700 dark:text-amber-300 underline underline-offset-2 hover:opacity-80 cursor-pointer"
+              >
+                Upgrade
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* URL line: Input field with Copy/Open buttons */}
         <div className="relative">

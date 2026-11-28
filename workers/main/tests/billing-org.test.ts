@@ -1054,4 +1054,109 @@ describe("OrgDO billing grant idempotency", () => {
     });
     expect(result?.org.billing_credit_grant_total_cents).toBe(4000);
   });
+
+  it("syncs deployed dynamic app quota_tier in APP_KV on billing plan changes while preserving exempt apps", async () => {
+    const { userId: ownerId } = await createUser(
+      testEnv,
+      testEmail(),
+      "password",
+      "Owner",
+    );
+    const { org } = await createOrg(testEnv, "Quota Sync Org", ownerId, {
+      billingPlan: "payg",
+    });
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+
+    await orgStub.registerWorkerScript("dynamic-app", "ws-quota-sync", ownerId, false);
+    await orgStub.registerWorkerScript("exempt-app", "ws-quota-sync", ownerId, false);
+
+    const dynamicKey = `script:dynamic-app--${org.slug}`;
+    const exemptKey = `script:exempt-app--${org.slug}`;
+    await testEnv.APP_KV.put(
+      dynamicKey,
+      JSON.stringify({
+        org_id: org.id,
+        org_slug: org.slug,
+        is_public: false,
+        runtime_mode: "dynamic",
+        bundle_r2_key: "dynamic-bundles/dynamic-app/sha1.json",
+        bundle_sha: "sha1",
+        quota_tier: "free",
+      }),
+    );
+    await testEnv.APP_KV.put(
+      exemptKey,
+      JSON.stringify({
+        org_id: org.id,
+        org_slug: org.slug,
+        is_public: false,
+        runtime_mode: "dynamic",
+        bundle_r2_key: "dynamic-bundles/exempt-app/sha2.json",
+        bundle_sha: "sha2",
+        quota_tier: "exempt",
+      }),
+    );
+
+    // Upgrade via updateBillingState -> Starter/Pro maps to "pro"
+    await orgStub.updateBillingState({
+      billing_plan: "starter",
+      billing_status: "active",
+    });
+
+    const dynamicAfterUpgrade = JSON.parse(
+      (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
+    );
+    const exemptAfterUpgrade = JSON.parse(
+      (await testEnv.APP_KV.get(exemptKey)) ?? "{}",
+    );
+    expect(dynamicAfterUpgrade).toMatchObject({
+      runtime_mode: "dynamic",
+      bundle_r2_key: "dynamic-bundles/dynamic-app/sha1.json",
+      quota_tier: "pro",
+    });
+    expect(exemptAfterUpgrade.quota_tier).toBe("exempt");
+
+    // Visibility toggle must preserve dynamic fields and quota_tier in APP_KV
+    await orgStub.setWorkerScriptPublic("dynamic-app", true, ownerId);
+    const dynamicAfterPublic = JSON.parse(
+      (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
+    );
+    expect(dynamicAfterPublic).toMatchObject({
+      is_public: true,
+      runtime_mode: "dynamic",
+      bundle_r2_key: "dynamic-bundles/dynamic-app/sha1.json",
+      quota_tier: "pro",
+    });
+
+    // Downgrade via syncSubscriptionBillingState (Stripe webhook path) -> "free"
+    const syncResult = await orgStub.syncSubscriptionBillingState(
+      {
+        billing_plan: "payg",
+        billing_status: "canceled",
+      },
+      0,
+    );
+    expect(syncResult?.capacityInvariantError).toBeNull();
+
+    // syncSubscriptionBillingState runs KV sync via ctx.waitUntil; poll briefly.
+    let dynamicAfterCancel: Record<string, unknown> = {};
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      dynamicAfterCancel = JSON.parse(
+        (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
+      );
+      if (dynamicAfterCancel.quota_tier === "free") break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(dynamicAfterCancel).toMatchObject({
+      is_public: true,
+      runtime_mode: "dynamic",
+      bundle_r2_key: "dynamic-bundles/dynamic-app/sha1.json",
+      quota_tier: "free",
+    });
+    const exemptAfterCancel = JSON.parse(
+      (await testEnv.APP_KV.get(exemptKey)) ?? "{}",
+    );
+    expect(exemptAfterCancel.quota_tier).toBe("exempt");
+  });
 });

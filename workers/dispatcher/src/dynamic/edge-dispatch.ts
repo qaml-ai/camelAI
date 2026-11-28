@@ -9,6 +9,7 @@
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import type { WorkerAccessInfo } from '../access-control';
+import { createQuotaExceededResponse } from '../error-pages';
 import {
   isDynamicLogsTailEnabled,
   loadDynamicBundleRecord,
@@ -26,6 +27,7 @@ export interface EdgeDispatchEnv {
   USER_APP_LOADER?: WorkerLoader;
   APP_USAGE_AE?: AnalyticsEngineDataset;
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
+  MAIN_APP_URL?: string;
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET?: string;
   DISPATCHER?: {
@@ -247,6 +249,19 @@ export async function dispatchDynamicWorkerEdge(input: {
     // Workerd preserves the message of an uncaught supervisor RPC error.
     if (error instanceof Error && error.message === MIGRATION_PENDING_MESSAGE) {
       return migrationPendingResponse();
+    }
+    if (
+      error instanceof Error &&
+      (error.message.includes('Quota exceeded') ||
+        error.message.includes('Durable Object quota exceeded'))
+    ) {
+      return createQuotaExceededResponse({
+        request,
+        mainAppUrl: env.MAIN_APP_URL,
+        tier: quotaTier,
+        error: error.message,
+        headerReason: 'runtime_trip',
+      });
     }
     throw error;
   }

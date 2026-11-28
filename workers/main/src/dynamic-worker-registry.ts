@@ -15,6 +15,14 @@ export function billingPlanToQuotaTier(billingPlan: string | null | undefined): 
   return "free";
 }
 
+export function orgBillingToQuotaTier(
+  billingPlan: string | null | undefined,
+  billingStatus?: string | null,
+): AppQuotaTier {
+  if (billingStatus?.trim().toLowerCase() === "enterprise") return "enterprise";
+  return billingPlanToQuotaTier(billingPlan);
+}
+
 export const DYNAMIC_BUNDLE_OBJECT_PREFIX = "dynamic-bundles";
 export const DYNAMIC_DO_ALIAS_PREFIX = "do_alias:";
 

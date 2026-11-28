@@ -17,7 +17,67 @@ import { loadUserProfileSummaries } from '@/lib/user-profiles.server';
 import AppsClient from '@/components/pages/apps/apps-client';
 import { AppsLoadingSkeleton } from '@/components/pages/apps/apps-loading';
 import { NoWorkspacesError } from '@/components/no-workspaces-error';
-import type { WorkerScriptWithCreator } from '@/types';
+import type { AppUsageSummary, WorkerScriptWithCreator } from '@/types';
+import {
+  queryDynamicAppUsage,
+  type DynamicAppUsageSummary,
+} from '../../workers/main/src/dynamic-usage-analytics';
+import { orgBillingToQuotaTier } from '../../workers/main/src/dynamic-worker-registry';
+
+function resolveAppUsageDataset(env: CloudflareEnv): string | null {
+  const ns = env.CF_DISPATCH_NAMESPACE?.trim().toLowerCase();
+  if (ns === 'chiridion-platform') return 'chiridion_app_usage_prod';
+  if (ns === 'chiridion-platform-staging') return 'chiridion_app_usage_staging';
+  if (ns === 'chiridion-platform-evals') return 'chiridion_app_usage_evals';
+  return null;
+}
+
+async function loadOrgAppUsageMap(
+  env: CloudflareEnv,
+  orgId: string,
+): Promise<Map<string, AppUsageSummary>> {
+  const dataset = resolveAppUsageDataset(env);
+  if (!dataset || !env.CF_ACCOUNT_ID || !env.CF_API_TOKEN) {
+    return new Map();
+  }
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const rows = await Promise.race<DynamicAppUsageSummary[]>([
+      queryDynamicAppUsage(
+        {
+          accountId: env.CF_ACCOUNT_ID,
+          apiToken: env.CF_API_TOKEN,
+          dataset,
+        },
+        {
+          orgId,
+          windowHours: 24,
+          limit: 200,
+        },
+      ),
+      new Promise<DynamicAppUsageSummary[]>((resolve) => {
+        timeoutId = setTimeout(() => resolve([]), 2500);
+      }),
+    ]);
+    const usageMap = new Map<string, AppUsageSummary>();
+    for (const row of rows) {
+      if (!row.dispatchScriptName) continue;
+      usageMap.set(row.dispatchScriptName, {
+        quotaTier: row.quotaTier,
+        maxDbSizeBytes: row.maxDbSizeBytes,
+        quotaTrips: row.quotaTrips,
+        rowsRead: row.rowsRead,
+        rowsWritten: row.rowsWritten,
+      });
+    }
+    return usageMap;
+  } catch (error) {
+    console.warn('[apps] Failed to load app usage telemetry:', error);
+    return new Map();
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
 
 function getAuthEnv(env: CloudflareEnv): AuthEnv {
   return {
@@ -161,14 +221,19 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           ? refreshedScripts
           : refreshedScripts.filter((script) => script.workspace_id === workspaceId);
 
-        const creatorMap = await loadUserProfileSummaries(
-          authEnv,
-          filteredScripts.map((s) => s.created_by),
-          { request, preloadedUsers: [authContext.user] },
-        );
+        const [creatorMap, usageMap] = await Promise.all([
+          loadUserProfileSummaries(
+            authEnv,
+            filteredScripts.map((s) => s.created_by),
+            { request, preloadedUsers: [authContext.user] },
+          ),
+          loadOrgAppUsageMap(env, authContext.currentOrg.id),
+        ]);
 
         return filteredScripts.map((script) => {
           const creator = creatorMap.get(script.created_by);
+          const dispatchScriptName = `${script.script_name}--${authContext.currentOrg.slug}`;
+          const usage = usageMap.get(dispatchScriptName);
           return {
             script_name: script.script_name,
             workspace_id: script.workspace_id,
@@ -196,6 +261,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
                   avatar: creator.avatar,
                 }
               : undefined,
+            usage,
           };
         });
       })().catch((error) => {
@@ -204,10 +270,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       })
     : Promise.resolve([]);
 
+  const orgQuotaTier = orgBillingToQuotaTier(
+    authContext.currentOrg.billing_plan,
+    authContext.currentOrg.billing_status,
+  );
+
   return {
     apps: appsPromise,
     orgId: authContext.currentOrg.id,
     orgSlug: authContext.currentOrg.slug,
+    orgQuotaTier,
     hostname,
     renderedAt,
     hasWorkspace: Boolean(workspaceId),
@@ -219,6 +291,7 @@ export default function AppsPage() {
   const {
     apps,
     orgSlug,
+    orgQuotaTier,
     hostname,
     renderedAt,
     hasWorkspace,
@@ -236,6 +309,7 @@ export default function AppsPage() {
           <AppsClient
             initialApps={resolvedApps}
             orgSlug={orgSlug}
+            orgQuotaTier={orgQuotaTier}
             hostname={hostname}
             initialNow={renderedAt}
             orgCustomDomain={orgCustomDomain}

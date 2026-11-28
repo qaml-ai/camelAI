@@ -5,7 +5,7 @@
 import { type Env } from '../types.js';
 import type { DeploySideEffectsInfo } from '../cf-api-proxy.js';
 import {
-  billingPlanToQuotaTier,
+  orgBillingToQuotaTier,
   type AppQuotaTier,
   type DynamicWorkerRegistryFields,
 } from '../dynamic-worker-registry.js';
@@ -43,8 +43,8 @@ export async function handleDeploySideEffects(env: Env, info: DeploySideEffectsI
   let orgQuotaTier: AppQuotaTier | undefined;
   try {
     const org = await orgStub.getInfo();
-    if (org?.billing_plan) {
-      orgQuotaTier = billingPlanToQuotaTier(org.billing_plan);
+    if (org?.billing_plan || org?.billing_status) {
+      orgQuotaTier = orgBillingToQuotaTier(org.billing_plan, org.billing_status);
     }
   } catch {}
 
@@ -162,7 +162,11 @@ export async function refreshAppRegistryAfterDeploy(
       }
     : {};
   const mergedDynamicFields: DynamicWorkerRegistryFields = dynamicBundle
-    ? { ...existingDynamicFields, ...dynamicBundle }
+    ? {
+        ...existingDynamicFields,
+        ...dynamicBundle,
+        ...(existingDynamicFields.quota_tier === 'exempt' ? { quota_tier: 'exempt' as const } : {}),
+      }
     : existingDynamicFields;
 
   // Store in KV with namespaced key: script:{script-name}--{org-slug}

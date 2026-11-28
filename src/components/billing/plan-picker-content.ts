@@ -45,6 +45,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
       "5× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "30 deployed apps",
+      "2 GB app database & 10× app usage limits",
       "10 custom domains",
       "1 automated task hourly",
       "50 GB storage",
@@ -86,6 +87,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     ctaKind: "contact",
     features: [
       "Priority over free traffic on camelCode",
+      "8 GB app database & 100× app usage limits",
       "SSO / SAML",
       "Bring your own cloud (BYOCloud)",
       "Multiple workspaces",

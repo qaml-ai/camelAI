@@ -93,6 +93,10 @@ import { normalizeOrgBillingFields } from "./billing-state";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { SCRIPT_PREFIX } from "../types";
 import {
+  orgBillingToQuotaTier,
+  type AppQuotaTier,
+} from "../dynamic-worker-registry";
+import {
   buildChatErrorEventPayload,
   mergeModelHistory,
   parseModelHistory,
@@ -3993,12 +3997,52 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
+  private async syncDeployedAppsQuotaTier(org: Organization): Promise<void> {
+    if (!org.slug || !this.env.APP_KV) return;
+    const nextTier = orgBillingToQuotaTier(org.billing_plan, org.billing_status);
+    const rows = this.sql
+      .exec("SELECT script_name FROM worker_scripts")
+      .toArray();
+    for (const row of rows) {
+      const scriptName = typeof row.script_name === "string" ? row.script_name : "";
+      if (!scriptName) continue;
+      const kvKey = `${SCRIPT_PREFIX}${scriptName}--${org.slug}`;
+      try {
+        const raw = await this.env.APP_KV.get(kvKey);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        if (parsed.quota_tier === "exempt") continue;
+        const isDynamicOrTiered =
+          parsed.runtime_mode === "dynamic" ||
+          parsed.runtime_mode === "dynamic_migrating" ||
+          typeof parsed.quota_tier === "string";
+        if (!isDynamicOrTiered || parsed.quota_tier === nextTier) continue;
+        await this.env.APP_KV.put(
+          kvKey,
+          JSON.stringify({
+            ...parsed,
+            quota_tier: nextTier,
+          }),
+        );
+      } catch (err) {
+        console.error("[OrgDO] Failed to sync app quota_tier", {
+          orgId: org.id,
+          kvKey,
+          nextTier,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
   async updateBillingState(
     updates: OrgBillingStateUpdate,
   ): Promise<Organization | null> {
     const info = await this.getInfo();
     if (!info) return null;
 
+    const prevTier = orgBillingToQuotaTier(info.billing_plan, info.billing_status);
     const nextInfo: Organization = {
       ...info,
       ...updates,
@@ -4006,6 +4050,10 @@ export class OrgDO extends DurableObject<DOEnv> {
     normalizeOrgBillingFields(nextInfo);
 
     await this.setInfo(nextInfo);
+    const nextTier = orgBillingToQuotaTier(nextInfo.billing_plan, nextInfo.billing_status);
+    if (prevTier !== nextTier) {
+      await this.syncDeployedAppsQuotaTier(nextInfo);
+    }
     return nextInfo;
   }
 
@@ -4017,10 +4065,15 @@ export class OrgDO extends DurableObject<DOEnv> {
       0,
       Math.floor(trialCreditGrantCents),
     );
+    let prevTier: AppQuotaTier | null = null;
 
     const result = this.ctx.storage.transactionSync(() => {
       const existingOrg = this.getInfoSync();
       if (!existingOrg) return null;
+      prevTier = orgBillingToQuotaTier(
+        existingOrg.billing_plan,
+        existingOrg.billing_status,
+      );
 
       const nextInfo: Organization = {
         ...existingOrg,
@@ -4080,6 +4133,15 @@ export class OrgDO extends DurableObject<DOEnv> {
         capacityInvariantError: null,
       };
     });
+
+    if (
+      result &&
+      !result.capacityInvariantError &&
+      prevTier !== null &&
+      orgBillingToQuotaTier(result.org.billing_plan, result.org.billing_status) !== prevTier
+    ) {
+      this.ctx.waitUntil(this.syncDeployedAppsQuotaTier(result.org));
+    }
 
     return result;
   }
@@ -6468,8 +6530,23 @@ export class OrgDO extends DurableObject<DOEnv> {
     const visibilityIndexKey = info?.slug
       ? `${SCRIPT_PREFIX}${scriptName}--${info.slug}`
       : null;
+    let existingKvRecord: Record<string, unknown> = {};
+    if (visibilityIndexKey) {
+      const existingRaw = await this.env.APP_KV.get(visibilityIndexKey);
+      if (existingRaw) {
+        try {
+          const parsed = JSON.parse(existingRaw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            existingKvRecord = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Overwrite malformed KV entry with fresh metadata.
+        }
+      }
+    }
     const visibilityIndexValue = info
       ? JSON.stringify({
+          ...existingKvRecord,
           org_id: info.id,
           org_slug: info.slug,
           is_public: isPublic,

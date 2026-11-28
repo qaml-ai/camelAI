@@ -141,7 +141,7 @@ export function AppSidebar({
   const { pathname } = location
   const navigate = useNavigate()
   const revalidator = useRevalidator()
-  const { setSidebarBillingDialogOpen } = useBillingDialogPresence()
+  const { setSidebarBillingDialogOpen, registerOpenPlanUpgrade } = useBillingDialogPresence()
   const { currentWorkspace } = useAuthData()
   const { groups, activeGroupId, isLoading } = useChatGroups()
   const appLoaderData = useRouteLoaderData("routes/_app") as
@@ -180,6 +180,15 @@ export function AppSidebar({
     setPlanUpgradeOpen(true)
     setSidebarBillingDialogOpen(true)
   }, [closeBillingDialogs, setSidebarBillingDialogOpen])
+
+  useEffect(() => {
+    if (!isOrgAdmin) {
+      registerOpenPlanUpgrade(null)
+      return
+    }
+    registerOpenPlanUpgrade(openPlanUpgrade)
+    return () => registerOpenPlanUpgrade(null)
+  }, [isOrgAdmin, openPlanUpgrade, registerOpenPlanUpgrade])
 
   const openTopUp = useCallback(() => {
     closeBillingDialogs()
@@ -441,11 +450,15 @@ export function AppSidebar({
       </SidebarContent>
       <SidebarFooter className="[--safe-area-padding-left:0.5rem] [--safe-area-padding-right:0.5rem] [--safe-area-padding-bottom:0.5rem] pl-safe pr-safe pb-safe">
         <SidebarMenu>
-          {billingAccessMode === "camel_free" && isOrgAdmin ? (
+          {(billingAccessMode === "camel_free" || billingAccessMode === "credits") && isOrgAdmin ? (
             <SidebarMenuItem>
-              <SidebarMenuButton tooltip="Upgrade" onClick={openPlanUpgrade}>
+              <SidebarMenuButton
+                tooltip="Upgrade plan"
+                onClick={openPlanUpgrade}
+                className="bg-primary text-primary-foreground font-medium shadow-xs hover:bg-primary/90 hover:text-primary-foreground active:bg-primary/90 active:text-primary-foreground"
+              >
                 <Sparkles />
-                <span>Upgrade</span>
+                <span>Upgrade plan</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           ) : null}

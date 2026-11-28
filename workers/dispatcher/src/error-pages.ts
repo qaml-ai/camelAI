@@ -11,6 +11,11 @@
 // Types
 // ---------------------------------------------------------------------------
 
+interface ErrorPageAction {
+  label: string;
+  href: string;
+}
+
 interface ErrorPageOptions {
   statusCode: number;
   /** Short uppercase label, e.g. "FORBIDDEN" */
@@ -23,6 +28,12 @@ interface ErrorPageOptions {
   homeUrl: string;
   /** SVG icon markup (24×24 viewBox expected) */
   icon: string;
+  /** Optional technical detail shown below the description */
+  detail?: string;
+  /** Optional custom primary action button (defaults to "Go home") */
+  primaryAction?: ErrorPageAction;
+  /** Optional custom secondary action button (defaults to "Sign in") */
+  secondaryAction?: ErrorPageAction;
 }
 
 // ---------------------------------------------------------------------------
@@ -110,6 +121,116 @@ export function suspendedAppPage(homeUrl: string): ErrorPageOptions {
   };
 }
 
+export function quotaExceededPage(
+  homeUrl: string,
+  opts: {
+    tier: string;
+    reason?: string;
+    errorMessage?: string;
+  },
+): ErrorPageOptions {
+  const normalizedHome = homeUrl.replace(/\/+$/, '');
+  const upgradeUrl = `${normalizedHome}/settings/organization/billing`;
+  const appsUrl = `${normalizedHome}/apps`;
+  const combinedReason = `${opts.reason ?? ''} ${opts.errorMessage ?? ''}`.toLowerCase();
+  const isDbSize = combinedReason.includes('db_size_bytes');
+  const isFree = opts.tier === 'free';
+
+  const description = isDbSize
+    ? isFree
+      ? "This app's database reached the 400 MB Free plan limit. Upgrade to Starter or Pro for 2 GB database storage and 10\u00d7 higher daily usage limits \u2014 your app will recover automatically with no data loss."
+      : "This app's database reached its current plan storage limit. Upgrade your plan in camelAI for higher database storage limits \u2014 your app will recover automatically with no data loss."
+    : isFree
+      ? 'This app reached its daily database usage limit on the Free plan. Upgrade to Starter or Pro for 10\u00d7 higher daily limits and 2 GB database storage \u2014 your app will recover automatically.'
+      : 'This app reached its daily database usage limit on the current plan. Upgrade your plan in camelAI for higher limits, or wait for the daily counter to reset at midnight UTC.';
+
+  return {
+    statusCode: 429,
+    statusLabel: 'APP LIMIT REACHED',
+    title: isDbSize ? 'App database limit reached' : 'App usage limit reached',
+    description,
+    homeUrl: normalizedHome,
+    icon: ICON_ALERT_TRIANGLE,
+    detail: opts.errorMessage || (opts.reason ? `Quota exceeded (${opts.reason})` : undefined),
+    primaryAction: {
+      label: 'Upgrade plan in camelAI',
+      href: upgradeUrl,
+    },
+    secondaryAction: {
+      label: 'View apps',
+      href: appsUrl,
+    },
+  };
+}
+
+export function prefersHtmlResponse(request: Request): boolean {
+  const accept = request.headers.get('accept')?.toLowerCase() ?? '';
+  if (!accept) return false;
+  const htmlIdx = accept.indexOf('text/html');
+  if (htmlIdx === -1) return false;
+  const jsonIdx = accept.indexOf('application/json');
+  if (jsonIdx !== -1 && jsonIdx < htmlIdx) return false;
+  return true;
+}
+
+export function createQuotaExceededResponse(input: {
+  request: Request;
+  mainAppUrl?: string;
+  tier: string;
+  error: string;
+  reason?: string;
+  limit?: number;
+  observed?: number;
+  headerReason: string;
+  retryAfterSeconds?: number;
+}): Response {
+  const homeUrl = (input.mainAppUrl?.trim() || 'https://camelai.dev').replace(/\/+$/, '');
+  const upgradeUrl = `${homeUrl}/settings/organization/billing`;
+  const headers: Record<string, string> = {
+    'X-CamelAI-Quota-Exceeded': input.headerReason,
+  };
+  if (input.retryAfterSeconds !== undefined) {
+    headers['Retry-After'] = String(input.retryAfterSeconds);
+  }
+
+  if (prefersHtmlResponse(input.request)) {
+    return new Response(
+      renderErrorPage(
+        quotaExceededPage(homeUrl, {
+          tier: input.tier,
+          reason: input.reason,
+          errorMessage: input.error,
+        }),
+      ),
+      {
+        status: 429,
+        headers: {
+          ...headers,
+          'Content-Type': 'text/html; charset=utf-8',
+        },
+      },
+    );
+  }
+
+  return new Response(
+    JSON.stringify({
+      error: input.error,
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.observed !== undefined ? { observed: input.observed } : {}),
+      tier: input.tier,
+      upgrade_url: upgradeUrl,
+    }),
+    {
+      status: 429,
+      headers: {
+        ...headers,
+        'Content-Type': 'application/json',
+      },
+    },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Response helpers
 // ---------------------------------------------------------------------------
@@ -126,8 +247,9 @@ export function errorResponse(options: ErrorPageOptions): Response {
 // ---------------------------------------------------------------------------
 
 function renderErrorPage(opts: ErrorPageOptions): string {
-  const { statusCode, statusLabel, title, description, homeUrl, icon } = opts;
-  const signInUrl = `${homeUrl}/login`;
+  const { statusCode, statusLabel, title, description, homeUrl, icon, detail, primaryAction, secondaryAction } = opts;
+  const primary = primaryAction ?? { label: 'Go home', href: `${homeUrl}/` };
+  const secondary = secondaryAction ?? { label: 'Sign in', href: `${homeUrl}/login` };
 
   // Escape HTML entities in dynamic strings
   const esc = (s: string) =>
@@ -200,6 +322,13 @@ body{
   color:#a1a1aa;max-width:28rem;
   margin-bottom:2.5rem;
 }
+.detail{
+  font-family:'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:0.75rem;line-height:1.5;
+  color:#71717a;
+  margin-top:-1.5rem;margin-bottom:2rem;
+  word-break:break-word;
+}
 
 /* Buttons */
 .actions{display:flex;gap:0.75rem;flex-wrap:wrap}
@@ -255,9 +384,10 @@ body{
       <div class="status-label">${esc(statusLabel)}</div>
       <h1 class="title">${esc(title)}</h1>
       <p class="desc">${esc(description)}</p>
+      ${detail ? `<p class="detail">${esc(detail)}</p>` : ''}
       <div class="actions">
-        <a href="${esc(homeUrl)}/" class="btn btn-primary">Go home</a>
-        <a href="${esc(signInUrl)}" class="btn btn-ghost">Sign in</a>
+        <a href="${esc(primary.href)}" class="btn btn-primary">${esc(primary.label)}</a>
+        <a href="${esc(secondary.href)}" class="btn btn-ghost">${esc(secondary.label)}</a>
       </div>
     </div>
     <div class="code-col">

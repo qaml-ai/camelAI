@@ -1,9 +1,17 @@
 'use client';
 
 import { useCallback, useMemo, useState } from 'react';
-import { useNavigation, useSearchParams, useRevalidator, useSubmit } from 'react-router';
+import {
+  Link,
+  useNavigate,
+  useNavigation,
+  useSearchParams,
+  useRevalidator,
+  useSubmit,
+} from 'react-router';
 import { toast } from 'sonner';
 import { useAuthData } from '@/hooks/use-auth-data';
+import { useBillingDialogPresence } from '@/hooks/use-billing-dialog-presence';
 import {
   isWorkspaceSwitchSupersededError,
   useSwitchWorkspace,
@@ -18,13 +26,21 @@ import { AppCard } from './AppCard';
 import { AppSettingsDialog } from './AppSettingsDialog';
 import { AppCardSkeleton } from './AppCardSkeleton';
 import { SwitchWorkspaceDialog } from '@/components/history/switch-workspace-dialog';
+import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { LayoutGrid } from 'lucide-react';
+import { AlertTriangle, LayoutGrid, Sparkles } from 'lucide-react';
+
+const FREE_DB_WARN_BYTES = 280 * 1024 * 1024; // 70% of 400 MiB
+
+function formatMb(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
 
 interface AppsClientProps {
   initialApps: WorkerScriptWithCreator[];
   orgSlug: string;
+  orgQuotaTier?: string;
   hostname?: AppUrlInput;
   initialNow: number;
   orgCustomDomain?: string | null;
@@ -33,6 +49,7 @@ interface AppsClientProps {
 export default function AppsClient({
   initialApps,
   orgSlug,
+  orgQuotaTier = 'free',
   hostname,
   initialNow,
   orgCustomDomain,
@@ -43,6 +60,8 @@ export default function AppsClient({
     orgs,
     workspaces,
   } = useAuthData();
+  const { openPlanUpgrade } = useBillingDialogPresence();
+  const navigate = useNavigate();
   const { switchWorkspace } = useSwitchWorkspace();
 
   const submit = useSubmit();
@@ -135,6 +154,28 @@ export default function AppsClient({
   const currentMembership = orgs.find((entry) => entry.org_id === currentOrg?.id);
   const isAdmin = currentMembership?.role === 'owner' || currentMembership?.role === 'admin';
   const currentWorkspaceId = currentWorkspace?.id ?? null;
+  const isFreeQuotaTier = orgQuotaTier === 'free';
+
+  const handleUpgradeClick = useCallback(() => {
+    if (!openPlanUpgrade()) {
+      navigate('/settings/organization/billing');
+    }
+  }, [navigate, openPlanUpgrade]);
+
+  const trippedApps = useMemo(
+    () => apps.filter((app) => (app.usage?.quotaTrips ?? 0) > 0),
+    [apps],
+  );
+  const nearDbCapApps = useMemo(
+    () =>
+      apps.filter(
+        (app) =>
+          (app.usage?.quotaTrips ?? 0) === 0 &&
+          (app.usage?.maxDbSizeBytes ?? 0) >= FREE_DB_WARN_BYTES &&
+          (app.usage?.quotaTier === 'free' || isFreeQuotaTier),
+      ),
+    [apps, isFreeQuotaTier],
+  );
 
   const handleFilterChange = useCallback(
     (value: 'this-workspace' | 'all-workspaces') => {
@@ -199,7 +240,95 @@ export default function AppsClient({
                   Manage your deployed applications and their access settings.
                 </p>
               </div>
+              {isFreeQuotaTier && isAdmin ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="gap-1.5 cursor-pointer"
+                  onClick={handleUpgradeClick}
+                >
+                  <Sparkles className="size-4" />
+                  Upgrade plan
+                </Button>
+              ) : null}
             </div>
+
+            {trippedApps.length > 0 ? (
+              <div
+                role="alert"
+                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                  <div className="min-w-0">
+                    <p className="font-medium text-foreground">
+                      {trippedApps.length === 1
+                        ? `${trippedApps[0].script_name} hit a hosted app limit in the last 24h`
+                        : `${trippedApps.length} apps hit a hosted app limit in the last 24h`}
+                    </p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Upgrade to Starter or Pro for 2 GB app databases and 10× higher daily usage limits — your apps recover automatically with no redeploy required.
+                    </p>
+                  </div>
+                </div>
+                {isAdmin ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    className="shrink-0 gap-1.5 cursor-pointer"
+                    onClick={handleUpgradeClick}
+                  >
+                    <Sparkles className="size-3.5" />
+                    Upgrade plan
+                  </Button>
+                ) : (
+                  <Link
+                    to="/settings/organization/billing"
+                    className="shrink-0 text-xs font-medium text-destructive underline underline-offset-4"
+                  >
+                    View billing
+                  </Link>
+                )}
+              </div>
+            ) : nearDbCapApps.length > 0 ? (
+              <div
+                role="status"
+                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0">
+                    <p className="font-medium text-foreground">
+                      {nearDbCapApps.length === 1
+                        ? `${nearDbCapApps[0].script_name} is using ${formatMb(nearDbCapApps[0].usage?.maxDbSizeBytes ?? 0)} of its 400 MB Free database limit`
+                        : `${nearDbCapApps.length} apps are approaching the 400 MB Free database limit`}
+                    </p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Upgrade to Starter or Pro to expand app databases to 2 GB and increase daily usage limits 10×.
+                    </p>
+                  </div>
+                </div>
+                {isAdmin ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="shrink-0 gap-1.5 cursor-pointer"
+                    onClick={handleUpgradeClick}
+                  >
+                    <Sparkles className="size-3.5" />
+                    Upgrade plan
+                  </Button>
+                ) : (
+                  <Link
+                    to="/settings/organization/billing"
+                    className="shrink-0 text-xs font-medium text-amber-700 underline underline-offset-4 dark:text-amber-300"
+                  >
+                    View billing
+                  </Link>
+                )}
+              </div>
+            ) : null}
 
             <div className="mt-4 flex items-center justify-between">
               <Tabs
@@ -249,12 +378,14 @@ export default function AppsClient({
                           app.workspace_id !== currentWorkspaceId
                       )}
                       isAdmin={isAdmin}
+                      orgQuotaTier={orgQuotaTier}
                       hostname={hostname}
                       orgSlug={orgSlug}
                       orgCustomDomain={orgCustomDomain}
                       now={referenceTime}
                       onOpenSettings={handleOpenSettings}
                       onStartChat={handleStartChat}
+                      onUpgrade={handleUpgradeClick}
                     />
                   ))}
                 </div>

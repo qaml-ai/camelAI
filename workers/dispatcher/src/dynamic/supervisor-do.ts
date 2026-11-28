@@ -22,6 +22,7 @@ import {
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
 import { getWorkerAccessInfo, type WorkerAccessInfo } from '../access-control';
+import { createQuotaExceededResponse } from '../error-pages';
 import {
   isDynamicLogsTailEnabled,
   loadDynamicBundleRecord,
@@ -81,6 +82,7 @@ export interface SupervisorEnv {
   USER_APP_LOADER?: WorkerLoader;
   APP_USAGE_AE?: AnalyticsEngineDataset;
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
+  MAIN_APP_URL?: string;
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET?: string;
   DISPATCHER?: {
@@ -573,22 +575,17 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           quotaTier,
           quotaTripped: true,
         });
-        return new Response(
-          JSON.stringify({
-            error: 'Durable Object quota exceeded',
-            reason: preCheck.reason,
-            limit: preCheck.limit,
-            observed: preCheck.observed,
-          }),
-          {
-            status: 429,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-CamelAI-Quota-Exceeded': preCheck.reason ?? 'quota_exceeded',
-              'Retry-After': '60',
-            },
-          },
-        );
+        return createQuotaExceededResponse({
+          request,
+          mainAppUrl: this.env.MAIN_APP_URL,
+          tier: quotaTier,
+          error: 'Durable Object quota exceeded',
+          reason: preCheck.reason,
+          limit: preCheck.limit,
+          observed: preCheck.observed,
+          headerReason: preCheck.reason ?? 'quota_exceeded',
+          retryAfterSeconds: 60,
+        });
       }
 
       const isWebSocket = request.headers.get('upgrade')?.toLowerCase() === 'websocket';
@@ -643,17 +640,18 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
             isWebSocket ? 'do_ws' : 'do_fetch',
             startedAt,
           );
-          if (error instanceof Error && error.message.includes('Quota exceeded')) {
-            return new Response(
-              JSON.stringify({ error: error.message }),
-              {
-                status: 429,
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-CamelAI-Quota-Exceeded': 'runtime_trip',
-                },
-              },
-            );
+          if (
+            error instanceof Error &&
+            (error.message.includes('Quota exceeded') ||
+              error.message.includes('Durable Object quota exceeded'))
+          ) {
+            return createQuotaExceededResponse({
+              request,
+              mainAppUrl: this.env.MAIN_APP_URL,
+              tier: quotaTier,
+              error: error.message,
+              headerReason: 'runtime_trip',
+            });
           }
           throw error;
         }

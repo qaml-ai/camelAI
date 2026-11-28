@@ -674,10 +674,20 @@ async function stripeRequest<T>(
 
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(`Stripe ${path} returned ${response.status}: ${detail}`);
+    throw new StripeRequestError(path, response.status, detail);
   }
 
   return response.json() as Promise<T>;
+}
+
+export class StripeRequestError extends Error {
+  status: number;
+
+  constructor(path: string, status: number, detail: string) {
+    super(`Stripe ${path} returned ${status}: ${detail}`);
+    this.name = "StripeRequestError";
+    this.status = status;
+  }
 }
 
 async function stripeTestCleanupRequest<T>(
@@ -2495,6 +2505,60 @@ async function enforceTeamSubscriptionCapacityInvariant(args: {
     occupiedSeatCount,
   });
   return repairedSubscription;
+}
+
+export type StripeSubscriptionEventSync = {
+  org: Organization | null;
+  /** The status the webhook payload carried. */
+  eventStatus: string | null;
+  /** The status Stripe reports now; the one applied. */
+  liveStatus: string | null;
+  /** `event`: the live read answered 404 and the payload (terminal) was applied. */
+  source: "live" | "event";
+};
+
+/**
+ * Apply a `customer.subscription.*` webhook event. Stripe does not deliver
+ * events in order, so the payload is a stale snapshot: an `updated{active}`
+ * arriving after `deleted` would re-open a canceled org's access. The
+ * subscription is re-read from Stripe and the live state applied, as
+ * processPaidSubscriptionInvoice already does for invoices. A live 404 (the
+ * customer was deleted) is accepted only for a terminal payload, which
+ * cannot widen access; otherwise it throws so Stripe retries the delivery.
+ */
+export async function syncOrgSubscriptionFromStripeEvent(
+  env: StripeBillingEnv,
+  event: StripeWebhookEvent<StripeSubscription>,
+): Promise<StripeSubscriptionEventSync> {
+  const payload = event.data.object;
+  const subscriptionId = payload?.id?.trim();
+  if (!subscriptionId) {
+    throw new Error(`Stripe ${event.type} event ${event.id} did not include a subscription id.`);
+  }
+  let live: StripeSubscription | null;
+  try {
+    live = await fetchStripeSubscription(env, subscriptionId);
+  } catch (error) {
+    if (
+      error instanceof StripeRequestError &&
+      error.status === 404 &&
+      isTerminalStripeSubscriptionStatus(payload.status)
+    ) {
+      live = null;
+    } else {
+      throw error;
+    }
+  }
+  if (live && live.id !== subscriptionId) {
+    throw new Error(`Stripe subscription ${subscriptionId} read back as ${live.id}.`);
+  }
+  const org = await syncOrgSubscriptionFromStripe(env, live ?? payload);
+  return {
+    org,
+    eventStatus: payload.status ?? null,
+    liveStatus: live?.status ?? null,
+    source: live ? "live" : "event",
+  };
 }
 
 export async function syncOrgSubscriptionFromStripe(

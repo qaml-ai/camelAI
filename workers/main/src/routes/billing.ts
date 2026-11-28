@@ -3,7 +3,7 @@ import { text } from "../helpers/response.js";
 import {
   applyCreditsCheckoutCompleted,
   processPaidSubscriptionInvoice,
-  syncOrgSubscriptionFromStripe,
+  syncOrgSubscriptionFromStripeEvent,
   verifyStripeWebhookSignature,
   type StripeCheckoutSession,
   type StripeSubscription,
@@ -64,12 +64,33 @@ export async function handleStripeWebhook({
         break;
       case "customer.subscription.created":
       case "customer.subscription.updated":
-      case "customer.subscription.deleted":
-        await syncOrgSubscriptionFromStripe(
+      case "customer.subscription.deleted": {
+        // Out-of-order deliveries: the live subscription is applied, not the payload.
+        const result = await syncOrgSubscriptionFromStripeEvent(
           env,
-          event.data.object as StripeSubscription,
+          event as StripeWebhookEvent<StripeSubscription>,
         );
+        const stale = result.liveStatus !== null && result.liveStatus !== result.eventStatus;
+        if (stale) {
+          console.warn("[billing] subscription webhook payload was stale; applied live state", {
+            eventType: event.type,
+            eventId: event.id,
+            eventStatus: result.eventStatus,
+            liveStatus: result.liveStatus,
+          });
+        }
+        recordObservabilityEvent(env, {
+          event: "stripe_subscription_event",
+          component: "billing_webhook",
+          operation: event.type,
+          status: stale ? "stale_payload" : result.source === "event" ? "live_missing" : "applied",
+          orgId: result.org?.id ?? null,
+          requestId: event.id,
+          provider: result.liveStatus ?? result.eventStatus,
+          sampleIndex: (event.data.object as StripeSubscription).id ?? null,
+        });
         break;
+      }
       case "invoice.paid":
       case "invoice.payment_succeeded": {
         const invoiceId = (event.data.object as { id?: string | null }).id?.trim();

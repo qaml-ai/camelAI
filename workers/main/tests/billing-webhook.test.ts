@@ -563,3 +563,116 @@ describe("Stripe paid-invoice webhook routing", () => {
     consoleError.mockRestore();
   });
 });
+
+describe("Stripe subscription webhook ordering", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function subscription(orgId: string, id: string, status: string) {
+    return {
+      id,
+      status,
+      customer: "cus_order_test",
+      metadata: { org_id: orgId, billing_plan: "starter", seat_count: "1" },
+      items: { data: [{ id: "si_order_test", quantity: 1, price: { id: "price_starter_test", unit_amount: 2000, currency: "usd" } }] },
+    };
+  }
+
+  /** Stripe as the webhook sees it: `live` answers GET /subscriptions/:id (a Response for an error). */
+  function stubStripe(live: object | Response) {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/subscriptions/") && (init?.method ?? "GET") === "GET") {
+        return live instanceof Response ? live.clone() : Response.json(live);
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  async function sendSubscriptionEvent(args: { type: string; object: object }) {
+    const payload = JSON.stringify({ id: `evt_${crypto.randomUUID()}`, type: args.type, data: { object: args.object } });
+    const url = new URL("https://camelai.test/api/billing/stripe/webhook");
+    const req = new Request(url, {
+      method: "POST",
+      headers: { "stripe-signature": await stripeSignature(payload, "whsec_current") },
+      body: payload,
+    });
+    return handleStripeWebhook({
+      req,
+      url,
+      env: {
+        ...(env as unknown as Env),
+        STRIPE_MODE: "test",
+        STRIPE_SECRET_KEY: "sk_test_webhook",
+        STRIPE_WEBHOOK_SECRET: "whsec_current",
+        STRIPE_STARTER_PRICE_ID: "price_starter_test",
+      },
+      ctx: {} as ExecutionContext,
+      match: [] as unknown as RegExpMatchArray,
+    });
+  }
+
+  async function activeStarterOrg() {
+    const testEnv = env as unknown as TestEnv;
+    const { userId } = await createUser(testEnv, `billing-order-${crypto.randomUUID()}@example.com`, "password", "Billing Owner");
+    const { org } = await createOrg(testEnv, `Billing Order ${crypto.randomUUID()}`, userId, { billingPlan: "payg" });
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const subscriptionId = `sub_order_${crypto.randomUUID()}`;
+    await orgStub.updateBillingState({
+      billing_status: "active",
+      billing_plan: "starter",
+      billing_seat_count: 1,
+      billing_customer_id: "cus_order_test",
+      billing_subscription_id: subscriptionId,
+      billing_subscription_status: "active",
+    });
+    return { org, orgStub, subscriptionId };
+  }
+
+  it("applies Stripe's live state, so a late updated{active} after deleted does not re-open access", async () => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fetchMock = stubStripe(subscription(org.id, subscriptionId, "canceled"));
+
+    const response = await sendSubscriptionEvent({ type: "customer.subscription.updated", object: subscription(org.id, subscriptionId, "active") });
+
+    expect(response.status).toBe(200);
+    expect(fetchMock.mock.calls.some(([input]) => String(input instanceof Request ? input.url : input).endsWith(`/subscriptions/${subscriptionId}`))).toBe(true);
+    const info = await orgStub.getInfo();
+    expect(info?.billing_status).toBe("inactive");
+    expect(info?.billing_subscription_id).toBeNull();
+    expect(consoleWarn).toHaveBeenCalledWith(
+      "[billing] subscription webhook payload was stale; applied live state",
+      expect.objectContaining({ eventStatus: "active", liveStatus: "canceled" }),
+    );
+    consoleWarn.mockRestore();
+  });
+
+  it("applies a current payload as before when the live read agrees", async () => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    stubStripe(subscription(org.id, subscriptionId, "canceled"));
+
+    const response = await sendSubscriptionEvent({ type: "customer.subscription.deleted", object: subscription(org.id, subscriptionId, "canceled") });
+
+    expect(response.status).toBe(200);
+    const info = await orgStub.getInfo();
+    expect(info?.billing_status).toBe("inactive");
+    expect(info?.billing_plan).toBe("payg");
+  });
+
+  it("accepts a terminal payload when the subscription no longer exists at Stripe, and retries any other", async () => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    stubStripe(new Response(JSON.stringify({ error: { code: "resource_missing" } }), { status: 404 }));
+
+    const stale = await sendSubscriptionEvent({ type: "customer.subscription.updated", object: subscription(org.id, subscriptionId, "active") });
+    expect(stale.status).toBe(500);
+    expect((await orgStub.getInfo())?.billing_status).toBe("active");
+
+    const deleted = await sendSubscriptionEvent({ type: "customer.subscription.deleted", object: subscription(org.id, subscriptionId, "canceled") });
+    expect(deleted.status).toBe(200);
+    expect((await orgStub.getInfo())?.billing_status).toBe("inactive");
+    consoleError.mockRestore();
+  });
+});

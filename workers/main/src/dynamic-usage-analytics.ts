@@ -84,7 +84,7 @@ export function buildDynamicAppUsageSql(input: {
     'SELECT',
     '  index1 AS dispatchScriptName,',
     '  blob1 AS orgId,',
-    '  any(blob4) AS quotaTier,',
+    '  argMax(blob4, timestamp) AS quotaTier,',
     "  sum(if(blob3 = 'http', _sample_interval, 0)) AS httpRequests,",
     "  sum(if(blob3 = 'asset', _sample_interval, 0)) AS assetRequests,",
     "  sum(if(blob3 IN ('do_fetch', 'do_rpc', 'do_alarm', 'do_ws'), _sample_interval, 0)) AS doEvents,",

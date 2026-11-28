@@ -554,6 +554,8 @@ describe("enterprise tier & zero-data-loss migration protocol", () => {
       limit: 10,
     });
     expect(sql).toContain("FROM chiridion_app_usage_prod");
+    expect(sql).toContain("argMax(blob4, timestamp) AS quotaTier");
+    expect(sql).not.toContain("any(");
     expect(sql).toContain("INTERVAL '24' HOUR");
     expect(sql).toContain("blob1 = 'f9559d91-dabd-443f-a118-c92b5dc29fa2'");
 

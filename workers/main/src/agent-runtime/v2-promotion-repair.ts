@@ -62,7 +62,7 @@ export async function repairPromotedThreadHistory(
       agentId: row.agentId!,
       model: row.model,
       keyScope: row.keyScope,
-      configured: { ...(row.configured ?? {}), historySeed },
+      configured: { ...row.configured, historySeed },
       runtimeVersion: "v2",
     });
   };

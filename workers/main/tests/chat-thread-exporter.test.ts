@@ -147,7 +147,7 @@ describe("ChatThreadDO exporter: a thread in today's storage format", () => {
     expect(lines.filter((line) => "archivedRenderMessage" in line).length).toBeGreaterThan(0);
 
     // The row is claimed with what the agent was made with, and the preview tabs move to OrgDO.
-    expect(org.claimThreadRuntimeAgent).toHaveBeenCalledWith(THREAD, "agt_moved", expect.objectContaining({ model: agentModel.model }));
+    expect(org.claimThreadRuntimeAgent).toHaveBeenCalledWith(THREAD, "agt_moved", expect.objectContaining({ model: agentModel.model }), "v1");
     await vi.waitFor(() => expect(org.setThreadUiState).toHaveBeenCalledWith(THREAD, {
       tabs: [{ kind: "app", scriptName: "shop", isPublic: false }],
       activeTabId: "app:shop",

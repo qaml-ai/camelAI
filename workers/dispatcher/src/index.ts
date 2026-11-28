@@ -2046,7 +2046,10 @@ async function dispatchToWorker(
     return errorResponse(error500Page(pageHomeUrl));
   } finally {
     // Release the unused branch without waiting for the WfP consumer to finish.
-    void retryRequest?.body?.cancel().catch(() => {});
+    // `body.cancel()` can throw synchronously if the response was already sent.
+    try {
+      void retryRequest?.body?.cancel().catch(() => {});
+    } catch {}
   }
 }
 

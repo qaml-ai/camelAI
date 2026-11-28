@@ -124,11 +124,13 @@ async function materializeDoResponse(response: Response, method: string): Promis
 }
 
 function cancelRequestBody(request: Request): void {
-  const body = request.body;
-  if (body && !body.locked) {
-    // Cancellation can wait for another tee branch. Start it without delaying the error.
-    void body.cancel().catch(() => {});
-  }
+  try {
+    const body = request.body;
+    if (body && !body.locked) {
+      // Cancellation can wait for another tee branch. Start it without delaying the error.
+      void body.cancel().catch(() => {});
+    }
+  } catch {}
 }
 
 export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRouterProps> {

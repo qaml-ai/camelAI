@@ -2,6 +2,15 @@ export interface RpcStreamForwardScope {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+/** Release a call pipeline or stub without replacing the original failure. */
+export function disposeRpcResource(resource: unknown): void {
+  try {
+    if ((typeof resource === 'object' && resource !== null) || typeof resource === 'function') {
+      (resource as Partial<Disposable>)[Symbol.dispose]?.();
+    }
+  } catch {}
+}
+
 /**
  * Re-home a ReadableStream received over RPC onto this invocation before it is
  * returned over RPC again.

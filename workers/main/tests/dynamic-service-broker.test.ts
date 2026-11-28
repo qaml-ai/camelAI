@@ -159,6 +159,77 @@ describe.each([
   });
 });
 
+describe.each([
+  {
+    name: 'DynamicServiceBroker',
+    forward: (call: Promise<unknown>) => {
+      const { broker } = createBroker();
+      Object.defineProperty(broker, 'ctx', {
+        value: fakeCtx({ exports: { AIVirtualBinding: () => ({ run: () => call }) } }).ctx,
+      });
+      return broker.invoke('AIVirtualBinding', { orgId, workspaceId }, 'run', ['m', {}]);
+    },
+  },
+  {
+    name: 'BrokeredServiceProxy',
+    forward: (call: Promise<unknown>) => {
+      const proxy = new DynamicAIVirtualBinding(
+        fakeCtx({ props: { orgId, workspaceId } }).ctx as unknown as ExecutionContext,
+        {},
+      );
+      Object.defineProperty(proxy, 'env', {
+        value: { MAIN_APP_BROKER: { invoke: () => call } },
+      });
+      return proxy.run('m', {});
+    },
+  },
+])('$name RPC call lifetime', ({ forward }) => {
+  it.each(['object', 'function'] as const)(
+    'releases a rejected %s call pipeline and preserves the credit error',
+    async (kind) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const error = new Error('Hosted model credits are used up. You have used 0.00 of 0.00 credits.');
+      const rejected = Promise.reject(error);
+      // JsRpcPromise is a callable thenable, distinct from both the service
+      // stub and the ordinary Promise returned by its .then() method.
+      const call = kind === 'function'
+        ? Object.assign(() => {}, {
+          then: rejected.then.bind(rejected),
+          catch: rejected.catch.bind(rejected),
+          finally: rejected.finally.bind(rejected),
+          [Symbol.toStringTag]: 'Promise',
+        })
+        : rejected;
+      const { result, dispose } = disposableResult(call);
+
+      await expect(forward(result)).rejects.toBe(error);
+
+      expect(dispose).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('preserves the service error when disposing the call also throws', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const error = new Error('credits used up');
+    const { result, dispose } = disposableResult(Promise.reject(error), () => {
+      throw new Error('already disconnected');
+    });
+
+    await expect(forward(result)).rejects.toBe(error);
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispose the successful call that owns a streaming response', async () => {
+    const stream = new Response('stream remains usable').body!;
+    const { result, dispose } = disposableResult(Promise.resolve(stream));
+
+    const forwarded = await forward(result);
+
+    expect(dispose).not.toHaveBeenCalled();
+    await expect(new Response(forwarded as ReadableStream).text()).resolves.toBe('stream remains usable');
+  });
+});
+
 describe('DynamicServiceBroker inner stub disposal', () => {
   it('disposes the inner ctx.exports stub on DTO return and on thrown error, but keeps it for streams', async () => {
     const { broker } = createBroker();
@@ -252,12 +323,13 @@ describe('DynamicServiceBroker.invoke bounds and telemetry', () => {
   it('rejects with a clear timeout error, releases the stub and logs when the service never returns', async () => {
     const { broker, errorWrites } = createBroker();
     const stubDispose = vi.fn();
+    const { result: call, dispose: callDispose } = disposableResult(new Promise(() => {}));
     Object.defineProperty(broker, 'ctx', {
       value: fakeCtx({
         exports: {
           AIVirtualBinding: () =>
             Object.defineProperty(
-              { run: () => new Promise(() => {}) },
+              { run: () => call },
               Symbol.dispose,
               { value: stubDispose },
             ),
@@ -277,6 +349,7 @@ describe('DynamicServiceBroker.invoke bounds and telemetry', () => {
     }
 
     expect(stubDispose).toHaveBeenCalledTimes(1);
+    expect(callDispose).toHaveBeenCalledTimes(1);
     expect(consoleError).toHaveBeenCalledTimes(1);
     const logged = JSON.stringify(consoleError.mock.calls[0]);
     expect(logged).toContain('"status":"timeout"');

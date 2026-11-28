@@ -13,7 +13,7 @@ import type {
   BrokeredVirtualServiceName,
   DynamicServiceBroker,
 } from '../../../main/src/dynamic-service-broker';
-import { forwardRpcStream, materializeRpcResult } from '../../../main/src/rpc-result';
+import { disposeRpcResource, forwardRpcStream, materializeRpcResult } from '../../../main/src/rpc-result';
 
 export interface ServiceProxyEnv {
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
@@ -42,7 +42,16 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
       workspaceId: this.ctx.props.workspaceId,
       ...(this.ctx.props.userId ? { userId: this.ctx.props.userId } : {}),
     };
-    const raw = await this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args);
+    const call = this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args);
+    let raw: unknown;
+    try {
+      raw = await call;
+    } catch (error) {
+      // This call owns a pipeline separately from MAIN_APP_BROKER. Leaving a
+      // rejected pipeline open pins DynamicServiceBroker.jsrpc in the callee.
+      disposeRpcResource(call);
+      throw error;
+    }
     if (raw instanceof ReadableStream) {
       // Same hazard as in DynamicServiceBroker.invoke: a stream received over
       // RPC and returned over RPC again leaves this invocation with no tracked

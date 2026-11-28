@@ -22,7 +22,7 @@ import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { needsIntegrationTokenRefresh } from './integration-token-refresh.js';
 import { buildIntegrationEnvVars, getIntegrationEnvVarPrefix } from './legacy-integration-env.js';
 import { recordErrorEvent, recordObservabilityEvent } from './observability.js';
-import { forwardRpcStream, materializeRpcResult } from './rpc-result.js';
+import { disposeRpcResource, forwardRpcStream, materializeRpcResult } from './rpc-result.js';
 import type { Env } from './types.js';
 
 export type BrokeredVirtualServiceName =
@@ -132,14 +132,6 @@ type ExportFactoryMap = Record<
   ((options: { props: Record<string, unknown> }) => Record<string, (...args: unknown[]) => Promise<unknown>>) | undefined
 >;
 
-function disposeQuietly(resource: unknown): void {
-  if (typeof resource === 'object' && resource !== null && Symbol.dispose in resource) {
-    try {
-      (resource as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
-    } catch {}
-  }
-}
-
 function isLiveRpcCapability(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
   if (
@@ -247,7 +239,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     }
     const stub = factory({ props });
     if (!stub || typeof stub[method] !== 'function') {
-      disposeQuietly(stub);
+      disposeRpcResource(stub);
       throw new Error(`Method ${method} not found on ${serviceName}`);
     }
     const scope = tenantScope(props);
@@ -255,11 +247,13 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     const timeoutMs = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS[serviceName];
     const startedAt = Date.now();
     let releaseStub = true;
+    let call: Promise<unknown> | undefined;
     try {
       // IMPORTANT: Call directly as `stub[method](...args)` — never `fn.apply(stub, args)`.
       // On Cloudflare Workers JSRPC stubs, `.apply` is intercepted as a remote RPC method name.
+      call = stub[method](...args);
       const raw = await withTimeout(
-        stub[method](...args),
+        call,
         timeoutMs,
         () => new DynamicServiceBrokerTimeoutError(serviceName, method, timeoutMs),
       );
@@ -268,7 +262,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
         // pump settles, and make the pump this invocation's own tracked work.
         releaseStub = false;
         return forwardRpcStream(this.ctx, raw, (error) => {
-          disposeQuietly(stub);
+          disposeRpcResource(stub);
           recordObservabilityEvent(this.env, {
             event: 'dynamic_service_broker_stream_closed',
             severity: error ? 'warn' : 'info',
@@ -288,6 +282,11 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
       }
       return materialized;
     } catch (error) {
+      // A rejected JsRpcPromise can retain the callee's response pipeline even
+      // after await throws (cloudflare/workerd commit 1efc2db). Releasing the
+      // service stub alone does not release this pipeline. Dispose on failures
+      // and timeouts only; successful streams still need their call's lifetime.
+      disposeRpcResource(call);
       const durationMs = Date.now() - startedAt;
       const status = error instanceof DynamicServiceBrokerTimeoutError ? 'timeout' : 'exception';
       // Args and results are never logged: they carry prompts, rows and credentials.
@@ -313,7 +312,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
       throw error;
     } finally {
       if (releaseStub) {
-        disposeQuietly(stub);
+        disposeRpcResource(stub);
       }
     }
   }

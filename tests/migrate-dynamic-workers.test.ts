@@ -140,6 +140,7 @@ describe('cohort B budgeted migration', () => {
     expect(h.calls[0]?.url.pathname).toMatch(/\/status$/);
     expect(h.calls.at(-1)?.url.pathname).toMatch(/\/status$/);
     expect(h.log.mock.calls.flat().join('\n')).toContain('1/2');
+    expect(h.sleep).not.toHaveBeenCalled(); // Healthy chunks continue immediately; only failures back off.
   });
 
   it('restarts fresh for each shard, including an already_migrated reply after our forced import', async () => {

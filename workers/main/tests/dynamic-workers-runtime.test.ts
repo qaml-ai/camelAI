@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { env as testEnv, runInDurableObject } from "cloudflare:test";
 
 import {
   billingPlanToQuotaTier,
@@ -58,6 +59,145 @@ function makeAsset(path: string, body: string, contentType?: string): DirectDepl
     read: async () => bytes,
   };
 }
+
+interface ImporterRowsBody {
+  table: string;
+  columns: string[];
+  hasRowid: boolean;
+  rows: Array<{ rowid: number | null; values: unknown[] }>;
+}
+
+async function runImporterRows(body: ImporterRowsBody) {
+  const runnerSource = `
+    import { WorkerEntrypoint } from 'cloudflare:workers';
+    import { ChiridionMigrationImporterDO } from './importer.js';
+    export class ImporterRowsTest extends WorkerEntrypoint {
+      async run(body) {
+        const statements = [];
+        let transactions = 0;
+        const storage = {
+          transactionSync(fn) { transactions += 1; return fn(); },
+          sql: { exec(query, ...bindings) {
+            if (bindings.length > 100) throw new Error('Exceeded SQLite bound parameter limit');
+            statements.push({ query, bindings });
+            // Read-back comes through the SQL cursor, independently of the insert arguments.
+            return { raw: () => body.rows.map(row => [row.rowid, ...row.values.map(value => {
+              if (value && value.__t === 'u8') {
+                return Uint8Array.from(atob(value.b64), char => char.charCodeAt(0)).buffer;
+              }
+              return value;
+            })]) };
+          } },
+        };
+        const response = await ChiridionMigrationImporterDO.prototype.fetch.call({ ctx: { storage } }, new Request('https://import.internal/__import/rows', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        }));
+        return { result: await response.json(), statements, transactions };
+      }
+    }
+  `;
+  const loader = testEnv.CODE_MODE_LOADER as WorkerLoader & { load(code: WorkerLoaderWorkerCode): WorkerStub };
+  const worker = loader.load({
+    compatibilityDate: '2026-07-13',
+    mainModule: 'runner.js',
+    modules: { 'importer.js': { js: MIGRATION_IMPORTER_FACET_SOURCE }, 'runner.js': { js: runnerSource } },
+    globalOutbound: null,
+  });
+  const runner = worker.getEntrypoint('ImporterRowsTest') as unknown as {
+    run(body: ImporterRowsBody): Promise<{
+      result: { ok: boolean; inserted: number; pageDigest: string };
+      statements: Array<{ query: string; bindings: SqlStorageValue[] }>;
+      transactions: number;
+    }>;
+  };
+  return runner.run(body);
+}
+
+describe("migration importer SQL batching", () => {
+  it("batches typed rowid rows within 100 parameters and preserves the read-back digest and replay", async () => {
+    const body: ImporterRowsBody = {
+      table: "batched_rows",
+      columns: ["label", "payload", "optional", "n"],
+      hasRowid: true,
+      rows: Array.from({ length: 43 }, (_, i) => ({
+        rowid: i * 3 + 1,
+        values: ["café-" + i, encodeTypedValue(new Uint8Array([0, i, 255])), null, i + 0.5],
+      })),
+    };
+    const { result, statements, transactions } = await runImporterRows(body);
+    const inserts = statements.filter(({ query }) => query.startsWith("INSERT OR REPLACE"));
+    expect(inserts.map(({ bindings }) => bindings.length)).toEqual([100, 100, 15]);
+    expect(transactions).toBe(1);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body.rows)));
+    const expectedDigest = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
+    expect(result).toEqual({ ok: true, inserted: 43, pageDigest: expectedDigest });
+
+    const stub = testEnv.ORG.get(testEnv.ORG.idFromName("migration-importer-batches-" + crypto.randomUUID()));
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE batched_rows (label TEXT, payload BLOB, optional TEXT, n REAL)");
+      // Execute both the first import and its crash-retry with the generated SQL against real SQLite.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        state.storage.transactionSync(() => {
+          for (const { query, bindings } of inserts) sql.exec(query, ...bindings);
+        });
+      }
+      const stored = [...sql.exec("SELECT rowid, label, payload, optional, n FROM batched_rows ORDER BY rowid").raw()]
+        .map(tuple => ({ rowid: tuple[0], values: tuple.slice(1).map(encodeTypedValue) }));
+      expect(stored).toEqual(body.rows);
+    });
+  });
+
+  it("sizes wide rows by column count and rolls all batches back on a late constraint failure", async () => {
+    const columns = Array.from({ length: 49 }, (_, i) => "c" + i);
+    const body: ImporterRowsBody = {
+      table: "wide_rows",
+      columns,
+      hasRowid: true,
+      rows: Array.from({ length: 5 }, (_, i) => ({ rowid: i + 1, values: columns.map((_, j) => j === 0 ? i : null) })),
+    };
+    const { statements } = await runImporterRows(body);
+    const inserts = statements.filter(({ query }) => query.startsWith("INSERT OR REPLACE"));
+    expect(inserts.map(({ bindings }) => bindings.length)).toEqual([100, 100, 50]);
+    const stub = testEnv.ORG.get(testEnv.ORG.idFromName("migration-importer-wide-" + crypto.randomUUID()));
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE wide_rows (c0 INTEGER CHECK (c0 < 3), " + columns.slice(1).map(name => name + " TEXT").join(", ") + ")");
+      expect(() => state.storage.transactionSync(() => {
+        for (const { query, bindings } of inserts) sql.exec(query, ...bindings);
+      })).toThrow();
+      expect(sql.exec("SELECT count(*) AS n FROM wide_rows").one()).toEqual({ n: 0 });
+    });
+  });
+
+  it("keeps WITHOUT ROWID page order and typed values while batching primary-key inserts", async () => {
+    const body: ImporterRowsBody = {
+      table: "keyed_rows",
+      columns: ["id", "label", "payload"],
+      hasRowid: false,
+      rows: Array.from({ length: 71 }, (_, i) => ({
+        rowid: null,
+        values: [i, "row-" + i, encodeTypedValue(new Uint8Array([i, 255]))],
+      })),
+    };
+    const { result, statements } = await runImporterRows(body);
+    const inserts = statements.filter(({ query }) => query.startsWith("INSERT OR REPLACE"));
+    expect(inserts.map(({ bindings }) => bindings.length)).toEqual([99, 99, 15]);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body.rows)));
+    expect(result.pageDigest).toBe([...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join(""));
+    const stub = testEnv.ORG.get(testEnv.ORG.idFromName("migration-importer-keyed-" + crypto.randomUUID()));
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE keyed_rows (id INTEGER PRIMARY KEY, label TEXT, payload BLOB) WITHOUT ROWID");
+      state.storage.transactionSync(() => {
+        for (const { query, bindings } of inserts) sql.exec(query, ...bindings);
+      });
+      const stored = [...sql.exec("SELECT id, label, payload FROM keyed_rows ORDER BY id").raw()]
+        .map(tuple => ({ rowid: null, values: tuple.map(encodeTypedValue) }));
+      expect(stored).toEqual(body.rows);
+    });
+  });
+});
 
 describe("dynamic-worker-registry helpers", () => {
   it("builds stable R2 bundle keys and DO alias keys", () => {

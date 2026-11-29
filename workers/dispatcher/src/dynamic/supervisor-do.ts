@@ -229,12 +229,14 @@ interface MigrationCheckpoint {
   interruptedAt?: string;
 }
 
-const MIGRATION_SQL_LIMIT_START = 1000;
+const MIGRATION_SQL_LIMIT_START = 10_000;
+const MIGRATION_SQL_MAX_BYTES = 4 * 1024 * 1024;
 const MIGRATION_KV_LIMIT_START = 32;
 /**
  * An interrupted page is not always an OOM: an eviction after the caller hung up looks the same.
  * The floor stops repeated interruptions ratcheting the import down to 1-row pages (which never
- * finishes on a large shard), and clean pages regrow the size. Pages are also capped at 768 KB.
+ * finishes on a large shard), and clean pages regrow the size. New shims also cap pages at 4 MiB;
+ * older shims ignore maxBytes and retain their 1000-row / 768 KiB cap.
  */
 const MIGRATION_SQL_LIMIT_FLOOR = 100;
 const MIGRATION_SQL_REGROW_AFTER_PAGES = 8;
@@ -245,10 +247,11 @@ const MIGRATION_SQL_REGROW_AFTER_PAGES = 8;
  */
 const LAZY_MIGRATION_REQUEST_BUDGET_MS = 10_000;
 const LAZY_MIGRATION_ALARM_BUDGET_MS = 25_000;
-const LAZY_MIGRATION_ALARM_DELAY_MS = 1_000;
+const LAZY_MIGRATION_ALARM_DELAY_MS = 0;
+const LAZY_MIGRATION_FAILURE_DELAY_MS = 1_000;
 
 /** `rolled_back`: the registry says the app runs on WfP again, so the import must not touch the source. */
-type LazyMigrationGate = 'ready' | 'completed_now' | 'pending' | 'rolled_back';
+type LazyMigrationGate = 'ready' | 'completed_now' | 'pending' | 'retry' | 'rolled_back';
 
 interface MigrationProgress {
   databaseSize: number;
@@ -1012,8 +1015,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       );
       // Rolled back: the tenant's alarms run in the WfP script now. Let this chain die (no re-arm).
       if (gate === 'rolled_back') return;
-      if (gate === 'pending') {
-        await this.ctx.storage.setAlarm(Date.now() + MIGRATION_RETRY_AFTER_SECONDS * 1_000);
+      if (gate === 'pending' || gate === 'retry') {
+        await this.ctx.storage.setAlarm(Date.now() + (gate === 'retry' ? MIGRATION_RETRY_AFTER_SECONDS * 1_000 : 0));
         return;
       }
       // This alarm was the import's own continuation, not a tenant alarm: finalize already
@@ -1282,6 +1285,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     path: string,
     query: Record<string, string> = {},
     method: 'GET' | 'POST' = 'GET',
+    signal?: AbortSignal,
   ): Promise<T> {
     if (!this.env.DISPATCHER) {
       throw new Error('DISPATCHER binding is required to pull state from WfP export shim');
@@ -1289,6 +1293,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const secret = this.migrationHmacSecret();
     const ts = Date.now();
     const sig = await signMigrationRequest(secret, path, ts);
+    signal?.throwIfAborted();
     const url = new URL(`https://migrate.internal${path}`);
     url.searchParams.set('className', className);
     url.searchParams.set('objectId', objectId);
@@ -1299,6 +1304,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const resp = await wfpWorker.fetch(
       new Request(url.toString(), {
         method,
+        signal,
         headers: {
           [MIGRATION_TS_HEADER]: String(ts),
           [MIGRATION_SIG_HEADER]: sig,
@@ -1453,7 +1459,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       // Abort any running facet cleanly before mounting the one-shot importer facet on `"main"`.
       this.abortMainFacet('Mounting privileged migration importer facet');
 
-      const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v8', () => ({
+      const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v9', () => ({
         compatibilityDate: '2026-07-13',
         compatibilityFlags: ['nodejs_compat'],
         mainModule: '__chiridion_importer.js',
@@ -1511,7 +1517,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       await this.setMigrationState({ status: 'in_progress', legacyHexId: checkpoint.freeze.hexId });
     }
 
-    const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v8', () => ({
+    const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v9', () => ({
       compatibilityDate: '2026-07-13',
       compatibilityFlags: ['nodejs_compat'],
       mainModule: '__chiridion_importer.js',
@@ -1553,10 +1559,38 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
     }
 
+    // Keep at most one extra page resident. Turn failures into values immediately so a
+    // prefetch rejected while the importer runs never becomes an unhandled rejection.
+    let prefetched: Promise<{ ok: true; page: SqlPagePayload } | { ok: false; error: unknown }> | undefined;
+    let prefetchAbort: AbortController | undefined;
     try {
       const { freeze, cleanSchema, cleanTables, orderedTables } = checkpoint;
+      const budgetSpent = () => budgetMs > 0 && Date.now() - callStartedAt >= budgetMs;
+      const progressResult = (): MigrationRunResult => ({
+        status: 'in_progress',
+        hexId: freeze.hexId,
+        progress: {
+          databaseSize: freeze.databaseSize,
+          tableIndex: checkpoint.tableIndex,
+          totalTables: orderedTables.length,
+          currentTable: orderedTables[checkpoint.tableIndex]?.name ?? '',
+          rowsCopied: Object.values(checkpoint.streamedRowCounts).reduce((a, b) => a + b, 0),
+          totalRows: orderedTables.reduce((a, t) => a + t.rowCount, 0),
+          tableCounts: Object.fromEntries(orderedTables.map((t) => [t.name, t.rowCount])),
+          streamedRowCounts: { ...checkpoint.streamedRowCounts },
+          elapsedMs: Date.now() - checkpoint.startedAt,
+        },
+      });
+      const fetchSqlPage = (table: string, cursor: number, limit: number, signal?: AbortSignal) => this.fetchWfpShim<SqlPagePayload>(
+        identity.dispatchScriptName, identity.className, identity.objectId, '/__migrate/export-sql',
+        {
+          table, afterRowid: String(cursor), limit: String(limit),
+          // Optional to old shims. Shrink the byte budget along with row count on repeated resets.
+          maxBytes: String(Math.max(768 * 1024, Math.floor(MIGRATION_SQL_MAX_BYTES * limit / MIGRATION_SQL_LIMIT_START))),
+        }, 'GET', signal,
+      );
 
-      // 2. Stream every table in up to 1000-row / 768KB pages and verify read-back SHA-256 parity
+      // 2. Stream keyset pages up to 10k rows / 4 MiB and verify read-back SHA-256 parity
       // on EVERY page immediately after commit. Supports resumable chunking when budgetMs is set.
       while (checkpoint.tableIndex < orderedTables.length) {
         const table = orderedTables[checkpoint.tableIndex]!;
@@ -1569,13 +1603,25 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           // Durable marker BEFORE the page is pulled: if this isolate dies mid-page the next run shrinks it.
           checkpoint.inflight = 'sql';
           await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
-          const page = await this.fetchWfpShim<SqlPagePayload>(
-            identity.dispatchScriptName,
-            identity.className,
-            identity.objectId,
-            '/__migrate/export-sql',
-            { table: table.name, afterRowid: String(checkpoint.cursor), limit: String(checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) },
-          );
+          const sqlLimit = checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START;
+          let page: SqlPagePayload;
+          if (prefetched) {
+            const result = await prefetched;
+            prefetched = undefined;
+            prefetchAbort = undefined;
+            if (!result.ok) throw result.error;
+            page = result.page;
+          } else {
+            page = await fetchSqlPage(table.name, checkpoint.cursor, sqlLimit);
+          }
+          if (table.hasRowid && !page.done && page.nextCursor !== null && page.nextCursor !== undefined && !budgetSpent()) {
+            const nextLimit = sqlLimit < MIGRATION_SQL_LIMIT_START &&
+              (checkpoint.sqlCleanPages ?? 0) + 1 >= MIGRATION_SQL_REGROW_AFTER_PAGES
+              ? Math.min(MIGRATION_SQL_LIMIT_START, sqlLimit * 2) : sqlLimit;
+            prefetchAbort = new AbortController();
+            prefetched = fetchSqlPage(table.name, page.nextCursor, nextLimit, prefetchAbort.signal)
+              .then((nextPage) => ({ ok: true as const, page: nextPage }), (error: unknown) => ({ ok: false as const, error }));
+          }
           if (page.rows.length > 0) {
             const importResp = await importerFacet.fetch(
               new Request('https://import.internal/__import/rows', {
@@ -1616,7 +1662,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           }
           checkpoint.inflight = undefined;
           checkpoint.interruptedAt = undefined;
-          const sqlLimit = checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START;
           if (sqlLimit < MIGRATION_SQL_LIMIT_START) {
             checkpoint.sqlCleanPages = (checkpoint.sqlCleanPages ?? 0) + 1;
             if (checkpoint.sqlCleanPages >= MIGRATION_SQL_REGROW_AFTER_PAGES) {
@@ -1628,30 +1673,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
             checkpoint.tableIndex += 1;
             checkpoint.cursor = Number.MIN_SAFE_INTEGER;
             await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
+            if (budgetSpent()) return progressResult();
             break;
           }
           checkpoint.cursor = page.nextCursor;
           // Cursor, row counts and digests persist together after every page so a reset resumes here.
           await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
 
-          if (budgetMs > 0 && Date.now() - callStartedAt >= budgetMs) {
-            await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
-            return {
-              status: 'in_progress',
-              hexId: freeze.hexId,
-              progress: {
-                databaseSize: freeze.databaseSize,
-                tableIndex: checkpoint.tableIndex,
-                totalTables: orderedTables.length,
-                currentTable: table.name,
-                rowsCopied: Object.values(checkpoint.streamedRowCounts).reduce((a, b) => a + b, 0),
-                totalRows: orderedTables.reduce((a, t) => a + t.rowCount, 0),
-                tableCounts: Object.fromEntries(orderedTables.map((t) => [t.name, t.rowCount])),
-                streamedRowCounts: { ...checkpoint.streamedRowCounts },
-                elapsedMs: Date.now() - checkpoint.startedAt,
-              },
-            };
-          }
+          if (budgetSpent()) return progressResult();
         }
       }
 
@@ -1688,6 +1717,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         }
         checkpoint.kvAfterKey = kvPage.nextAfterKey;
         await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
+        if (budgetSpent()) return progressResult();
       }
 
       // 4. Finalize indexes/triggers/views/sqlite_sequence + verify final table & KV counts
@@ -1867,6 +1897,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
       throw error;
     } finally {
+      // A prefetched page may be discarded at a chunk boundary or after an import failure.
+      // It never advances the durable cursor. Cancel unused I/O so a slow source cannot
+      // hold a completed chunk open, then settle before this request releases its work.
+      prefetchAbort?.abort();
+      await prefetched;
       // Always unmount the one-shot importer facet after each chunk/completion to release V8 heap
       // (the "main" facet SQLite DB persists durably across chunks) and load user DO code on completion.
       this.abortMainFacet('Migration importer chunk finished');
@@ -1888,8 +1923,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       identity, accessInfo, quotaTier, registryRuntimeMode, LAZY_MIGRATION_REQUEST_BUDGET_MS,
     );
     if (gate === 'rolled_back') return false;
-    if (gate === 'pending') {
-      await this.armMigrationAlarm(identity);
+    if (gate === 'pending' || gate === 'retry') {
+      await this.armMigrationAlarm(identity, gate === 'retry' ? LAZY_MIGRATION_FAILURE_DELAY_MS : 0);
       return false;
     }
     return true;
@@ -1917,9 +1952,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   /** Keeps a pending lazy import moving after the waiting request gives up. */
-  private async armMigrationAlarm(identity: SupervisorIdentity): Promise<void> {
+  private async armMigrationAlarm(identity: SupervisorIdentity, delayMs = LAZY_MIGRATION_ALARM_DELAY_MS): Promise<void> {
     try {
-      const target = Date.now() + LAZY_MIGRATION_ALARM_DELAY_MS;
+      const target = Date.now() + delayMs;
       const current = await this.ctx.storage.getAlarm();
       if (current === null || current > target) {
         await this.ctx.storage.setAlarm(target);
@@ -1982,7 +2017,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         supervisorKey: identity.supervisorKey,
         error: error instanceof Error ? error.message : String(error),
       });
-      return 'pending';
+      return 'retry';
     }
   }
 

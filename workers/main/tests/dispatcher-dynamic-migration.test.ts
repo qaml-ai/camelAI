@@ -820,6 +820,151 @@ describe('Dynamic Workers DO migration gate', () => {
     return { ...fixture, freeze, finalized };
   }
 
+  it('prefetches only one page while importing, and checkpoints only verified rows', async () => {
+    const { supervisor, sourceFetch, importerFetch, values } = completedImportFixture();
+    const source = sourceFetch.getMockImplementation()!;
+    const importer = importerFetch.getMockImplementation()!;
+    const nextStarted = Promise.withResolvers<void>();
+    const imported: number[] = [];
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname !== '/__migrate/export-sql') return source(request);
+      expect(url.searchParams.get('limit')).toBe('10000');
+      expect(url.searchParams.get('maxBytes')).toBe(String(4 * 1024 * 1024));
+      const second = url.searchParams.get('afterRowid') === '1';
+      if (second) nextStarted.resolve();
+      return Response.json({ table: 'rows', columns: ['id'], hasRowid: true,
+        rows: [{ rowid: second ? 2 : 1, values: [second ? 2 : 1] }],
+        nextCursor: second ? null : 1, done: second });
+    });
+    importerFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname !== '/__import/rows') return importer(request);
+      const body = await request.json() as { rows: Array<{ rowid: number }> };
+      if (body.rows[0]!.rowid === 1) {
+        await nextStarted.promise; // Deadlocks if fetching and writing are serial.
+        expect(values.get('__chiridion_migration_checkpoint')).toMatchObject({
+          cursor: Number.MIN_SAFE_INTEGER, inflight: 'sql', streamedRowCounts: { rows: 0 },
+        });
+      }
+      imported.push(body.rows[0]!.rowid);
+      return Response.json({ ok: true, inserted: 1 });
+    });
+    await expect(supervisor.migrateFromWfpShim(identity)).resolves.toMatchObject({ status: 'migrated' });
+    expect(imported).toEqual([1, 2]);
+    expect(sourceFetch.mock.calls.filter(([request]) => new URL(request.url).pathname.endsWith('/export-sql'))).toHaveLength(2);
+  });
+
+  it('cancels an unused prefetch at the chunk boundary and resumes from committed rows', async () => {
+    const { supervisor, createSupervisor, sourceFetch, importerFetch, values } = completedImportFixture();
+    const source = sourceFetch.getMockImplementation()!;
+    const importer = importerFetch.getMockImplementation()!;
+    const epoch = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    const nextStarted = Promise.withResolvers<void>();
+    let cancelled = false;
+    let resumed = false;
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname !== '/__migrate/export-sql') return source(request);
+      const second = url.searchParams.get('afterRowid') === '1';
+      if (second && !resumed) {
+        nextStarted.resolve();
+        return new Promise<Response>((_resolve, reject) => request.signal.addEventListener('abort', () => {
+          cancelled = true;
+          reject(new Error('Prefetch aborted'));
+        }, { once: true }));
+      }
+      return Response.json({ table: 'rows', columns: ['id'], hasRowid: true,
+        rows: [{ rowid: second ? 2 : 1, values: [second ? 2 : 1] }],
+        nextCursor: second ? null : 1, done: second });
+    });
+    importerFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname !== '/__import/rows') return importer(request);
+      if (!resumed) {
+        await nextStarted.promise;
+        clock.mockReturnValue(epoch + 5_000);
+      }
+      return Response.json({ ok: true, inserted: 1 });
+    });
+    await expect(supervisor.migrateFromWfpShim(identity, { budgetMs: 5_000 })).resolves.toMatchObject({
+      status: 'in_progress', progress: { rowsCopied: 1 },
+    });
+    expect(cancelled).toBe(true);
+    expect(values.get('__chiridion_migration_checkpoint')).toMatchObject({ cursor: 1, streamedRowCounts: { rows: 1 } });
+    resumed = true;
+    await expect(createSupervisor().migrateFromWfpShim(identity)).resolves.toMatchObject({ status: 'migrated' });
+  });
+
+  it('retries a rejected prefetch from the next uncommitted cursor without importing the previous page again', async () => {
+    const { supervisor, createSupervisor, sourceFetch, importerFetch, values } = completedImportFixture();
+    const source = sourceFetch.getMockImplementation()!;
+    const importer = importerFetch.getMockImplementation()!;
+    const copied: number[] = [];
+    let failPrefetch = true;
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname !== '/__migrate/export-sql') return source(request);
+      const second = url.searchParams.get('afterRowid') === '1';
+      if (second && failPrefetch) throw new Error('Transient prefetch failure');
+      return Response.json({ table: 'rows', columns: ['id'], hasRowid: true,
+        rows: [{ rowid: second ? 2 : 1, values: [second ? 2 : 1] }],
+        nextCursor: second ? null : 1, done: second });
+    });
+    importerFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname !== '/__import/rows') return importer(request);
+      const body = await request.json() as { rows: Array<{ rowid: number }> };
+      copied.push(body.rows[0]!.rowid);
+      return Response.json({ ok: true, inserted: 1 });
+    });
+    await expect(supervisor.migrateFromWfpShim(identity)).rejects.toThrow('Transient prefetch failure');
+    expect(values.get('__chiridion_migration_checkpoint')).toMatchObject({ cursor: 1, streamedRowCounts: { rows: 1 } });
+    expect(copied).toEqual([1]);
+    failPrefetch = false;
+    await expect(createSupervisor().migrateFromWfpShim(identity)).resolves.toMatchObject({ status: 'migrated' });
+    expect(copied).toEqual([1, 2]);
+  });
+
+  it('preserves retry backoff when a lazy import fails', async () => {
+    const { edgeFetch, sourceFetch, setAlarm, supervisor, setAppAccessInfo } = completedImportFixture();
+    setAppAccessInfo({ org_id: bundle.orgId, is_public: true, runtime_mode: 'dynamic_migrating' });
+    const epoch = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    sourceFetch.mockRejectedValue(new Error('WfP unavailable'));
+    expect((await edgeFetch('/fetch')).status).toBe(503);
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1_000);
+    await supervisor.alarm();
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 2_000);
+  });
+
+  it('copies all pages from an already-installed 1000-row shim', async () => {
+    const { supervisor, sourceFetch, importerFetch, freeze, finalized } = completedImportFixture();
+    freeze.tables[0]!.rowCount = 2501;
+    finalized.tableCounts.rows = 2501;
+    const source = sourceFetch.getMockImplementation()!;
+    const importer = importerFetch.getMockImplementation()!;
+    const copied: number[] = [];
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === '/__migrate/verify-counts') {
+        return Response.json({ ...freeze, tableCounts: { rows: 2501 }, frozen: true });
+      }
+      if (url.pathname !== '/__migrate/export-sql') return source(request);
+      const start = Math.max(0, Number(url.searchParams.get('afterRowid')));
+      const end = Math.min(2501, start + 1000); // Old shim ignores maxBytes and caps limit.
+      return Response.json({ table: 'rows', columns: ['id'], hasRowid: true,
+        rows: Array.from({ length: end - start }, (_, i) => ({ rowid: start + i + 1, values: [start + i + 1] })),
+        nextCursor: end, done: end === 2501 });
+    });
+    importerFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname !== '/__import/rows') return importer(request);
+      const body = await request.json() as { rows: Array<{ rowid: number }> };
+      copied.push(...body.rows.map((row) => row.rowid));
+      return Response.json({ ok: true, inserted: body.rows.length });
+    });
+    await expect(supervisor.migrateFromWfpShim(identity)).resolves.toMatchObject({ status: 'migrated' });
+    expect(copied).toEqual(Array.from({ length: 2501 }, (_, i) => i + 1));
+  });
+
   it('persists a freeze-based verification receipt across completion and cold starts without writing on status reads', async () => {
     const { supervisor, createSupervisor, freeze, values, facet, sourceFetch, importerFetch, setAlarm } = completedImportFixture();
     const startedAt = Date.now();
@@ -1133,7 +1278,7 @@ describe('Dynamic Workers DO migration gate', () => {
 
   it('answers a request on a large import with 503 inside the budget and lets the alarm finish it', async () => {
     const { edgeFetch, supervisor, facet, sourceFetch, importerFetch, setAlarm } = setup();
-    const totalRows = 30_000;
+    const totalRows = 100_000;
     const table = { name: 'rows', rowCount: totalRows, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
     const freeze = {
       ok: true, hexId: 'c'.repeat(64), databaseSize: 800 << 20, alarmMs: null, kvCount: 0,
@@ -1177,7 +1322,7 @@ describe('Dynamic Workers DO migration gate', () => {
     expect(now - startedAt).toBeLessThanOrEqual(12_000);
     expect(importedRows).toBeGreaterThan(0);
     expect(importedRows).toBeLessThan(totalRows);
-    expect(setAlarm).toHaveBeenLastCalledWith(now + 1_000);
+    expect(setAlarm).toHaveBeenLastCalledWith(now);
 
     for (let i = 0; i < 10 && (await supervisor.getMigrationState())?.status !== 'migrated'; i += 1) {
       const before = now;
@@ -1193,7 +1338,7 @@ describe('Dynamic Workers DO migration gate', () => {
 
   it('floors the page size when interruptions repeat and regrows it after clean pages', async () => {
     const { createSupervisor, sourceFetch, importerFetch } = setup('wfp');
-    const totalRows = 20_000;
+    const totalRows = 200_000;
     const table = { name: 'rows', rowCount: totalRows, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
     const freeze = {
       ok: true, hexId: 'd'.repeat(64), databaseSize: 64 << 20, alarmMs: null, kvCount: 0,
@@ -1241,17 +1386,17 @@ describe('Dynamic Workers DO migration gate', () => {
     expect(result).toMatchObject({ status: 'migrated' });
     expect(Math.min(...sqlLimits)).toBe(100);
     // The first interruption is retried at full size; only repeats at the same page halve it.
-    expect(sqlLimits.slice(0, 6)).toEqual([1000, 1000, 500, 250, 125, 100]);
-    // Eight clean pages at the floor, then the page doubles back toward 1000.
+    expect(sqlLimits.slice(0, 10)).toEqual([10000, 10000, 5000, 2500, 1250, 625, 312, 156, 100, 100]);
+    // Eight clean pages at the floor, then the page doubles back toward 10000.
     const firstClean = 10;
     expect(sqlLimits.slice(firstClean, firstClean + 8)).toEqual(Array(8).fill(100));
     expect(sqlLimits[firstClean + 8]).toBe(200);
-    expect(Math.max(...sqlLimits.slice(firstClean))).toBe(1000);
+    expect(Math.max(...sqlLimits.slice(firstClean))).toBe(10000);
   });
 
   it('does not shrink the page for a one-off interruption (an eviction after the caller hung up)', async () => {
     const { createSupervisor, sourceFetch, importerFetch } = setup('wfp');
-    const totalRows = 3_000;
+    const totalRows = 30_000;
     importerFetch.mockImplementation(async (request: Request) => {
       switch (new URL(request.url).pathname) {
         case '/__import/schema': return Response.json({ ok: true });
@@ -1293,7 +1438,7 @@ describe('Dynamic Workers DO migration gate', () => {
       try { result = await createSupervisor().migrateFromWfpShim(identity, {}); } catch { /* interrupted */ }
     }
     expect(result).toMatchObject({ status: 'migrated' });
-    expect(new Set(sqlLimits)).toEqual(new Set([1000]));
+    expect(new Set(sqlLimits)).toEqual(new Set([10000]));
     const status = await createSupervisor().getMigrationStatus();
     expect(status).toMatchObject({ state: { status: 'migrated' }, checkpoint: null });
   });

@@ -292,17 +292,28 @@ class ChiridionExportShimDO extends DurableObject {
       if (!sql) return Response.json({ ok: false, error: "No SQLite storage" }, { status: 400 });
       const table = url.searchParams.get("table") || "";
       const afterRowid = Number(url.searchParams.get("afterRowid") ?? String(Number.MIN_SAFE_INTEGER));
-      const limit = Math.max(1, Math.min(1000, Number(url.searchParams.get("limit") ?? "1000")));
       const meta = inspectSingleTable(sql, table);
       if (!meta) return Response.json({ ok: false, error: "Table not found: " + table }, { status: 404 });
 
+      // Opt-in only: already-installed shims ignore maxBytes and retain their 1000-row cap.
+      // Keep OFFSET tables on the old path; large pages are for indexed rowid keysets.
+      const requestedBytes = Number(url.searchParams.get("maxBytes"));
+      const largePage = meta.hasRowid && Number.isFinite(requestedBytes) && requestedBytes > 0;
+      const requestedLimit = Number(url.searchParams.get("limit") ?? "1000");
+      const limit = Math.max(1, Math.min(largePage ? 10000 : 1000,
+        Number.isFinite(requestedLimit) ? Math.floor(requestedLimit) : 1000));
+      // Preserve the legacy byte allowance for wide rows, even for a smaller requested budget.
+      const maxBytes = largePage ? Math.max(768 * 1024, Math.min(4 * 1024 * 1024, requestedBytes)) : 768 * 1024;
+      const encoder = new TextEncoder();
+
       const colSql = meta.columns.map(quoteIdent).join(", ");
-      const rows = [];
+      // Keep only the serialized rows: reuse them for byte accounting, the digest,
+      // and the response instead of retaining encoded objects and stringifying three times.
+      const rowJsonParts = [];
       let nextCursor = null;
       let done = true;
 
-      const maxBytes = 768 * 1024;
-      let approxBytes = 0;
+      let pageBytes = 2; // JSON array brackets; each subsequent row also needs a comma.
 
       if (meta.hasRowid) {
         const raw = sql
@@ -324,14 +335,15 @@ class ChiridionExportShimDO extends DurableObject {
           }
           const rowid = Number(tuple[0]);
           const values = tuple.slice(1).map(encodeTyped);
-          const item = { rowid, values };
-          const itemBytes = JSON.stringify(item).length;
-          if (rows.length > 0 && approxBytes + itemBytes > maxBytes) {
+          const itemJson = JSON.stringify({ rowid, values });
+          const itemBytes = encoder.encode(itemJson).byteLength + (rowJsonParts.length > 0 ? 1 : 0);
+          // Always return at least one row, including an individually oversized value.
+          if (rowJsonParts.length > 0 && pageBytes + itemBytes > maxBytes) {
             truncated = true;
             break;
           }
-          rows.push(item);
-          approxBytes += itemBytes;
+          rowJsonParts.push(itemJson);
+          pageBytes += itemBytes;
           nextCursor = rowid;
         }
         done = !truncated;
@@ -352,29 +364,28 @@ class ChiridionExportShimDO extends DurableObject {
             truncated = true;
             break;
           }
-          const item = { rowid: null, values: tuple.map(encodeTyped) };
-          const itemBytes = JSON.stringify(item).length;
-          if (rows.length > 0 && approxBytes + itemBytes > maxBytes) {
+          const itemJson = JSON.stringify({ rowid: null, values: tuple.map(encodeTyped) });
+          const itemBytes = encoder.encode(itemJson).byteLength + (rowJsonParts.length > 0 ? 1 : 0);
+          if (rowJsonParts.length > 0 && pageBytes + itemBytes > maxBytes) {
             truncated = true;
             break;
           }
-          rows.push(item);
-          approxBytes += itemBytes;
+          rowJsonParts.push(itemJson);
+          pageBytes += itemBytes;
         }
         done = !truncated;
-        nextCursor = done ? null : offset + rows.length;
+        nextCursor = done ? null : offset + rowJsonParts.length;
       }
 
-      const pageDigest = await sha256Hex(JSON.stringify(rows));
-      return Response.json({
-        ok: true,
-        table,
-        columns: meta.columns,
-        hasRowid: meta.hasRowid,
-        rows,
-        nextCursor,
-        done,
-        pageDigest,
+      const rowsJson = "[" + rowJsonParts.join(",") + "]";
+      rowJsonParts.length = 0;
+      const pageDigest = await sha256Hex(rowsJson);
+      // Serialize all metadata normally; only splice in row JSON we just encoded above.
+      // Splitting before/after rows preserves the existing response field order, too.
+      const prefix = JSON.stringify({ ok: true, table, columns: meta.columns, hasRowid: meta.hasRowid });
+      const suffix = JSON.stringify({ nextCursor, done, pageDigest });
+      return new Response(prefix.slice(0, -1) + ',"rows":' + rowsJson + "," + suffix.slice(1), {
+        headers: { "Content-Type": "application/json" },
       });
     }
 

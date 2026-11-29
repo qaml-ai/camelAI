@@ -122,19 +122,32 @@ export class ChiridionMigrationImporterDO extends DurableObject {
 
       const insertCols = hasRowid ? ["rowid", ...columns] : columns;
       const colList = insertCols.map(quoteIdent).join(", ");
-      const placeholders = insertCols.map(() => "?").join(", ");
-      const stmt = "INSERT OR REPLACE INTO " + quoteIdent(table) + " (" + colList + ") VALUES (" + placeholders + ")";
+      const placeholders = "(" + insertCols.map(() => "?").join(", ") + ")";
+      const insertPrefix = "INSERT OR REPLACE INTO " + quoteIdent(table) + " (" + colList + ") VALUES ";
+      // Durable Object SQLite accepts at most 100 bound parameters per statement.
+      // Amortize SQL calls without retaining a second decoded copy of the page.
+      const rowsPerStatement = Math.max(1, Math.floor(100 / insertCols.length));
+      const fullStatement = insertPrefix + Array(rowsPerStatement).fill(placeholders).join(", ");
 
       const readBackRows = [];
       this.ctx.storage.transactionSync(() => {
         sql.exec("PRAGMA defer_foreign_keys = ON");
-        for (const row of rows) {
-          const decoded = row.values.map(decodeTyped);
-          const params = hasRowid ? [row.rowid, ...decoded] : decoded;
-          sql.exec(stmt, ...params);
-          if (!hasRowid) {
-            readBackRows.push({ rowid: null, values: decoded.map(encodeTyped) });
+        for (let offset = 0; offset < rows.length; offset += rowsPerStatement) {
+          const count = Math.min(rowsPerStatement, rows.length - offset);
+          const params = [];
+          for (let i = offset; i < offset + count; i += 1) {
+            const row = rows[i];
+            const decoded = row.values.map(decodeTyped);
+            if (hasRowid) params.push(row.rowid);
+            params.push(...decoded);
+            if (!hasRowid) {
+              readBackRows.push({ rowid: null, values: decoded.map(encodeTyped) });
+            }
           }
+          const statement = count === rowsPerStatement
+            ? fullStatement
+            : insertPrefix + Array(count).fill(placeholders).join(", ");
+          sql.exec(statement, ...params);
         }
         if (hasRowid) {
           const firstRowid = Number(rows[0].rowid);

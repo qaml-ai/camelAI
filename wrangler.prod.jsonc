@@ -71,7 +71,6 @@
     "TAIL_WORKER_NAME": "chiridion-user-logs-tail",
     "CF_ZONE_ID": "94f647d6b1658a287820a83d09492c73",
     "CF_CUSTOM_HOSTNAME_FALLBACK": "custom-domains.camelai.app",
-    "CF_DCV_DELEGATION_UUID": "1b7fee6764db9b60",
     // Per-app user-app CPU limits (workers/main/src/user-app-cost-controls-policy.ts).
     // Read-heavy enterprise apps whose Durable Object calls run longer than the
     // 15 s default; 0 leaves them on Cloudflare's default limit.

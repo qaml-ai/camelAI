@@ -128,4 +128,29 @@ describe('RPC failure ownership', () => {
     expect(events).not.toContain('envelope.unwrap.after');
     expect(scope.waitUntil).not.toHaveBeenCalled();
   });
+
+  it('detaches a raw call rejection before disposing its owner exactly once', async () => {
+    const events: string[] = [];
+    const remoteError = Object.assign(new Error('synthetic raw rejection'), {
+      code: 'DYNAMIC_MIGRATION_PENDING', capability: { ping() {} },
+    });
+    const dispose = vi.fn(() => {
+      events.push('call.disposed');
+      remoteError.message = 'disposed owner';
+      remoteError.code = 'DISPOSED';
+    });
+    const call = Object.assign(Promise.reject(remoteError), { [Symbol.dispose]: dispose });
+
+    const error = await forwardRpcResult({ waitUntil: vi.fn() }, call, undefined, (phase) => events.push(phase))
+      .then(() => { throw new Error('expected rejection'); }, (rejection: unknown) => rejection);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBe(remoteError);
+    expect(error).toMatchObject({ name: 'Error', message: 'synthetic raw rejection', code: 'DYNAMIC_MIGRATION_PENDING' });
+    expect(Object.hasOwn(error as Error, 'capability')).toBe(false);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(events.indexOf('rpc.forward.error')).toBeGreaterThan(-1);
+    expect(events.indexOf('rpc.forward.error')).toBeLessThan(events.indexOf('call.disposed'));
+    expect(events).not.toContain('envelope.unwrap.before');
+  });
 });

@@ -183,6 +183,10 @@ export async function forwardRpcResult<T, R = T>(
     }
     observeRpc(observe, 'rpc.result.return', { release, valueType: typeof result });
     return result as R;
+  } catch (error) {
+    const detached = brokeredFailureToError(toBrokeredFailure(error));
+    observeRpc(observe, 'rpc.forward.error', rpcErrorMetadata(detached));
+    throw detached;
   } finally {
     observeRpc(observe, 'rpc.finally.before', { release });
     if (release) releaseCall();

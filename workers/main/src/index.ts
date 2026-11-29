@@ -18,7 +18,7 @@ import {
   normalizePathForObservability,
   recordErrorEvent,
 } from './observability.js';
-import { handleSlackEventsQueue } from './slack-events-queue.js';
+import { handleSlackEventsDeadLetterQueue, handleSlackEventsQueue } from './slack-events-queue.js';
 import type { AppScreenshotJob } from './screenshot-queue.js';
 import type { SlackEventQueueMessage } from './slack-types.js';
 import type { DiscordEventQueueMessage } from './discord-types.js';
@@ -380,6 +380,9 @@ export default {
         batch as MessageBatch<AppScreenshotJob>,
         env
       );
+    }
+    if (batch.queue.startsWith('chiridion-app-slack-events-dlq')) {
+      return handleSlackEventsDeadLetterQueue(batch as MessageBatch<SlackEventQueueMessage>, env);
     }
     if (batch.queue.startsWith('chiridion-app-slack-events')) {
       return handleSlackEventsQueue(batch as MessageBatch<SlackEventQueueMessage>, env);

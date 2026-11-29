@@ -170,7 +170,17 @@
     ],
     "consumers": [
       { "queue": "chiridion-app-screenshots-staging" },
-      { "queue": "chiridion-app-slack-events-staging" },
+      {
+        "queue": "chiridion-app-slack-events-staging",
+        "max_retries": 5,
+        "dead_letter_queue": "chiridion-app-slack-events-dlq-staging"
+      },
+      {
+        "queue": "chiridion-app-slack-events-dlq-staging",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1,
+        "max_retries": 3
+      },
       {
         "queue": "chiridion-app-discord-events-staging",
         "max_batch_size": 10,

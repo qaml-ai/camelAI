@@ -822,7 +822,7 @@ export async function handleSlackOAuthCallback({
   }
 }
 
-async function resolveSlackInstallationForEvent(
+export async function resolveSlackInstallationForEvent(
   env: RouteContext["env"],
   payload: SlackEventCallbackPayload,
 ): Promise<SlackResolvedInstallation> {
@@ -1168,6 +1168,11 @@ export async function processSlackEventCallback(
     userName: `Slack ${userId}`,
     userEmail: null,
     message: userMessage,
+    // Stable across queue redeliveries: a retry after the runtime already
+    // accepted this message must not start a second turn.
+    clientMessageId: event.ts
+      ? `slack:${installation.teamId}:${channelId}:${event.ts}`
+      : undefined,
   });
 
   if (enqueueResult.status === "busy") {

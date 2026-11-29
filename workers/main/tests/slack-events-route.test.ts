@@ -4,7 +4,12 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 vi.mock("../src/agent-runtime/channel-turns.js", async (importOriginal) =>
   (await import("./helpers/channel-turn-recorder")).recordChannelTurns(await importOriginal<object>()));
 import { handleSlackEvents, processSlackEventCallback } from '../src/routes/integrations.js';
-import { handleSlackEventsQueue } from '../src/slack-events-queue.js';
+import {
+  handleSlackEventsDeadLetterQueue,
+  handleSlackEventsQueue,
+  SLACK_DEAD_LETTER_NOTICE_TEXT,
+  slackBusyRetryDelaySeconds,
+} from '../src/slack-events-queue.js';
 import type { SlackEventQueueMessage } from '../src/slack-types.js';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
 
@@ -333,7 +338,7 @@ describe('handleSlackEvents', () => {
               },
               received_at: Date.now(),
             },
-            attempts: 99,
+            attempts: 3,
             ack,
             retry,
           },
@@ -363,8 +368,117 @@ describe('handleSlackEvents', () => {
     }
 
     expect(startInitialUserMessage).toHaveBeenCalledTimes(1);
-    expect(retry).toHaveBeenCalledWith({ delaySeconds: 30 });
+    expect(startInitialUserMessage.mock.calls[0][0]).toMatchObject({
+      clientMessageId: 'slack:T123:C123:1700000000.000102',
+    });
+    expect(retry).toHaveBeenCalledWith({ delaySeconds: 90 });
     expect(ack).not.toHaveBeenCalled();
+  });
+
+  it('grows the busy backoff with the attempt, capped', () => {
+    expect(slackBusyRetryDelaySeconds(1)).toBe(30);
+    expect(slackBusyRetryDelaySeconds(2)).toBe(60);
+    expect(slackBusyRetryDelaySeconds(5)).toBe(150);
+    expect(slackBusyRetryDelaySeconds(99)).toBe(300);
+    expect(slackBusyRetryDelaySeconds(Number.NaN)).toBe(30);
+  });
+
+  it('never acks a failing message in code: the platform dead-letters it after max_retries', async () => {
+    const ack = vi.fn();
+    const retry = vi.fn();
+    const writeDataPoint = vi.fn();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await handleSlackEventsQueue({
+        messages: [
+          {
+            body: {
+              payload: {
+                type: 'event_callback',
+                team_id: 'T-missing',
+                event_id: 'EvFail',
+                event: { type: 'message', channel: 'C1', channel_type: 'im', user: 'U1', ts: '1.1', text: 'hi' },
+              },
+              received_at: Date.now(),
+            },
+            attempts: 5,
+            ack,
+            retry,
+          },
+        ],
+      } as never, {
+        APP_KV: createMockKV(),
+        ERROR_ANALYTICS: { writeDataPoint },
+        SLACK_TEAM_REGISTRY: { idFromName: (id: string) => id, get: () => ({ listInstallations: async () => [] }) },
+      } as never);
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(ack).not.toHaveBeenCalled();
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(writeDataPoint).toHaveBeenCalledTimes(1);
+    expect(writeDataPoint.mock.calls[0][0].blobs[0]).toBe('slack_event_retried');
+  });
+
+  it('dead letter: records the drop, tells the channel once a minute, acks', async () => {
+    const kv = createMockKV();
+    const registry = slackInstallationRegistry();
+    const encrypted = await encryptCredentials(
+      { access_token: 'xoxb-token', team_id: 'T123', bot_user_id: 'B123' },
+      'secret',
+    );
+    const writeDataPoint = vi.fn();
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ ok: true, ts: '2' }), { status: 200 }));
+    const message = (eventId: string) => ({
+      body: {
+        payload: {
+          type: 'event_callback',
+          team_id: 'T123',
+          event_id: eventId,
+          event: {
+            type: 'message',
+            channel: 'C123',
+            channel_type: 'channel',
+            user: 'U123',
+            ts: '1700000000.000200',
+            thread_ts: '1700000000.000100',
+            text: '<@B123> hello',
+          },
+        },
+        received_at: Date.now(),
+      },
+      attempts: 5,
+      ack: vi.fn(),
+      retry: vi.fn(),
+    });
+    const first = message('EvDead1');
+    const second = message('EvDead2');
+    const env = {
+      APP_KV: kv,
+      ERROR_ANALYTICS: { writeDataPoint },
+      SLACK_TEAM_REGISTRY: registry.namespace,
+      INTEGRATION_SECRET_KEY: 'secret',
+      ORG: createSlackOrgNamespace(encrypted),
+    } as never;
+
+    await handleSlackEventsDeadLetterQueue({ messages: [first, second] } as never, env, fetchFn as never);
+
+    expect(first.ack).toHaveBeenCalledTimes(1);
+    expect(second.ack).toHaveBeenCalledTimes(1);
+    expect(first.retry).not.toHaveBeenCalled();
+    expect(second.retry).not.toHaveBeenCalled();
+    // One notice for the channel; the second drop within a minute is suppressed.
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://slack.com/api/chat.postMessage');
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer xoxb-token');
+    expect(JSON.parse(init.body as string)).toEqual({
+      channel: 'C123',
+      thread_ts: '1700000000.000100',
+      text: SLACK_DEAD_LETTER_NOTICE_TEXT,
+    });
+    const dropped = writeDataPoint.mock.calls.filter((call) => call[0].blobs[0] === 'slack_event_dead_lettered');
+    expect(dropped).toHaveLength(2);
   });
 
   it('skips oversized Slack event files before downloading them', async () => {

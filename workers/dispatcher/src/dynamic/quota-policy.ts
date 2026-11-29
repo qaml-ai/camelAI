@@ -99,7 +99,7 @@ export function estimateAppUsageCostUsd(rowsRead: number, rowsWritten: number): 
  * Master switch: true means the runaway caps are enforced (fetch 429, RPC throw, alarms deferred to the next UTC day).
  * While false, a runaway app is only observed (observed quota_trip metric + log). Flip after reviewing the would-block list.
  */
-export const APP_QUOTA_ENFORCEMENT = false;
+export const APP_QUOTA_ENFORCEMENT = true;
 
 /** Enterprise (the SECLOCK protection tier) and exempt apps are never limited. */
 export function isQuotaExemptTier(tier: AppQuotaTier): boolean {

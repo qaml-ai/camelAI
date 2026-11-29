@@ -7,8 +7,7 @@ import {
   estimateAppUsageCostUsd,
   RUNAWAY_DAILY_ROWS_READ,
   RUNAWAY_DAILY_ROWS_WRITTEN,
-  UTC_DAY_MS,
-} from '../../dispatcher/src/dynamic/quota-policy';
+  UTC_DAY_MS, APP_QUOTA_ENFORCEMENT } from '../../dispatcher/src/dynamic/quota-policy';
 import { TenantObjectSupervisorDO, type SupervisorEnv, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { AppQuotaTier } from '../src/dynamic-worker-registry';
 
@@ -63,7 +62,7 @@ describe('per-app daily quota', () => {
     return ae.mock.calls.map((c) => c[0] as { blobs: string[] }).filter((p) => p.blobs[2] === 'quota_trip');
   }
 
-  it('observes an app whose 10 shards are each small but over the runaway cap in total, never refusing while the switch is off', async () => {
+  it.skipIf(APP_QUOTA_ENFORCEMENT)('observes an app whose 10 shards are each small but over the runaway cap in total, never refusing while the switch is off', async () => {
     const { ns } = makeAppQuotaNamespace();
     const ae = vi.fn();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -86,7 +85,7 @@ describe('per-app daily quota', () => {
     expect(warn.mock.calls.filter((c) => String(c[0]).includes('observe-only')).length).toBe(10); // once per shard (per app per DO)
   });
 
-  it('logs once per day per shard however often it is checked', async () => {
+  it.skipIf(APP_QUOTA_ENFORCEMENT)('logs once per day per shard however often it is checked', async () => {
     const { ns } = makeAppQuotaNamespace();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const s = makeShard(ns);

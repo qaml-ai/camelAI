@@ -46,15 +46,35 @@ import {
 } from './migration-protocol';
 import {
   checkShardQuota,
+  currentUtcDayBucket,
   deferredAlarmTimeMs,
   emitAppUsageMetric,
   quotaLimitsForTier,
   resolveQuotaTier,
   rolloverShardQuotaState,
   type PersistedShardQuotaState,
+  type AppQuotaVerdict,
 } from './quota-policy';
+import type { AppQuotaDO } from './app-quota-do';
 
 const META_IDENTITY_KEY = '__chiridion_meta:identity';
+/** App-level verdict cache TTL: the hot path makes no extra round trip inside this window. */
+export const APP_QUOTA_VERDICT_TTL_MS = 30_000;
+/** Flush early once this many unreported rows pile up on a shard. */
+export const APP_QUOTA_FLUSH_ROWS_WRITTEN = 1_000;
+export const APP_QUOTA_FLUSH_ROWS_READ = 500_000;
+const APP_QUOTA_FAIL_OPEN_TTL_MS = 10_000;
+
+interface AppQuotaLocal {
+  unflushedRead: number;
+  unflushedWritten: number;
+  lastFlushAt: number;
+  verdict?: AppQuotaVerdict;
+  expiresAt: number;
+  inFlight?: Promise<void>;
+  failOpenCount: number;
+}
+
 export const META_QUOTA_KEY = '__chiridion_meta:quota';
 const META_MIGRATION_KEY = '__chiridion_meta:migration';
 
@@ -82,6 +102,7 @@ export interface SupervisorEnv {
   ORG?: DurableObjectNamespace<OrgDO>;
   USER_APP_LOADER?: WorkerLoader;
   APP_USAGE_AE?: AnalyticsEngineDataset;
+  APP_QUOTA?: DurableObjectNamespace<AppQuotaDO>;
   ERROR_ANALYTICS?: AnalyticsEngineDataset;
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
   MAIN_APP_URL?: string;
@@ -253,6 +274,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private lastQuotaPersistAt = 0;
   private unsavedQuotaRowsRead = 0;
   private unsavedQuotaRowsWritten = 0;
+  private appQuotaLocal?: AppQuotaLocal;
   private activeBundleMeta: BundleMeta | null = null;
   private bundleReads?: Map<string, BundleRead>;
   private bundleLoads?: Map<string, Promise<DynamicWorkerBundleRecord | null>>;
@@ -302,6 +324,96 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     this.unsavedQuotaRowsRead = 0;
     this.unsavedQuotaRowsWritten = 0;
     await this.ctx.storage.put(META_QUOTA_KEY, state);
+  }
+
+  private appQuotaState(): AppQuotaLocal {
+    return (this.appQuotaLocal ??= { unflushedRead: 0, unflushedWritten: 0, lastFlushAt: 0, expiresAt: 0, failOpenCount: 0 });
+  }
+
+  /** Report the unflushed delta to the per-app counter and cache the verdict. */
+  private flushAppQuota(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<void> {
+    const local = this.appQuotaState();
+    const ns = this.env.APP_QUOTA;
+    if (!ns || tier === 'exempt') return Promise.resolve();
+    if (local.inFlight) return local.inFlight;
+    const rowsRead = local.unflushedRead;
+    const rowsWritten = local.unflushedWritten;
+    local.unflushedRead = 0;
+    local.unflushedWritten = 0;
+    const run = (async () => {
+      try {
+        const stub = ns.get(ns.idFromName(identity.dispatchScriptName));
+        const verdict = await stub.report({ tier, rowsRead, rowsWritten });
+        const now = Date.now();
+        local.verdict = verdict;
+        local.lastFlushAt = now;
+        local.expiresAt = now + APP_QUOTA_VERDICT_TTL_MS;
+      } catch (error) {
+        // Fail open: the per-shard quota still applies. Keep the delta for the next flush.
+        local.unflushedRead += rowsRead;
+        local.unflushedWritten += rowsWritten;
+        local.failOpenCount += 1;
+        local.verdict = undefined;
+        local.expiresAt = Date.now() + APP_QUOTA_FAIL_OPEN_TTL_MS;
+        local.lastFlushAt = Date.now();
+        console.warn('[app-quota] counter unreachable, failing open', {
+          dispatchScriptName: identity.dispatchScriptName,
+          failOpenCount: local.failOpenCount,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        emitAppUsageMetric(this.env.APP_USAGE_AE, {
+          dispatchScriptName: identity.dispatchScriptName,
+          orgId,
+          className: identity.className,
+          eventKind: 'app_quota_fail_open',
+          quotaTier: tier,
+          scope: 'app',
+        });
+      } finally {
+        local.inFlight = undefined;
+      }
+    })();
+    local.inFlight = run;
+    return run;
+  }
+
+  /**
+   * Returns the app-level verdict when the app is over its daily total, else null.
+   * Cached for APP_QUOTA_VERDICT_TTL_MS; a refresh is one DO round trip per shard per TTL.
+   */
+  private async checkAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<AppQuotaVerdict | null> {
+    if (!this.env.APP_QUOTA || tier === 'exempt') return null;
+    const local = this.appQuotaState();
+    const day = currentUtcDayBucket();
+    const fresh = () => local.expiresAt > Date.now() && (local.verdict === undefined || local.verdict.day === day);
+    if (!fresh()) await this.flushAppQuota(identity, orgId, tier);
+    return local.verdict?.over && local.verdict.day === day ? local.verdict : null;
+  }
+
+  private noteAppQuotaUsage(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier, rowsRead: number, rowsWritten: number): void {
+    if (!this.env.APP_QUOTA || tier === 'exempt') return;
+    const local = this.appQuotaState();
+    local.unflushedRead += rowsRead;
+    local.unflushedWritten += rowsWritten;
+    const due =
+      local.unflushedRead >= APP_QUOTA_FLUSH_ROWS_READ ||
+      local.unflushedWritten >= APP_QUOTA_FLUSH_ROWS_WRITTEN ||
+      (local.unflushedRead + local.unflushedWritten > 0 && Date.now() - local.lastFlushAt >= APP_QUOTA_VERDICT_TTL_MS);
+    if (due) {
+      this.ctx.waitUntil(this.flushAppQuota(identity, orgId, tier));
+    }
+  }
+
+  private appQuotaTripped(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): void {
+    emitAppUsageMetric(this.env.APP_USAGE_AE, {
+      dispatchScriptName: identity.dispatchScriptName,
+      orgId,
+      className: identity.className,
+      eventKind: 'quota_trip',
+      quotaTier: tier,
+      quotaTripped: true,
+      scope: 'app',
+    });
   }
 
   private async resolveAppAndBundle<T>(
@@ -512,6 +624,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const state = await this.loadQuotaState();
       state.rowsRead += metrics.rowsRead;
       state.rowsWritten += metrics.rowsWritten;
+      this.noteAppQuotaUsage(identity, orgId, quotaTier, metrics.rowsRead, metrics.rowsWritten);
       if (metrics.trips > 0) {
         state.trips += metrics.trips;
         state.lastTripReason = metrics.lastTripReason;
@@ -602,6 +715,22 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           limit: preCheck.limit,
           observed: preCheck.observed,
           headerReason: preCheck.reason ?? 'quota_exceeded',
+          retryAfterSeconds: 60,
+        });
+      }
+
+      const appVerdict = await this.checkAppLimit(identity, accessInfo.org_id, quotaTier);
+      if (appVerdict) {
+        this.appQuotaTripped(identity, accessInfo.org_id, quotaTier);
+        return createQuotaExceededResponse({
+          request,
+          mainAppUrl: this.env.MAIN_APP_URL,
+          tier: quotaTier,
+          error: 'Durable Object quota exceeded',
+          reason: appVerdict.reason,
+          limit: appVerdict.limit,
+          observed: appVerdict.observed,
+          headerReason: appVerdict.reason ?? 'app_quota_exceeded',
           retryAfterSeconds: 60,
         });
       }
@@ -705,6 +834,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         });
         throw new Error(`Durable Object quota exceeded (${preCheck.reason})`);
       }
+      const appVerdict = await this.checkAppLimit(identity, accessInfo.org_id, quotaTier);
+      if (appVerdict) {
+        this.appQuotaTripped(identity, accessInfo.org_id, quotaTier);
+        throw new Error(`Durable Object quota exceeded (${appVerdict.reason})`);
+      }
 
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
@@ -764,8 +898,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const limits = quotaLimitsForTier(quotaTier);
       const preCheck = checkShardQuota({ tier: quotaTier, daily: quotaState });
       const alarmBudgetSpent = limits !== null && quotaState.alarmsFired >= limits.alarmDailyBudget;
-      if (!preCheck.allowed || alarmBudgetSpent) {
-        emitAppUsageMetric(this.env.APP_USAGE_AE, {
+      const appVerdict = preCheck.allowed && !alarmBudgetSpent
+        ? await this.checkAppLimit(identity, accessInfo.org_id, quotaTier)
+        : null;
+      if (appVerdict) this.appQuotaTripped(identity, accessInfo.org_id, quotaTier);
+      if (!preCheck.allowed || alarmBudgetSpent || appVerdict) {
+        if (!appVerdict) emitAppUsageMetric(this.env.APP_USAGE_AE, {
           dispatchScriptName: identity.dispatchScriptName,
           orgId: accessInfo.org_id,
           className: identity.className,

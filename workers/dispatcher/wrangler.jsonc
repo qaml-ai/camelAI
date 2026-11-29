@@ -43,10 +43,12 @@
 	"durable_objects": {
 		"bindings": [
 			{ "name": "ORG", "class_name": "OrgDO", "script_name": "chiridion-app" },
-			{ "name": "TENANT_DO_SUPERVISOR", "class_name": "TenantObjectSupervisorDO" }
+			{ "name": "TENANT_DO_SUPERVISOR", "class_name": "TenantObjectSupervisorDO" },
+			{ "name": "APP_QUOTA", "class_name": "AppQuotaDO" }
 		]
 	},
 	"migrations": [
-		{ "tag": "v1", "new_sqlite_classes": ["TenantObjectSupervisorDO"] }
+		{ "tag": "v1", "new_sqlite_classes": ["TenantObjectSupervisorDO"] },
+		{ "tag": "v2", "new_sqlite_classes": ["AppQuotaDO"] }
 	]
 }

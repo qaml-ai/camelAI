@@ -1,0 +1,56 @@
+/**
+ * Per-app daily row counter. One instance per dispatchScriptName. Supervisor shards
+ * report usage deltas in batches and get back the app-level verdict.
+ *
+ * Cost: the in-memory totals are authoritative while the instance is alive and are
+ * persisted (one KV row) at most once per APP_QUOTA_PERSIST_INTERVAL_MS, or when the
+ * app flips to "over". Eviction can lose at most that window of deltas (fail-soft).
+ */
+
+import { DurableObject } from 'cloudflare:workers';
+import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
+import { checkAppQuota, currentUtcDayBucket, type AppQuotaVerdict } from './quota-policy';
+
+export const APP_QUOTA_STATE_KEY = 'app_quota:v1';
+export const APP_QUOTA_PERSIST_INTERVAL_MS = 30_000;
+
+interface AppQuotaState {
+  day: number;
+  rowsRead: number;
+  rowsWritten: number;
+}
+
+export class AppQuotaDO extends DurableObject {
+  private state?: AppQuotaState;
+  private lastPersistAt = 0;
+  private wasOver = false;
+
+  async report(input: { tier: AppQuotaTier; rowsRead: number; rowsWritten: number; now?: number }): Promise<AppQuotaVerdict> {
+    const now = input.now ?? Date.now();
+    const day = currentUtcDayBucket(now);
+    if (!this.state) {
+      const stored = await this.ctx.storage.get<AppQuotaState>(APP_QUOTA_STATE_KEY);
+      this.state = stored ?? { day, rowsRead: 0, rowsWritten: 0 };
+    }
+    let dirty = false;
+    if (this.state.day !== day) {
+      this.state = { day, rowsRead: 0, rowsWritten: 0 };
+      this.wasOver = false;
+      dirty = true;
+    }
+    const read = Math.max(0, Math.floor(input.rowsRead) || 0);
+    const written = Math.max(0, Math.floor(input.rowsWritten) || 0);
+    if (read > 0 || written > 0) {
+      this.state.rowsRead += read;
+      this.state.rowsWritten += written;
+      dirty = true;
+    }
+    const verdict = checkAppQuota({ tier: input.tier, day, ...this.state });
+    if (dirty && (verdict.over !== this.wasOver || now - this.lastPersistAt >= APP_QUOTA_PERSIST_INTERVAL_MS)) {
+      this.wasOver = verdict.over;
+      this.lastPersistAt = now;
+      await this.ctx.storage.put(APP_QUOTA_STATE_KEY, this.state);
+    }
+    return verdict;
+  }
+}

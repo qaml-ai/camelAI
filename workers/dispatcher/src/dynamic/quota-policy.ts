@@ -197,7 +197,37 @@ export function checkShardQuota(input: {
   return { allowed: true };
 }
 
+export type AppQuotaReason = 'app_daily_rows_written' | 'app_daily_rows_read';
+
+export interface AppQuotaVerdict {
+  over: boolean;
+  reason?: AppQuotaReason;
+  limit?: number;
+  observed?: number;
+  /** UTC day bucket the verdict was computed for. */
+  day: number;
+}
+
+/** Per-app (all shards summed) daily check. Same numbers as the per-shard tier caps. */
+export function checkAppQuota(input: {
+  tier: AppQuotaTier;
+  day: number;
+  rowsRead: number;
+  rowsWritten: number;
+}): AppQuotaVerdict {
+  const limits = quotaLimitsForTier(input.tier);
+  if (!limits) return { over: false, day: input.day };
+  if (input.rowsWritten >= limits.maxRowsWrittenPerDay) {
+    return { over: true, reason: 'app_daily_rows_written', limit: limits.maxRowsWrittenPerDay, observed: input.rowsWritten, day: input.day };
+  }
+  if (input.rowsRead >= limits.maxRowsReadPerDay) {
+    return { over: true, reason: 'app_daily_rows_read', limit: limits.maxRowsReadPerDay, observed: input.rowsRead, day: input.day };
+  }
+  return { over: false, day: input.day };
+}
+
 export type AppUsageEventKind =
+  | 'app_quota_fail_open'
   | 'http'
   | 'asset'
   | 'do_fetch'
@@ -222,6 +252,8 @@ export interface AppUsageMetricPoint {
   dbSizeBytes?: number;
   subrequests?: number;
   quotaTripped?: boolean;
+  /** Which quota tripped; omitted means the per-shard quota. */
+  scope?: 'shard' | 'app';
 }
 
 export function emitAppUsageMetric(
@@ -237,6 +269,7 @@ export function emitAppUsageMetric(
         point.className ?? '',
         point.eventKind,
         point.quotaTier,
+        point.scope ?? 'shard',
       ],
       doubles: [
         point.rowsRead ?? 0,

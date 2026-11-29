@@ -84,6 +84,7 @@ export { DataProxyService } from '../../main/src/data-proxy-service';
 export { KVVirtualNamespace } from '../../main/src/kv-virtual-namespace';
 export { R2VirtualBucket } from '../../main/src/r2-virtual-bucket';
 export { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
+export { AppQuotaDO } from './dynamic/app-quota-do';
 export {
   AlarmMediator,
   CodemodeLoaderProxy,

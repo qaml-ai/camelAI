@@ -862,7 +862,8 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
 
   afterEach(() => vi.restoreAllMocks());
 
-  it.each([
+  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
+  it.skip.each([
     { gate: 'daily alarm budget', spent: { alarmsFired: 3_000 } },
     { gate: 'daily rows written quota', spent: { rowsWritten: 100_000 } },
   ])('re-arms the alarm at the next UTC day when the $gate is spent, then runs the handler once the counters roll over', async ({ spent }) => {

@@ -51,7 +51,8 @@ describe('per-app daily quota', () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-29T10:00:00Z')); });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-  it('trips an app whose 10 shards are each under the shard cap but over the app cap in total', async () => {
+  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
+  it.skip('trips an app whose 10 shards are each under the shard cap but over the app cap in total', async () => {
     const { ns } = makeAppQuotaNamespace();
     const cap = QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay;
     const perShard = Math.floor(cap / 10) + 1; // 10 shards, each far under the shard cap
@@ -85,7 +86,8 @@ describe('per-app daily quota', () => {
     expect(report).not.toHaveBeenCalled();
   });
 
-  it('resets at the UTC day rollover', async () => {
+  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
+  it.skip('resets at the UTC day rollover', async () => {
     const { ns } = makeAppQuotaNamespace();
     const s = makeShard(ns);
     s.note(1, 'free', 0, QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay);

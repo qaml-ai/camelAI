@@ -76,7 +76,16 @@ export function resolveQuotaTier(tier: string | undefined): AppQuotaTier {
   return 'free';
 }
 
+/**
+ * Customer apps are never blocked, refused or deferred for their usage (Miguel, 2026-11-29: limits burnt customers).
+ * Every enforcement point reads its limits through this function, so returning null turns every one of them off: the
+ * daily row caps, per-event caps, DB size cap, alarm budgets, and subrequest/DO-hop caps. Cloudflare's own platform
+ * limits still apply. QUOTA_LIMITS_BY_TIER stays as reference data (alerts and the observe-only usage guard read it).
+ */
+export const APP_QUOTA_ENFORCEMENT = false;
+
 export function quotaLimitsForTier(tier: AppQuotaTier): ShardQuotaLimits | null {
+  if (!APP_QUOTA_ENFORCEMENT) return null;
   if (tier === 'exempt') return null;
   return QUOTA_LIMITS_BY_TIER[tier];
 }

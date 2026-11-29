@@ -74,6 +74,11 @@ export async function ensureUsageGuardSchema(db: D1Database): Promise<void> {
       last_success_at INTEGER,
       last_error TEXT
     );
+    CREATE TABLE IF NOT EXISTS app_usage_guard_namespace_owners (
+      namespace_id TEXT PRIMARY KEY,
+      script_name TEXT,
+      resolved_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_usage_guard_status ON app_usage_guard_state(status, updated_at);
     CREATE INDEX IF NOT EXISTS idx_usage_guard_eval_retention ON app_usage_guard_evaluations(created_at);
     CREATE INDEX IF NOT EXISTS idx_usage_guard_events_app ON app_usage_guard_events(app_id, created_at DESC);

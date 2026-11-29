@@ -6,7 +6,12 @@ import {
 } from "../../main/src/usage-guard-state.js";
 import { evaluateUsage, estimatedSqliteCostUsd, USAGE_GUARD_POLICY_VERSION, type UsageWindow } from "./policy.js";
 import { quarantineDispatchScript } from "./quarantine.js";
-import { queryDurableObjectRows } from "./telemetry.js";
+import {
+  createNamespaceOwnerResolver,
+  d1NamespaceOwnerStore,
+  queryDurableObjectRows,
+  type NamespaceOwnerResolver,
+} from "./telemetry.js";
 
 interface Env {
   APP_DB: D1Database;
@@ -261,10 +266,54 @@ async function storeEvaluations(db: D1Database, appId: string, windows: UsageWin
   )));
 }
 
-export async function runUsageGuard(env: Env, now = Date.now()): Promise<void> {
+/** Test seams for a run. */
+export interface RunUsageGuardDeps {
+  sleep?: (ms: number) => Promise<void>;
+  resolver?: NamespaceOwnerResolver;
+}
+
+/** One app's outcome this run, for the run summary. */
+interface AppDecisionLine {
+  app: string;
+  action: "none" | "warn" | "suspend";
+  status: string;
+  reason: string | null;
+  cost15: number;
+  cost60: number;
+  cost1440: number;
+  rowsRead1440: number;
+  rowsWritten1440: number;
+}
+
+function decisionLine(state: GuardStateRow, windows: UsageWindow[], action: AppDecisionLine["action"], reason: string | null): AppDecisionLine {
+  const byWindow = (minutes: number) => windows.find((window) => window.windowMinutes === minutes);
+  return {
+    app: state.dispatch_script_name,
+    action,
+    status: state.status,
+    reason,
+    cost15: byWindow(15)?.estimatedCostUsd ?? 0,
+    cost60: byWindow(60)?.estimatedCostUsd ?? 0,
+    cost1440: byWindow(1440)?.estimatedCostUsd ?? 0,
+    rowsRead1440: byWindow(1440)?.rowsRead ?? 0,
+    rowsWritten1440: byWindow(1440)?.rowsWritten ?? 0,
+  };
+}
+
+export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGuardDeps = {}): Promise<void> {
   await ensureUsageGuardSchema(env.APP_DB);
   const holder = crypto.randomUUID();
-  if (!(await acquireLease(env.APP_DB, holder, now))) return;
+  if (!(await acquireLease(env.APP_DB, holder, now))) {
+    console.log("[usage-guard] run skipped: another run holds the lease");
+    return;
+  }
+  const startedAt = Date.now();
+  // Every decision this run makes, logged as one summary at the end: the guard
+  // used to log only on error, so "enforce" that never suspended anything was
+  // indistinguishable from "nothing to suspend".
+  const decisions: AppDecisionLine[] = [];
+  let suspendCalls = 0;
+  let retriedQuarantines = 0;
   try {
     await env.APP_DB.batch([
       env.APP_DB.prepare("DELETE FROM app_usage_guard_evaluations WHERE created_at < ?").bind(now - RETENTION_MS),
@@ -290,12 +339,21 @@ export async function runUsageGuard(env: Env, now = Date.now()): Promise<void> {
         try {
           priorDecision = state.decision_json ? JSON.parse(state.decision_json) : {};
         } catch {}
+        retriedQuarantines += 1;
         await suspendApp(env, state, state.reason_code ?? "quarantine_retry", priorDecision, now);
       }
     }
 
     const lagMinutes = Math.max(1, Number.parseInt(env.USAGE_GUARD_INGESTION_LAG_MINUTES ?? "5", 10) || 5);
     const windowEnd = Math.floor((now - lagMinutes * 60_000) / 60_000) * 60_000;
+    // One resolver for the whole run: the three windows share its lookups
+    // (bounded, retried, persisted in D1), see telemetry.ts.
+    const resolver = deps.resolver ?? createNamespaceOwnerResolver({
+      accountId: env.CF_ACCOUNT_ID,
+      apiToken: env.CF_API_TOKEN,
+      store: d1NamespaceOwnerStore(env.APP_DB),
+      sleep: deps.sleep,
+    });
     const queryResults = await Promise.all(WINDOWS.map(async (windowMinutes) => ({
       windowMinutes,
       from: windowEnd - windowMinutes * 60_000,
@@ -304,11 +362,23 @@ export async function runUsageGuard(env: Env, now = Date.now()): Promise<void> {
         apiToken: env.CF_API_TOKEN,
         from: windowEnd - windowMinutes * 60_000,
         to: windowEnd,
+        resolver,
       }).then((result) => ({
         ...result,
         usageByScript: new Map(result.usage.map((usage) => [usage.scriptName, usage])),
       })),
     })));
+    const unresolvedNamespaces = [...new Set(queryResults.flatMap((query) => query.result.unresolvedNamespaces))].sort();
+    if (unresolvedNamespaces.length > 0) {
+      // Their rows are missing from this run's usage. Loud, but not fatal: the
+      // apps that did resolve are still evaluated below.
+      console.error("[usage-guard] namespace owners unresolved this run; their usage is not attributed", {
+        count: unresolvedNamespaces.length,
+        namespaceIds: unresolvedNamespaces.slice(0, 20),
+        lookups: resolver.stats.lookups,
+        rateLimited: resolver.stats.rateLimited,
+      });
+    }
 
     for (const state of statesResult.results) {
       if (state.status === "suspended") continue;
@@ -336,6 +406,7 @@ export async function runUsageGuard(env: Env, now = Date.now()): Promise<void> {
       await storeEvaluations(env.APP_DB, state.app_id, windows, now);
       const decision = evaluateUsage(windows);
       const probation = state.status === "probation" && (state.probation_until ?? 0) > now;
+      decisions.push(decisionLine(state, windows, decision.action, decision.action === "none" ? null : decision.reason));
 
       if (decision.action === "none") {
         if (state.consecutive_over_limit > 0 || (state.status === "probation" && !probation) || state.status === "warned") {
@@ -345,6 +416,7 @@ export async function runUsageGuard(env: Env, now = Date.now()): Promise<void> {
       }
 
       await appendEvent(env.APP_DB, state.app_id, `${mode}_${decision.action}_candidate`, decision, now);
+      console.warn("[usage-guard] decision", { mode, ...decisions[decisions.length - 1], streak: state.consecutive_over_limit });
       if (mode === "observe") continue;
       if (decision.action === "warn") {
         await setState({ db: env.APP_DB, appId: state.app_id, status: probation ? "probation" : "warned", streak: 0, reason: decision.reason, decision, eligibleVersion: state.eligible_script_version, now });
@@ -357,8 +429,28 @@ export async function runUsageGuard(env: Env, now = Date.now()): Promise<void> {
         await setState({ db: env.APP_DB, appId: state.app_id, status: probation ? "probation" : "warned", streak: nextStreak, reason: decision.reason, decision, eligibleVersion: state.eligible_script_version, now });
         continue;
       }
+      suspendCalls += 1;
       await suspendApp(env, { ...state, consecutive_over_limit: nextStreak }, decision.reason, decision, now);
     }
+
+    const counts = { none: 0, warn: 0, suspend: 0 };
+    for (const line of decisions) counts[line.action] += 1;
+    const top = [...decisions].sort((a, b) => b.cost1440 - a.cost1440).slice(0, 5)
+      .map((line) => ({ app: line.app, action: line.action, cost1440: Number(line.cost1440.toFixed(4)), rowsRead1440: line.rowsRead1440 }));
+    console.log("[usage-guard] run", JSON.stringify({
+      mode,
+      trackedApps: statesResult.results.length,
+      evaluated: decisions.length,
+      decisions: counts,
+      suspendCalls,
+      retriedQuarantines,
+      unresolvedNamespaces: unresolvedNamespaces.length,
+      lookups: resolver.stats.lookups,
+      rateLimited: resolver.stats.rateLimited,
+      windowEnd: new Date(windowEnd).toISOString(),
+      durationMs: Date.now() - startedAt,
+      top,
+    }));
   } finally {
     await releaseLease(env.APP_DB, holder);
   }

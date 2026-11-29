@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runUsageGuard } from "../../app-usage-guard/src/index";
 import { evaluateUsage, estimatedSqliteCostUsd, type UsageWindow } from "../../app-usage-guard/src/policy";
 import { quarantineDispatchScript, quarantineModule } from "../../app-usage-guard/src/quarantine";
-import { clearNamespaceScriptCache, queryDurableObjectRows } from "../../app-usage-guard/src/telemetry";
+import {
+  createNamespaceOwnerResolver,
+  d1NamespaceOwnerStore,
+  NAMESPACE_LOOKUP_ATTEMPTS,
+  queryDurableObjectRows,
+} from "../../app-usage-guard/src/telemetry";
 import { refreshAppRegistryAfterDeploy } from "../src/services/deploy";
 import type { Env } from "../src/types";
 import {
@@ -134,8 +139,6 @@ function namespaceResponse(url: string, owners: Record<string, string>) {
 }
 
 describe("Durable Object analytics", () => {
-  afterEach(() => clearNamespaceScriptCache());
-
   it("sums rows by owning script and skips deleted namespaces", async () => {
     const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
@@ -165,27 +168,89 @@ describe("Durable Object analytics", () => {
     })).resolves.toEqual({
       runId: null,
       usage: [{ scriptName: "demo--acme", rowsRead: 4002, rowsWritten: 1002 }],
+      unresolvedNamespaces: [],
     });
     // Namespaces with no usage are never looked up.
     expect(fetcher.mock.calls.filter(([url]) => String(url).includes("ns-idle"))).toEqual([]);
   });
 
-  it("caches namespace owners across queries", async () => {
+  it("resolves each namespace owner once per run, across concurrent windows", async () => {
     const fetcher = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith("/graphql")) return analyticsResponse([{ namespaceId: "ns-a", rowsRead: 1, rowsWritten: 1 }]);
       return namespaceResponse(url, { "ns-a": "demo--acme" });
     });
+    // One resolver per run (what runUsageGuard does); no module-level state.
+    const resolver = createNamespaceOwnerResolver({ accountId: "account", apiToken: "token", fetcher: fetcher as unknown as typeof fetch });
     const query = () => queryDurableObjectRows({
       accountId: "account",
       apiToken: "token",
       from: 1,
       to: 2,
       fetcher: fetcher as unknown as typeof fetch,
+      resolver,
     });
     await Promise.all([query(), query()]);
     await query();
     expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/durable_objects/namespaces/"))).toHaveLength(1);
+    expect(resolver.stats).toEqual({ lookups: 1, rateLimited: 0 });
+  });
+
+  it("persists namespace owners in D1 so the next run makes no lookups", async () => {
+    const db = (testEnv as unknown as { APP_DB: D1Database }).APP_DB;
+    await ensureUsageGuardSchema(db);
+    const nsA = `ns-persist-a-${crypto.randomUUID()}`;
+    const nsGone = `ns-persist-gone-${crypto.randomUUID()}`;
+    const fetcher = vi.fn(async (input: string | URL | Request) => namespaceResponse(String(input), { [nsA]: "demo--acme" }));
+    const first = createNamespaceOwnerResolver({ accountId: "account", apiToken: "token", fetcher: fetcher as unknown as typeof fetch, store: d1NamespaceOwnerStore(db) });
+    const resolved = await first.resolve([nsA, nsGone]);
+    expect(resolved.owners.get(nsA)).toBe("demo--acme");
+    // A 404 (deleted namespace) is a definitive answer and is persisted as null.
+    expect(resolved.owners.get(nsGone)).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    const second = createNamespaceOwnerResolver({ accountId: "account", apiToken: "token", fetcher: fetcher as unknown as typeof fetch, store: d1NamespaceOwnerStore(db) });
+    const again = await second.resolve([nsA, nsGone]);
+    expect(again.owners.get(nsA)).toBe("demo--acme");
+    expect(again.owners.get(nsGone)).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(second.stats.lookups).toBe(0);
+  });
+
+  it("retries a 429 with the provider's Retry-After, bounded in concurrency", async () => {
+    const attempts = new Map<string, number>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      const namespaceId = url.slice(url.lastIndexOf("/") + 1);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight -= 1;
+      const seen = (attempts.get(namespaceId) ?? 0) + 1;
+      attempts.set(namespaceId, seen);
+      if (seen === 1) {
+        return Response.json({ success: false, errors: [{ message: "rate limited" }] }, { status: 429, headers: { "Retry-After": "2" } });
+      }
+      return namespaceResponse(url, Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`ns-${index}`, "demo--acme"])));
+    });
+    const sleeps: number[] = [];
+    const resolver = createNamespaceOwnerResolver({
+      accountId: "account",
+      apiToken: "token",
+      fetcher: fetcher as unknown as typeof fetch,
+      concurrency: 3,
+      sleep: async (ms) => { sleeps.push(ms); },
+    });
+    const ids = Array.from({ length: 10 }, (_, index) => `ns-${index}`);
+    const resolution = await resolver.resolve(ids);
+    expect([...resolution.owners.values()].every((owner) => owner === "demo--acme")).toBe(true);
+    expect(resolution.unresolved.size).toBe(0);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
+    expect(sleeps).toHaveLength(10);
+    expect(sleeps.every((ms) => ms === 2_000)).toBe(true);
+    expect(resolver.stats).toEqual({ lookups: 20, rateLimited: 10 });
   });
 
   it("calls the fetcher unbound, as the runtime's fetch requires", async () => {
@@ -202,7 +267,7 @@ describe("Durable Object analytics", () => {
       from: 1,
       to: 2,
       fetcher: fetcher as unknown as typeof fetch,
-    })).resolves.toEqual({ runId: null, usage: [{ scriptName: "demo--acme", rowsRead: 1, rowsWritten: 1 }] });
+    })).resolves.toEqual({ runId: null, usage: [{ scriptName: "demo--acme", rowsRead: 1, rowsWritten: 1 }], unresolvedNamespaces: [] });
   });
 
   it("fails loudly on query errors instead of reporting zero usage", async () => {
@@ -216,18 +281,40 @@ describe("Durable Object analytics", () => {
     })).rejects.toThrow("Durable Object analytics query failed: not authorized");
   });
 
-  it("fails when a namespace owner cannot be resolved", async () => {
+  it("reports a namespace that stays rate limited as unresolved instead of failing the run", async () => {
     const fetcher = vi.fn(async (input: string | URL | Request) => {
-      if (String(input).endsWith("/graphql")) return analyticsResponse([{ namespaceId: "ns-a", rowsRead: 1, rowsWritten: 1 }]);
-      return Response.json({ success: false, errors: [{ message: "rate limited" }] }, { status: 429 });
+      const url = String(input);
+      if (url.endsWith("/graphql")) {
+        return analyticsResponse([
+          { namespaceId: "ns-a", rowsRead: 1, rowsWritten: 1 },
+          { namespaceId: "ns-limited", rowsRead: 5, rowsWritten: 5 },
+        ]);
+      }
+      if (url.endsWith("/ns-limited")) return Response.json({ success: false, errors: [{ message: "rate limited" }] }, { status: 429 });
+      return namespaceResponse(url, { "ns-a": "demo--acme" });
     });
+    const resolver = createNamespaceOwnerResolver({ accountId: "account", apiToken: "token", fetcher: fetcher as unknown as typeof fetch, sleep: async () => {} });
     await expect(queryDurableObjectRows({
       accountId: "account",
       apiToken: "token",
       from: 1,
       to: 2,
       fetcher: fetcher as unknown as typeof fetch,
-    })).rejects.toThrow("namespace lookup failed for ns-a: rate limited");
+      resolver,
+    })).resolves.toEqual({
+      runId: null,
+      usage: [{ scriptName: "demo--acme", rowsRead: 1, rowsWritten: 1 }],
+      unresolvedNamespaces: ["ns-limited"],
+    });
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/ns-limited"))).toHaveLength(NAMESPACE_LOOKUP_ATTEMPTS);
+  });
+
+  it("does not retry a non-retryable lookup failure", async () => {
+    const fetcher = vi.fn(async () => Response.json({ success: false, errors: [{ message: "forbidden" }] }, { status: 403 }));
+    const resolver = createNamespaceOwnerResolver({ accountId: "account", apiToken: "token", fetcher: fetcher as unknown as typeof fetch, sleep: async () => {} });
+    const resolution = await resolver.resolve(["ns-a"]);
+    expect(resolution.unresolved.get("ns-a")).toContain("forbidden");
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -330,17 +417,34 @@ type GuardTestEnv = {
   USAGE_GUARD_MODE: string;
 };
 
-function guardFetcher(options: { failSettingsOnce?: boolean; failTelemetry?: boolean; onTelemetry?: () => Promise<void> } = {}) {
+function guardFetcher(options: {
+  failSettingsOnce?: boolean;
+  failTelemetry?: boolean;
+  onTelemetry?: () => Promise<void>;
+  /** 429s each namespace lookup answers before succeeding (Infinity: never succeeds). */
+  rateLimitNamespaces?: Record<string, number>;
+  extraNamespaces?: Array<{ namespaceId: string; rowsRead: number; rowsWritten: number }>;
+} = {}) {
   let quarantined = false;
   let settingsFailed = false;
+  const rateLimitsLeft = new Map(Object.entries(options.rateLimitNamespaces ?? {}));
   return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/graphql")) {
       await options.onTelemetry?.();
       if (options.failTelemetry) throw new Error("telemetry unavailable");
-      return analyticsResponse([{ namespaceId: "guard-state-namespace", rowsRead: 0, rowsWritten: 1_000_000 }]);
+      return analyticsResponse([
+        { namespaceId: "guard-state-namespace", rowsRead: 0, rowsWritten: 1_000_000 },
+        ...(options.extraNamespaces ?? []),
+      ]);
     }
     if (url.includes("/durable_objects/namespaces/")) {
+      const namespaceId = url.slice(url.lastIndexOf("/") + 1);
+      const left = rateLimitsLeft.get(namespaceId) ?? 0;
+      if (left > 0) {
+        rateLimitsLeft.set(namespaceId, left - 1);
+        return Response.json({ success: false, errors: [{ message: "rate limited" }] }, { status: 429 });
+      }
       return namespaceResponse(url, { "guard-state-namespace": "guard-state-app--acme" });
     }
     if (url.endsWith("/settings")) {
@@ -428,6 +532,50 @@ describe.sequential("usage guard state machine", () => {
       .bind(appId).first()).toMatchObject({ status: "suspended", quarantine_version: "quarantine-version" });
     expect(JSON.parse(setup.registry.get("script:guard-state-app--acme")!)).toMatchObject({
       usage_guard_status: "suspended",
+    });
+  });
+
+  it("suspends an app over the threshold even when some namespace lookups 429", async () => {
+    const appId = `state-429-${crypto.randomUUID()}`;
+    const setup = await stateEnv(appId, "probation");
+    // The app's own namespace answers 429 twice before resolving; another
+    // namespace with usage never resolves. The old code threw on the first 429
+    // and evaluated nothing; now the app is attributed on retry and suspended,
+    // and the unresolvable namespace is reported, not fatal.
+    const fetcher = guardFetcher({
+      rateLimitNamespaces: { "guard-state-namespace": 2, "never-resolves": Number.POSITIVE_INFINITY },
+      extraNamespaces: [{ namespaceId: "never-resolves", rowsRead: 50_000_000, rowsWritten: 0 }],
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    let errorCalls: unknown[][] = [];
+    let logCalls: unknown[][] = [];
+    try {
+      await runUsageGuard(setup.env, Date.now(), { sleep: async () => {} });
+    } finally {
+      errorCalls = errorSpy.mock.calls;
+      logCalls = logSpy.mock.calls;
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+    expect(await setup.env.APP_DB.prepare("SELECT status FROM app_usage_guard_state WHERE app_id = ?")
+      .bind(appId).first()).toMatchObject({ status: "suspended" });
+    // One resolver per run: the never-resolving namespace was tried exactly
+    // NAMESPACE_LOOKUP_ATTEMPTS times in total, not once per window.
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/never-resolves"))).toHaveLength(NAMESPACE_LOOKUP_ATTEMPTS);
+    expect(errorCalls).toContainEqual([
+      "[usage-guard] namespace owners unresolved this run; their usage is not attributed",
+      expect.objectContaining({ count: 1, namespaceIds: ["never-resolves"] }),
+    ]);
+    const summary = logCalls.find((call) => call[0] === "[usage-guard] run");
+    expect(summary).toBeDefined();
+    expect(JSON.parse(summary![1] as string)).toMatchObject({
+      mode: "enforce",
+      decisions: { suspend: 1 },
+      suspendCalls: 1,
+      unresolvedNamespaces: 1,
+      top: [expect.objectContaining({ app: "guard-state-app--acme", action: "suspend" })],
     });
   });
 

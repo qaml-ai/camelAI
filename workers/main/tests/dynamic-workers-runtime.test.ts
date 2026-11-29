@@ -501,6 +501,9 @@ describe("enterprise tier & zero-data-loss migration protocol", () => {
     expect(shim).toContain("/__migrate/export-kv");
     expect(shim).toContain("/__migrate/verify");
     expect(MIGRATION_IMPORTER_FACET_SOURCE).toContain("export class ChiridionMigrationImporterDO extends DurableObject");
+    // An AUTOINCREMENT table that is empty at export has no sqlite_sequence row: finalize must insert it, not only update.
+    expect(MIGRATION_IMPORTER_FACET_SOURCE).toContain("INSERT INTO sqlite_sequence(name, seq) SELECT ?, ? WHERE NOT EXISTS");
+    expect(MIGRATION_IMPORTER_FACET_SOURCE).not.toContain("ignore if table has no sequence row yet");
     expect(MIGRATION_IMPORTER_FACET_SOURCE).toContain("PRAGMA defer_foreign_keys = ON");
   });
 

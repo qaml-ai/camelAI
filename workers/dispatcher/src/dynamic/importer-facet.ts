@@ -204,15 +204,19 @@ export class ChiridionMigrationImporterDO extends DurableObject {
         }
         if (seqEntries.length > 0) {
           for (const entry of seqEntries) {
-            try {
-              sql.exec(
-                "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?",
-                entry.seq,
-                entry.name,
-              );
-            } catch {
-              // sqlite_sequence is already updated by explicit rowid inserts; ignore if table has no sequence row yet.
-            }
+            // Explicit rowid inserts already advanced the sequence for non-empty tables; an AUTOINCREMENT
+            // table that is empty at export has no sequence row yet, so insert it or ids would be reused.
+            sql.exec(
+              "INSERT INTO sqlite_sequence(name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
+              entry.name,
+              entry.seq,
+              entry.name,
+            );
+            sql.exec(
+              "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?",
+              entry.seq,
+              entry.name,
+            );
           }
         }
       });

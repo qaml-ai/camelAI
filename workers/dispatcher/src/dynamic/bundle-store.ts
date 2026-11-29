@@ -70,6 +70,12 @@ let bundleLruBytes = 0;
 
 const MAX_METADATA_CACHE_ENTRIES = 512;
 const ENV_CACHE_TTL_MS = 60_000;
+/**
+ * A cold managed-env miss has no last-good value to fall back on, and most apps
+ * (no env vars at all) would 5xx on a single transient OrgDO blip. One short
+ * retry absorbs that; a second failure is still fail-closed (never an empty overlay).
+ */
+export const MANAGED_ENV_COLD_RETRY_DELAY_MS = 150;
 const envVarCache = new Map<string, { expiresAt: number; vars: ManagedAppEnvVar[]; envHash: string }>();
 const SECRETS_CACHE_TTL_MS = 5 * 60_000;
 const migratedSecretsCache = new Map<string, { expiresAt: number; vars: ManagedAppEnvVar[] }>();
@@ -340,20 +346,35 @@ export async function loadManagedEnvOverlay(
     return { vars: cached.vars, envHash: cached.envHash };
   }
 
-  try {
-    const stub = env.ORG.get(env.ORG.idFromName(orgId)) as unknown as {
+  const read = async () => {
+    const stub = env.ORG!.get(env.ORG!.idFromName(orgId)) as unknown as {
       getAppEnvVarsForDeploy?: (name: string) => Promise<ManagedAppEnvVar[]>;
     };
     if (typeof stub.getAppEnvVarsForDeploy !== 'function') {
-      return { vars: [], envHash: '0' };
+      return { vars: [] as ManagedAppEnvVar[], envHash: '0' };
     }
     const vars = await stub.getAppEnvVarsForDeploy(scriptName);
     const envHash = await computeEnvHash(vars);
     setMetadataCacheEntry(envVarCache, cacheKey, { expiresAt: now + ENV_CACHE_TTL_MS, vars, envHash });
     return { vars, envHash };
-  } catch (error) {
-    const stale = cached ? { vars: cached.vars, envHash: cached.envHash } : undefined;
-    return recoverOverlayRead(env, { operation: 'managed_env', dispatchScriptName, orgId }, error, stale);
+  };
+  try {
+    return await read();
+  } catch (firstError) {
+    if (cached) {
+      return recoverOverlayRead(env, { operation: 'managed_env', dispatchScriptName, orgId }, firstError, {
+        vars: cached.vars,
+        envHash: cached.envHash,
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, MANAGED_ENV_COLD_RETRY_DELAY_MS));
+    try {
+      return await read();
+    } catch (error) {
+      return recoverOverlayRead<{ vars: ManagedAppEnvVar[]; envHash: string }>(
+        env, { operation: 'managed_env', dispatchScriptName, orgId }, error, undefined,
+      );
+    }
   }
 }
 

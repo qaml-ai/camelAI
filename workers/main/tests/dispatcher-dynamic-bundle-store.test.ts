@@ -4,6 +4,7 @@ import {
   clearBundleStoreCachesForTest,
   DynamicEnvOverlayError,
   DYNAMIC_LOGS_TAIL_KV_PREFIX,
+  MANAGED_ENV_COLD_RETRY_DELAY_MS,
   isDynamicLogsTailEnabled,
   loadDynamicBundleRecord,
   loadDynamicEnvOverlay,
@@ -258,14 +259,38 @@ describe("dispatcher env overlay read failures", () => {
     return { env, writeDataPoint };
   }
 
-  it("fails a cold managed env read and never rotates the facet on an empty overlay", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const getAppEnvVarsForDeploy = vi.fn(async () => [{ key: "APP_SETTING", value: "configured", isSecret: false }]);
+  it("retries a cold managed env read once after a transient OrgDO failure and boots on success", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const getAppEnvVarsForDeploy = vi.fn(async () => [] as ManagedAppEnvVar[]);
     getAppEnvVarsForDeploy.mockRejectedValueOnce(new Error("OrgDO unavailable"));
     const { env, writeDataPoint } = orgEnv(getAppEnvVarsForDeploy);
     const record = makeRecord([]);
 
-    await expect(loadDynamicEnvOverlay(env, record, 3)).rejects.toThrow(/managed_env overlay for demo--acme85/);
+    const startedAt = Date.now();
+    const overlay = await loadDynamicEnvOverlay(env, record, 3);
+
+    expect(overlay).toEqual({ vars: [], envHash: "0" });
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledTimes(2);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(MANAGED_ENV_COLD_RETRY_DELAY_MS - 5);
+    expect(writeDataPoint).not.toHaveBeenCalled();
+    expect(errorLog).not.toHaveBeenCalled();
+    // The successful retry is cached like any other read.
+    await loadDynamicEnvOverlay(env, record, 3);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails a cold managed env read after two failures and never rotates the facet on an empty overlay", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const getAppEnvVarsForDeploy = vi.fn(async () => [{ key: "APP_SETTING", value: "configured", isSecret: false }]);
+    getAppEnvVarsForDeploy
+      .mockRejectedValueOnce(new Error("OrgDO unavailable"))
+      .mockRejectedValueOnce(new Error("OrgDO still unavailable"));
+    const { env, writeDataPoint } = orgEnv(getAppEnvVarsForDeploy);
+    const record = makeRecord([]);
+
+    await expect(loadDynamicEnvOverlay(env, record, 3)).rejects.toThrow(/managed_env overlay for demo--acme85: OrgDO still unavailable/);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledTimes(2);
+    expect(writeDataPoint).toHaveBeenCalledTimes(1);
     expect(writeDataPoint.mock.calls[0]![0].blobs.slice(2, 4)).toEqual(["managed_env", "failed"]);
 
     const recovered = await loadDynamicEnvOverlay(env, record, 3);

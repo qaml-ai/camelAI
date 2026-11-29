@@ -272,6 +272,32 @@ describe('D1 mirror outbox (OrgDO)', () => {
     });
   });
 
+  it('re-arms after the shared alarm was deleted with an empty outbox', async () => {
+    await appIndex();
+    const { orgStub } = await setupOrg();
+    await runInDurableObject(orgStub, async (_instance, state) => {
+      const outbox = new D1MirrorOutbox(state.storage);
+      outbox.ensureSchema();
+      state.storage.sql.exec('DELETE FROM d1_mirror_outbox');
+      await state.storage.deleteAlarm();
+
+      outbox.markDirty('org', 'first');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await state.storage.getAlarm()).not.toBeNull();
+
+      // Drained some other way (admin drainMirrorNow): outbox empty, and the
+      // DO's shared scheduler deletes the alarm because nothing is due.
+      state.storage.sql.exec('DELETE FROM d1_mirror_outbox');
+      await state.storage.deleteAlarm();
+      // Let the earlier (in-memory) due time fall into the past.
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+
+      outbox.markDirty('org', 'second');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+
   it('re-mirrors everything an org owns on requestMirrorResync', async () => {
     const { org, defaultWorkspaceId, orgStub, userId } = await setupOrg();
     await orgStub.createThread(defaultWorkspaceId, 'Resync thread', userId);

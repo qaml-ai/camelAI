@@ -331,7 +331,14 @@ export class D1MirrorOutbox {
   }
 
   private arm(dueAt: number): void {
-    if (this.armedAt !== null && this.armedAt <= dueAt) return;
+    // The in-memory note is a hint, not the truth: the DO shares its alarm with
+    // other concerns, and scheduleEarliestAlarm deletes it once the outbox is
+    // empty (e.g. after an admin drainMirrorNow). A note that lies in the PAST
+    // cannot vouch for a live alarm — the fired alarm either drained us (and
+    // noteAlarmFired cleared it) or was deleted — so only a future note skips
+    // the storage check. Otherwise markDirty would never re-arm for the rest of
+    // this instance's life and the D1 index would go stale silently.
+    if (this.armedAt !== null && this.armedAt <= dueAt && this.armedAt > Date.now()) return;
     this.armedAt = dueAt;
     const storage = this.storage;
     void (async () => {

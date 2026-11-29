@@ -18,6 +18,7 @@ export interface DOEnv {
   EMAIL_TO_USER: KVNamespace;
   SIGNUP: DurableObjectNamespace<SignupDO>;
   APP_KV: KVNamespace;
+  TOKEN_SIGNING_SECRET: string;
   EMAIL_HANDLE?: DurableObjectNamespace<EmailHandleDO>;
   WORKSPACE_CRON?: DurableObjectNamespace<WorkspaceCronDO>;
   WORKER_BASE_URL?: string;

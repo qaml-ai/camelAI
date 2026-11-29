@@ -112,6 +112,14 @@ import {
   type OrgSsoTransaction,
 } from "../org-sso.js";
 import { normalizeThreadCompletionSummaryStatus } from "./thread-summary";
+import {
+  changeScanLoginAccountRegistry,
+  readScanLoginAccountRegistry,
+  sameScanLoginAccount,
+  SCAN_LOGIN_REGISTRY_NAME,
+  SCAN_LOGIN_USER_ID_PREFIX,
+  type ScanLoginAccount,
+} from "../scan-login-account";
 import { usageCost, usageInteger, usageText } from "./usage";
 import { generateEmailHandle } from "../../../../src/lib/workspace-email";
 import type { EmailHandleDO } from "../email-handle-registry";
@@ -1001,6 +1009,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   private workerScriptsHasPreviewColumns = true;
   private readonly integrationRefreshes = new Map<string, Promise<void>>();
   private static readonly ACCESS_MAPPED_ORG_ID_KEY = "accessMappedOrgId";
+  private static readonly SCAN_LOGIN_ORG_KEY = "scanLoginOrganization";
   private static readonly WORKSPACE_ACCESS_MIGRATION_PREFIX =
     "workspaceTenantDataMigrated:access:";
   private static readonly WORKSPACE_INTEGRATIONS_MIGRATION_PREFIX =
@@ -3854,12 +3863,95 @@ export class OrgDO extends DurableObject<DOEnv> {
     return next;
   }
 
+  listScanLoginAccounts() {
+    this.assertScanLoginRegistry();
+    return readScanLoginAccountRegistry(this.ctx.storage);
+  }
+
+  async changeScanLoginAccount(action: "create" | "remove", name: string) {
+    this.assertScanLoginRegistry();
+    return this.ctx.blockConcurrencyWhile(() =>
+      changeScanLoginAccountRegistry(this.ctx.storage, this.env, action, name),
+    );
+  }
+
+  private assertScanLoginRegistry(): void {
+    if (!this.ctx.id.equals(this.env.ORG.idFromName(SCAN_LOGIN_REGISTRY_NAME))) {
+      throw new Error("Invalid scan account registry");
+    }
+  }
+
+  private getScanLoginOrganization(): ScanLoginAccount | undefined {
+    return this.ctx.storage.kv.get<ScanLoginAccount>(OrgDO.SCAN_LOGIN_ORG_KEY);
+  }
+
+  async provisionScanLoginOrganization(account: ScanLoginAccount): Promise<void> {
+    const stored = this.getScanLoginOrganization();
+    const org = this.getInfoSync();
+    if (
+      !this.ctx.id.equals(this.env.ORG.idFromName(account.orgId)) ||
+      (stored ? !sameScanLoginAccount(stored, account) : org !== null) ||
+      org?.archived
+    ) {
+      throw new Error("Scan organization provisioning conflict");
+    }
+    if (!stored) this.ctx.storage.kv.put(OrgDO.SCAN_LOGIN_ORG_KEY, account);
+    await this.createOrg(
+      account.orgId, account.name, account.id, "member", account.workspaceId, "none",
+    );
+  }
+
+  getEligibleScanLoginOrgSlug(account: ScanLoginAccount): string | null {
+    if (!sameScanLoginAccount(this.getScanLoginOrganization(), account)) return null;
+    const org = this.getInfoSync();
+    if (
+      !org || org.id !== account.orgId || org.created_by !== account.id ||
+      org.archived || org.billing_status === "enterprise" || this.getSsoConfig()?.enabled
+    ) {
+      return null;
+    }
+    const member = this.sql.exec<{ role: string; workspace_access_default: string }>(
+      "SELECT role, workspace_access_default FROM members WHERE user_id = ?",
+      account.id,
+    ).next().value;
+    const workspace = this.sql.exec<{ archived: number }>(
+      "SELECT archived FROM workspaces WHERE id = ?",
+      account.workspaceId,
+    ).next().value;
+    if (
+      member?.role !== "member" || member.workspace_access_default !== "none" ||
+      workspace?.archived !== 0 ||
+      this.getStoredWorkspaceAccess(account.workspaceId, account.id) !== "full"
+    ) {
+      return null;
+    }
+    return org.slug;
+  }
+
+  async archiveScanLoginOrganization(account: ScanLoginAccount): Promise<void> {
+    const org = this.getInfoSync();
+    if (!org) return;
+    if (
+      !sameScanLoginAccount(this.getScanLoginOrganization(), account) ||
+      org.id !== account.orgId || org.created_by !== account.id
+    ) {
+      throw new Error("Invalid scan organization");
+    }
+    const actor = "scan-login-admin";
+    if (this.sql.exec("SELECT 1 FROM workspaces WHERE id = ?", account.workspaceId).next().value) {
+      await this.archiveWorkspaceRecord(account.workspaceId, actor);
+    }
+    await this.removeMember(account.id, actor);
+    await this.archiveOrg(actor);
+  }
+
   async createOrg(
     id: string,
     name: string,
     createdBy: string,
     initialRole: OrgRole = "owner",
     workspaceId: string = crypto.randomUUID(),
+    workspaceAccessDefault: WorkspaceAccessLevel = "full",
   ): Promise<{ org: Organization; defaultWorkspaceId: string }> {
     const now = Date.now();
     let info = await this.getInfo();
@@ -3902,7 +3994,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       // Add creator with the role chosen by the auth flow. Normal app-created
       // orgs use the default owner role; SSO-created orgs may start as members.
       if (!(await this.getMember(createdBy))) {
-        await this.addMember(createdBy, initialRole, createdBy);
+        await this.addMember(createdBy, initialRole, createdBy, { workspaceAccessDefault });
       }
       if (created) {
         this.log("org_created", createdBy, id, { name });
@@ -4606,6 +4698,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       }>;
     } = {},
   ): Promise<void> {
+    this.assertScanLoginMember(userId, role);
     const now = Date.now();
     const workspaceAccessDefault =
       options.workspaceAccessDefault === "none" ? "none" : "full";
@@ -4777,6 +4870,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     role: OrgRole,
     actorId: string,
   ): Promise<void> {
+    this.assertScanLoginMember(userId, role);
     const existing = await this.getMember(userId);
     if (role === "owner") {
       throw new Error("Use transferOwnership to assign owner role");
@@ -4843,6 +4937,9 @@ export class OrgDO extends DurableObject<DOEnv> {
       .exec("SELECT user_id FROM members WHERE role = ? LIMIT 1", "owner")
       .toArray() as Array<{ user_id: string }>;
     if (ownerRows.length > 0) return;
+    // The dedicated scanner is a member in a single-seat org. This org is
+    // administered through the separate scan operator endpoint.
+    if (this.getScanLoginOrganization()) return;
 
     const fallbackRows = this.sql
       .exec(
@@ -4861,6 +4958,14 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
     this.markMirrorDirty("org_membership", fallback.user_id);
     this.log("owner_recovered", actorId, fallback.user_id);
+  }
+
+  private assertScanLoginMember(userId: string, role: OrgRole): void {
+    const scanAccount = this.getScanLoginOrganization();
+    if ((scanAccount || userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX)) &&
+        (scanAccount?.id !== userId || role !== "member")) {
+      throw new Error("Scan organizations only permit their designated member");
+    }
   }
 
   // Invitation methods
@@ -5059,6 +5164,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         )
         .next().value;
       if (!row) return;
+      this.assertScanLoginMember(userId, row.role);
 
       invitation = {
         ...row,
@@ -8209,6 +8315,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async transferOwnership(actorId: string, newOwnerId: string): Promise<void> {
+    this.assertScanLoginMember(newOwnerId, "owner");
     const currentOwnerRows = this.sql
       .exec(
         "SELECT user_id, joined_at FROM members WHERE role = ? LIMIT 1",
@@ -8251,6 +8358,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     actorId: string,
     newOwnerId: string,
   ): Promise<void> {
+    this.assertScanLoginMember(newOwnerId, "owner");
     const currentOwnerRows = this.sql
       .exec(
         "SELECT user_id, joined_at FROM members WHERE role = ? LIMIT 1",

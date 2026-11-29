@@ -194,6 +194,10 @@ export interface Env
   SLACK_TEAM_REGISTRY?: DurableObjectNamespace<SlackTeamRegistryDO>;
   // Admin CLI API key (set via wrangler secret)
   ADMIN_API_KEY?: string;
+  SCAN_LOGIN_ADMIN_TOKEN?: string;
+  SCAN_LOGIN_SECRET?: string;
+  SCAN_LOGIN_USER?: string;
+  SCAN_LOGIN_IPS?: string;
   // Optional comma/whitespace-separated bootstrap superuser emails.
   // Prefer `wrangler secret put SUPERUSER_EMAILS`.
   SUPERUSER_EMAILS?: string;

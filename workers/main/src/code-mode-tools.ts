@@ -1725,6 +1725,13 @@ export const CODE_MODE_VALUE_FAILURE_MESSAGE_MAX = 200;
  *    The full text still reaches the agent, the tool result and the R2 spill.
  *  - A CANCELLATION (`cancelled: true`): a user declining a destructive
  *    confirmation is a deliberate no-op, not an error.
+ *
+ * And one shape is recorded by STAGE only: a staged pipeline outcome
+ * (deploy_project's `stage: build | validate | deploy`). Its `errorSummary`
+ * is distilled from the build log or the upload error — the user's test
+ * output, TypeScript diagnostics with their file paths, their code's uncaught
+ * errors — which is user program output too and must not reach ERROR_ANALYTICS
+ * either. The stage, exit code and HTTP status carry the diagnostic value.
  */
 export function toolValueFailureMessage(data: unknown): string | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
@@ -1732,6 +1739,8 @@ export function toolValueFailureMessage(data: unknown): string | null {
   if (record.success !== false && record.ok !== false) return null;
   if (record.cancelled === true) return null;
   if (isShellOutcomeResult(record)) return null;
+  const staged = stagedOutcomeFailureMessage(record);
+  if (staged) return staged;
   for (const key of ["errorSummary", "error", "errorMessage", "message"]) {
     const value = record[key];
     if (typeof value === "string" && value.trim()) {
@@ -1747,6 +1756,18 @@ function stacklessValueFailure(message: string): Error {
   error.name = "ToolValueFailure";
   error.stack = "";
   return error;
+}
+
+/** Platform-authored message for a staged (build/validate/deploy) failure. */
+function stagedOutcomeFailureMessage(record: Record<string, unknown>): string | null {
+  if (typeof record.stage !== "string" || !record.stage.trim()) return null;
+  const build = record.build;
+  const exitCode =
+    build && typeof build === "object" && typeof (build as Record<string, unknown>).exitCode === "number"
+      ? ` (exit ${(build as Record<string, unknown>).exitCode})`
+      : "";
+  const status = typeof record.status === "number" ? ` (status ${record.status})` : "";
+  return `failed at stage ${record.stage.trim()}${exitCode}${status}`;
 }
 
 /** A result carrying a command's own exit status/output rather than a tool error. */

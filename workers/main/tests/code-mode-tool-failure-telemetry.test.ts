@@ -75,17 +75,31 @@ describe("toolValueFailureMessage", () => {
     })).toBeNull();
   });
 
-  it("still records deploy_project, whose build detail is NESTED, not top-level", () => {
-    // The shape deploy_project actually returns for a failed build: exit code and
-    // log excerpt live under `build`, so the shell-outcome rule must not swallow
-    // the one case this event was created for.
+  it("records deploy_project by STAGE, never by its log-derived summary", () => {
+    // The shape deploy_project actually returns for a failed build: exit code
+    // and log excerpt live under `build`, so the shell-outcome rule must not
+    // swallow the one case this event was created for — but `errorSummary` is
+    // distilled from the build log (user test output, TS diagnostics with user
+    // paths), so only the stage and exit code may become the AE blob.
     expect(toolValueFailureMessage({
       success: false,
       stage: "build",
       project: "acme",
-      errorSummary: "bun install failed",
+      errorSummary: "# Subtest: weekly tax alarm retries failed logs without double charging",
       build: { success: false, exitCode: 1, logExcerpt: "…" },
-    })).toBe("bun install failed");
+    })).toBe("failed at stage build (exit 1)");
+    expect(toolValueFailureMessage({
+      success: false,
+      stage: "deploy",
+      status: 400,
+      errorSummary: "Uncaught Error: secret=hunter2 in src/index.ts",
+      deploy: { success: false },
+    })).toBe("failed at stage deploy (status 400)");
+    expect(toolValueFailureMessage({
+      success: false,
+      stage: "validate",
+      errorSummary: "Durable Object class \"Ledger\" is declared in wrangler.jsonc but not exported",
+    })).toBe("failed at stage validate");
   });
 
   it("is not a failure when the user declined a confirmation", () => {

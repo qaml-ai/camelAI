@@ -2045,7 +2045,10 @@ describe('hex-keyed lazy migration adoption', () => {
 
     expect((await f.fetch(nameId)).status).toBe(503);
     await expect(f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []))
-      .rejects.toThrow('routing marker unavailable');
+      .rejects.toMatchObject({
+        message: expect.stringContaining('migration is still in progress'),
+        code: 'DYNAMIC_MIGRATION_PENDING', status: 503, retryAfter: 2,
+      });
     expect(f.sourceFetch).not.toHaveBeenCalled();
     expect(f.importedRows()).toBe(0);
     expect(fixture.facet.fetch).not.toHaveBeenCalled();

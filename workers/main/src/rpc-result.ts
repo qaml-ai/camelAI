@@ -2,13 +2,26 @@ export interface RpcStreamForwardScope {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+export type RpcPhaseObserver = (
+  phase: string,
+  fields?: Record<string, string | number | boolean | null | undefined>,
+) => void;
+
+function observeRpc(observe: RpcPhaseObserver | undefined, phase: string, fields?: Parameters<RpcPhaseObserver>[1]): void {
+  try { observe?.(phase, fields); } catch { /* Logging must never affect RPC ownership. */ }
+}
+
 /** Release a call pipeline or stub without replacing the original failure. */
-export function disposeRpcResource(resource: unknown): void {
+export function disposeRpcResource(resource: unknown, observe?: RpcPhaseObserver, label = 'resource'): void {
+  observeRpc(observe, `dispose.${label}.before`);
   try {
     if ((typeof resource === 'object' && resource !== null) || typeof resource === 'function') {
       (resource as Partial<Disposable>)[Symbol.dispose]?.();
     }
-  } catch {}
+  } catch {
+    observeRpc(observe, `dispose.${label}.caught`);
+  }
+  observeRpc(observe, `dispose.${label}.after`);
 }
 
 /**
@@ -45,44 +58,66 @@ export function forwardRpcStream(
   scope: RpcStreamForwardScope,
   stream: ReadableStream,
   onSettled?: (error: unknown | null) => void,
+  observe?: RpcPhaseObserver,
 ): ReadableStream {
+  observeRpc(observe, 'stream.pump.before');
   const { readable, writable } = new IdentityTransformStream();
   scope.waitUntil(
     stream.pipeTo(writable).then(
-      () => onSettled?.(null),
-      (error: unknown) => onSettled?.(error ?? new Error('stream pump failed')),
+      () => {
+        observeRpc(observe, 'stream.pump.closed');
+        return onSettled?.(null);
+      },
+      (error: unknown) => {
+        observeRpc(observe, 'stream.pump.failed');
+        return onSettled?.(error ?? new Error('stream pump failed'));
+      },
     ),
   );
+  observeRpc(observe, 'stream.return');
   return readable;
 }
 
 /** Copy a data-only RPC reply and release its upstream result pipeline. */
-export function materializeRpcResult<T>(result: T): T {
+export function materializeRpcResult<T>(result: T, observe?: RpcPhaseObserver): T {
+  observeRpc(observe, 'materialize.before', { valueType: typeof result });
   if (
     result === null || typeof result !== 'object' ||
     result instanceof ReadableStream || result instanceof WritableStream ||
     result instanceof Request || result instanceof Response ||
     result instanceof ArrayBuffer || ArrayBuffer.isView(result)
   ) {
+    observeRpc(observe, 'materialize.passthrough');
     return result;
   }
 
   const dispose = (result as Partial<Disposable>)[Symbol.dispose];
-  if (typeof dispose !== 'function') return result;
+  if (typeof dispose !== 'function') {
+    observeRpc(observe, 'materialize.no_disposer');
+    return result;
+  }
 
   let release = true;
   try {
-    return structuredClone(result);
+    observeRpc(observe, 'materialize.clone.before');
+    const copy = structuredClone(result);
+    observeRpc(observe, 'materialize.clone.after');
+    return copy;
   } catch (error) {
     // RPC can carry live capabilities (like a stream nested in an object)
     // that structuredClone cannot copy. Forward their ownership with the reply.
     if (error instanceof DOMException && error.name === 'DataCloneError') {
       release = false;
+      observeRpc(observe, 'materialize.capability.return');
       return result;
     }
     throw error;
   } finally {
-    if (release) dispose.call(result);
+    if (release) {
+      observeRpc(observe, 'dispose.result.before');
+      dispose.call(result);
+      observeRpc(observe, 'dispose.result.after');
+    }
   }
 }
 
@@ -91,34 +126,43 @@ export async function forwardRpcResult<T, R = T>(
   scope: RpcStreamForwardScope,
   call: Promise<T>,
   unwrap?: (reply: T) => R,
+  observe?: RpcPhaseObserver,
 ): Promise<R> {
   let release = true;
   let reply: unknown;
   let raw: unknown;
   const releaseCall = () => {
-    if (reply !== raw) disposeRpcResource(reply);
-    disposeRpcResource(call);
+    if (reply !== raw) disposeRpcResource(reply, observe, 'reply');
+    disposeRpcResource(call, observe, 'call');
   };
   try {
+    observeRpc(observe, 'rpc.await.before');
     reply = await call;
+    observeRpc(observe, 'rpc.await.after', { valueType: typeof reply });
+    observeRpc(observe, 'envelope.unwrap.before', { enabled: Boolean(unwrap) });
     raw = unwrap ? unwrap(reply as T) : reply;
+    observeRpc(observe, 'envelope.unwrap.after', { valueType: typeof raw });
     if (raw instanceof ReadableStream) {
       release = false;
-      return forwardRpcStream(scope, raw, releaseCall) as R;
+      observeRpc(observe, 'rpc.stream.return');
+      return forwardRpcStream(scope, raw, releaseCall, observe) as R;
     }
     // With an envelope the disposer belongs to the outer reply, not necessarily
     // to its nested value. Clone-test that value before releasing its owner.
     let result: unknown;
     if (reply !== raw && typeof (reply as Partial<Disposable> | null)?.[Symbol.dispose] === 'function') {
       try {
+        observeRpc(observe, 'envelope.clone.before');
         result = structuredClone(raw);
+        observeRpc(observe, 'envelope.clone.after');
       } catch (error) {
         if (!(error instanceof DOMException) || error.name !== 'DataCloneError') throw error;
         release = false;
+        observeRpc(observe, 'rpc.capability.return', { reason: 'envelope_noncloneable' });
         return raw as R;
       }
     } else {
-      result = materializeRpcResult(raw);
+      result = materializeRpcResult(raw, observe);
     }
     // A non-cloneable result owns live RPC stubs (possibly nested). Their caller
     // must retain ownership until it finishes using them, just like a stream.
@@ -127,10 +171,14 @@ export async function forwardRpcResult<T, R = T>(
         (typeof (raw as Partial<Disposable>)[Symbol.dispose] === 'function' ||
           raw instanceof Request || raw instanceof Response || raw instanceof WritableStream)) {
       release = false;
+      observeRpc(observe, 'rpc.capability.retain', { reason: 'live_result' });
     }
+    observeRpc(observe, 'rpc.result.return', { release, valueType: typeof result });
     return result as R;
   } finally {
+    observeRpc(observe, 'rpc.finally.before', { release });
     if (release) releaseCall();
+    observeRpc(observe, 'rpc.finally.after', { release });
   }
 }
 

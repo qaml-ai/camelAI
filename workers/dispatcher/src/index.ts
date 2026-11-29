@@ -76,6 +76,7 @@ import {
 } from './dynamic/migration-protocol';
 import { dynamicSecretsR2Key, encryptSecretsPayload } from './dynamic/secret-crypto';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
+import { createRouterDiagnostic } from './dynamic/router-diagnostics';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
 export { CamelAiService } from '../../main/src/camelai-service';
@@ -1182,8 +1183,15 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
         return Response.json({ ok: false, error: 'Missing migration identity fields' }, { status: 400 });
       }
       const supervisorKey = `${body.dispatchScriptName}:${body.className}:${body.objectId}`;
+      const diagnostic = createRouterDiagnostic(body, 'dispatcher.import');
+      diagnostic?.phase('start', {
+        force: body.force === true,
+        resume: body.resume === true,
+        pendingByHex: body.pendingByHex === true,
+      });
       const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
       try {
+        diagnostic?.phase('supervisor_call.start');
         const result = await stub.migrateFromWfpShim(
           {
             supervisorKey,
@@ -1198,10 +1206,13 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
             orgId: body.orgId,
             holdAlarmUntilCutover: body.holdAlarmUntilCutover === true,
             pendingByHex: body.pendingByHex === true,
+            ...(diagnostic ? { diagnostic: diagnostic.context } : {}),
           },
         );
+        diagnostic?.phase('supervisor_call.ok', { status: result.status });
         return Response.json({ ok: true, supervisorKey, ...result });
       } catch (error) {
+        diagnostic?.error('supervisor_call.error', error);
         return Response.json(
           {
             ok: false,

@@ -17,6 +17,7 @@ import {
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
+import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic } from './router-diagnostics';
 
 export interface EntrypointsEnv {
   APP_KV: KVNamespace;
@@ -160,11 +161,18 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     appId: string,
     className: string,
     rawObjectId: string,
+    diagnostic?: RouterDiagnostic,
   ): Promise<string> {
+    diagnostic?.phase('alias.lookup.before', { rawKind: diagnosticObjectKind(rawObjectId) });
     if (HEX_DO_ID_RE.test(rawObjectId)) {
       const aliased = await this.env.APP_KV.get(dynamicDoAliasKey(appId, className, rawObjectId));
+      diagnostic?.phase('alias.lookup.after', {
+        found: Boolean(aliased), aliasKind: aliased ? diagnosticObjectKind(aliased) : undefined,
+        aliasHash: aliased ? diagnosticId(aliased) : undefined,
+      });
       if (aliased) return aliased;
     }
+    diagnostic?.phase('alias.identity', { canonicalHash: diagnosticId(rawObjectId) });
     return rawObjectId;
   }
 
@@ -172,6 +180,7 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     appId: string,
     className: string,
     rawObjectId: string,
+    diagnostic?: RouterDiagnostic,
   ): Promise<{
     stub: DurableObjectStub<TenantObjectSupervisorDO>;
     identity: SupervisorIdentity;
@@ -179,11 +188,13 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     if (!this.env.TENANT_DO_SUPERVISOR) {
       throw new Error('TENANT_DO_SUPERVISOR binding is not configured on dispatcher');
     }
-    const canonicalId = await this.resolveCanonicalObjectId(appId, className, rawObjectId);
+    const canonicalId = await this.resolveCanonicalObjectId(appId, className, rawObjectId, diagnostic);
     const supervisorKey = `${appId}:${className}:${canonicalId}`;
+    diagnostic?.phase('supervisor.stub.before', { canonicalHash: diagnosticId(canonicalId), canonicalKind: diagnosticObjectKind(canonicalId) });
     const stub = this.env.TENANT_DO_SUPERVISOR.get(
       this.env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey),
     );
+    diagnostic?.phase('supervisor.stub.created');
     return {
       stub,
       identity: {
@@ -250,6 +261,8 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     method: string,
     args: unknown[],
   ): Promise<unknown> {
+    const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject');
+    diagnostic?.phase('enter', { methodHash: diagnosticId(method), runtimeMode: this.ctx.props?.runtimeMode });
     this.enforceHopBudget();
     const expectedApp = this.ctx.props?.dispatchScriptName;
     if (expectedApp && appId !== expectedApp) {
@@ -258,10 +271,17 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     if (!method || method === 'fetch' || method.startsWith('__chiridion')) {
       throw new Error(`Disallowed Durable Object RPC method: ${method}`);
     }
-    const { stub, identity } = await this.getSupervisor(appId, className, objectId);
+    diagnostic?.phase('guards.passed');
+    const { stub, identity } = await this.getSupervisor(appId, className, objectId, diagnostic);
     // Rejections across an RPC hop can pin its invocation in workerd. Receive
     // failures as data, release that pipeline, and throw in this invocation.
-    return forwardRpcResult(this.ctx, stub.rpcCall(identity, method, args, { errorsAsValues: true }), unwrapRpcOutcome);
+    diagnostic?.phase('supervisor.call.before');
+    const call = stub.rpcCall(identity, method, args, {
+      errorsAsValues: true,
+      ...(diagnostic ? { diagnostic: diagnostic.context } : {}),
+    });
+    diagnostic?.phase('supervisor.call.created');
+    return forwardRpcResult(this.ctx, call, unwrapRpcOutcome, diagnostic?.phase);
   }
 }
 

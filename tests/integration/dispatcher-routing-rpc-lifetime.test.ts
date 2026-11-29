@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'esbuild';
 import { Log, LogLevel, Miniflare } from 'miniflare';
 import path from 'node:path';
@@ -141,14 +141,19 @@ async function bundledApp(): Promise<string> {
   return appSource;
 }
 
-async function fixture(refreshed: boolean, marker: boolean, alias?: string) {
+async function fixture(refreshed: boolean, marker: boolean, alias?: string, testApp = app) {
   const log = new CapturedLog();
+  const runtimeOutput: string[] = [];
   const mf = new Miniflare({
     log,
+    handleRuntimeStdio(stdout, stderr) {
+      stdout.on('data', (chunk) => runtimeOutput.push(String(chunk)));
+      stderr.on('data', (chunk) => runtimeOutput.push(String(chunk)));
+    },
     workers: [
       { name: 'caller', modules: true, script: callerSource, compatibilityDate: '2026-07-13',
-        bindings: { APP: app, CLASS: className, MODE: 'dynamic_migrating' },
-        serviceBindings: { ROUTER: { name: 'app', entrypoint: 'TenantDoRouter', props: { dispatchScriptName: app, orgId: 'org-1', runtimeMode: 'dynamic_migrating' } } },
+        bindings: { APP: testApp, CLASS: className, MODE: 'dynamic_migrating' },
+        serviceBindings: { ROUTER: { name: 'app', entrypoint: 'TenantDoRouter', props: { dispatchScriptName: testApp, orgId: 'org-1', runtimeMode: 'dynamic_migrating' } } },
         durableObjects: { SUPERVISOR: { className: 'Supervisor', scriptName: 'app', useSQLite: true } } },
       { name: 'app', modules: true, script: await bundledApp(), compatibilityDate: '2026-07-13', compatibilityFlags: ['nodejs_compat'],
         bindings: { MIGRATION_HMAC_SECRET: 'synthetic-secret' }, kvNamespaces: ['APP_KV'], r2Buckets: ['R2_BUCKET'],
@@ -159,11 +164,11 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string) {
   });
   instances.push(mf);
   const kv = await mf.getKVNamespace('APP_KV', 'app');
-  await kv.put('script:' + app, JSON.stringify({ org_id: 'org-1', is_public: true, runtime_mode: 'dynamic_migrating' }));
-  if (alias) await kv.put(dynamicDoAliasKey(app, className, hex), alias);
+  await kv.put('script:' + testApp, JSON.stringify({ org_id: 'org-1', is_public: true, runtime_mode: 'dynamic_migrating' }));
+  if (alias) await kv.put(dynamicDoAliasKey(testApp, className, hex), alias);
   if (marker) {
     const r2 = await mf.getR2Bucket('R2_BUCKET', 'app');
-    await r2.put(dynamicDoHexRoutingKey(app), JSON.stringify({ version: 1 }));
+    await r2.put(dynamicDoHexRoutingKey(testApp), JSON.stringify({ version: 1 }));
   }
   const request = async (surface: string, id: string, method = 'read', argument = '') => {
     const controller = new AbortController();
@@ -185,12 +190,24 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string) {
   const seed = (id: string, key: string, value: unknown) => mf.dispatchFetch('http://fixture/?' + new URLSearchParams({ surface: 'seed', id }), {
     method: 'POST', body: JSON.stringify({ key, value }), headers: { 'Content-Type': 'application/json' },
   });
-  return { request, seed, log };
+  return { request, seed, log, runtimeOutput };
 }
 
 afterEach(async () => { await Promise.all(instances.splice(0).map((mf) => mf.dispose())); });
 
 describe('real RPC migration routing lifetime', () => {
+  it.each(['spinback--j7ao5f', 'telegram-loop-bot--hypcaq'])('keeps diagnostics active without changing RPC values for %s', async (testApp) => {
+    const f = await fixture(false, false, undefined, testApp);
+    expect(await f.request('router', 'name:private-instance', 'boxed')).toMatchObject({ status: 200, ok: true, value: 'capability-ok' });
+    expect(await f.request('router', 'name:private-instance', 'stream')).toMatchObject({ status: 200, ok: true, value: 'stream-ok' });
+    await vi.waitFor(() => expect(f.runtimeOutput.join('')).toContain('rpc.finally.after'));
+    const output = f.runtimeOutput.join('');
+    for (const phase of ['alias.lookup.before', 'rpc.enter', 'routing.decision', 'lazy.before', 'facet.call.after', 'envelope.unwrap.after', 'rpc.capability', 'stream.return']) {
+      expect(output).toContain(phase);
+    }
+    expect(output).not.toContain('code had hung');
+  });
+
   it.each([false, true])('keeps dynamic names working with refreshed=%s through router and direct supervisor RPC', async (refreshed) => {
     const f = await fixture(refreshed, false);
     for (const surface of ['direct', 'router']) {

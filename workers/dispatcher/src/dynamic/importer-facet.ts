@@ -8,6 +8,30 @@
 export const MIGRATION_IMPORTER_FACET_SOURCE = `
 import { DurableObject } from "cloudflare:workers";
 
+// Only the trusted supervisor sends this header; accept hashes, never identities.
+function importerDiagnostic(request) {
+  try {
+    const raw = request.headers.get("x-chiridion-router-diagnostic");
+    if (!raw) return undefined;
+    const context = JSON.parse(raw);
+    if (!/^[0-9a-f-]{36}$/i.test(context.traceId) || !Number.isFinite(context.startedAt) ||
+        ![context.appHash, context.classHash, context.objectHash].every((id) => typeof id === "string" && /^[0-9a-f]{24}$/.test(id))) return undefined;
+    const startedAt = Date.now();
+    const spanId = crypto.randomUUID();
+    return (phase, fields = {}) => {
+      try {
+        console.log("tenant_router_diagnostic", {
+          ...fields, event: "tenant_router_diagnostic", version: 1, component: "importer.fetch",
+          traceId: context.traceId, spanId, appHash: context.appHash,
+          classHash: context.classHash, objectHash: context.objectHash, phase,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          traceElapsedMs: Math.max(0, Date.now() - context.startedAt),
+        });
+      } catch {}
+    };
+  } catch { return undefined; }
+}
+
 function quoteIdent(name) {
   return '"' + String(name).replace(/"/g, '""') + '"';
 }
@@ -79,11 +103,15 @@ async function countKvEntries(storage) {
 
 export class ChiridionMigrationImporterDO extends DurableObject {
   async fetch(request) {
+    const diagnostic = importerDiagnostic(request);
+    diagnostic?.("enter");
     const url = new URL(request.url);
     const sql = this.ctx.storage.sql;
 
     if (url.pathname === "/__import/schema") {
+      diagnostic?.("schema.json.before");
       const body = await request.json();
+      diagnostic?.("schema.json.after");
       const rawTables = (body.schema || []).filter((item) => item.type === "table");
       const ftsShadows = new Set();
       for (const item of rawTables) {
@@ -96,6 +124,7 @@ export class ChiridionMigrationImporterDO extends DurableObject {
       }
       const tables = rawTables.filter((item) => !ftsShadows.has(String(item.name).toLowerCase()));
       const views = (body.schema || []).filter((item) => item.type === "view");
+      diagnostic?.("schema.transaction.before", { tables: tables.length, views: views.length });
       this.ctx.storage.transactionSync(() => {
         sql.exec("PRAGMA defer_foreign_keys = ON");
         for (const view of views) {
@@ -107,16 +136,20 @@ export class ChiridionMigrationImporterDO extends DurableObject {
           sql.exec(item.sql);
         }
       });
+      diagnostic?.("schema.return");
       return Response.json({ ok: true, tablesCreated: tables.length });
     }
 
     if (url.pathname === "/__import/rows") {
+      diagnostic?.("rows.json.before");
       const body = await request.json();
+      diagnostic?.("rows.json.after");
       const table = String(body.table);
       const columns = body.columns || [];
       const hasRowid = Boolean(body.hasRowid);
       const rows = body.rows || [];
       if (rows.length === 0) {
+        diagnostic?.("rows.empty.return");
         return Response.json({ ok: true, inserted: 0, pageDigest: await sha256Hex("[]") });
       }
 
@@ -130,6 +163,7 @@ export class ChiridionMigrationImporterDO extends DurableObject {
       const fullStatement = insertPrefix + Array(rowsPerStatement).fill(placeholders).join(", ");
 
       const readBackRows = [];
+      diagnostic?.("rows.transaction.before", { rows: rows.length, rowsPerStatement, statements: Math.ceil(rows.length / rowsPerStatement) });
       this.ctx.storage.transactionSync(() => {
         sql.exec("PRAGMA defer_foreign_keys = ON");
         for (let offset = 0; offset < rows.length; offset += rowsPerStatement) {
@@ -149,7 +183,9 @@ export class ChiridionMigrationImporterDO extends DurableObject {
             : insertPrefix + Array(count).fill(placeholders).join(", ");
           sql.exec(statement, ...params);
         }
+        diagnostic?.("rows.batches.after");
         if (hasRowid) {
+          diagnostic?.("rows.readback.before");
           const firstRowid = Number(rows[0].rowid);
           const lastRowid = Number(rows[rows.length - 1].rowid);
           const dataCols = columns.map(quoteIdent).join(", ");
@@ -168,16 +204,23 @@ export class ChiridionMigrationImporterDO extends DurableObject {
               values: tuple.slice(1).map(encodeTyped),
             });
           }
+          diagnostic?.("rows.readback.after");
         }
       });
 
+      diagnostic?.("rows.transaction.after");
+      diagnostic?.("rows.digest.before");
       const pageDigest = await sha256Hex(JSON.stringify(readBackRows));
+      diagnostic?.("rows.return");
       return Response.json({ ok: true, inserted: rows.length, pageDigest });
     }
 
     if (url.pathname === "/__import/kv") {
+      diagnostic?.("kv.json.before");
       const body = await request.json();
+      diagnostic?.("kv.json.after");
       const kvEntries = body.entries || [];
+      diagnostic?.("kv.write.before", { entries: kvEntries.length });
       for (let i = 0; i < kvEntries.length; i += 128) {
         const chunk = kvEntries.slice(i, i + 128);
         const batch = {};
@@ -186,14 +229,18 @@ export class ChiridionMigrationImporterDO extends DurableObject {
         }
         await this.ctx.storage.put(batch);
       }
+      diagnostic?.("kv.return");
       return Response.json({ ok: true, written: kvEntries.length });
     }
 
     if (url.pathname === "/__import/finalize") {
+      diagnostic?.("finalize.json.before");
       const body = await request.json();
+      diagnostic?.("finalize.json.after");
       const postObjects = (body.schema || []).filter((item) => item.type !== "table");
       const seqEntries = body.sqliteSequence || [];
 
+      diagnostic?.("finalize.transaction.before");
       this.ctx.storage.transactionSync(() => {
         sql.exec("PRAGMA defer_foreign_keys = ON");
         for (const item of postObjects) {
@@ -233,6 +280,7 @@ export class ChiridionMigrationImporterDO extends DurableObject {
           }
         }
       });
+      diagnostic?.("finalize.transaction.after");
 
       const kvEntries = body.kvEntries || [];
       for (let i = 0; i < kvEntries.length; i += 128) {
@@ -248,6 +296,7 @@ export class ChiridionMigrationImporterDO extends DurableObject {
       // parity was already verified on every page during /__import/rows, avoiding any
       // monolithic full-table BLOB scan that would exceed Cloudflare's 30s DO storage timeout).
       const tableCounts = {};
+      diagnostic?.("finalize.verify.before");
       const tableMetas = body.tables || [];
       for (const meta of tableMetas) {
         const countRow = sql.exec("SELECT count(*) AS c FROM " + quoteIdent(meta.name)).one();
@@ -279,6 +328,7 @@ export class ChiridionMigrationImporterDO extends DurableObject {
       const integrityResults = [...sql.exec("PRAGMA quick_check").raw()].map((row) => String(row[0]));
       const integrityOk = integrityResults.length === 1 && integrityResults[0] === "ok";
 
+      diagnostic?.("finalize.return", { integrityOk });
       return Response.json({
         ok: integrityOk,
         integrityOk,

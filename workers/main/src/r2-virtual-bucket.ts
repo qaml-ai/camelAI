@@ -80,6 +80,30 @@ export interface StorageUploadedPart {
 
 const KEY_PREFIX = 'user-data';
 
+/**
+ * Largest object the buffering readers (`arrayBuffer`/`bytes`/`text`/`json`/
+ * `blob`) will materialize. Those readers build the whole value in THIS
+ * isolate before it crosses the RPC boundary, and this entrypoint runs in the
+ * dispatcher's shared isolate: one tenant's 200 MB `arrayBuffer()` would OOM
+ * the isolate and fail every co-tenant request in flight. `body` is a stream
+ * and has no limit; the error tells the app to use it.
+ */
+export const R2_VIRTUAL_BUFFERED_READ_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Bytes an R2 get actually returns: the range when one was requested, else the object. */
+export function r2ObjectBodyBytes(obj: Pick<R2Object, 'size' | 'range'>): number {
+  const range = obj.range;
+  if (!range) return obj.size;
+  if ('suffix' in range && typeof range.suffix === 'number') {
+    return Math.min(range.suffix, obj.size);
+  }
+  const offset = 'offset' in range && typeof range.offset === 'number' ? range.offset : 0;
+  if ('length' in range && typeof range.length === 'number') {
+    return Math.min(range.length, Math.max(0, obj.size - offset));
+  }
+  return Math.max(0, obj.size - offset);
+}
+
 export class R2VirtualBucket extends WorkerEntrypoint<R2VirtualBucketEnv, R2VirtualBucketProps> {
   private get workspaceId(): string {
     return this.ctx.props.workspaceId;
@@ -149,37 +173,91 @@ export class R2VirtualBucket extends WorkerEntrypoint<R2VirtualBucketEnv, R2Virt
     };
   }
 
-  private async toObjectBody(obj: R2ObjectBody): Promise<VirtualR2ObjectBody> {
+  /**
+   * The R2ObjectBody-shaped result of `get`, WITHOUT buffering the object.
+   *
+   * Over RPC the `body` getter is evaluated once, when the result is
+   * serialized, and the R2 stream it returns is pumped to the caller as the
+   * caller reads it — no copy is held here. That hands the one R2 stream to
+   * `body`, so a reader method called afterwards cannot read it again; those
+   * readers re-fetch the same object version from R2 (`onlyIf.etagMatches`,
+   * so a concurrent overwrite is an error rather than mixed bytes) and
+   * materialize at most R2_VIRTUAL_BUFFERED_READ_MAX_BYTES. Like a native
+   * R2ObjectBody, each result can be read once.
+   */
+  private toObjectBody(
+    obj: R2ObjectBody,
+    scopedKey: string,
+    options: R2GetOptions | undefined,
+  ): VirtualR2ObjectBody {
     const metadata = this.toMetadata(obj);
-    const body = await obj.arrayBuffer();
+    const bucket = this.bucket;
+    const userKey = metadata.key;
+    const bodyBytes = r2ObjectBodyBytes(obj);
+    let streamHandedOut = false;
     let bodyUsed = false;
-    const response = () => {
+
+    const takeStream = async (): Promise<ReadableStream> => {
+      if (bodyUsed) {
+        throw new TypeError(
+          `Body for "${userKey}" has already been used. It can only be used once.`,
+        );
+      }
       bodyUsed = true;
-      return new Response(body.slice(0));
+      if (!streamHandedOut) {
+        streamHandedOut = true;
+        return obj.body;
+      }
+      const again = await bucket.get(scopedKey, {
+        ...options,
+        onlyIf: { etagMatches: obj.etag },
+      });
+      if (!again || !('body' in again)) {
+        throw new Error(
+          `Object "${userKey}" changed or was deleted while it was being read`,
+        );
+      }
+      return again.body;
+    };
+
+    const buffered = async (): Promise<Response> => {
+      if (bodyBytes > R2_VIRTUAL_BUFFERED_READ_MAX_BYTES) {
+        throw new RangeError(
+          `Object "${userKey}" is ${bodyBytes} bytes; arrayBuffer()/bytes()/text()/json()/blob() ` +
+            `read at most ${R2_VIRTUAL_BUFFERED_READ_MAX_BYTES} bytes. Stream it with .body instead.`,
+        );
+      }
+      return new Response(await takeStream());
     };
 
     return {
       ...metadata,
       get body() {
-        return new Response(body.slice(0)).body as ReadableStream;
+        // Serialized once per result (RPC) or read once locally; a second
+        // local read of a stream already handed out is a programming error.
+        if (streamHandedOut) {
+          throw new TypeError(`Body for "${userKey}" has already been used. It can only be used once.`);
+        }
+        streamHandedOut = true;
+        return obj.body;
       },
       get bodyUsed() {
         return bodyUsed;
       },
-      arrayBuffer() {
-        return response().arrayBuffer();
+      async arrayBuffer() {
+        return (await buffered()).arrayBuffer();
       },
       async bytes() {
-        return new Uint8Array(await response().arrayBuffer());
+        return new Uint8Array(await (await buffered()).arrayBuffer());
       },
-      text() {
-        return response().text();
+      async text() {
+        return (await buffered()).text();
       },
-      json<T>() {
-        return response().json() as Promise<T>;
+      async json<T>() {
+        return (await buffered()).json() as Promise<T>;
       },
-      blob() {
-        return response().blob();
+      async blob() {
+        return (await buffered()).blob();
       },
     };
   }
@@ -199,11 +277,12 @@ export class R2VirtualBucket extends WorkerEntrypoint<R2VirtualBucketEnv, R2Virt
     key: string,
     options?: R2GetOptions
   ): Promise<VirtualR2ObjectBody | StorageObjectMetadata | null> {
-    const obj = await this.bucket.get(this.scopedKey(key), options);
+    const scopedKey = this.scopedKey(key);
+    const obj = await this.bucket.get(scopedKey, options);
     if (!obj) return null;
 
     if ('body' in obj) {
-      return this.toObjectBody(obj);
+      return this.toObjectBody(obj, scopedKey, options);
     }
     return this.toMetadata(obj);
   }

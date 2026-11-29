@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { R2VirtualBucket } from '../src/r2-virtual-bucket.js';
+import {
+  R2_VIRTUAL_BUFFERED_READ_MAX_BYTES,
+  R2VirtualBucket,
+  r2ObjectBodyBytes,
+} from '../src/r2-virtual-bucket.js';
 
 function checksumStub(): R2Checksums {
   return {
@@ -7,7 +11,11 @@ function checksumStub(): R2Checksums {
   } as R2Checksums;
 }
 
-function makeR2Object(key: string, value: string): R2ObjectBody {
+function makeR2Object(
+  key: string,
+  value: string,
+  overrides: Partial<Pick<R2ObjectBody, 'size' | 'range' | 'etag'>> = {},
+): R2ObjectBody {
   const response = new Response(value, {
     headers: { 'content-type': 'application/json' },
   });
@@ -15,6 +23,7 @@ function makeR2Object(key: string, value: string): R2ObjectBody {
     key,
     version: 'version-1',
     size: value.length,
+    ...overrides,
     etag: 'etag-1',
     httpEtag: '"etag-1"',
     checksums: checksumStub(),
@@ -93,15 +102,102 @@ describe('R2VirtualBucket', () => {
   });
 
   it('keeps reader methods usable when the body stream is serialized separately', async () => {
+    // Over RPC the `body` getter is evaluated when the result is serialized, so
+    // a reader called afterwards cannot share that stream: it re-fetches the
+    // same version instead of the service holding a copy of the object.
+    const get = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(makeR2Object('user-data/ws_123/uploads/raw.txt', 'abc')),
+      );
+    const service = makeService({ get });
+
+    const result = await service.get('raw.txt', { range: { offset: 0 } });
+    expect(await new Response(result!.body).text()).toBe('abc');
+    expect(await result!.text()).toBe('abc');
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenLastCalledWith('user-data/ws_123/uploads/raw.txt', {
+      range: { offset: 0 },
+      onlyIf: { etagMatches: 'etag-1' },
+    });
+  });
+
+  it('streams the body without buffering the object in the service', async () => {
+    const object = makeR2Object('user-data/ws_123/uploads/big.bin', 'payload');
+    const arrayBuffer = vi.spyOn(object, 'arrayBuffer');
+    const service = makeService({ get: vi.fn().mockResolvedValue(object) });
+
+    const result = await service.get('big.bin');
+
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(await new Response(result!.body).text()).toBe('payload');
+    expect(arrayBuffer).not.toHaveBeenCalled();
+  });
+
+  it('refuses buffering readers above the cap but still streams the body', async () => {
+    const get = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        makeR2Object('user-data/ws_123/uploads/huge.bin', 'tiny', {
+          size: R2_VIRTUAL_BUFFERED_READ_MAX_BYTES + 1,
+        }),
+      ),
+    );
+    const service = makeService({ get });
+
+    const result = await service.get('huge.bin');
+    await expect(result!.arrayBuffer()).rejects.toThrow(/Stream it with \.body/);
+    await expect(result!.text()).rejects.toThrow(RangeError);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(await new Response(result!.body).text()).toBe('tiny');
+  });
+
+  it('allows a buffering reader on a ranged read of a large object', async () => {
     const service = makeService({
-      get: vi
-        .fn()
-        .mockResolvedValue(makeR2Object('user-data/ws_123/uploads/raw.txt', 'abc')),
+      get: vi.fn().mockResolvedValue(
+        makeR2Object('user-data/ws_123/uploads/huge.bin', 'slice', {
+          size: R2_VIRTUAL_BUFFERED_READ_MAX_BYTES * 4,
+          range: { offset: 10, length: 5 },
+        }),
+      ),
+    });
+
+    const result = await service.get('huge.bin', { range: { offset: 10, length: 5 } });
+    expect(await result!.text()).toBe('slice');
+  });
+
+  it('reads each result once, like a native R2ObjectBody', async () => {
+    const service = makeService({
+      get: vi.fn().mockImplementation(() =>
+        Promise.resolve(makeR2Object('user-data/ws_123/uploads/raw.txt', 'abc')),
+      ),
     });
 
     const result = await service.get('raw.txt');
-    expect(await new Response(result!.body).text()).toBe('abc');
     expect(await result!.text()).toBe('abc');
+    expect(result!.bodyUsed).toBe(true);
+    await expect(result!.text()).rejects.toThrow(/already been used/);
+  });
+
+  it('fails a re-read when the object changed under the reader', async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(makeR2Object('user-data/ws_123/uploads/raw.txt', 'abc'))
+      // onlyIf.etagMatches failed: R2 returns the metadata-only R2Object.
+      .mockResolvedValueOnce({ key: 'user-data/ws_123/uploads/raw.txt', etag: 'etag-2' });
+    const service = makeService({ get });
+
+    const result = await service.get('raw.txt');
+    expect(await new Response(result!.body).text()).toBe('abc');
+    await expect(result!.text()).rejects.toThrow(/changed or was deleted/);
+  });
+
+  it('computes the bytes a ranged get returns', () => {
+    expect(r2ObjectBodyBytes({ size: 100 })).toBe(100);
+    expect(r2ObjectBodyBytes({ size: 100, range: { offset: 90 } })).toBe(10);
+    expect(r2ObjectBodyBytes({ size: 100, range: { offset: 10, length: 5 } })).toBe(5);
+    expect(r2ObjectBodyBytes({ size: 100, range: { offset: 98, length: 50 } })).toBe(2);
+    expect(r2ObjectBodyBytes({ size: 100, range: { suffix: 7 } })).toBe(7);
+    expect(r2ObjectBodyBytes({ size: 3, range: { suffix: 7 } })).toBe(3);
   });
 
   it('passes get options through to the backing R2 bucket', async () => {

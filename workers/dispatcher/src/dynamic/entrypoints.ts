@@ -14,7 +14,7 @@ import {
   type AppQuotaTier,
   type AppRuntimeMode,
 } from '../../../main/src/dynamic-worker-registry';
-import { forwardRpcResult, forwardRpcStream, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
+import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 

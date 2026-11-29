@@ -184,6 +184,11 @@ export class ChiridionMigrationImporterDO extends DurableObject {
       this.ctx.storage.transactionSync(() => {
         sql.exec("PRAGMA defer_foreign_keys = ON");
         for (const item of postObjects) {
+          // Resumes and retries re-run finalize: replace an index/trigger/view of the same name with the source's
+          // definition (the source schema is authoritative) instead of failing with "already exists".
+          if (item.name && (item.type === "index" || item.type === "trigger" || item.type === "view")) {
+            sql.exec("DROP " + item.type.toUpperCase() + " IF EXISTS " + quoteIdent(item.name));
+          }
           sql.exec(item.sql);
         }
         // Rebuild any external-content FTS5 virtual tables now that content tables and triggers exist.

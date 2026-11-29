@@ -38,6 +38,7 @@ import {
   type DynamicRuntimeExports,
 } from './bundle-store';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from './importer-facet';
+import { normalizeImportError, wfpShimError, wfpShimErrorFromHeaders } from './import-errors';
 import {
   MIGRATION_RETRY_AFTER_SECONDS,
   MIGRATION_SIG_HEADER,
@@ -1822,26 +1823,74 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     const wfpWorker = this.env.DISPATCHER.get(dispatchScriptName);
     diag?.phase('shim.fetch.before', { operation: path });
-    const resp = await wfpWorker.fetch(
-      new Request(url.toString(), {
-        method,
-        signal,
-        headers: {
-          [MIGRATION_TS_HEADER]: String(ts),
-          [MIGRATION_SIG_HEADER]: sig,
-        },
-      }),
-    );
+    let resp: Response;
+    try {
+      resp = await wfpWorker.fetch(
+        new Request(url.toString(), {
+          method,
+          signal,
+          headers: {
+            [MIGRATION_TS_HEADER]: String(ts),
+            [MIGRATION_SIG_HEADER]: sig,
+          },
+        }),
+      );
+    } catch (error) {
+      if (path === '/__migrate/freeze') {
+        let message = '';
+        try {
+          const value = Object.getOwnPropertyDescriptor(error, 'message')?.value;
+          if (typeof value === 'string') message = value.slice(0, 2048);
+        } catch { /* Never invoke a getter on a remote failure. */ }
+        if (/handler does not export a fetch|does not implement.*fetch/i.test(message)) {
+          throw wfpShimError('WFP_DO_NOT_READY');
+        }
+        if (/memory limit|out of memory|exceeded.*memory/i.test(message)) {
+          throw wfpShimError('WFP_DO_MEMORY_LIMIT');
+        }
+        if (/isolate.*(?:reset|evict)|(?:durable object|runtime).*reset|code had hung/i.test(message)) {
+          throw wfpShimError('WFP_DO_RUNTIME_RESET');
+        }
+      }
+      throw error;
+    }
     diag?.phase('shim.fetch.after', { operation: path, status: resp.status });
     if (!resp.ok) {
       // Error bodies may be a tenant response (and arbitrarily large). The
       // status and endpoint are sufficient for retry classification; release
       // the body without materializing it or waiting for a remote producer.
       void resp.body?.cancel().catch(() => {});
+      const reported = wfpShimErrorFromHeaders(resp.headers, resp.status);
+      if (reported) throw reported;
+      if (path === '/__migrate/freeze' && (resp.status === 404 || resp.status === 405)) {
+        throw wfpShimError('WFP_DO_NOT_READY');
+      }
+      if (path === '/__migrate/freeze' && resp.status === 503 && !resp.headers.has('x-chiridion-shim-version')) {
+        throw wfpShimError('WFP_DO_UNVERSIONED_RESPONSE', 'freeze', resp.status);
+      }
       throw new Error(`WfP export shim ${path} failed (HTTP ${resp.status})`);
     }
     diag?.phase('shim.json.before', { operation: path });
-    const result = (await resp.json()) as T;
+    let result: T;
+    try {
+      result = (await resp.json()) as T;
+    } catch (error) {
+      if (path === '/__migrate/freeze') {
+        throw wfpShimError(resp.headers.get('x-chiridion-shim-version') === '2'
+          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE');
+      }
+      throw error;
+    }
+    if (path === '/__migrate/freeze') {
+      const freeze = result as FreezeResponsePayload | null;
+      if (!freeze || !Array.isArray(freeze.tables) || !Array.isArray(freeze.schema)) {
+        throw wfpShimError(resp.headers.get('x-chiridion-shim-version') === '2'
+          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE');
+      }
+      if (HEX_ID_RE.test(objectId) && (typeof freeze.hexId !== 'string' || freeze.hexId.toLowerCase() !== objectId.toLowerCase())) {
+        throw wfpShimError('WFP_FREEZE_IDENTITY_MISMATCH');
+      }
+    }
     diag?.phase('shim.json.after', { operation: path });
     return result;
   }
@@ -1977,14 +2026,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
             freeze = candidate;
             break;
           }
-          lastFreezeErr = new Error(
-            `WfP DO isolate for ${identity.dispatchScriptName}:${identity.className} returned non-shim response (likely active WebSocket/alarm still running pre-shim code)`,
-          );
+          lastFreezeErr = wfpShimError('WFP_DO_NOT_READY');
         } catch (err) {
           diag?.error('import.freeze.error', err);
           lastFreezeErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
+          const failure = normalizeImportError(err);
+          const msg = err instanceof Error ? err.message : '';
           const isPreRecycle =
+            failure.errorCode === 'WFP_DO_NOT_READY' || failure.errorCode === 'WFP_DO_UNVERSIONED_RESPONSE' ||
             msg.includes('Handler does not export a fetch') ||
             msg.includes('HTTP 405') ||
             msg.includes('HTTP 404') ||

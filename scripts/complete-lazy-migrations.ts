@@ -677,10 +677,10 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
   // The source shim must resolve names without enumerating rows. Upgrade it in place before
   // publishing the durable marker; this also handles apps with no currently listed instances.
   const shim = await refreshLazyShim({
-    apiToken: ctx.apiToken, accountId: ACCOUNT_ID, namespace: ENV_CONFIG[ctx.env].dispatchNamespace,
+    apiToken: ctx.apiToken, hmacSecret: ctx.hmacSecret, accountId: ACCOUNT_ID, namespace: ENV_CONFIG[ctx.env].dispatchNamespace,
     script: plan.script, fetcher: ctx.fetcher,
   });
-  ctx.log({ event: 'shim_ready', script: plan.script, status: shim });
+  ctx.log({ event: 'shim_ready', script: plan.script, status: shim, verified: 'installed_source_only' });
   const markerKey = dynamicDoHexRoutingKey(plan.script);
   const markerResponse = await ctx.fetcher(
     `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${ENV_CONFIG[ctx.env].r2Bucket}/objects/${markerKey.split('/').map(encodeURIComponent).join('/')}`,

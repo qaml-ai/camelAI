@@ -17,9 +17,10 @@ Legacy bare-name aliases retain their original physical facet IDs. Routing
 failures return promptly; they never trigger a fallback copy over an adopted
 destination. Keep the marker for partially imported apps as well as flipped apps.
 
-Each real run first upgrades the installed export shim with a signed,
-namespace-only `resolve-id` endpoint, preserving its modules, bindings, secrets
-and all current import optimizations. It then writes the persistent
+Each real run refreshes the complete generated export shim, including the signed,
+namespace-only `resolve-id` endpoint and freeze diagnostics. It preserves its
+modules, namespace bindings, application secrets and import optimizations, and
+aligns the embedded migration HMAC key with the authenticated completer key. It then writes the persistent
 `dynamic-bundles/<app>/hex-routing.json` marker. The import uses the normal bounded
 pages, checkpointing, counts, digests, integrity check, `sqlite_sequence` and alarm
 restoration. Calls have a 20-second work budget, a 30-second client timeout, and
@@ -120,3 +121,50 @@ bun run test:run --config vitest.dispatcher-rpc.config.ts
 The standalone RPC suite uses real workerd boundaries with synthetic storage
 and both shim versions. It has not reproduced production's former
 hung-invocation cancellation.
+
+## Persistent freeze failures
+
+`shim_ready` / `already_current` used to check only that the installed source had
+an identity resolver. It did not probe a DO or compare HMAC keys. Current runs
+compare/regenerate the whole recognized generated shim, align its embedded key
+with the completer's current key, and label that event `installed_source_only`.
+No source check can prove that an already-resident DO has switched implementations.
+
+Before version 2 the only explicit 503 reachable at `/__migrate/freeze` was failed
+HMAC verification in the source DO: missing headers, invalid/expired timestamp,
+or mismatched signature/key. The other explicit 503 was public maintenance
+traffic outside `/__migrate/*`, unreachable through the dispatcher's fixed freeze
+URL. A stale baked-in key (including historical whitespace) is therefore a strong
+code-level explanation for specific apps failing every retry. This is not a
+production diagnosis without their new error codes.
+
+Version 2 returns only fixed, bounded `reason` strings, `errorCode`, `phase`,
+`retryable`, and `shimVersion`. Matching headers let the dispatcher retain the
+specific failure without consuming any source/tenant error body. Source and
+supervisor logs record the phase and code without tenant content.
+
+| Condition | Error code |
+| --- | --- |
+| Missing auth headers | `WFP_AUTH_MISSING` |
+| Invalid or stale timestamp | `WFP_AUTH_TIMESTAMP_INVALID`, `WFP_AUTH_TIMESTAMP_EXPIRED` |
+| Wrong HMAC key/signature | `WFP_AUTH_SIGNATURE_MISMATCH` |
+| Missing binding or invalid namespace ID | `WFP_BINDING_NOT_FOUND`, `WFP_IDENTITY_INVALID` |
+| Missing fetch handler / HTTP 404 or 405 | `WFP_DO_NOT_READY` |
+| Error or non-shim reply from an old/unversioned handler | `WFP_DO_UNVERSIONED_RESPONSE` |
+| Source memory failure / runtime interruption | `WFP_DO_MEMORY_LIMIT`, `WFP_DO_RUNTIME_RESET` |
+| Freeze marker, schema/counts, KV count, alarm read | `WFP_FREEZE_STORAGE_FAILED`, `WFP_FREEZE_SCHEMA_FAILED`, `WFP_FREEZE_KV_FAILED`, `WFP_FREEZE_ALARM_FAILED` |
+| Malformed version-2 freeze or wrong returned hex | `WFP_FREEZE_PAYLOAD_INVALID`, `WFP_FREEZE_IDENTITY_MISMATCH` |
+| Other caught shim exception | `WFP_SHIM_INTERNAL` |
+
+The current shim never constructs or calls the original tenant class. Original
+DO code can run only in a resident old implementation. A pending alarm is read,
+not rejected, and KV-only storage is supported. Name/hex disagreement normally
+selects another object rather than producing 503; the dispatcher now rejects a
+returned hex that differs from the explicitly requested hex before importing.
+
+A separate correctness bug is fixed: `getSql()` no longer treats arbitrary SQL
+access/database-size exceptions as proof of KV-only storage. Only a known
+unsupported backend or absent SQL is accepted as KV-only; operational errors
+stop the import with a schema failure instead of hiding SQL state. A hard isolate
+kill may still prevent its own failure envelope; its caller's rejection and last
+phase marker are the remaining evidence.

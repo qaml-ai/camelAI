@@ -1,9 +1,22 @@
-import { SHIM_RESOLVE_ID_HANDLER } from '../../workers/dispatcher/src/dynamic/export-shim';
+import { buildWfpExportShimSource } from '../../workers/dispatcher/src/dynamic/export-shim';
 
-const SHIM_TAIL = '    const stub = ns.get(doId);\n    return stub.fetch(request);';
+function installedConstant(source: string, name: string): unknown {
+  const matches = [...source.matchAll(new RegExp(`^const ${name} = (.+);$`, 'gm'))];
+  if (matches.length !== 1) throw new Error('Installed export shim has an unrecognized constant layout');
+  try {
+    return JSON.parse(matches[0]![1]!);
+  } catch {
+    // Never evaluate source or include its potentially secret contents in an error.
+    throw new Error('Installed export shim has a non-JSON configuration constant');
+  }
+}
 
-/** Upgrade only our installed shim, preserving its secret, namespaces and class exports. */
-export function addLazyShimIdentityResolver(source: string): string {
+/**
+ * Historical API name retained for callers. Refresh the entire generated shim,
+ * not just resolve-id: its presence says nothing about freeze implementation or
+ * which HMAC key the installed source contains.
+ */
+export function addLazyShimIdentityResolver(source: string, hmacSecret?: string): string {
   if (
     !source.includes('class ChiridionExportShimDO extends DurableObject') ||
     !source.includes('const FROZEN_KEY = "__chiridion_migration_frozen";') ||
@@ -12,14 +25,38 @@ export function addLazyShimIdentityResolver(source: string): string {
   ) {
     throw new Error('Refusing to update a WfP script that is not the installed export shim');
   }
-  if (source.includes(SHIM_RESOLVE_ID_HANDLER)) return source;
-  if (source.includes('/__migrate/resolve-id')) {
-    throw new Error('Installed shim has an unrecognized identity resolver; review it before updating');
+  const embeddedSecret = installedConstant(source, 'HMAC_SECRET');
+  const bindingMap = installedConstant(source, 'BINDING_MAP');
+  const secretNames = installedConstant(source, 'SECRET_NAMES');
+  const discoveryWebhookUrl = installedConstant(source, 'DISCOVERY_WEBHOOK_URL');
+  if (typeof embeddedSecret !== 'string' ||
+      typeof discoveryWebhookUrl !== 'string' ||
+      !Array.isArray(secretNames) || secretNames.some((name) => typeof name !== 'string') ||
+      !bindingMap || typeof bindingMap !== 'object' || Array.isArray(bindingMap) ||
+      Object.values(bindingMap).some((name) => typeof name !== 'string')) {
+    throw new Error('Installed export shim configuration has an unexpected shape');
   }
-  if (source.split(SHIM_TAIL).length !== 2) {
-    throw new Error('Installed export shim has an unrecognized namespace dispatch path');
+  const declarations = [...source.matchAll(/^export class ([$A-Z_a-z][$\w]*) extends ChiridionExportShimDO \{\r?\n  static __shimClassName = ("(?:[^"\\]|\\.)*");\r?\n\}/gm)];
+  const classNames = declarations.map((match) => {
+    let declaredName: unknown;
+    try { declaredName = JSON.parse(match[2]!); } catch { /* Rejected below. */ }
+    if (declaredName !== match[1]) throw new Error('Installed export shim class identity is inconsistent');
+    return match[1]!;
+  });
+  if (classNames.length !== (source.match(/^export class /gm) ?? []).length ||
+      new Set(classNames).size !== classNames.length ||
+      Object.values(bindingMap).some((name) => !classNames.includes(name as string))) {
+    throw new Error('Installed export shim has an unrecognized class declaration');
   }
-  return source.replace(SHIM_TAIL, SHIM_RESOLVE_ID_HANDLER + SHIM_TAIL);
+  const expectedSecret = hmacSecret === undefined ? embeddedSecret : hmacSecret.trim();
+  if (hmacSecret !== undefined && !expectedSecret) throw new Error('Migration HMAC secret is empty');
+  return buildWfpExportShimSource({
+    classNames,
+    bindingMap: bindingMap as Record<string, string>,
+    hmacSecret: expectedSecret,
+    secretNames,
+    discoveryWebhookUrl,
+  });
 }
 
 interface ShimSettings {
@@ -31,6 +68,8 @@ interface ShimSettings {
 /** No calls occur until invoked by the real-run operator; dry runs never use this. */
 export async function refreshLazyShim(input: {
   apiToken: string;
+  /** The current dispatcher key; refresh old inline keys without printing them. */
+  hmacSecret?: string;
   accountId: string;
   namespace: string;
   script: string;
@@ -59,7 +98,7 @@ export async function refreshLazyShim(input: {
     original = await content.text();
   }
   if (original === undefined) throw new Error('Installed WfP export shim module is missing');
-  const updated = addLazyShimIdentityResolver(original);
+  const updated = addLazyShimIdentityResolver(original, input.hmacSecret);
   if (updated === original) return 'already_current';
 
   const response = await input.fetcher(`${root}/settings`, { headers });
@@ -70,7 +109,8 @@ export async function refreshLazyShim(input: {
   }
   const settings = payload.result;
   // Do not regenerate from the user bundle or change namespace bindings. Keep
-  // the installed shim's exports and secrets, with no migrations or deletions.
+  // the installed class exports and application secret bindings, with no migrations
+  // or deletions. Only the inline migration key is aligned above when supplied.
   const metadata = {
     main_module: mainModule,
     compatibility_date: settings.compatibility_date || '2026-07-13',

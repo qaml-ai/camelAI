@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeImportError, type ImportErrorCode } from '../workers/dispatcher/src/dynamic/import-errors';
+import { normalizeImportError, wfpShimErrorFromHeaders, type ImportErrorCode } from '../workers/dispatcher/src/dynamic/import-errors';
 
 describe('import failure envelopes', () => {
   it.each<[string, ImportErrorCode, boolean]>([
@@ -201,4 +201,50 @@ describe('import failure envelopes', () => {
     expect(result).toMatchObject({ errorCode, retryable });
     expect(JSON.stringify(result)).not.toContain('private-');
   });
+
+  it.each<[string, string, boolean]>([
+    ['WFP_AUTH_MISSING', 'auth', false],
+    ['WFP_AUTH_TIMESTAMP_INVALID', 'auth', false],
+    ['WFP_AUTH_TIMESTAMP_EXPIRED', 'auth', true],
+    ['WFP_AUTH_SIGNATURE_MISMATCH', 'auth', false],
+    ['WFP_BINDING_NOT_FOUND', 'routing', false],
+    ['WFP_IDENTITY_INVALID', 'routing', false],
+    ['WFP_DO_NOT_READY', 'freeze', true],
+    ['WFP_DO_UNVERSIONED_RESPONSE', 'freeze', true],
+    ['WFP_FREEZE_IDENTITY_MISMATCH', 'routing', false],
+    ['WFP_DO_MEMORY_LIMIT', 'freeze', true],
+    ['WFP_DO_RUNTIME_RESET', 'freeze', true],
+    ['WFP_FREEZE_STORAGE_FAILED', 'storage', true],
+    ['WFP_FREEZE_SCHEMA_FAILED', 'schema', false],
+    ['WFP_FREEZE_KV_FAILED', 'kv', true],
+    ['WFP_FREEZE_ALARM_FAILED', 'alarm', true],
+    ['WFP_FREEZE_PAYLOAD_INVALID', 'freeze', false],
+    ['WFP_SHIM_INTERNAL', 'freeze', true],
+    ['WFP_MAINTENANCE', 'routing', true],
+  ])('preserves versioned shim error %s without trusting source text', (code, phase, retryable) => {
+    const error = wfpShimErrorFromHeaders(new Headers({
+      'x-chiridion-shim-version': '2',
+      'x-chiridion-shim-error-code': code,
+      'x-chiridion-shim-phase': phase,
+      'x-chiridion-shim-error-reason': 'private-tenant-data',
+    }), 503);
+    expect(error).toBeInstanceOf(Error);
+    expect(normalizeImportError(error, { httpStatus: 500 })).toMatchObject({ errorCode: code, phase, retryable });
+    expect(error).toMatchObject({ code, sourceHttpStatus: 503 });
+    expect(JSON.stringify(error)).not.toContain('private-tenant-data');
+  });
+
+  it('ignores unversioned or unknown shim header codes and invalid phase text', () => {
+    expect(wfpShimErrorFromHeaders(new Headers({ 'x-chiridion-shim-error-code': 'WFP_AUTH_MISSING' }), 503)).toBeUndefined();
+    expect(wfpShimErrorFromHeaders(new Headers({
+      'x-chiridion-shim-version': '2', 'x-chiridion-shim-error-code': 'private-tenant-code',
+    }), 503)).toBeUndefined();
+    const error = wfpShimErrorFromHeaders(new Headers({
+      'x-chiridion-shim-version': '2', 'x-chiridion-shim-error-code': 'WFP_AUTH_MISSING',
+      'x-chiridion-shim-phase': 'private-tenant-phase',
+    }), 503);
+    expect(normalizeImportError(error)).toMatchObject({ errorCode: 'WFP_AUTH_MISSING', phase: 'auth' });
+    expect(JSON.stringify(error)).not.toContain('private-tenant');
+  });
+
 });

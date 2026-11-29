@@ -34,6 +34,24 @@ const ERROR_DEFINITIONS = {
   LEGACY_RESOLUTION_INVALID: ['Legacy name resolution returned an invalid identity.', false, 'routing'],
   WFP_SHIM_HTTP: ['The legacy export service returned an error.', true, 'freeze'],
   WFP_SHIM_NOT_READY: ['The legacy export service is not ready.', true, 'freeze'],
+  WFP_AUTH_MISSING: ['The legacy export request is missing authentication.', false, 'auth'],
+  WFP_AUTH_TIMESTAMP_INVALID: ['The legacy export request timestamp is invalid.', false, 'auth'],
+  WFP_AUTH_TIMESTAMP_EXPIRED: ['The legacy export request timestamp is outside the allowed window.', true, 'auth'],
+  WFP_AUTH_SIGNATURE_MISMATCH: ['The legacy export signing key does not match.', false, 'auth'],
+  WFP_BINDING_NOT_FOUND: ['The legacy export namespace binding is unavailable.', false, 'routing'],
+  WFP_IDENTITY_INVALID: ['The legacy export object identity is invalid.', false, 'routing'],
+  WFP_DO_NOT_READY: ['The legacy object has not activated the export shim.', true, 'freeze'],
+  WFP_DO_UNVERSIONED_RESPONSE: ['The legacy object returned an unversioned migration response.', true, 'freeze'],
+  WFP_FREEZE_IDENTITY_MISMATCH: ['The legacy freeze response belongs to a different object.', false, 'routing'],
+  WFP_DO_MEMORY_LIMIT: ['The legacy object exceeded its memory limit.', true, 'freeze'],
+  WFP_DO_RUNTIME_RESET: ['The legacy object runtime was interrupted.', true, 'freeze'],
+  WFP_FREEZE_STORAGE_FAILED: ['The legacy freeze marker could not be saved.', true, 'storage'],
+  WFP_FREEZE_SCHEMA_FAILED: ['The legacy database schema could not be inspected.', false, 'schema'],
+  WFP_FREEZE_KV_FAILED: ['The legacy key count could not be read.', true, 'kv'],
+  WFP_FREEZE_ALARM_FAILED: ['The legacy alarm could not be read.', true, 'alarm'],
+  WFP_FREEZE_PAYLOAD_INVALID: ['The legacy export shim returned an invalid freeze payload.', false, 'freeze'],
+  WFP_SHIM_INTERNAL: ['The legacy export shim encountered an internal failure.', true, 'freeze'],
+  WFP_MAINTENANCE: ['The legacy object is serving migration maintenance responses.', true, 'routing'],
   MIGRATION_DESTINATION_ACTIVE: ['The destination has already served tenant work.', false, 'routing'],
   MIGRATION_IMPORTER_FAILED: ['The migration importer failed.', false, 'import'],
   MIGRATION_PARITY_FAILED: ['Import verification failed.', false, 'verify'],
@@ -45,7 +63,7 @@ const ERROR_DEFINITIONS = {
 export type ImportErrorCode = keyof typeof ERROR_DEFINITIONS;
 
 const PHASES = [
-  'unknown', 'import', 'routing', 'bundle', 'r2_read', 'storage', 'freeze',
+  'unknown', 'import', 'auth', 'routing', 'bundle', 'r2_read', 'storage', 'freeze',
   'schema', 'rows', 'kv', 'finalize', 'verify', 'checkpoint', 'alarm',
   'cutover', 'transport', 'response', 'status',
 ] as const;
@@ -199,4 +217,32 @@ export function normalizeImportError(
       ? Math.max(1, Math.min(3600, Math.ceil(suppliedRetry))) : 2;
   }
   return envelope;
+}
+
+
+const WFP_RESPONSE_ERROR_CODES = [
+  'WFP_AUTH_MISSING', 'WFP_AUTH_TIMESTAMP_INVALID', 'WFP_AUTH_TIMESTAMP_EXPIRED',
+  'WFP_AUTH_SIGNATURE_MISMATCH', 'WFP_BINDING_NOT_FOUND', 'WFP_IDENTITY_INVALID',
+  'WFP_DO_NOT_READY', 'WFP_DO_UNVERSIONED_RESPONSE', 'WFP_FREEZE_IDENTITY_MISMATCH', 'WFP_DO_MEMORY_LIMIT', 'WFP_DO_RUNTIME_RESET',
+  'WFP_FREEZE_STORAGE_FAILED', 'WFP_FREEZE_SCHEMA_FAILED', 'WFP_FREEZE_KV_FAILED',
+  'WFP_FREEZE_ALARM_FAILED', 'WFP_FREEZE_PAYLOAD_INVALID', 'WFP_SHIM_INTERNAL', 'WFP_MAINTENANCE',
+] as const;
+export type WfpResponseErrorCode = typeof WFP_RESPONSE_ERROR_CODES[number];
+
+/** Snapshot only our bounded, allowlisted scalars before crossing another RPC hop. */
+export function wfpShimError(code: WfpResponseErrorCode, phase?: string, httpStatus?: number): Error {
+  const failure = normalizeImportError({ errorCode: code, phase });
+  return Object.assign(new Error(failure.error), {
+    code, errorCode: code, phase: failure.phase, retryable: failure.retryable,
+    ...(httpStatus === undefined ? {} : { sourceHttpStatus: httpStatus }),
+  });
+}
+
+/** Never read a tenant error page to extract metadata. Older shims have no headers. */
+export function wfpShimErrorFromHeaders(headers: Headers, httpStatus: number): Error | undefined {
+  if (headers.get('x-chiridion-shim-version') !== '2') return undefined;
+  const code = headers.get('x-chiridion-shim-error-code');
+  if (!WFP_RESPONSE_ERROR_CODES.some((candidate) => candidate === code)) return undefined;
+  const phase = headers.get('x-chiridion-shim-phase');
+  return wfpShimError(code as WfpResponseErrorCode, validPhase(phase) ? phase : undefined, httpStatus);
 }

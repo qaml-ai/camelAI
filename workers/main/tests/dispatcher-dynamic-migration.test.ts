@@ -824,6 +824,77 @@ describe('Dynamic Workers DO migration gate', () => {
     return { ...fixture, freeze, finalized };
   }
 
+  async function fetchFreeze(supervisor: unknown, objectId = identity.objectId) {
+    return (supervisor as {
+      fetchWfpShim(script: string, className: string, objectId: string, path: string): Promise<unknown>;
+    }).fetchWfpShim(identity.dispatchScriptName, identity.className, objectId, '/__migrate/freeze');
+  }
+
+  it('preserves a specific source auth failure and does not retry or read its body', async () => {
+    const { supervisor, sourceFetch, values } = completedImportFixture();
+    const response = new Response('private-tenant-data', { status: 503, headers: {
+      'x-chiridion-shim-version': '2',
+      'x-chiridion-shim-error-code': 'WFP_AUTH_SIGNATURE_MISMATCH',
+      'x-chiridion-shim-phase': 'auth',
+    } });
+    const readText = vi.spyOn(response, 'text');
+    const readJson = vi.spyOn(response, 'json');
+    sourceFetch.mockResolvedValue(response);
+    await expect(supervisor.migrateFromWfpShim(identity, { force: true })).rejects.toMatchObject({
+      code: 'WFP_AUTH_SIGNATURE_MISMATCH', phase: 'auth', retryable: false,
+    });
+    expect(sourceFetch).toHaveBeenCalledOnce();
+    expect(readText).not.toHaveBeenCalled();
+    expect(readJson).not.toHaveBeenCalled();
+    expect(values.has('__chiridion_migration_verification')).toBe(false);
+  });
+
+  it.each([
+    { version: '2', body: '{}', code: 'WFP_FREEZE_PAYLOAD_INVALID' },
+    { version: '2', body: 'private-invalid-json', code: 'WFP_FREEZE_PAYLOAD_INVALID' },
+    { version: undefined, body: '{}', code: 'WFP_DO_UNVERSIONED_RESPONSE' },
+    { version: undefined, body: 'private-invalid-json', code: 'WFP_DO_UNVERSIONED_RESPONSE' },
+  ])('classifies invalid freeze payload without source text ($code)', async ({ version, body, code }) => {
+    const { supervisor, sourceFetch } = completedImportFixture();
+    sourceFetch.mockResolvedValue(new Response(body, { headers: version ? { 'x-chiridion-shim-version': version } : {} }));
+    await expect(fetchFreeze(supervisor)).rejects.toMatchObject({ code });
+  });
+
+  it.each([
+    { status: 404, code: 'WFP_DO_NOT_READY' },
+    { status: 405, code: 'WFP_DO_NOT_READY' },
+    { status: 503, code: 'WFP_DO_UNVERSIONED_RESPONSE' },
+  ])('distinguishes old object HTTP $status at freeze', async ({ status, code }) => {
+    const { supervisor, sourceFetch } = completedImportFixture();
+    sourceFetch.mockResolvedValue(new Response('private-tenant-data', { status }));
+    await expect(fetchFreeze(supervisor)).rejects.toMatchObject({ code });
+  });
+
+  it('rejects unknown versioned error metadata without returning its text', async () => {
+    const { supervisor, sourceFetch } = completedImportFixture();
+    sourceFetch.mockResolvedValue(new Response('private-tenant-body', { status: 503, headers: {
+      'x-chiridion-shim-version': '2', 'x-chiridion-shim-error-code': 'private-tenant-code',
+      'x-chiridion-shim-phase': 'private-tenant-phase',
+    } }));
+    await expect(fetchFreeze(supervisor)).rejects.toThrow('WfP export shim /__migrate/freeze failed (HTTP 503)');
+  });
+
+  it('rejects a freeze response belonging to a different source hex before import', async () => {
+    const { supervisor, sourceFetch, freeze } = completedImportFixture();
+    sourceFetch.mockResolvedValue(Response.json({ ...freeze, hexId: 'b'.repeat(64) }, { headers: { 'x-chiridion-shim-version': '2' } }));
+    await expect(fetchFreeze(supervisor, 'a'.repeat(64))).rejects.toMatchObject({ code: 'WFP_FREEZE_IDENTITY_MISMATCH', retryable: false });
+  });
+
+  it.each([
+    ['Handler does not export a fetch', 'WFP_DO_NOT_READY'],
+    ['Worker exceeded memory limit private-context', 'WFP_DO_MEMORY_LIMIT'],
+    ['Durable Object reset private-context', 'WFP_DO_RUNTIME_RESET'],
+  ])('classifies source dispatch rejection without source text (%s)', async (message, code) => {
+    const { supervisor, sourceFetch } = completedImportFixture();
+    sourceFetch.mockRejectedValue(new Error(message));
+    await expect(fetchFreeze(supervisor)).rejects.toMatchObject({ code });
+  });
+
   it('prefetches only one page while importing, and checkpoints only verified rows', async () => {
     const { supervisor, sourceFetch, importerFetch, values } = completedImportFixture();
     const source = sourceFetch.getMockImplementation()!;

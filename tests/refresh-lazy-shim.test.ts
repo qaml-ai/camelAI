@@ -87,4 +87,60 @@ describe('lazy shim identity resolution', () => {
     await expect(refreshLazyShim(input)).rejects.toThrow(/possible rollback/);
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+
+  it('refreshes a stale generator even when its identity resolver is present', () => {
+    const latest = build();
+    const old = latest.replace('const SHIM_VERSION = 2;', 'const SHIM_VERSION = 1;');
+    expect(old).not.toBe(latest);
+    expect(old).toContain(SHIM_RESOLVE_ID_HANDLER);
+    expect(addLazyShimIdentityResolver(old)).toBe(latest);
+  });
+
+  it('aligns an old inline HMAC key with the current dispatcher key and preserves all other configuration', () => {
+    const options = {
+      classNames: ['Store', 'UnusedHistoricalClass'],
+      bindingMap: { STORE: 'Store' },
+      hmacSecret: 'old-synthetic-key',
+      secretNames: ['KEEP_SECRET'],
+      discoveryWebhookUrl: 'https://discovery.invalid/alarm?token=synthetic',
+    };
+    const original = buildWfpExportShimSource(options);
+    const updated = addLazyShimIdentityResolver(original, '  new-synthetic-key  ');
+    expect(updated).toBe(buildWfpExportShimSource({ ...options, hmacSecret: 'new-synthetic-key' }));
+    expect(updated).toContain('export class UnusedHistoricalClass');
+    expect(updated).not.toContain('old-synthetic-key');
+    expect(addLazyShimIdentityResolver(original)).toBe(original);
+  });
+
+  it('never evaluates configuration expressions or accepts customized DO class overrides', () => {
+    const invalidExpression = build().replace('const HMAC_SECRET = "synthetic-shim-secret";',
+      'const HMAC_SECRET = (() => { throw new Error("do not evaluate synthetic-marker"); })();');
+    expect(() => addLazyShimIdentityResolver(invalidExpression)).toThrow('non-JSON configuration constant');
+    const overridden = build().replace('  static __shimClassName = "Store";',
+      '  static __shimClassName = "Store";\n  fetch() { return new Response("custom"); }');
+    expect(() => addLazyShimIdentityResolver(overridden)).toThrow('unrecognized class declaration');
+    const badIdentity = build().replace('static __shimClassName = "Store"', 'static __shimClassName = "Other"');
+    expect(() => addLazyShimIdentityResolver(badIdentity)).toThrow('class identity is inconsistent');
+  });
+
+  it('refreshes a stale inline HMAC despite already having the resolver', async () => {
+    const old = buildWfpExportShimSource({ classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: 'old-synthetic-key' });
+    let uploaded: FormData | undefined;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/content')) return new Response(old, { headers: { 'cf-entrypoint': 'export-shim.js' } });
+      if (url.endsWith('/settings')) return Response.json({ success: true, result: {
+        bindings: [{ type: 'durable_object_namespace', name: 'STORE', class_name: 'Store' }],
+      } });
+      uploaded = init?.body as FormData;
+      return Response.json({ success: true });
+    });
+    await expect(refreshLazyShim({ apiToken: 'fixture', accountId: 'account', namespace: 'ns', script: 'app', hmacSecret: secret, fetcher }))
+      .resolves.toBe('refreshed');
+    expect(await formText(uploaded!.get('export-shim.js'))).toBe(build());
+    const metadata = JSON.parse(await formText(uploaded!.get('metadata')));
+    expect(metadata).not.toHaveProperty('migrations');
+    expect(metadata.keep_bindings).toEqual(['secret_text', 'secret_key']);
+  });
+
 });

@@ -237,11 +237,71 @@ describe("AnalysisContainer setup", () => {
     expect(storage.get("analysis-container-setup")).toEqual({
       access: AGENT,
       mounts: ["/warehouse/ws-1", "/uploads", "/outputs"],
+      plannedMounts: ["/warehouse/ws-1", "/uploads", "/outputs"],
     });
   });
 
-  it("gives the app container only the export mount, no connections and no PyPI", async () => {
-    const { sandbox, steps } = build({ name: "app-ws-1" });
+  it("gives the app container the export mount and read-only /r2 app bucket mount, with no connections and no PyPI", async () => {
+    const { sandbox, steps, storage } = build({ name: "app-ws-1" });
+
+    await sandbox.prepare(APP);
+
+    expect(steps).toEqual([
+      "start internet=false",
+      "mount /warehouse/ws-1 read-only warehouse/ws-1",
+      "mount /r2 read-only user-data/ws-1",
+      'http * {"allowPypi":false}',
+      'https * {"allowPypi":false}',
+      "trust",
+    ]);
+    expect(storage.get("analysis-container-setup")).toEqual({
+      access: APP,
+      mounts: ["/warehouse/ws-1", "/r2"],
+      plannedMounts: ["/warehouse/ws-1", "/r2"],
+    });
+  });
+
+  it("carries on without /r2 when the optional app R2 mount fails and does not recycle on retry", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { sandbox, container, storage, events } = build({
+        name: "app-ws-1",
+        failingMount: (mount) => mount.mountPath === "/r2",
+      });
+
+      await sandbox.prepare(APP);
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP,
+        mounts: ["/warehouse/ws-1"],
+        plannedMounts: ["/warehouse/ws-1", "/r2"],
+      });
+      expect(events).toContain("analysis_mount_failed:");
+
+      // Subsequent prepare on the same running container must reuse it instead of looping.
+      await sandbox.prepare(APP);
+      expect(container.start).toHaveBeenCalledTimes(1);
+      expect(container.destroy).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("recycles a legacy running app container once to pick up the /r2 mount", async () => {
+    const { sandbox, container, steps } = build({
+      name: "app-ws-1",
+      running: true,
+      stored: { "analysis-container-setup": { access: APP, mounts: ["/warehouse/ws-1"] } },
+    });
+
+    await sandbox.prepare(APP);
+
+    expect(container.destroy).toHaveBeenCalledTimes(1);
+    expect(container.start).toHaveBeenCalledTimes(1);
+    expect(steps).toContain("mount /r2 read-only user-data/ws-1");
+  });
+
+  it("omits the /r2 mount on app containers when R2_BUCKET is not configured", async () => {
+    const { sandbox, steps } = build({ name: "app-ws-1", env: { R2_BUCKET: undefined } });
 
     await sandbox.prepare(APP);
 

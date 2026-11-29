@@ -941,8 +941,9 @@ class InProcessAnalysisService {
    * AnalysisAppService / the legacy WarehouseService shim). Runs in a SEPARATE
    * warm container from the agent's (`app-<workspaceId>`): mounts and egress
    * are container-level state, so sharing the agent's container would give app
-   * code the uploads mount and connections.internal. The app container gets
-   * only the export-prefix mount — the pre-merge warehouse contract — and no
+   * code the uploads/outputs mounts and connections.internal. The app container
+   * gets the read-only export-prefix mount (`/warehouse/<ws>`) plus the
+   * workspace's read-only virtual R2 mount (`/r2/<bucket>/<key>`), and no
    * egress at all; no CAMELAI_CONNECTIONS_RPC_URL is injected either.
    */
   async runCodeForApps(request: { code: string; params?: Record<string, unknown> }): Promise<AnalysisRunCodeResult> {

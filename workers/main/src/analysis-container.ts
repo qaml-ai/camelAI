@@ -29,6 +29,7 @@ import {
   type RotationResult,
   type SandboxPlacementRegistry,
 } from "./sandbox-placement.js";
+import { appR2WorkspacePrefix } from "./r2-virtual-bucket.js";
 import type { Env } from "./types.js";
 import { warehouseWorkspacePrefix } from "./warehouse-export.js";
 
@@ -51,6 +52,8 @@ export const ANALYSIS_PYPI_HOSTS: readonly string[] = ["pypi.org", "files.python
 export const ANALYSIS_UPLOADS_MOUNT_PATH = "/uploads";
 /** Workspace outputs, writable: `/outputs/<name>` is the `outputs/<name>` R2 reference. */
 export const ANALYSIS_OUTPUTS_MOUNT_PATH = "/outputs";
+/** App virtual R2 buckets, read-only: bucket `b` key `k` reads at `/r2/<b>/<k>`. */
+export const ANALYSIS_APP_R2_MOUNT_PATH = "/r2";
 
 /** Shown (as the thrown error's message) when the container stopped under a command. */
 export const ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE =
@@ -120,8 +123,9 @@ const SETUP_KEY = "analysis-container-setup";
 /**
  * Whose data a container serves. The agent container (named `<workspaceId>`)
  * gets uploads, outputs and the export prefix, connections and PyPI; the app
- * container (`app-<workspaceId>`), which runs deployed-app code, gets only the
- * export prefix and no egress at all.
+ * container (`app-<workspaceId>`), which runs deployed-app code, gets the
+ * export prefix (`/warehouse/<ws>`) and the workspace's virtual R2 buckets
+ * (`/r2/<bucket>/<key>`, read-only) with no egress at all.
  */
 export type AnalysisAccess =
   | { readonly mode: "agent"; readonly orgId: string; readonly workspaceId: string }
@@ -200,6 +204,8 @@ interface StoredSetup {
   access: AnalysisAccess;
   /** Mount paths set up with the container (a failed optional mount is absent). */
   mounts: string[];
+  /** Mount paths planned when this container was set up (distinguishes intentional optional skip from pre-upgrade containers). */
+  plannedMounts?: string[];
 }
 
 interface MountPlan {
@@ -545,11 +551,12 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     if (container.running) {
       // A deploy never replaces a running container: the first call on a new DO
       // instance moves it to the current image. A container this instance
-      // cannot vouch for (setup unknown, incomplete or for other access) is
-      // replaced too, because its intercepts cannot be changed in place.
+      // cannot vouch for (setup unknown, incomplete, older mount plan, or for
+      // other access) is replaced too, because its intercepts cannot be changed in place.
       const [info, stored] = await Promise.all([container.inspect(), this.readStoredSetup()]);
       const stale = info !== null && info.image !== "" && info.image !== image;
-      if (!stale && stored && sameAccess(stored.access, access)) {
+      const plannedMounts = this.mountPlan(access).map((item) => item.mount.mountPath);
+      if (!stale && stored && sameAccess(stored.access, access) && sameMountPlan(stored, plannedMounts)) {
         this.current = stored;
         await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
         return false;
@@ -578,13 +585,14 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
           });
           await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
           signal.throwIfAborted();
+          const plannedMounts = this.mountPlan(access).map((item) => item.mount.mountPath);
           const mounts = await this.mountAll(access);
           signal.throwIfAborted();
           await this.registerEgress(access);
           signal.throwIfAborted();
           await this.trustInterceptCa(signal);
           signal.throwIfAborted();
-          const setup: StoredSetup = { access, mounts };
+          const setup: StoredSetup = { access, mounts, plannedMounts };
           await this.ctx.storage.put(SETUP_KEY, setup);
           this.current = setup;
         },
@@ -639,6 +647,22 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
       plan.push({
         mount: { binding: "WAREHOUSE_EXPORT_BUCKET", keyPrefix: prefix, mountPath: `/${prefix}`, access: "read-only" },
         required: true,
+      });
+    }
+    if (access.mode === "app" && this.env.R2_BUCKET) {
+      // Deployed-app virtual R2 buckets write under `user-data/<ws>/<bucket>/<key>`.
+      // Exposing that workspace prefix read-only at `/r2` lets apps query uploaded
+      // Parquet/CSV/Excel datasets in DuckDB at `/r2/<bucket>/<key>` without copying
+      // millions of rows into DO SQLite. Optional so a missing R2_BUCKET_NAME or
+      // transient mount error does not break export-only warehouse runs.
+      plan.push({
+        mount: {
+          binding: "R2_BUCKET",
+          keyPrefix: appR2WorkspacePrefix(access.workspaceId),
+          mountPath: ANALYSIS_APP_R2_MOUNT_PATH,
+          access: "read-only",
+        },
+        required: false,
       });
     }
     if (access.mode === "agent" && this.env.R2_BUCKET) {
@@ -774,6 +798,16 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
 function sameAccess(a: AnalysisAccess, b: AnalysisAccess): boolean {
   if (a.mode !== b.mode || a.workspaceId !== b.workspaceId) return false;
   return a.mode === "app" || (b.mode === "agent" && a.orgId === b.orgId);
+}
+
+function sameMountPlan(stored: StoredSetup, planned: readonly string[]): boolean {
+  if (stored.plannedMounts) {
+    return stored.plannedMounts.length === planned.length &&
+      stored.plannedMounts.every((path, index) => path === planned[index]);
+  }
+  // Legacy setups persisted before `plannedMounts`: still valid unless the newly
+  // introduced app `/r2` mount is planned and not mounted yet.
+  return !planned.includes(ANALYSIS_APP_R2_MOUNT_PATH) || stored.mounts.includes(ANALYSIS_APP_R2_MOUNT_PATH);
 }
 
 /** Decodes a stream, keeping at most its last `cap` bytes. */

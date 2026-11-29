@@ -78,7 +78,12 @@ export interface StorageUploadedPart {
   etag: string;
 }
 
-const KEY_PREFIX = 'user-data';
+export const APP_R2_KEY_PREFIX = 'user-data';
+
+/** Workspace-scoped R2 prefix shared by R2VirtualBucket and the app AnalysisContainer (`/r2`). */
+export function appR2WorkspacePrefix(workspaceId: string): string {
+  return `${APP_R2_KEY_PREFIX}/${workspaceId}`;
+}
 
 /**
  * Largest object the buffering readers (`arrayBuffer`/`bytes`/`text`/`json`/
@@ -119,7 +124,7 @@ export class R2VirtualBucket extends WorkerEntrypoint<R2VirtualBucketEnv, R2Virt
 
   /** Full prefix for this workspace + bucket. */
   private get scopePrefix(): string {
-    return `${KEY_PREFIX}/${this.workspaceId}/${this.bucketName}/`;
+    return `${appR2WorkspacePrefix(this.workspaceId)}/${this.bucketName}/`;
   }
 
   /** Prefix a user-provided key with the workspace + bucket scope. */

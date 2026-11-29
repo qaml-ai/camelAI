@@ -60,6 +60,15 @@ return Response.json(summary);
 Passing `stub.summary()` directly to `Response.json` serializes a promise-like RPC handle rather
 than the data and can still return HTTP 200, so verify the response body shape and values.
 
+## Indexing, Rollups, and Data Scale
+
+Durable Object SQLite bills per row read and written, so unindexed full-table scans on large tables become slow and expensive quickly:
+
+- Add `CREATE INDEX IF NOT EXISTS` in the constructor for every column used in `WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, or `DELETE` predicates (especially dates, foreign keys, invoice/order IDs, and status columns). Prefer composite indexes matching your primary filter and grouping columns (for example, `(ship_date, carrier)`).
+- Keep indexes selective—every secondary index adds a row write on insert or update, so avoid indexing unused columns or low-cardinality flags.
+- For tables expected to exceed ~100k rows, maintain pre-aggregated daily, weekly, or category rollup tables updated on ingest (or cache summary queries) rather than full-scanning raw line items on every dashboard load.
+- Do not mirror millions of rows from an external database or warehouse into DO SQLite just to aggregate them locally, and do not store multi-million-row uploaded CSV/Excel datasets exclusively as raw DO SQLite rows. Query the connection directly or use the `ANALYSIS` (DuckDB over R2) binding—see `CONNECTIONS-AND-STORAGE.md`.
+
 ## Object Identity
 
 A Durable Object instance owns an isolated database. Choose the id/name from the intended tenancy boundary—workspace, user, room, document, or another domain key. Do not accidentally route every user to one global instance unless shared state is the product requirement.

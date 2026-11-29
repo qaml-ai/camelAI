@@ -48,7 +48,7 @@ The React Router templates include SSR, Tailwind v4, Cloudflare deployment metad
 - Durable Object SQL is not D1. Use `ctx.storage.sql.exec(sql, ...params)` and cursor methods; never use `.prepare()`, `.bind()`, `.all()`, `.first()`, or `.run()`.
 - Calls through a Durable Object binding/stub are RPCs and always return promises, even when the class method itself is synchronous. `await` every stub result before passing it to `Response.json`, loaders, actions, or UI data.
 - Keep Durable Object exports, `durable_objects.bindings`, and `migrations.new_sqlite_classes` aligned.
-- Use virtual `AI`, `CONNECTIONS`, and R2 bindings; never place connection credentials in source or environment variables.
+- Use virtual `AI`, `CONNECTIONS`, `ANALYSIS`, and R2 bindings; never place connection credentials in source or environment variables.
 - Declare every package and build CLI in `package.json`. Add packages with `add_dependency`.
 - Preserve the scaffold's build script, deploy-manifest writer, TypeScript strictness, and binding metadata unless the architecture requires a deliberate change.
 - Fail loudly on unexpected persistence, binding, or runtime errors. Do not turn failures into empty data.
@@ -60,7 +60,7 @@ The React Router templates include SSR, Tailwind v4, Cloudflare deployment metad
 - Call `read_skill({ skill: "developing-software", file: "REACT-ROUTER.md" })` when adding routes, forms, APIs, or UI behavior.
 - Call `read_skill({ skill: "developing-software", file: "DURABLE-OBJECTS.md" })` when changing persistence, migrations, instance identity, transactions, or WebSockets.
 - Call `read_skill({ skill: "developing-software", file: "AI-APPS.md" })` when adding model calls, chat persistence, agents, tool orchestration, or image generation.
-- Call `read_skill({ skill: "developing-software", file: "CONNECTIONS-AND-STORAGE.md" })` when using workspace connections, databases, external providers, uploads, or R2.
+- Call `read_skill({ skill: "developing-software", file: "CONNECTIONS-AND-STORAGE.md" })` when using workspace connections, databases, external providers, uploads, R2, or large analytics (`ANALYSIS` / DuckDB).
 
 Do not load references unrelated to the requested feature.
 

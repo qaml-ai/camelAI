@@ -1055,6 +1055,23 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     await this.ctx.storage.setAlarm(targetTime, options);
   }
 
+  /**
+   * Operator repair for a dead self-re-arming alarm chain: schedule ONE native alarm shortly from
+   * now so the tenant's own `alarm()` runs (through the normal quota/guard/migration gates in
+   * `alarm()`) and re-arms its chain. Skips when an alarm is already pending (idempotent: a
+   * second call sees the first one's alarm) or when this shard has no stored identity (nothing
+   * would run). Never touches the facet or tenant storage.
+   */
+  async rearmAlarmOnce(delayMs = 1_000): Promise<{ status: 'rearmed'; at: number } | { status: 'skipped'; reason: 'alarm_pending' | 'no_identity'; at?: number }> {
+    const identity = await this.ensureIdentity();
+    if (!identity) return { status: 'skipped', reason: 'no_identity' };
+    const pending = await this.ctx.storage.getAlarm();
+    if (pending !== null && pending !== undefined) return { status: 'skipped', reason: 'alarm_pending', at: pending };
+    const at = Date.now() + Math.max(0, delayMs);
+    await this.ctx.storage.setAlarm(at);
+    return { status: 'rearmed', at };
+  }
+
   async getFacetAlarm(options?: DurableObjectGetAlarmOptions): Promise<number | null> {
     return this.ctx.storage.getAlarm(options);
   }

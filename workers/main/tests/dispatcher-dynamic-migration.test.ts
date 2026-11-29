@@ -1048,6 +1048,19 @@ describe('Dynamic Workers DO migration gate', () => {
     expect(status).toMatchObject({ state: { status: 'migrated' }, checkpoint: null });
   });
 
+  it('rearmAlarmOnce schedules one alarm, and skips when one is pending or identity is unknown', async () => {
+    const { createSupervisor, setAlarm, values } = setup();
+    // No identity stored yet: nothing would run, so nothing is armed.
+    expect(await createSupervisor().rearmAlarmOnce()).toEqual({ status: 'skipped', reason: 'no_identity' });
+    expect(setAlarm).not.toHaveBeenCalled();
+    values.set('__chiridion_meta:identity', { supervisorKey: `${appId}:${className}:${objectId}`, dispatchScriptName: appId, className, objectId });
+    expect((await createSupervisor().rearmAlarmOnce()).status).toBe('rearmed');
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+    // Idempotent: the first call's alarm is now pending.
+    expect(await createSupervisor().rearmAlarmOnce()).toMatchObject({ status: 'skipped', reason: 'alarm_pending' });
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+  });
+
   it('requires durable completion with missing KV and keeps the gate on cold starts from older routers', async () => {
     const { edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm } = setup();
     const migrate = vi.spyOn(supervisor, 'migrateFromWfpShim').mockResolvedValue({ status: 'migrated' });

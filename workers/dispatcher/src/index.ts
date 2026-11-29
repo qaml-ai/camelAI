@@ -1241,6 +1241,30 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
       return Response.json({ ok: true, supervisorKey, ...result });
     }
 
+    // Signed operator repair: re-arm one dead alarm chain once (see rearmAlarmOnce). Signed over the
+    // exact shard target; skips when an alarm is already pending, so retries are harmless.
+    if (url.pathname === '/__chiridion_migrate/rearm-alarm' && request.method === 'POST') {
+      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
+      const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
+      const className = url.searchParams.get('className')?.trim() || '';
+      const objectId = url.searchParams.get('objectId')?.trim() || '';
+      const valid = secret && dispatchScriptName && className && objectId
+        ? await verifyMigrationSignature(
+            secret,
+            `rearm-alarm:${dispatchScriptName}:${className}:${objectId}`,
+            request.headers.get(MIGRATION_SIG_HEADER),
+            request.headers.get(MIGRATION_TS_HEADER),
+          )
+        : false;
+      if (!valid) return new Response('Forbidden', { status: 403 });
+      if (!env.TENANT_DO_SUPERVISOR) {
+        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
+      }
+      const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
+      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+      return Response.json({ ok: true, supervisorKey, ...(await stub.rearmAlarmOnce()) });
+    }
+
     if (url.pathname === '/__chiridion_migrate/fetch-wfp-asset' && request.method === 'GET') {
       const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
       const script = url.searchParams.get('script')?.trim() || '';

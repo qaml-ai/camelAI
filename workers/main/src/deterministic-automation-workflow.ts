@@ -321,24 +321,33 @@ function __camelAiCreateConnectionsFacade(binding, tools) {
   });
 }
 
+// One isolate serves every concurrent instance of an automation version
+// (the loader caches by version), so the global fetch patch is installed
+// ONCE per isolate and never restored: a restore when instance A finished
+// would hand instance B, still running, the native fetch — and its requests
+// outside a step.do callback would leave the SECURE_FETCH gate. The patched
+// fetch reads the gate from a slot that each install refreshes.
+const __camelAiSecureFetchSlot = Symbol.for("camelai.automation.secureFetch");
+const __camelAiSecureFetchInstalled = Symbol.for("camelai.automation.secureFetchInstalled");
+
 function __camelAiPatchGlobalFetch(secureFetch) {
   if (!secureFetch || typeof secureFetch.fetch !== "function") {
     return () => {};
   }
-  const nativeFetch = typeof globalThis.fetch === "function"
-    ? globalThis.fetch.bind(globalThis)
-    : undefined;
+  globalThis[__camelAiSecureFetchSlot] = secureFetch;
+  if (globalThis[__camelAiSecureFetchInstalled]) {
+    return () => {};
+  }
+  globalThis[__camelAiSecureFetchInstalled] = true;
   globalThis.fetch = async (input, init) => {
+    const gate = globalThis[__camelAiSecureFetchSlot];
     const request = input instanceof Request && init === undefined ? input : new Request(input, init);
     const headers = new Headers(request.headers);
     headers.set(${JSON.stringify(SECURE_FETCH_REDIRECT_HEADER)}, request.redirect);
-    return secureFetch.fetch(request, { headers, redirect: "manual" });
+    return gate.fetch(request, { headers, redirect: "manual" });
   };
-  return () => {
-    if (nativeFetch) {
-      globalThis.fetch = nativeFetch;
-    }
-  };
+  // Never restore (see above); callers keep the restore() shape.
+  return () => {};
 }
 
 function __camelAiInstallWorkflowSecureFetch(instance) {

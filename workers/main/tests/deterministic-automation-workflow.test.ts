@@ -245,6 +245,57 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     ]);
   });
 
+  it("keeps SECURE_FETCH in force for an instance still running when another finishes", async () => {
+    const { CODE_MODE_LOADER: loader } = env as Cloudflare.Env & {
+      CODE_MODE_LOADER: WorkerLoader & { load(code: WorkerLoaderWorkerCode): WorkerStub };
+    };
+    // Both instances share one isolate (one automation version). The old
+    // patch/restore pair let the first run's `finally` put native fetch back
+    // under the second run, whose fetch outside a step.do then bypassed the
+    // gate (globalOutbound: null makes that bypass observable as a throw).
+    const source = `
+import { WorkflowEntrypoint } from "cloudflare:workers";
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  constructor(ctx, env) {
+    super(ctx, {
+      ...env,
+      SECURE_FETCH: {
+        async fetch(input) {
+          const request = new Request(input);
+          return Response.json({ gated: request.url });
+        },
+      },
+    });
+  }
+  async run(event) {
+    if (event.waitMs) {
+      await new Promise((resolve) => setTimeout(resolve, event.waitMs));
+    }
+    const response = await fetch("https://app.example.test/" + event.name);
+    return await response.json();
+  }
+}`;
+    const worker = loader.load({
+      compatibilityDate: WORKFLOW_COMPATIBILITY_DATE,
+      mainModule: "index.js",
+      modules: {
+        "index.js": { js: prepareDeterministicAutomationRuntimeSource(source) },
+      },
+      globalOutbound: null,
+    });
+    type Runner = { run(event: { name: string; waitMs: number }): Promise<unknown> };
+    const first = worker.getEntrypoint("AutomationWorkflow") as unknown as Runner;
+    const second = worker.getEntrypoint("AutomationWorkflow") as unknown as Runner;
+
+    await expect(Promise.all([
+      first.run({ name: "first", waitMs: 0 }),
+      second.run({ name: "second", waitMs: 100 }),
+    ])).resolves.toEqual([
+      { gated: "https://app.example.test/first" },
+      { gated: "https://app.example.test/second" },
+    ]);
+  });
+
   it("routes workflow tool facade methods through callTool", async () => {
     const calls: unknown[] = [];
     assertGeneratedWorkflowToolsFacade();

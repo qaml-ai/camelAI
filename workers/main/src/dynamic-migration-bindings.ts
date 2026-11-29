@@ -19,7 +19,7 @@
  *    `namespaceId` props so user R2/KV data can NEVER silently point at the wrong prefix.
  */
 
-import { sanitizeAllowedR2Buckets } from './r2-virtual-bucket.js';
+import { sanitizeAllowedR2Buckets } from './r2-bucket-names.js';
 
 const ORG_WORKSPACE_ENTRYPOINTS = new Set([
   'AIVirtualBinding',

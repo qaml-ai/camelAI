@@ -78,54 +78,21 @@ export interface StorageUploadedPart {
   etag: string;
 }
 
-export const APP_R2_KEY_PREFIX = 'user-data';
+import {
+  APP_R2_KEY_PREFIX,
+  appR2BucketPrefix,
+  appR2WorkspacePrefix,
+  isValidAppR2BucketName,
+  sanitizeAllowedR2Buckets,
+} from './r2-bucket-names.js';
 
-const APP_R2_BUCKET_NAME_RE = /^[A-Za-z0-9._-]+$/;
-const APP_R2_BUCKET_NAME_MAX_LENGTH = 128;
-
-/**
- * Validates an app virtual R2 bucket name as a single safe path segment
- * (no slashes, backslashes, NULs, `.`, or `..` traversal sequences).
- */
-export function isValidAppR2BucketName(name: string): boolean {
-  return (
-    name.length > 0 &&
-    name.length <= APP_R2_BUCKET_NAME_MAX_LENGTH &&
-    name !== '.' &&
-    !name.includes('..') &&
-    APP_R2_BUCKET_NAME_RE.test(name)
-  );
-}
-
-/**
- * Deduplicates, sorts, and filters a list of candidate R2 bucket names to only
- * valid single-segment bucket names safe to mount under `/r2/<bucket>`.
- */
-export function sanitizeAllowedR2Buckets(buckets: readonly unknown[] | undefined): string[] {
-  if (!Array.isArray(buckets)) return [];
-  const unique = new Set<string>();
-  for (const entry of buckets) {
-    if (typeof entry !== 'string') continue;
-    const trimmed = entry.trim();
-    if (isValidAppR2BucketName(trimmed)) {
-      unique.add(trimmed);
-    }
-  }
-  return Array.from(unique).sort();
-}
-
-/** Workspace-scoped R2 prefix shared by R2VirtualBucket and app R2 bucket mounts. */
-export function appR2WorkspacePrefix(workspaceId: string): string {
-  return `${APP_R2_KEY_PREFIX}/${workspaceId}`;
-}
-
-/** Per-bucket R2 prefix (`user-data/<workspaceId>/<bucketName>`) for isolated app `/r2/<bucket>` mounts. */
-export function appR2BucketPrefix(workspaceId: string, bucketName: string): string {
-  if (!isValidAppR2BucketName(bucketName)) {
-    throw new Error(`Invalid app R2 bucket name: ${bucketName}`);
-  }
-  return `${appR2WorkspacePrefix(workspaceId)}/${bucketName}`;
-}
+export {
+  APP_R2_KEY_PREFIX,
+  appR2BucketPrefix,
+  appR2WorkspacePrefix,
+  isValidAppR2BucketName,
+  sanitizeAllowedR2Buckets,
+};
 
 /**
  * Largest object the buffering readers (`arrayBuffer`/`bytes`/`text`/`json`/

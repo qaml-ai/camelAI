@@ -10,9 +10,12 @@ Later names attach through a persistent forwarding record, with no row copying.
 The hex coordinator permits only one name and fences tenant admission. Existing
 named or hex state stays authoritative; conflicts fail closed. Finished imports
 ignore `resume`, and destinations that admitted tenant work refuse reimport.
-Before a shim has been upgraded, live requests can still discover the hex using
-its old read-only count endpoint. After the routing marker is published, all
-first-access adoption requires the O(1) resolver.
+Apps without the routing marker or an existing durable route retain the original
+bounded lazy-import path, including support for older shims. After the routing
+marker is published, all first-access adoption requires the O(1) resolver.
+Legacy bare-name aliases retain their original physical facet IDs. Routing
+failures return promptly; they never trigger a fallback copy over an adopted
+destination. Keep the marker for partially imported apps as well as flipped apps.
 
 Each real run first upgrades the installed export shim with a signed,
 namespace-only `resolve-id` endpoint, preserving its modules, bindings, secrets
@@ -56,3 +59,16 @@ Do **not** delete the WfP export shim, its DO namespace, or the hex routing mark
 after flipping to `dynamic`. Cold names still resolve through that shim, even
 after future app redeploys. Cleanup requires a separate plan which eliminates
 that dependency for all future name lookups; this tool performs no cleanup.
+
+Local incident regressions, run one file at a time:
+
+```bash
+bun run test:run --config vitest.dispatcher-rpc.config.ts
+bun run test:workers -- workers/main/tests/dispatcher-dynamic-migration.test.ts
+bun run test:run -- tests/hex-routing.test.ts
+```
+
+The standalone RPC suite uses real local workerd boundaries with synthetic
+storage and both shim versions. `HEX_ROUTING_BASELINE=1` replays `c42a174d4` and
+reproduces the bare-alias import failures. The local workerd version has not
+reproduced production's hung-invocation cancellation.

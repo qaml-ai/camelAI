@@ -14,7 +14,7 @@ import {
   type AppQuotaTier,
   type AppRuntimeMode,
 } from '../../../main/src/dynamic-worker-registry';
-import { forwardRpcStream, materializeRpcResult, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
+import { forwardRpcResult, forwardRpcStream, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 
@@ -218,6 +218,7 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
       headers.set('x-chiridion-do-class', identity.className);
       headers.set('x-chiridion-do-id', identity.objectId);
       headers.set('x-chiridion-supervisor-key', identity.supervisorKey);
+      headers.delete('x-chiridion-legacy-forwarded');
       if (identity.bundleR2Key) headers.set('x-chiridion-bundle-key', identity.bundleR2Key);
       if (identity.quotaTier) headers.set('x-chiridion-quota-tier', identity.quotaTier);
       if (identity.runtimeMode) {
@@ -258,10 +259,9 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
       throw new Error(`Disallowed Durable Object RPC method: ${method}`);
     }
     const { stub, identity } = await this.getSupervisor(appId, className, objectId);
-    const result: unknown = await stub.rpcCall(identity, method, args);
-    // The supervisor already re-homed the facet's stream once; this hop must do the same.
-    if (result instanceof ReadableStream) return forwardRpcStream(this.ctx, result);
-    return materializeRpcResult(result);
+    // Rejections across an RPC hop can pin its invocation in workerd. Receive
+    // failures as data, release that pipeline, and throw in this invocation.
+    return forwardRpcResult(this.ctx, stub.rpcCall(identity, method, args, { errorsAsValues: true }), unwrapRpcOutcome);
   }
 }
 

@@ -86,6 +86,54 @@ export function materializeRpcResult<T>(result: T): T {
   }
 }
 
+/** Release data-only call pipelines; transfer live capabilities with the reply. */
+export async function forwardRpcResult<T, R = T>(
+  scope: RpcStreamForwardScope,
+  call: Promise<T>,
+  unwrap?: (reply: T) => R,
+): Promise<R> {
+  let release = true;
+  let reply: unknown;
+  let raw: unknown;
+  const releaseCall = () => {
+    if (reply !== raw) disposeRpcResource(reply);
+    disposeRpcResource(call);
+  };
+  try {
+    reply = await call;
+    raw = unwrap ? unwrap(reply as T) : reply;
+    if (raw instanceof ReadableStream) {
+      release = false;
+      return forwardRpcStream(scope, raw, releaseCall) as R;
+    }
+    // With an envelope the disposer belongs to the outer reply, not necessarily
+    // to its nested value. Clone-test that value before releasing its owner.
+    let result: unknown;
+    if (reply !== raw && typeof (reply as Partial<Disposable> | null)?.[Symbol.dispose] === 'function') {
+      try {
+        result = structuredClone(raw);
+      } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== 'DataCloneError') throw error;
+        release = false;
+        return raw as R;
+      }
+    } else {
+      result = materializeRpcResult(raw);
+    }
+    // A non-cloneable result owns live RPC stubs (possibly nested). Their caller
+    // must retain ownership until it finishes using them, just like a stream.
+    if (result === raw && raw !== null &&
+        (typeof raw === 'object' || typeof raw === 'function') &&
+        (typeof (raw as Partial<Disposable>)[Symbol.dispose] === 'function' ||
+          raw instanceof Request || raw instanceof Response || raw instanceof WritableStream)) {
+      release = false;
+    }
+    return result as R;
+  } finally {
+    if (release) releaseCall();
+  }
+}
+
 /**
  * A brokered failure carried as a plain RETURN value instead of a rejection.
  *
@@ -107,6 +155,15 @@ export interface BrokeredFailure {
 export interface BrokerInvokeOptions {
   /** Return failures as a BrokeredFailure value instead of rejecting. */
   errorsAsValues?: boolean;
+}
+
+/** All user values are wrapped so they cannot collide with the error marker. */
+export type RpcOutcome = { ok: true; value: unknown } | { ok: false; error: BrokeredFailure };
+
+export function unwrapRpcOutcome(reply: unknown): unknown {
+  const outcome = reply as RpcOutcome;
+  if (outcome.ok) return outcome.value;
+  throw brokeredFailureToError(outcome.error);
 }
 
 export function toBrokeredFailure(error: unknown): BrokeredFailure {

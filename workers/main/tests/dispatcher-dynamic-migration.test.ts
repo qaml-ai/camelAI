@@ -1707,8 +1707,16 @@ describe('hex-keyed lazy migration adoption', () => {
         'x-chiridion-bundle-key': bundleR2Key, 'x-chiridion-runtime-mode': mode,
       },
     }));
+    const router = () => {
+      const fixture = get(nameId);
+      return Object.create(TenantDoRouter.prototype, {
+        ctx: { value: { props: { dispatchScriptName: appId, bundleR2Key, runtimeMode: mode }, waitUntil: fixture.ctx.waitUntil } },
+        env: { value: fixture.env },
+        hopCount: { value: 0, writable: true },
+      }) as TenantDoRouter;
+    };
     return {
-      get, supervisor, cold, fetch, sourceFetch, freeze, readValue,
+      get, supervisor, cold, fetch, router, sourceFetch, freeze, readValue,
       importedRows: () => importedRows,
       setMode: (value: AppRuntimeMode) => { mode = value; },
       enableMarker: () => {
@@ -1869,6 +1877,7 @@ describe('hex-keyed lazy migration adoption', () => {
       return importRows(request);
     });
     clock.mockReturnValue(epoch + 6_000);
+    f.enableMarker();
     f.sourceFetch.mockClear();
     const outcomes = await Promise.all([
       f.supervisor(nameId).migrateFromWfpShim(identityFor(nameId), { resume: true, budgetMs: 5_000 }),
@@ -1937,7 +1946,7 @@ describe('hex-keyed lazy migration adoption', () => {
     const f = adoptionFixture();
     await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
     await f.fetch(nameId, 56);
-    await expect(f.fetch('name:other')).rejects.toThrow('another name');
+    expect((await f.fetch('name:other')).status).toBe(503);
     await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { force: true }))
       .rejects.toThrow('already admitted Dynamic tenant work');
     expect(f.readValue(hexId)).toBe(56);
@@ -1963,8 +1972,19 @@ describe('hex-keyed lazy migration adoption', () => {
       : source(request));
     expect(await (await f.fetch(nameId)).json()).toEqual({ owner: nameId, value: 10 });
     expect(f.importedRows()).toBe(2);
-    expect(await (await f.fetch(hexId)).json()).toEqual({ owner: nameId, value: 10 });
+    // Before hex coordination, idFromString followed the alias in the router;
+    // it never addressed the hex supervisor directly after a named import.
+    const router = f.router();
+    const response = await router.fetchObject(appId, className, hexId, new Request('https://adoption.test/'));
+    expect(await response.json()).toEqual({ owner: nameId, value: 10 });
+    expect(JSON.parse(String(await router.rpcObject(appId, className, hexId, 'read', []))))
+      .toEqual({ owner: nameId, value: 10 });
     expect(f.importedRows()).toBe(2);
+    const sourcePaths = f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname);
+    expect(sourcePaths).not.toContain('/__migrate/resolve-id');
+    expect(sourcePaths[0]).toBe('/__migrate/freeze');
+    // The one final verification belongs to the normal import, not a routing probe.
+    expect(sourcePaths.filter((path) => path === '/__migrate/verify-counts')).toHaveLength(1);
   });
 
   it('fails closed on a missing resolver after the permanent routing marker is published', async () => {
@@ -1973,10 +1993,98 @@ describe('hex-keyed lazy migration adoption', () => {
     f.sourceFetch.mockImplementation(async (request) => new URL(request.url).pathname === '/__migrate/resolve-id'
       ? new Response('Unknown migration path', { status: 404 })
       : source(request));
-    await expect(f.fetch(nameId)).rejects.toThrow('resolve-id');
+    expect((await f.fetch(nameId)).status).toBe(503);
     expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
     expect(f.importedRows()).toBe(0);
     expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the permanent routing marker cannot be read', async () => {
+    const f = adoptionFixture();
+    const fixture = f.get(nameId);
+    const read = fixture.r2Get.getMockImplementation()!;
+    fixture.r2Get.mockImplementation(async (key) => {
+      if (key === dynamicDoHexRoutingKey(appId)) throw new Error('routing marker unavailable');
+      return read(key);
+    });
+
+    expect((await f.fetch(nameId)).status).toBe(503);
+    await expect(f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []))
+      .rejects.toThrow('routing marker unavailable');
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+    expect(f.importedRows()).toBe(0);
+    expect(fixture.facet.fetch).not.toHaveBeenCalled();
+    expect(fixture.facet.__chiridionCallMethod).not.toHaveBeenCalled();
+  });
+
+  it('bounds a hanging claim RPC and disposes its pipeline before returning a retryable response', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = adoptionFixture();
+      const dispose = vi.fn();
+      const hangingClaim = Object.assign(new Promise<never>(() => {}), { [Symbol.dispose]: dispose });
+      const claim = vi.spyOn(f.supervisor(hexId), 'claimLegacyName').mockImplementation(() => hangingClaim);
+      const request = f.fetch(nameId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(claim).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await request).status).toBe(503);
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+      expect(f.importedRows()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fails fast on contradictory durable pointers without entering either facet', async () => {
+    const f = adoptionFixture();
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    await f.fetch(nameId);
+    // Simulate conflicting persisted pointers from different earlier versions:
+    // name -> hex and hex -> name. Neither path may recurse indefinitely.
+    f.get(hexId).ctx.storage.kv.put(HEX_ROUTE_KEY, { objectId: nameId, claimedName: nameId, served: true });
+    f.get(nameId).facet.fetch.mockClear();
+    f.get(hexId).facet.fetch.mockClear();
+
+    expect((await f.fetch(nameId)).status).toBe(503);
+    await expect(f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []))
+      .rejects.toThrow('Legacy routing cycle detected');
+    await expect(f.supervisor(nameId).getMigrationStatus())
+      .rejects.toThrow('Legacy routing cycle detected');
+    await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true }))
+      .rejects.toThrow('Legacy routing cycle detected');
+    expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+    expect(f.get(hexId).facet.fetch).not.toHaveBeenCalled();
+    expect(f.get(nameId).facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    expect(f.get(hexId).facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    expect(f.importedRows()).toBe(2);
+  });
+
+  it('keeps a legacy bare alias as the physical owner through canonical adoption and import reruns', async () => {
+    const f = adoptionFixture(undefined, 'dynamic_migrating', false);
+    const bareName = 'global-reset-20261123';
+    const canonicalName = `name:${bareName}`;
+    expect(await f.supervisor(bareName).migrateFromWfpShim(identityFor(bareName)))
+      .toMatchObject({ status: 'migrated', hexId });
+    expect(await (await f.fetch(bareName, 87)).json()).toEqual({ owner: bareName, value: 87 });
+    f.enableMarker();
+    f.sourceFetch.mockClear();
+
+    expect(await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true }))
+      .toMatchObject({ status: 'already_migrated', hexId });
+    expect(await (await f.fetch(canonicalName)).json()).toEqual({ owner: bareName, value: 87 });
+    expect(await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true, resume: true }))
+      .toMatchObject({ status: 'already_migrated', hexId });
+    expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY))
+      .toMatchObject({ objectId: bareName, claimedName: canonicalName, served: true });
+    expect(f.readValue(canonicalName)).toBeUndefined();
+    expect(f.readValue(hexId)).toBeUndefined();
+    expect(f.readValue(bareName)).toBe(87);
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname))
+      .toEqual(['/__migrate/resolve-id']);
+    expect(f.importedRows()).toBe(2);
+    expect(f.get(canonicalName).importerFetch).not.toHaveBeenCalled();
   });
 });
 

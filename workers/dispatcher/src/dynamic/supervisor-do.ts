@@ -23,7 +23,11 @@ import {
   type AppRuntimeMode,
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
-import { forwardRpcStream } from '../../../main/src/rpc-result';
+import {
+  brokeredFailureToError, disposeRpcResource, forwardRpcResult, forwardRpcStream,
+  isBrokeredFailure, materializeRpcResult, toBrokeredFailure, unwrapRpcOutcome,
+  type BrokeredFailure, type BrokerInvokeOptions,
+} from '../../../main/src/rpc-result';
 import { getWorkerAccessInfo, isUsageGuardBlocked, type WorkerAccessInfo } from '../access-control';
 import { createQuotaExceededResponse } from '../error-pages';
 import {
@@ -373,11 +377,16 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   /** Runs only on the deterministic hex supervisor; the claim itself has no await. */
-  async claimLegacyName(identity: SupervisorIdentity, name: string, existingNamedState: boolean): Promise<HexRoute> {
-    if (!HEX_ID_RE.test(identity.objectId)) throw new Error('Expected a WfP hex identity');
-    await this.ensureIdentity(identity);
-    this.preserveExistingHexOwner(identity.objectId);
-    return claimHexRoute(this.ctx.storage.kv, { hexId: identity.objectId, name, existingNamedState });
+  async claimLegacyName(identity: SupervisorIdentity, name: string, existingNamedState: boolean, errorsAsValues = false): Promise<HexRoute | BrokeredFailure> {
+    try {
+      if (!HEX_ID_RE.test(identity.objectId)) throw new Error('Expected a WfP hex identity');
+      await this.ensureIdentity(identity);
+      this.preserveExistingHexOwner(identity.objectId);
+      return claimHexRoute(this.ctx.storage.kv, { hexId: identity.objectId, name, existingNamedState });
+    } catch (error) {
+      if (errorsAsValues) return toBrokeredFailure(error);
+      throw error;
+    }
   }
 
   private preserveExistingHexOwner(hexId: string): void {
@@ -390,8 +399,29 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (state && state.status !== 'in_progress') markHexRouteServed(this.ctx.storage.kv, hexId);
   }
 
-  async markLegacyRouteServed(objectId: string): Promise<void> {
-    markHexRouteServed(this.ctx.storage.kv, objectId);
+  async markLegacyRouteServed(objectId: string, errorsAsValues = false): Promise<void | BrokeredFailure> {
+    try {
+      markHexRouteServed(this.ctx.storage.kv, objectId);
+    } catch (error) {
+      if (errorsAsValues) return toBrokeredFailure(error);
+      throw error;
+    }
+  }
+
+  /** Bound only coordination work, never the tenant's own RPC or stream. */
+  private async awaitLegacyControl<T>(call: Promise<T | BrokeredFailure>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Legacy routing coordination timed out')), LAZY_MIGRATION_REQUEST_BUDGET_MS);
+      });
+      const result = materializeRpcResult(await Promise.race([call, timeout]));
+      if (isBrokeredFailure(result)) throw brokeredFailureToError(result);
+      return result;
+    } finally {
+      clearTimeout(timer);
+      disposeRpcResource(call);
+    }
   }
 
   private storedLegacyDestination(identity?: SupervisorIdentity): string | undefined {
@@ -414,7 +444,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       // Historical imports published hex -> name before permitting tenant work. Treat that
       // existing name as authoritative; KV is discovery only, the DO claim arbitrates races.
       if (!getHexRoute(this.ctx.storage.kv)) {
-        const alias = await this.env.APP_KV.get(dynamicDoAliasKey(identity.dispatchScriptName, identity.className, hexId));
+        const alias = await this.awaitLegacyControl(
+          this.env.APP_KV.get(dynamicDoAliasKey(identity.dispatchScriptName, identity.className, hexId)),
+        );
         claimHexRoute(this.ctx.storage.kv, { hexId, ...(alias ? { name: alias } : {}) });
       }
       return { objectId: getHexRoute(this.ctx.storage.kv)!.objectId, hexId };
@@ -425,7 +457,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const checkpoint = this.ctx.storage.kv.get<MigrationCheckpoint>(MIGRATION_CHECKPOINT_KEY);
     const knownHexId = state?.legacyHexId ?? checkpoint?.freeze?.hexId;
     const resolved = knownHexId ? { hexId: knownHexId } :
-      await this.fetchWfpShim<{ hexId: string }>(identity.dispatchScriptName, identity.className, identity.objectId, '/__migrate/resolve-id');
+      await this.fetchWfpShim<{ hexId: string }>(identity.dispatchScriptName, identity.className, identity.objectId, '/__migrate/resolve-id', {}, 'GET', AbortSignal.timeout(LAZY_MIGRATION_REQUEST_BUDGET_MS));
     if (!HEX_ID_RE.test(resolved.hexId)) throw new Error('WfP name resolution returned an invalid hex id');
     return this.claimNamedRoute(identity, resolved.hexId.toLowerCase());
   }
@@ -436,42 +468,25 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     // Existing named imports (including checkpoints) stay authoritative. A fresh
     // name can instead adopt the hex destination that won the durable claim.
     const existingNamedState = Boolean(state || this.ctx.storage.kv.get(MIGRATION_CHECKPOINT_KEY));
-    const claim = await this.peer(identity, hexId).claimLegacyName(hexIdentity, identity.objectId, existingNamedState);
+    const claim = await this.awaitLegacyControl<HexRoute>(this.peer(identity, hexId).claimLegacyName(hexIdentity, identity.objectId, existingNamedState, true));
     const route = { objectId: claim.objectId, hexId };
     this.ctx.storage.kv.put(META_LEGACY_ROUTE_KEY, route);
     return route;
   }
 
   private async legacyRoutingMarkerExists(identity: SupervisorIdentity): Promise<boolean> {
-    const marker = await this.env.R2_BUCKET?.get(dynamicDoHexRoutingKey(identity.dispatchScriptName));
+    const marker = await this.awaitLegacyControl(
+      this.env.R2_BUCKET?.get(dynamicDoHexRoutingKey(identity.dispatchScriptName)) ?? Promise.resolve(null),
+    );
     return marker !== null && marker !== undefined;
   }
 
-  private async routeWithOldShimFallback(identity: SupervisorIdentity): Promise<LegacyRoute> {
-    try {
-      return await this.resolveLegacyRoute(identity);
-    } catch (error) {
-      // Before the operator upgrades old shims, use their read-only identity
-      // response. It also counts rows, so it is only a rollout fallback BEFORE
-      // hex imports are enabled. Claim before freezing: two freezes could lose
-      // a source alarm that fires between them. Once the marker exists, require
-      // the O(1) resolver and fail closed if it is missing.
-      if (!HEX_ID_RE.test(identity.objectId) && /HTTP (404|405)/.test(String(error)) &&
-          !(await this.legacyRoutingMarkerExists(identity))) {
-        const resolved = await this.fetchWfpShim<{ hexId: string }>(
-          identity.dispatchScriptName, identity.className, identity.objectId, '/__migrate/verify-counts',
-        );
-        if (!HEX_ID_RE.test(resolved.hexId)) throw new Error('WfP name resolution returned an invalid hex id');
-        return this.claimNamedRoute(identity, resolved.hexId.toLowerCase());
-      }
-      throw error;
-    }
-  }
-
-  private async needsLegacyRouting(identity: SupervisorIdentity, accessInfo: WorkerAccessInfo): Promise<boolean> {
+  private async needsLegacyRouting(identity: SupervisorIdentity): Promise<boolean> {
     if (identity.objectId.startsWith('unique:')) return false;
     if (!this.env.TENANT_DO_SUPERVISOR) return false;
-    if (this.storedLegacyDestination(identity) || accessInfo.runtime_mode === 'dynamic_migrating') return true;
+    if (this.storedLegacyDestination(identity)) return true;
+    // Unmarked migrating apps retain the pre-hex lazy path, including old shims
+    // without resolve-id. A marker is written before any background hex import.
     // Strongly consistent and independent of latest.json/registry redeploys. Keep this marker
     // and the resolver shim until every possible future name no longer needs legacy adoption.
     return this.legacyRoutingMarkerExists(identity);
@@ -488,7 +503,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (HEX_ID_RE.test(identity.objectId) && getHexRoute(this.ctx.storage.kv)) {
       markHexRouteServed(this.ctx.storage.kv, identity.objectId);
     } else if (route) {
-      await this.peer(identity, route.hexId).markLegacyRouteServed(identity.objectId);
+      await this.awaitLegacyControl<void>(this.peer(identity, route.hexId).markLegacyRouteServed(identity.objectId, true));
     }
   }
 
@@ -947,17 +962,23 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) return suspendedByUsageGuardResponse();
       if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) return migrationPendingResponse();
-      if (await this.needsLegacyRouting(identity, accessInfo)) {
-        const route = await this.routeWithOldShimFallback(identity);
-        if (route && route.objectId !== identity.objectId) {
-          const target = this.routedIdentity(identity, route.objectId);
-          const headers = new Headers(request.headers);
-          headers.set('x-chiridion-do-id', target.objectId);
-          headers.set('x-chiridion-supervisor-key', target.supervisorKey);
-          const response = await this.peer(identity, target.objectId).fetch(new Request(request, { headers }));
-          return response.body && response.status !== 101 && !response.webSocket
-            ? new Response(forwardRpcStream(this.ctx, response.body), response) : response;
-        }
+      let route: LegacyRoute | undefined;
+      try {
+        if (await this.needsLegacyRouting(identity)) route = await this.resolveLegacyRoute(identity);
+      } catch (error) {
+        console.error('[supervisor] legacy routing failed', { supervisorKey: identity.supervisorKey, error: String(error) });
+        return migrationPendingResponse();
+      }
+      if (route && route.objectId !== identity.objectId) {
+        if (request.headers.has('x-chiridion-legacy-forwarded')) return migrationPendingResponse();
+        const target = this.routedIdentity(identity, route.objectId);
+        const headers = new Headers(request.headers);
+        headers.set('x-chiridion-do-id', target.objectId);
+        headers.set('x-chiridion-supervisor-key', target.supervisorKey);
+        headers.set('x-chiridion-legacy-forwarded', '1');
+        const response = await this.peer(identity, target.objectId).fetch(new Request(request, { headers }));
+        return response.body && response.status !== 101 && !response.webSocket
+          ? new Response(forwardRpcStream(this.ctx, response.body), response) : response;
       }
       if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode))) {
         return migrationPendingResponse();
@@ -1078,6 +1099,22 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     identityInput: SupervisorIdentity,
     method: string,
     args: unknown[],
+    options?: BrokerInvokeOptions & { forwarded?: boolean },
+  ): Promise<unknown> {
+    try {
+      const value = await this.runRpcCall(identityInput, method, args, options?.forwarded === true);
+      return options?.errorsAsValues ? { ok: true, value } : value;
+    } catch (error) {
+      if (options?.errorsAsValues) return { ok: false, error: toBrokeredFailure(error) };
+      throw error;
+    }
+  }
+
+  private async runRpcCall(
+    identityInput: SupervisorIdentity,
+    method: string,
+    args: unknown[],
+    forwarded: boolean,
   ): Promise<unknown> {
     const startedAt = Date.now();
     const identity = await this.ensureIdentity(identityInput);
@@ -1086,11 +1123,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) throw new Error(USAGE_GUARD_SUSPENDED_MESSAGE);
       if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) throw new Error(MIGRATION_PENDING_MESSAGE);
-      if (await this.needsLegacyRouting(identity, accessInfo)) {
-        const route = await this.routeWithOldShimFallback(identity);
+      if (await this.needsLegacyRouting(identity)) {
+        const route = await this.resolveLegacyRoute(identity);
         if (route && route.objectId !== identity.objectId) {
-          const result: unknown = await this.peer(identity, route.objectId).rpcCall(this.routedIdentity(identity, route.objectId), method, args);
-          return result instanceof ReadableStream ? forwardRpcStream(this.ctx, result) : result;
+          if (forwarded) throw new Error('Legacy routing cycle detected');
+          const result = await forwardRpcResult(this.ctx, this.peer(identity, route.objectId).rpcCall(
+            this.routedIdentity(identity, route.objectId), method, args, { errorsAsValues: true, forwarded: true },
+          ), unwrapRpcOutcome);
+          return result;
         }
       }
       if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode))) {
@@ -1116,7 +1156,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       await this.admitTenantWork(identity);
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
-          const result = await facet.__chiridionCallMethod(method, args);
+          const result = await forwardRpcResult(this.ctx, facet.__chiridionCallMethod(method, args));
           await this.flushFacetMetrics(
             facet,
             identity,
@@ -1125,9 +1165,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
             'do_rpc',
             startedAt,
           );
-          // A stream received from the facet over RPC and returned over RPC again leaves
-          // this invocation with no pending work; pump it locally (see forwardRpcStream).
-          if (result instanceof ReadableStream) return forwardRpcStream(this.ctx, result);
           return result;
         } catch (error) {
           console.error('[supervisor] rpcCall failed', {
@@ -1340,7 +1377,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
    * Read-only operator view of a lazy import: the terminal/in-progress marker plus the checkpoint's
    * position and counts. Never runs the migration gate, never writes, never touches the facet.
    */
-  async getMigrationStatus(): Promise<{
+  async getMigrationStatus(forwarded = false): Promise<{
     hexRoutingVersion?: 1;
     verificationVersion: 1;
     alarmHoldVersion: 1;
@@ -1370,7 +1407,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const identity = this.ctx.storage.kv.get<SupervisorIdentity>(META_IDENTITY_KEY);
     const destination = this.storedLegacyDestination(identity);
     if (identity && destination && destination !== identity.objectId) {
-      return this.peer(identity, destination).getMigrationStatus();
+      if (forwarded) throw new Error('Legacy routing cycle detected');
+      return this.awaitLegacyControl(this.peer(identity, destination).getMigrationStatus(true));
     }
     const state = await this.getMigrationState();
     const cp = await this.ctx.storage.get<MigrationCheckpoint>(MIGRATION_CHECKPOINT_KEY);
@@ -1501,7 +1539,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
    */
   async migrateFromWfpShim(
     identityInput: SupervisorIdentity,
-    options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier; holdAlarmUntilCutover?: boolean; pendingByHex?: boolean },
+    options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier; holdAlarmUntilCutover?: boolean; pendingByHex?: boolean; forwarded?: boolean },
   ): Promise<MigrationRunResult> {
     if (options?.pendingByHex) {
       if (options.force) throw new Error('Hex completion never permits force reimport');
@@ -1509,11 +1547,17 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       // Cap even a direct admin caller: each chunk must fit below the DO event limit.
       options = { ...options, budgetMs: Math.max(5_000, Math.min(options.budgetMs || 25_000, 25_000)) };
     }
-    if (!options?.force && this.env.TENANT_DO_SUPERVISOR) {
+    if (!options?.force && this.env.TENANT_DO_SUPERVISOR &&
+        (options?.pendingByHex || await this.needsLegacyRouting(identityInput))) {
       await this.ensureIdentity(identityInput);
-      const route = await this.routeWithOldShimFallback(identityInput);
+      const route = await this.resolveLegacyRoute(identityInput);
       if (route && route.objectId !== identityInput.objectId) {
-        return this.peer(identityInput, route.objectId).migrateFromWfpShim(this.routedIdentity(identityInput, route.objectId), options);
+        if (options?.forwarded) throw new Error('Legacy routing cycle detected');
+        // Import chunks use their own existing budget (up to 25 seconds), not
+        // the shorter coordination deadline. Always release the reply pipeline.
+        return forwardRpcResult(this.ctx, this.peer(identityInput, route.objectId).migrateFromWfpShim(
+          this.routedIdentity(identityInput, route.objectId), { ...options, forwarded: true },
+        ));
       }
     }
     if (this.migrationInFlight) {

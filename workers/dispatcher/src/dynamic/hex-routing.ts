@@ -8,7 +8,7 @@ export const HEX_ROUTE_KEY = '__chiridion_meta:hex_route';
 export interface HexRoute {
   /** The supervisor whose existing `main` facet owns the instance. */
   objectId: string;
-  /** At most one name may adopt a legacy id, even when the facet stays at hex. */
+  /** Canonical name: identity; the physical owner may use an older bare name. */
   claimedName?: string;
   /** Tenant work has been admitted to this destination; it can no longer move. */
   served?: boolean;
@@ -21,25 +21,34 @@ export interface HexRouteStorage {
 }
 
 const HEX_ID = /^[0-9a-f]{64}$/;
+const HEX_ID_ANY_CASE = /^[0-9a-f]{64}$/i;
 
-function assertName(name: string): void {
+export function canonicalLegacyName(name: string): string {
   // Empty names and names containing whitespace are valid idFromName inputs.
-  if (!name.startsWith('name:')) throw new Error('Legacy route claim requires a name: identity');
+  if (name.startsWith('name:')) return name;
+  // Older operator imports accepted bare names and used them as the physical
+  // supervisor key. Normalize only the logical name, never that storage key.
+  if (!name || HEX_ID_ANY_CASE.test(name) || name.startsWith('unique:')) {
+    throw new Error('Legacy route claim requires a named identity');
+  }
+  return `name:${name}`;
 }
 
 export function getHexRoute(storage: HexRouteStorage): HexRoute | undefined {
   const route = storage.get<HexRoute>(HEX_ROUTE_KEY);
   if (route === undefined) return undefined;
-  if (
-    !route || typeof route.objectId !== 'string' ||
-    (!HEX_ID.test(route.objectId) && !route.objectId.startsWith('name:')) ||
-    (route.claimedName !== undefined && (
-      typeof route.claimedName !== 'string' || !route.claimedName.startsWith('name:')
-    )) ||
-    (route.objectId.startsWith('name:') && route.claimedName !== route.objectId) ||
-    (route.served !== undefined && typeof route.served !== 'boolean')
-  ) throw new Error('Invalid durable legacy hex route');
-  return route;
+  try {
+    if (!route || typeof route.objectId !== 'string' ||
+        (route.claimedName !== undefined && typeof route.claimedName !== 'string') ||
+        (route.served !== undefined && typeof route.served !== 'boolean')) throw new Error();
+    const ownerName = HEX_ID.test(route.objectId) ? undefined : canonicalLegacyName(route.objectId);
+    const claimedName = route.claimedName === undefined ? undefined : canonicalLegacyName(route.claimedName);
+    if (ownerName !== undefined && claimedName !== ownerName) throw new Error();
+    // Status reads remain read-only, including for any older bare-name record.
+    return claimedName === route.claimedName ? route : { ...route, claimedName };
+  } catch {
+    throw new Error('Invalid durable legacy hex route');
+  }
 }
 
 export function claimHexRoute(
@@ -47,7 +56,7 @@ export function claimHexRoute(
   input: { hexId: string; name?: string; existingNamedState?: boolean },
 ): HexRoute {
   if (!HEX_ID.test(input.hexId)) throw new Error('Legacy route requires a lowercase WfP hex id');
-  if (input.name !== undefined) assertName(input.name);
+  const claimedName = input.name === undefined ? undefined : canonicalLegacyName(input.name);
   if (input.existingNamedState && input.name === undefined) {
     throw new Error('Existing named state requires a name claim');
   }
@@ -58,7 +67,7 @@ export function claimHexRoute(
       ? { objectId: input.hexId }
       : {
           objectId: input.name,
-          claimedName: input.name,
+          claimedName,
           ...(input.existingNamedState ? { served: true } : {}),
         };
     storage.put(HEX_ROUTE_KEY, route);
@@ -68,12 +77,17 @@ export function claimHexRoute(
     throw new Error('Legacy route belongs to a different WfP hex id');
   }
   if (input.name === undefined) return existing;
-  if (existing.claimedName !== undefined && existing.claimedName !== input.name) {
+  if (existing.claimedName !== undefined && existing.claimedName !== claimedName) {
     throw new Error('WfP hex id has already been adopted by another name');
   }
 
   let objectId = existing.objectId;
-  if (input.existingNamedState && objectId !== input.name) {
+  if (input.existingNamedState && objectId !== input.name && !HEX_ID.test(objectId)) {
+    // Equivalent logical names can still identify distinct physical facets.
+    // If both already hold state, choosing either would discard the other's writes.
+    throw new Error('Cannot replace an existing named destination with different named state');
+  }
+  if (input.existingNamedState && objectId !== input.name && HEX_ID.test(objectId)) {
     if (existing.served) {
       throw new Error('Cannot replace an active hex destination with existing named state');
     }
@@ -84,7 +98,7 @@ export function claimHexRoute(
   const route: HexRoute = {
     ...existing,
     objectId,
-    claimedName: input.name,
+    claimedName,
     ...(input.existingNamedState ? { served: true } : {}),
   };
   if (

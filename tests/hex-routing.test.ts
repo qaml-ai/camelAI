@@ -73,10 +73,56 @@ describe('durable legacy hex ownership', () => {
     expect(claimHexRoute(two, { hexId: HEX, name: 'name: room ' }).claimedName).toBe('name: room ');
   });
 
+  it('preserves a legacy bare physical owner when the canonical name is claimed', () => {
+    const { storage, put } = storageFixture();
+    const route = claimHexRoute(storage, { hexId: HEX, name: 'global-reset-20261123', existingNamedState: true });
+    expect(route).toEqual({
+      objectId: 'global-reset-20261123', claimedName: 'name:global-reset-20261123', served: true,
+    });
+    put.mockClear();
+    expect(claimHexRoute(storage, { hexId: HEX, name: 'name:global-reset-20261123' })).toEqual(route);
+    expect(claimHexRoute(storage, { hexId: HEX, name: 'global-reset-20261123', existingNamedState: true })).toEqual(route);
+    expect(markHexRouteServed(storage, 'global-reset-20261123')).toEqual(route);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { owner: 'global-reset-20261123', claimant: 'name:global-reset-20261123' },
+    { owner: 'name:global-reset-20261123', claimant: 'global-reset-20261123' },
+  ])('rejects state in a second physical facet for equivalent names ($owner)', ({ owner, claimant }) => {
+    const { storage, put } = storageFixture();
+    const route = claimHexRoute(storage, { hexId: HEX, name: owner, existingNamedState: true });
+    put.mockClear();
+    expect(() => claimHexRoute(storage, { hexId: HEX, name: claimant, existingNamedState: true }))
+      .toThrow('different named state');
+    expect(getHexRoute(storage)).toEqual(route);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it('treats bare and canonical names as the same name for an existing hex destination', () => {
+    const { storage } = storageFixture();
+    claimHexRoute(storage, { hexId: HEX });
+    expect(claimHexRoute(storage, { hexId: HEX, name: 'room' })).toEqual({ objectId: HEX, claimedName: 'name:room' });
+    expect(claimHexRoute(storage, { hexId: HEX, name: 'name:room' })).toEqual({ objectId: HEX, claimedName: 'name:room' });
+    expect(() => claimHexRoute(storage, { hexId: HEX, name: 'other' })).toThrow('another name');
+  });
+
+  it('reads prior canonical records and legacy bare records without rewriting either', () => {
+    const { storage, values, put } = storageFixture();
+    values.set(HEX_ROUTE_KEY, { objectId: 'name:room', claimedName: 'name:room', served: true });
+    expect(getHexRoute(storage)).toEqual({ objectId: 'name:room', claimedName: 'name:room', served: true });
+    values.set(HEX_ROUTE_KEY, { objectId: 'room', claimedName: 'room', served: true });
+    expect(getHexRoute(storage)).toEqual({ objectId: 'room', claimedName: 'name:room', served: true });
+    expect(put).not.toHaveBeenCalled();
+    expect(values.get(HEX_ROUTE_KEY)).toEqual({ objectId: 'room', claimedName: 'room', served: true });
+  });
+
   it('fails closed on corrupt routing records and invalid claim inputs', () => {
     const { storage, values } = storageFixture();
     expect(() => claimHexRoute(storage, { hexId: 'not-hex' })).toThrow('lowercase WfP hex id');
-    expect(() => claimHexRoute(storage, { hexId: HEX, name: 'room' })).toThrow('name: identity');
+    expect(() => claimHexRoute(storage, { hexId: HEX, name: HEX })).toThrow('named identity');
+    expect(() => claimHexRoute(storage, { hexId: HEX, name: HEX.toUpperCase() })).toThrow('named identity');
+    expect(() => claimHexRoute(storage, { hexId: HEX, name: 'unique:room' })).toThrow('named identity');
     expect(() => claimHexRoute(storage, { hexId: HEX, existingNamedState: true })).toThrow('requires a name');
     values.set(HEX_ROUTE_KEY, { objectId: 'name:room' });
     expect(() => getHexRoute(storage)).toThrow('Invalid durable');

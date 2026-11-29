@@ -1,0 +1,263 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { build } from 'esbuild';
+import { Log, LogLevel, Miniflare } from 'miniflare';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../../workers/main/src/dynamic-worker-registry';
+
+const app = 'rpc-routing-repro--fixture';
+const className = 'Store';
+const hex = 'a'.repeat(64);
+const root = path.resolve(process.cwd());
+const instances: Miniflare[] = [];
+
+// The actual router and supervisor cross real workerd RPC boundaries. Only the
+// tenant facet loader and registry/bundle lookup are replaced with tiny local
+// services, so no account, build image, or external provider is involved.
+const entrySource = `
+import { WorkerEntrypoint, RpcTarget } from 'cloudflare:workers';
+import { TenantDoRouter } from './workers/dispatcher/src/dynamic/entrypoints';
+import { TenantObjectSupervisorDO } from './workers/dispatcher/src/dynamic/supervisor-do';
+export { TenantDoRouter };
+class Capability extends RpcTarget { ping() { return 'capability-ok'; } }
+export class Tenant extends WorkerEntrypoint {
+  async call(method) {
+    if (method === 'reject') throw new Error('synthetic tenant rejection');
+    if (method === 'sentinel') return { __brokerFailure: true, name: 'user-value', message: 'still-data' };
+    if (method === 'capability') return new Capability();
+    if (method === 'boxed') return { capability: new Capability() };
+    if (method === 'stream') {
+      const { readable, writable } = new TransformStream();
+      this.ctx.waitUntil((async () => {
+        const writer = writable.getWriter();
+        await writer.write(new TextEncoder().encode('stream-ok'));
+        await writer.close();
+      })());
+      return readable;
+    }
+    return { value: 'read-ok' };
+  }
+}
+export class Supervisor extends TenantObjectSupervisorDO {
+  constructor(ctx, env) {
+    super(ctx, { ...env, DISPATCHER: { get() { return env.SHIM; } }, USER_APP_LOADER: {} });
+  }
+  async resolveAppAndBundle(identity, run) {
+    const accessInfo = JSON.parse(await this.env.APP_KV.get('script:' + identity.dispatchScriptName));
+    return run({ accessInfo, registryRuntimeMode: accessInfo.runtime_mode, bundleMeta: {}, quotaTier: 'free' });
+  }
+  async withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, run) {
+    return run({
+      __chiridionCallMethod: (method, args) => this.env.TENANT.call(method, args),
+      __chiridionFlushMetrics: async () => ({ rowsRead: 0, rowsWritten: 0, dbSizeBytes: 0, trips: 0 }),
+    });
+  }
+  async seed(key, value) { this.ctx.storage.kv.put(key, value); }
+}
+export default { fetch() { return new Response('fixture'); } };
+`;
+
+const shimSource = `
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path === '/__migrate/resolve-id') {
+      return env.REFRESHED ? Response.json({ ok: true, hexId: env.HEX }) : new Response('Unknown migration path', { status: 404 });
+    }
+    if (path === '/__migrate/verify-counts') return Response.json({ ok: true, hexId: env.HEX, tableCounts: {}, kvCount: 0, alarmMs: null, frozen: true });
+    if (path === '/__migrate/freeze') return Response.json({ ok: true, hexId: env.HEX, databaseSize: 0, alarmMs: null, kvCount: 0, tables: [], schema: [], sqliteSequence: [] });
+    return new Response('Unexpected shim request', { status: 500 });
+  }
+};
+`;
+
+const callerSource = `
+import { RpcTarget } from 'cloudflare:workers';
+class InputCapability extends RpcTarget { ping() { return 'input-capability-ok'; } }
+function dispose(resource) { try { resource?.[Symbol.dispose]?.(); } catch {} }
+export default {
+  async fetch(request, env) {
+    const q = new URL(request.url).searchParams;
+    const id = q.get('id');
+    const method = q.get('method') || 'read';
+    const key = env.APP + ':' + env.CLASS + ':' + id;
+    const identity = { dispatchScriptName: env.APP, className: env.CLASS, objectId: id, supervisorKey: key, runtimeMode: env.MODE };
+    const stub = env.SUPERVISOR.get(env.SUPERVISOR.idFromName(key));
+    let call, result;
+    const argument = q.get('argument');
+    const input = argument === 'capability' ? new InputCapability()
+      : argument === 'stream' ? new Blob(['input-stream-ok']).stream() : undefined;
+    const args = input ? [input] : [];
+    try {
+      if (q.get('surface') === 'seed') {
+        const body = await request.json();
+        await stub.seed(body.key, body.value);
+        return Response.json({ ok: true });
+      }
+      call = q.get('surface') === 'import' ? stub.migrateFromWfpShim(identity, { pendingByHex: true })
+        : q.get('surface') === 'direct'
+        ? stub.rpcCall(identity, method, args)
+        : env.ROUTER.rpcObject(env.APP, env.CLASS, id, method, args);
+      result = await call;
+      let value = result;
+      if (result instanceof ReadableStream) value = await new Response(result).text();
+      else if (method === 'capability') value = await result.ping();
+      else if (method === 'boxed') value = await result.capability.ping();
+      return Response.json({ ok: true, value });
+    } catch (error) {
+      return Response.json({ ok: false, message: error.message }, { status: 500 });
+    } finally {
+      dispose(result?.capability); dispose(result); dispose(call); dispose(stub); dispose(input);
+      if (input instanceof ReadableStream && !input.locked) void input.cancel().catch(() => {});
+    }
+  }
+};
+`;
+
+class CapturedLog extends Log {
+  readonly messages: string[] = [];
+  constructor() { super(LogLevel.ERROR); }
+  protected log(message: string): void { this.messages.push(message); }
+}
+
+let appSource: Promise<string> | undefined;
+async function bundledApp(): Promise<string> {
+  appSource ??= build({
+    stdin: { contents: entrySource, resolveDir: root, sourcefile: 'routing-rpc-fixture.ts', loader: 'ts' },
+    bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'es2022',
+    conditions: ['workerd', 'worker', 'browser'], external: ['cloudflare:*', 'node:*'],
+    plugins: [{ name: 'local-rpc-fixture', setup(builder) {
+      // Optional frozen baseline used to prove the regression before a fix.
+      if (process.env.HEX_ROUTING_BASELINE === '1') {
+        builder.onLoad({ filter: /(?:entrypoints|supervisor-do|hex-routing|rpc-result)\.ts$/ }, (args) => ({
+          contents: execFileSync('git', ['show', 'c42a174d4:' + path.relative(root, args.path)], { cwd: root, encoding: 'utf8' }),
+          loader: 'ts', resolveDir: path.dirname(args.path),
+        }));
+      }
+      builder.onResolve({ filter: /^virtual:db-query-runner-source$/ }, () => ({ path: 'runner', namespace: 'fixture' }));
+      builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export default ""', loader: 'js' }));
+    } }],
+  }).then((result) => result.outputFiles![0]!.text);
+  return appSource;
+}
+
+async function fixture(refreshed: boolean, marker: boolean, alias?: string) {
+  const log = new CapturedLog();
+  const mf = new Miniflare({
+    log,
+    workers: [
+      { name: 'caller', modules: true, script: callerSource, compatibilityDate: '2026-07-13',
+        bindings: { APP: app, CLASS: className, MODE: 'dynamic_migrating' },
+        serviceBindings: { ROUTER: { name: 'app', entrypoint: 'TenantDoRouter', props: { dispatchScriptName: app, orgId: 'org-1', runtimeMode: 'dynamic_migrating' } } },
+        durableObjects: { SUPERVISOR: { className: 'Supervisor', scriptName: 'app', useSQLite: true } } },
+      { name: 'app', modules: true, script: await bundledApp(), compatibilityDate: '2026-07-13', compatibilityFlags: ['nodejs_compat'],
+        bindings: { MIGRATION_HMAC_SECRET: 'synthetic-secret' }, kvNamespaces: ['APP_KV'], r2Buckets: ['R2_BUCKET'],
+        serviceBindings: { SHIM: 'shim', TENANT: { name: 'app', entrypoint: 'Tenant' } },
+        durableObjects: { TENANT_DO_SUPERVISOR: { className: 'Supervisor', useSQLite: true } } },
+      { name: 'shim', modules: true, script: shimSource, compatibilityDate: '2026-07-13', bindings: { REFRESHED: refreshed, HEX: hex } },
+    ],
+  });
+  instances.push(mf);
+  const kv = await mf.getKVNamespace('APP_KV', 'app');
+  await kv.put('script:' + app, JSON.stringify({ org_id: 'org-1', is_public: true, runtime_mode: 'dynamic_migrating' }));
+  if (alias) await kv.put(dynamicDoAliasKey(app, className, hex), alias);
+  if (marker) {
+    const r2 = await mf.getR2Bucket('R2_BUCKET', 'app');
+    await r2.put(dynamicDoHexRoutingKey(app), JSON.stringify({ version: 1 }));
+  }
+  const request = async (surface: string, id: string, method = 'read', argument = '') => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('RPC exceeded 3-second deadline');
+        controller.abort(error);
+        reject(error);
+      }, 3_000);
+    });
+    try {
+      return await Promise.race([deadline, (async () => {
+        const response = await mf.dispatchFetch('http://fixture/?' + new URLSearchParams({ surface, id, method, argument }), { signal: controller.signal });
+        return { status: response.status, ...await response.json() as { ok: boolean; value?: unknown; message?: string } };
+      })()]);
+    } finally { clearTimeout(timer); }
+  };
+  const seed = (id: string, key: string, value: unknown) => mf.dispatchFetch('http://fixture/?' + new URLSearchParams({ surface: 'seed', id }), {
+    method: 'POST', body: JSON.stringify({ key, value }), headers: { 'Content-Type': 'application/json' },
+  });
+  return { request, seed, log };
+}
+
+afterEach(async () => { await Promise.all(instances.splice(0).map((mf) => mf.dispose())); });
+
+describe('real RPC migration routing lifetime', () => {
+  it.each([false, true])('keeps dynamic names working with refreshed=%s through router and direct supervisor RPC', async (refreshed) => {
+    const f = await fixture(refreshed, false);
+    for (const surface of ['direct', 'router']) {
+      expect(await f.request(surface, 'name:dynamic-room')).toMatchObject({ status: 200, ok: true, value: { value: 'read-ok' } });
+    }
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
+  it.each([false, true])('retains a legacy bare-name alias with refreshed=%s', async (refreshed) => {
+    const f = await fixture(refreshed, false, 'global-reset-20261123');
+    await f.seed('global-reset-20261123', '__chiridion_meta:migration', { status: 'migrated', legacyHexId: hex });
+    const imported = await f.request('import', hex);
+    expect(imported, JSON.stringify(imported)).toMatchObject({ status: 200, ok: true, value: { status: 'already_migrated', hexId: hex } });
+    for (const surface of ['direct', 'router']) {
+      expect(await f.request(surface, 'global-reset-20261123')).toMatchObject({ status: 200, ok: true, value: { value: 'read-ok' } });
+    }
+    expect(await f.request('router', hex)).toMatchObject({ status: 200, ok: true });
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
+  it('settles rejected routing and tenant calls without hanging the router', async () => {
+    const f = await fixture(true, true);
+    expect(await f.request('router', 'name:first')).toMatchObject({ status: 200 });
+    for (const surface of ['direct', 'router']) {
+      for (const argument of ['', 'capability', 'stream']) {
+        const conflict = await f.request(surface, 'name:conflicting', 'read', argument);
+        expect(conflict, JSON.stringify(conflict)).toMatchObject({ status: 500, ok: false });
+        expect(conflict.message).toMatch(/another name|migration/i);
+        const tenant = await f.request(surface, 'name:first', 'reject', argument);
+        expect(tenant, JSON.stringify(tenant)).toMatchObject({ status: 500, ok: false });
+        expect(tenant.message).toContain('synthetic tenant rejection');
+      }
+    }
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
+  it('fails a marked app with an unrefreshed shim promptly through both RPC surfaces', async () => {
+    const f = await fixture(false, true);
+    for (const surface of ['direct', 'router']) {
+      for (const argument of ['', 'capability', 'stream']) {
+        const result = await f.request(surface, 'name:missing-resolver', 'read', argument);
+        expect(result, JSON.stringify(result)).toMatchObject({ status: 500, ok: false });
+        expect(result.message).toMatch(/migration|HTTP 404/i);
+      }
+    }
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
+  it('preserves callable RpcTargets and stream ownership across both RPC surfaces', async () => {
+    const f = await fixture(true, true);
+    for (const surface of ['direct', 'router']) {
+      for (const [method, value] of [['capability', 'capability-ok'], ['boxed', 'capability-ok'], ['stream', 'stream-ok']]) {
+        expect(await f.request(surface, 'name:room', method)).toMatchObject({ status: 200, ok: true, value });
+      }
+    }
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
+  it('preserves tenant data that resembles a broker failure across both RPC surfaces', async () => {
+    const f = await fixture(true, true);
+    for (const surface of ['direct', 'router']) {
+      expect(await f.request(surface, 'name:room', 'sentinel')).toEqual({
+        status: 200,
+        ok: true,
+        value: { __brokerFailure: true, name: 'user-value', message: 'still-data' },
+      });
+    }
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+});

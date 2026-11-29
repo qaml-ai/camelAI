@@ -14,6 +14,7 @@ import {
   resolveEnvPrefix,
 } from '../cf-api-proxy.js';
 import { getOrgStub } from '../helpers/stubs.js';
+import { recordErrorEvent } from '../observability.js';
 import {
   isUsageGuardRecovery,
   markUsageGuardEligible,
@@ -35,18 +36,48 @@ export async function handleDeploySideEffects(env: Env, info: DeploySideEffectsI
       if (thread?.created_by && thread.workspace_id === workspaceId) {
         createdBy = thread.created_by;
       }
-    } catch {}
+    } catch (error) {
+      // Attribution only: the deploy stands, but the miss must be countable.
+      recordErrorEvent(env, {
+        event: 'deploy_side_effect_read_failed',
+        component: 'deploy',
+        operation: 'getThread',
+        status: 'attribution_fallback',
+        orgId,
+        workspaceId,
+        threadId,
+        error,
+      });
+    }
   }
 
   const script = await orgStub.registerWorkerScript(scriptName, workspaceId, createdBy, configPath, projectId, commitSha, artifactCacheKey);
 
   let orgQuotaTier: AppQuotaTier | undefined;
-  try {
-    const org = await orgStub.getInfo();
-    if (org?.billing_plan || org?.billing_status) {
-      orgQuotaTier = orgBillingToQuotaTier(org.billing_plan, org.billing_status);
+  if (info.dynamicBundle && !info.dynamicBundle.quota_tier) {
+    // The tier is set only here, and the dispatcher reads a missing tier as
+    // `free` (the strictest). A transient OrgDO failure used to silently
+    // throttle a Pro/Enterprise app until its next deploy; now the registry
+    // keeps its existing tier (refreshAppRegistryAfterDeploy) and the failure
+    // is recorded.
+    try {
+      const org = await orgStub.getInfo();
+      if (org?.billing_plan || org?.billing_status) {
+        orgQuotaTier = orgBillingToQuotaTier(org.billing_plan, org.billing_status);
+      }
+    } catch (error) {
+      recordErrorEvent(env, {
+        event: 'deploy_side_effect_read_failed',
+        component: 'deploy',
+        operation: 'getInfo',
+        status: 'quota_tier_kept',
+        orgId,
+        workspaceId,
+        threadId,
+        error,
+      });
     }
-  } catch {}
+  }
 
   const enrichedInfo: DeploySideEffectsInfo =
     orgQuotaTier && info.dynamicBundle && !info.dynamicBundle.quota_tier
@@ -161,10 +192,17 @@ export async function refreshAppRegistryAfterDeploy(
         ...(existingRegistry.migrated_at ? { migrated_at: existingRegistry.migrated_at } : {}),
       }
     : {};
-  const mergedDynamicFields: DynamicWorkerRegistryFields = dynamicBundle
+  // A field the new bundle leaves undefined (the org read for `quota_tier`
+  // failed, say) must not erase the stored value: spread only what is set.
+  const definedBundleFields = dynamicBundle
+    ? (Object.fromEntries(
+        Object.entries(dynamicBundle).filter(([, value]) => value !== undefined),
+      ) as DynamicWorkerRegistryFields)
+    : null;
+  const mergedDynamicFields: DynamicWorkerRegistryFields = definedBundleFields
     ? {
         ...existingDynamicFields,
-        ...dynamicBundle,
+        ...definedBundleFields,
         ...(existingDynamicFields.quota_tier === 'exempt' ? { quota_tier: 'exempt' as const } : {}),
       }
     : existingDynamicFields;

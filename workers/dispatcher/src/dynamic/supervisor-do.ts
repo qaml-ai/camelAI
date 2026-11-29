@@ -15,6 +15,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import {
+  dynamicCutoverPointerKey,
   dynamicDoAliasKey,
   isDynamicRuntimeMode,
   type AppQuotaTier,
@@ -134,7 +135,10 @@ type BundleMeta = Pick<DynamicWorkerBundleRecord,
 > & { bundleR2Key: string };
 
 interface ResolvedApp {
+  /** Effective access: runtime_mode is normalized to a dynamic mode for the facet. */
   accessInfo: WorkerAccessInfo;
+  /** The registry's own runtime_mode, before normalization (`wfp` after a rollback). */
+  registryRuntimeMode: AppRuntimeMode | undefined;
   bundleMeta: BundleMeta;
   quotaTier: AppQuotaTier;
 }
@@ -216,7 +220,8 @@ const LAZY_MIGRATION_REQUEST_BUDGET_MS = 10_000;
 const LAZY_MIGRATION_ALARM_BUDGET_MS = 25_000;
 const LAZY_MIGRATION_ALARM_DELAY_MS = 1_000;
 
-type LazyMigrationGate = 'ready' | 'completed_now' | 'pending';
+/** `rolled_back`: the registry says the app runs on WfP again, so the import must not touch the source. */
+type LazyMigrationGate = 'ready' | 'completed_now' | 'pending' | 'rolled_back';
 
 interface MigrationProgress {
   databaseSize: number;
@@ -580,6 +585,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         };
     return {
       accessInfo: effectiveAccess,
+      registryRuntimeMode: accessInfo?.runtime_mode,
       bundleMeta,
       quotaTier: resolveQuotaTier(effectiveAccess.quota_tier),
     };
@@ -769,9 +775,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       return new Response('Missing Durable Object supervisor identity', { status: 400 });
     }
 
-    return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
+    return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) return suspendedByUsageGuardResponse();
-      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier))) {
+      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode))) {
         return migrationPendingResponse();
       }
 
@@ -894,9 +900,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const identity = await this.ensureIdentity(identityInput);
     if (!identity) throw new Error('Missing Durable Object supervisor identity');
 
-    return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
+    return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) throw new Error(USAGE_GUARD_SUSPENDED_MESSAGE);
-      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier))) {
+      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode))) {
         throw new Error(MIGRATION_PENDING_MESSAGE);
       }
 
@@ -958,14 +964,18 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const identity = await this.ensureIdentity();
     if (!identity) return;
 
-    return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
+    return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) {
         // The tenant handler must not run, and nothing else re-arms a
         // self-rescheduling alarm chain: poll until the suspension is lifted.
         await this.ctx.storage.setAlarm(Date.now() + USAGE_GUARD_ALARM_RECHECK_MS);
         return;
       }
-      const gate = await this.lazyMigrationGate(identity, accessInfo, quotaTier, LAZY_MIGRATION_ALARM_BUDGET_MS);
+      const gate = await this.lazyMigrationGate(
+        identity, accessInfo, quotaTier, registryRuntimeMode, LAZY_MIGRATION_ALARM_BUDGET_MS,
+      );
+      // Rolled back: the tenant's alarms run in the WfP script now. Let this chain die (no re-arm).
+      if (gate === 'rolled_back') return;
       if (gate === 'pending') {
         await this.ctx.storage.setAlarm(Date.now() + MIGRATION_RETRY_AFTER_SECONDS * 1_000);
         return;
@@ -1737,13 +1747,38 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     identity: SupervisorIdentity,
     accessInfo: WorkerAccessInfo,
     quotaTier: AppQuotaTier,
+    registryRuntimeMode: AppRuntimeMode | undefined,
   ): Promise<boolean> {
-    const gate = await this.lazyMigrationGate(identity, accessInfo, quotaTier, LAZY_MIGRATION_REQUEST_BUDGET_MS);
+    const gate = await this.lazyMigrationGate(
+      identity, accessInfo, quotaTier, registryRuntimeMode, LAZY_MIGRATION_REQUEST_BUDGET_MS,
+    );
+    if (gate === 'rolled_back') return false;
     if (gate === 'pending') {
       await this.armMigrationAlarm(identity);
       return false;
     }
     return true;
+  }
+
+  /**
+   * KV lags a WfP -> Dynamic cutover (the migration writes the strongly consistent R2 pointer first),
+   * so a `wfp` registry record alone is not a rollback. A rollback deletes the pointer.
+   */
+  private async cutoverPointerIsDynamic(identity: SupervisorIdentity): Promise<boolean> {
+    if (!this.env.R2_BUCKET) return false;
+    try {
+      const object = await this.env.R2_BUCKET.get(dynamicCutoverPointerKey(identity.dispatchScriptName));
+      if (!object) return false;
+      const pointer = JSON.parse(await object.text()) as { runtime_mode?: string };
+      return isDynamicRuntimeMode(pointer.runtime_mode);
+    } catch (error) {
+      // Unknown: do not touch the source. The caller answers 503 / lets the alarm lapse.
+      console.error('[supervisor] could not read the cutover pointer', {
+        supervisorKey: identity.supervisorKey,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
   }
 
   /** Keeps a pending lazy import moving after the waiting request gives up. */
@@ -1766,8 +1801,20 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     identity: SupervisorIdentity,
     accessInfo: WorkerAccessInfo,
     quotaTier: AppQuotaTier,
+    registryRuntimeMode: AppRuntimeMode | undefined,
     budgetMs: number,
   ): Promise<LazyMigrationGate> {
+    // After a rollback the WfP script runs the tenant's own code again, not the export shim, and its
+    // data moves on without us: never resume (or start) a lazy import against it, and never serve the
+    // stale facet. Only an explicit operator /import call can migrate a `wfp` app.
+    if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) {
+      if (this.migrationInFlight || this.migrationNeedsResume !== false) {
+        console.warn('[supervisor] lazy migration skipped: app rolled back to WfP', {
+          supervisorKey: identity.supervisorKey,
+        });
+      }
+      return 'rolled_back';
+    }
     try {
       // A budgeted admin import can outlive both the runtime mode and this isolate.
       // Read legacy checkpoints once on cold start for imports started before the marker existed.

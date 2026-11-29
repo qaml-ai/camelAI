@@ -12,7 +12,7 @@ import { TenantDoRouter, type TenantDoRouterProps } from '../../dispatcher/src/d
 import { currentUtcDayBucket, nextUtcDayStartMs, type PersistedShardQuotaState } from '../../dispatcher/src/dynamic/quota-policy';
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
-import { dynamicBundleObjectKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { dynamicBundleObjectKey, dynamicCutoverPointerKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
 
 const appId = 'migration-test--acme';
 const className = 'Store';
@@ -721,7 +721,9 @@ describe('Dynamic Workers DO migration gate', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it.each(['progress marker', 'legacy checkpoint'])('retries fetch and RPC after a budgeted import and resumes from a %s', async (checkpointKind) => {
-    const { edgeFetch, supervisor, createSupervisor, makeRouter, facet, sourceFetch, values } = setup('wfp');
+    const { edgeFetch, supervisor, createSupervisor, makeRouter, facet, sourceFetch, values, bundleBodies } = setup('wfp');
+    // KV still says wfp while the strongly consistent cutover pointer already says dynamic_migrating.
+    bundleBodies.set(dynamicCutoverPointerKey(appId), JSON.stringify({ runtime_mode: 'dynamic_migrating', bundle_r2_key: bundleR2Key }));
     const epoch = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
     const firstSqlPage = Promise.withResolvers<Response>();
@@ -1058,6 +1060,58 @@ describe('Dynamic Workers DO migration gate', () => {
     expect(setAlarm).toHaveBeenCalledTimes(1);
     // Idempotent: the first call's alarm is now pending.
     expect(await createSupervisor().rearmAlarmOnce()).toMatchObject({ status: 'skipped', reason: 'alarm_pending' });
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+  });
+
+  it('never resumes a lazy import against the WfP script after a rollback, and lets the alarm chain die', async () => {
+    const { supervisor, createSupervisor, makeRouter, facet, sourceFetch, setAlarm, values, setAppAccessInfo, bundleBodies } = setup('wfp');
+    const table = { name: 'rows', rowCount: 10, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
+    const freeze = {
+      ok: true, hexId: 'f'.repeat(64), databaseSize: 512, alarmMs: null, kvCount: 0, sqliteSequence: [], tables: [table],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY)' }],
+    };
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === '/__migrate/freeze') return Response.json(freeze);
+      if (url.pathname === '/__migrate/export-sql') {
+        return Response.json({ table: 'rows', columns: ['id'], hasRowid: true, rows: [{ rowid: 1, values: [1] }], nextCursor: 1, done: false });
+      }
+      throw new Error(`Unexpected source request ${url}`);
+    });
+    // An import is mid-flight (checkpoint + in_progress marker), last reached as dynamic_migrating.
+    const epoch = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    sourceFetch.mockImplementationOnce(async () => Response.json(freeze));
+    const migrating = supervisor.migrateFromWfpShim({ ...identity, runtimeMode: 'dynamic_migrating' }, { budgetMs: 5_000 });
+    clock.mockReturnValue(epoch + 6_000);
+    await expect(migrating).resolves.toMatchObject({ status: 'in_progress' });
+    clock.mockRestore();
+    expect(values.has('__chiridion_migration_checkpoint')).toBe(true);
+
+    // Rollback: registry back to wfp (bundle key kept), cutover pointer deleted.
+    setAppAccessInfo({ org_id: bundle.orgId, is_public: true, runtime_mode: 'wfp', bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
+    bundleBodies.delete(dynamicCutoverPointerKey(appId));
+    sourceFetch.mockClear();
+    setAlarm.mockClear();
+
+    const cold = createSupervisor();
+    await cold.alarm();
+    expect(sourceFetch).not.toHaveBeenCalled();
+    expect(setAlarm).not.toHaveBeenCalled();
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+
+    const router = makeRouter({ dispatchScriptName: appId, orgId: bundle.orgId, bundleR2Key, runtimeMode: 'dynamic_migrating' }, cold);
+    const response = await router.fetchObject(appId, className, objectId, new Request('https://migration-test.example'));
+    expect(response.status).toBe(503);
+    expect(sourceFetch).not.toHaveBeenCalled();
+    expect(setAlarm).not.toHaveBeenCalled();
+    expect(facet.fetch).not.toHaveBeenCalled();
+
+    // KV lagging a fresh cutover (pointer already dynamic) still migrates.
+    bundleBodies.set(dynamicCutoverPointerKey(appId), JSON.stringify({ runtime_mode: 'dynamic_migrating', bundle_r2_key: bundleR2Key }));
+    sourceFetch.mockImplementation(async () => new Response('busy', { status: 503 }));
+    await createSupervisor().alarm();
+    expect(sourceFetch).toHaveBeenCalled();
     expect(setAlarm).toHaveBeenCalledTimes(1);
   });
 

@@ -24,6 +24,14 @@ import { isSelfhostRuntime, type SelfhostRuntimeEnv } from "../../../src/lib/sel
  * `<m.keyPrefix>/a/b` once the file is closed (live) or once `flush(m)` returns
  * (sync).
  */
+export interface BucketMountOptions {
+  /**
+   * Cancels an in-flight mount or flush (for example when the container is
+   * destroyed or replaced) before it can touch a replacement container.
+   */
+  signal?: AbortSignal;
+}
+
 export interface SandboxBucketMounts {
   /**
    * "live" mounts register a per-host outbound intercept each time a path is
@@ -35,9 +43,9 @@ export interface SandboxBucketMounts {
    * Exposes the prefix at `mountPath`. Safe to call again on a running
    * container: a live mount is reused (or repaired), a sync mount refreshed.
    */
-  mount(mount: BucketMount): Promise<void>;
+  mount(mount: BucketMount, options?: BucketMountOptions): Promise<void>;
   /** Copies container-side changes under a read-write mount to the bucket. Live: nothing to do. */
-  flush(mount: BucketMount): Promise<void>;
+  flush(mount: BucketMount, options?: BucketMountOptions): Promise<void>;
 }
 
 /** R2 bindings a container can mount. The bucket name is the `<binding>_NAME` var. */
@@ -125,7 +133,8 @@ export class S3BucketMounts implements SandboxBucketMounts {
     this.s3 = s3 ?? new S3Mount(container, gateway);
   }
 
-  async mount(mount: BucketMount): Promise<void> {
+  async mount(mount: BucketMount, options?: BucketMountOptions): Promise<void> {
+    options?.signal?.throwIfAborted();
     assertBucketMount(mount);
     const source = s3MountSource(this.env, mount.binding);
     await this.s3.mount({
@@ -141,7 +150,9 @@ export class S3BucketMounts implements SandboxBucketMounts {
   }
 
   /** s3fs uploads a file when it is closed. */
-  async flush(): Promise<void> {}
+  async flush(_mount: BucketMount, options?: BucketMountOptions): Promise<void> {
+    options?.signal?.throwIfAborted();
+  }
 }
 
 /** The S3 source for a binding's bucket, or a config error naming what is missing. */
@@ -224,24 +235,33 @@ export class SyncBucketMounts implements SandboxBucketMounts {
     private readonly env: BucketMountEnv,
   ) {}
 
-  mount(mount: BucketMount): Promise<void> {
+  mount(mount: BucketMount, options?: BucketMountOptions): Promise<void> {
     assertBucketMount(mount);
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     if (mount.access === "write-only") {
-      return this.serialized(mount.mountPath, () => this.files.mkdir(mount.mountPath, { recursive: true }));
+      return this.serialized(mount.mountPath, signal, () =>
+        guardFiles(this.files, signal).mkdir(mount.mountPath, { recursive: true }),
+      );
     }
-    return this.serialized(mount.mountPath, () => this.pull(mount));
+    return this.serialized(mount.mountPath, signal, () => this.pull(mount, signal));
   }
 
-  flush(mount: BucketMount): Promise<void> {
+  flush(mount: BucketMount, options?: BucketMountOptions): Promise<void> {
     assertBucketMount(mount);
-    if (mount.access === "write-only") return this.serialized(mount.mountPath, () => this.move(mount));
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    if (mount.access === "write-only") return this.serialized(mount.mountPath, signal, () => this.move(mount, signal));
     if (mount.access !== "read-write") return Promise.resolve();
-    return this.serialized(mount.mountPath, () => this.push(mount));
+    return this.serialized(mount.mountPath, signal, () => this.push(mount, signal));
   }
 
-  private serialized<T>(key: string, run: () => Promise<T>): Promise<T> {
+  private serialized<T>(key: string, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(key) ?? Promise.resolve();
-    const next = previous.catch(() => {}).then(run);
+    const next = raceAbort(previous.catch(() => {}), signal).then(() => {
+      signal?.throwIfAborted();
+      return run();
+    });
     this.queues.set(key, next);
     void next.finally(() => {
       if (this.queues.get(key) === next) this.queues.delete(key);
@@ -255,16 +275,22 @@ export class SyncBucketMounts implements SandboxBucketMounts {
     return bucket;
   }
 
-  private async pull(mount: BucketMount): Promise<void> {
+  private async pull(mount: BucketMount, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const files = guardFiles(this.files, signal);
+    const container = guardContainer(this.container, signal);
     const bucket = this.bucket(mount.binding);
-    const objects = await listPrefix(bucket, mount.keyPrefix);
-    const state = await this.readState(mount);
-    await this.files.mkdir(mount.mountPath, { recursive: true });
-    const local = await this.listLocal(mount.mountPath);
+    const objects = await listPrefix(bucket, mount.keyPrefix, signal);
+    signal?.throwIfAborted();
+    const state = await this.readState(mount, files, signal);
+    signal?.throwIfAborted();
+    await files.mkdir(mount.mountPath, { recursive: true });
+    const local = await this.listLocal(mount.mountPath, container, signal);
     const next: SyncState = { version: 1, keyPrefix: mount.keyPrefix, files: {} };
     const copied = new Set<string>();
 
     for (const [rel, object] of objects) {
+      signal?.throwIfAborted();
       const previous = state.files[rel];
       const current = local.get(rel);
       if (previous && current && sameLocal(previous, current)) {
@@ -278,7 +304,7 @@ export class SyncBucketMounts implements SandboxBucketMounts {
         if (previous) next.files[rel] = previous;
         continue;
       }
-      await this.download(bucket, mount, rel);
+      await this.download(bucket, mount, rel, files, signal);
       copied.add(rel);
       next.files[rel] = { etag: object.etag, size: object.size, mtime: "" };
     }
@@ -286,33 +312,40 @@ export class SyncBucketMounts implements SandboxBucketMounts {
     // Objects deleted from the bucket: drop the copy unless the container
     // changed it since (a read-write mount then uploads it again).
     for (const [rel, previous] of Object.entries(state.files)) {
+      signal?.throwIfAborted();
       if (objects.has(rel)) continue;
       const current = local.get(rel);
       if (!current) continue;
       if (mount.access === "read-write" && !sameLocal(previous, current)) continue;
-      await this.files.remove(`${mount.mountPath}/${rel}`, { force: true });
+      await files.remove(`${mount.mountPath}/${rel}`, { force: true });
     }
 
     if (copied.size > 0) {
-      const after = await this.listLocal(mount.mountPath);
+      signal?.throwIfAborted();
+      const after = await this.listLocal(mount.mountPath, container, signal);
       for (const rel of copied) {
         const file = after.get(rel);
         if (file) next.files[rel] = { ...next.files[rel], size: file.size, mtime: file.mtime };
         else delete next.files[rel];
       }
     }
-    await this.writeState(mount, next);
+    await this.writeState(mount, next, files, signal);
   }
 
   /** Write-only: upload every file under the mount path, then remove it locally. */
-  private async move(mount: BucketMount): Promise<void> {
+  private async move(mount: BucketMount, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const files = guardFiles(this.files, signal);
+    const container = guardContainer(this.container, signal);
     const bucket = this.bucket(mount.binding);
     const failures: string[] = [];
-    for (const [rel, file] of await this.listLocal(mount.mountPath)) {
+    for (const [rel, file] of await this.listLocal(mount.mountPath, container, signal)) {
+      signal?.throwIfAborted();
       try {
-        await this.upload(bucket, mount, rel, file.size);
-        await this.files.remove(`${mount.mountPath}/${rel}`, { force: true });
+        await this.upload(bucket, mount, rel, file.size, files, signal);
+        await files.remove(`${mount.mountPath}/${rel}`, { force: true });
       } catch (error) {
+        if (signal?.aborted) throw error;
         failures.push(`${rel}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
@@ -321,74 +354,121 @@ export class SyncBucketMounts implements SandboxBucketMounts {
     }
   }
 
-  private async push(mount: BucketMount): Promise<void> {
+  private async push(mount: BucketMount, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const files = guardFiles(this.files, signal);
+    const container = guardContainer(this.container, signal);
     const bucket = this.bucket(mount.binding);
-    const state = await this.readState(mount);
-    const local = await this.listLocal(mount.mountPath);
+    const state = await this.readState(mount, files, signal);
+    const local = await this.listLocal(mount.mountPath, container, signal);
     const next: SyncState = { version: 1, keyPrefix: mount.keyPrefix, files: { ...state.files } };
     const failures: string[] = [];
 
     for (const [rel, file] of local) {
+      signal?.throwIfAborted();
       const previous = state.files[rel];
       if (previous && sameLocal(previous, file)) continue;
       try {
-        const etag = await this.upload(bucket, mount, rel, file.size);
+        const etag = await this.upload(bucket, mount, rel, file.size, files, signal);
         next.files[rel] = { etag, size: file.size, mtime: file.mtime };
       } catch (error) {
+        if (signal?.aborted) throw error;
         // Most likely still being written; the next flush retries it.
         failures.push(`${rel}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     for (const rel of Object.keys(state.files)) {
+      signal?.throwIfAborted();
       if (local.has(rel)) continue;
-      await bucket.delete(`${mount.keyPrefix}/${rel}`);
+      await raceAbort(bucket.delete(`${mount.keyPrefix}/${rel}`), signal);
       delete next.files[rel];
     }
-    await this.writeState(mount, next);
+    await this.writeState(mount, next, files, signal);
     if (failures.length > 0) {
       throw new Error(`Could not copy ${failures.length} file(s) from ${mount.mountPath} to R2: ${failures.join("; ").slice(0, 1000)}`);
     }
   }
 
-  private async download(bucket: R2Bucket, mount: BucketMount, rel: string): Promise<void> {
-    const object = await bucket.get(`${mount.keyPrefix}/${rel}`);
+  private async download(
+    bucket: R2Bucket,
+    mount: BucketMount,
+    rel: string,
+    files: SyncFiles,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    const getPromise = bucket.get(`${mount.keyPrefix}/${rel}`);
+    if (signal) {
+      // If aborted while bucket.get is pending, drain/cancel the late body.
+      void getPromise.then((late) => {
+        if (signal.aborted) void late?.body?.cancel?.().catch(() => {});
+      }, () => {});
+    }
+    const object = await raceAbort(getPromise, signal);
+    if (signal?.aborted) {
+      void object?.body?.cancel?.().catch(() => {});
+      signal.throwIfAborted();
+    }
     if (!object) return; // Deleted between the listing and the read.
     const target = `${mount.mountPath}/${rel}`;
     const slash = target.lastIndexOf("/");
     const dir = target.slice(0, slash);
-    await this.files.mkdir(dir, { recursive: true });
+    await files.mkdir(dir, { recursive: true });
     // Write beside the target and rename, so a reader never sees half a file.
     const temp = `${dir}/${SYNC_TEMP_PREFIX}${crypto.randomUUID()}`;
     try {
-      await this.files.writeFile(temp, object.body);
-      await this.files.rename(temp, target);
+      await files.writeFile(temp, object.body);
+      await files.rename(temp, target);
     } catch (error) {
-      await this.files.remove(temp, { force: true }).catch(() => {});
+      if (!signal?.aborted) {
+        await files.remove(temp, { force: true }).catch(() => {});
+      }
       throw error;
     }
   }
 
-  private async upload(bucket: R2Bucket, mount: BucketMount, rel: string, size: number): Promise<string> {
-    const response = await this.files.readFile(`${mount.mountPath}/${rel}`);
+  private async upload(
+    bucket: R2Bucket,
+    mount: BucketMount,
+    rel: string,
+    size: number,
+    files: SyncFiles,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    signal?.throwIfAborted();
+    const response = await files.readFile(`${mount.mountPath}/${rel}`);
+    if (signal?.aborted) {
+      void response.body?.cancel?.().catch(() => {});
+      signal.throwIfAborted();
+    }
     if (!response.body) throw new Error("no body");
     // R2 needs the length up front for a streamed body; a file that changes
     // size while it is read fails the put instead of storing a torn copy.
     const sized = new FixedLengthStream(size);
-    const [stored] = await Promise.all([
-      bucket.put(`${mount.keyPrefix}/${rel}`, sized.readable),
-      response.body.pipeTo(sized.writable),
-    ]);
+    const [stored] = await raceAbort(
+      Promise.all([
+        bucket.put(`${mount.keyPrefix}/${rel}`, sized.readable),
+        response.body.pipeTo(sized.writable),
+      ]),
+      signal,
+    );
     if (!stored) throw new Error("R2 did not store the object");
     return stored.etag;
   }
 
   /** Regular files under `dir` (relative path → size, mtime), temp files excluded. */
-  private async listLocal(dir: string): Promise<Map<string, LocalFile>> {
-    const child = await this.container.exec(
+  private async listLocal(
+    dir: string,
+    container: Pick<Container, "exec">,
+    signal?: AbortSignal,
+  ): Promise<Map<string, LocalFile>> {
+    signal?.throwIfAborted();
+    const child = await container.exec(
       ["find", dir, "-type", "f", "-printf", "%s\\t%T@\\t%P\\0"],
-      { cwd: "/", env: { LANG: "C.UTF-8" } },
+      { cwd: "/", env: { LANG: "C.UTF-8" }, signal },
     );
-    const output = await child.output();
+    const output = await raceAbort(child.output(), signal);
+    signal?.throwIfAborted();
     const files = new Map<string, LocalFile>();
     if (output.exitCode !== 0) {
       const stderr = new TextDecoder().decode(output.stderr);
@@ -407,24 +487,98 @@ export class SyncBucketMounts implements SandboxBucketMounts {
     return `${SYNC_MOUNT_STATE_DIR}/${mount.mountPath.slice(1).replaceAll("/", "__")}.json`;
   }
 
-  private async readState(mount: BucketMount): Promise<SyncState> {
+  private async readState(mount: BucketMount, files: SyncFiles, signal?: AbortSignal): Promise<SyncState> {
+    signal?.throwIfAborted();
     const empty: SyncState = { version: 1, keyPrefix: mount.keyPrefix, files: {} };
     try {
-      const state = await (await this.files.readFile(this.statePath(mount))).json<SyncState>();
+      const state = await (await files.readFile(this.statePath(mount))).json<SyncState>();
+      signal?.throwIfAborted();
       return state?.version === 1 && state.keyPrefix === mount.keyPrefix && state.files ? state : empty;
     } catch (error) {
+      if (signal?.aborted) throw error;
       if (SandboxFileError.is(error) && error.code === "ENOENT") return empty;
       throw error;
     }
   }
 
-  private async writeState(mount: BucketMount, state: SyncState): Promise<void> {
-    await this.files.mkdir(SYNC_MOUNT_STATE_DIR, { recursive: true });
+  private async writeState(mount: BucketMount, state: SyncState, files: SyncFiles, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    await files.mkdir(SYNC_MOUNT_STATE_DIR, { recursive: true });
     const path = this.statePath(mount);
     const temp = `${path}.${crypto.randomUUID()}.tmp`;
-    await this.files.writeFile(temp, JSON.stringify(state));
-    await this.files.rename(temp, path);
+    await files.writeFile(temp, JSON.stringify(state));
+    await files.rename(temp, path);
   }
+}
+
+function guardFiles(files: SyncFiles, signal?: AbortSignal): SyncFiles {
+  if (!signal) return files;
+  const check = () => signal.throwIfAborted();
+  return {
+    mkdir: (path, options) => {
+      check();
+      return files.mkdir(path, options);
+    },
+    writeFile: (path, content, options) => {
+      check();
+      return files.writeFile(path, content, options);
+    },
+    readFile: (path, options) => {
+      check();
+      return files.readFile(path, options);
+    },
+    rename: (oldPath, newPath) => {
+      check();
+      return files.rename(oldPath, newPath);
+    },
+    remove: (path, options) => {
+      check();
+      return files.remove(path, options);
+    },
+    stat: (path) => {
+      check();
+      return files.stat(path);
+    },
+  };
+}
+
+function guardContainer(container: Pick<Container, "exec">, signal?: AbortSignal): Pick<Container, "exec"> {
+  if (!signal) return container;
+  return {
+    exec: (cmd, options) => {
+      signal.throwIfAborted();
+      return container.exec(cmd, options ? { ...options, signal: options.signal ?? signal } : { signal });
+    },
+  };
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
 function sameLocal(recorded: SyncedFile, current: LocalFile): boolean {
@@ -432,11 +586,17 @@ function sameLocal(recorded: SyncedFile, current: LocalFile): boolean {
 }
 
 /** Every object under `<prefix>/`, by path relative to the prefix. */
-async function listPrefix(bucket: R2Bucket, prefix: string): Promise<Map<string, { etag: string; size: number }>> {
+async function listPrefix(
+  bucket: R2Bucket,
+  prefix: string,
+  signal?: AbortSignal,
+): Promise<Map<string, { etag: string; size: number }>> {
   const objects = new Map<string, { etag: string; size: number }>();
   let cursor: string | undefined;
   do {
-    const page = await bucket.list({ prefix: `${prefix}/`, cursor, limit: 1000 });
+    signal?.throwIfAborted();
+    const page = await raceAbort(bucket.list({ prefix: `${prefix}/`, cursor, limit: 1000 }), signal);
+    signal?.throwIfAborted();
     for (const object of page.objects) {
       const rel = object.key.slice(prefix.length + 1);
       // Directory markers and keys that cannot be a file path in the mount.

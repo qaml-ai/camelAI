@@ -14,7 +14,7 @@ import {
 } from "../src/analysis-container";
 import { ANALYSIS_IDLE_TIMEOUT_MS, ANALYSIS_INSTANCE_TYPE } from "../src/container-sizing";
 import { ANALYSIS_START_POLICY, ContainerStartFailedError, LAST_STARTED_IMAGE_KEY } from "../src/container-start";
-import type { BucketMount, SandboxBucketMounts } from "../src/sandbox-mounts";
+import { SyncBucketMounts, type BucketMount, type SandboxBucketMounts } from "../src/sandbox-mounts";
 import type { Env } from "../src/types";
 
 // The runtime's DurableObject / WorkerEntrypoint bases only accept real state;
@@ -55,6 +55,10 @@ interface FakeRun {
   stderr?: string;
   /** Pretend the command took this long (drives the elapsed-time check). */
   delayMs?: number;
+  /** Deterministically hold the command open until resolved. */
+  exitPromise?: Promise<number>;
+  /** Throw an error from exec while leaving the container running. */
+  throwError?: Error;
   /** The container stops under the command. */
   stops?: boolean;
 }
@@ -116,9 +120,14 @@ function fakeContainer(options: { running?: boolean; runningImage?: string; hand
         running = false;
         throw new Error("Network connection lost.");
       }
-      const exitCode = run.delayMs
-        ? new Promise<number>((resolve) => setTimeout(() => resolve(run.exitCode ?? 0), run.delayMs))
-        : Promise.resolve(run.exitCode ?? 0);
+      if (run.throwError) {
+        throw run.throwError;
+      }
+      const exitCode = run.exitPromise
+        ? run.exitPromise
+        : run.delayMs
+          ? new Promise<number>((resolve) => setTimeout(() => resolve(run.exitCode ?? 0), run.delayMs))
+          : Promise.resolve(run.exitCode ?? 0);
       return {
         stdin: null,
         stdout: streamOf(run.stdout ?? ""),
@@ -183,11 +192,13 @@ function build(options: {
   handler?: ExecHandler;
   failingMount?: (mount: BucketMount) => boolean;
   mountKind?: "live" | "sync";
+  mounts?: SandboxBucketMounts;
   now?: () => number;
   env?: Record<string, unknown>;
 } = {}) {
   const { container, steps, execCalls } = fakeContainer(options);
-  const mounts = fakeMounts(steps, options.failingMount, options.mountKind);
+  const defaultMounts = fakeMounts(steps, options.failingMount, options.mountKind);
+  const mounts = options.mounts ?? defaultMounts;
   const files = fakeFiles();
   const storage = new Map<string, unknown>(Object.entries(options.stored ?? {}));
   let alarmAt: number | null = null;
@@ -482,6 +493,399 @@ describe("AnalysisContainer setup", () => {
         access: APP_WITH_R2,
         mounts: ["/warehouse/ws-1", "/r2/freight-data"],
       });
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("fences stale self-host sync refresh against container recycle so a revoked bucket cannot copy files or overwrite metadata", async () => {
+    const APP_SECRET: AnalysisAccess = {
+      mode: "app",
+      workspaceId: "ws-1",
+      appId: "app-a--acme",
+      allowedR2Buckets: ["secret"],
+    };
+
+    let listCalls = 0;
+    let releaseStaleList: (() => void) | null = null;
+    const staleListStarted = new Promise<void>((resolve) => {
+      releaseStaleList = resolve;
+    });
+    let resolveStaleListPage!: (page: { objects: Array<{ key: string; etag: string; size: number }>; truncated: boolean }) => void;
+
+    const r2Bucket = {
+      list: vi.fn(async (opts?: { prefix?: string }) => {
+        if (opts?.prefix === "user-data/ws-1/secret/") {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return {
+              objects: [{ key: "user-data/ws-1/secret/a.txt", etag: "e1", size: 5 }],
+              truncated: false,
+            };
+          }
+          // Second list is the overlapping refresh from the old revision: hold it open.
+          releaseStaleList?.();
+          return await new Promise<{ objects: Array<{ key: string; etag: string; size: number }>; truncated: boolean }>(
+            (resolve) => {
+              resolveStaleListPage = resolve;
+            },
+          );
+        }
+        return { objects: [], truncated: false };
+      }),
+      get: vi.fn(async (key: string) => ({
+        body: streamOf(`content:${key}`),
+      })),
+    };
+    const warehouseBucket = {
+      list: vi.fn(async () => ({ objects: [], truncated: false })),
+      get: vi.fn(async () => null),
+    };
+
+    const { container } = fakeContainer();
+    const files = fakeFiles();
+    files.readFile.mockImplementation(async (path: string) => {
+      const stored = files.written.get(path);
+      if (typeof stored === "string") return new Response(stored);
+      return new Response(JSON.stringify({ version: 1, keyPrefix: "", files: {} }));
+    });
+    const syncMounts = new SyncBucketMounts(
+      container as unknown as Pick<Container, "exec">,
+      files as never,
+      {
+        CF_ACCOUNT_ID: "selfhost",
+        R2_BUCKET: r2Bucket as unknown as R2Bucket,
+        WAREHOUSE_EXPORT_BUCKET: warehouseBucket as unknown as R2Bucket,
+      },
+    );
+
+    const storage = new Map<string, unknown>();
+    const ctx = {
+      container,
+      id: { name: analysisContainerName(APP_SECRET), toString: () => "id" },
+      storage: {
+        get: vi.fn(async (key: string) => storage.get(key)),
+        put: vi.fn(async (key: string, value: unknown) => { storage.set(key, value); }),
+        delete: vi.fn(async (key: string) => storage.delete(key)),
+        getAlarm: vi.fn(async () => null),
+        setAlarm: vi.fn(async () => {}),
+        deleteAlarm: vi.fn(async () => {}),
+      },
+      blockConcurrencyWhile: vi.fn(async <T>(fn: () => Promise<T>) => fn()),
+      waitUntil: vi.fn(),
+      exports: {
+        AnalysisEgress: ({ props }: { props: unknown }) => ({ props }),
+        AnalysisConnectionsGateway: ({ props }: { props: unknown }) => ({ props }),
+      },
+    };
+    const env = {
+      CF_ACCOUNT_ID: "selfhost",
+      WAREHOUSE_EXPORT_BUCKET: warehouseBucket,
+      R2_BUCKET: r2Bucket,
+    } as unknown as Env;
+    const sandbox = new AnalysisContainer(ctx as unknown as DurableObjectState, env, {
+      files,
+      mounts: syncMounts,
+    });
+
+    // Initial start with the secret bucket allowed.
+    await sandbox.prepare(APP_SECRET);
+    expect(storage.get("analysis-container-setup")).toEqual({
+      access: APP_SECRET,
+      mounts: ["/warehouse/ws-1", "/r2/secret"],
+    });
+
+    // 1. Old revision begins refreshing /r2/secret and waits on R2 listing.
+    const oldRefreshError = sandbox.prepare(APP_SECRET).then(
+      () => null,
+      (cause: unknown) => cause,
+    );
+    await staleListStarted;
+
+    // 2. New revision revokes all R2 buckets, recycles the container, and finishes.
+    files.mkdir.mockClear();
+    files.writeFile.mockClear();
+    files.rename.mockClear();
+    files.written.clear();
+    await sandbox.prepare(APP_NO_R2);
+
+    expect(container.destroy).toHaveBeenCalledTimes(1);
+    expect(container.start).toHaveBeenCalledTimes(2);
+    expect(storage.get("analysis-container-setup")).toEqual({
+      access: APP_NO_R2,
+      mounts: ["/warehouse/ws-1"],
+    });
+
+    // 3. The old R2 listing finally resolves after the replacement container is live.
+    resolveStaleListPage({
+      objects: [{ key: "user-data/ws-1/secret/leaked.txt", etag: "e2", size: 6 }],
+      truncated: false,
+    });
+    expect(await oldRefreshError).toBeInstanceOf(Error);
+    expect(String(await oldRefreshError)).toContain(ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE);
+    // Let any detached microtasks settle and verify nothing touched /r2/secret or metadata.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const touchedSecret = [
+      ...files.mkdir.mock.calls.map((args) => String(args[0])),
+      ...files.writeFile.mock.calls.map((args) => String(args[0])),
+      ...files.rename.mock.calls.flatMap((args) => [String(args[0]), String(args[1])]),
+    ].filter((path) => path.includes("/r2/secret") || path.includes("r2__secret"));
+    expect(touchedSecret).toEqual([]);
+    expect(storage.get("analysis-container-setup")).toEqual({
+      access: APP_NO_R2,
+      mounts: ["/warehouse/ws-1"],
+    });
+    expect(container.destroy).toHaveBeenCalledTimes(1);
+    expect(container.start).toHaveBeenCalledTimes(2);
+  });
+
+  it("fences stale sync optional-mount retry so late completion after bucket revocation cannot restore old metadata", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const APP_SECRET: AnalysisAccess = {
+        mode: "app",
+        workspaceId: "ws-1",
+        appId: "app-a--acme",
+        allowedR2Buckets: ["secret"],
+      };
+      let now = 3_000_000;
+      let secretAttempts = 0;
+      let releaseRetryStarted!: () => void;
+      const retryStarted = new Promise<void>((resolve) => {
+        releaseRetryStarted = resolve;
+      });
+      let resolveStaleRetry!: () => void;
+
+      // Custom sync mount that intentionally ignores AbortSignal to verify
+      // AnalysisContainer itself fences metadata persistence by container epoch.
+      const mounts: SandboxBucketMounts = {
+        kind: "sync",
+        async mount(mount) {
+          if (mount.mountPath === "/r2/secret") {
+            secretAttempts += 1;
+            if (secretAttempts === 1) throw new Error("transient r2 outage");
+            releaseRetryStarted();
+            await new Promise<void>((resolve) => {
+              resolveStaleRetry = resolve;
+            });
+          }
+        },
+        async flush() {},
+      };
+
+      const { sandbox, container, storage } = build({
+        name: analysisContainerName(APP_SECRET),
+        mounts,
+        now: () => now,
+      });
+
+      await sandbox.prepare(APP_SECRET);
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_SECRET,
+        mounts: ["/warehouse/ws-1"],
+        failedOptionalMounts: ["/r2/secret"],
+        failedOptionalMountsAt: 3_000_000,
+      });
+
+      // Advance past cooldown and start old-revision refresh retrying /r2/secret.
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS;
+      const oldPrepareError = sandbox.prepare(APP_SECRET).then(
+        () => null,
+        (cause: unknown) => cause,
+      );
+      await retryStarted;
+
+      // New revision revokes secret and recycles container.
+      await sandbox.prepare(APP_NO_R2);
+      expect(container.destroy).toHaveBeenCalledTimes(1);
+      expect(container.start).toHaveBeenCalledTimes(2);
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_NO_R2,
+        mounts: ["/warehouse/ws-1"],
+      });
+
+      // Late completion of the stale retry must NOT overwrite SETUP_KEY or this.current.
+      resolveStaleRetry();
+      expect(await oldPrepareError).toBeInstanceOf(Error);
+      expect(String(await oldPrepareError)).toContain(ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE);
+      await Promise.resolve();
+
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_NO_R2,
+        mounts: ["/warehouse/ws-1"],
+      });
+      // Subsequent prepare for APP_NO_R2 reuses the replacement container cleanly.
+      await sandbox.prepare(APP_NO_R2);
+      expect(container.destroy).toHaveBeenCalledTimes(1);
+      expect(container.start).toHaveBeenCalledTimes(2);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("defers cooldown-only live mount recovery while analysis operations are active and recovers once they drain", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let now = 4_000_000;
+      let r2Outage = true;
+      let finishExecA!: (code: number) => void;
+      let throwNextExec = false;
+
+      const { sandbox, container, storage, steps } = build({
+        name: APP_WITH_R2_NAME,
+        now: () => now,
+        failingMount: (mount) => r2Outage && mount.mountPath === "/r2/freight-data",
+        handler: (argv) => {
+          if (argv[0] !== "timeout") return { exitCode: 0 };
+          if (throwNextExec) {
+            throwNextExec = false;
+            return { throwError: new Error("transient command failure") };
+          }
+          return {
+            stdout: "query-ok\n",
+            exitPromise: new Promise<number>((resolve) => {
+              finishExecA = resolve;
+            }),
+          };
+        },
+      });
+
+      // Initial start: optional /r2/freight-data fails transiently.
+      await sandbox.prepare(APP_WITH_R2, { operationId: "op-a", leaseTimeoutMs: 120_000 });
+      expect(storage.get("analysis-container-setup")).toMatchObject({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1"],
+        failedOptionalMounts: ["/r2/freight-data"],
+      });
+
+      // Request A starts a long query before cooldown expires.
+      const execA = sandbox.exec("python long_query.py", { cwd: "/", timeoutMs: 120_000 });
+
+      // Cooldown expires and outage clears while Request A is still running.
+      r2Outage = false;
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS + 1_000;
+
+      // Request B arrives after expiry: must NOT destroy the container under Request A.
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.destroy).not.toHaveBeenCalled();
+      expect(container.start).toHaveBeenCalledTimes(1);
+
+      // Request A's exec completes cleanly, still holding its operation lease through cleanup.
+      finishExecA(0);
+      await expect(execA).resolves.toMatchObject({ exitCode: 0, stdout: "query-ok\n" });
+
+      // Still deferred until Request A releases its operation lease.
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.destroy).not.toHaveBeenCalled();
+      expect(container.start).toHaveBeenCalledTimes(1);
+
+      // Once active operations drain, the next prepare recycles once and recovers /r2/freight-data.
+      await sandbox.releaseOperation("op-a");
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.destroy).toHaveBeenCalledTimes(1);
+      expect(container.start).toHaveBeenCalledTimes(2);
+      expect(steps).toContain("mount /r2/freight-data read-only user-data/ws-1/freight-data");
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1", "/r2/freight-data"],
+      });
+
+      // Verify a throwing RPC never leaks active operation tracking.
+      r2Outage = true;
+      await sandbox.destroy();
+      await sandbox.prepare(APP_WITH_R2);
+      throwNextExec = true;
+      await expect(sandbox.exec("boom", { cwd: "/", timeoutMs: 30_000 })).rejects.toThrow("transient command failure");
+      r2Outage = false;
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS + 1_000;
+      await sandbox.prepare(APP_WITH_R2);
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1", "/r2/freight-data"],
+      });
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("never defers security-driven replacements (revoked bucket, legacy broad /r2, missing required mount) while operations are active", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 1. Revoked bucket recycles immediately even with an active exec + operation lease.
+      let now = 5_000_000;
+      let finishRevokedExec!: (code: number) => void;
+      const WITH_SECRET: AnalysisAccess = {
+        mode: "app",
+        workspaceId: "ws-1",
+        appId: "app-a--acme",
+        allowedR2Buckets: ["freight-data", "secret"],
+      };
+      const revoked = build({
+        name: APP_WITH_R2_NAME,
+        now: () => now,
+        failingMount: (mount) => mount.mountPath === "/r2/freight-data",
+        handler: (argv) =>
+          argv[0] === "timeout"
+            ? { exitPromise: new Promise<number>((resolve) => { finishRevokedExec = resolve; }) }
+            : { exitCode: 0 },
+      });
+      await revoked.sandbox.prepare(WITH_SECRET, { operationId: "op-revoked", leaseTimeoutMs: 120_000 });
+      const activeRevokedExec = revoked.sandbox.exec("sleep 60", { cwd: "/", timeoutMs: 120_000 });
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS + 1_000;
+      await revoked.sandbox.prepare(APP_WITH_R2);
+      expect(revoked.container.destroy).toHaveBeenCalledTimes(1);
+      expect(revoked.container.start).toHaveBeenCalledTimes(2);
+      expect(revoked.storage.get("analysis-container-setup")).toMatchObject({ access: APP_WITH_R2 });
+      finishRevokedExec(0);
+      await activeRevokedExec.catch(() => {});
+
+      // 2. Legacy broad `/r2` mount recycles immediately even while an exec is active.
+      let finishLegacyExec!: (code: number) => void;
+      const legacy = build({
+        name: "app-ws-1",
+        running: true,
+        stored: {
+          "analysis-container-setup": {
+            access: APP_LEGACY,
+            mounts: ["/warehouse/ws-1", "/r2"],
+          },
+        },
+        handler: (argv) =>
+          argv[0] === "timeout"
+            ? { exitPromise: new Promise<number>((resolve) => { finishLegacyExec = resolve; }) }
+            : { exitCode: 0 },
+      });
+      const activeLegacyExec = legacy.sandbox.exec("sleep 60", { cwd: "/", timeoutMs: 120_000 });
+      await legacy.sandbox.prepare(APP_LEGACY);
+      expect(legacy.container.destroy).toHaveBeenCalledTimes(1);
+      expect(legacy.container.start).toHaveBeenCalledTimes(1);
+      finishLegacyExec(0);
+      await activeLegacyExec.catch(() => {});
+
+      // 3. Missing required mount recycles immediately even while an exec is active.
+      let finishRequiredExec!: (code: number) => void;
+      const missingRequired = build({
+        name: analysisContainerName(APP_NO_R2),
+        running: true,
+        stored: {
+          "analysis-container-setup": {
+            access: APP_NO_R2,
+            mounts: [],
+          },
+        },
+        handler: (argv) =>
+          argv[0] === "timeout"
+            ? { exitPromise: new Promise<number>((resolve) => { finishRequiredExec = resolve; }) }
+            : { exitCode: 0 },
+      });
+      const activeRequiredExec = missingRequired.sandbox.exec("sleep 60", { cwd: "/", timeoutMs: 120_000 });
+      await missingRequired.sandbox.prepare(APP_NO_R2);
+      expect(missingRequired.container.destroy).toHaveBeenCalledTimes(1);
+      expect(missingRequired.container.start).toHaveBeenCalledTimes(1);
+      finishRequiredExec(0);
+      await activeRequiredExec.catch(() => {});
     } finally {
       error.mockRestore();
     }

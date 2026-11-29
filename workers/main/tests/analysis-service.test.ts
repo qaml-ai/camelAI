@@ -8,6 +8,7 @@ import {
   type AnalysisContainerLike,
   type AnalysisContainerStub,
   type AnalysisExecOptions,
+  type AnalysisPrepareOptions,
 } from "../src/analysis-container.js";
 import {
   createAnalysisService,
@@ -595,14 +596,27 @@ describe("runAnalysisCode", () => {
 function fakeStub(answer: () => Promise<AnalysisCommandResult>) {
   const base = recordingSandbox(answer);
   const prepared: AnalysisAccess[] = [];
+  const prepareOptions: Array<AnalysisPrepareOptions | undefined> = [];
+  const lifecycle: string[] = [];
+  const releasedOperations: string[] = [];
   const stub = Object.assign(base, {
     prepared,
+    prepareOptions,
+    lifecycle,
+    releasedOperations,
     flushes: 0,
-    async prepare(access: AnalysisAccess) {
+    async prepare(access: AnalysisAccess, options?: AnalysisPrepareOptions) {
       prepared.push(access);
+      prepareOptions.push(options);
+      lifecycle.push(`prepare:${options?.operationId ?? ""}`);
     },
     async flushMounts() {
       stub.flushes += 1;
+      lifecycle.push("flushMounts");
+    },
+    async releaseOperation(operationId: string) {
+      releasedOperations.push(operationId);
+      lifecycle.push(`release:${operationId}`);
     },
   });
   return stub as AnalysisContainerStub & typeof stub;
@@ -659,6 +673,25 @@ describe("AnalysisService container access", () => {
     expect(stub.prepared).toEqual([{ mode: "app", workspaceId: "ws-1" }]);
     expect(stub.calls[0].options.env?.CAMELAI_CONNECTIONS_RPC_URL).toBeUndefined();
     expect(stub.flushes).toBe(0);
+  });
+
+  it("acquires an operation lease on prepare and releases it after cleanup even when execution throws", async () => {
+    const okRun = serviceWith(async () => exited(0));
+    await expect(okRun.service.runCode({ code: "print('ok')" })).resolves.toMatchObject({ ok: true });
+    const okOpId = okRun.stub.prepareOptions[0]?.operationId;
+    expect(okOpId).toBeTruthy();
+    expect(okRun.stub.prepareOptions[0]?.leaseTimeoutMs).toBeGreaterThan(0);
+    expect(okRun.stub.releasedOperations).toEqual([okOpId]);
+    expect(okRun.stub.lifecycle).toEqual([`prepare:${okOpId}`, "flushMounts", `release:${okOpId}`]);
+
+    const failingRun = serviceWith(async () => {
+      throw new Error("container boom");
+    });
+    await expect(failingRun.service.exec({ command: "echo boom" })).rejects.toThrow("container boom");
+    const failOpId = failingRun.stub.prepareOptions[0]?.operationId;
+    expect(failOpId).toBeTruthy();
+    expect(failingRun.stub.releasedOperations).toEqual([failOpId]);
+    expect(failingRun.stub.lifecycle).toEqual([`prepare:${failOpId}`, "flushMounts", `release:${failOpId}`]);
   });
 
   it("bounds a deployed-app run whose container never answers", async () => {

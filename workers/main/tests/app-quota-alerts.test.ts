@@ -16,51 +16,18 @@ const testEmail = () =>
 describe("hosted app quota alerts & email notifications", () => {
   const testEnv = env as unknown as TestEnv;
 
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29), so no limit alerts are sent. Re-enable with it.
-  it.skip("evaluates app health across free, starter, pro, enterprise, and exempt tiers", () => {
-    // 410 MiB is >= 80% of 500 MiB Free -> near_limit
-    expect(
-      evaluateAppQuotaHealth(
-        { maxDbSizeBytes: 410 * 1024 * 1024, rowsWritten: 100, quotaTrips: 0 },
-        "free",
-      ),
-    ).toMatchObject({ status: "near_limit", dbPercent: 82 });
-
-    // Same 410 MiB on Starter (1 GiB cap) -> ok (40%)
-    expect(
-      evaluateAppQuotaHealth(
-        { maxDbSizeBytes: 410 * 1024 * 1024, rowsWritten: 100, quotaTrips: 0 },
-        "starter",
-      ),
-    ).toMatchObject({ status: "ok", dbPercent: 40 });
-
-    // 85k writes on Free (100k cap) -> near_limit
-    expect(
-      evaluateAppQuotaHealth(
-        { maxDbSizeBytes: 10 * 1024 * 1024, rowsWritten: 85_000, quotaTrips: 0 },
-        "free",
-      ),
-    ).toMatchObject({ status: "near_limit", writesPercent: 85 });
-
-    // Any quotaTrips > 0 -> limit_hit
-    expect(
-      evaluateAppQuotaHealth(
-        { maxDbSizeBytes: 10 * 1024 * 1024, rowsWritten: 5_000, quotaTrips: 3 },
-        "free",
-      ),
-    ).toMatchObject({ status: "limit_hit" });
-
-    // Exempt tier never alerts
-    expect(
-      evaluateAppQuotaHealth(
-        { maxDbSizeBytes: 9 * 1024 * 1024 * 1024, rowsWritten: 50_000_000, quotaTrips: 1 },
-        "exempt",
-      ),
-    ).toMatchObject({ status: "ok" });
+  it("never evaluates an app as near or at a customer-facing limit (shard caps are reference data)", () => {
+    for (const tier of ["free", "starter", "pro", "enterprise", "exempt"] as const) {
+      expect(
+        evaluateAppQuotaHealth(
+          { maxDbSizeBytes: 9 * 1024 * 1024 * 1024, rowsWritten: 50_000_000, quotaTrips: 3 },
+          tier,
+        ),
+      ).toMatchObject({ status: "ok" });
+    }
   });
 
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29), so no limit alerts are sent. Re-enable with it.
-  it.skip("writes KV alert summary, emails org admins once per cooldown, ignores stale trips after upgrade, and clears KV alert on upgrade", async () => {
+  it("sends no customer quota emails and writes no KV alert even when AE shows trips and heavy usage", async () => {
     const ownerEmail = testEmail();
     const { userId: ownerId } = await createUser(
       testEnv,
@@ -127,67 +94,16 @@ describe("hosted app quota alerts & email notifications", () => {
       EMAIL: mockEmailBinding,
     } as unknown as Env;
 
-    // 1. First run writes KV alert summary and emails org admin
     const run1 = await handleAppQuotaAlertsCron(cronEnv, Date.now(), {
       force: true,
       fetcher: mockAeFetcher as unknown as typeof fetch,
     });
-    expect(run1).toEqual({
-      orgsEvaluated: 1,
-      alertsWritten: 1,
-      emailsSent: 1,
-    });
-    expect(sentEmails).toHaveLength(1);
-    expect(sentEmails[0].to).toBe(ownerEmail);
-    expect(sentEmails[0].subject).toContain("pdf-tool");
-    expect(sentEmails[0].subject).toContain("hit its Free limit");
-
-    const kvSummary = await readOrgQuotaAlertSummary(testEnv.APP_KV, org.id);
-    expect(kvSummary?.trippedApps).toHaveLength(1);
-    expect(kvSummary?.trippedApps[0]).toMatchObject({
-      scriptName: "pdf-tool",
-      status: "limit_hit",
-      quotaTrips: 4,
-    });
-
-    // Dedupe keys are recorded for both limit_hit and near_limit
+    expect(run1).toMatchObject({ alertsWritten: 0, emailsSent: 0 });
+    expect(sentEmails).toHaveLength(0);
+    expect(await readOrgQuotaAlertSummary(testEnv.APP_KV, org.id)).toBeNull();
     expect(
       await testEnv.APP_KV.get(`${QUOTA_EMAIL_SENT_KV_PREFIX}${org.id}:${dispatchName}:limit_hit`),
-    ).toBeTruthy();
-    expect(
-      await testEnv.APP_KV.get(`${QUOTA_EMAIL_SENT_KV_PREFIX}${org.id}:${dispatchName}:near_limit`),
-    ).toBeTruthy();
-
-    // 2. Second run inside cooldown keeps KV summary fresh but sends 0 duplicate emails
-    const run2 = await handleAppQuotaAlertsCron(cronEnv, Date.now(), {
-      force: true,
-      fetcher: mockAeFetcher as unknown as typeof fetch,
-    });
-    expect(run2).toEqual({
-      orgsEvaluated: 1,
-      alertsWritten: 1,
-      emailsSent: 0,
-    });
-    expect(sentEmails).toHaveLength(1);
-
-    // 3. Upgrading the org immediately clears the KV alert summary
-    await orgStub.updateBillingState({
-      billing_plan: "pro",
-      billing_status: "active",
-    });
-    expect(await testEnv.APP_KV.get(`${ORG_QUOTA_ALERT_KV_PREFIX}${org.id}`)).toBeNull();
-
-    // 4. Subsequent cron run seeing stale Free-tier AE rows from earlier in the 24h window
-    //    does NOT re-alert because the app is now on Pro (4 GiB cap, 2M writes/day).
-    const run3 = await handleAppQuotaAlertsCron(cronEnv, Date.now(), {
-      force: true,
-      fetcher: mockAeFetcher as unknown as typeof fetch,
-    });
-    expect(run3).toEqual({
-      orgsEvaluated: 1,
-      alertsWritten: 0,
-      emailsSent: 0,
-    });
+    ).toBeNull();
     expect(await testEnv.APP_KV.get(`${ORG_QUOTA_ALERT_KV_PREFIX}${org.id}`)).toBeNull();
   });
 });

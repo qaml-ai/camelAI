@@ -1,4 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const enforcement = vi.hoisted(() => ({ on: false }));
+vi.mock('../../dispatcher/src/dynamic/quota-policy', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../dispatcher/src/dynamic/quota-policy')>();
+  return Object.defineProperty({ ...actual }, 'APP_QUOTA_ENFORCEMENT', { get: () => enforcement.on, enumerable: true });
+});
 import type { WorkerAccessInfo } from '../../dispatcher/src/access-control';
 import { clearBundleStoreCachesForTest, type ManagedAppEnvVar } from '../../dispatcher/src/dynamic/bundle-store';
 import { dispatchDynamicWorkerEdge } from '../../dispatcher/src/dynamic/edge-dispatch';
@@ -38,7 +44,8 @@ const bundle: DynamicWorkerBundleRecord = {
 
 function setup(
   kvMode?: AppRuntimeMode,
-  { record = bundle, broker, getAppEnvVarsForDeploy }: {
+  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota }: {
+    appQuota?: unknown;
     record?: DynamicWorkerBundleRecord;
     broker?: Pick<DynamicServiceBroker, 'resolveLegacyIntegrationEnvVars'>;
     getAppEnvVarsForDeploy?: (name: string) => Promise<ManagedAppEnvVar[]>;
@@ -156,6 +163,7 @@ function setup(
     USER_APP_LOADER: { get: loadWorker },
     ORG: getAppEnvVarsForDeploy && { idFromName: (name: string) => name, get: () => ({ getAppEnvVarsForDeploy }) },
     MAIN_APP_BROKER: broker,
+    APP_QUOTA: appQuota,
     MIGRATION_HMAC_SECRET: 'test-migration-secret',
     DISPATCHER: { get: () => ({ fetch: sourceFetch }) },
   } as unknown as SupervisorEnv;
@@ -950,33 +958,61 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
 
   afterEach(() => vi.restoreAllMocks());
 
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
-  it.skip.each([
-    { gate: 'daily alarm budget', spent: { alarmsFired: 3_000 } },
-    { gate: 'daily rows written quota', spent: { rowsWritten: 100_000 } },
-  ])('re-arms the alarm at the next UTC day when the $gate is spent, then runs the handler once the counters roll over', async ({ spent }) => {
-    const { supervisor, createSupervisor, facet, setAlarm, values, setAppAccessInfo } = setup();
-    setAppAccessInfo(dynamicAccess);
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
-    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+  describe('runaway per-app cap', () => {
+    const overVerdict = () => ({
+      over: true, reason: 'app_daily_rows_written', limit: 25_000_000, observed: 25_000_001, day: currentUtcDayBucket(epoch),
+    });
+    const quotaNs = (verdict: () => unknown) => ({
+      idFromName: (name: string) => name,
+      get: () => ({ report: async () => verdict() }),
+    });
 
-    values.set(META_QUOTA_KEY, quotaState(spent));
-    const cold = createSupervisor();
-    await cold.alarm();
+    afterEach(() => { enforcement.on = false; });
 
-    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
-    expect(setAlarm).toHaveBeenCalledTimes(1);
-    const deferredTo = setAlarm.mock.calls[0]![0] as number;
-    expect(deferredTo).toBeGreaterThanOrEqual(nextUtcDayStartMs(epoch));
-    expect(deferredTo).toBeLessThan(nextUtcDayStartMs(epoch) + 60_000);
-    // A gated wakeup is not a handler run: it must not consume budget.
-    expect((values.get(META_QUOTA_KEY) as PersistedShardQuotaState)).toMatchObject(spent);
+    it('re-arms the alarm at the next UTC day while an app is over the runaway cap, then runs the handler after the rollover', async () => {
+      enforcement.on = true;
+      let verdict: unknown = overVerdict();
+      const { supervisor, createSupervisor, facet, setAlarm, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(() => verdict) });
+      setAppAccessInfo(dynamicAccess);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      await supervisor.fetch(doRequest()); // primes the stored identity
+      const cold = createSupervisor();
+      await cold.alarm();
 
-    clock.mockReturnValue(deferredTo);
-    await cold.alarm();
-    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
-    expect(setAlarm).toHaveBeenCalledTimes(1);
-    expect(values.get(META_QUOTA_KEY)).toMatchObject({ dayBucket: currentUtcDayBucket(deferredTo), alarmsFired: 1, rowsWritten: 0 });
+      expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+      expect(setAlarm).toHaveBeenCalledTimes(1);
+      const deferredTo = setAlarm.mock.calls[0]![0] as number;
+      expect(deferredTo).toBeGreaterThanOrEqual(nextUtcDayStartMs(epoch));
+      expect(deferredTo).toBeLessThan(nextUtcDayStartMs(epoch) + 60_000);
+
+      clock.mockReturnValue(deferredTo);
+      verdict = { over: false, day: currentUtcDayBucket(deferredTo) };
+      await cold.alarm();
+      expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
+      expect(setAlarm).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers fetch with the quota-exceeded 429 and throws on RPC while over the cap', async () => {
+      enforcement.on = true;
+      const { supervisor, setAppAccessInfo, facet } = setup(undefined, { appQuota: quotaNs(overVerdict) });
+      setAppAccessInfo(dynamicAccess);
+      vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      const res = await supervisor.fetch(doRequest());
+      expect(res.status).toBe(429);
+      expect(facet.fetch).not.toHaveBeenCalled();
+      await expect(
+        (supervisor as unknown as { rpcCall: (...a: unknown[]) => Promise<unknown> }).rpcCall(
+          { supervisorKey: `${appId}:${className}:${objectId}`, dispatchScriptName: appId, className, objectId }, 'read', [],
+        ),
+      ).rejects.toThrow('quota exceeded');
+    });
+
+    it('never blocks while the master switch is off', async () => {
+      const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(overVerdict) });
+      setAppAccessInfo(dynamicAccess);
+      vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    });
   });
 
   it('counts a handler run against the budget before the handler executes', async () => {

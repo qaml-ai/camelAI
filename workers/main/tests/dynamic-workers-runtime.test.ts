@@ -21,6 +21,7 @@ import {
   checkShardQuota,
   createEmptyShardQuotaState,
   emitAppUsageMetric,
+  QUOTA_LIMITS_BY_TIER,
   quotaLimitsForTier,
   resolveQuotaTier,
   rolloverShardQuotaState,
@@ -86,70 +87,26 @@ describe("dynamic-worker-registry helpers", () => {
 });
 
 describe("quota-policy", () => {
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
-  it.skip("enforces tiered daily and per-event SQLite and DB size caps", () => {
+  it("keeps the per-shard tier caps as reference data that block nothing", () => {
     expect(resolveQuotaTier(undefined)).toBe("free");
     expect(resolveQuotaTier("pro")).toBe("pro");
     expect(resolveQuotaTier("exempt")).toBe("exempt");
-    expect(quotaLimitsForTier("exempt")).toBeNull();
+    expect(QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay).toBe(100_000);
+    expect(QUOTA_LIMITS_BY_TIER.free.maxDbSizeBytes).toBe(500 * 1024 * 1024);
 
     const freeState = createEmptyShardQuotaState(1_700_000_000_000);
-    expect(checkShardQuota({ tier: "free", daily: freeState }).allowed).toBe(true);
-
-    expect(
-      checkShardQuota({
-        tier: "free",
-        daily: { ...freeState, rowsWritten: 100_000 },
-      }),
-    ).toMatchObject({ allowed: false, reason: "daily_rows_written" });
-
-    expect(
-      checkShardQuota({
-        tier: "free",
-        daily: freeState,
-        eventRowsWritten: 10_001,
-      }),
-    ).toMatchObject({ allowed: false, reason: "event_rows_written" });
-
-    expect(
-      checkShardQuota({
-        tier: "free",
-        daily: freeState,
-        dbSizeBytes: 500 * 1024 * 1024 + 1,
-      }),
-    ).toMatchObject({ allowed: false, reason: "db_size_bytes" });
-
-    // Starter tier allows 5x free writes (500k/day) and 1 GiB DB
-    expect(
-      checkShardQuota({
-        tier: "starter",
-        daily: { ...freeState, rowsWritten: 499_999 },
-        dbSizeBytes: 1024 * 1024 * 1024,
-      }).allowed,
-    ).toBe(true);
-    expect(
-      checkShardQuota({
-        tier: "starter",
-        daily: { ...freeState, rowsWritten: 500_001 },
-      }),
-    ).toMatchObject({ allowed: false, reason: "daily_rows_written" });
-
-    // Pro tier allows 20x free writes (2M/day) and 4 GiB DB
-    expect(
-      checkShardQuota({
-        tier: "pro",
-        daily: { ...freeState, rowsWritten: 1_500_000 },
-        dbSizeBytes: 3 * 1024 * 1024 * 1024,
-      }).allowed,
-    ).toBe(true);
-
-    // Exempt tier is never hard-blocked
-    expect(
-      checkShardQuota({
-        tier: "exempt",
-        daily: { ...freeState, rowsWritten: 999_999_999 },
-      }).allowed,
-    ).toBe(true);
+    for (const tier of ["free", "starter", "pro", "enterprise", "exempt"] as const) {
+      expect(quotaLimitsForTier(tier)).toBeNull();
+      expect(
+        checkShardQuota({
+          tier,
+          daily: { ...freeState, rowsWritten: 999_999_999, rowsRead: 999_999_999_999 },
+          eventRowsWritten: 999_999_999,
+          eventRowsRead: 999_999_999,
+          dbSizeBytes: 100 * 1024 * 1024 * 1024,
+        }).allowed,
+      ).toBe(true);
+    }
   });
 
   it("rolls over daily counters cleanly on a new UTC day", () => {
@@ -163,8 +120,7 @@ describe("quota-policy", () => {
     expect(rolloverShardQuotaState(state, day1 + UTC_DAY_MS).rowsWritten).toBe(0);
   });
 
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
-  it.skip("emits structured Analytics Engine data points", () => {
+  it("emits structured Analytics Engine data points", () => {
     const writeDataPoint = vi.fn();
     emitAppUsageMetric({ writeDataPoint } as unknown as AnalyticsEngineDataset, {
       dispatchScriptName: "demo--acme",
@@ -179,7 +135,7 @@ describe("quota-policy", () => {
     });
     expect(writeDataPoint).toHaveBeenCalledWith({
       indexes: ["demo--acme"],
-      blobs: ["org-1", "CounterDO", "do_fetch", "free"],
+      blobs: ["org-1", "CounterDO", "do_fetch", "free", "shard", "", ""],
       doubles: [42, 7, 12, 4096, 0, 0],
     });
   });
@@ -470,15 +426,14 @@ describe("dispatcher edge routing for runtime_mode=dynamic", () => {
 });
 
 describe("enterprise tier & zero-data-loss migration protocol", () => {
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
-  it.skip("maps enterprise billing plans to 100x high-limit enterprise quota tier", () => {
+  it("maps enterprise billing plans to the enterprise tier; enterprise and exempt are never runaway-limited", () => {
     expect(billingPlanToQuotaTier("enterprise")).toBe("enterprise");
     expect(billingPlanToQuotaTier("pro")).toBe("pro");
     expect(billingPlanToQuotaTier("team")).toBe("pro");
     expect(billingPlanToQuotaTier("free")).toBe("free");
     expect(billingPlanToQuotaTier("payg")).toBe("free");
 
-    const enterpriseLimits = quotaLimitsForTier("enterprise")!;
+    const enterpriseLimits = QUOTA_LIMITS_BY_TIER.enterprise;
     expect(enterpriseLimits.maxRowsWrittenPerDay).toBe(10_000_000);
     expect(enterpriseLimits.maxRowsReadPerDay).toBe(2_500_000_000);
     expect(enterpriseLimits.maxDbSizeBytes).toBe(8 * 1024 * 1024 * 1024);
@@ -735,8 +690,7 @@ describe("virtual binding props hydration & zero-drift broker routing", () => {
 });
 
 describe("quota tier mapping and 429 upgrade responses", () => {
-  // Skipped: app quota enforcement is off (APP_QUOTA_ENFORCEMENT = false in quota-policy.ts, 2026-11-29). Re-enable with it.
-  it.skip("maps org billing plan and enterprise billing status to tiered quota levels", () => {
+  it("maps org billing plan and enterprise billing status to tiered quota levels", () => {
     expect(orgBillingToQuotaTier("free", "inactive")).toBe("free");
     expect(orgBillingToQuotaTier("payg", "inactive")).toBe("free");
     expect(orgBillingToQuotaTier("starter", "active")).toBe("starter");
@@ -746,12 +700,12 @@ describe("quota tier mapping and 429 upgrade responses", () => {
     expect(orgBillingToQuotaTier("enterprise", "active")).toBe("enterprise");
 
     expect(resolveQuotaTier("starter")).toBe("starter");
-    expect(quotaLimitsForTier("free")?.maxDbSizeBytes).toBe(500 * 1024 * 1024);
-    expect(quotaLimitsForTier("starter")?.maxDbSizeBytes).toBe(1 * 1024 * 1024 * 1024);
-    expect(quotaLimitsForTier("starter")?.maxRowsWrittenPerDay).toBe(500_000);
-    expect(quotaLimitsForTier("pro")?.maxDbSizeBytes).toBe(4 * 1024 * 1024 * 1024);
-    expect(quotaLimitsForTier("pro")?.maxRowsWrittenPerDay).toBe(2_000_000);
-    expect(quotaLimitsForTier("enterprise")?.maxDbSizeBytes).toBe(8 * 1024 * 1024 * 1024);
+    expect(QUOTA_LIMITS_BY_TIER.free.maxDbSizeBytes).toBe(500 * 1024 * 1024);
+    expect(QUOTA_LIMITS_BY_TIER.starter.maxDbSizeBytes).toBe(1 * 1024 * 1024 * 1024);
+    expect(QUOTA_LIMITS_BY_TIER.starter.maxRowsWrittenPerDay).toBe(500_000);
+    expect(QUOTA_LIMITS_BY_TIER.pro.maxDbSizeBytes).toBe(4 * 1024 * 1024 * 1024);
+    expect(QUOTA_LIMITS_BY_TIER.pro.maxRowsWrittenPerDay).toBe(2_000_000);
+    expect(QUOTA_LIMITS_BY_TIER.enterprise.maxDbSizeBytes).toBe(8 * 1024 * 1024 * 1024);
   });
 
   it("allows single-statement DELETE/VACUUM/DROP/safe PRAGMA when over db_size_bytes and blocks growth or multi-statement smuggling", () => {

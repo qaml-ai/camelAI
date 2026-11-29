@@ -50,6 +50,8 @@ import {
   deferredAlarmTimeMs,
   emitAppUsageMetric,
   quotaLimitsForTier,
+  APP_QUOTA_ENFORCEMENT,
+  APP_USAGE_ALERT_USD_PER_DAY,
   resolveQuotaTier,
   rolloverShardQuotaState,
   type PersistedShardQuotaState,
@@ -343,7 +345,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private flushAppQuota(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<void> {
     const local = this.appQuotaState();
     const ns = this.env.APP_QUOTA;
-    if (!ns || tier === 'exempt') return Promise.resolve();
+    if (!ns) return Promise.resolve();
     if (local.inFlight) return local.inFlight;
     const rowsRead = local.unflushedRead;
     const rowsWritten = local.unflushedWritten;
@@ -355,6 +357,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         const verdict = await stub.report({ tier, rowsRead, rowsWritten });
         const now = Date.now();
         local.verdict = verdict;
+        if (verdict.alertNew) this.appUsageHigh(identity, orgId, tier, verdict);
         local.lastFlushAt = now;
         local.expiresAt = now + APP_QUOTA_VERDICT_TTL_MS;
       } catch (error) {
@@ -387,33 +390,61 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   /**
-   * Observe-only: a customer app is never refused, thrown at or deferred for its per-app total.
-   * When over, emit an observed quota_trip metric and log once per app per day.
+   * Per-app runaway check (exempt and enterprise apps are never over). Returns the tripped verdict when the caller must
+   * refuse the work (APP_QUOTA_ENFORCEMENT on), else null. A trip always emits a quota_trip metric (scope app,
+   * reason runaway) and logs once per app per day; while enforcement is off the metric is marked observed.
    */
-  private async observeAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<void> {
-    if (!this.env.APP_QUOTA || tier === 'exempt') return;
+  private async enforceAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<AppQuotaVerdict | null> {
+    if (!this.env.APP_QUOTA) return null;
     const local = this.appQuotaState();
     const day = currentUtcDayBucket();
     const fresh = () => local.expiresAt > Date.now() && (local.verdict === undefined || local.verdict.day === day);
     if (!fresh()) await this.flushAppQuota(identity, orgId, tier);
     const verdict = local.verdict;
-    if (!verdict?.over || verdict.day !== day) return;
+    if (!verdict?.over || verdict.day !== day) return null;
     this.appQuotaTripped(identity, orgId, tier);
     if (local.observedLogDay !== day) {
       local.observedLogDay = day;
-      console.warn('[app-quota] over per-app daily cap (observe-only, not blocked)', {
-        dispatchScriptName: identity.dispatchScriptName,
-        tier,
-        reason: verdict.reason,
-        limit: verdict.limit,
-        observed: verdict.observed,
-        day,
-      });
+      console.warn(
+        APP_QUOTA_ENFORCEMENT
+          ? '[app-quota] over runaway daily cap, blocking'
+          : '[app-quota] over runaway daily cap (observe-only, not blocked)',
+        {
+          dispatchScriptName: identity.dispatchScriptName,
+          tier,
+          reason: verdict.reason,
+          limit: verdict.limit,
+          observed: verdict.observed,
+          day,
+        },
+      );
     }
+    return APP_QUOTA_ENFORCEMENT ? verdict : null;
+  }
+
+  /** Once per app per UTC day (deduped in AppQuotaDO): ops alert, never a block, for every tier. */
+  private appUsageHigh(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier, verdict: AppQuotaVerdict): void {
+    console.warn('[app-quota] app_usage_high', {
+      event: 'app_usage_high',
+      dispatchScriptName: identity.dispatchScriptName,
+      orgId,
+      tier,
+      costUsd: verdict.costUsd,
+      thresholdUsd: APP_USAGE_ALERT_USD_PER_DAY,
+      day: verdict.day,
+    });
+    emitAppUsageMetric(this.env.APP_USAGE_AE, {
+      dispatchScriptName: identity.dispatchScriptName,
+      orgId,
+      className: identity.className,
+      eventKind: 'quota_alert',
+      quotaTier: tier,
+      scope: 'app',
+    });
   }
 
   private noteAppQuotaUsage(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier, rowsRead: number, rowsWritten: number): void {
-    if (!this.env.APP_QUOTA || tier === 'exempt') return;
+    if (!this.env.APP_QUOTA) return;
     const local = this.appQuotaState();
     local.unflushedRead += rowsRead;
     local.unflushedWritten += rowsWritten;
@@ -435,7 +466,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       quotaTier: tier,
       quotaTripped: true,
       scope: 'app',
-      observed: true,
+      observed: !APP_QUOTA_ENFORCEMENT,
+      reason: 'runaway',
     });
   }
 
@@ -742,7 +774,20 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         });
       }
 
-      await this.observeAppLimit(identity, accessInfo.org_id, quotaTier);
+      const appTrip = await this.enforceAppLimit(identity, accessInfo.org_id, quotaTier);
+      if (appTrip) {
+        return createQuotaExceededResponse({
+          request,
+          mainAppUrl: this.env.MAIN_APP_URL,
+          tier: quotaTier,
+          error: 'App daily usage quota exceeded',
+          reason: appTrip.reason,
+          limit: appTrip.limit,
+          observed: appTrip.observed,
+          headerReason: appTrip.reason ?? 'quota_exceeded',
+          retryAfterSeconds: 60,
+        });
+      }
 
       const isWebSocket = request.headers.get('upgrade')?.toLowerCase() === 'websocket';
 
@@ -843,7 +888,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         });
         throw new Error(`Durable Object quota exceeded (${preCheck.reason})`);
       }
-      await this.observeAppLimit(identity, accessInfo.org_id, quotaTier);
+      const appTrip = await this.enforceAppLimit(identity, accessInfo.org_id, quotaTier);
+      if (appTrip) throw new Error(`Durable Object quota exceeded (${appTrip.reason})`);
 
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
@@ -903,16 +949,20 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const limits = quotaLimitsForTier(quotaTier);
       const preCheck = checkShardQuota({ tier: quotaTier, daily: quotaState });
       const alarmBudgetSpent = limits !== null && quotaState.alarmsFired >= limits.alarmDailyBudget;
-      if (preCheck.allowed && !alarmBudgetSpent) await this.observeAppLimit(identity, accessInfo.org_id, quotaTier);
-      if (!preCheck.allowed || alarmBudgetSpent) {
-        emitAppUsageMetric(this.env.APP_USAGE_AE, {
-          dispatchScriptName: identity.dispatchScriptName,
-          orgId: accessInfo.org_id,
-          className: identity.className,
-          eventKind: 'quota_trip',
-          quotaTier,
-          quotaTripped: true,
-        });
+      const appTrip =
+        preCheck.allowed && !alarmBudgetSpent ? await this.enforceAppLimit(identity, accessInfo.org_id, quotaTier) : null;
+      if (!preCheck.allowed || alarmBudgetSpent || appTrip) {
+        // An app-level trip already emitted its own scope:'app' quota_trip in enforceAppLimit.
+        if (!appTrip) {
+          emitAppUsageMetric(this.env.APP_USAGE_AE, {
+            dispatchScriptName: identity.dispatchScriptName,
+            orgId: accessInfo.org_id,
+            className: identity.className,
+            eventKind: 'quota_trip',
+            quotaTier,
+            quotaTripped: true,
+          });
+        }
         // The tenant handler did not run, so nothing else will schedule the next alarm:
         // a self-rescheduling alarm chain would die here for good. Re-arm the native
         // alarm where the daily counters roll over (same deferral as setFacetAlarm).

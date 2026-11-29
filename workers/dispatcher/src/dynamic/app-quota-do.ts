@@ -9,7 +9,7 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
-import { checkAppQuota, currentUtcDayBucket, type AppQuotaVerdict } from './quota-policy';
+import { APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, type AppQuotaVerdict } from './quota-policy';
 
 export const APP_QUOTA_STATE_KEY = 'app_quota:v1';
 export const APP_QUOTA_PERSIST_INTERVAL_MS = 300_000;
@@ -18,6 +18,8 @@ interface AppQuotaState {
   day: number;
   rowsRead: number;
   rowsWritten: number;
+  /** UTC day the $ alert already fired for (persisted, so eviction cannot re-fire it). */
+  alertedDay?: number;
 }
 
 export class AppQuotaDO extends DurableObject {
@@ -46,7 +48,13 @@ export class AppQuotaDO extends DurableObject {
       dirty = true;
     }
     const verdict = checkAppQuota({ tier: input.tier, day, ...this.state });
-    if (dirty && (verdict.over !== this.wasOver || now - this.lastPersistAt >= APP_QUOTA_PERSIST_INTERVAL_MS)) {
+    let alerted = false;
+    if ((verdict.costUsd ?? 0) >= APP_USAGE_ALERT_USD_PER_DAY && this.state.alertedDay !== day) {
+      this.state.alertedDay = day;
+      verdict.alertNew = true;
+      alerted = true;
+    }
+    if ((dirty || alerted) && (alerted || verdict.over !== this.wasOver || now - this.lastPersistAt >= APP_QUOTA_PERSIST_INTERVAL_MS)) {
       this.wasOver = verdict.over;
       this.lastPersistAt = now;
       await this.ctx.storage.put(APP_QUOTA_STATE_KEY, this.state);

@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
-import { DynamicAIVirtualBinding } from '../../dispatcher/src/dynamic/service-proxies';
+import {
+  DynamicAIVirtualBinding,
+  DynamicAnalysisAppService,
+} from '../../dispatcher/src/dynamic/service-proxies';
 import {
   DYNAMIC_SERVICE_BROKER_TIMEOUT_MS,
   DynamicServiceBroker,
@@ -287,6 +290,37 @@ describe('DynamicServiceBroker.invoke bounds and telemetry', () => {
     expect(failure).toBeInstanceOf(Error);
     expect(failure).toMatchObject({ name: 'TypeError', message: 'nope', code: 'X' });
     expect(invoke.mock.calls[0]?.[4]).toEqual({ errorsAsValues: true });
+  });
+
+  it('DynamicAnalysisAppService forwards appId and allowedR2Buckets props to MAIN_APP_BROKER', async () => {
+    const invoke = vi.fn(async () => ({ ok: true, stdout: 'ok\n', stderr: '' }));
+    const receiver = {
+      env: { MAIN_APP_BROKER: { invoke } },
+      ctx: {
+        props: {
+          orgId,
+          workspaceId,
+          appId: 'analytics--acme',
+          allowedR2Buckets: ['freight-data'],
+        },
+        waitUntil: (task: Promise<unknown>) => { void task; },
+      },
+      serviceName: 'AnalysisAppService',
+      callBroker: Reflect.get(DynamicAnalysisAppService.prototype, 'callBroker'),
+    } as unknown as DynamicAnalysisAppService;
+    await DynamicAnalysisAppService.prototype.runCode.call(receiver, { code: 'print("ok")' });
+    expect(invoke).toHaveBeenCalledWith(
+      'AnalysisAppService',
+      {
+        orgId,
+        workspaceId,
+        appId: 'analytics--acme',
+        allowedR2Buckets: ['freight-data'],
+      },
+      'runCode',
+      [{ code: 'print("ok")' }],
+      { errorsAsValues: true },
+    );
   });
 
   it('rejects services and methods before invoking any implementation', async () => {

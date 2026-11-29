@@ -9,6 +9,7 @@
 
 import type { OrgDO } from "./auth.js";
 import type { DynamicWorkerRegistryFields } from "./dynamic-worker-registry.js";
+import { sanitizeAllowedR2Buckets } from "./r2-virtual-bucket.js";
 import type { WorkspaceDO } from "./workspace.js";
 import type { WorkspaceFilesystemDO } from "./workspace-filesystem-do.js";
 
@@ -260,6 +261,20 @@ export function mapVirtualizedBindings(
   options?: { connectionsBindingEnabled?: boolean },
 ): WorkerBinding[] {
   const allowConnectionsBinding = options?.connectionsBindingEnabled !== false;
+  // Derive the app's explicitly bound R2 buckets once from the trusted deploy
+  // manifest so AnalysisAppService / WarehouseService can mount ONLY those
+  // buckets (and nothing else) in an app-isolated AnalysisContainer.
+  const allowedR2Buckets = sanitizeAllowedR2Buckets(
+    bindings
+      .filter((binding) => binding.type === "r2_bucket")
+      .map((binding) => binding.bucket_name ?? binding.name),
+  );
+  const analysisAppProps = (): Record<string, unknown> => ({
+    workspaceId,
+    orgId,
+    ...(appId ? { appId } : {}),
+    allowedR2Buckets,
+  });
   const mapped = bindings.flatMap((binding): WorkerBinding[] => {
     if (binding.type === "kv_namespace") {
       return [{
@@ -319,7 +334,7 @@ export function mapVirtualizedBindings(
         name: binding.name,
         service: workerServiceName,
         entrypoint: "WarehouseService",
-        props: { workspaceId, orgId },
+        props: analysisAppProps(),
       }];
     }
 
@@ -334,7 +349,7 @@ export function mapVirtualizedBindings(
         name: binding.name,
         service: workerServiceName,
         entrypoint: "AnalysisAppService",
-        props: { workspaceId, orgId },
+        props: analysisAppProps(),
       }];
     }
 

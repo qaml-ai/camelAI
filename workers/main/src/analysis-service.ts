@@ -24,6 +24,7 @@ import {
   type SandboxExecDeadlineOptions,
 } from "./sandbox-exec-deadline.js";
 import { ANALYSIS_START_POLICY, containerStartWorstCaseMs } from "./container-start.js";
+import { sanitizeAllowedR2Buckets } from "./r2-virtual-bucket.js";
 import { ProjectFilesystemClient, type WorkspaceFileStoreLike } from "./workspace-filesystem-do.js";
 
 /**
@@ -871,6 +872,10 @@ export interface AnalysisEnv extends ObservabilityEnv, ConnectionsBindingEnv {
 export interface AnalysisServiceProps {
   workspaceId: string;
   orgId: string;
+  /** Trusted deployed-app identity (from binding factory / dispatcher). */
+  appId?: string;
+  /** Explicitly bound R2 bucket names this app is allowed to read under `/r2/<bucket>`. */
+  allowedR2Buckets?: readonly string[];
 }
 
 type AnalysisScope = "agent" | "app";
@@ -939,12 +944,13 @@ class InProcessAnalysisService {
   /**
    * App-scoped runCode — the ONLY compute deployed apps get (via
    * AnalysisAppService / the legacy WarehouseService shim). Runs in a SEPARATE
-   * warm container from the agent's (`app-<workspaceId>`): mounts and egress
-   * are container-level state, so sharing the agent's container would give app
-   * code the uploads/outputs mounts and connections.internal. The app container
-   * gets the read-only export-prefix mount (`/warehouse/<ws>`) plus the
-   * workspace's read-only virtual R2 mount (`/r2/<bucket>/<key>`), and no
-   * egress at all; no CAMELAI_CONNECTIONS_RPC_URL is injected either.
+   * warm container per app (`app-<workspaceId>:<appId>:app`, or legacy
+   * `app-<workspaceId>` without `/r2`): mounts and egress are container-level
+   * state, so neither agent nor sibling apps share a container or mounts. The
+   * app container gets the read-only export-prefix mount (`/warehouse/<ws>`)
+   * plus ONLY this app's explicitly bound virtual R2 buckets
+   * (`/r2/<bucket>/<key>`, read-only), and no egress at all; no
+   * CAMELAI_CONNECTIONS_RPC_URL is injected either.
    */
   async runCodeForApps(request: { code: string; params?: Record<string, unknown> }): Promise<AnalysisRunCodeResult> {
     // Deployed apps reach this through the broker with no tool boundary around
@@ -1049,9 +1055,20 @@ class InProcessAnalysisService {
   }
 
   private access(scope: AnalysisScope): AnalysisAccess {
-    const { orgId, workspaceId } = this.scope.props;
+    const { orgId, workspaceId, appId, allowedR2Buckets } = this.scope.props;
     if (!workspaceId) throw new Error("Analysis service requires workspace scope");
-    if (scope === "app") return { mode: "app", workspaceId };
+    if (scope === "app") {
+      const trimmedAppId = typeof appId === "string" && appId.trim().length > 0 ? appId.trim() : undefined;
+      // Only mount explicitly authorized R2 buckets when scoped to a concrete
+      // app identity; legacy unscoped callers get export-only access (zero `/r2`).
+      const sanitizedBuckets = trimmedAppId ? sanitizeAllowedR2Buckets(allowedR2Buckets) : [];
+      return {
+        mode: "app",
+        workspaceId,
+        ...(trimmedAppId ? { appId: trimmedAppId } : {}),
+        ...(sanitizedBuckets.length > 0 ? { allowedR2Buckets: sanitizedBuckets } : {}),
+      };
+    }
     if (!orgId) throw new Error("Analysis service requires org scope");
     return { mode: "agent", orgId, workspaceId };
   }

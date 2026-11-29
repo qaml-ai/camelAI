@@ -748,7 +748,12 @@ describe("virtual binding props hydration & zero-drift broker routing", () => {
       const kv = okRes.bindings.find((b) => b.name === "CACHE_KV");
       expect(kv?.props).toEqual({ workspaceId: "ws-real", appId: "app--acme", namespaceId: "kv-custom-ns" });
       const analysis = okRes.bindings.find((b) => b.name === "ANALYSIS");
-      expect(analysis?.props).toEqual({ orgId: "org-real", workspaceId: "ws-real" });
+      expect(analysis?.props).toEqual({
+        orgId: "org-real",
+        workspaceId: "ws-real",
+        appId: "app--acme",
+        allowedR2Buckets: ["custom-uploads-bucket"],
+      });
     }
 
     // Without artifact cache, R2VirtualBucket / KVVirtualNamespace MUST fail closed rather than guessing prefix!
@@ -826,9 +831,67 @@ describe("virtual binding props hydration & zero-drift broker routing", () => {
 
     expect(capturedCode?.env?.AI).toEqual({ kind: "broker-ai", props: { orgId: "org-1", workspaceId: "ws-1" } });
     expect(capturedCode?.env?.CONNECTIONS).toEqual({ kind: "broker-conn", props: { orgId: "org-1", workspaceId: "ws-1" } });
-    expect(capturedCode?.env?.ANALYSIS).toEqual({ kind: "broker-analysis", props: { orgId: "org-1", workspaceId: "ws-1" } });
+    expect(capturedCode?.env?.ANALYSIS).toEqual({
+      kind: "broker-analysis",
+      props: { orgId: "org-1", workspaceId: "ws-1", appId: "app--acme", allowedR2Buckets: ["uploads"] },
+    });
     expect(capturedCode?.env?.FILES).toEqual({ kind: "local-r2", props: { workspaceId: "ws-1", bucketName: "uploads" } });
     expect(capturedCode?.env?.KV).toEqual({ kind: "local-kv", props: { workspaceId: "ws-1", appId: "app--acme", namespaceId: "cache" } });
+  });
+
+  it("gives DynamicAnalysisAppService an empty allowedR2Buckets list when the app declares no R2 buckets", () => {
+    const brokerAnalysis = vi.fn(({ props }) => ({ kind: "broker-analysis", props }));
+    let capturedCode: { env?: Record<string, unknown> } | undefined;
+    const loader = {
+      get: vi.fn((_id: string, getCode: () => { env?: Record<string, unknown> }) => {
+        capturedCode = getCode();
+        return { getEntrypoint: () => ({ fetch: vi.fn() }) };
+      }),
+    };
+
+    const record: DynamicWorkerBundleRecord = {
+      schemaVersion: 2,
+      appId: "no-r2--acme",
+      scriptName: "no-r2",
+      dispatchScriptName: "no-r2--acme",
+      orgId: "org-1",
+      orgSlug: "acme",
+      workspaceId: "ws-1",
+      bundleSha: "fedcba0987654321",
+      createdAt: "2026-11-26T00:00:00Z",
+      compatibilityDate: "2026-07-13",
+      compatibilityFlags: ["nodejs_compat"],
+      mainModule: "index.js",
+      modules: { "index.js": { name: "index.js", type: "js", content: "export default {};" } },
+      bindings: [
+        {
+          type: "service",
+          name: "ANALYSIS",
+          entrypoint: "AnalysisAppService",
+          // Even if stale/forged props claimed another bucket, dispatcher derives authoritatively from record.bindings.
+          props: { orgId: "org-1", workspaceId: "ws-1", allowedR2Buckets: ["other-app-bucket"] },
+        },
+      ],
+      doBindings: {},
+      doClasses: [],
+      hasAssets: false,
+      hasCodemodeLoader: false,
+    };
+
+    loadDynamicUserWorker({
+      loader: loader as unknown as WorkerLoader,
+      record,
+      exports: { DynamicAnalysisAppService: brokerAnalysis },
+      managedOverlay: [],
+      envHash: "0",
+      quotaTier: "enterprise",
+      preferBroker: true,
+    });
+
+    expect(capturedCode?.env?.ANALYSIS).toEqual({
+      kind: "broker-analysis",
+      props: { orgId: "org-1", workspaceId: "ws-1", appId: "no-r2--acme", allowedR2Buckets: [] },
+    });
   });
 });
 

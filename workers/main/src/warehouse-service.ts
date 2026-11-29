@@ -132,6 +132,8 @@ export function withWarehouseParams(code: string, params?: Record<string, unknow
 export interface WarehouseServiceProps {
   workspaceId: string;
   orgId: string;
+  appId?: string;
+  allowedR2Buckets?: readonly string[];
 }
 
 /** Shares the app-scoped analysis implementation without a same-worker RPC hop. */

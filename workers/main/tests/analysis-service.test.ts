@@ -611,10 +611,15 @@ function fakeStub(answer: () => Promise<AnalysisCommandResult>) {
 function serviceWith(
   answer: () => Promise<AnalysisCommandResult>,
   scope: "agent" | "app" = "agent",
+  extraProps: { appId?: string; allowedR2Buckets?: readonly string[] } = {},
 ) {
   const events: Array<{ blobs: unknown[]; doubles: unknown[] }> = [];
   const stub = fakeStub(answer);
   const opened: string[] = [];
+  const expectedName =
+    scope === "app"
+      ? analysisContainerName({ mode: "app", workspaceId: "ws-1", appId: extraProps.appId })
+      : "ws-1";
   const env: AnalysisEnv = {
     OBSERVABILITY_EVENTS: {
       writeDataPoint: (point: { blobs: unknown[]; doubles: unknown[] }) => events.push(point),
@@ -622,12 +627,16 @@ function serviceWith(
     ANALYSIS_SANDBOX: {
       getByName(name: string) {
         opened.push(name);
-        expect(name).toBe(scope === "app" ? "app-ws-1" : "ws-1");
+        expect(name).toBe(expectedName);
         return stub;
       },
     } as unknown as NonNullable<AnalysisEnv["ANALYSIS_SANDBOX"]>,
   };
-  const serviceScope = { env, props: { orgId: "org-1", workspaceId: "ws-1" }, waitUntil: () => {} };
+  const serviceScope = {
+    env,
+    props: { orgId: "org-1", workspaceId: "ws-1", ...extraProps },
+    waitUntil: () => {},
+  };
   const service = createAnalysisService(serviceScope);
   return { service, serviceScope, stub, events, opened };
 }
@@ -694,9 +703,11 @@ describe("AnalysisService container access", () => {
     expect(second.stub.calls).toHaveLength(1);
   });
 
-  it("names the containers after the workspace (agent) and app-<workspace> (app)", () => {
+  it("names the containers after the workspace (agent), per-app (scoped app), and app-<workspace> (legacy app)", () => {
     expect(analysisContainerName({ mode: "agent", orgId: "o", workspaceId: "ws-1" })).toBe("ws-1");
     expect(analysisContainerName({ mode: "app", workspaceId: "ws-1" })).toBe("app-ws-1");
+    expect(analysisContainerName({ mode: "app", workspaceId: "ws-1", appId: "demo--acme" }))
+      .toBe("app-ws-1:demo--acme:app");
   });
 
   it("still flushes writable mounts when the run throws", async () => {
@@ -724,6 +735,30 @@ describe.each([
     if (name === "WarehouseService") {
       expect(result).toHaveProperty("result.logs.stdout", ["42\n"]);
     }
+  });
+
+  it("scopes container per appId and forwards only sanitized allowedR2Buckets (ignoring traversal and unscoped buckets)", async () => {
+    const scoped = serviceWith(async () => exited(0, "ok\n"), "app", {
+      appId: "billing--acme",
+      allowedR2Buckets: ["invoices", "../other-app", "a/b", "analytics", "invoices"],
+    });
+    const service = createService(scoped.serviceScope);
+    await service.runCode({ code: "print('ok')" });
+    expect(scoped.opened).toEqual(["app-ws-1:billing--acme:app"]);
+    expect(scoped.stub.prepared).toEqual([{
+      mode: "app",
+      workspaceId: "ws-1",
+      appId: "billing--acme",
+      allowedR2Buckets: ["analytics", "invoices"],
+    }]);
+
+    // Unscoped legacy props (missing appId) must never mount any R2 buckets even if allowedR2Buckets is present.
+    const unscoped = serviceWith(async () => exited(0, "ok\n"), "app", {
+      allowedR2Buckets: ["invoices"],
+    });
+    await createService(unscoped.serviceScope).runCode({ code: "print('ok')" });
+    expect(unscoped.opened).toEqual(["app-ws-1"]);
+    expect(unscoped.stub.prepared).toEqual([{ mode: "app", workspaceId: "ws-1" }]);
   });
 
   it("fails the connection-catalog kill switch before accessing any bindings", async () => {

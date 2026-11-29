@@ -188,15 +188,21 @@ describe('DynamicServiceBroker production in-process dispatch', () => {
         flushMounts,
       }));
       const fixture = brokerFixture({ ...connection.env, ANALYSIS_SANDBOX: { getByName } });
-      const result = await fixture.invoke(serviceName, props, 'runCode', [{
+      const appProps = { ...props, appId: 'reports--acme', allowedR2Buckets: ['uploads'] };
+      const result = await fixture.invoke(serviceName, appProps, 'runCode', [{
         code: "print(params['n'])", params: { n: 42 },
       }]);
       expect(result).toMatchObject({ ok: true, stdout: '42\n', stderr: '' });
       if (serviceName === 'WarehouseService') {
         expect(result).toHaveProperty('result.logs.stdout', ['42\n']);
       }
-      expect(getByName).toHaveBeenCalledWith('app-workspace-one');
-      expect(prepared).toEqual([{ mode: 'app', workspaceId: props.workspaceId }]);
+      expect(getByName).toHaveBeenCalledWith('app-workspace-one:reports--acme:app');
+      expect(prepared).toEqual([{
+        mode: 'app',
+        workspaceId: props.workspaceId,
+        appId: 'reports--acme',
+        allowedR2Buckets: ['uploads'],
+      }]);
       expect(commands).toHaveLength(1);
       expect(commands[0]!.options.env?.CAMELAI_CONNECTIONS_RPC_URL).toBeUndefined();
       expect(String(written[0]!.content)).toContain("print(params['n'])");

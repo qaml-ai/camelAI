@@ -5,8 +5,10 @@ import {
   ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE,
   ANALYSIS_IMAGE,
   ANALYSIS_OUTPUT_CAP_BYTES,
+  OPTIONAL_MOUNT_RETRY_COOLDOWN_MS,
   AnalysisConnectionsGateway,
   AnalysisContainer,
+  analysisContainerName,
   analysisEgressAllows,
   type AnalysisAccess,
 } from "../src/analysis-container";
@@ -36,7 +38,15 @@ vi.mock("cloudflare:workers", async (importOriginal) => {
 
 const IMAGE = "registry.cloudflare.com/acct/analysis@sha256:current";
 const AGENT: AnalysisAccess = { mode: "agent", orgId: "org-1", workspaceId: "ws-1" };
-const APP: AnalysisAccess = { mode: "app", workspaceId: "ws-1" };
+const APP_LEGACY: AnalysisAccess = { mode: "app", workspaceId: "ws-1" };
+const APP_NO_R2: AnalysisAccess = { mode: "app", workspaceId: "ws-1", appId: "app-a--acme" };
+const APP_WITH_R2: AnalysisAccess = {
+  mode: "app",
+  workspaceId: "ws-1",
+  appId: "app-a--acme",
+  allowedR2Buckets: ["freight-data"],
+};
+const APP_WITH_R2_NAME = analysisContainerName(APP_WITH_R2);
 const encoder = new TextEncoder();
 
 interface FakeRun {
@@ -129,9 +139,13 @@ function fakeContainer(options: { running?: boolean; runningImage?: string; hand
   return { container, steps, execCalls };
 }
 
-function fakeMounts(steps: Step[], failing: (mount: BucketMount) => boolean = () => false) {
+function fakeMounts(
+  steps: Step[],
+  failing: (mount: BucketMount) => boolean = () => false,
+  kind: "live" | "sync" = "live",
+) {
   const mounts: SandboxBucketMounts & { mounted: BucketMount[]; flushed: BucketMount[] } = {
-    kind: "live",
+    kind,
     mounted: [],
     flushed: [],
     async mount(mount) {
@@ -168,10 +182,12 @@ function build(options: {
   stored?: Record<string, unknown>;
   handler?: ExecHandler;
   failingMount?: (mount: BucketMount) => boolean;
+  mountKind?: "live" | "sync";
+  now?: () => number;
   env?: Record<string, unknown>;
 } = {}) {
   const { container, steps, execCalls } = fakeContainer(options);
-  const mounts = fakeMounts(steps, options.failingMount);
+  const mounts = fakeMounts(steps, options.failingMount, options.mountKind);
   const files = fakeFiles();
   const storage = new Map<string, unknown>(Object.entries(options.stored ?? {}));
   let alarmAt: number | null = null;
@@ -208,7 +224,7 @@ function build(options: {
     },
     ...options.env,
   } as unknown as Env;
-  const sandbox = new AnalysisContainer(ctx as unknown as DurableObjectState, env, { files, mounts });
+  const sandbox = new AnalysisContainer(ctx as unknown as DurableObjectState, env, { files, mounts, now: options.now });
   return { sandbox, container, steps, execCalls, mounts, files, storage, events, ctx };
 }
 
@@ -237,73 +253,244 @@ describe("AnalysisContainer setup", () => {
     expect(storage.get("analysis-container-setup")).toEqual({
       access: AGENT,
       mounts: ["/warehouse/ws-1", "/uploads", "/outputs"],
-      plannedMounts: ["/warehouse/ws-1", "/uploads", "/outputs"],
     });
   });
 
-  it("gives the app container the export mount and read-only /r2 app bucket mount, with no connections and no PyPI", async () => {
-    const { sandbox, steps, storage } = build({ name: "app-ws-1" });
+  it("mounts ONLY explicitly allowed per-app R2 buckets under /r2/<bucket>, with no connections and no PyPI", async () => {
+    const multiBucket: AnalysisAccess = {
+      mode: "app",
+      workspaceId: "ws-1",
+      appId: "app-a--acme",
+      allowedR2Buckets: ["zeta-data", "alpha-uploads", "zeta-data"],
+    };
+    const { sandbox, steps, storage } = build({ name: analysisContainerName(multiBucket) });
 
-    await sandbox.prepare(APP);
+    await sandbox.prepare(multiBucket);
 
     expect(steps).toEqual([
       "start internet=false",
       "mount /warehouse/ws-1 read-only warehouse/ws-1",
-      "mount /r2 read-only user-data/ws-1",
+      "mount /r2/alpha-uploads read-only user-data/ws-1/alpha-uploads",
+      "mount /r2/zeta-data read-only user-data/ws-1/zeta-data",
       'http * {"allowPypi":false}',
       'https * {"allowPypi":false}',
       "trust",
     ]);
     expect(storage.get("analysis-container-setup")).toEqual({
-      access: APP,
-      mounts: ["/warehouse/ws-1", "/r2"],
-      plannedMounts: ["/warehouse/ws-1", "/r2"],
+      access: {
+        mode: "app",
+        workspaceId: "ws-1",
+        appId: "app-a--acme",
+        allowedR2Buckets: ["alpha-uploads", "zeta-data"],
+      },
+      mounts: ["/warehouse/ws-1", "/r2/alpha-uploads", "/r2/zeta-data"],
     });
   });
 
-  it("carries on without /r2 when the optional app R2 mount fails and does not recycle on retry", async () => {
+  it("mounts zero /r2 buckets when an app declares no R2 buckets (no ambient workspace R2 access)", async () => {
+    const { sandbox, steps, storage } = build({ name: analysisContainerName(APP_NO_R2) });
+
+    await sandbox.prepare(APP_NO_R2);
+
+    expect(steps).toEqual([
+      "start internet=false",
+      "mount /warehouse/ws-1 read-only warehouse/ws-1",
+      'http * {"allowPypi":false}',
+      'https * {"allowPypi":false}',
+      "trust",
+    ]);
+    expect(storage.get("analysis-container-setup")).toEqual({
+      access: APP_NO_R2,
+      mounts: ["/warehouse/ws-1"],
+    });
+  });
+
+  it("gives distinct per-app container names and handles appIds ending in -g<N>", async () => {
+    const appA = analysisContainerName({ mode: "app", workspaceId: "ws-1", appId: "app-a--acme" });
+    const appB = analysisContainerName({ mode: "app", workspaceId: "ws-1", appId: "app-b--acme" });
+    expect(appA).not.toBe(appB);
+    expect(appA).not.toBe("app-ws-1");
+
+    // Org slug or appId ending in -g1 must not collide with placement generation suffix parsing.
+    const g1App: AnalysisAccess = {
+      mode: "app",
+      workspaceId: "ws-1",
+      appId: "demo--team-g1",
+      allowedR2Buckets: ["uploads"],
+    };
+    const { sandbox, steps } = build({ name: analysisContainerName(g1App) });
+    await sandbox.prepare(g1App);
+    expect(steps).toContain("mount /r2/uploads read-only user-data/ws-1/uploads");
+  });
+
+  it("rejects traversal/invalid R2 bucket names and rejects non-empty allowedR2Buckets without appId", async () => {
+    const badBuckets = ["../other", "a/b", "", ".", "..", "bucket\\x", "bad space"];
+    for (const bucket of badBuckets) {
+      const access: AnalysisAccess = {
+        mode: "app",
+        workspaceId: "ws-1",
+        appId: "app-a--acme",
+        allowedR2Buckets: [bucket],
+      };
+      const { sandbox, container } = build({ name: analysisContainerName(access) });
+      await expect(sandbox.prepare(access)).rejects.toThrow(/Invalid app R2 bucket name/);
+      expect(container.start).not.toHaveBeenCalled();
+    }
+
+    const unscopedWithBucket: AnalysisAccess = {
+      mode: "app",
+      workspaceId: "ws-1",
+      allowedR2Buckets: ["secret-bucket"],
+    };
+    const { sandbox, container } = build({ name: "app-ws-1" });
+    await expect(sandbox.prepare(unscopedWithBucket)).rejects.toThrow(/requires appId/);
+    expect(container.start).not.toHaveBeenCalled();
+  });
+
+  it("recycles an app container immediately when allowedR2Buckets changes or when a legacy workspace /r2 mount is present", async () => {
+    // 1. Revoking a bucket destroys the old container and mounts only the remaining bucket.
+    const revoked = build({
+      name: APP_WITH_R2_NAME,
+      running: true,
+      stored: {
+        "analysis-container-setup": {
+          access: { mode: "app", workspaceId: "ws-1", appId: "app-a--acme", allowedR2Buckets: ["freight-data", "secret"] },
+          mounts: ["/warehouse/ws-1", "/r2/freight-data", "/r2/secret"],
+        },
+      },
+    });
+    await revoked.sandbox.prepare(APP_WITH_R2);
+    expect(revoked.container.destroy).toHaveBeenCalledTimes(1);
+    expect(revoked.container.start).toHaveBeenCalledTimes(1);
+    expect(revoked.steps).toContain("mount /r2/freight-data read-only user-data/ws-1/freight-data");
+    expect(revoked.steps.some((step) => step.includes("/r2/secret"))).toBe(false);
+
+    // 2. Legacy app-<ws> container with overly broad `/r2` mount is replaced with export-only.
+    const legacyBroad = build({
+      name: "app-ws-1",
+      running: true,
+      stored: {
+        "analysis-container-setup": {
+          access: APP_LEGACY,
+          mounts: ["/warehouse/ws-1", "/r2"],
+        },
+      },
+    });
+    await legacyBroad.sandbox.prepare(APP_LEGACY);
+    expect(legacyBroad.container.destroy).toHaveBeenCalledTimes(1);
+    expect(legacyBroad.container.start).toHaveBeenCalledTimes(1);
+    expect(legacyBroad.steps.some((step) => step.includes("/r2"))).toBe(false);
+  });
+
+  it("keeps serving during cooldown after transient optional /r2 failure, then recovers after cooldown elapses (live mounts)", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const { sandbox, container, storage, events } = build({
-        name: "app-ws-1",
-        failingMount: (mount) => mount.mountPath === "/r2",
+      let now = 1_000_000;
+      let r2Outage = true;
+      const { sandbox, container, storage, events, steps } = build({
+        name: APP_WITH_R2_NAME,
+        now: () => now,
+        failingMount: (mount) => r2Outage && mount.mountPath === "/r2/freight-data",
       });
 
-      await sandbox.prepare(APP);
+      // Initial start: /r2/freight-data fails transiently, /warehouse/ws-1 succeeds.
+      await sandbox.prepare(APP_WITH_R2);
       expect(storage.get("analysis-container-setup")).toEqual({
-        access: APP,
+        access: APP_WITH_R2,
         mounts: ["/warehouse/ws-1"],
-        plannedMounts: ["/warehouse/ws-1", "/r2"],
+        failedOptionalMounts: ["/r2/freight-data"],
+        failedOptionalMountsAt: 1_000_000,
       });
       expect(events).toContain("analysis_mount_failed:");
 
-      // Subsequent prepare on the same running container must reuse it instead of looping.
-      await sandbox.prepare(APP);
+      // Continued traffic during the 60s cooldown must NOT restart-loop.
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS - 1;
+      await sandbox.prepare(APP_WITH_R2);
       expect(container.start).toHaveBeenCalledTimes(1);
       expect(container.destroy).not.toHaveBeenCalled();
+
+      // Still failing right after cooldown: ONE controlled restart, then cooldown resets (no loop).
+      now += 1;
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.destroy).toHaveBeenCalledTimes(1);
+      expect(container.start).toHaveBeenCalledTimes(2);
+      expect(events).toContain("analysis_container_restart:optional_mount_retry");
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1"],
+        failedOptionalMounts: ["/r2/freight-data"],
+        failedOptionalMountsAt: 1_000_000 + OPTIONAL_MOUNT_RETRY_COOLDOWN_MS,
+      });
+
+      // Traffic within the second cooldown window reuses the container.
+      now += 5_000;
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.start).toHaveBeenCalledTimes(2);
+
+      // Outage clears and cooldown elapses: concurrent callers share ONE restart and /r2 recovers.
+      r2Outage = false;
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS;
+      await Promise.all([sandbox.prepare(APP_WITH_R2), sandbox.prepare(APP_WITH_R2)]);
+      expect(container.destroy).toHaveBeenCalledTimes(2);
+      expect(container.start).toHaveBeenCalledTimes(3);
+      expect(steps).toContain("mount /r2/freight-data read-only user-data/ws-1/freight-data");
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1", "/r2/freight-data"],
+      });
     } finally {
       error.mockRestore();
     }
   });
 
-  it("recycles a legacy running app container once to pick up the /r2 mount", async () => {
-    const { sandbox, container, steps } = build({
-      name: "app-ws-1",
-      running: true,
-      stored: { "analysis-container-setup": { access: APP, mounts: ["/warehouse/ws-1"] } },
-    });
+  it("retries failed optional /r2 mounts in-place after cooldown on sync mounts without restarting", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let now = 2_000_000;
+      let r2Outage = true;
+      const { sandbox, container, storage, steps } = build({
+        name: APP_WITH_R2_NAME,
+        mountKind: "sync",
+        now: () => now,
+        failingMount: (mount) => r2Outage && mount.mountPath === "/r2/freight-data",
+      });
 
-    await sandbox.prepare(APP);
+      await sandbox.prepare(APP_WITH_R2);
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1"],
+        failedOptionalMounts: ["/r2/freight-data"],
+        failedOptionalMountsAt: 2_000_000,
+      });
 
-    expect(container.destroy).toHaveBeenCalledTimes(1);
-    expect(container.start).toHaveBeenCalledTimes(1);
-    expect(steps).toContain("mount /r2 read-only user-data/ws-1");
+      // Within cooldown: does not retry yet.
+      now += 10_000;
+      r2Outage = false;
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.start).toHaveBeenCalledTimes(1);
+      expect(container.destroy).not.toHaveBeenCalled();
+      expect((storage.get("analysis-container-setup") as { failedOptionalMounts?: string[] }).failedOptionalMounts)
+        .toEqual(["/r2/freight-data"]);
+
+      // After cooldown: recovers in-place with ZERO container restart!
+      now += OPTIONAL_MOUNT_RETRY_COOLDOWN_MS;
+      await sandbox.prepare(APP_WITH_R2);
+      expect(container.start).toHaveBeenCalledTimes(1);
+      expect(container.destroy).not.toHaveBeenCalled();
+      expect(steps).toContain("mount /r2/freight-data read-only user-data/ws-1/freight-data");
+      expect(storage.get("analysis-container-setup")).toEqual({
+        access: APP_WITH_R2,
+        mounts: ["/warehouse/ws-1", "/r2/freight-data"],
+      });
+    } finally {
+      error.mockRestore();
+    }
   });
 
-  it("omits the /r2 mount on app containers when R2_BUCKET is not configured", async () => {
-    const { sandbox, steps } = build({ name: "app-ws-1", env: { R2_BUCKET: undefined } });
+  it("omits /r2 mounts on app containers when R2_BUCKET is not configured", async () => {
+    const { sandbox, steps } = build({ name: APP_WITH_R2_NAME, env: { R2_BUCKET: undefined } });
 
-    await sandbox.prepare(APP);
+    await sandbox.prepare(APP_WITH_R2);
 
     expect(steps).toEqual([
       "start internet=false",
@@ -316,10 +503,13 @@ describe("AnalysisContainer setup", () => {
 
   it("refuses access that does not match the container's name", async () => {
     const agentNamed = build({ name: "ws-1" });
-    await expect(agentNamed.sandbox.prepare(APP)).rejects.toThrow(/cannot serve app access/);
+    await expect(agentNamed.sandbox.prepare(APP_WITH_R2)).rejects.toThrow(/cannot serve app access/);
+    const otherApp = build({ name: analysisContainerName({ mode: "app", workspaceId: "ws-1", appId: "app-b--acme" }) });
+    await expect(otherApp.sandbox.prepare(APP_WITH_R2)).rejects.toThrow(/cannot serve app access/);
     const otherWorkspace = build({ name: "ws-2" });
     await expect(otherWorkspace.sandbox.prepare(AGENT)).rejects.toThrow(/cannot serve agent access/);
     expect(agentNamed.container.start).not.toHaveBeenCalled();
+    expect(otherApp.container.start).not.toHaveBeenCalled();
     expect(otherWorkspace.container.start).not.toHaveBeenCalled();
   });
 

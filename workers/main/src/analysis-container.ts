@@ -29,7 +29,7 @@ import {
   type RotationResult,
   type SandboxPlacementRegistry,
 } from "./sandbox-placement.js";
-import { appR2WorkspacePrefix } from "./r2-virtual-bucket.js";
+import { appR2BucketPrefix, isValidAppR2BucketName } from "./r2-virtual-bucket.js";
 import type { Env } from "./types.js";
 import { warehouseWorkspacePrefix } from "./warehouse-export.js";
 
@@ -121,23 +121,48 @@ export const ANALYSIS_OUTPUT_CAP_BYTES = 8 * 1024 * 1024;
 const SETUP_KEY = "analysis-container-setup";
 
 /**
+ * Cooldown before retrying optional mounts (such as per-app `/r2/<bucket>` or
+ * `/outputs`) that failed transiently on start. Keeps export-only traffic
+ * healthy without restart loops while allowing automatic recovery once the
+ * transient outage clears.
+ */
+export const OPTIONAL_MOUNT_RETRY_COOLDOWN_MS = 60_000;
+
+/**
  * Whose data a container serves. The agent container (named `<workspaceId>`)
- * gets uploads, outputs and the export prefix, connections and PyPI; the app
- * container (`app-<workspaceId>`), which runs deployed-app code, gets the
- * export prefix (`/warehouse/<ws>`) and the workspace's virtual R2 buckets
+ * gets uploads, outputs and the export prefix, connections and PyPI; each app
+ * container (`app-<workspaceId>:<appId>:app`, or legacy `app-<workspaceId>`
+ * without R2 mounts), which runs deployed-app code, gets the export prefix
+ * (`/warehouse/<ws>`) and ONLY that app's explicitly bound virtual R2 buckets
  * (`/r2/<bucket>/<key>`, read-only) with no egress at all.
  */
 export type AnalysisAccess =
   | { readonly mode: "agent"; readonly orgId: string; readonly workspaceId: string }
-  | { readonly mode: "app"; readonly workspaceId: string };
+  | {
+      readonly mode: "app";
+      readonly workspaceId: string;
+      /** Trusted deployed-app identity; required whenever `allowedR2Buckets` is non-empty. */
+      readonly appId?: string;
+      /** Explicitly bound R2 bucket names this app is authorized to read under `/r2/<bucket>`. */
+      readonly allowedR2Buckets?: readonly string[];
+    };
 
 /**
  * The Durable Object name that serves `access` (at placement generation 0;
  * generation N appends `-g<N>`, sandbox-placement.ts); the class refuses any
  * other pairing.
+ *
+ * Scoped app containers use `app-<enc(ws)>:<enc(appId)>:app` so two apps in
+ * the same workspace never share a container or filesystem, workspace/app IDs
+ * with `-` or `:` cannot collide, and an appId ending in `-g<N>` cannot be
+ * misparsed as a placement generation suffix.
  */
 export function analysisContainerName(access: AnalysisAccess): string {
-  return access.mode === "app" ? `app-${access.workspaceId}` : access.workspaceId;
+  if (access.mode === "agent") return access.workspaceId;
+  if (access.appId) {
+    return `app-${encodeURIComponent(access.workspaceId)}:${encodeURIComponent(access.appId)}:app`;
+  }
+  return `app-${access.workspaceId}`;
 }
 
 /** The container that serves `access`, at its current placement generation. */
@@ -204,8 +229,10 @@ interface StoredSetup {
   access: AnalysisAccess;
   /** Mount paths set up with the container (a failed optional mount is absent). */
   mounts: string[];
-  /** Mount paths planned when this container was set up (distinguishes intentional optional skip from pre-upgrade containers). */
-  plannedMounts?: string[];
+  /** Optional mount paths that failed on start/retry and are eligible for cooldown recovery. */
+  failedOptionalMounts?: string[];
+  /** Epoch ms when `failedOptionalMounts` last failed. */
+  failedOptionalMountsAt?: number;
 }
 
 interface MountPlan {
@@ -217,6 +244,7 @@ interface MountPlan {
 export interface AnalysisContainerDeps {
   files?: Pick<Files, "mkdir" | "writeFile" | "readFile" | "rename" | "remove" | "stat">;
   mounts?: SandboxBucketMounts;
+  now?: () => number;
 }
 
 /**
@@ -253,6 +281,7 @@ export interface AnalysisContainerDeps {
 export class AnalysisContainer extends DurableObject<Env> implements SandboxPlacementRegistry {
   private readonly files: AnalysisContainerDeps["files"] | null;
   private readonly placement: SandboxPlacement;
+  private readonly now: () => number;
   private mountsImpl: SandboxBucketMounts | null;
   private setup: Promise<void> | null = null;
   /** A start (with its retry) is in flight: callers join it. */
@@ -264,6 +293,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
 
   constructor(ctx: DurableObjectState, env: Env, deps: AnalysisContainerDeps = {}) {
     super(ctx, env);
+    this.now = deps.now ?? Date.now;
     const container = ctx.container;
     this.idle = new ContainerIdleReaper({
       storage: ctx.storage,
@@ -457,6 +487,21 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     if (!access.workspaceId || (access.mode === "agent" && !access.orgId)) {
       throw new Error("Analysis access requires a workspace (and, for the agent, an org)");
     }
+    if (access.mode === "app") {
+      if (access.appId !== undefined && access.appId.trim().length === 0) {
+        throw new Error("Analysis app access appId must not be empty");
+      }
+      if (access.allowedR2Buckets !== undefined) {
+        for (const bucket of access.allowedR2Buckets) {
+          if (typeof bucket !== "string" || !isValidAppR2BucketName(bucket)) {
+            throw new Error(`Invalid app R2 bucket name: ${String(bucket)}`);
+          }
+        }
+        if (access.allowedR2Buckets.length > 0 && !access.appId) {
+          throw new Error("Analysis app access requires appId whenever allowedR2Buckets is non-empty");
+        }
+      }
+    }
     if (name !== undefined && parseSandboxGenerationName(name).base !== analysisContainerName(access)) {
       throw new Error(`Analysis container ${name} cannot serve ${access.mode} access for workspace ${access.workspaceId}`);
     }
@@ -504,10 +549,13 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
    * when the container is momentarily stopped between attempts.
    */
   private async ensureStarted(access: AnalysisAccess): Promise<boolean> {
-    if (this.setup !== null && (this.starting || this.container.running)) {
-      await this.setup;
-      if (this.current && sameAccess(this.current.access, access)) return false;
-      await this.destroy();
+    while (this.setup !== null && (this.starting || this.container.running)) {
+      const inFlight = this.setup;
+      await inFlight;
+      // Another caller already replaced the setup while we awaited: join it.
+      if (this.setup !== inFlight) continue;
+      if (this.current && this.canReuseStoredSetup(this.current, access)) return false;
+      break;
     }
     let started = false;
     this.starting = true;
@@ -551,16 +599,27 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     if (container.running) {
       // A deploy never replaces a running container: the first call on a new DO
       // instance moves it to the current image. A container this instance
-      // cannot vouch for (setup unknown, incomplete, older mount plan, or for
-      // other access) is replaced too, because its intercepts cannot be changed in place.
+      // cannot vouch for (setup unknown, incomplete, changed mount plan,
+      // cooldown-due live optional mount retry, or for other access) is
+      // replaced too, because live intercepts cannot be changed in place.
       const [info, stored] = await Promise.all([container.inspect(), this.readStoredSetup()]);
       const stale = info !== null && info.image !== "" && info.image !== image;
-      const plannedMounts = this.mountPlan(access).map((item) => item.mount.mountPath);
-      if (!stale && stored && sameAccess(stored.access, access) && sameMountPlan(stored, plannedMounts)) {
+      if (!stale && stored && this.canReuseStoredSetup(stored, access)) {
         this.current = stored;
         await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
         return false;
       }
+      if (!stale && stored && sameAccess(stored.access, access) && this.optionalMountRetryDue(stored)) {
+        recordObservabilityEvent(this.env, {
+          event: "analysis_container_restart",
+          severity: "warn",
+          component: "AnalysisContainer",
+          operation: "prepare",
+          status: "optional_mount_retry",
+          workspaceId: access.workspaceId,
+        });
+      }
+      this.current = null;
       await this.ctx.storage.delete(SETUP_KEY);
       await container.destroy();
     }
@@ -585,14 +644,19 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
           });
           await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
           signal.throwIfAborted();
-          const plannedMounts = this.mountPlan(access).map((item) => item.mount.mountPath);
-          const mounts = await this.mountAll(access);
+          const { mounts, failedOptionalMounts } = await this.mountAll(access);
           signal.throwIfAborted();
           await this.registerEgress(access);
           signal.throwIfAborted();
           await this.trustInterceptCa(signal);
           signal.throwIfAborted();
-          const setup: StoredSetup = { access, mounts, plannedMounts };
+          const setup: StoredSetup = {
+            access: normalizeAccess(access),
+            mounts,
+            ...(failedOptionalMounts.length > 0
+              ? { failedOptionalMounts, failedOptionalMountsAt: this.now() }
+              : {}),
+          };
           await this.ctx.storage.put(SETUP_KEY, setup);
           this.current = setup;
         },
@@ -651,19 +715,22 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     }
     if (access.mode === "app" && this.env.R2_BUCKET) {
       // Deployed-app virtual R2 buckets write under `user-data/<ws>/<bucket>/<key>`.
-      // Exposing that workspace prefix read-only at `/r2` lets apps query uploaded
-      // Parquet/CSV/Excel datasets in DuckDB at `/r2/<bucket>/<key>` without copying
-      // millions of rows into DO SQLite. Optional so a missing R2_BUCKET_NAME or
-      // transient mount error does not break export-only warehouse runs.
-      plan.push({
-        mount: {
-          binding: "R2_BUCKET",
-          keyPrefix: appR2WorkspacePrefix(access.workspaceId),
-          mountPath: ANALYSIS_APP_R2_MOUNT_PATH,
-          access: "read-only",
-        },
-        required: false,
-      });
+      // Mount ONLY the buckets explicitly bound to this app, each at
+      // `/r2/<bucket>` (read-only), so an app can never read another app's
+      // buckets. When `allowedR2Buckets` is empty/absent, mount nothing under
+      // `/r2`. Optional so a missing R2_BUCKET_NAME or transient mount error
+      // does not break export-only warehouse runs.
+      for (const bucketName of normalizeAllowedR2Buckets(access.allowedR2Buckets)) {
+        plan.push({
+          mount: {
+            binding: "R2_BUCKET",
+            keyPrefix: appR2BucketPrefix(access.workspaceId, bucketName),
+            mountPath: `${ANALYSIS_APP_R2_MOUNT_PATH}/${bucketName}`,
+            access: "read-only",
+          },
+          required: false,
+        });
+      }
     }
     if (access.mode === "agent" && this.env.R2_BUCKET) {
       const workspacePrefix = getWorkspaceR2Prefix(access.orgId, access.workspaceId);
@@ -691,15 +758,20 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     return plan;
   }
 
-  private async mountAll(access: AnalysisAccess): Promise<string[]> {
+  private async mountAll(access: AnalysisAccess): Promise<{
+    mounts: string[];
+    failedOptionalMounts: string[];
+  }> {
     const mounts = this.mounts();
     const mounted: string[] = [];
+    const failedOptionalMounts: string[] = [];
     for (const { mount, required } of this.mountPlan(access)) {
       try {
         await mounts.mount(mount);
         mounted.push(mount.mountPath);
       } catch (error) {
         if (required) throw error;
+        failedOptionalMounts.push(mount.mountPath);
         console.error(`[AnalysisContainer] ${mount.mountPath} mount failed`, error);
         recordObservabilityEvent(this.env, {
           event: "analysis_mount_failed",
@@ -712,21 +784,103 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
         });
       }
     }
-    return mounted;
+    return { mounts: mounted, failedOptionalMounts };
   }
 
   /**
    * Re-checks the mounts of a running container: a live mount is reused, or
    * repaired, and a repair after the catch-all intercept fails (the caller then
-   * replaces the container); a sync mount copies what changed in R2.
+   * replaces the container); a sync mount copies what changed in R2 and retries
+   * any previously failed optional mounts once their cooldown elapses.
    */
   private async refreshMounts(): Promise<void> {
     const setup = this.current;
     if (!setup) return;
     const mounts = this.mounts();
-    for (const { mount } of this.mountPlan(setup.access)) {
+    const plan = this.mountPlan(setup.access);
+    for (const { mount } of plan) {
       if (setup.mounts.includes(mount.mountPath)) await mounts.mount(mount);
     }
+    if (mounts.kind !== "sync" || !this.optionalMountRetryDue(setup)) return;
+
+    const failedSet = new Set(setup.failedOptionalMounts ?? []);
+    const nextMounts = [...setup.mounts];
+    const stillFailed: string[] = [];
+    for (const { mount, required } of plan) {
+      if (required || !failedSet.has(mount.mountPath)) continue;
+      try {
+        await mounts.mount(mount);
+        if (!nextMounts.includes(mount.mountPath)) nextMounts.push(mount.mountPath);
+      } catch (error) {
+        stillFailed.push(mount.mountPath);
+        console.error(`[AnalysisContainer] ${mount.mountPath} mount retry failed`, error);
+        recordObservabilityEvent(this.env, {
+          event: "analysis_mount_failed",
+          severity: "error",
+          component: "AnalysisContainer",
+          operation: "mount_retry",
+          path: mount.mountPath,
+          ...errorToObservabilityFields(error),
+          workspaceId: setup.access.workspaceId,
+        });
+      }
+    }
+    const updated: StoredSetup = {
+      access: setup.access,
+      mounts: nextMounts,
+      ...(stillFailed.length > 0
+        ? { failedOptionalMounts: stillFailed, failedOptionalMountsAt: this.now() }
+        : {}),
+    };
+    await this.ctx.storage.put(SETUP_KEY, updated);
+    this.current = updated;
+  }
+
+  private canReuseStoredSetup(stored: StoredSetup, access: AnalysisAccess): boolean {
+    if (!sameAccess(stored.access, access)) return false;
+
+    const plan = this.mountPlan(access);
+    const plannedPaths = new Set(plan.map((item) => item.mount.mountPath));
+    const mountedPaths = new Set(stored.mounts);
+    const failedOptionalPaths = new Set(stored.failedOptionalMounts ?? []);
+
+    // Never reuse a container with mounts outside the current plan (for example
+    // a revoked R2 bucket or a pre-isolation workspace-wide `/r2` mount).
+    for (const mounted of mountedPaths) {
+      if (!plannedPaths.has(mounted)) return false;
+    }
+
+    // Every required mount must actually be mounted.
+    for (const item of plan) {
+      if (item.required && !mountedPaths.has(item.mount.mountPath)) return false;
+    }
+
+    // Every planned per-bucket `/r2/<bucket>` mount must either be mounted or
+    // tracked in `failedOptionalMounts`; otherwise recycle once to pick it up.
+    for (const item of plan) {
+      const path = item.mount.mountPath;
+      if (!item.required && path.startsWith(`${ANALYSIS_APP_R2_MOUNT_PATH}/`)) {
+        if (!mountedPaths.has(path) && !failedOptionalPaths.has(path)) return false;
+      }
+    }
+
+    // Live S3 mounts register per-host intercepts before the catch-all egress
+    // intercept, so retrying a failed optional mount after cooldown requires a
+    // fresh container start. Sync mounts retry in-place during refreshMounts().
+    if (this.optionalMountRetryDue(stored) && this.mounts().kind === "live") {
+      return false;
+    }
+
+    return true;
+  }
+
+  private optionalMountRetryDue(stored: StoredSetup): boolean {
+    const failed = stored.failedOptionalMounts;
+    if (!failed || failed.length === 0) return false;
+    const plannedPaths = new Set(this.mountPlan(stored.access).map((item) => item.mount.mountPath));
+    if (!failed.some((path) => plannedPaths.has(path))) return false;
+    const failedAt = stored.failedOptionalMountsAt ?? 0;
+    return this.now() - failedAt >= OPTIONAL_MOUNT_RETRY_COOLDOWN_MS;
   }
 
   private async registerEgress(access: AnalysisAccess): Promise<void> {
@@ -788,26 +942,48 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     return (await this.ctx.storage.get<StoredSetup>(SETUP_KEY)) ?? null;
   }
 
-  /** The workspace this container serves (`<ws>` or `app-<ws>`, plus `-g<N>`), for telemetry. */
+  /** The workspace this container serves (`<ws>`, `app-<ws>`, or `app-<ws>:<appId>:app`, plus `-g<N>`), for telemetry. */
   private get workspaceId(): string | null {
+    if (this.current) return this.current.access.workspaceId;
     const name = this.ctx.id.name;
-    return name ? parseSandboxGenerationName(name).base.replace(/^app-/, "") : null;
+    if (!name) return null;
+    const base = parseSandboxGenerationName(name).base;
+    if (!base.startsWith("app-")) return base;
+    const rest = base.slice("app-".length);
+    const sep = rest.indexOf(":");
+    if (sep === -1) return rest;
+    try {
+      return decodeURIComponent(rest.slice(0, sep));
+    } catch {
+      return rest.slice(0, sep);
+    }
   }
+}
+
+function normalizeAllowedR2Buckets(buckets: readonly string[] | undefined): string[] {
+  if (!buckets || buckets.length === 0) return [];
+  return Array.from(new Set(buckets)).sort();
+}
+
+function normalizeAccess(access: AnalysisAccess): AnalysisAccess {
+  if (access.mode === "agent") return access;
+  const buckets = normalizeAllowedR2Buckets(access.allowedR2Buckets);
+  return {
+    mode: "app",
+    workspaceId: access.workspaceId,
+    ...(access.appId ? { appId: access.appId } : {}),
+    ...(buckets.length > 0 ? { allowedR2Buckets: buckets } : {}),
+  };
 }
 
 function sameAccess(a: AnalysisAccess, b: AnalysisAccess): boolean {
   if (a.mode !== b.mode || a.workspaceId !== b.workspaceId) return false;
-  return a.mode === "app" || (b.mode === "agent" && a.orgId === b.orgId);
-}
-
-function sameMountPlan(stored: StoredSetup, planned: readonly string[]): boolean {
-  if (stored.plannedMounts) {
-    return stored.plannedMounts.length === planned.length &&
-      stored.plannedMounts.every((path, index) => path === planned[index]);
-  }
-  // Legacy setups persisted before `plannedMounts`: still valid unless the newly
-  // introduced app `/r2` mount is planned and not mounted yet.
-  return !planned.includes(ANALYSIS_APP_R2_MOUNT_PATH) || stored.mounts.includes(ANALYSIS_APP_R2_MOUNT_PATH);
+  if (a.mode === "agent") return b.mode === "agent" && a.orgId === b.orgId;
+  if (b.mode !== "app") return false;
+  if ((a.appId ?? "") !== (b.appId ?? "")) return false;
+  const bucketsA = normalizeAllowedR2Buckets(a.allowedR2Buckets);
+  const bucketsB = normalizeAllowedR2Buckets(b.allowedR2Buckets);
+  return bucketsA.length === bucketsB.length && bucketsA.every((bucket, index) => bucket === bucketsB[index]);
 }
 
 /** Decodes a stream, keeping at most its last `cap` bytes. */

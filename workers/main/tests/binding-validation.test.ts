@@ -418,7 +418,7 @@ describe('Worker Binding Validation', () => {
       ]);
     });
 
-    it('rewrites a WAREHOUSE service binding to the WarehouseService entrypoint with tenant props', () => {
+    it('rewrites a WAREHOUSE service binding to the WarehouseService entrypoint with app-scoped tenant props', () => {
       const bindings: WorkerBinding[] = [
         { type: 'service', name: 'WAREHOUSE', service: 'placeholder' },
       ];
@@ -433,7 +433,7 @@ describe('Worker Binding Validation', () => {
           name: 'WAREHOUSE',
           service: 'chiridion-app',
           entrypoint: 'WarehouseService',
-          props: { workspaceId: 'ws_123', orgId: 'org_456' },
+          props: { workspaceId: 'ws_123', orgId: 'org_456', appId: 'demo--acme', allowedR2Buckets: [] },
         },
         {
           type: 'service',
@@ -450,6 +450,30 @@ describe('Worker Binding Validation', () => {
           props: { workspaceId: 'ws_123', orgId: 'org_456', userId: 'user_789' },
         },
       ]);
+    });
+
+    it('rewrites ANALYSIS with appId and ONLY the app-bound valid R2 buckets', () => {
+      const bindings: WorkerBinding[] = [
+        { type: 'r2_bucket', name: 'FILES', bucket_name: 'freight-data' },
+        { type: 'r2_bucket', name: 'EXPORTS', bucket_name: 'alpha-exports' },
+        { type: 'r2_bucket', name: 'BAD', bucket_name: '../escape' },
+        { type: 'service', name: 'ANALYSIS', service: 'analysis' },
+      ];
+
+      const transformed = mapVirtualizedBindings(bindings, 'ws_123', 'org_456', 'user_789', 'chiridion-app', 'freight--acme');
+      const analysis = transformed.find((binding) => binding.name === 'ANALYSIS');
+      expect(analysis).toEqual({
+        type: 'service',
+        name: 'ANALYSIS',
+        service: 'chiridion-app',
+        entrypoint: 'AnalysisAppService',
+        props: {
+          workspaceId: 'ws_123',
+          orgId: 'org_456',
+          appId: 'freight--acme',
+          allowedR2Buckets: ['alpha-exports', 'freight-data'],
+        },
+      });
     });
 
     it('rewrites starter local DATA_PROXY, CONNECTIONS, and CAMELAI shim bindings to internal services', () => {

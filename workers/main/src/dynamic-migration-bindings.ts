@@ -19,11 +19,18 @@
  *    `namespaceId` props so user R2/KV data can NEVER silently point at the wrong prefix.
  */
 
+import { sanitizeAllowedR2Buckets } from './r2-virtual-bucket.js';
+
 const ORG_WORKSPACE_ENTRYPOINTS = new Set([
   'AIVirtualBinding',
   'CamelAiService',
   'ConnectionsService',
   'DataProxyService',
+  'AnalysisAppService',
+  'WarehouseService',
+]);
+
+const APP_ANALYSIS_ENTRYPOINTS = new Set([
   'AnalysisAppService',
   'WarehouseService',
 ]);
@@ -187,9 +194,46 @@ export function hydrateMigratedBindings(
     };
   }
 
+  // Scope AnalysisAppService / WarehouseService bindings to this app and ONLY
+  // its verified R2 bucket bindings so migrated apps get per-app / per-bucket
+  // `/r2` isolation even if older cached props lacked `appId` or `allowedR2Buckets`.
+  const allowedR2Buckets = sanitizeAllowedR2Buckets(
+    hydrated.flatMap((binding) => {
+      if (binding.type === 'r2_bucket') {
+        return [nonEmptyString(binding.bucket_name) ?? nonEmptyString(binding.name)];
+      }
+      if (
+        binding.type === 'service' &&
+        binding.entrypoint === 'R2VirtualBucket' &&
+        hasPropsRecord(binding)
+      ) {
+        return [binding.props.bucketName];
+      }
+      return [];
+    }),
+  );
+  const scopedBindings = hydrated.map((binding) => {
+    if (
+      binding.type === 'service' &&
+      typeof binding.entrypoint === 'string' &&
+      APP_ANALYSIS_ENTRYPOINTS.has(binding.entrypoint) &&
+      hasPropsRecord(binding)
+    ) {
+      return {
+        ...binding,
+        props: {
+          ...binding.props,
+          ...(dispatchScriptName ? { appId: dispatchScriptName } : {}),
+          allowedR2Buckets,
+        },
+      };
+    }
+    return binding;
+  });
+
   return {
     ok: true,
-    bindings: hydrated,
+    bindings: scopedBindings,
     source: artifactCacheBindings && artifactCacheBindings.length > 0
       ? 'artifact_cache'
       : 'd1_reconstructed',

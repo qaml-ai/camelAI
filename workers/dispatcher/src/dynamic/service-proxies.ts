@@ -29,6 +29,8 @@ export interface TenantServiceProps {
   orgId: string;
   workspaceId: string;
   userId?: string;
+  appId?: string;
+  allowedR2Buckets?: readonly string[];
 }
 
 abstract class BrokeredServiceProxy extends WorkerEntrypoint<
@@ -47,6 +49,12 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
       orgId: this.ctx.props.orgId,
       workspaceId: this.ctx.props.workspaceId,
       ...(this.ctx.props.userId ? { userId: this.ctx.props.userId } : {}),
+      ...(typeof this.ctx.props.appId === 'string' && this.ctx.props.appId
+        ? { appId: this.ctx.props.appId }
+        : {}),
+      ...(Array.isArray(this.ctx.props.allowedR2Buckets)
+        ? { allowedR2Buckets: this.ctx.props.allowedR2Buckets }
+        : {}),
     };
     const call = this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args, {
       errorsAsValues: true,

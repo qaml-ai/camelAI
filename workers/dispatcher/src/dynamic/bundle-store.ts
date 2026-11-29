@@ -13,6 +13,7 @@ import {
   type DynamicWorkerModule,
 } from '../../../main/src/dynamic-worker-registry';
 import { recordErrorEvent, type ObservabilityEnv } from '../../../main/src/observability';
+import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import {
@@ -581,12 +582,34 @@ function resolveServiceFactory(
   return typeof direct === 'function' ? direct : undefined;
 }
 
+const APP_ANALYSIS_ENTRYPOINTS = new Set(['AnalysisAppService', 'WarehouseService']);
+
+function extractAllowedR2Buckets(bindings: ReadonlyArray<Record<string, unknown>>): string[] {
+  const candidates: unknown[] = [];
+  for (const binding of bindings) {
+    if (binding.type === 'r2_bucket') {
+      candidates.push(typeof binding.bucket_name === 'string' ? binding.bucket_name : binding.name);
+    } else if (
+      binding.type === 'service' &&
+      binding.entrypoint === 'R2VirtualBucket' &&
+      binding.props &&
+      typeof binding.props === 'object' &&
+      !Array.isArray(binding.props)
+    ) {
+      candidates.push((binding.props as Record<string, unknown>).bucketName);
+    }
+  }
+  return sanitizeAllowedR2Buckets(candidates);
+}
+
 function buildVirtualBindingsEnv(
   record: DynamicWorkerBundleRecord,
   exports: DynamicRuntimeExports,
   preferBroker: boolean,
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
+  const allowedR2Buckets = extractAllowedR2Buckets(record.bindings);
+  const appId = record.appId || record.dispatchScriptName;
   for (const binding of record.bindings) {
     if (typeof binding.name !== 'string') continue;
 
@@ -598,7 +621,14 @@ function buildVirtualBindingsEnv(
       const entrypoint = typeof binding.entrypoint === 'string' ? binding.entrypoint : '';
       const factory = resolveServiceFactory(entrypoint, exports, preferBroker);
       if (factory) {
-        result[binding.name] = factory({ props });
+        const effectiveProps = APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)
+          ? {
+              ...props,
+              ...(appId ? { appId } : {}),
+              allowedR2Buckets,
+            }
+          : props;
+        result[binding.name] = factory({ props: effectiveProps });
       }
       continue;
     }

@@ -82,7 +82,7 @@ Use multipart upload for large objects and stream bodies (`file.stream()`, `obje
 
 For multi-million-row analytics, large connected-warehouse queries, or large user-uploaded CSV/Excel/Parquet datasets, use the virtual `ANALYSIS` binding (Python + DuckDB + Polars + Pandas + PyArrow + OpenPyXL in an isolated container) instead of copying millions of raw rows into Durable Object SQLite.
 
-Declare `ANALYSIS` under `services` in `wrangler.jsonc` (the platform rewrites it to the workspace-scoped `AnalysisAppService` binding at deploy time):
+Declare `ANALYSIS` under `services` in `wrangler.jsonc` (the platform rewrites it to an app-isolated `AnalysisAppService` binding at deploy time):
 
 ```jsonc
 {
@@ -114,5 +114,5 @@ const data = JSON.parse(res.stdout ?? "[]");
 
 Two mount roots are available **read-only** inside `ANALYSIS.runCode` (no outbound network egress):
 
-1. **Connected database/warehouse exports (`/<r2_key>`):** SQL databases (Postgres, MySQL, Neon, PlanetScale), ClickHouse, and BigQuery connections expose `connections[alias].export({ query })`, which streams the full result to R2 without row caps and returns `{ r2_key, rows, columns }`. Check `await context.cloudflare.env.ANALYSIS.listConnections()` for `exportable` and `exportFormat` (`parquet` → `read_parquet`, BigQuery `ndjson` → `read_json_auto`), then read `'/' + params["r2_key"]` in DuckDB.
-2. **App virtual R2 buckets (`/r2/<bucket_name>/<key>`):** Any object written to a declared `r2_buckets` binding (with `bucket_name: "my-bucket"`) is readable in `ANALYSIS.runCode` at `/r2/my-bucket/<key>`. For large user-uploaded files, store the uploaded CSV, Excel, or Parquet files in R2, query them with DuckDB via `ANALYSIS`, and keep only metadata and small pre-aggregated rollups in Durable Object SQLite.
+1. **Connected database/warehouse exports (`/<r2_key>`):** SQL databases (Postgres, MySQL, Neon, PlanetScale), ClickHouse, and BigQuery connections expose `connections[alias].export({ query })`, which streams the full result to R2 without row caps and returns `{ ok, r2_key }` (BigQuery exports additionally return `rows` and `columns`, which lets you handle empty `rows === 0` NDJSON exports without calling `read_json_auto`). Check `await context.cloudflare.env.ANALYSIS.listConnections()` for `exportable` and `exportFormat` (`parquet` → `read_parquet`, BigQuery `ndjson` → `read_json_auto`), then read `'/' + params["r2_key"]` in DuckDB.
+2. **App virtual R2 buckets (`/r2/<bucket_name>/<key>`):** Only the `r2_buckets` explicitly declared by this app in `wrangler.jsonc` are mounted into its isolated `ANALYSIS` container (each at `/r2/<bucket_name>`); apps that do not bind any R2 bucket have no `/r2` mount. Any object written to a bucket bound to the app (with `bucket_name: "my-bucket"`) is readable in `ANALYSIS.runCode` at `/r2/my-bucket/<key>`. For large user-uploaded files, store the uploaded CSV, Excel, or Parquet files in R2, query them with DuckDB via `ANALYSIS`, and keep only metadata and small pre-aggregated rollups in Durable Object SQLite.

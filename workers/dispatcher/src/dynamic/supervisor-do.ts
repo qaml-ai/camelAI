@@ -1834,10 +1834,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     );
     diag?.phase('shim.fetch.after', { operation: path, status: resp.status });
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(
-        `WfP export shim ${path} failed (HTTP ${resp.status}, script=${dispatchScriptName}): ${body.slice(0, 256)}`,
-      );
+      // Error bodies may be a tenant response (and arbitrarily large). The
+      // status and endpoint are sufficient for retry classification; release
+      // the body without materializing it or waiting for a remote producer.
+      void resp.body?.cancel().catch(() => {});
+      throw new Error(`WfP export shim ${path} failed (HTTP ${resp.status})`);
     }
     diag?.phase('shim.json.before', { operation: path });
     const result = (await resp.json()) as T;
@@ -2351,7 +2352,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       if (
         !Array.isArray(finalized.sqliteSequence) ||
         freeze.sqliteSequence.some((entry) => targetSequences.get(entry.name) !== entry.seq) ||
-        autoIncrementTables.some((name) => !sourceSequences.has(name) || !targetSequences.has(name))
+        // SQLite creates a sequence row only after an AUTOINCREMENT table has
+        // received an insert. Both sides absent is valid for a never-used table.
+        autoIncrementTables.some((name) => sourceSequences.get(name) !== targetSequences.get(name))
       ) {
         throw new Error(`Migration sqlite_sequence mismatch for ${identity.supervisorKey}`);
       }
@@ -2379,7 +2382,17 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           '/__migrate/verify-counts',
           {}, 'GET', undefined, diag,
         );
-      } catch {
+      } catch (error) {
+        // The legacy verifier scans whole tables and materializes all KV values.
+        // Use it only for shims without verify-counts, never after a transient
+        // failure that should resume this bounded import on its next attempt.
+        let unsupported = false;
+        try {
+          const message = Object.getOwnPropertyDescriptor(error, 'message')?.value;
+          unsupported = typeof message === 'string' &&
+            /^WfP export shim \/__migrate\/verify-counts failed \(HTTP (?:404|405)(?:,|\))/.test(message);
+        } catch { /* An unreadable thrown value cannot prove the endpoint is unsupported. */ }
+        if (!unsupported) throw error;
         verifyCounts = await this.fetchWfpShim<VerifyResponsePayload>(
           identity.dispatchScriptName,
           identity.className,

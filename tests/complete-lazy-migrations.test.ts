@@ -156,6 +156,14 @@ describe('completion verification', () => {
     legacy.state!.status = 'native';
     expect(() => verifyCompletion(legacy, true)).toThrow('not durably complete');
   });
+  it('allows an untouched AUTOINCREMENT table with no sequence on either side and rejects target-only rows', () => {
+    const status = completedStatus();
+    status.verification!.source.sqliteSequence = [];
+    status.verification!.target.sqliteSequence = [];
+    expect(verifyCompletion(status, false)).toBe('verified');
+    status.verification!.target.sqliteSequence = [{ name: 'counter', seq: 1 }];
+    expect(() => verifyCompletion(status, false)).toThrow('sqlite_sequence');
+  });
 });
 
 describe('postImport', () => {
@@ -190,6 +198,60 @@ describe('postImport', () => {
     const failed = vi.fn(async () => Response.json({ ok: false, error: 'secret-marker' }, { status: 500 }));
     const result = await postImport(context(failed as typeof fetch), shard);
     expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ errorCode: 'IMPORT_UNKNOWN', retryable: true, phase: 'import', httpStatus: 500 });
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('preserves canonical failure metadata while replacing an untrusted upstream message', async () => {
+    const fetcher = vi.fn(async () => Response.json({
+      ok: false, error: 'secret-marker', errorCode: 'IMPORT_SHIM_NOT_READY',
+      retryable: false, phase: 'freeze', retryAfterSeconds: 7,
+    }, { status: 503 }));
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'IMPORT_SHIM_NOT_READY', retryable: true,
+      phase: 'freeze', httpStatus: 503, retryAfterSeconds: 7,
+    });
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+  it('classifies legacy conflict messages without retaining raw response data', async () => {
+    const fetcher = vi.fn(async () => Response.json({
+      ok: false, error: 'Cannot replace an active hex destination with existing named state',
+      supervisorKey: 'secret-marker',
+    }, { status: 500 }));
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: false, errorCode: 'LEGACY_ACTIVE_STATE_CONFLICT', httpStatus: 500 });
+    expect(result.error).not.toBe('Cannot replace an active hex destination with existing named state');
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('cancels oversized bodies without reading the remainder or waiting for producer cancellation', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      controller.enqueue(new TextEncoder().encode('secret-marker'.padEnd(8 * 1024 + 1, 'x')));
+    });
+    const response = new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }), { status: 500 });
+    const text = vi.spyOn(response, 'text');
+    const result = await postImport(context(vi.fn(async () => response) as typeof fetch), shard);
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'IMPORT_RESPONSE_TOO_LARGE', phase: 'response', httpStatus: 500,
+    });
+    expect(pull).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(text).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it.each([
+    { body: '<html>secret-marker</html>', code: 'IMPORT_MALFORMED_RESPONSE' },
+    { body: `"${'é'.repeat(5000)}"`, code: 'IMPORT_RESPONSE_TOO_LARGE' },
+  ])('safely reports malformed or byte-oversized import replies ($code)', async ({ body, code }) => {
+    const result = await postImport(context(vi.fn(async () => new Response(body, { status: 500 })) as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: false, errorCode: code, phase: 'response', httpStatus: 500 });
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('reports transport failures with a safe resumable error', async () => {
+    const fetcher = vi.fn(async () => { throw new Error('secret-marker'); });
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: false, errorCode: 'IMPORT_NETWORK_ERROR', retryable: true, phase: 'transport' });
     expect(JSON.stringify(result)).not.toContain('secret-marker');
   });
   it('does not import again when an already-migrated legacy shard lacks a receipt', async () => {
@@ -289,8 +351,33 @@ describe('planning and execution', () => {
     });
     await executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1);
     expect(plan.result?.flipped).toBe(false);
-    expect(plan.instances[0]!.outcome).toEqual({ ok: false, error: 'Migration result belongs to a different WfP hex ID' });
+    expect(plan.instances[0]!.outcome).toMatchObject({ ok: false, errorCode: 'IMPORT_ROUTING_GUARD', phase: 'verify' });
     expect(writes.some((url) => url.includes('/storage/kv/'))).toBe(false);
+  });
+  it('retains safe per-instance import errors in the app report and console event without flipping', async () => {
+    const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+      if (url.pathname.endsWith('/import')) return Response.json({
+        ok: false, error: 'secret-marker', errorCode: 'IMPORT_SHIM_NOT_READY',
+        phase: 'freeze', retryAfterSeconds: 5,
+      }, { status: 503 });
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    });
+    const ctx = context(fetcher as typeof fetch);
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result?.flipped).toBe(false);
+    expect(plan.instances[0]!.outcome).toMatchObject({
+      ok: false, errorCode: 'IMPORT_SHIM_NOT_READY', retryable: true,
+      phase: 'freeze', httpStatus: 503, retryAfterSeconds: 5,
+    });
+    expect(ctx.log).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'import', errorCode: 'IMPORT_SHIM_NOT_READY', phase: 'freeze', httpStatus: 503,
+    }));
+    expect(JSON.stringify(plan)).not.toContain('secret-marker');
+    expect(JSON.stringify(vi.mocked(ctx.log).mock.calls)).not.toContain('secret-marker');
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT' && String(init.body).includes('"runtime_mode":"dynamic"'))).toBe(false);
   });
   it('rejects a changed source identity in the final status before writing the registry', async () => {
     const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);

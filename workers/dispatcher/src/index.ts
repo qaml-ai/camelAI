@@ -76,7 +76,8 @@ import {
 } from './dynamic/migration-protocol';
 import { dynamicSecretsR2Key, encryptSecretsPayload } from './dynamic/secret-crypto';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
-import { createRouterDiagnostic } from './dynamic/router-diagnostics';
+import { createRouterDiagnostic, diagnosticId } from './dynamic/router-diagnostics';
+import { normalizeImportError } from './dynamic/import-errors';
 import { disposeRpcResource, forwardRpcResult } from '../../main/src/rpc-result';
 import {
   LEGACY_CONFLICT_PATH, legacyConflictSigningScope, parseLegacyConflictRequest,
@@ -1218,50 +1219,79 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
     }
 
     if (url.pathname === '/__chiridion_migrate/import' && request.method === 'POST') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const valid = secret
-        ? await verifyMigrationSignature(
-            secret,
-            url.pathname,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.TENANT_DO_SUPERVISOR) {
-        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
-      }
-      const body = (await request.json()) as {
-        dispatchScriptName: string;
-        className: string;
-        objectId: string;
-        force?: boolean;
-        resume?: boolean;
-        budgetMs?: number;
-        orgId?: string;
-        holdAlarmUntilCutover?: boolean;
-        pendingByHex?: boolean;
+      const startedAt = Date.now();
+      let diagnostic: ReturnType<typeof createRouterDiagnostic>;
+      let stub: DurableObjectStub<TenantObjectSupervisorDO> | undefined;
+      let identity: { dispatchScriptName: string; className: string; objectId: string } | undefined;
+      const failure = (error: unknown, status = 500) => {
+        const result = normalizeImportError(error, { httpStatus: status });
+        diagnostic?.error('supervisor_call.error', error);
+        // Emit a safe record even when authentication/JSON parsing fails before
+        // a supervisor exists. No source body, tenant text, or arbitrary code.
+        try {
+          console.error('tenant_import_failure', {
+            component: 'dispatcher.import', phase: result.phase,
+            errorCode: result.errorCode, retryable: result.retryable,
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            ...(identity ? {
+              appHash: diagnosticId(identity.dispatchScriptName),
+              classHash: diagnosticId(identity.className),
+              objectHash: diagnosticId(identity.objectId),
+            } : {}),
+          });
+        } catch { /* Diagnostics cannot change the import result. */ }
+        return Response.json(result, {
+          status: status === 500 && result.retryable ? 503 : status,
+          ...(result.retryAfterSeconds ? { headers: { 'Retry-After': String(result.retryAfterSeconds) } } : {}),
+        });
       };
-      if (!body.dispatchScriptName || !body.className || !body.objectId) {
-        return Response.json({ ok: false, error: 'Missing migration identity fields' }, { status: 400 });
-      }
-      const supervisorKey = `${body.dispatchScriptName}:${body.className}:${body.objectId}`;
-      const diagnostic = createRouterDiagnostic(body, 'dispatcher.import');
-      diagnostic?.phase('start', {
-        force: body.force === true,
-        resume: body.resume === true,
-        pendingByHex: body.pendingByHex === true,
-      });
-      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
       try {
+        const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
+        const valid = secret
+          ? await verifyMigrationSignature(
+              secret,
+              url.pathname,
+              request.headers.get(MIGRATION_SIG_HEADER),
+              request.headers.get(MIGRATION_TS_HEADER),
+            )
+          : false;
+        if (!valid) return failure({ errorCode: 'IMPORT_ACCESS_DENIED' }, 403);
+        if (!env.TENANT_DO_SUPERVISOR) {
+          return failure({ errorCode: 'IMPORT_CONFIGURATION_ERROR' });
+        }
+        let body: {
+          dispatchScriptName: string;
+          className: string;
+          objectId: string;
+          force?: boolean;
+          resume?: boolean;
+          budgetMs?: number;
+          orgId?: string;
+          holdAlarmUntilCutover?: boolean;
+          pendingByHex?: boolean;
+        };
+        try {
+          body = await request.json();
+        } catch {
+          return failure({ errorCode: 'IMPORT_INVALID_REQUEST' }, 400);
+        }
+        if (!body || typeof body.dispatchScriptName !== 'string' || !body.dispatchScriptName ||
+            typeof body.className !== 'string' || !body.className ||
+            typeof body.objectId !== 'string' || !body.objectId) {
+          return failure({ errorCode: 'IMPORT_INVALID_REQUEST' }, 400);
+        }
+        identity = body;
+        const supervisorKey = `${body.dispatchScriptName}:${body.className}:${body.objectId}`;
+        diagnostic = createRouterDiagnostic(body, 'dispatcher.import');
+        diagnostic?.phase('start', {
+          force: body.force === true,
+          resume: body.resume === true,
+          pendingByHex: body.pendingByHex === true,
+        });
+        stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
         diagnostic?.phase('supervisor_call.start');
-        const result = await stub.migrateFromWfpShim(
-          {
-            supervisorKey,
-            dispatchScriptName: body.dispatchScriptName,
-            className: body.className,
-            objectId: body.objectId,
-          },
+        const result = await forwardRpcResult(ctx, stub.migrateFromWfpShim(
+          { supervisorKey, dispatchScriptName: identity.dispatchScriptName, className: identity.className, objectId: identity.objectId },
           {
             force: body.force,
             resume: body.resume,
@@ -1271,19 +1301,13 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
             pendingByHex: body.pendingByHex === true,
             ...(diagnostic ? { diagnostic: diagnostic.context } : {}),
           },
-        );
+        ));
         diagnostic?.phase('supervisor_call.ok', { status: result.status });
         return Response.json({ ok: true, supervisorKey, ...result });
       } catch (error) {
-        diagnostic?.error('supervisor_call.error', error);
-        return Response.json(
-          {
-            ok: false,
-            supervisorKey,
-            error: error instanceof Error ? error.message : String(error),
-          },
-          { status: 500 },
-        );
+        return failure(error);
+      } finally {
+        disposeRpcResource(stub);
       }
     }
 

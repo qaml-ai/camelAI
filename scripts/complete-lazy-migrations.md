@@ -8,7 +8,7 @@ The hex supervisor durably chooses one destination. A background import chooses
 its own hex facet; a first named request can choose its existing name facet.
 Later names attach through a persistent forwarding record, with no row copying.
 The hex coordinator permits only one name and fences tenant admission. Existing
-named or hex state stays authoritative; conflicts fail closed. Finished imports
+named or hex state stays authoritative; ambiguous historical copies retain the current owner for serving and are flagged for review. Finished imports
 ignore `resume`, and destinations that admitted tenant work refuse reimport.
 Apps without the routing marker or an existing durable route retain the original
 bounded lazy-import path, including support for older shims. After the routing
@@ -60,15 +60,63 @@ after flipping to `dynamic`. Cold names still resolve through that shim, even
 after future app redeploys. Cleanup requires a separate plan which eliminates
 that dependency for all future name lookups; this tool performs no cleanup.
 
-Local incident regressions, run one file at a time:
+## Import failures and safe retries
+
+Every failed import reports `errorCode`, a fixed safe `error` message, `phase`,
+`retryable`, and (when retryable) `retryAfterSeconds`. The script records these
+plus `httpStatus` on the instance and in its JSONL import event. It reads at most
+8 KiB of a reply and never records the raw body. Retryable failures return HTTP
+503 and `Retry-After`; a rerun uses the existing checkpoint and never forces an
+already served destination to reimport. Unknown HTTP 5xx failures are retryable
+but retain `IMPORT_UNKNOWN`, rather than being mislabeled as a shim failure.
+
+The dispatcher emits `tenant_import_failure` and the existing
+`tenant_router_diagnostic` spans for all imports, with hashed identities,
+component, phase, code and elapsed time. Hard isolate termination (for example
+`exceededMemory`) cannot execute a catch block or return a structured envelope;
+its last phase markers and the client's HTTP/transport failure remain evidence.
+
+These were the paths through the import route's old generic HTTP 500 catch:
+
+| Failure path | Code family / retry | Instance-specific explanation |
+| --- | --- | --- |
+| Missing supervisor/loader/dispatch/HMAC binding | `IMPORT_CONFIGURATION_ERROR`, no | Usually affects an environment, not selected instances. |
+| Identity mismatch, stale ownership, cycle, conflicting state, destination already served | `IMPORT_ROUTING_GUARD`, `LEGACY_*`, `IMPORT_DESTINATION_ACTIVE`; no, except control timeout | Depends on each instance's durable metadata. Existing copies are preserved. |
+| Supervisor state/checkpoint/storage or alarm operation | `IMPORT_CHECKPOINT_ERROR`, `IMPORT_STORAGE_ERROR`, or `IMPORT_UNKNOWN` | May differ by instance; known transient storage errors and unknown 5xx can resume. |
+| WfP freeze/export/verification HTTP, transport, unavailable old shim, or malformed reply | `IMPORT_SHIM_*`, `IMPORT_NETWORK_ERROR`, `IMPORT_TIMEOUT`, `IMPORT_MALFORMED_RESPONSE` | Old isolates and instance-specific export failures can explain a mixed app. HTTP 401/403 is nonretryable `IMPORT_ACCESS_DENIED`. |
+| Schema replay or row insertion | `IMPORT_SCHEMA_ERROR`, `IMPORT_SQL_ERROR`; no | Different schemas/rows may fail; the source and checkpoint remain intact. |
+| KV import, finalize, page digest, counts, sequence, integrity check | `IMPORT_STORAGE_ERROR` or `IMPORT_INTEGRITY_ERROR` | Different instance state can fail verification. Integrity failures do not permit cutover. |
+| Conflict hold/cancel before commit | `LEGACY_*` or `IMPORT_CANCELED` | Depends on the target's coordination state; cancellation is retryable. |
+| Runtime reset/OOM or unclassified exception | `IMPORT_RUNTIME_RESET` or `IMPORT_UNKNOWN`, retry | A single oversized row/KV value can still exceed memory despite byte-bounded pages. A hard kill may only produce a platform response. |
+
+Two confirmed source defects are fixed: verification now permits a missing
+`sqlite_sequence` row on both sides for an AUTOINCREMENT table that has never
+received an insert; a one-sided row or different value still fails. Also,
+`/verify-counts` falls back to the legacy, whole-database `/verify` only after
+explicit HTTP 404/405, never after a transient 5xx/network failure. The former
+can explain many small/unused instances failing while populated instances pass;
+the latter could amplify a transient failure into memory pressure. The supplied
+production counts alone do not prove either caused a particular failed import.
+
+A `pendingByHex` import streams directly from the WfP shim into the importer
+facet. It does not read a migration dump or the app bundle from R2, and it
+short-circuits the legacy-routing-marker R2 check. Concurrent `r2_get` failures
+can come from request-time bundle/secret/marker loads and are not proof of a
+missing dump in this background path. Non-hex imports can still read the routing
+marker; known R2 read failures receive `IMPORT_R2_READ_FAILED`.
+
+Run these on a throwaway Sprite from the committed tree, sequentially (never
+copy `.dev.vars` or secrets):
 
 ```bash
-bun run test:run --config vitest.dispatcher-rpc.config.ts
+bun run test:run -- tests/import-errors.test.ts
+bun run test:run -- tests/complete-lazy-migrations.test.ts
+bun run test:run -- tests/router-diagnostics.test.ts
+bun run test:workers -- workers/main/tests/dispatcher-import-diagnostics.test.ts
 bun run test:workers -- workers/main/tests/dispatcher-dynamic-migration.test.ts
-bun run test:run -- tests/hex-routing.test.ts
+bun run test:run --config vitest.dispatcher-rpc.config.ts
 ```
 
-The standalone RPC suite uses real local workerd boundaries with synthetic
-storage and both shim versions. `HEX_ROUTING_BASELINE=1` replays `c42a174d4` and
-reproduces the bare-alias import failures. The local workerd version has not
-reproduced production's hung-invocation cancellation.
+The standalone RPC suite uses real workerd boundaries with synthetic storage
+and both shim versions. It has not reproduced production's former
+hung-invocation cancellation.

@@ -36,6 +36,7 @@ import {
   signMigrationRequest,
 } from '../workers/dispatcher/src/dynamic/migration-protocol';
 import type { MigrationVerification } from '../workers/dispatcher/src/dynamic/supervisor-do';
+import { normalizeImportError, type ImportErrorEnvelope } from '../workers/dispatcher/src/dynamic/import-errors';
 import { refreshLazyShim } from './lib/refresh-lazy-shim';
 
 const ACCOUNT_ID = '85bbd288051330fb51ee1c86031a299b';
@@ -57,6 +58,7 @@ export const ENV_CONFIG = {
 const HEX_ID_RE = /^[0-9a-f]{64}$/i;
 const IMPORT_BUDGET_MS = 20_000;
 const MAX_IMPORT_ROUNDS = 40;
+const MAX_IMPORT_RESPONSE_BYTES = 8 * 1024;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested)
@@ -120,6 +122,11 @@ export interface ImportOutcome {
   status?: string;
   hexId?: string;
   error?: string;
+  errorCode?: ImportErrorEnvelope['errorCode'];
+  retryable?: boolean;
+  phase?: ImportErrorEnvelope['phase'];
+  retryAfterSeconds?: number;
+  httpStatus?: number;
   verification?: 'verified' | 'legacy_terminal';
 }
 
@@ -381,6 +388,8 @@ export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean)
     throw new Error('Duplicate import sqlite_sequence entry');
   }
   for (const table of new Set([...source.autoIncrementTables, ...sourceSequence.keys(), ...targetSequence.keys()])) {
+    // A never-written AUTOINCREMENT table has no sqlite_sequence row yet.
+    if (!sourceSequence.has(table) && !targetSequence.has(table)) continue;
     const seq = sourceSequence.get(table);
     if (!Number.isSafeInteger(seq) || seq! < 0 || seq !== targetSequence.get(table)) {
       throw new Error('Import sqlite_sequence mismatch');
@@ -393,14 +402,63 @@ export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean)
   return 'verified';
 }
 
+function importFailure(value: unknown, phase: ImportErrorEnvelope['phase'], httpStatus?: number): ImportOutcome {
+  return {
+    ...normalizeImportError(value, { phase, httpStatus }),
+    ...(httpStatus === undefined ? {} : { httpStatus }),
+  };
+}
+
+/** Do not retain or print arbitrary upstream bodies, including oversized error pages. */
+async function readImportResponse(response: Response): Promise<
+  { value: unknown } | { errorCode: 'IMPORT_RESPONSE_TOO_LARGE' | 'IMPORT_MALFORMED_RESPONSE' | 'IMPORT_NETWORK_ERROR' }
+> {
+  const reader = response.body?.getReader();
+  if (!reader) return { errorCode: 'IMPORT_MALFORMED_RESPONSE' };
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > MAX_IMPORT_RESPONSE_BYTES) {
+        // Cancellation may itself wait on an untrusted producer; do not await it.
+        void reader.cancel().catch(() => {});
+        return { errorCode: 'IMPORT_RESPONSE_TOO_LARGE' };
+      }
+      chunks.push(chunk.value);
+    }
+  } catch {
+    return { errorCode: 'IMPORT_NETWORK_ERROR' };
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = new Uint8Array(bytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { value: JSON.parse(new TextDecoder().decode(joined)) };
+  } catch {
+    return { errorCode: 'IMPORT_MALFORMED_RESPONSE' };
+  }
+}
+
 export async function postImport(
   ctx: Ctx,
   body: ShardIdentity & { orgId: string; pendingByHex?: boolean },
 ): Promise<ImportOutcome> {
   // Fail before sending a mutation to a dispatcher which predates coordinated hex imports.
   if (body.pendingByHex) {
-    const status = await readShard<CompletionStatus>(ctx, body, 'status');
-    if (status.hexRoutingVersion !== 1) return { ok: false, error: 'Dispatcher lacks hex routing support' };
+    try {
+      const status = await readShard<CompletionStatus>(ctx, body, 'status');
+      if (status.hexRoutingVersion !== 1) return importFailure({ errorCode: 'IMPORT_CONFIGURATION_ERROR' }, 'status');
+    } catch (error) {
+      return importFailure(error, 'status');
+    }
   }
   let resume = false;
   for (let round = 0; round < MAX_IMPORT_ROUNDS; round += 1) {
@@ -420,36 +478,35 @@ export async function postImport(
         redirect: 'error',
       });
     } catch {
-      return { ok: false, error: 'Import network failure or timeout; retry safely to resume' };
+      return importFailure({ errorCode: 'IMPORT_NETWORK_ERROR' }, 'transport');
     }
-    const text = await resp.text();
-    let json: any = null;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      /* non-JSON */
-    }
-    if (!resp.ok || !json?.ok) {
-      // Upstream bodies can contain credentials or tenant data. Log status only.
-      return { ok: false, error: `Import HTTP ${resp.status}${json?.ok === false ? ' non-success' : ''}` };
+    const parsed = await readImportResponse(resp);
+    if ('errorCode' in parsed) return importFailure(parsed, 'response', resp.status);
+    const json = parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)
+      ? parsed.value as Record<string, unknown> : null;
+    if (!resp.ok || json?.ok !== true) {
+      // The shared classifier only emits allowlisted codes and fixed safe messages.
+      return importFailure(json, 'import', resp.status);
     }
     if (json.status === 'in_progress') {
       resume = true;
       continue;
     }
-    if (!isImportDone({ ok: true, status: json.status })) return { ok: false, error: 'Unexpected import status' };
+    if (typeof json.status !== 'string' || !isImportDone({ ok: true, status: json.status })) {
+      return importFailure({ errorCode: 'IMPORT_MALFORMED_RESPONSE' }, 'response', resp.status);
+    }
     try {
       const status = await readShard<CompletionStatus>(ctx, body, 'status');
       if (body.pendingByHex && status.state?.legacyHexId !== body.objectId) {
-        return { ok: false, error: 'Completed import does not match the requested WfP hex ID' };
+        return importFailure({ errorCode: 'IMPORT_ROUTING_GUARD' }, 'verify', resp.status);
       }
       const verification = verifyCompletion(status, json.status === 'already_migrated');
-      return { ok: true, status: json.status, hexId: json.hexId ?? status.state?.legacyHexId, verification };
+      return { ok: true, status: json.status, hexId: typeof json.hexId === 'string' ? json.hexId : status.state?.legacyHexId, verification };
     } catch {
-      return { ok: false, error: 'Import completion verification failed' };
+      return importFailure({ errorCode: 'IMPORT_INTEGRITY_ERROR' }, 'verify', resp.status);
     }
   }
-  return { ok: false, error: 'import still in_progress after max rounds' };
+  return importFailure({ errorCode: 'IMPORT_TIMEOUT' }, 'import');
 }
 
 async function flipToDynamic(ctx: Ctx, script: string): Promise<boolean> {
@@ -649,7 +706,7 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
       });
       // A stale KV alias must never let a different, already-migrated source satisfy this ID.
       if (inst.outcome.ok && inst.outcome.hexId?.toLowerCase() !== inst.hexId.toLowerCase()) {
-        inst.outcome = { ok: false, error: 'Migration result belongs to a different WfP hex ID' };
+        inst.outcome = importFailure({ errorCode: 'IMPORT_ROUTING_GUARD' }, 'verify');
       }
       ctx.log({ event: 'import', script: plan.script, className: inst.className, objectId, hex: inst.hexId, ...inst.outcome });
     },

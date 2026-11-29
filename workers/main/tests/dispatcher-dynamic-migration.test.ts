@@ -1149,6 +1149,66 @@ describe('Dynamic Workers DO migration gate', () => {
     },
   );
 
+  it.each([false, true])('verifies a never-inserted AUTOINCREMENT table (target-only sequence: %s)', async (targetOnlySequence) => {
+    const { supervisor, sourceFetch, finalized, freeze, values } = completedImportFixture();
+    freeze.tables[0]!.rowCount = 0;
+    freeze.sqliteSequence = [];
+    finalized.tableCounts.rows = 0;
+    finalized.sqliteSequence = targetOnlySequence ? [{ name: 'rows', seq: 9 }] : [];
+    const fetchSource = sourceFetch.getMockImplementation()!;
+    sourceFetch.mockImplementation(async (request) => new URL(request.url).pathname === '/__migrate/verify-counts'
+      ? Response.json({ ...freeze, tableCounts: { rows: 0 }, frozen: true })
+      : fetchSource(request));
+
+    const migration = supervisor.migrateFromWfpShim(identity, { force: true });
+    if (targetOnlySequence) {
+      await expect(migration).rejects.toThrow('sqlite_sequence mismatch');
+      expect(values.has('__chiridion_migration_checkpoint')).toBe(true);
+      expect(values.has('__chiridion_migration_verification')).toBe(false);
+      expect((await supervisor.getMigrationState())?.status).toBe('in_progress');
+    } else {
+      await expect(migration).resolves.toMatchObject({ status: 'migrated', tableCounts: { rows: 0 } });
+      expect(values.get('__chiridion_migration_verification')).toMatchObject({
+        source: { autoIncrementTables: ['rows'], sqliteSequence: [] },
+        target: { sqliteSequence: [] },
+      });
+      expect((await supervisor.getMigrationState())?.status).toBe('migrated');
+    }
+  });
+
+  it.each([404, 405])('uses the legacy verifier only when verify-counts is unsupported (HTTP %s)', async (status) => {
+    const { supervisor, sourceFetch, freeze } = completedImportFixture();
+    const fetchSource = sourceFetch.getMockImplementation()!;
+    sourceFetch.mockImplementation(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === '/__migrate/verify-counts') return new Response('Unsupported endpoint', { status });
+      if (path === '/__migrate/verify') return Response.json({ ...freeze, tableCounts: { rows: 2 }, frozen: true });
+      return fetchSource(request);
+    });
+
+    await expect(supervisor.migrateFromWfpShim(identity, { force: true })).resolves.toMatchObject({ status: 'migrated' });
+    expect(sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname).filter((path) => path.includes('/verify')))
+      .toEqual(['/__migrate/verify-counts', '/__migrate/verify']);
+  });
+
+  it.each(['HTTP 503', 'network reset'])('preserves the checkpoint without an unbounded verifier after verify-counts %s', async (failure) => {
+    const { supervisor, sourceFetch, values } = completedImportFixture();
+    const fetchSource = sourceFetch.getMockImplementation()!;
+    sourceFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname === '/__migrate/verify-counts') {
+        if (failure === 'network reset') throw new Error('Synthetic network reset');
+        return new Response('Temporarily unavailable', { status: 503 });
+      }
+      return fetchSource(request);
+    });
+
+    await expect(supervisor.migrateFromWfpShim(identity, { force: true })).rejects.toThrow(failure);
+    expect(sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).not.toContain('/__migrate/verify');
+    expect(values.has('__chiridion_migration_checkpoint')).toBe(true);
+    expect(values.has('__chiridion_migration_verification')).toBe(false);
+    expect((await supervisor.getMigrationState())?.status).toBe('in_progress');
+  });
+
   it.each(['progress marker', 'legacy checkpoint'])('retries fetch and RPC after a budgeted import and resumes from a %s', async (checkpointKind) => {
     const { edgeFetch, supervisor, createSupervisor, makeRouter, facet, sourceFetch, values, bundleBodies } = setup('wfp');
     // KV still says wfp while the strongly consistent cutover pointer already says dynamic_migrating.

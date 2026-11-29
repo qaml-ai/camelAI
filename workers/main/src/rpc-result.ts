@@ -140,7 +140,15 @@ export async function forwardRpcResult<T, R = T>(
     reply = await call;
     observeRpc(observe, 'rpc.await.after', { valueType: typeof reply });
     observeRpc(observe, 'envelope.unwrap.before', { enabled: Boolean(unwrap) });
-    raw = unwrap ? unwrap(reply as T) : reply;
+    try {
+      raw = unwrap ? unwrap(reply as T) : reply;
+    } catch (error) {
+      // Snapshot only local scalar data BEFORE finally releases the envelope.
+      // A remote rejection may otherwise retain capabilities owned by that reply.
+      const detached = brokeredFailureToError(toBrokeredFailure(error));
+      observeRpc(observe, 'envelope.unwrap.error', rpcErrorMetadata(detached));
+      throw detached;
+    }
     observeRpc(observe, 'envelope.unwrap.after', { valueType: typeof raw });
     if (raw instanceof ReadableStream) {
       release = false;
@@ -217,19 +225,12 @@ export function unwrapRpcOutcome(reply: unknown): unknown {
 export function toBrokeredFailure(error: unknown): BrokeredFailure {
   const failure: BrokeredFailure = {
     __brokerFailure: true,
-    name: error instanceof Error ? error.name : 'Error',
-    message: error instanceof Error ? error.message : String(error),
+    name: errorName(error),
+    message: stringData(error, 'message') ??
+      (typeof error === 'string' ? error : 'RPC operation failed'),
   };
-  if (error instanceof Error) {
-    const fields: Record<string, string | number | boolean | null> = {};
-    for (const [key, value] of Object.entries(error)) {
-      if (key === 'name' || key === 'message' || key === 'stack') continue;
-      if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
-        fields[key] = value as string | number | boolean | null;
-      }
-    }
-    if (Object.keys(fields).length > 0) failure.fields = fields;
-  }
+  const fields = scalarErrorFields(error);
+  if (Object.keys(fields).length > 0) failure.fields = fields;
   return failure;
 }
 
@@ -239,8 +240,71 @@ export function isBrokeredFailure(value: unknown): value is BrokeredFailure {
 }
 
 export function brokeredFailureToError(failure: BrokeredFailure): Error {
-  const error = new Error(failure.message);
-  error.name = failure.name;
-  if (failure.fields) Object.assign(error, failure.fields);
+  const error = new Error(stringData(failure, 'message') ?? 'RPC operation failed');
+  error.name = stringData(failure, 'name') ?? 'Error';
+  const fields = scalarErrorFields(ownData(failure, 'fields'));
+  for (const [key, value] of Object.entries(fields)) {
+    Object.defineProperty(error, key, { value, enumerable: true, configurable: true, writable: true });
+  }
+  if (!Object.hasOwn(error, 'code')) {
+    Object.defineProperty(error, 'code', { value: rpcErrorMetadata(error).errorCode, enumerable: true, configurable: true, writable: true });
+  }
   return error;
+}
+
+/** Read data descriptors only: never call a getter on an RPC error/capability. */
+function ownData(value: unknown, key: string): unknown {
+  if ((typeof value !== 'object' || value === null) && typeof value !== 'function') return undefined;
+  try { return Object.getOwnPropertyDescriptor(value, key)?.value; } catch { return undefined; }
+}
+
+function stringData(value: unknown, key: string): string | undefined {
+  const data = ownData(value, key);
+  return typeof data === 'string' ? data : undefined;
+}
+
+function errorName(value: unknown): string {
+  const ownName = stringData(value, 'name');
+  if (ownName !== undefined) return ownName;
+  try { return stringData(Object.getPrototypeOf(value), 'name') ?? 'Error'; } catch { return 'Error'; }
+}
+
+function scalarErrorFields(value: unknown): Record<string, string | number | boolean | null> {
+  const fields: Record<string, string | number | boolean | null> = Object.create(null);
+  if (typeof value !== 'object' || value === null) return fields;
+  try {
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+      if (!descriptor.enumerable || !('value' in descriptor) ||
+          ['name', 'message', 'stack', 'cause', 'then', '__proto__', 'prototype', 'constructor'].includes(key)) continue;
+      const data = descriptor.value;
+      if (data === null || typeof data === 'string' || typeof data === 'boolean' ||
+          (typeof data === 'number' && Number.isFinite(data))) fields[key] = data;
+    }
+  } catch { /* An unreadable remote object contributes no fields. */ }
+  return fields;
+}
+
+/** Fixed diagnostic categories; neither custom error names nor tenant text are logged. */
+export function rpcErrorMetadata(error: unknown): { errorName: string; errorCode: string } {
+  const name = errorName(error);
+  const safeName = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
+    'DOMException', 'AbortError', 'TimeoutError', 'DataCloneError', 'QuotaExceededError'].includes(name) ? name : 'CustomError';
+  const message = stringData(error, 'message') ?? '';
+  let errorCode = 'RPC_FAILURE';
+  if (ownData(error, 'code') === 'DYNAMIC_MIGRATION_PENDING') errorCode = 'DYNAMIC_MIGRATION_PENDING';
+  else if (message === 'Invalid durable legacy hex route') errorCode = 'LEGACY_ROUTE_INVALID';
+  else if (message === 'WfP hex id has already been adopted by another name') errorCode = 'LEGACY_NAME_CONFLICT';
+  else if (message === 'Cannot replace an existing named destination with different named state') errorCode = 'LEGACY_NAMED_STATE_CONFLICT';
+  else if (message === 'Cannot replace an active hex destination with existing named state') errorCode = 'LEGACY_ACTIVE_STATE_CONFLICT';
+  else if (message === 'Legacy routing coordination timed out') errorCode = 'LEGACY_CONTROL_TIMEOUT';
+  else if (message === 'Legacy routing cycle detected') errorCode = 'LEGACY_ROUTING_CYCLE';
+  else if (message === 'WfP name resolution returned an invalid hex id') errorCode = 'LEGACY_RESOLUTION_INVALID';
+  else if (message.startsWith('WfP export shim ') && message.includes('failed (HTTP')) errorCode = 'WFP_SHIM_HTTP';
+  else if (message.includes('returned non-shim response')) errorCode = 'WFP_SHIM_NOT_READY';
+  else if (message.startsWith('Migration refused: destination has already admitted')) errorCode = 'MIGRATION_DESTINATION_ACTIVE';
+  else if (message.startsWith('Importer ')) errorCode = 'MIGRATION_IMPORTER_FAILED';
+  else if (message.startsWith('Migration parity mismatch') || message.startsWith('Page SHA-256 parity mismatch')) errorCode = 'MIGRATION_PARITY_FAILED';
+  else if (message.startsWith('Durable Object quota exceeded')) errorCode = 'DYNAMIC_QUOTA_EXCEEDED';
+  else if (safeName === 'SyntaxError') errorCode = 'RPC_SYNTAX_ERROR';
+  return { errorName: safeName, errorCode };
 }

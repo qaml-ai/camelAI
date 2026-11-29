@@ -4,6 +4,7 @@ import { Log, LogLevel, Miniflare } from 'miniflare';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../../workers/main/src/dynamic-worker-registry';
+import { MIGRATION_PENDING_MESSAGE, MIGRATION_RETRY_AFTER_SECONDS } from '../../workers/dispatcher/src/dynamic/migration-protocol';
 
 const app = 'rpc-routing-repro--fixture';
 const className = 'Store';
@@ -41,6 +42,17 @@ export class Tenant extends WorkerEntrypoint {
 export class Supervisor extends TenantObjectSupervisorDO {
   constructor(ctx, env) {
     super(ctx, { ...env, DISPATCHER: { get() { return env.SHIM; } }, USER_APP_LOADER: {} });
+  }
+  async rpcCall(identity, method, args, options) {
+    if (options?.errorsAsValues && (method === 'failure-capability' || method === 'failure-stream')) {
+      const resource = method === 'failure-capability' ? new Capability()
+        : new ReadableStream({ start(controller) { controller.close(); } });
+      return { ok: false, error: {
+        __brokerFailure: true, name: 'Error', message: 'synthetic detached failure',
+        fields: { code: 'MIGRATION_PENDING', status: 503, resource },
+      } };
+    }
+    return super.rpcCall(identity, method, args, options);
   }
   async resolveAppAndBundle(identity, run) {
     const accessInfo = JSON.parse(await this.env.APP_KV.get('script:' + identity.dispatchScriptName));
@@ -105,7 +117,12 @@ export default {
       else if (method === 'boxed') value = await result.capability.ping();
       return Response.json({ ok: true, value });
     } catch (error) {
-      return Response.json({ ok: false, message: error.message }, { status: 500 });
+      // Match the real edge-dispatch adapter's exact-message migration handling.
+      if (q.get('surface') === 'http' && error instanceof Error && error.message === ${JSON.stringify(MIGRATION_PENDING_MESSAGE)}) {
+        return new Response(error.message, { status: 503, headers: { 'Retry-After': '${MIGRATION_RETRY_AFTER_SECONDS}' } });
+      }
+      return Response.json({ ok: false, message: error.message, name: error.name,
+        code: error.code, hasResource: Object.hasOwn(error, 'resource') }, { status: 500 });
     } finally {
       dispose(result?.capability); dispose(result); dispose(call); dispose(stub); dispose(input);
       if (input instanceof ReadableStream && !input.locked) void input.cancel().catch(() => {});
@@ -183,6 +200,7 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string, test
     try {
       return await Promise.race([deadline, (async () => {
         const response = await mf.dispatchFetch('http://fixture/?' + new URLSearchParams({ surface, id, method, argument }), { signal: controller.signal });
+        if (surface === 'http') return { status: response.status, retryAfter: response.headers.get('Retry-After'), message: await response.text() };
         return { status: response.status, ...await response.json() as { ok: boolean; value?: unknown; message?: string } };
       })()]);
     } finally { clearTimeout(timer); }
@@ -196,6 +214,31 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string, test
 afterEach(async () => { await Promise.all(instances.splice(0).map((mf) => mf.dispose())); });
 
 describe('real RPC migration routing lifetime', () => {
+  it('restores 503 Retry-After when an unrefreshed shim prevents the RPC migration gate', async () => {
+    const f = await fixture(false, true, undefined, 'spinback--j7ao5f');
+    expect(await f.request('http', 'name:waiting-for-migration')).toMatchObject({
+      status: 503,
+      retryAfter: String(MIGRATION_RETRY_AFTER_SECONDS),
+      message: MIGRATION_PENDING_MESSAGE,
+    });
+    expect(f.runtimeOutput.join('')).not.toContain('code had hung');
+  });
+
+  it('delivers error envelopes containing capabilities and streams after upstream disposal', async () => {
+    const f = await fixture(false, false, undefined, 'spinback--j7ao5f');
+    for (const method of ['failure-capability', 'failure-stream']) {
+      const result = await f.request('router', 'name:failure-envelope', method);
+      expect(result).toMatchObject({
+        status: 500, ok: false, name: 'Error', message: expect.stringContaining('synthetic detached failure'),
+        hasResource: false,
+      });
+    }
+    await vi.waitFor(() => expect(f.runtimeOutput.join('')).toContain('envelope.unwrap.error'));
+    expect(f.runtimeOutput.join('')).toContain('dispose.reply.after');
+    expect(f.runtimeOutput.join('')).toContain('dispose.call.after');
+    expect(f.runtimeOutput.join('')).not.toContain('code had hung');
+  });
+
   it.each(['spinback--j7ao5f', 'telegram-loop-bot--hypcaq'])('keeps diagnostics active without changing RPC values for %s', async (testApp) => {
     const f = await fixture(false, false, undefined, testApp);
     expect(await f.request('router', 'name:private-instance', 'boxed')).toMatchObject({ status: 200, ok: true, value: 'capability-ok' });

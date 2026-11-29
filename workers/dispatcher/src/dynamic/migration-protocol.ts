@@ -13,6 +13,21 @@ export const MIGRATION_MAX_SKEW_MS = 60_000;
 export const MIGRATION_RETRY_AFTER_SECONDS = 2;
 export const MIGRATION_PENDING_MESSAGE = `Durable Object migration is still in progress (retry after ${MIGRATION_RETRY_AFTER_SECONDS} seconds)`;
 
+export interface MigrationPendingError extends Error {
+  code: 'DYNAMIC_MIGRATION_PENDING';
+  status: 503;
+  retryAfter: number;
+}
+
+/** Plain local error; the message also survives an uncaught tenant RPC hop. */
+export function migrationPendingError(): MigrationPendingError {
+  return Object.assign(new Error(MIGRATION_PENDING_MESSAGE), {
+    code: 'DYNAMIC_MIGRATION_PENDING' as const,
+    status: 503 as const,
+    retryAfter: MIGRATION_RETRY_AFTER_SECONDS,
+  });
+}
+
 export function migrationPendingResponse(): Response {
   return new Response(MIGRATION_PENDING_MESSAGE, {
     status: 503,

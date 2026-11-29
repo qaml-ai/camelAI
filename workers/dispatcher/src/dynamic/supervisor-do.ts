@@ -39,10 +39,10 @@ import {
 } from './bundle-store';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from './importer-facet';
 import {
-  MIGRATION_PENDING_MESSAGE,
   MIGRATION_RETRY_AFTER_SECONDS,
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
+  migrationPendingError,
   migrationPendingResponse,
   signMigrationRequest,
   type FreezeResponsePayload,
@@ -1177,22 +1177,28 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       diag?.phase('bundle.ready', { runtimeMode: accessInfo.runtime_mode, registryRuntimeMode });
       if (isUsageGuardBlocked(accessInfo)) throw new Error(USAGE_GUARD_SUSPENDED_MESSAGE);
-      if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) throw new Error(MIGRATION_PENDING_MESSAGE);
-      if (await this.needsLegacyRouting(identity, diag)) {
-        const route = await this.resolveLegacyRoute(identity, diag);
-        if (route && route.objectId !== identity.objectId) {
-          if (forwarded) throw new Error('Legacy routing cycle detected');
-          diag?.phase('forward.before', { destinationHash: diagnosticId(route.objectId), destinationKind: diagnosticObjectKind(route.objectId) });
-          const result = await forwardRpcResult(this.ctx, this.peer(identity, route.objectId).rpcCall(
-            this.routedIdentity(identity, route.objectId), method, args, { errorsAsValues: true, forwarded: true, ...(diag ? { diagnostic: diag.context } : {}) },
-          ), unwrapRpcOutcome, diag?.phase);
-          diag?.phase('forward.return', { resultKind: diagnosticResultKind(result) });
-          return result;
-        }
+      if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) throw migrationPendingError();
+      let route: LegacyRoute | undefined;
+      try {
+        if (await this.needsLegacyRouting(identity, diag)) route = await this.resolveLegacyRoute(identity, diag);
+      } catch (error) {
+        // Match fetch(): unresolved migration routing is retryable. Keep the
+        // original cause in diagnostics before replacing it with a local error.
+        diag?.error('routing.error', error);
+        throw migrationPendingError();
+      }
+      if (route && route.objectId !== identity.objectId) {
+        if (forwarded) throw new Error('Legacy routing cycle detected');
+        diag?.phase('forward.before', { destinationHash: diagnosticId(route.objectId), destinationKind: diagnosticObjectKind(route.objectId) });
+        const result = await forwardRpcResult(this.ctx, this.peer(identity, route.objectId).rpcCall(
+          this.routedIdentity(identity, route.objectId), method, args, { errorsAsValues: true, forwarded: true, ...(diag ? { diagnostic: diag.context } : {}) },
+        ), unwrapRpcOutcome, diag?.phase);
+        diag?.phase('forward.return', { resultKind: diagnosticResultKind(result) });
+        return result;
       }
       diag?.phase('lazy.before');
       if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode, diag))) {
-        throw new Error(MIGRATION_PENDING_MESSAGE);
+        throw migrationPendingError();
       }
 
       diag?.phase('lazy.ready');

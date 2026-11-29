@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { RpcPhaseObserver } from '../../../main/src/rpc-result';
+import { rpcErrorMetadata, type RpcPhaseObserver } from '../../../main/src/rpc-result';
 
 interface DiagnosticIdentity {
   dispatchScriptName: string;
@@ -108,7 +108,7 @@ export function createRouterDiagnostic(
       error: (phase, error) => {
         try {
           if (component !== 'dispatcher.import') {
-            emit('error', phase, { exception: true, valueType: typeof error });
+            emit('error', phase, { exception: true, valueType: typeof error, ...rpcErrorMetadata(error) });
             return;
           }
           const message = error instanceof Error ? error.message : String(error);

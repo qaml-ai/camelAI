@@ -78,4 +78,13 @@ files using `vitest.workers.config.ts`. Destroy the Sprite after collecting
 results. Test execution belongs on the Sprite, not the shared VM.
 
 Remove this temporary diagnostic instrumentation after the operator has enough
-phase evidence. It adds no migration, routing, storage or retry behavior.
+phase evidence. Keep the error-delivery fix: error envelopes are detached into
+local scalar-only Errors before disposal, and RPC route-resolution failures now
+use the same migration-pending response as fetch (503, Retry-After: 2).
+
+`rpc.error`, `routing.error` and `envelope.unwrap.error` include a fixed
+`errorCode` and safe `errorName`; custom tenant names and messages are excluded.
+`routing.resolve.settled` is a finally marker and does not establish success.
+Inspect `routing.error` for the cause before a retryable migration error is
+returned. The production phase evidence alone does not prove a malformed error
+field was responsible for the cancellation.

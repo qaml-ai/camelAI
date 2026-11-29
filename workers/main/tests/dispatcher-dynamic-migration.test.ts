@@ -254,7 +254,7 @@ describe('TenantDoRouter result lifetime', () => {
   it('re-homes a streamed RPC result on a local pump', async () => {
     const { router, rpcCall, backgroundTasks } = setupRouter();
     const stream = new Response('rpc stream').body!;
-    rpcCall.mockResolvedValue(stream);
+    rpcCall.mockResolvedValue({ ok: true, value: stream });
 
     const result = await router.rpcObject(appId, className, objectId, 'read', []);
 
@@ -421,7 +421,7 @@ describe('TenantDoRouter result lifetime', () => {
     const data = { rows: [{ id: 1 }], bytes: new Uint8Array([2, 3]) };
     const dispose = vi.fn(() => { data.rows[0].id = 9; });
     Object.defineProperty(data, Symbol.dispose, { value: dispose });
-    rpcCall.mockResolvedValue(data);
+    rpcCall.mockResolvedValue({ ok: true, value: data });
 
     const result = await router.rpcObject(appId, className, objectId, 'read', []);
 
@@ -436,7 +436,7 @@ describe('TenantDoRouter result lifetime', () => {
     const body = new Response('rpc stream').body!;
     const dispose = vi.fn();
     const data = Object.defineProperty({ body }, Symbol.dispose, { value: dispose });
-    rpcCall.mockResolvedValue(data);
+    rpcCall.mockResolvedValue({ ok: true, value: data });
 
     const result = await router.rpcObject(appId, className, objectId, 'read', []);
 
@@ -1789,12 +1789,14 @@ describe('hex-keyed lazy migration adoption', () => {
     const remoteCall = f.supervisor(hexId).rpcCall.bind(f.supervisor(hexId));
     vi.spyOn(f.supervisor(hexId), 'rpcCall').mockImplementation(async (...args) => {
       const remoteResult = await remoteCall(...args);
-      if (!(remoteResult instanceof ReadableStream)) return remoteResult;
+      const enveloped = args[3]?.errorsAsValues === true;
+      const remoteValue = enveloped ? (remoteResult as { value: unknown }).value : remoteResult;
+      if (!(remoteValue instanceof ReadableStream)) return remoteResult;
       // A real RPC hop exposes a remote stream. Direct fixture calls otherwise
       // pipe one IdentityTransformStream into another in the same isolate, which
       // workerd explicitly does not implement. Model the RPC stream boundary.
-      const reader = remoteResult.getReader();
-      return new ReadableStream({
+      const reader = remoteValue.getReader();
+      const stream = new ReadableStream({
         async pull(controller) {
           const chunk = await reader.read();
           if (chunk.done) controller.close();
@@ -1802,6 +1804,7 @@ describe('hex-keyed lazy migration adoption', () => {
         },
         cancel: (reason) => reader.cancel(reason),
       });
+      return enveloped ? { ...(remoteResult as { ok: true; value: unknown }), value: stream } : stream;
     });
     const result = await f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []);
     expect(result).toBeInstanceOf(ReadableStream);

@@ -20,6 +20,27 @@ are not deleted. A successful user redeploy is always allowed and starts a
 one-hour probation period. Dispatcher registry updates mirror the canonical
 D1/runtime state but are best-effort, so a KV outage cannot prevent quarantine.
 
+## Tier-aware thresholds
+
+Each app's quota tier is read from `quota_tier` on its `script:` KV registry
+record (the field the dispatcher enforces), in one bulk read per run; missing
+or unknown means `free`. Thresholds derive from the dispatcher's
+`QUOTA_LIMITS_BY_TIER` (no copied numbers):
+
+`D = maxRowsWrittenPerDay/1e6 * $1 + maxRowsReadPerDay/1e6 * $0.001`
+(free $0.125, starter $0.625, pro $2.50, enterprise $12.50).
+
+- 24 h: warn at max(2.5, D), suspend at max(5, 2D), catastrophic at max(25, 10D).
+  The free-tier values are the floor, so free, starter and pro stay at
+  2.5 / 5 / 25 and enterprise is 12.5 / 25 / 125.
+- 15 m and 60 m: window/1440 scaling would always fall under today's floors, so
+  they keep today's values (15 m 0.5/1/5, 60 m 1/2/10) multiplied by the
+  factor the 24 h threshold got over its floor (enterprise x5).
+- `rawWriteLimit` (1M rows written in 15 m) is multiplied by the same suspend factor.
+- `exempt` is never warned or suspended but is still logged in the run summary.
+
+Decision logs carry `tier`; the run summary carries `tiers` counts.
+
 ## Deploy
 
 Deploy the main Worker, dispatcher, and guard from the same revision:

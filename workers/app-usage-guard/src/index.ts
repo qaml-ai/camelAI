@@ -4,6 +4,8 @@ import {
   releaseUsageGuardOperationLease,
   type UsageGuardStatus,
 } from "../../main/src/usage-guard-state.js";
+import { resolveQuotaTier } from "../../dispatcher/src/dynamic/quota-policy.js";
+import type { AppQuotaTier } from "../../main/src/dynamic-worker-registry.js";
 import { evaluateUsage, estimatedSqliteCostUsd, USAGE_GUARD_POLICY_VERSION, type UsageWindow } from "./policy.js";
 import { isDynamicRuntimeMode } from "../../main/src/dynamic-worker-registry.js";
 import { backfillGuardState } from "./backfill.js";
@@ -297,9 +299,36 @@ export interface RunUsageGuardDeps {
   resolver?: NamespaceOwnerResolver;
 }
 
+/**
+ * Quota tier per script from the `script:` registry records, the same
+ * `quota_tier` field the dispatcher reads. One bulk KV read per run (100 keys
+ * per call), never per app per request. Missing/unparseable/unknown -> free.
+ */
+export async function resolveQuotaTiers(kv: KVNamespace, scriptNames: string[]): Promise<Map<string, AppQuotaTier>> {
+  const tiers = new Map<string, AppQuotaTier>();
+  for (let i = 0; i < scriptNames.length; i += 100) {
+    const chunk = scriptNames.slice(i, i + 100);
+    const records = await kv.get(chunk.map((name) => `script:${name}`), "text");
+    for (const name of chunk) {
+      const raw = records.get(`script:${name}`);
+      let tier: string | undefined;
+      if (raw) {
+        try {
+          tier = (JSON.parse(raw) as { quota_tier?: string }).quota_tier;
+        } catch {
+          console.error("[usage-guard] unparseable registry record; treating as free tier", { app: name });
+        }
+      }
+      tiers.set(name, resolveQuotaTier(tier));
+    }
+  }
+  return tiers;
+}
+
 /** One app's outcome this run, for the run summary. */
 interface AppDecisionLine {
   app: string;
+  tier: AppQuotaTier;
   action: "none" | "warn" | "suspend";
   status: string;
   reason: string | null;
@@ -310,10 +339,11 @@ interface AppDecisionLine {
   rowsWritten1440: number;
 }
 
-function decisionLine(state: GuardStateRow, windows: UsageWindow[], action: AppDecisionLine["action"], reason: string | null): AppDecisionLine {
+function decisionLine(state: GuardStateRow, tier: AppQuotaTier, windows: UsageWindow[], action: AppDecisionLine["action"], reason: string | null): AppDecisionLine {
   const byWindow = (minutes: number) => windows.find((window) => window.windowMinutes === minutes);
   return {
     app: state.dispatch_script_name,
+    tier,
     action,
     status: state.status,
     reason,
@@ -424,6 +454,7 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
       });
     }
 
+    const quotaTiers = await resolveQuotaTiers(env.APP_KV, statesResult.results.map((state) => state.dispatch_script_name));
     const sourceCounts = { durableObjects: 0, analyticsEngine: 0, both: 0 };
     for (const state of statesResult.results) {
       if (state.status === "suspended") continue;
@@ -452,9 +483,10 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
         });
       }
       await storeEvaluations(env.APP_DB, state.app_id, windows, now);
-      const decision = evaluateUsage(windows);
+      const tier = quotaTiers.get(state.dispatch_script_name) ?? "free";
+      const decision = evaluateUsage(windows, tier);
       const probation = state.status === "probation" && (state.probation_until ?? 0) > now;
-      decisions.push(decisionLine(state, windows, decision.action, decision.action === "none" ? null : decision.reason));
+      decisions.push(decisionLine(state, tier, windows, decision.action, decision.action === "none" ? null : decision.reason));
 
       if (decision.action === "none") {
         if (state.consecutive_over_limit > 0 || (state.status === "probation" && !probation) || state.status === "warned") {
@@ -482,14 +514,19 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
     }
 
     const counts = { none: 0, warn: 0, suspend: 0 };
-    for (const line of decisions) counts[line.action] += 1;
+    const tierCounts: Record<string, number> = {};
+    for (const line of decisions) {
+      counts[line.action] += 1;
+      tierCounts[line.tier] = (tierCounts[line.tier] ?? 0) + 1;
+    }
     const top = [...decisions].sort((a, b) => b.cost1440 - a.cost1440).slice(0, 5)
-      .map((line) => ({ app: line.app, action: line.action, cost1440: Number(line.cost1440.toFixed(4)), rowsRead1440: line.rowsRead1440 }));
+      .map((line) => ({ app: line.app, tier: line.tier, action: line.action, cost1440: Number(line.cost1440.toFixed(4)), rowsRead1440: line.rowsRead1440 }));
     console.log("[usage-guard] run", JSON.stringify({
       mode,
       trackedApps: statesResult.results.length,
       evaluated: decisions.length,
       decisions: counts,
+      tiers: tierCounts,
       suspendCalls,
       retriedQuarantines,
       sources: {

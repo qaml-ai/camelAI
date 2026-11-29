@@ -1,8 +1,8 @@
 import { env as testEnv } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { runUsageGuard } from "../../app-usage-guard/src/index";
-import { evaluateUsage, estimatedSqliteCostUsd, type UsageWindow } from "../../app-usage-guard/src/policy";
+import { resolveQuotaTiers, runUsageGuard } from "../../app-usage-guard/src/index";
+import { evaluateUsage, estimatedSqliteCostUsd, thresholdsFor, type UsageWindow } from "../../app-usage-guard/src/policy";
 import { quarantineDispatchScript, quarantineModule } from "../../app-usage-guard/src/quarantine";
 import {
   createNamespaceOwnerResolver,
@@ -52,6 +52,56 @@ describe("app usage guard policy", () => {
       action: "suspend",
       catastrophic: true,
     });
+  });
+});
+
+describe("app usage guard tier-aware policy", () => {
+  const day = (cost: number, overrides: Partial<UsageWindow> = {}) =>
+    window({ windowMinutes: 1440, estimatedCostUsd: cost, ...overrides });
+
+  it("derives 24h thresholds from the dispatcher quota table", () => {
+    expect(thresholdsFor("free", 1440)).toMatchObject({ warn: 2.5, suspend: 5, catastrophic: 25 });
+    expect(thresholdsFor("starter", 1440)).toMatchObject({ warn: 2.5, suspend: 5, catastrophic: 25 });
+    expect(thresholdsFor("pro", 1440)).toMatchObject({ warn: 2.5, suspend: 5, catastrophic: 25 });
+    expect(thresholdsFor("enterprise", 1440)).toMatchObject({ warn: 12.5, suspend: 25, catastrophic: 125 });
+    expect(thresholdsFor("exempt", 1440)).toBeNull();
+  });
+
+  it("does not suspend an enterprise app at $8/day but suspends a free app", () => {
+    expect(evaluateUsage([day(8)], "enterprise")).toEqual({ action: "none" });
+    expect(evaluateUsage([day(8)], "free")).toMatchObject({ action: "suspend", catastrophic: false });
+    expect(evaluateUsage([day(30)], "enterprise")).toMatchObject({ action: "suspend", catastrophic: false });
+    expect(evaluateUsage([day(130)], "enterprise")).toMatchObject({ action: "suspend", catastrophic: true });
+  });
+
+  it("resolves tiers in bulk from registry records, defaulting to free", async () => {
+    const records = new Map([
+      ["script:a", JSON.stringify({ quota_tier: "enterprise" })],
+      ["script:b", JSON.stringify({ quota_tier: "exempt" })],
+      ["script:c", JSON.stringify({ quota_tier: "bogus" })],
+      ["script:d", "not json"],
+    ]);
+    const get = vi.fn(async (keys: string[]) => new Map(keys.map((k) => [k, records.get(k) ?? null])));
+    const tiers = await resolveQuotaTiers({ get } as unknown as KVNamespace, ["a", "b", "c", "d", "e"]);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect([...tiers]).toEqual([["a", "enterprise"], ["b", "exempt"], ["c", "free"], ["d", "free"], ["e", "free"]]);
+  });
+
+  it("never warns or suspends an exempt app", () => {
+    expect(evaluateUsage([day(100)], "exempt")).toEqual({ action: "none" });
+    expect(evaluateUsage([window({ rowsWritten: 50_000_000, estimatedCostUsd: 500 })], "exempt")).toEqual({ action: "none" });
+  });
+
+  it("scales the 15m and 60m windows and the raw write limit by tier", () => {
+    expect(thresholdsFor("enterprise", 15)).toMatchObject({ warn: 2.5, suspend: 5, catastrophic: 25, rawWriteLimit: 5_000_000 });
+    expect(thresholdsFor("enterprise", 60)).toMatchObject({ warn: 5, suspend: 10, catastrophic: 50 });
+    expect(thresholdsFor("free", 15)).toMatchObject({ warn: 0.5, suspend: 1, catastrophic: 5, rawWriteLimit: 1_000_000 });
+    expect(evaluateUsage([window({ estimatedCostUsd: 2 })], "enterprise")).toEqual({ action: "none" });
+    expect(evaluateUsage([window({ estimatedCostUsd: 2 })], "free")).toMatchObject({ action: "suspend" });
+    expect(evaluateUsage([window({ windowMinutes: 60, estimatedCostUsd: 4 })], "enterprise")).toEqual({ action: "none" });
+    expect(evaluateUsage([window({ windowMinutes: 60, estimatedCostUsd: 4 })], "free")).toMatchObject({ action: "suspend" });
+    expect(evaluateUsage([window({ rowsWritten: 2_000_000, estimatedCostUsd: 2 })], "enterprise")).toEqual({ action: "none" });
+    expect(evaluateUsage([window({ rowsWritten: 5_000_000, estimatedCostUsd: 2 })], "enterprise")).toMatchObject({ action: "suspend" });
   });
 });
 
@@ -503,7 +553,7 @@ async function stateEnv(appId: string, status: "active" | "probation" | "error" 
     JSON.stringify({ org_id: "org", org_slug: "acme", is_public: true, usage_guard_status: status }),
   ]]);
   const kv = {
-    get: async (key: string) => registry.get(key) ?? null,
+    get: async (key: string | string[]) => Array.isArray(key) ? new Map(key.map((k) => [k, registry.get(k) ?? null])) : registry.get(key) ?? null,
     put: async (key: string, value: string) => { registry.set(key, value); },
     list: async ({ prefix = "" }: { prefix?: string }) => ({
       keys: [...registry.keys()].filter((key) => key.startsWith(prefix)).map((name) => ({ name })),
@@ -795,7 +845,7 @@ describe.sequential("usage guard exemptions mid-run", () => {
     const setup = await struckOnce(appId);
     const kv = setup.env.APP_KV;
     setup.env.APP_KV = {
-      get: (key: string) => kv.get(key),
+      get: ((key: string | string[]) => Array.isArray(key) ? kv.get(key, "text") : kv.get(key)) as KVNamespace["get"],
       put: async (key: string, value: string) => {
         await kv.put(key, value);
         if (JSON.parse(value).usage_guard_status === "suspending") await exempt(setup.env.APP_DB, appId);

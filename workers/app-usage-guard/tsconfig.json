@@ -10,6 +10,6 @@
     "noEmit": true,
     "isolatedModules": true
   },
-  "include": ["src/**/*.ts", "../main/src/usage-guard-config.ts", "../main/src/usage-guard-state.ts"],
+  "include": ["src/**/*.ts", "../main/src/usage-guard-config.ts", "../main/src/usage-guard-state.ts", "../main/src/dynamic-worker-registry.ts", "../dispatcher/src/dynamic/quota-policy.ts"],
   "exclude": ["node_modules"]
 }

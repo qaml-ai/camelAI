@@ -12,7 +12,7 @@ import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
 import { checkAppQuota, currentUtcDayBucket, type AppQuotaVerdict } from './quota-policy';
 
 export const APP_QUOTA_STATE_KEY = 'app_quota:v1';
-export const APP_QUOTA_PERSIST_INTERVAL_MS = 30_000;
+export const APP_QUOTA_PERSIST_INTERVAL_MS = 300_000;
 
 interface AppQuotaState {
   day: number;

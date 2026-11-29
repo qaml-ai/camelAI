@@ -130,7 +130,7 @@ describe('per-app daily quota', () => {
     const stub = ns.get(appId);
     for (let i = 0; i < 100; i++) await stub.report({ tier: 'pro', rowsRead: 1, rowsWritten: 1 });
     expect(puts).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(31_000);
+    vi.advanceTimersByTime(301_000);
     await stub.report({ tier: 'pro', rowsRead: 1, rowsWritten: 1 });
     expect(puts).toHaveBeenCalledTimes(2);
   });

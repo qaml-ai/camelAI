@@ -706,8 +706,16 @@ export async function listCustomHostnames(
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${apiToken}` },
       redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
     });
-    if (!resp.ok) break;
+    if (!resp.ok) {
+      // A 429/5xx here used to end the listing silently, and the caller then
+      // treated the hostname as absent (createOrRefreshCustomHostname → null,
+      // "hostname does not exist" to the user). Say what happened instead.
+      throw new Error(
+        `Cloudflare custom hostnames list failed: HTTP ${resp.status} (page ${page}, hostname_contains=${hostnameContains})`,
+      );
+    }
     const data = (await resp.json()) as {
       result?: CfCustomHostname[];
       result_info?: { total_pages: number };

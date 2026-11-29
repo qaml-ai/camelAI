@@ -78,4 +78,16 @@ describe('createOrRefreshCustomHostname', () => {
     consoleWarn.mockRestore();
   });
 
+
+  it('fails loudly when the hostname listing cannot be read, instead of reporting "absent"', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/custom_hostnames') ) return cfError(409); // create: already exists
+      return new Response('rate limited', { status: 429 });
+    });
+
+    await expect(
+      createOrRefreshCustomHostname('zone-1', 'token', 'demo.apps.example.com'),
+    ).rejects.toThrow(/custom hostnames list failed: HTTP 429/);
+  });
 });

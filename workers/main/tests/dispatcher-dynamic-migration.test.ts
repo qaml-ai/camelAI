@@ -858,6 +858,9 @@ describe('Dynamic Workers DO migration gate', () => {
 
   it('cancels an unused prefetch at the chunk boundary and resumes from committed rows', async () => {
     const { supervisor, createSupervisor, sourceFetch, importerFetch, values } = completedImportFixture();
+    const incidentApp = 'spinback--j7ao5f';
+    const incidentIdentity = { ...identity, dispatchScriptName: incidentApp, supervisorKey: `${incidentApp}:${className}:${objectId}` };
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const source = sourceFetch.getMockImplementation()!;
     const importer = importerFetch.getMockImplementation()!;
     const epoch = Date.now();
@@ -888,13 +891,42 @@ describe('Dynamic Workers DO migration gate', () => {
       }
       return Response.json({ ok: true, inserted: 1 });
     });
-    await expect(supervisor.migrateFromWfpShim(identity, { budgetMs: 5_000 })).resolves.toMatchObject({
+    await expect(supervisor.migrateFromWfpShim(incidentIdentity, { budgetMs: 5_000 })).resolves.toMatchObject({
       status: 'in_progress', progress: { rowsCopied: 1 },
     });
     expect(cancelled).toBe(true);
     expect(values.get('__chiridion_migration_checkpoint')).toMatchObject({ cursor: 1, streamedRowCounts: { rows: 1 } });
+    const diagnostics = log.mock.calls.filter(([event]) => event === 'tenant_router_diagnostic').map(([, record]) => record as {
+      phase: string; traceId: string; elapsedMs: number; traceElapsedMs: number;
+      appHash: string; classHash: string; objectHash: string;
+    });
+    expect(diagnostics.filter(({ phase }) => phase.startsWith('prefetch.')).map(({ phase, elapsedMs, traceElapsedMs }) => ({
+      phase, elapsedMs, traceElapsedMs,
+    }))).toEqual([
+      { phase: 'prefetch.schedule', elapsedMs: 0, traceElapsedMs: 0 },
+      { phase: 'prefetch.cancel.before', elapsedMs: 5_000, traceElapsedMs: 5_000 },
+      { phase: 'prefetch.cancel.after', elapsedMs: 5_000, traceElapsedMs: 5_000 },
+      { phase: 'prefetch.settle.before', elapsedMs: 5_000, traceElapsedMs: 5_000 },
+      { phase: 'prefetch.settle.after', elapsedMs: 5_000, traceElapsedMs: 5_000 },
+    ]);
+    expect(new Set(diagnostics.map(({ traceId }) => traceId)).size).toBe(1);
+    expect(diagnostics.find(({ phase }) => phase === 'prefetch.schedule')).toMatchObject({
+      tableHash: expect.stringMatching(/^[0-9a-f]{24}$/),
+    });
+    for (const record of diagnostics) {
+      expect(record.appHash).toMatch(/^[0-9a-f]{24}$/);
+      expect(record.classHash).toMatch(/^[0-9a-f]{24}$/);
+      expect(record.objectHash).toMatch(/^[0-9a-f]{24}$/);
+      expect(record.elapsedMs).toBeGreaterThanOrEqual(0);
+      expect(record.traceElapsedMs).toBeGreaterThanOrEqual(record.elapsedMs);
+      expect(Object.values(record)).not.toContain('rows');
+    }
+    const serializedDiagnostics = JSON.stringify(diagnostics);
+    for (const rawId of [incidentApp, className, objectId, incidentIdentity.supervisorKey, 'a'.repeat(64)]) {
+      expect(serializedDiagnostics).not.toContain(rawId);
+    }
     resumed = true;
-    await expect(createSupervisor().migrateFromWfpShim(identity)).resolves.toMatchObject({ status: 'migrated' });
+    await expect(createSupervisor().migrateFromWfpShim(incidentIdentity)).resolves.toMatchObject({ status: 'migrated' });
   });
 
   it('retries a rejected prefetch from the next uncommitted cursor without importing the previous page again', async () => {

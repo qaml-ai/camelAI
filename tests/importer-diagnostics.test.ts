@@ -50,7 +50,8 @@ function importer(log = vi.fn<DiagnosticLog>()) {
   }
   const source = MIGRATION_IMPORTER_FACET_SOURCE
     .replace('import { DurableObject } from "cloudflare:workers";', '')
-    .replace('export class ChiridionMigrationImporterDO', 'class ChiridionMigrationImporterDO');
+    .replace('export class ChiridionMigrationImporterDO', 'class ChiridionMigrationImporterDO')
+    .replace(/\nexport default [\s\S]*$/, '');
   const factory = new Function('DurableObject', 'crypto', 'TextEncoder', 'console',
     `${source}\nreturn ChiridionMigrationImporterDO;`) as (
     base: typeof TestDurableObject,

@@ -126,8 +126,16 @@ hung-invocation cancellation.
 
 `shim_ready` / `already_current` used to check only that the installed source had
 an identity resolver. It did not probe a DO or compare HMAC keys. Current runs
-compare/regenerate the whole recognized generated shim, align its embedded key
-with the completer's current key, and label that event `installed_source_only`.
+regenerate the whole recognized generated shim from the installed API binding
+metadata and the completer's current key, and label that event
+`installed_source_only`. No old HMAC, binding-map, or secret-list constant needs
+to be parsed. In particular, the first six generator revisions predate
+`SECRET_NAMES`. Every historical exported class stays exported, including
+unbound classes; namespace bindings, other bindings, application secrets, extra
+modules, and assets are preserved without storage migrations. The old discovery
+callback literal is preserved where readable, with the current environment's
+callback as a fallback. Non-shim/rolled-back scripts are refused with
+`errorCode: SHIM_NOT_GENERATED` before any upload.
 No source check can prove that an already-resident DO has switched implementations.
 
 Before version 2 the only explicit 503 reachable at `/__migrate/freeze` was failed

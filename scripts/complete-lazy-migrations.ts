@@ -37,7 +37,7 @@ import {
 } from '../workers/dispatcher/src/dynamic/migration-protocol';
 import type { MigrationVerification } from '../workers/dispatcher/src/dynamic/supervisor-do';
 import { normalizeImportError, type ImportErrorEnvelope } from '../workers/dispatcher/src/dynamic/import-errors';
-import { refreshLazyShim } from './lib/refresh-lazy-shim';
+import { refreshLazyShim, ShimRefreshError } from './lib/refresh-lazy-shim';
 
 const ACCOUNT_ID = '85bbd288051330fb51ee1c86031a299b';
 export const ENV_CONFIG = {
@@ -679,6 +679,7 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
   const shim = await refreshLazyShim({
     apiToken: ctx.apiToken, hmacSecret: ctx.hmacSecret, accountId: ACCOUNT_ID, namespace: ENV_CONFIG[ctx.env].dispatchNamespace,
     script: plan.script, fetcher: ctx.fetcher,
+    discoveryWebhookUrl: `${ENV_CONFIG[ctx.env].dispatcherOrigin}/__chiridion_migrate/alarm-discovered?appId=${encodeURIComponent(plan.script)}`,
   });
   ctx.log({ event: 'shim_ready', script: plan.script, status: shim, verified: 'installed_source_only' });
   const markerKey = dynamicDoHexRoutingKey(plan.script);
@@ -809,7 +810,8 @@ export async function main() {
     } catch (error) {
       // Leave the app dynamic_migrating (still serving) and move on.
       appErrors += 1;
-      ctx.log({ event: 'app_error', script, error: error instanceof Error ? error.message : String(error) });
+      ctx.log({ event: 'app_error', script, error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof ShimRefreshError ? { errorCode: error.errorCode } : {}) });
     }
     if (opts.dryRun || plans.length % 10 === 0) fs.writeFileSync(opts.out, JSON.stringify(plans, null, 2));
   }

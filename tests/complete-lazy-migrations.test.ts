@@ -23,7 +23,10 @@ import {
 import { refreshLazyShim } from '../scripts/lib/refresh-lazy-shim';
 import { verifyMigrationSignature, MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from '../workers/dispatcher/src/dynamic/migration-protocol';
 
-vi.mock('../scripts/lib/refresh-lazy-shim', () => ({ refreshLazyShim: vi.fn(async () => 'already_current') }));
+vi.mock('../scripts/lib/refresh-lazy-shim', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../scripts/lib/refresh-lazy-shim')>(),
+  refreshLazyShim: vi.fn(async () => 'already_current'),
+}));
 beforeEach(() => vi.clearAllMocks());
 
 const HEX = 'a'.repeat(64);

@@ -3,9 +3,12 @@ import { webcrypto } from 'node:crypto';
 import { addLazyShimIdentityResolver, refreshLazyShim } from '../scripts/lib/refresh-lazy-shim';
 import { buildWfpExportShimSource, SHIM_RESOLVE_ID_HANDLER } from '../workers/dispatcher/src/dynamic/export-shim';
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER, signMigrationRequest } from '../workers/dispatcher/src/dynamic/migration-protocol';
+import history from './fixtures/export-shim-history.json';
 
 const secret = 'synthetic-shim-secret';
 const hex = 'a'.repeat(64);
+const bindings = [{ type: 'durable_object_namespace', name: 'STORE', class_name: 'Store', namespace_id: 'ns-id' }];
+const regeneration = { hmacSecret: secret, bindings, script: 'app' };
 const build = () => buildWfpExportShimSource({ classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: secret });
 const formText = (entry: FormDataEntryValue | null): Promise<string> => {
   if (typeof entry === 'string') return Promise.resolve(entry);
@@ -18,6 +21,28 @@ const formText = (entry: FormDataEntryValue | null): Promise<string> => {
     reader.readAsText(entry);
   });
 };
+
+function refreshFixture(source: string, installedBindings: Array<Record<string, unknown>> = bindings) {
+  let uploaded: FormData | undefined;
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/content')) return new Response(source, { headers: { 'cf-entrypoint': 'export-shim.js' } });
+    if (url.endsWith('/settings')) return Response.json({ success: true, result: {
+      bindings: installedBindings, compatibility_date: '2026-07-13', compatibility_flags: ['nodejs_compat'],
+    } });
+    expect(init?.method).toBe('PUT');
+    uploaded = init?.body as FormData;
+    return Response.json({ success: true });
+  });
+  return {
+    fetcher,
+    input: { apiToken: 'fixture', accountId: 'account', namespace: 'ns', script: 'app', hmacSecret: secret, fetcher },
+    upload: () => {
+      if (!uploaded) throw new Error('Expected one upload');
+      return uploaded;
+    },
+  };
+}
 
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 
@@ -45,102 +70,125 @@ describe('lazy shim identity resolution', () => {
     expect(ns.get).not.toHaveBeenCalled();
   });
 
-  it('patches only a recognized old shim and is idempotent', () => {
+  it.each(history.fixtures)('regenerates the complete historical shim from $revision', async ({ source }) => {
+    const fixture = refreshFixture(source, [...bindings, { type: 'secret_text', name: 'KEEP_SECRET' }]);
+    await expect(refreshLazyShim(fixture.input)).resolves.toBe('refreshed');
+    const expected = buildWfpExportShimSource({ ...history.options, hmacSecret: secret });
+    expect(await formText(fixture.upload().get('export-shim.js'))).toBe(expected);
+    const metadata = JSON.parse(await formText(fixture.upload().get('metadata')));
+    expect(metadata.bindings).toEqual(bindings);
+    expect(metadata.keep_bindings).toEqual(['secret_text', 'secret_key']);
+    expect(metadata.keep_assets).toBe(true);
+    expect(metadata).not.toHaveProperty('migrations');
+    expect(addLazyShimIdentityResolver(expected, {
+      ...regeneration, bindings: [...bindings, { type: 'secret_text', name: 'KEEP_SECRET' }],
+    })).toBe(expected);
+  });
+
+  it('regenerates an old shim and leaves an identical current shim unchanged', async () => {
     const latest = build();
     const old = latest.replace(SHIM_RESOLVE_ID_HANDLER, '');
-    expect(addLazyShimIdentityResolver(old)).toBe(latest);
-    expect(addLazyShimIdentityResolver(latest)).toBe(latest);
-    expect(() => addLazyShimIdentityResolver('export default { fetch() {} }')).toThrow(/not the installed export shim/);
+    expect(addLazyShimIdentityResolver(old, regeneration)).toBe(latest);
+    expect(addLazyShimIdentityResolver(latest, regeneration)).toBe(latest);
+    const fixture = refreshFixture(latest);
+    await expect(refreshLazyShim(fixture.input)).resolves.toBe('already_current');
+    expect(fixture.fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+    expect(fixture.fetcher.mock.calls.some(([url]) => String(url).endsWith('/settings'))).toBe(true);
   });
 
-  it('refreshes the existing module while preserving bindings and omitting migrations', async () => {
-    const old = build().replace(SHIM_RESOLVE_ID_HANDLER, '');
-    const bindings = [
-      { type: 'durable_object_namespace', name: 'STORE', class_name: 'Store', namespace_id: 'ns-id' },
-      { type: 'secret_text', name: 'OTHER_SECRET', text: 'fixture-secret' },
+  it('uses installed bindings instead of stale or missing source configuration', async () => {
+    const source = buildWfpExportShimSource({
+      classNames: ['Store', 'UnusedHistoricalClass'], bindingMap: { OLD: 'Store' },
+      hmacSecret: 'obsolete-inline-key', secretNames: ['OBSOLETE_SECRET'],
+    }).replace(/^const (HMAC_SECRET|BINDING_MAP|SECRET_NAMES) = .*;\n/gm, '');
+    const installedBindings = [
+      { type: 'durable_object_namespace', name: 'CURRENT', class_name: 'Store', namespace_id: 'keep-ns' },
+      { type: 'durable_object_namespace', name: 'ADDED', class_name: 'AddedStore' },
+      { type: 'durable_object_namespace', name: 'SELF', class_name: 'SelfStore', script_name: 'app' },
+      { type: 'durable_object_namespace', name: 'EXTERNAL', class_name: 'OtherAppStore', script_name: 'another-app', environment: 'prod' },
+      { type: 'secret_text', name: 'CURRENT_SECRET', text: 'never-upload-secret-value' },
+      { type: 'secret_key', name: 'CURRENT_KEY', algorithm: { name: 'AES-GCM', length: 256 } },
+      { type: 'plain_text', name: 'UNCHANGED', text: 'plain-value' },
+      { type: 'r2_bucket', name: 'ASSETS', bucket_name: 'kept-bucket' },
     ];
-    let uploaded: FormData | undefined;
-    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith('/content')) return new Response(old, { headers: { 'cf-entrypoint': 'export-shim.js' } });
-      if (url.endsWith('/settings')) return Response.json({ success: true, result: {
-        bindings, compatibility_date: '2026-07-13', compatibility_flags: ['nodejs_compat'],
-      } });
-      expect(init?.method).toBe('PUT');
-      uploaded = init?.body as FormData;
-      return Response.json({ success: true });
-    });
-    await expect(refreshLazyShim({ apiToken: 'fixture', accountId: 'account', namespace: 'ns', script: 'app', fetcher })).resolves.toBe('refreshed');
-    const metadata = JSON.parse(await formText(uploaded!.get('metadata')));
-    expect(metadata.bindings).toEqual([bindings[0]]);
+    const fixture = refreshFixture(source, installedBindings);
+    await expect(refreshLazyShim(fixture.input)).resolves.toBe('refreshed');
+    const generated = await formText(fixture.upload().get('export-shim.js'));
+    expect(generated).toContain('export class UnusedHistoricalClass');
+    expect(generated).toContain('export class AddedStore');
+    expect(generated).toContain('export class SelfStore');
+    expect(generated).not.toContain('export class OtherAppStore');
+    expect(generated).toContain('const BINDING_MAP = {"CURRENT":"Store","ADDED":"AddedStore","SELF":"SelfStore"};');
+    expect(generated).toContain('const SECRET_NAMES = ["CURRENT_SECRET","CURRENT_KEY"];');
+    expect(generated).not.toContain('obsolete-inline-key');
+    expect(generated).not.toContain('OBSOLETE_SECRET');
+    expect(generated).not.toContain('never-upload-secret-value');
+    const metadata = JSON.parse(await formText(fixture.upload().get('metadata')));
+    expect(metadata.bindings).toEqual(installedBindings.filter((binding) => !['secret_text', 'secret_key'].includes(binding.type)));
     expect(metadata.keep_bindings).toEqual(['secret_text', 'secret_key']);
     expect(metadata).not.toHaveProperty('migrations');
-    expect(await formText(uploaded!.get('export-shim.js'))).toBe(build());
   });
 
-  it('does no PUT for an up-to-date shim and refuses a restored user script', async () => {
-    const fetcher = vi.fn(async () => new Response(build(), { headers: { 'cf-entrypoint': 'export-shim.js' } }));
-    const input = { apiToken: 'fixture', accountId: 'account', namespace: 'ns', script: 'app', fetcher };
-    await expect(refreshLazyShim(input)).resolves.toBe('already_current');
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    fetcher.mockImplementation(async () => new Response('export default {}', { headers: { 'cf-entrypoint': 'app.js' } }));
-    await expect(refreshLazyShim(input)).rejects.toThrow(/possible rollback/);
-    expect(fetcher).toHaveBeenCalledTimes(2);
+  it.each(['missing', 'expression', 'pretty'])('regenerates recognized shims with %s constant layouts without evaluating old code', (layout) => {
+    const marker = '__shim_source_must_not_execute__';
+    const base = build();
+    const source = layout === 'missing'
+      ? base.replace(/^const (HMAC_SECRET|BINDING_MAP|SECRET_NAMES|DISCOVERY_WEBHOOK_URL) = .*;\n/gm, '')
+      : layout === 'expression'
+        ? base.replace(/^const (HMAC_SECRET|BINDING_MAP|SECRET_NAMES|DISCOVERY_WEBHOOK_URL) = .*;$/gm,
+          `const $1 = (() => { globalThis.${marker} = true; throw new Error("private-source-marker"); })();`)
+        : base.replace('const BINDING_MAP = {"STORE":"Store"};', 'const BINDING_MAP = {\n  "STORE": "Store"\n};');
+    expect(addLazyShimIdentityResolver(source, { ...regeneration, discoveryWebhookUrl: 'https://fallback.invalid/alarm' }))
+      .toBe(buildWfpExportShimSource({
+        classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: secret,
+        discoveryWebhookUrl: layout === 'pretty' ? '' : 'https://fallback.invalid/alarm',
+      }));
+    expect(Object.prototype.hasOwnProperty.call(globalThis, marker)).toBe(false);
   });
 
-  it('refreshes a stale generator even when its identity resolver is present', () => {
-    const latest = build();
-    const old = latest.replace('const SHIM_VERSION = 2;', 'const SHIM_VERSION = 1;');
-    expect(old).not.toBe(latest);
-    expect(old).toContain(SHIM_RESOLVE_ID_HANDLER);
-    expect(addLazyShimIdentityResolver(old)).toBe(latest);
+  it('replaces unknown generated class bodies rather than patching them', () => {
+    const source = build().replace('  static __shimClassName = "Store";',
+      '  static __shimClassName = "LegacyStore";\n  fetch() { throw new Error("old implementation"); }');
+    expect(addLazyShimIdentityResolver(source, regeneration)).toBe(build());
   });
 
-  it('aligns an old inline HMAC key with the current dispatcher key and preserves all other configuration', () => {
-    const options = {
-      classNames: ['Store', 'UnusedHistoricalClass'],
-      bindingMap: { STORE: 'Store' },
-      hmacSecret: 'old-synthetic-key',
-      secretNames: ['KEEP_SECRET'],
-      discoveryWebhookUrl: 'https://discovery.invalid/alarm?token=synthetic',
-    };
-    const original = buildWfpExportShimSource(options);
-    const updated = addLazyShimIdentityResolver(original, '  new-synthetic-key  ');
-    expect(updated).toBe(buildWfpExportShimSource({ ...options, hmacSecret: 'new-synthetic-key' }));
-    expect(updated).toContain('export class UnusedHistoricalClass');
-    expect(updated).not.toContain('old-synthetic-key');
-    expect(addLazyShimIdentityResolver(original)).toBe(original);
+  it.each(['export-shim.js', 'app.js'])('refuses restored tenant code at %s with a safe specific code before uploading', async (entrypoint) => {
+    const source = 'export default { fetch() { throw new Error("private-tenant-marker"); } };';
+    const fixture = refreshFixture(source);
+    fixture.fetcher.mockImplementation(async () => new Response(source, { headers: { 'cf-entrypoint': entrypoint } }));
+    await expect(refreshLazyShim(fixture.input)).rejects.toMatchObject({ errorCode: 'SHIM_NOT_GENERATED' });
+    try { await refreshLazyShim(fixture.input); } catch (error) {
+      expect(String(error)).not.toContain('private-tenant-marker');
+    }
+    expect(fixture.fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
   });
 
-  it('never evaluates configuration expressions or accepts customized DO class overrides', () => {
-    const invalidExpression = build().replace('const HMAC_SECRET = "synthetic-shim-secret";',
-      'const HMAC_SECRET = (() => { throw new Error("do not evaluate synthetic-marker"); })();');
-    expect(() => addLazyShimIdentityResolver(invalidExpression)).toThrow('non-JSON configuration constant');
-    const overridden = build().replace('  static __shimClassName = "Store";',
-      '  static __shimClassName = "Store";\n  fetch() { return new Response("custom"); }');
-    expect(() => addLazyShimIdentityResolver(overridden)).toThrow('unrecognized class declaration');
-    const badIdentity = build().replace('static __shimClassName = "Store"', 'static __shimClassName = "Other"');
-    expect(() => addLazyShimIdentityResolver(badIdentity)).toThrow('class identity is inconsistent');
-  });
-
-  it('refreshes a stale inline HMAC despite already having the resolver', async () => {
-    const old = buildWfpExportShimSource({ classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: 'old-synthetic-key' });
+  it('preserves other modules, all binding metadata, and compatibility settings on upload', async () => {
+    const content = new FormData();
+    content.append('export-shim.js', build().replace(SHIM_RESOLVE_ID_HANDLER, ''));
+    content.append('old-helper.js', new Blob(['export const helper = 1;']), 'old-helper.js');
     let uploaded: FormData | undefined;
+    const installedBindings = [...bindings, { type: 'secret_text', name: 'KEEP', text: 'private-secret' }];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith('/content')) return new Response(old, { headers: { 'cf-entrypoint': 'export-shim.js' } });
-      if (url.endsWith('/settings')) return Response.json({ success: true, result: {
-        bindings: [{ type: 'durable_object_namespace', name: 'STORE', class_name: 'Store' }],
+      if (String(input).endsWith('/content')) {
+        return Object.assign(new Response('', { headers: { 'cf-entrypoint': './export-shim.js', 'Content-Type': 'multipart/form-data; boundary=fixture' } }), {
+          formData: async () => content,
+        });
+      }
+      if (String(input).endsWith('/settings')) return Response.json({ success: true, result: {
+        bindings: installedBindings, compatibility_date: '2026-11-01', compatibility_flags: ['nodejs_compat', 'custom-flag'],
       } });
       uploaded = init?.body as FormData;
       return Response.json({ success: true });
     });
     await expect(refreshLazyShim({ apiToken: 'fixture', accountId: 'account', namespace: 'ns', script: 'app', hmacSecret: secret, fetcher }))
       .resolves.toBe('refreshed');
-    expect(await formText(uploaded!.get('export-shim.js'))).toBe(build());
+    expect(await formText(uploaded!.get('old-helper.js'))).toBe('export const helper = 1;');
     const metadata = JSON.parse(await formText(uploaded!.get('metadata')));
-    expect(metadata).not.toHaveProperty('migrations');
-    expect(metadata.keep_bindings).toEqual(['secret_text', 'secret_key']);
+    expect(metadata).toEqual({
+      main_module: 'export-shim.js', compatibility_date: '2026-11-01', compatibility_flags: ['nodejs_compat', 'custom-flag'],
+      bindings, keep_bindings: ['secret_text', 'secret_key'], keep_assets: true,
+    });
+    expect(JSON.stringify(metadata)).not.toContain('private-secret');
   });
-
 });

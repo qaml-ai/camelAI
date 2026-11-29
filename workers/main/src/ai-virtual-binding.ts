@@ -21,7 +21,7 @@ import {
   runBedrockViaPi,
 } from "./bedrock-pi-adapter";
 import { getHostedVllmPriority } from "./hosted-vllm-priority";
-import { materializeRpcResult } from "./rpc-result";
+import { awaitRpc, materializeRpcResult } from "./rpc-result";
 import { assertUserLlmUsageAccess } from "./user-llm-usage-policy";
 import { recordObservabilityEvent } from "./observability";
 import type { VirtualServiceScope } from "./virtual-service-scope";
@@ -336,7 +336,7 @@ async function readOrgByok(
   props: AIVirtualBindingProps,
 ): Promise<{ provider: ProviderKind; apiKey: string; awsRegion?: string } | null> {
   const orgStub = env.ORG.get(env.ORG.idFromName(props.orgId));
-  const record = materializeRpcResult(await orgStub.getLlmProviderConfig());
+  const record = materializeRpcResult(await awaitRpc(orgStub.getLlmProviderConfig()));
   if (!record) return null;
 
   // Org has BYOK configured but the worker can't decrypt it (missing secret,
@@ -591,7 +591,7 @@ async function checkHostedModelAccess(
   creditFree = false,
 ): Promise<{ creditChargeable: boolean; vllmPriority: string }> {
   const orgStub = env.ORG.get(env.ORG.idFromName(props.orgId));
-  const org = materializeRpcResult(await orgStub.getInfo());
+  const org = materializeRpcResult(await awaitRpc(orgStub.getInfo()));
   if (!org) {
     throw new Error("Organization not found");
   }
@@ -619,7 +619,7 @@ async function checkHostedModelAccess(
   }
   if (creditFree) return { creditChargeable: false, vllmPriority };
   const spentCents = Math.round(
-    Number(await orgStub.getCreditChargeableSpendUsd()) * 100,
+    Number(await awaitRpc(orgStub.getCreditChargeableSpendUsd())) * 100,
   );
   const totalCreditsCents =
     (org.billing_credit_purchase_total_cents ?? 0) +

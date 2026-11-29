@@ -1930,3 +1930,30 @@ describe("parseGenerateImageResponse", () => {
     });
   });
 });
+
+describe("credit refusal releases every OrgDO RPC pipeline", () => {
+  it("rejects promptly with the credits message and disposes each call it made", async () => {
+    const { scope, orgStub } = virtualAiTestScope();
+    const disposed: string[] = [];
+    // Model JsRpcPromise: a thenable carrying Symbol.dispose.
+    const rpc = <T,>(name: string, fn: () => Promise<T>) =>
+      vi.fn(() => {
+        const promise = fn() as Promise<T> & Disposable;
+        promise[Symbol.dispose] = () => { disposed.push(name); };
+        return promise;
+      });
+    orgStub.getLlmProviderConfig = rpc("config", async () => null) as never;
+    orgStub.getInfo = rpc("info", async () => ({
+      billing_status: "active",
+      billing_plan: "payg",
+      billing_credit_purchase_total_cents: 0,
+      billing_credit_grant_total_cents: 0,
+    })) as never;
+    orgStub.getCreditChargeableSpendUsd = rpc("spend", async () => 0) as never;
+
+    await expect(executeVirtualAiRun(scope, "auto", { prompt: "hi" })).rejects.toThrow(
+      /Hosted model credits are used up/,
+    );
+    expect(disposed.sort()).toEqual(["config", "info", "spend"]);
+  });
+});

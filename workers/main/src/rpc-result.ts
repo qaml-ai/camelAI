@@ -12,6 +12,21 @@ export function disposeRpcResource(resource: unknown): void {
 }
 
 /**
+ * Await an RPC call and always release its pipeline, on success AND failure.
+ * A call whose reply is a primitive or an already-copied DTO leaves its
+ * JsRpcPromise pipeline open until the invocation ends; when the invocation
+ * then ends by throwing (e.g. a credit refusal) the runtime reports the
+ * still-pinned pipeline as "code had hung". Disposing after settle removes it.
+ */
+export async function awaitRpc<T>(call: Promise<T>): Promise<T> {
+  try {
+    return await call;
+  } finally {
+    disposeRpcResource(call);
+  }
+}
+
+/**
  * Re-home a ReadableStream received over RPC onto this invocation before it is
  * returned over RPC again.
  *

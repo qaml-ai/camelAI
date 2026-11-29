@@ -224,8 +224,9 @@ export function checkAppQuota(input: {
   rowsRead: number;
   rowsWritten: number;
 }): AppQuotaVerdict {
-  const limits = quotaLimitsForTier(input.tier);
-  if (!limits) return { over: false, day: input.day };
+  // Observe-only: reads the reference table directly, since enforcement is off and quotaLimitsForTier returns null.
+  if (input.tier === 'exempt') return { over: false, day: input.day };
+  const limits = QUOTA_LIMITS_BY_TIER[input.tier];
   if (input.rowsWritten >= limits.maxRowsWrittenPerDay) {
     return { over: true, reason: 'app_daily_rows_written', limit: limits.maxRowsWrittenPerDay, observed: input.rowsWritten, day: input.day };
   }
@@ -263,6 +264,8 @@ export interface AppUsageMetricPoint {
   quotaTripped?: boolean;
   /** Which quota tripped; omitted means the per-shard quota. */
   scope?: 'shard' | 'app';
+  /** True when the quota is over but was not enforced (the per-app quota is observe-only). */
+  observed?: boolean;
 }
 
 export function emitAppUsageMetric(
@@ -279,6 +282,7 @@ export function emitAppUsageMetric(
         point.eventKind,
         point.quotaTier,
         point.scope ?? 'shard',
+        point.observed ? 'observed' : '',
       ],
       doubles: [
         point.rowsRead ?? 0,

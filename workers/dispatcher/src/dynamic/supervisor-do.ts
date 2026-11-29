@@ -73,6 +73,7 @@ interface AppQuotaLocal {
   expiresAt: number;
   inFlight?: Promise<void>;
   failOpenCount: number;
+  observedLogDay?: number;
 }
 
 export const META_QUOTA_KEY = '__chiridion_meta:quota';
@@ -378,16 +379,29 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   /**
-   * Returns the app-level verdict when the app is over its daily total, else null.
-   * Cached for APP_QUOTA_VERDICT_TTL_MS; a refresh is one DO round trip per shard per TTL.
+   * Observe-only: a customer app is never refused, thrown at or deferred for its per-app total.
+   * When over, emit an observed quota_trip metric and log once per app per day.
    */
-  private async checkAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<AppQuotaVerdict | null> {
-    if (!this.env.APP_QUOTA || tier === 'exempt') return null;
+  private async observeAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<void> {
+    if (!this.env.APP_QUOTA || tier === 'exempt') return;
     const local = this.appQuotaState();
     const day = currentUtcDayBucket();
     const fresh = () => local.expiresAt > Date.now() && (local.verdict === undefined || local.verdict.day === day);
     if (!fresh()) await this.flushAppQuota(identity, orgId, tier);
-    return local.verdict?.over && local.verdict.day === day ? local.verdict : null;
+    const verdict = local.verdict;
+    if (!verdict?.over || verdict.day !== day) return;
+    this.appQuotaTripped(identity, orgId, tier);
+    if (local.observedLogDay !== day) {
+      local.observedLogDay = day;
+      console.warn('[app-quota] over per-app daily cap (observe-only, not blocked)', {
+        dispatchScriptName: identity.dispatchScriptName,
+        tier,
+        reason: verdict.reason,
+        limit: verdict.limit,
+        observed: verdict.observed,
+        day,
+      });
+    }
   }
 
   private noteAppQuotaUsage(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier, rowsRead: number, rowsWritten: number): void {
@@ -413,6 +427,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       quotaTier: tier,
       quotaTripped: true,
       scope: 'app',
+      observed: true,
     });
   }
 
@@ -719,21 +734,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         });
       }
 
-      const appVerdict = await this.checkAppLimit(identity, accessInfo.org_id, quotaTier);
-      if (appVerdict) {
-        this.appQuotaTripped(identity, accessInfo.org_id, quotaTier);
-        return createQuotaExceededResponse({
-          request,
-          mainAppUrl: this.env.MAIN_APP_URL,
-          tier: quotaTier,
-          error: 'Durable Object quota exceeded',
-          reason: appVerdict.reason,
-          limit: appVerdict.limit,
-          observed: appVerdict.observed,
-          headerReason: appVerdict.reason ?? 'app_quota_exceeded',
-          retryAfterSeconds: 60,
-        });
-      }
+      await this.observeAppLimit(identity, accessInfo.org_id, quotaTier);
 
       const isWebSocket = request.headers.get('upgrade')?.toLowerCase() === 'websocket';
 
@@ -834,11 +835,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         });
         throw new Error(`Durable Object quota exceeded (${preCheck.reason})`);
       }
-      const appVerdict = await this.checkAppLimit(identity, accessInfo.org_id, quotaTier);
-      if (appVerdict) {
-        this.appQuotaTripped(identity, accessInfo.org_id, quotaTier);
-        throw new Error(`Durable Object quota exceeded (${appVerdict.reason})`);
-      }
+      await this.observeAppLimit(identity, accessInfo.org_id, quotaTier);
 
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
@@ -898,12 +895,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const limits = quotaLimitsForTier(quotaTier);
       const preCheck = checkShardQuota({ tier: quotaTier, daily: quotaState });
       const alarmBudgetSpent = limits !== null && quotaState.alarmsFired >= limits.alarmDailyBudget;
-      const appVerdict = preCheck.allowed && !alarmBudgetSpent
-        ? await this.checkAppLimit(identity, accessInfo.org_id, quotaTier)
-        : null;
-      if (appVerdict) this.appQuotaTripped(identity, accessInfo.org_id, quotaTier);
-      if (!preCheck.allowed || alarmBudgetSpent || appVerdict) {
-        if (!appVerdict) emitAppUsageMetric(this.env.APP_USAGE_AE, {
+      if (preCheck.allowed && !alarmBudgetSpent) await this.observeAppLimit(identity, accessInfo.org_id, quotaTier);
+      if (!preCheck.allowed || alarmBudgetSpent) {
+        emitAppUsageMetric(this.env.APP_USAGE_AE, {
           dispatchScriptName: identity.dispatchScriptName,
           orgId: accessInfo.org_id,
           className: identity.className,

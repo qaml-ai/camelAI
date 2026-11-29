@@ -12,8 +12,14 @@
  * Usage:
  *   npx tsx scripts/migrate-dynamic-workers.ts --cohort a --dry-run
  *   npx tsx scripts/migrate-dynamic-workers.ts --cohort a --script hello--acme85 --env staging
- *   npx tsx scripts/migrate-dynamic-workers.ts --cohort b --script counter--acme85 --singleton-ids name:default
+ *   bun scripts/migrate-dynamic-workers.ts --cohort b --script counter--acme85 --singleton-ids name:default --fresh --max-minutes 90
  *   npx tsx scripts/migrate-dynamic-workers.ts --rollback counter--acme85
+ *
+ * Cohort B requires the dispatcher's verificationVersion=1 and alarmHoldVersion=1
+ * status capabilities before installing the shim. --fresh forces exactly the first
+ * request per shard; an unacknowledged forced request aborts rather than risking an
+ * old checkpoint. The shared import/verification/cutover probe budget defaults to
+ * --max-minutes 90. --dry-run for cohort B is entirely offline.
  */
 
 import fs from 'node:fs';
@@ -32,6 +38,7 @@ import {
 } from '../workers/main/src/dynamic-worker-registry.ts';
 import { hydrateMigratedBindings } from '../workers/main/src/dynamic-migration-bindings.ts';
 import { buildWfpExportShimSource } from '../workers/dispatcher/src/dynamic/export-shim.ts';
+import { importAndVerifyShards, pollMigratedApp, checkMigrationVerificationSupport, finishMigrationAlarmHolds } from './lib/cohort-b-migration.ts';
 import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
@@ -62,6 +69,9 @@ interface CliOptions {
   orgSlug?: string;
   rollback?: string;
   singletonIds: string[];
+  singletonIdsExplicit: boolean;
+  fresh: boolean;
+  maxMinutes: number;
   dryRun: boolean;
   includeEnterprise: boolean;
   skipMigrated: boolean;
@@ -90,10 +100,13 @@ const ENV_CONFIG = {
   },
 } as const;
 
-function parseArgs(argv: string[]): CliOptions {
+export function parseArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
     env: 'staging',
     singletonIds: ['name:default'],
+    singletonIdsExplicit: false,
+    fresh: false,
+    maxMinutes: 90,
     dryRun: false,
     includeEnterprise: false,
     skipMigrated: true,
@@ -119,6 +132,14 @@ function parseArgs(argv: string[]): CliOptions {
       opts.rollback = argv[++i]!;
     } else if (arg === '--singleton-ids' && argv[i + 1]) {
       opts.singletonIds = argv[++i]!.split(',').map((s) => s.trim()).filter(Boolean);
+      opts.singletonIdsExplicit = true;
+      if (!opts.singletonIds.length) throw new Error('--singleton-ids requires at least one object ID');
+    } else if (arg === '--fresh') {
+      opts.fresh = true;
+    } else if (arg === '--max-minutes') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value) || value <= 0) throw new Error('--max-minutes must be a positive number');
+      opts.maxMinutes = value;
     } else if (arg === '--dry-run') {
       opts.dryRun = true;
     } else if (arg === '--include-enterprise') {
@@ -138,6 +159,28 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
   return opts;
+}
+
+export function cohortBDryRunPlan(opts: CliOptions) {
+  return {
+    status: 'dry_run_ready', cohort: 'b', env: opts.env, script: opts.script ?? null,
+    singletonIds: opts.singletonIds, fresh: opts.fresh, budgetMs: 20_000,
+    maxMinutes: opts.maxMinutes, writes: false,
+    steps: [
+      'Read WfP settings and all shard statuses; require dispatcher verification support.',
+      'Back up WfP and store the bundle; install the export shim.',
+      opts.fresh ? 'Send force:true on the first import per shard; prove a new freeze.' : 'Continue existing shard checkpoints.',
+      'Repeat 20000ms imports without force or resume; retry transient failures within the shared deadline.',
+      'Read status for every shard; verify frozen counts, actual integrity, sqlite_sequence and live restored alarm.',
+      'On failure restore WfP and exit non-zero; cut over R2 + KV only after all shards verify.',
+      'Release restored alarm holds after cutover, then poll the app URL for a non-5xx status and latency.',
+    ],
+  };
+}
+
+function printRollback(opts: CliOptions, dispatchScriptName: string) {
+  console.log(`Rollback: bun scripts/migrate-dynamic-workers.ts --env ${opts.env} --rollback ${dispatchScriptName}`);
+  console.log('WARNING: rollback after users wrote on Dynamic loses those writes.');
 }
 
 export function extractOrgSlugFromDispatchName(dispatchScriptName: string): string {
@@ -219,11 +262,15 @@ async function r2GetJson<T>(
   accountId: string,
   bucket: string,
   key: string,
+  strict = false,
 ): Promise<T | null> {
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${bucket}/objects/${encodeURIComponent(key)}`;
   const resp = await fetchWithRetry(url, { headers: { Authorization: `Bearer ${apiToken}` } });
   if (resp.status === 404) return null;
-  if (!resp.ok) return null;
+  if (!resp.ok) {
+    if (strict) throw new Error(`R2 preflight read failed (HTTP ${resp.status})`);
+    return null;
+  }
   return (await resp.json()) as T;
 }
 
@@ -617,6 +664,9 @@ async function migrateSingleScript(
     return { dispatchScriptName, status: 'skipped', reason: 'missing_kv_registry' };
   }
   const registry = JSON.parse(rawRegistry) as Record<string, unknown>;
+  if (opts.cohort === 'b' && registry.runtime_mode && registry.runtime_mode !== 'wfp') {
+    throw new Error('Cohort B requires WfP to be authoritative; refusing to overwrite a live Dynamic app');
+  }
   if (
     opts.skipMigrated &&
     !opts.script &&
@@ -866,7 +916,7 @@ async function migrateSingleScript(
         staticNames: detected.singletonIds,
       };
     }
-    if (detected.isStaticSingleton && detected.singletonIds.length > 0) {
+    if (!opts.singletonIdsExplicit && detected.isStaticSingleton && detected.singletonIds.length > 0) {
       effectiveSingletonIds = detected.singletonIds;
     }
   }
@@ -898,6 +948,24 @@ async function migrateSingleScript(
     hasAssets,
     hasCodemodeLoader,
   };
+
+  const cohortDeadline = Date.now() + opts.maxMinutes * 60_000;
+  const cohortShards = doClasses.flatMap((className) => effectiveSingletonIds.map((objectId) => ({
+    dispatchScriptName, className, objectId, orgId,
+  })));
+  if (opts.cohort === 'b') {
+    printRollback(opts, dispatchScriptName);
+    const pointer = await r2GetJson<{ runtime_mode?: string }>(apiToken, cfg.accountId, cfg.r2Bucket,
+      `dynamic-bundles/${encodeURIComponent(dispatchScriptName)}/latest.json`, true);
+    if (pointer?.runtime_mode && pointer.runtime_mode !== 'wfp') {
+      throw new Error('Existing Dynamic cutover pointer must be rolled back before a fresh cohort B import');
+    }
+    // Older /status handlers cannot verify a completed import. Refuse before installing the shim.
+    await checkMigrationVerificationSupport({
+      origin: cfg.dispatcherOrigin, secret: migrationHmacSecret, shards: cohortShards,
+      fresh: opts.fresh, maxMinutes: opts.maxMinutes, deadline: cohortDeadline,
+    });
+  }
 
   await r2PutJson(apiToken, cfg.accountId, cfg.r2Bucket, `wfp-backups/${dispatchScriptName}.json`, {
     backedUpAt: new Date().toISOString(),
@@ -994,61 +1062,32 @@ async function migrateSingleScript(
 
     if (doClasses.length > 0 && opts.cohort === 'b') {
       try {
-        // Allow any already-warm WfP Durable Object isolate quiet time to reload onto
-        // ChiridionExportShimDO cleanly, retrying up to 4 times if an active DO isolate
-        // hasn't recycled yet (HTTP 405 / non-shim response).
+        // Allow warm WfP isolates to reload the shim before the fresh freeze.
         await new Promise((r) => setTimeout(r, 15_000));
-        for (const className of doClasses) {
-          for (const objectId of effectiveSingletonIds) {
-            let importedPayload: unknown = null;
-            let lastImportErr = '';
-            for (let attempt = 0; attempt < 4; attempt += 1) {
-              if (attempt > 0) await new Promise((r) => setTimeout(r, 5_000));
-              const ts = Date.now();
-              const sig = await signMigrationRequest(
-                migrationHmacSecret,
-                '/__chiridion_migrate/import',
-                ts,
-              );
-              const importResp = await fetch(`${cfg.dispatcherOrigin}/__chiridion_migrate/import`, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  [MIGRATION_TS_HEADER]: String(ts),
-                  [MIGRATION_SIG_HEADER]: sig,
-                },
-                body: JSON.stringify({
-                  dispatchScriptName,
-                  className,
-                  objectId,
-                  orgId: String(registry.org_id ?? ''),
-                }),
-              });
-              if (importResp.ok) {
-                importedPayload = await importResp.json();
-                break;
-              }
-              const errBody = await importResp.text();
-              lastImportErr = `Shard import failed for ${dispatchScriptName}:${className}:${objectId} (${importResp.status}): ${errBody}`;
-              if (!errBody.includes('HTTP 405') && !errBody.includes('non-shim response')) {
-                break;
-              }
-            }
-            if (!importedPayload) {
-              throw new Error(lastImportErr);
-            }
-            importedShards.push(importedPayload);
-          }
-        }
+        importedShards = await importAndVerifyShards({
+          origin: cfg.dispatcherOrigin, secret: migrationHmacSecret, shards: cohortShards,
+          fresh: opts.fresh, maxMinutes: opts.maxMinutes, deadline: cohortDeadline,
+        });
       } catch (importErr) {
         // Auto-restore original WfP script immediately so no app is ever left stranded on 503.
-        await restoreWfpScriptFromBundle({
-          apiToken,
-          accountId: cfg.accountId,
-          namespace: cfg.dispatchNamespace,
-          dispatchScriptName,
-          bundle: bundleRecord,
-        }).catch(() => {});
+        try {
+          await restoreWfpScriptFromBundle({
+            apiToken, accountId: cfg.accountId, namespace: cfg.dispatchNamespace,
+            dispatchScriptName, bundle: { ...bundleRecord, modules: originalModules },
+          });
+          console.error('ABORT: WfP restored; no cutover performed. Re-run with --fresh after investigating.');
+          console.error('Check the WfP alarm schedule if its source alarm expired while the export shim was installed.');
+        } catch {
+          throw new Error('ABORT: import/verification failed AND WfP restore failed; manual restoration required', { cause: importErr });
+        }
+        try {
+          await finishMigrationAlarmHolds({
+            origin: cfg.dispatcherOrigin, secret: migrationHmacSecret, shards: cohortShards,
+            fresh: opts.fresh, maxMinutes: opts.maxMinutes,
+          }, 'cancel');
+        } catch {
+          console.error('ALARM cleanup failed: WfP is restored but Dynamic alarm holds need cancellation.');
+        }
         throw importErr;
       }
     }
@@ -1064,15 +1103,42 @@ async function migrateSingleScript(
     do_classes: doClasses,
     has_assets: hasAssets,
     migrated_at: new Date().toISOString(),
+    ...(opts.cohort === 'b' ? { migration_shards: cohortShards.map(({ className, objectId }) => ({ className, objectId })) } : {}),
   };
-  await r2PutJson(
-    apiToken,
-    cfg.accountId,
-    cfg.r2Bucket,
-    `dynamic-bundles/${encodeURIComponent(dispatchScriptName)}/latest.json`,
-    nextRegistry,
-  );
-  await kvPut(apiToken, cfg.accountId, cfg.appKvId, registryKey, JSON.stringify(nextRegistry));
+  try {
+    await r2PutJson(
+      apiToken,
+      cfg.accountId,
+      cfg.r2Bucket,
+      `dynamic-bundles/${encodeURIComponent(dispatchScriptName)}/latest.json`,
+      nextRegistry,
+    );
+    await kvPut(apiToken, cfg.accountId, cfg.appKvId, registryKey, JSON.stringify(nextRegistry));
+  } catch (error) {
+    if (opts.cohort === 'b') {
+      console.error('CUTOVER incomplete: Dynamic traffic may already be active. Inspect routing before manual rollback.');
+    }
+    throw error;
+  }
+
+  let appProbe: { status: number; latencyMs: number } | undefined;
+  if (opts.cohort === 'b') {
+    console.log('CUTOVER complete (R2 + KV); polling app. Automatic rollback is disabled after cutover.');
+    const appUrl = opts.env === 'prod'
+      ? `https://${scriptName}-${orgSlug}.camelai.app/`
+      : `https://${scriptName}-${orgSlug}.staging.camelai.app/`;
+    try {
+      await finishMigrationAlarmHolds({
+        origin: cfg.dispatcherOrigin, secret: migrationHmacSecret, shards: cohortShards,
+        fresh: opts.fresh, maxMinutes: opts.maxMinutes, deadline: cohortDeadline,
+      }, 'release');
+      appProbe = await pollMigratedApp(appUrl, { maxMinutes: opts.maxMinutes, deadline: cohortDeadline });
+    } catch (error) {
+      console.error('POST-CUTOVER probe failed: the app remains on Dynamic. Inspect before using the printed rollback command.');
+      throw error;
+    }
+    console.log(`SUCCESS: ${dispatchScriptName} verified, cut over, and responding HTTP ${appProbe.status}`);
+  }
 
   return {
     dispatchScriptName,
@@ -1081,12 +1147,28 @@ async function migrateSingleScript(
     bundle_r2_key: bundleR2Key,
     quota_tier: quotaTier,
     importedShards,
+    ...(appProbe ? { appProbe } : {}),
     ...(exportedSecrets ? { exportedSecrets } : {}),
   };
 }
 
-async function main() {
+export async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.fresh && opts.cohort !== 'b') throw new Error('--fresh requires --cohort b');
+  if (opts.cohort === 'b' && opts.script === 'freight-analyzer--gmie6a' && !opts.fresh) {
+    throw new Error('freight-analyzer--gmie6a has stale checkpoints; --fresh is required');
+  }
+  // An offline plan: no credentials, network, KV/R2, or local progress-log writes.
+  if (opts.dryRun && opts.cohort === 'b') {
+    console.log(JSON.stringify(cohortBDryRunPlan(opts), null, 2));
+    if (opts.script) printRollback(opts, opts.script);
+    return;
+  }
+  if (opts.dryRun && opts.rollback) {
+    console.log(JSON.stringify({ status: 'dry_run_ready', action: 'rollback', script: opts.rollback, writes: false }));
+    printRollback(opts, opts.rollback);
+    return;
+  }
   const apiToken = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || '';
   const migrationHmacSecret = process.env.MIGRATION_HMAC_SECRET || process.env.TOKEN_SIGNING_SECRET || '';
   if (!apiToken) {
@@ -1096,6 +1178,7 @@ async function main() {
   const cfg = ENV_CONFIG[opts.env];
 
   if (opts.rollback) {
+    printRollback(opts, opts.rollback);
     const key = `script:${opts.rollback}`;
     const raw = await kvGet(apiToken, cfg.accountId, cfg.appKvId, key);
     if (!raw) throw new Error(`Registry key not found: ${key}`);
@@ -1126,6 +1209,16 @@ async function main() {
       { method: 'DELETE', headers: { Authorization: `Bearer ${apiToken}` } },
     ).catch(() => {});
     await kvPut(apiToken, cfg.accountId, cfg.appKvId, key, JSON.stringify(parsed));
+    if (Array.isArray(parsed.migration_shards) && parsed.migration_shards.length > 0) {
+      if (!migrationHmacSecret) throw new Error('WfP routing restored, but MIGRATION_HMAC_SECRET is required to cancel pending alarm holds');
+      await finishMigrationAlarmHolds({
+        origin: cfg.dispatcherOrigin, secret: migrationHmacSecret,
+        shards: parsed.migration_shards.map((shard: { className: string; objectId: string }) => ({
+          dispatchScriptName: opts.rollback!, className: shard.className, objectId: shard.objectId,
+          orgId: String(parsed.org_id ?? ''),
+        })), fresh: false, maxMinutes: opts.maxMinutes,
+      }, 'cancel');
+    }
     console.log(JSON.stringify({ ok: true, action: 'rollback', dispatchScriptName: opts.rollback, runtime_mode: 'wfp', restoredWfp }));
     return;
   }
@@ -1184,6 +1277,9 @@ async function main() {
       const script = targets[idx]!;
       try {
         const outcome = await migrateSingleScript(opts, apiToken, migrationHmacSecret, script);
+        if (opts.script && opts.cohort === 'b' && outcome.status !== 'migrated' && outcome.status !== 'dry_run_ready') {
+          process.exitCode = 1;
+        }
         if (outcome.status === 'migrated' || outcome.status === 'dry_run_ready') {
           matchedCount += 1;
         }
@@ -1191,6 +1287,7 @@ async function main() {
         console.log(line);
         fs.appendFileSync(opts.logFile, `${line}\n`);
       } catch (error) {
+        process.exitCode = 1;
         const line = JSON.stringify({
           ts: new Date().toISOString(),
           dispatchScriptName: script,

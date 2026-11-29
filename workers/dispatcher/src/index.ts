@@ -1175,6 +1175,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
         resume?: boolean;
         budgetMs?: number;
         orgId?: string;
+        holdAlarmUntilCutover?: boolean;
       };
       if (!body.dispatchScriptName || !body.className || !body.objectId) {
         return Response.json({ ok: false, error: 'Missing migration identity fields' }, { status: 400 });
@@ -1194,6 +1195,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
             resume: body.resume,
             budgetMs: body.budgetMs,
             orgId: body.orgId,
+            holdAlarmUntilCutover: body.holdAlarmUntilCutover === true,
           },
         );
         return Response.json({ ok: true, supervisorKey, ...result });
@@ -1502,6 +1504,32 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
         assetCount,
         samplePaths: Object.keys(manifest).slice(-8),
       });
+    }
+
+    if (url.pathname === '/__chiridion_migrate/alarm-hold' && request.method === 'POST') {
+      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
+      const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
+      const className = url.searchParams.get('className')?.trim() || '';
+      const objectId = url.searchParams.get('objectId')?.trim() || '';
+      const valid = secret && dispatchScriptName && className && objectId
+        ? await verifyMigrationSignature(
+            secret,
+            `alarm-hold:${dispatchScriptName}:${className}:${objectId}`,
+            request.headers.get(MIGRATION_SIG_HEADER),
+            request.headers.get(MIGRATION_TS_HEADER),
+          )
+        : false;
+      if (!valid) return new Response('Forbidden', { status: 403 });
+      if (!env.TENANT_DO_SUPERVISOR) {
+        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
+      }
+      const body = (await request.json()) as { action?: string };
+      if (body.action !== 'release' && body.action !== 'cancel') {
+        return Response.json({ ok: false, error: 'Expected alarm hold action release or cancel' }, { status: 400 });
+      }
+      const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
+      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+      return Response.json({ ok: true, supervisorKey, ...(await stub.finishMigrationAlarmHold(body.action)) });
     }
 
     // Operator read-only views for a lazy import. Both are signed over the exact target so a

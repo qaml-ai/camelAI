@@ -240,14 +240,40 @@ export class ChiridionMigrationImporterDO extends DurableObject {
         const countRow = sql.exec("SELECT count(*) AS c FROM " + quoteIdent(meta.name)).one();
         tableCounts[meta.name] = Number(countRow?.c ?? 0);
       }
+      // A fresh replay must not silently retain tables removed since the previous attempt.
+      const expectedTables = new Set((body.schema || []).filter(item => item.type === "table").map(item => item.name));
+      const sourceShadows = new Set();
+      for (const item of body.schema || []) {
+        if (item.type === "table" && /^CREATE\\s+VIRTUAL\\s+TABLE\\b/i.test(String(item.sql || "").trim())) {
+          for (const suffix of ["_data", "_idx", "_content", "_docsize", "_config"]) {
+            sourceShadows.add(String(item.name).toLowerCase() + suffix);
+          }
+        }
+      }
+      const targetTables = sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*'").toArray();
+      for (const table of targetTables) {
+        if (!expectedTables.has(table.name) && !sourceShadows.has(String(table.name).toLowerCase())) {
+          const countRow = sql.exec("SELECT count(*) AS c FROM " + quoteIdent(table.name)).one();
+          tableCounts[table.name] = Number(countRow?.c ?? 0);
+        }
+      }
       const kvCount = await countKvEntries(this.ctx.storage);
+      // Read the stored values back; input sequence values and a successful replay are not verification.
+      const hasSequence = sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").toArray().length > 0;
+      const sqliteSequence = hasSequence
+        ? sql.exec("SELECT name, seq FROM sqlite_sequence ORDER BY name").toArray().map((entry) => ({ name: entry.name, seq: Number(entry.seq) }))
+        : [];
+      const integrityResults = [...sql.exec("PRAGMA quick_check").raw()].map((row) => String(row[0]));
+      const integrityOk = integrityResults.length === 1 && integrityResults[0] === "ok";
 
       return Response.json({
-        ok: true,
-        integrityOk: true,
+        ok: integrityOk,
+        integrityOk,
+        integrityResults,
+        sqliteSequence,
         kvCount,
         tableCounts,
-      });
+      }, { status: integrityOk ? 200 : 500 });
     }
 
     return Response.json({ ok: false, error: "Unknown importer path" }, { status: 404 });

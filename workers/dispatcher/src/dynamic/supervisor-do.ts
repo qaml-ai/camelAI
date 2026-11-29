@@ -81,6 +81,13 @@ interface AppQuotaLocal {
 
 export const META_QUOTA_KEY = '__chiridion_meta:quota';
 const META_MIGRATION_KEY = '__chiridion_meta:migration';
+const MIGRATION_VERIFICATION_KEY = '__chiridion_migration_verification';
+const MIGRATION_ALARM_HOLD_KEY = '__chiridion_migration_alarm_hold';
+const MIGRATION_ALARM_CANCELLED_KEY = '__chiridion_migration_alarm_cancelled';
+
+interface MigrationAlarmHold {
+  sourceAlarmMs: number;
+}
 
 export interface SupervisorIdentity {
   supervisorKey: string;
@@ -98,6 +105,25 @@ export interface SupervisorMigrationState {
   legacyHexId?: string;
   migratedAt?: string;
   sourceDigest?: string;
+}
+
+export interface MigrationVerification {
+  startedAt: number;
+  completedAt: number;
+  source: {
+    tableCounts: Record<string, number>;
+    kvCount: number;
+    sqliteSequence: Array<{ name: string; seq: number }>;
+    autoIncrementTables: string[];
+    alarmMs: number | null;
+  };
+  target: {
+    tableCounts: Record<string, number>;
+    kvCount: number;
+    sqliteSequence: Array<{ name: string; seq: number }>;
+    integrityOk: boolean;
+    alarmMs: number | null;
+  };
 }
 
 export interface SupervisorEnv {
@@ -187,6 +213,7 @@ interface MigrationCheckpoint {
   kvDone: boolean;
   streamedKvCount: number;
   startedAt: number;
+  holdAlarmUntilCutover?: boolean;
   /** Adaptive page sizes. Halved when a prior attempt died (OOM/reset) mid-page. */
   sqlLimit?: number;
   kvLimit?: number;
@@ -960,6 +987,15 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   async alarm(): Promise<void> {
+    // Explicit cohort-B imports must keep tenant alarms alive until the operator finishes cutover.
+    // This must precede identity/bundle resolution: a pre-cutover shard has no published bundle yet.
+    const hold = this.ctx.storage.kv.get<MigrationAlarmHold>(MIGRATION_ALARM_HOLD_KEY);
+    if (hold) {
+      const alarmMs = Math.max(Date.now() + 1_000, hold.sourceAlarmMs);
+      await this.ctx.storage.setAlarm(alarmMs);
+      this.updateMigrationReceiptAlarm(alarmMs);
+      return;
+    }
     const startedAt = Date.now();
     const identity = await this.ensureIdentity();
     if (!identity) return;
@@ -1135,6 +1171,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
    * position and counts. Never runs the migration gate, never writes, never touches the facet.
    */
   async getMigrationStatus(): Promise<{
+    verificationVersion: 1;
+    alarmHoldVersion: 1;
+    alarmHeld: boolean;
+    verification: MigrationVerification | null;
     state: SupervisorMigrationState | null;
     checkpoint: null | {
       databaseSize: number;
@@ -1160,6 +1200,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const cp = await this.ctx.storage.get<MigrationCheckpoint>(MIGRATION_CHECKPOINT_KEY);
     const alarmMs = await this.ctx.storage.getAlarm();
     return {
+      verificationVersion: 1,
+      alarmHoldVersion: 1,
+      alarmHeld: this.ctx.storage.kv.get(MIGRATION_ALARM_HOLD_KEY) !== undefined,
+      verification: this.ctx.storage.kv.get<MigrationVerification>(MIGRATION_VERIFICATION_KEY) ?? null,
       state,
       alarmMs: alarmMs ?? null,
       checkpoint: cp
@@ -1183,6 +1227,40 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           }
         : null,
     };
+  }
+
+  private updateMigrationReceiptAlarm(alarmMs: number | null): void {
+    const verification = this.ctx.storage.kv.get<MigrationVerification>(MIGRATION_VERIFICATION_KEY);
+    if (!verification) return;
+    this.ctx.storage.kv.put<MigrationVerification>(MIGRATION_VERIFICATION_KEY, {
+      ...verification,
+      target: { ...verification.target, alarmMs },
+    });
+  }
+
+  /** Explicit operator completion: release only after cutover, cancel after restoring WfP. */
+  async finishMigrationAlarmHold(action: 'release' | 'cancel'): Promise<{
+    status: 'released' | 'cancelled' | 'not_held';
+    alarmMs: number | null;
+  }> {
+    // A timed-out importer may still be finalizing. Cancellation must survive until it observes it.
+    if (action === 'cancel') this.ctx.storage.kv.put(MIGRATION_ALARM_CANCELLED_KEY, true);
+    const hold = this.ctx.storage.kv.get<MigrationAlarmHold>(MIGRATION_ALARM_HOLD_KEY);
+    if (!hold) return { status: 'not_held', alarmMs: (await this.ctx.storage.getAlarm()) ?? null };
+    if (action === 'cancel') {
+      await this.ctx.storage.deleteAlarm();
+      this.ctx.storage.kv.delete(MIGRATION_ALARM_HOLD_KEY);
+      this.updateMigrationReceiptAlarm(null);
+      return { status: 'cancelled', alarmMs: null };
+    }
+    let alarmMs = await this.ctx.storage.getAlarm();
+    if (alarmMs === null || alarmMs === undefined) {
+      alarmMs = Math.max(Date.now() + 1_000, hold.sourceAlarmMs);
+      await this.ctx.storage.setAlarm(alarmMs);
+    }
+    this.ctx.storage.kv.delete(MIGRATION_ALARM_HOLD_KEY);
+    this.updateMigrationReceiptAlarm(alarmMs);
+    return { status: 'released', alarmMs };
   }
 
   async setMigrationState(state: SupervisorMigrationState): Promise<void> {
@@ -1243,9 +1321,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
    */
   async migrateFromWfpShim(
     identityInput: SupervisorIdentity,
-    options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier },
+    options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier; holdAlarmUntilCutover?: boolean },
   ): Promise<MigrationRunResult> {
     if (this.migrationInFlight) {
+      if (options?.force) {
+        throw new Error('Fresh migration refused: another import is in progress');
+      }
       return this.migrationInFlight;
     }
     const run = this.runMigrationFromWfpShim(identityInput, options);
@@ -1261,7 +1342,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   private async runMigrationFromWfpShim(
     identityInput: SupervisorIdentity,
-    options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier },
+    options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier; holdAlarmUntilCutover?: boolean },
   ): Promise<MigrationRunResult> {
     const callStartedAt = Date.now();
     const budgetMs =
@@ -1288,6 +1369,13 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       storedCheckpoint && (options?.resume || !options?.force) ? storedCheckpoint : null;
 
     if (!checkpoint) {
+      // A receipt from an older import cannot verify this freeze, even if a fresh attempt fails.
+      this.ctx.storage.kv.delete(MIGRATION_VERIFICATION_KEY);
+      if (options?.force) {
+        this.ctx.storage.kv.delete(MIGRATION_ALARM_HOLD_KEY);
+        this.ctx.storage.kv.delete(MIGRATION_ALARM_CANCELLED_KEY);
+        await this.ctx.storage.deleteAlarm();
+      }
       await this.ctx.storage.delete(MIGRATION_CHECKPOINT_KEY);
       let freeze: FreezeResponsePayload | null = null;
       let lastFreezeErr: unknown = null;
@@ -1365,7 +1453,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       // Abort any running facet cleanly before mounting the one-shot importer facet on `"main"`.
       this.abortMainFacet('Mounting privileged migration importer facet');
 
-      const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v7', () => ({
+      const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v8', () => ({
         compatibilityDate: '2026-07-13',
         compatibilityFlags: ['nodejs_compat'],
         mainModule: '__chiridion_importer.js',
@@ -1416,13 +1504,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         kvDone: false,
         streamedKvCount: 0,
         startedAt: callStartedAt,
+        holdAlarmUntilCutover: options?.holdAlarmUntilCutover,
       };
       await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
     } else if (existing?.status !== 'in_progress') {
       await this.setMigrationState({ status: 'in_progress', legacyHexId: checkpoint.freeze.hexId });
     }
 
-    const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v7', () => ({
+    const importerWorker = this.env.USER_APP_LOADER.get('__chiridion_migration_importer_v8', () => ({
       compatibilityDate: '2026-07-13',
       compatibilityFlags: ['nodejs_compat'],
       mainModule: '__chiridion_importer.js',
@@ -1617,11 +1706,24 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const finalized = (await finalizeResp.json()) as {
         ok: boolean;
         integrityOk: boolean;
+        sqliteSequence: Array<{ name: string; seq: number }>;
         kvCount: number;
         tableCounts: Record<string, number>;
       };
-      if (!finalizeResp.ok || !finalized.integrityOk) {
+      if (!finalizeResp.ok || !finalized.ok || finalized.integrityOk !== true) {
         throw new Error(`Importer finalize/integrity_check failed: ${JSON.stringify(finalized)}`);
+      }
+      const autoIncrementTables = cleanSchema
+        .filter((item) => item.type === 'table' && /\bAUTOINCREMENT\b/i.test(item.sql))
+        .map((item) => item.name);
+      const sourceSequences = new Map(freeze.sqliteSequence.map((entry) => [entry.name, entry.seq]));
+      const targetSequences = new Map((finalized.sqliteSequence ?? []).map((entry) => [entry.name, entry.seq]));
+      if (
+        !Array.isArray(finalized.sqliteSequence) ||
+        freeze.sqliteSequence.some((entry) => targetSequences.get(entry.name) !== entry.seq) ||
+        autoIncrementTables.some((name) => !sourceSequences.has(name) || !targetSequences.has(name))
+      ) {
+        throw new Error(`Migration sqlite_sequence mismatch for ${identity.supervisorKey}`);
       }
 
       // 5. Verify final counts & frozen state against the WfP shard (<20ms via /__migrate/verify-counts)
@@ -1656,10 +1758,13 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
 
       const countsOk =
+        Object.keys(finalized.tableCounts).every((name) => cleanTables.some((table) => table.name === name)) &&
+        finalized.kvCount === freeze.kvCount &&
         finalized.kvCount === verifyCounts.kvCount &&
         checkpoint.streamedKvCount === verifyCounts.kvCount &&
         cleanTables.every(
           (t) =>
+            finalized.tableCounts[t.name] === t.rowCount &&
             finalized.tableCounts[t.name] === verifyCounts.tableCounts[t.name] &&
             checkpoint.streamedRowCounts[t.name] === verifyCounts.tableCounts[t.name],
         );
@@ -1687,11 +1792,41 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         .map((b) => b.toString(16).padStart(2, '0'))
         .join('');
 
-      // 6. Restore pending alarm on supervisor if scheduled in the future
-      if (verifyCounts.alarmMs !== null) {
-        await this.ctx.storage.setAlarm(Math.max(Date.now() + 1_000, verifyCounts.alarmMs));
+      // The shim can consume the source alarm during a long import. The original freeze is authoritative.
+      const holdAlarmUntilCutover = checkpoint.holdAlarmUntilCutover || options?.holdAlarmUntilCutover;
+      if (holdAlarmUntilCutover && this.ctx.storage.kv.get(MIGRATION_ALARM_CANCELLED_KEY)) {
+        throw new Error('Migration cancelled before cutover');
+      }
+      let restoredAlarmMs: number | null = null;
+      if (freeze.alarmMs !== null) {
+        restoredAlarmMs = Math.max(Date.now() + 1_000, freeze.alarmMs);
+        if (holdAlarmUntilCutover) {
+          this.ctx.storage.kv.put<MigrationAlarmHold>(MIGRATION_ALARM_HOLD_KEY, { sourceAlarmMs: freeze.alarmMs });
+        }
+        await this.ctx.storage.setAlarm(restoredAlarmMs);
+      } else {
+        await this.ctx.storage.deleteAlarm();
       }
 
+      // Persist independently of the checkpoint so the operator can verify after completion and cold starts.
+      this.ctx.storage.kv.put<MigrationVerification>(MIGRATION_VERIFICATION_KEY, {
+        startedAt: checkpoint.startedAt,
+        completedAt: Date.now(),
+        source: {
+          tableCounts: Object.fromEntries(cleanTables.map((table) => [table.name, table.rowCount])),
+          kvCount: freeze.kvCount,
+          sqliteSequence: freeze.sqliteSequence,
+          autoIncrementTables,
+          alarmMs: freeze.alarmMs,
+        },
+        target: {
+          tableCounts: finalized.tableCounts,
+          kvCount: finalized.kvCount,
+          sqliteSequence: finalized.sqliteSequence,
+          integrityOk: finalized.integrityOk,
+          alarmMs: restoredAlarmMs,
+        },
+      });
       await this.ctx.storage.delete(MIGRATION_CHECKPOINT_KEY);
       await this.setMigrationState({
         status: 'migrated',

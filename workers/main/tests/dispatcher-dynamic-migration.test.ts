@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { env as testEnv, runInDurableObject } from 'cloudflare:test';
 
 const enforcement = vi.hoisted(() => ({ on: false }));
 vi.mock('../../dispatcher/src/dynamic/quota-policy', async (importOriginal) => {
@@ -11,6 +12,7 @@ import { dispatchDynamicWorkerEdge } from '../../dispatcher/src/dynamic/edge-dis
 import { TenantDoRouter, type TenantDoRouterProps } from '../../dispatcher/src/dynamic/entrypoints';
 import { currentUtcDayBucket, nextUtcDayStartMs, type PersistedShardQuotaState } from '../../dispatcher/src/dynamic/quota-policy';
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
+import { MIGRATION_IMPORTER_FACET_SOURCE } from '../../dispatcher/src/dynamic/importer-facet';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
 import { dynamicBundleObjectKey, dynamicCutoverPointerKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
 
@@ -81,7 +83,7 @@ function setup(
       case '/__import/rows':
         return Response.json({ ok: true });
       case '/__import/finalize':
-        return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: 2 } });
+        return Response.json({ ok: true, integrityOk: true, sqliteSequence: [], kvCount: 0, tableCounts: { rows: 2 } });
       default:
         throw new Error(`Unexpected importer request ${request.url}`);
     }
@@ -90,6 +92,7 @@ function setup(
   let alarmAt: number | null = null;
   const setAlarm = vi.fn((time: number) => { alarmAt = time; });
   const getAlarm = vi.fn(async () => alarmAt);
+  const deleteAlarm = vi.fn(async () => { alarmAt = null; });
   const startFacet = vi.fn((name: string) => name === 'ChiridionMigrationImporterDO' ? { fetch: importerFetch } : facet);
   type FacetClass = { name: string; code: Promise<WorkerLoaderWorkerCode> };
   type Facet = ReturnType<typeof startFacet>;
@@ -104,11 +107,16 @@ function setup(
     waitUntil: (task: Promise<unknown>) => { backgroundTasks.push(task); },
     storage: {
       get: async (key: string) => values.get(key),
-      kv: { get: (key: string) => values.get(key) },
+      kv: {
+        get: (key: string) => values.get(key),
+        put: (key: string, value: unknown) => { values.set(key, structuredClone(value)); },
+        delete: (key: string) => values.delete(key),
+      },
       put: async (key: string, value: unknown) => { values.set(key, structuredClone(value)); },
       delete: async (key: string) => values.delete(key),
       setAlarm,
       getAlarm,
+      deleteAlarm,
     },
     facets: {
       abort: abortFacet,
@@ -196,7 +204,7 @@ function setup(
     accessInfo: { runtime_mode: mode, is_public: true, org_id: bundle.orgId, bundle_r2_key: recordKey },
   });
   return {
-    edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm, sourceFetch, tenantDoRouter, values, importerFetch,
+    edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm, deleteAlarm, sourceFetch, tenantDoRouter, values, importerFetch,
     workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled,
   };
 }
@@ -716,9 +724,249 @@ describe('TenantObjectSupervisorDO warm facets', () => {
   });
 });
 
+describe('Migration importer verification', () => {
+  it('supports the verification queries against real Durable Object SQLite storage', async () => {
+    const stub = testEnv.ORG.get(testEnv.ORG.idFromName('migration-importer-verification-sql'));
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec('CREATE TABLE migration_verification (id INTEGER PRIMARY KEY AUTOINCREMENT)');
+      state.storage.sql.exec('INSERT INTO migration_verification (id) VALUES (9)');
+      state.storage.sql.exec('DELETE FROM migration_verification');
+      expect([...state.storage.sql.exec('PRAGMA quick_check').raw()]).toEqual([['ok']]);
+      expect(state.storage.sql.exec("SELECT name, seq FROM sqlite_sequence WHERE name = 'migration_verification'").one())
+        .toEqual({ name: 'migration_verification', seq: 9 });
+    });
+  });
+
+  it.each([
+    { quickCheck: ['ok'], expectedStatus: 200, integrityOk: true, extraTable: false },
+    { quickCheck: ['*** in database main ***', 'Page 4 is corrupt'], expectedStatus: 500, integrityOk: false, extraTable: false },
+    { quickCheck: ['ok'], expectedStatus: 200, integrityOk: true, extraTable: true },
+  ])('executes quick_check and returns stored sequences ($expectedStatus, extra table $extraTable)', async ({ quickCheck, expectedStatus, integrityOk, extraTable }) => {
+    const runnerSource = `
+      import { WorkerEntrypoint } from 'cloudflare:workers';
+      import { ChiridionMigrationImporterDO } from './importer.js';
+      export class ImporterVerificationTest extends WorkerEntrypoint {
+        async run(quickCheck, extraTable) {
+          const statements = [];
+          const sql = { exec(query, ...bindings) {
+            statements.push(query);
+            let rows = [];
+            if (query.startsWith('SELECT count(*)')) rows = [{ c: 2 }];
+            else if (query.includes("AND name NOT GLOB 'sqlite_*'")) rows = extraTable ? [{ name: 'rows' }, { name: 'stale' }] : [{ name: 'rows' }];
+            else if (query.startsWith('SELECT name FROM sqlite_master')) rows = [{ name: 'sqlite_sequence' }];
+            else if (query.startsWith('SELECT name, seq FROM sqlite_sequence')) rows = [{ name: 'rows', seq: 12 }];
+            else if (query === 'PRAGMA quick_check') rows = quickCheck.map(value => ({ quick_check: value }));
+            else if (!query.startsWith('PRAGMA defer_foreign_keys') && !query.startsWith('INSERT INTO sqlite_sequence') && !query.startsWith('UPDATE sqlite_sequence')) {
+              throw new Error('Unexpected SQL ' + query);
+            }
+            return { toArray: () => rows, one: () => rows[0], raw: () => rows.map(row => Object.values(row)) };
+          }};
+          const storage = { sql, transactionSync: (fn) => fn(), list: async () => new Map() };
+          const response = await ChiridionMigrationImporterDO.prototype.fetch.call({ ctx: { storage } }, new Request('https://import.internal/__import/finalize', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ schema: [{ type: 'table', name: 'rows' }], tables: [{ name: 'rows' }], sqliteSequence: [{ name: 'rows', seq: 9 }], kvEntries: [] }),
+          }));
+          return { status: response.status, body: await response.json(), statements };
+        }
+      }
+    `;
+    const loader = testEnv.CODE_MODE_LOADER as WorkerLoader & { load(code: WorkerLoaderWorkerCode): WorkerStub };
+    const worker = loader.load({
+      compatibilityDate: '2026-07-13',
+      mainModule: 'runner.js',
+      modules: { 'importer.js': { js: MIGRATION_IMPORTER_FACET_SOURCE }, 'runner.js': { js: runnerSource } },
+      globalOutbound: null,
+    });
+    const runner = worker.getEntrypoint('ImporterVerificationTest') as unknown as {
+      run(results: string[], extraTable: boolean): Promise<{ status: number; body: { integrityOk: boolean; integrityResults: string[]; sqliteSequence: Array<{ name: string; seq: number }>; tableCounts: Record<string, number> }; statements: string[] }>;
+    };
+    const result = await runner.run(quickCheck, extraTable);
+    expect(result.status).toBe(expectedStatus);
+    expect(result.body.integrityOk).toBe(integrityOk);
+    expect(result.body.integrityResults).toEqual(quickCheck);
+    // Deliberately differs from input seq=9, proving that finalize returns read-back values.
+    expect(result.body.sqliteSequence).toEqual([{ name: 'rows', seq: 12 }]);
+    expect(result.statements).toContain('PRAGMA quick_check');
+    expect(result.statements).toContain('SELECT name, seq FROM sqlite_sequence ORDER BY name');
+    expect(result.body.tableCounts).toEqual(extraTable ? { rows: 2, stale: 2 } : { rows: 2 });
+  });
+});
+
 describe('Dynamic Workers DO migration gate', () => {
   beforeEach(clearBundleStoreCachesForTest);
   afterEach(() => vi.restoreAllMocks());
+
+  function completedImportFixture() {
+    const fixture = setup('wfp');
+    const table = { name: 'rows', rowCount: 2, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
+    const freeze = {
+      ok: true, hexId: 'a'.repeat(64), databaseSize: 512, alarmMs: null as number | null, kvCount: 0,
+      sqliteSequence: [{ name: 'rows', seq: 9 }], tables: [table],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY AUTOINCREMENT)' }],
+    };
+    const finalized = { ok: true, integrityOk: true, sqliteSequence: [{ name: 'rows', seq: 9 }], kvCount: 0, tableCounts: { rows: 2 } };
+    fixture.importerFetch.mockImplementation(async (request) =>
+      Response.json(new URL(request.url).pathname === '/__import/finalize' ? finalized : { ok: true }),
+    );
+    fixture.sourceFetch.mockImplementation(async (request) => {
+      switch (new URL(request.url).pathname) {
+        case '/__migrate/freeze': return Response.json(freeze);
+        case '/__migrate/export-sql': return Response.json({ table: 'rows', columns: ['id'], hasRowid: true, rows: [{ rowid: 1, values: [1] }, { rowid: 2, values: [2] }], done: true });
+        case '/__migrate/export-kv': return Response.json({ entries: [], done: true });
+        case '/__migrate/verify-counts': return Response.json({ ...freeze, alarmMs: null, tableCounts: { rows: 2 }, frozen: true });
+        default: throw new Error(`Unexpected source request ${request.url}`);
+      }
+    });
+    return { ...fixture, freeze, finalized };
+  }
+
+  it('persists a freeze-based verification receipt across completion and cold starts without writing on status reads', async () => {
+    const { supervisor, createSupervisor, freeze, values, facet, sourceFetch, importerFetch, setAlarm } = completedImportFixture();
+    const startedAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+    freeze.alarmMs = startedAt - 60_000;
+    await expect(supervisor.migrateFromWfpShim(identity, { force: true })).resolves.toMatchObject({ status: 'migrated' });
+    expect(setAlarm).toHaveBeenCalledWith(startedAt + 1_000);
+    expect(values.has('__chiridion_migration_checkpoint')).toBe(false);
+    const storedBeforeRead = structuredClone([...values.entries()]);
+    sourceFetch.mockClear();
+    importerFetch.mockClear();
+    const receipt = await createSupervisor().getMigrationStatus();
+    expect(receipt).toMatchObject({
+      verificationVersion: 1,
+      state: { status: 'migrated' },
+      checkpoint: null,
+      alarmMs: startedAt + 1_000,
+      verification: {
+        startedAt, completedAt: startedAt,
+        source: { tableCounts: { rows: 2 }, kvCount: 0, sqliteSequence: [{ name: 'rows', seq: 9 }], autoIncrementTables: ['rows'], alarmMs: freeze.alarmMs },
+        target: { tableCounts: { rows: 2 }, kvCount: 0, sqliteSequence: [{ name: 'rows', seq: 9 }], integrityOk: true, alarmMs: startedAt + 1_000 },
+      },
+    });
+    expect([...values.entries()]).toEqual(storedBeforeRead);
+    expect(sourceFetch).not.toHaveBeenCalled();
+    expect(importerFetch).not.toHaveBeenCalled();
+    expect(facet.fetch).not.toHaveBeenCalled();
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+    clock.mockRestore();
+  });
+
+  it('force discards a stale checkpoint and receipt before taking a new freeze', async () => {
+    const { supervisor, freeze, values, sourceFetch } = completedImportFixture();
+    values.set('__chiridion_meta:migration', { status: 'migrated' });
+    values.set('__chiridion_migration_checkpoint', { startedAt: 1 });
+    values.set('__chiridion_migration_verification', { startedAt: 1 });
+    const fetchSource = sourceFetch.getMockImplementation()!;
+    sourceFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname === '/__migrate/freeze') {
+        expect(values.has('__chiridion_migration_checkpoint')).toBe(false);
+        expect(values.has('__chiridion_migration_verification')).toBe(false);
+      }
+      return fetchSource(request);
+    });
+    await expect(supervisor.migrateFromWfpShim(identity, { force: true })).resolves.toMatchObject({ status: 'migrated' });
+    expect((await supervisor.getMigrationStatus()).verification?.source.sqliteSequence).toEqual(freeze.sqliteSequence);
+    expect((await supervisor.getMigrationStatus()).verification?.startedAt).not.toBe(1);
+  });
+
+  it('holds an overdue alarm across cold starts until cutover, then releases it to the tenant', async () => {
+    const { supervisor, createSupervisor, freeze, values, facet, sourceFetch, r2Get, setAppAccessInfo } = completedImportFixture();
+    const startedAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+    freeze.alarmMs = startedAt - 60_000;
+    await supervisor.migrateFromWfpShim(identity, { force: true, holdAlarmUntilCutover: true });
+    sourceFetch.mockClear();
+    r2Get.mockClear();
+    // Even without an identity/bundle, the alarm hold must run first and retain the alarm.
+    const savedIdentity = values.get('__chiridion_meta:identity');
+    values.delete('__chiridion_meta:identity');
+    clock.mockReturnValue(startedAt + 5_000);
+    await createSupervisor().alarm();
+    const held = await createSupervisor().getMigrationStatus();
+    expect(held).toMatchObject({ alarmHoldVersion: 1, alarmHeld: true, alarmMs: startedAt + 6_000 });
+    expect(held.verification?.target.alarmMs).toBe(held.alarmMs);
+    expect(sourceFetch).not.toHaveBeenCalled();
+    expect(r2Get).not.toHaveBeenCalled();
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+
+    values.set('__chiridion_meta:identity', savedIdentity);
+    setAppAccessInfo({ org_id: bundle.orgId, is_public: true, runtime_mode: 'dynamic', bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
+    expect(await createSupervisor().finishMigrationAlarmHold('release')).toEqual({ status: 'released', alarmMs: startedAt + 6_000 });
+    expect((await createSupervisor().getMigrationStatus()).alarmHeld).toBe(false);
+    await createSupervisor().alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
+    // Retried cleanup cannot cancel an ordinary app alarm after successful release.
+    expect(await createSupervisor().finishMigrationAlarmHold('cancel')).toMatchObject({ status: 'not_held' });
+  });
+
+  it('cancels a held alarm after abort and restores a missing native alarm on release', async () => {
+    const { supervisor, createSupervisor, freeze, deleteAlarm, values } = completedImportFixture();
+    freeze.alarmMs = Date.now() + 60_000;
+    await supervisor.migrateFromWfpShim(identity, { force: true, holdAlarmUntilCutover: true });
+    await deleteAlarm();
+    expect(await createSupervisor().finishMigrationAlarmHold('release')).toEqual({ status: 'released', alarmMs: freeze.alarmMs });
+    expect((await createSupervisor().getMigrationStatus()).verification?.target.alarmMs).toBe(freeze.alarmMs);
+
+    values.set('__chiridion_migration_alarm_hold', { sourceAlarmMs: freeze.alarmMs });
+    expect(await createSupervisor().finishMigrationAlarmHold('cancel')).toEqual({ status: 'cancelled', alarmMs: null });
+    expect(await createSupervisor().getMigrationStatus()).toMatchObject({ alarmHeld: false, alarmMs: null, verification: { target: { alarmMs: null } } });
+  });
+
+  it('does not recreate a hold when an in-flight import finishes after operator cancellation', async () => {
+    const { supervisor, sourceFetch, freeze, values, setAlarm } = completedImportFixture();
+    freeze.alarmMs = Date.now() + 60_000;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fetchSource = sourceFetch.getMockImplementation()!;
+    sourceFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname === '/__migrate/export-sql') {
+        entered.resolve();
+        await release.promise;
+      }
+      return fetchSource(request);
+    });
+    const migrating = supervisor.migrateFromWfpShim(identity, { force: true, holdAlarmUntilCutover: true });
+    await entered.promise;
+    await supervisor.finishMigrationAlarmHold('cancel');
+    release.resolve();
+    await expect(migrating).rejects.toThrow('Migration cancelled before cutover');
+    expect(values.has('__chiridion_migration_alarm_hold')).toBe(false);
+    expect(values.has('__chiridion_migration_verification')).toBe(false);
+    expect(setAlarm).not.toHaveBeenCalled();
+  });
+
+  it('rejects force while another import is in flight instead of joining a stale run', async () => {
+    const { supervisor, sourceFetch } = completedImportFixture();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fetchSource = sourceFetch.getMockImplementation()!;
+    sourceFetch.mockImplementationOnce(async (request) => {
+      entered.resolve();
+      await release.promise;
+      return fetchSource(request);
+    });
+    const migrating = supervisor.migrateFromWfpShim(identity);
+    await entered.promise;
+    await expect(supervisor.migrateFromWfpShim(identity, { force: true }))
+      .rejects.toThrow('Fresh migration refused: another import is in progress');
+    release.resolve();
+    await expect(migrating).resolves.toMatchObject({ status: 'migrated' });
+  });
+
+  it.each(['integrity', 'missing sequence', 'wrong sequence', 'freeze counts', 'destination-only table'])(
+    'keeps the checkpoint and withholds a completion receipt on a %s mismatch', async (kind) => {
+      const { supervisor, finalized, freeze, values } = completedImportFixture();
+      if (kind === 'integrity') finalized.integrityOk = false;
+      if (kind === 'missing sequence') finalized.sqliteSequence = [];
+      if (kind === 'wrong sequence') finalized.sqliteSequence[0]!.seq = 10;
+      if (kind === 'freeze counts') freeze.tables[0]!.rowCount = 3;
+      if (kind === 'destination-only table') Object.assign(finalized.tableCounts, { deleted_table: 1 });
+      await expect(supervisor.migrateFromWfpShim(identity, { force: true })).rejects.toThrow(/integrity_check|sqlite_sequence mismatch|parity mismatch/);
+      expect(values.has('__chiridion_migration_checkpoint')).toBe(true);
+      expect(values.has('__chiridion_migration_verification')).toBe(false);
+      expect((await supervisor.getMigrationState())?.status).toBe('in_progress');
+    },
+  );
 
   it.each(['progress marker', 'legacy checkpoint'])('retries fetch and RPC after a budgeted import and resumes from a %s', async (checkpointKind) => {
     const { edgeFetch, supervisor, createSupervisor, makeRouter, facet, sourceFetch, values, bundleBodies } = setup('wfp');
@@ -855,7 +1103,7 @@ describe('Dynamic Workers DO migration gate', () => {
           for (const e of body.entries ?? []) importedKv.add(e.key);
           return Response.json({ ok: true });
         case '/__import/finalize':
-          return Response.json({ ok: true, integrityOk: true, kvCount: importedKv.size, tableCounts: { rows: totalRows } });
+          return Response.json({ ok: true, integrityOk: true, sqliteSequence: [], kvCount: importedKv.size, tableCounts: { rows: totalRows } });
         default: throw new Error(`Unexpected importer request ${request.url}`);
       }
     });
@@ -916,7 +1164,7 @@ describe('Dynamic Workers DO migration gate', () => {
       switch (new URL(request.url).pathname) {
         case '/__import/schema': return Response.json({ ok: true });
         case '/__import/rows': importedRows += body.rows?.length ?? 0; return Response.json({ ok: true, inserted: body.rows?.length ?? 0 });
-        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: totalRows } });
+        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, sqliteSequence: [], kvCount: 0, tableCounts: { rows: totalRows } });
         default: throw new Error(`Unexpected importer request ${request.url}`);
       }
     });
@@ -977,7 +1225,7 @@ describe('Dynamic Workers DO migration gate', () => {
       switch (new URL(request.url).pathname) {
         case '/__import/schema': return Response.json({ ok: true });
         case '/__import/rows': return Response.json({ ok: true, inserted: 0 });
-        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: totalRows } });
+        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, sqliteSequence: [], kvCount: 0, tableCounts: { rows: totalRows } });
         default: throw new Error(`Unexpected importer request ${request.url}`);
       }
     });
@@ -1008,7 +1256,7 @@ describe('Dynamic Workers DO migration gate', () => {
       switch (new URL(request.url).pathname) {
         case '/__import/schema': return Response.json({ ok: true });
         case '/__import/rows': return Response.json({ ok: true, inserted: 0 });
-        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: totalRows } });
+        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, sqliteSequence: [], kvCount: 0, tableCounts: { rows: totalRows } });
         default: throw new Error(`Unexpected importer request ${request.url}`);
       }
     });

@@ -167,10 +167,16 @@ describe('OAuth Token Refresh', () => {
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 503 }));
         const logSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         try {
-          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId)).resolves.toMatchObject({
-            credentials_encrypted: credentials,
-            token_expires_at: expiry,
-          });
+          const now = Date.now();
+          const after = await org.ensureFreshWorkspaceIntegration(workspaceId, integrationId);
+          expect(after).toMatchObject({ credentials_encrypted: credentials, auth_status: 'connected' });
+          // The failure is bookkept like the alarm's: the next attempt is the
+          // first backoff step (15 min) AWAY, stored so the alarm fires then —
+          // not ten minutes early, and not on the very next app request.
+          const retryAt = after!.token_expires_at! - TOKEN_REFRESH_BUFFER_MS;
+          expect(retryAt - now).toBeGreaterThanOrEqual(15 * 60_000 - 5_000);
+          expect(retryAt - now).toBeLessThanOrEqual(15 * 60_000 + 5_000);
+          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId)).resolves.toEqual(after);
           expect(fetchSpy).toHaveBeenCalledOnce();
           expect(logSpy).toHaveBeenCalledWith(
             '[OrgDO] On-demand integration token refresh failed',
@@ -180,6 +186,81 @@ describe('OAuth Token Refresh', () => {
           logSpy.mockRestore();
           fetchSpy.mockRestore();
         }
+      });
+    });
+
+    it('backs off exponentially and marks needs_reauth after the consecutive-failure cap', async () => {
+      const { orgStub, workspaceId, integrationId } = await seedLegacyBigQuery(Date.now() - 60_000, 'old-token');
+      await runInDurableObject(orgStub, async (instance, state) => {
+        const org = instance as unknown as OrgDO & {
+          alarm(): Promise<void>;
+        };
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 503 }));
+        const logSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const writeDataPoint = vi.fn();
+        (org as unknown as { env: Record<string, unknown> }).env.ERROR_ANALYTICS = { writeDataPoint };
+        const read = () => state.storage.sql.exec<{ token_expires_at: number | null; refresh_failures: number; auth_status: string }>(
+          'SELECT token_expires_at, refresh_failures, auth_status FROM integrations WHERE id = ?',
+          integrationId,
+        ).toArray()[0]!;
+        const makeDue = () => state.storage.sql.exec(
+          'UPDATE integrations SET token_expires_at = ? WHERE id = ?',
+          Date.now() - 1,
+          integrationId,
+        );
+        try {
+          const delays: number[] = [];
+          for (let attempt = 1; attempt <= 7; attempt += 1) {
+            makeDue();
+            const before = Date.now();
+            await org.alarm();
+            const row = read();
+            expect(row.refresh_failures).toBe(attempt);
+            expect(row.auth_status).toBe('connected');
+            delays.push(row.token_expires_at! - TOKEN_REFRESH_BUFFER_MS - before);
+          }
+          // 15m, 30m, 1h, 2h, 4h, then capped at 6h.
+          const minutes = delays.map((ms) => Math.round(ms / 60_000));
+          expect(minutes).toEqual([15, 30, 60, 120, 240, 360, 360]);
+
+          makeDue();
+          await org.alarm();
+          const final = read();
+          expect(final.auth_status).toBe('needs_reauth');
+          expect(final.token_expires_at).toBeNull();
+          expect(final.refresh_failures).toBe(8);
+          const events = writeDataPoint.mock.calls.map((call) => call[0].blobs);
+          expect(events).toHaveLength(8);
+          expect(events.every((blobs: string[]) => blobs[0] === 'integration_token_refresh_failed')).toBe(true);
+          expect(events[7][3]).toBe('exhausted');
+          // Re-authorizing (a fresh credentials write) is what reopens refresh; the
+          // alarm must not pick this row up again on its own.
+          makeDue();
+          state.storage.sql.exec('UPDATE integrations SET token_expires_at = NULL WHERE id = ?', integrationId);
+          expect(fetchSpy).toHaveBeenCalledTimes(8);
+        } finally {
+          logSpy.mockRestore();
+          fetchSpy.mockRestore();
+        }
+      });
+    });
+
+    it('clears the refresh expiry when a connection is marked needs_reauth', async () => {
+      const { orgStub, workspaceId, integrationId } = await seedLegacyBigQuery(Date.now() + 60 * 60_000, 'token');
+      await runInDurableObject(orgStub, async (instance, state) => {
+        const org = instance as unknown as OrgDO;
+        await org.updateWorkspaceIntegrationAuthStatus(
+          workspaceId,
+          integrationId,
+          'needs_reauth',
+          'AUTH_REAUTH_REQUIRED',
+          'token revoked',
+        );
+        const row = state.storage.sql.exec<{ token_expires_at: number | null; auth_status: string }>(
+          'SELECT token_expires_at, auth_status FROM integrations WHERE id = ?',
+          integrationId,
+        ).toArray()[0]!;
+        expect(row).toEqual({ token_expires_at: null, auth_status: 'needs_reauth' });
       });
     });
   });
@@ -531,9 +612,14 @@ describe('OAuth Token Refresh', () => {
 
       const updated = await getIntegrationRecord(workspace.id, integrationId);
       expect(updated?.token_expires_at).not.toBeNull();
-      const retryDelayMs = (updated?.token_expires_at ?? 0) - now;
+      // The alarm fires at expiry − buffer, so the stored expiry carries the
+      // buffer: the retry happens ~90 s out, not one second out.
+      const retryDelayMs = (updated?.token_expires_at ?? 0) - TOKEN_REFRESH_BUFFER_MS - now;
       expect(retryDelayMs).toBeGreaterThanOrEqual(70 * 1000);
       expect(retryDelayMs).toBeLessThanOrEqual(110 * 1000);
+      const alarmDelayMs = (await getAlarmTime(workspace.id))! - now;
+      expect(alarmDelayMs).toBeGreaterThanOrEqual(70 * 1000);
+      expect(alarmDelayMs).toBeLessThanOrEqual(110 * 1000);
     });
 
     it('uses default rate-limit backoff when Notion 429 omits Retry-After', async () => {
@@ -581,9 +667,49 @@ describe('OAuth Token Refresh', () => {
 
       const updated = await getIntegrationRecord(workspace.id, integrationId);
       expect(updated?.token_expires_at).not.toBeNull();
-      const retryDelayMs = (updated?.token_expires_at ?? 0) - now;
+      const retryDelayMs = (updated?.token_expires_at ?? 0) - TOKEN_REFRESH_BUFFER_MS - now;
       expect(retryDelayMs).toBeGreaterThanOrEqual(TOKEN_REFRESH_RATE_LIMIT_DEFAULT_MS - 20 * 1000);
       expect(retryDelayMs).toBeLessThanOrEqual(TOKEN_REFRESH_RATE_LIMIT_DEFAULT_MS + 40 * 1000);
+    });
+
+    it('stops refreshing once OrgDO owns the workspace integrations', async () => {
+      const email = testEmail();
+      const { userId } = await createUser(testEnv, email, 'password123', 'Handoff Owner');
+      const { org } = await createOrg(testEnv, 'Handoff Org', userId);
+      const workspaces = await listUserWorkspaces(testEnv, userId, org.id);
+      const workspace = workspaces[0];
+      expect(workspace).toBeDefined();
+
+      const tokenExpiresAt = Date.now() + 60 * 1000;
+      const integrationId = await createOAuthIntegration(workspace.id, userId, 'notion', tokenExpiresAt, {
+        access_token: 'soon-token',
+        refresh_token: 'soon-refresh',
+        expires_at: tokenExpiresAt,
+      });
+
+      // Any OrgDO integration read copies the WorkspaceDO rows across and
+      // marks the workspace migrated; OrgDO's alarm refreshes from then on.
+      const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+      const copied = await orgStub.getWorkspaceIntegrations(workspace.id);
+      expect(copied.map((row) => row.id)).toContain(integrationId);
+
+      const stub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace.id));
+      await runInDurableObject(stub, async (instance) => {
+        const target = instance as unknown as {
+          alarm: () => Promise<void>;
+          refreshIntegrationToken: (integration: WorkspaceIntegrationRecord) => Promise<void>;
+        };
+        const refreshSpy = vi.spyOn(target, 'refreshIntegrationToken').mockResolvedValue(undefined);
+        await target.alarm();
+        expect(refreshSpy).not.toHaveBeenCalled();
+      });
+
+      const released = await getIntegrationRecord(workspace.id, integrationId);
+      expect(released?.token_expires_at).toBeNull();
+      expect(await getAlarmTime(workspace.id)).toBeNull();
+      // OrgDO's copy keeps its expiry: it is the one refresher left.
+      const owned = await orgStub.getWorkspaceIntegration(workspace.id, integrationId);
+      expect(owned?.token_expires_at).toBe(tokenExpiresAt);
     });
 
     it('disables refresh scheduling when a Notion integration has no refresh token', async () => {

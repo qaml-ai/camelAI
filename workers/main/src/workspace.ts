@@ -16,7 +16,8 @@ import {
   parseWorkspaceModelPickerConfig,
 } from '../../../src/lib/model-picker-config';
 import { refreshRemoteMcpOAuthToken, RemoteMcpOAuthError } from './remote-mcp-oauth';
-import { recordObservabilityEvent } from './observability';
+import { recordErrorEvent, recordObservabilityEvent } from './observability';
+import { tokenExpiryForRetryAt } from './integration-token-refresh';
 
 // Buffer time before token expiry to trigger refresh (10 minutes)
 const TOKEN_REFRESH_BUFFER_MS = 10 * 60 * 1000;
@@ -1629,7 +1630,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         BIGQUERY_INTEGRATION_TYPE
       ).toArray() as unknown as WorkspaceIntegrationRecord[];
 
-      if (expiringIntegrations.length > 0) {
+      if (expiringIntegrations.length > 0 && await this.releaseTokenRefreshToOrg()) {
+        // OrgDO owns these integrations now (see releaseTokenRefreshToOrg);
+        // nothing is due here any more.
+      } else if (expiringIntegrations.length > 0) {
         console.log(`[WorkspaceDO] Refreshing ${expiringIntegrations.length} expiring integration tokens`);
 
         for (const integration of expiringIntegrations) {
@@ -1637,6 +1641,15 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
             await this.refreshIntegrationToken(integration);
           } catch (err) {
             console.error(`[WorkspaceDO] Failed to refresh token for ${integration.integration_type}:`, err);
+            recordErrorEvent(this.env, {
+              event: 'integration_token_refresh_failed',
+              component: 'WorkspaceDO',
+              operation: 'alarm',
+              status: err instanceof PermanentRefreshError ? 'permanent' : 'retry',
+              sampleIndex: integration.id,
+              provider: integration.integration_type,
+              error: err,
+            });
             if (err instanceof PermanentRefreshError) {
               // Permanently invalid (e.g. revoked token) — stop retrying this integration
               const failureAt = Date.now();
@@ -1659,12 +1672,14 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
               console.warn(`[WorkspaceDO] Disabled token refresh for ${integration.integration_type} integration ${integration.id} (permanent failure). User must re-authorize.`);
             } else {
               // Transient failure — push retry into the future to avoid tight loops.
+              // The alarm fires at expiry − buffer, so the retry time is stored
+              // through tokenExpiryForRetryAt or it would fire ten minutes early.
               const retryAtMs = err instanceof RetryableRefreshError
                 ? clampRetryAtMs(err.retryAtMs, now)
                 : now + TOKEN_REFRESH_RETRY_MS;
               this.sql.exec(
                 `UPDATE integrations SET token_expires_at = ?, updated_at = ? WHERE id = ?`,
-                retryAtMs,
+                tokenExpiryForRetryAt(retryAtMs),
                 Date.now(),
                 integration.id
               );
@@ -1688,6 +1703,55 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         console.error('[WorkspaceDO] Failed to reschedule alarm:', err);
       }
     }
+  }
+
+  /**
+   * Stop refreshing tokens once OrgDO owns this workspace's integrations.
+   *
+   * Integrations moved to OrgDO (identity/org-do.ts, one-way copy); every
+   * reader uses OrgDO's rows, so the copy here is dead data — but its alarm
+   * kept POSTing the same refresh token as OrgDO. With refresh-token rotation
+   * whichever DO refreshed second got `invalid_grant` and marked a working
+   * connection `needs_reauth`. Clears every expiry here (the alarm then has
+   * nothing to do) and returns true when OrgDO owns them. If OrgDO cannot be
+   * asked, the refresh proceeds as before and the failure is recorded.
+   */
+  private async releaseTokenRefreshToOrg(): Promise<boolean> {
+    const info = await this.getStoredInfo();
+    if (!info?.org_id) return false;
+    let owned: boolean;
+    try {
+      const orgStub = this.env.ORG.get(this.env.ORG.idFromName(info.org_id)) as unknown as OrgDO;
+      owned = await orgStub.ownsWorkspaceIntegrations(info.id);
+    } catch (error) {
+      recordErrorEvent(this.env, {
+        event: 'integration_token_refresh_ownership_check_failed',
+        component: 'WorkspaceDO',
+        operation: 'alarm',
+        status: 'failed',
+        workspaceId: info.id,
+        orgId: info.org_id,
+        error,
+      });
+      return false;
+    }
+    if (!owned) return false;
+    const released = this.sql.exec(
+      `UPDATE integrations SET token_expires_at = NULL, updated_at = ?
+       WHERE token_expires_at IS NOT NULL AND deleted_at IS NULL`,
+      Date.now(),
+    ).rowsWritten;
+    this.log('token_refresh_released_to_org', 'system', undefined, { released });
+    recordObservabilityEvent(this.env, {
+      event: 'integration_token_refresh_released',
+      component: 'WorkspaceDO',
+      operation: 'alarm',
+      status: 'released',
+      workspaceId: info.id,
+      orgId: info.org_id,
+      count: released,
+    });
+    return true;
   }
 
   /**

@@ -20,6 +20,9 @@ import {
   BIGQUERY_INTEGRATION_TYPE,
   needsIntegrationTokenRefresh,
   TOKEN_REFRESH_BUFFER_MS,
+  TOKEN_REFRESH_MAX_CONSECUTIVE_FAILURES,
+  tokenExpiryForRetryAt,
+  tokenRefreshBackoffMs,
 } from "../integration-token-refresh";
 import { refreshRemoteMcpOAuthToken, RemoteMcpOAuthError } from "../remote-mcp-oauth";
 import {
@@ -2560,6 +2563,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       `);
     }
 
+    if (version < 54) {
+      // V54: consecutive token-refresh failures, for backoff and the
+      // needs_reauth cap (integration-token-refresh.ts).
+      this.ensureColumn("integrations", "refresh_failures", "INTEGER NOT NULL DEFAULT 0");
+    }
+
     // usage_spend.chargeable_cost_usd is the O(1) running total the credit
     // gates read instead of scanning usage_log. Keyed on the column rather
     // than the schema version: adding it backfills it from the ledger once.
@@ -2596,7 +2605,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec("ALTER TABLE thread_runtime ADD COLUMN runtime_version TEXT NOT NULL DEFAULT 'v1'");
     }
 
-    const CURRENT_SCHEMA_VERSION = 53;
+    const CURRENT_SCHEMA_VERSION = 54;
     if (version < CURRENT_SCHEMA_VERSION) {
       this.ctx.storage.kv.put("schemaVersion", CURRENT_SCHEMA_VERSION);
     }
@@ -5179,8 +5188,24 @@ export class OrgDO extends DurableObject<DOEnv> {
         integrationType: integration.integration_type,
         errorName: error instanceof Error ? error.name : typeof error,
       });
+      // Same bookkeeping as the alarm: without it every app request retried
+      // the provider immediately, since nothing moved the expiry.
+      if (this.isIntegrationRefreshCurrent(workspaceId, integration)) {
+        this.noteIntegrationRefreshFailure(workspaceId, integration, error, Date.now(), "on_demand");
+        await this.scheduleNextTokenRefresh();
+      }
     }
     return this.getWorkspaceIntegration(workspaceId, integrationId);
+  }
+
+  /**
+   * Whether this OrgDO has taken over the workspace's integration rows from
+   * WorkspaceDO. Once it has, WorkspaceDO's copy is read by nothing and its
+   * token refresher must stop: with refresh-token rotation, two refreshers
+   * posting the same refresh token guarantees the second one `invalid_grant`.
+   */
+  async ownsWorkspaceIntegrations(workspaceId: string): Promise<boolean> {
+    return this.isWorkspaceIntegrationsMigrated(workspaceId);
   }
 
   async workspaceIntegrationNameExists(
@@ -5568,6 +5593,7 @@ export class OrgDO extends DurableObject<DOEnv> {
            auth_checked_at = ?,
            reauth_required_at = ?,
            updated_at = ?
+           ${requiresReauth ? ", token_expires_at = NULL" : ""}
        WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL
          ${expected ? "AND config = ? AND credentials_encrypted = ?" : ""}`,
       authStatus,
@@ -5719,40 +5745,7 @@ export class OrgDO extends DurableObject<DOEnv> {
             error,
           });
           if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) continue;
-          if (error instanceof PermanentRefreshError) {
-            const failureAt = Date.now();
-            this.sql.exec(
-              `UPDATE integrations
-                  SET token_expires_at = NULL,
-                      auth_status = 'needs_reauth',
-                      auth_error_code = 'AUTH_REAUTH_REQUIRED',
-                      auth_error_message = ?,
-                      auth_checked_at = ?,
-                      reauth_required_at = ?,
-                      updated_at = ?
-                WHERE workspace_id = ? AND id = ?`,
-              error.message,
-              failureAt,
-              failureAt,
-              failureAt,
-              workspaceId,
-              integration.id,
-            );
-          } else {
-            const retryAtMs =
-              error instanceof RetryableRefreshError
-                ? clampRetryAtMs(error.retryAtMs, now)
-                : now + TOKEN_REFRESH_RETRY_MS;
-            this.sql.exec(
-              `UPDATE integrations
-                  SET token_expires_at = ?, updated_at = ?
-                WHERE workspace_id = ? AND id = ?`,
-              retryAtMs,
-              Date.now(),
-              workspaceId,
-              integration.id,
-            );
-          }
+          this.noteIntegrationRefreshFailure(workspaceId, integration, error, now, "alarm");
         }
       }
 
@@ -5913,6 +5906,7 @@ export class OrgDO extends DurableObject<DOEnv> {
               auth_error_message = NULL,
               auth_checked_at = ?,
               reauth_required_at = NULL,
+              refresh_failures = 0,
               updated_at = ?
         WHERE workspace_id = ? AND id = ?`,
       encrypted,
@@ -5925,6 +5919,90 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.log("token_refreshed", "system", integration.id, {
       workspace_id: workspaceId,
       integration_type: integration.integration_type,
+    });
+  }
+
+  /**
+   * Record one failed refresh of a still-current integration row.
+   *
+   * A permanent failure, or the Nth consecutive one (N =
+   * TOKEN_REFRESH_MAX_CONSECUTIVE_FAILURES), marks the connection
+   * `needs_reauth` and clears its expiry so nothing refreshes it again. Any
+   * other failure schedules the next attempt with exponential backoff
+   * (Retry-After, when the provider sent one, is honored verbatim within the
+   * clamp), stored through tokenExpiryForRetryAt so the alarm fires AT that
+   * time rather than ten minutes early. Every failure reaches ERROR_ANALYTICS
+   * as `integration_token_refresh_failed`.
+   */
+  private noteIntegrationRefreshFailure(
+    workspaceId: string,
+    integration: WorkspaceIntegrationRecord,
+    error: unknown,
+    now: number,
+    trigger: "alarm" | "on_demand",
+  ): void {
+    const previous = this.sql
+      .exec<{ refresh_failures: number | null }>(
+        "SELECT refresh_failures FROM integrations WHERE workspace_id = ? AND id = ?",
+        workspaceId,
+        integration.id,
+      )
+      .toArray()[0]?.refresh_failures ?? 0;
+    const failures = previous + 1;
+    const permanent = error instanceof PermanentRefreshError;
+    const exhausted = failures >= TOKEN_REFRESH_MAX_CONSECUTIVE_FAILURES;
+    let retryAtMs: number | null = null;
+    if (permanent || exhausted) {
+      const failureAt = Date.now();
+      const message = permanent
+        ? error.message
+        : `Token refresh failed ${failures} times in a row; reconnect to continue.`;
+      this.sql.exec(
+        `UPDATE integrations
+            SET token_expires_at = NULL,
+                auth_status = 'needs_reauth',
+                auth_error_code = 'AUTH_REAUTH_REQUIRED',
+                auth_error_message = ?,
+                auth_checked_at = ?,
+                reauth_required_at = ?,
+                refresh_failures = ?,
+                updated_at = ?
+          WHERE workspace_id = ? AND id = ?`,
+        message,
+        failureAt,
+        failureAt,
+        failures,
+        failureAt,
+        workspaceId,
+        integration.id,
+      );
+    } else {
+      retryAtMs =
+        error instanceof RetryableRefreshError
+          ? clampRetryAtMs(error.retryAtMs, now)
+          : now + tokenRefreshBackoffMs(failures, TOKEN_REFRESH_RETRY_MS);
+      this.sql.exec(
+        `UPDATE integrations
+            SET token_expires_at = ?, refresh_failures = ?, updated_at = ?
+          WHERE workspace_id = ? AND id = ?`,
+        tokenExpiryForRetryAt(retryAtMs),
+        failures,
+        Date.now(),
+        workspaceId,
+        integration.id,
+      );
+    }
+    recordErrorEvent(this.env, {
+      event: "integration_token_refresh_failed",
+      component: "OrgDO",
+      operation: trigger,
+      status: permanent ? "permanent" : exhausted ? "exhausted" : "retry",
+      workspaceId,
+      sampleIndex: integration.id,
+      provider: integration.integration_type,
+      count: failures,
+      durationMs: retryAtMs === null ? undefined : retryAtMs - now,
+      error,
     });
   }
 

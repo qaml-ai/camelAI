@@ -19,7 +19,7 @@ import {
   type RuntimeThreadSender,
 } from "../../workers/main/src/agent-runtime/thread-runtime";
 import type { RuntimeThreadSeed } from "@/lib/use-runtime-thread";
-import { recordRuntimeMigration, recordRuntimeTokenMintFailure, recordRuntimeSeedHistoryFailure } from "../../workers/main/src/agent-runtime/runtime-thread-telemetry";
+import { recordRuntimeMigration, recordRuntimePromotionFailure, recordRuntimeTokenMintFailure, recordRuntimeSeedHistoryFailure } from "../../workers/main/src/agent-runtime/runtime-thread-telemetry";
 import { classifyMove, migrateThreadToRuntime, type UnmovableReason } from "../../workers/main/src/agent-runtime/thread-migration";
 import type { ChatThreadReadOnlyHistory } from "../../workers/main/src/chat-thread-do";
 import { normalizePreviewTabs } from "../../workers/main/src/chat-thread/preview-state";
@@ -131,7 +131,12 @@ export async function loadRuntimeThreadSeed(
         },
         input.row,
         input.userId,
-      ).catch(() => input.row)) ?? input.row;
+      ).catch((error: unknown) => {
+        // The page still seeds from the v1 row; a silent catch here left the
+        // follow-on token mint's `not_configured` as the only visible symptom.
+        recordRuntimePromotionFailure(env, input, error);
+        return input.row;
+      })) ?? input.row;
   const agentId = row.agentId;
   const [uiState, reads, startError] = await Promise.all([
     org.getThreadUiState(input.threadId).catch(() => null),

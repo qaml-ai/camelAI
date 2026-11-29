@@ -203,6 +203,24 @@ export function recordRuntimeMigration(
   });
 }
 
+/** A failed lazy v1→v2 promotion on page open; the page falls back to the v1 row. */
+export function recordRuntimePromotionFailure(
+  env: ObservabilityEnv | undefined,
+  context: RuntimeThreadTelemetryContext,
+  error: unknown,
+): void {
+  const failure = classifyRuntimeFailure(error);
+  recordErrorEvent(env, {
+    event: "runtime_thread_promotion_failed",
+    component: "runtime_thread",
+    operation: "page_seed",
+    ...ids(context),
+    status: failure.status,
+    statusCode: failure.statusCode,
+    error,
+  });
+}
+
 /** A failed seed history attempt; the browser can still read with its token. */
 export function recordRuntimeSeedHistoryFailure(
   env: ObservabilityEnv | undefined,

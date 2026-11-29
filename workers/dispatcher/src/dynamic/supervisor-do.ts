@@ -188,10 +188,29 @@ interface MigrationCheckpoint {
   kvLimit?: number;
   /** Set right before a page is fetched/imported, cleared after the page is checkpointed. */
   inflight?: 'sql' | 'kv';
+  /** Consecutive clean SQL pages at a shrunk size; regrows the page after MIGRATION_SQL_REGROW_AFTER_PAGES. */
+  sqlCleanPages?: number;
 }
 
 const MIGRATION_SQL_LIMIT_START = 1000;
 const MIGRATION_KV_LIMIT_START = 32;
+/**
+ * An interrupted page is not always an OOM: an eviction after the caller hung up looks the same.
+ * The floor stops repeated interruptions ratcheting the import down to 1-row pages (which never
+ * finishes on a large shard), and clean pages regrow the size. Pages are also capped at 768 KB.
+ */
+const MIGRATION_SQL_LIMIT_FLOOR = 100;
+const MIGRATION_SQL_REGROW_AFTER_PAGES = 8;
+/**
+ * The lazy import runs in bounded chunks. A request waits at most this long before getting the
+ * 503 Retry-After pending response; the supervisor alarm drives the remaining chunks so the import
+ * advances whether or not anyone is waiting, instead of only while a caller holds the DO open.
+ */
+const LAZY_MIGRATION_REQUEST_BUDGET_MS = 10_000;
+const LAZY_MIGRATION_ALARM_BUDGET_MS = 25_000;
+const LAZY_MIGRATION_ALARM_DELAY_MS = 1_000;
+
+type LazyMigrationGate = 'ready' | 'completed_now' | 'pending';
 
 interface MigrationProgress {
   databaseSize: number;
@@ -940,10 +959,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         await this.ctx.storage.setAlarm(Date.now() + USAGE_GUARD_ALARM_RECHECK_MS);
         return;
       }
-      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier))) {
+      const gate = await this.lazyMigrationGate(identity, accessInfo, quotaTier, LAZY_MIGRATION_ALARM_BUDGET_MS);
+      if (gate === 'pending') {
         await this.ctx.storage.setAlarm(Date.now() + MIGRATION_RETRY_AFTER_SECONDS * 1_000);
         return;
       }
+      // This alarm was the import's own continuation, not a tenant alarm: finalize already
+      // re-armed the source shard's pending alarm (if any) at its original time.
+      if (gate === 'completed_now') return;
 
       const quotaState = await this.loadQuotaState();
       const limits = quotaLimitsForTier(quotaTier);
@@ -1328,7 +1351,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     // A checkpoint that still carries `inflight` means the previous attempt died (isolate OOM /
     // reset) while a page was in flight. Retrying the same page size would loop forever, so shrink.
     if (checkpoint.inflight === 'sql') {
-      checkpoint.sqlLimit = Math.max(1, Math.floor((checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) / 2));
+      checkpoint.sqlLimit = Math.max(
+        MIGRATION_SQL_LIMIT_FLOOR,
+        Math.floor((checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) / 2),
+      );
+      checkpoint.sqlCleanPages = 0;
     } else if (checkpoint.inflight === 'kv') {
       checkpoint.kvLimit = Math.max(1, Math.floor((checkpoint.kvLimit ?? MIGRATION_KV_LIMIT_START) / 2));
     }
@@ -1405,6 +1432,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
               .join('');
           }
           checkpoint.inflight = undefined;
+          const sqlLimit = checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START;
+          if (sqlLimit < MIGRATION_SQL_LIMIT_START) {
+            checkpoint.sqlCleanPages = (checkpoint.sqlCleanPages ?? 0) + 1;
+            if (checkpoint.sqlCleanPages >= MIGRATION_SQL_REGROW_AFTER_PAGES) {
+              checkpoint.sqlLimit = Math.min(MIGRATION_SQL_LIMIT_START, sqlLimit * 2);
+              checkpoint.sqlCleanPages = 0;
+            }
+          }
           if (page.done || page.nextCursor === null) {
             checkpoint.tableIndex += 1;
             checkpoint.cursor = Number.MIN_SAFE_INTEGER;
@@ -1617,6 +1652,36 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     accessInfo: WorkerAccessInfo,
     quotaTier: AppQuotaTier,
   ): Promise<boolean> {
+    const gate = await this.lazyMigrationGate(identity, accessInfo, quotaTier, LAZY_MIGRATION_REQUEST_BUDGET_MS);
+    if (gate === 'pending') {
+      await this.armMigrationAlarm(identity);
+      return false;
+    }
+    return true;
+  }
+
+  /** Keeps a pending lazy import moving after the waiting request gives up. */
+  private async armMigrationAlarm(identity: SupervisorIdentity): Promise<void> {
+    try {
+      const target = Date.now() + LAZY_MIGRATION_ALARM_DELAY_MS;
+      const current = await this.ctx.storage.getAlarm();
+      if (current === null || current > target) {
+        await this.ctx.storage.setAlarm(target);
+      }
+    } catch (error) {
+      console.error('[supervisor] could not arm migration alarm', {
+        supervisorKey: identity.supervisorKey,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async lazyMigrationGate(
+    identity: SupervisorIdentity,
+    accessInfo: WorkerAccessInfo,
+    quotaTier: AppQuotaTier,
+    budgetMs: number,
+  ): Promise<LazyMigrationGate> {
     try {
       // A budgeted admin import can outlive both the runtime mode and this isolate.
       // Read legacy checkpoints once on cold start for imports started before the marker existed.
@@ -1624,7 +1689,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY)?.status === 'in_progress' ||
         this.ctx.storage.kv.get(MIGRATION_CHECKPOINT_KEY) !== undefined;
       if (accessInfo.runtime_mode !== 'dynamic_migrating' && !this.migrationInFlight && !this.migrationNeedsResume) {
-        return true;
+        return 'ready';
       }
 
       const state = await this.getMigrationState();
@@ -1632,21 +1697,24 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         !this.migrationInFlight && !this.migrationNeedsResume &&
         (state?.status === 'migrated' || state?.status === 'empty')
       ) {
-        return true;
+        return 'ready';
       }
 
-      const result = await this.migrateFromWfpShim(identity, { orgId: accessInfo.org_id, quotaTier });
+      // Bounded chunk: the import never runs unbudgeted on a request or alarm, so a large shard
+      // answers 503 Retry-After within the budget instead of holding every caller until it finishes.
+      const result = await this.migrateFromWfpShim(identity, { orgId: accessInfo.org_id, quotaTier, budgetMs });
       if (result.status !== 'migrated' && result.status !== 'empty' && result.status !== 'already_migrated') {
-        return false;
+        return 'pending';
       }
       const settled = await this.getMigrationState();
-      return settled?.status === 'migrated' || settled?.status === 'empty';
+      if (settled?.status !== 'migrated' && settled?.status !== 'empty') return 'pending';
+      return result.status === 'already_migrated' ? 'ready' : 'completed_now';
     } catch (error) {
       console.error('[supervisor] migration gate failed', {
         supervisorKey: identity.supervisorKey,
         error: error instanceof Error ? error.message : String(error),
       });
-      return false;
+      return 'pending';
     }
   }
 

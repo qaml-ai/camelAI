@@ -87,7 +87,9 @@ function setup(
     }
   });
   const sourceFetch = vi.fn<(request: Request) => Promise<Response>>();
-  const setAlarm = vi.fn();
+  let alarmAt: number | null = null;
+  const setAlarm = vi.fn((time: number) => { alarmAt = time; });
+  const getAlarm = vi.fn(async () => alarmAt);
   const startFacet = vi.fn((name: string) => name === 'ChiridionMigrationImporterDO' ? { fetch: importerFetch } : facet);
   type FacetClass = { name: string; code: Promise<WorkerLoaderWorkerCode> };
   type Facet = ReturnType<typeof startFacet>;
@@ -106,6 +108,7 @@ function setup(
       put: async (key: string, value: unknown) => { values.set(key, structuredClone(value)); },
       delete: async (key: string) => values.delete(key),
       setAlarm,
+      getAlarm,
     },
     facets: {
       abort: abortFacet,
@@ -877,6 +880,123 @@ describe('Dynamic Workers DO migration gate', () => {
     await expect(createSupervisor().getMigrationState()).resolves.toMatchObject({ status: 'migrated' });
   });
 
+  it('answers a request on a large import with 503 inside the budget and lets the alarm finish it', async () => {
+    const { edgeFetch, supervisor, facet, sourceFetch, importerFetch, setAlarm } = setup();
+    const totalRows = 30_000;
+    const table = { name: 'rows', rowCount: totalRows, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
+    const freeze = {
+      ok: true, hexId: 'c'.repeat(64), databaseSize: 800 << 20, alarmMs: null, kvCount: 0,
+      sqliteSequence: [], tables: [table],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY)' }],
+    };
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let importedRows = 0;
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      switch (url.pathname) {
+        case '/__migrate/freeze': return Response.json(freeze);
+        case '/__migrate/export-sql': {
+          now += 2_000; // a slow cross-colo page
+          const start = Math.max(0, Number(url.searchParams.get('afterRowid')));
+          const end = Math.min(totalRows, start + Number(url.searchParams.get('limit')));
+          const rows = Array.from({ length: end - start }, (_, i) => ({ rowid: start + i + 1, values: [start + i + 1] }));
+          return Response.json({ table: 'rows', columns: ['id'], hasRowid: true, rows, nextCursor: end, done: end >= totalRows });
+        }
+        case '/__migrate/export-kv': return Response.json({ entries: [], done: true });
+        case '/__migrate/verify-counts': return Response.json({ ...freeze, tableCounts: { rows: totalRows }, frozen: true });
+        default: throw new Error(`Unexpected source request ${url}`);
+      }
+    });
+    importerFetch.mockImplementation(async (request: Request) => {
+      const body = request.method === 'POST' ? await request.json() as { rows?: unknown[] } : {};
+      switch (new URL(request.url).pathname) {
+        case '/__import/schema': return Response.json({ ok: true });
+        case '/__import/rows': importedRows += body.rows?.length ?? 0; return Response.json({ ok: true, inserted: body.rows?.length ?? 0 });
+        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: totalRows } });
+        default: throw new Error(`Unexpected importer request ${request.url}`);
+      }
+    });
+
+    const startedAt = now;
+    const pending = await edgeFetch('/fetch');
+    expect(pending.status).toBe(503);
+    expect(pending.headers.get('Retry-After')).toBe('2');
+    // Bounded by the request budget plus one page, not by the size of the shard.
+    expect(now - startedAt).toBeLessThanOrEqual(12_000);
+    expect(importedRows).toBeGreaterThan(0);
+    expect(importedRows).toBeLessThan(totalRows);
+    expect(setAlarm).toHaveBeenLastCalledWith(now + 1_000);
+
+    for (let i = 0; i < 10 && (await supervisor.getMigrationState())?.status !== 'migrated'; i += 1) {
+      const before = now;
+      await supervisor.alarm();
+      expect(now - before).toBeLessThanOrEqual(27_000);
+    }
+    await expect(supervisor.getMigrationState()).resolves.toMatchObject({ status: 'migrated' });
+    expect(importedRows).toBe(totalRows);
+    // The alarm that finished the import was the import's continuation, not a tenant alarm.
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    expect((await edgeFetch('/fetch')).status).toBe(200);
+  });
+
+  it('floors the page size when interruptions repeat and regrows it after clean pages', async () => {
+    const { createSupervisor, sourceFetch, importerFetch } = setup('wfp');
+    const totalRows = 20_000;
+    const table = { name: 'rows', rowCount: totalRows, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
+    const freeze = {
+      ok: true, hexId: 'd'.repeat(64), databaseSize: 64 << 20, alarmMs: null, kvCount: 0,
+      sqliteSequence: [], tables: [table],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY)' }],
+    };
+    const sqlLimits: number[] = [];
+    let interruptions = 10;
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      switch (url.pathname) {
+        case '/__migrate/freeze': return Response.json(freeze);
+        case '/__migrate/export-sql': {
+          const limit = Number(url.searchParams.get('limit'));
+          sqlLimits.push(limit);
+          // An eviction after the caller hung up is indistinguishable from an OOM reset.
+          if (interruptions > 0) { interruptions -= 1; throw new Error('Durable Object reset because its code was updated.'); }
+          const start = Math.max(0, Number(url.searchParams.get('afterRowid')));
+          const end = Math.min(totalRows, start + limit);
+          const rows = Array.from({ length: end - start }, (_, i) => ({ rowid: start + i + 1, values: [start + i + 1] }));
+          return Response.json({ table: 'rows', columns: ['id'], hasRowid: true, rows, nextCursor: end, done: end >= totalRows });
+        }
+        case '/__migrate/export-kv': return Response.json({ entries: [], done: true });
+        case '/__migrate/verify-counts': return Response.json({ ...freeze, tableCounts: { rows: totalRows }, frozen: true });
+        default: throw new Error(`Unexpected source request ${url}`);
+      }
+    });
+    importerFetch.mockImplementation(async (request: Request) => {
+      switch (new URL(request.url).pathname) {
+        case '/__import/schema': return Response.json({ ok: true });
+        case '/__import/rows': return Response.json({ ok: true, inserted: 0 });
+        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: totalRows } });
+        default: throw new Error(`Unexpected importer request ${request.url}`);
+      }
+    });
+
+    let result: Awaited<ReturnType<TenantObjectSupervisorDO['migrateFromWfpShim']>> | undefined;
+    for (let attempt = 0; attempt < 20 && result?.status !== 'migrated'; attempt += 1) {
+      try {
+        result = await createSupervisor().migrateFromWfpShim(identity, {});
+      } catch (error) {
+        expect(String(error)).toContain('reset');
+      }
+    }
+    expect(result).toMatchObject({ status: 'migrated' });
+    expect(Math.min(...sqlLimits)).toBe(100);
+    expect(sqlLimits.slice(0, 6)).toEqual([1000, 500, 250, 125, 100, 100]);
+    // Eight clean pages at the floor, then the page doubles back toward 1000.
+    const firstClean = 10;
+    expect(sqlLimits.slice(firstClean, firstClean + 8)).toEqual(Array(8).fill(100));
+    expect(sqlLimits[firstClean + 8]).toBe(200);
+    expect(Math.max(...sqlLimits.slice(firstClean))).toBe(1000);
+  });
+
   it('requires durable completion with missing KV and keeps the gate on cold starts from older routers', async () => {
     const { edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm } = setup();
     const migrate = vi.spyOn(supervisor, 'migrateFromWfpShim').mockResolvedValue({ status: 'migrated' });
@@ -895,9 +1015,11 @@ describe('Dynamic Workers DO migration gate', () => {
     expect(response.status).toBe(503);
     expect(coldMigrate.mock.calls[0]?.[0]).toMatchObject({ runtimeMode });
 
+    // The pending request armed the continuation alarm; the alarm re-arms itself while still pending.
+    expect(setAlarm).toHaveBeenCalledTimes(1);
     await coldSupervisor.alarm();
     expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
-    expect(setAlarm).toHaveBeenCalledTimes(1);
+    expect(setAlarm).toHaveBeenCalledTimes(2);
     await coldSupervisor.setMigrationState({ status: 'empty' });
     expect((await oldRouter.fetchObject(appId, className, objectId, new Request('https://migration-test.example'))).status).toBe(200);
     await coldSupervisor.alarm();

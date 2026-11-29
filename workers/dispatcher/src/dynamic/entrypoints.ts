@@ -345,16 +345,20 @@ function disposeQuietly(resource: unknown): void {
   }
 }
 
-/** A value that still reaches back into the stub that produced it. */
-function isLiveRpcCapability(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  if (
-    value instanceof ReadableStream || value instanceof WritableStream ||
-    value instanceof Request || value instanceof Response
-  ) {
-    return true;
-  }
-  return typeof (value as Partial<Disposable>)[Symbol.dispose] === 'function';
+/**
+ * Hand a nested stub's Response back over RPC: pump its body locally and release
+ * the stubs once the pump settles; a WebSocket stays bound to its stubs for life;
+ * a body-less response needs nothing kept. Returns whether release was deferred.
+ */
+function forwardNestedResponse(
+  scope: RpcStreamForwardScope,
+  response: Response,
+  release: () => void,
+): { response: Response; deferred: boolean } {
+  if (response.webSocket || response.status === 101) return { response, deferred: true };
+  const body = response.body;
+  if (!body) return { response, deferred: false };
+  return { response: new Response(forwardRpcStream(scope, body, release), response), deferred: true };
 }
 
 export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, CodemodeLoaderProxyProps> {
@@ -417,10 +421,14 @@ export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, Codemo
         releaseNow = false;
         return forwardRpcStream(this.ctx, raw, release);
       }
-      const materialized = materializeRpcResult(raw);
-      // A result that still carries a live capability keeps its stub with it.
-      if (materialized === raw && isLiveRpcCapability(raw)) releaseNow = false;
-      return materialized;
+      if (raw instanceof Response) {
+        const forwarded = forwardNestedResponse(this.ctx, raw, release);
+        releaseNow = !forwarded.deferred;
+        return forwarded.response;
+      }
+      // Anything else (data, or a capability returned by identity) releases the nested
+      // stubs now: a pinned stub with no pump to settle would never be released.
+      return materializeRpcResult(raw);
     } finally {
       if (releaseNow) release();
     }
@@ -441,15 +449,9 @@ export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, Codemo
     let releaseNow = true;
     try {
       ep = worker.getEntrypoint(entrypointName);
-      const response = await ep.fetch(request);
-      if (response.webSocket || response.status === 101) {
-        releaseNow = false;
-        return response;
-      }
-      const body = response.body;
-      if (!body) return response;
-      releaseNow = false;
-      return new Response(forwardRpcStream(this.ctx, body, release), response);
+      const forwarded = forwardNestedResponse(this.ctx, await ep.fetch(request), release);
+      releaseNow = !forwarded.deferred;
+      return forwarded.response;
     } finally {
       if (releaseNow) release();
     }

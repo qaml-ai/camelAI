@@ -60,6 +60,52 @@ describe('CodemodeLoaderProxy result lifetime', () => {
     expect(disposeWorker).toHaveBeenCalledTimes(1);
   });
 
+  it('pumps a Response returned from a method and releases the stubs once its body settles', async () => {
+    const upstream = new Response('method response', { status: 202 });
+    const upstreamBody = upstream.body!;
+    const { proxy, disposeEntrypoint, disposeWorker, tasks, settled } = setup({ evaluate: vi.fn(async () => upstream) });
+
+    const result = await proxy.invokeEntrypoint('run-1', spec, undefined, 'evaluate', []) as Response;
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(202);
+    expect(result.body).not.toBe(upstreamBody);
+    expect(tasks).toHaveLength(1);
+    expect(disposeEntrypoint).not.toHaveBeenCalled();
+    expect(disposeWorker).not.toHaveBeenCalled();
+
+    await expect(result.text()).resolves.toBe('method response');
+    await settled();
+    expect(disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(disposeWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the stubs right away for a body-less Response and for a non-stream disposable result', async () => {
+    const noBody = setup({ evaluate: vi.fn(async () => new Response(null, { status: 204 })) });
+    const response = await noBody.proxy.invokeEntrypoint('run-1', spec, undefined, 'evaluate', []) as Response;
+    expect(response.status).toBe(204);
+    expect(noBody.tasks).toHaveLength(0);
+    expect(noBody.disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(noBody.disposeWorker).toHaveBeenCalledTimes(1);
+
+    const stream = new Response('nested').body!;
+    const live = Object.defineProperty({ stream }, Symbol.dispose, { value: vi.fn() });
+    const nested = setup({ evaluate: vi.fn(async () => live) });
+    expect(await nested.proxy.invokeEntrypoint('run-1', spec, undefined, 'evaluate', [])).toBe(live);
+    expect(nested.disposeEntrypoint).toHaveBeenCalledTimes(1);
+    expect(nested.disposeWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the stubs alive for a WebSocket response', async () => {
+    const pair = new WebSocketPair();
+    const upstream = new Response(null, { status: 101, webSocket: pair[0] });
+    const { proxy, disposeEntrypoint, disposeWorker } = setup({ fetch: vi.fn(async () => upstream) });
+    const response = await proxy.fetchEntrypoint(null, spec, undefined, new Request('https://codemode.internal/ws'));
+    expect(response).toBe(upstream);
+    expect(disposeEntrypoint).not.toHaveBeenCalled();
+    expect(disposeWorker).not.toHaveBeenCalled();
+  });
+
   it('pumps a fetched response body locally and releases the stubs once it is consumed', async () => {
     const upstream = new Response('fetched body', { status: 201, headers: { 'X-Test': 'kept' } });
     const upstreamBody = upstream.body!;

@@ -8,6 +8,7 @@ import {
   createNamespaceOwnerResolver,
   d1NamespaceOwnerStore,
   NAMESPACE_LOOKUP_ATTEMPTS,
+  queryAppUsageAnalyticsEngine,
   queryDurableObjectRows,
 } from "../../app-usage-guard/src/telemetry";
 import { refreshAppRegistryAfterDeploy } from "../src/services/deploy";
@@ -424,17 +425,21 @@ function guardFetcher(options: {
   /** 429s each namespace lookup answers before succeeding (Infinity: never succeeds). */
   rateLimitNamespaces?: Record<string, number>;
   extraNamespaces?: Array<{ namespaceId: string; rowsRead: number; rowsWritten: number }>;
+  /** Rows the Analytics Engine SQL API answers for every window; the DO analytics then report none for the guard-state app. */
+  ae?: Array<{ script: string; rows_read: number | string; rows_written: number | string }>;
+  noDoUsage?: boolean;
 } = {}) {
   let quarantined = false;
   let settingsFailed = false;
   const rateLimitsLeft = new Map(Object.entries(options.rateLimitNamespaces ?? {}));
   return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    if (url.endsWith("/analytics_engine/sql")) return Response.json({ data: options.ae ?? [] });
     if (url.endsWith("/graphql")) {
       await options.onTelemetry?.();
       if (options.failTelemetry) throw new Error("telemetry unavailable");
       return analyticsResponse([
-        { namespaceId: "guard-state-namespace", rowsRead: 0, rowsWritten: 1_000_000 },
+        ...(options.noDoUsage ? [] : [{ namespaceId: "guard-state-namespace", rowsRead: 0, rowsWritten: 1_000_000 }]),
         ...(options.extraNamespaces ?? []),
       ]);
     }
@@ -500,6 +505,10 @@ async function stateEnv(appId: string, status: "active" | "probation" | "error" 
   const kv = {
     get: async (key: string) => registry.get(key) ?? null,
     put: async (key: string, value: string) => { registry.set(key, value); },
+    list: async ({ prefix = "" }: { prefix?: string }) => ({
+      keys: [...registry.keys()].filter((key) => key.startsWith(prefix)).map((name) => ({ name })),
+      list_complete: true,
+    }),
   } as unknown as KVNamespace;
   return {
     env: {
@@ -515,6 +524,106 @@ async function stateEnv(appId: string, status: "active" | "probation" | "error" 
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe.sequential("usage guard Dynamic Workers coverage", () => {
+  it("queries Analytics Engine per window with sampling-scaled sums", async () => {
+    const fetcher = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => Response.json({
+      data: [
+        { script: "a--acme", rows_read: "6700000000.5", rows_written: 12 },
+        { script: "idle--acme", rows_read: 0, rows_written: 0 },
+      ],
+    }));
+    const usage = await queryAppUsageAnalyticsEngine({
+      accountId: "acct", apiToken: "token", from: Date.UTC(2026, 10, 28, 10, 0), to: Date.UTC(2026, 10, 29, 10, 0),
+      fetcher: fetcher as unknown as typeof fetch,
+    });
+    expect(usage).toEqual([{ scriptName: "a--acme", rowsRead: 6_700_000_001, rowsWritten: 12 }]);
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(String(url)).toBe("https://api.cloudflare.com/client/v4/accounts/acct/analytics_engine/sql");
+    expect(String(init?.body)).toContain("SUM(_sample_interval * double1)");
+    expect(String(init?.body)).toContain("FROM chiridion_app_usage_prod");
+    expect(String(init?.body)).toContain("GROUP BY index1");
+    expect(String(init?.body)).toContain("toDateTime('2026-11-28 10:00:00')");
+  });
+
+  it("suspends a dynamic app seen only by Analytics Engine through the registry, never the dispatch API", async () => {
+    const appId = `ae-dynamic-${crypto.randomUUID()}`;
+    const setup = await stateEnv(appId, "probation");
+    setup.registry.set("script:guard-state-app--acme", JSON.stringify({
+      org_id: "org", org_slug: "acme", is_public: true, usage_guard_status: "probation", runtime_mode: "dynamic",
+    }));
+    const fetcher = guardFetcher({ noDoUsage: true, ae: [{ script: "guard-state-app--acme", rows_read: 30_000_000_000, rows_written: 0 }] });
+    vi.stubGlobal("fetch", fetcher);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    let logCalls: unknown[][] = [];
+    try {
+      await runUsageGuard(setup.env, Date.now());
+    } finally {
+      logCalls = logSpy.mock.calls;
+      logSpy.mockRestore();
+    }
+    expect(await setup.env.APP_DB.prepare("SELECT status, quarantine_version FROM app_usage_guard_state WHERE app_id = ?")
+      .bind(appId).first()).toMatchObject({ status: "suspended", quarantine_version: "dynamic:eligible-version" });
+    expect(JSON.parse(setup.registry.get("script:guard-state-app--acme")!)).toMatchObject({
+      usage_guard_status: "suspended", runtime_mode: "dynamic",
+    });
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+    expect(fetcher.mock.calls.some(([url]) => String(url).includes("/dispatch/"))).toBe(false);
+    const summary = JSON.parse(logCalls.find((call) => call[0] === "[usage-guard] run")![1] as string);
+    expect(summary.sources).toMatchObject({ analyticsEngine: 1, durableObjects: 0, both: 0, analyticsEngineApps: 1 });
+  });
+
+  it("does not double-count an app reported by both sources", async () => {
+    const appId = `ae-both-${crypto.randomUUID()}`;
+    const setup = await stateEnv(appId);
+    vi.stubGlobal("fetch", guardFetcher({ ae: [{ script: "guard-state-app--acme", rows_read: 0, rows_written: 1_000_000 }] }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    let logCalls: unknown[][] = [];
+    try {
+      await runUsageGuard(setup.env, Date.now());
+    } finally {
+      logCalls = logSpy.mock.calls;
+      logSpy.mockRestore();
+    }
+    const rows = await setup.env.APP_DB.prepare("SELECT DISTINCT rows_written FROM app_usage_guard_evaluations WHERE app_id = ?")
+      .bind(appId).all<{ rows_written: number }>();
+    expect(rows.results).toEqual([{ rows_written: 1_000_000 }]);
+    const summary = JSON.parse(logCalls.find((call) => call[0] === "[usage-guard] run")![1] as string);
+    expect(summary.sources).toMatchObject({ both: 1 });
+  });
+
+  it("backfills registry apps missing from guard state, idempotently and bounded by its cursor", async () => {
+    const appId = `backfill-${crypto.randomUUID()}`;
+    const setup = await stateEnv(appId);
+    const db = setup.env.APP_DB;
+    await db.prepare("DELETE FROM app_usage_guard_state WHERE dispatch_script_name IN ('old-app--acme', 'exempt-app--acme')").run();
+    await db.prepare("DELETE FROM app_usage_guard_backfill").run();
+    setup.registry.set("script:old-app--acme", JSON.stringify({ org_id: "org", org_slug: "acme", runtime_mode: "dynamic" }));
+    setup.registry.set("script:exempt-app--acme", JSON.stringify({ org_id: "org", org_slug: "acme", usage_guard_status: "exempt", usage_guard_eligible_version: "v9" }));
+    setup.registry.set("script:malformed", "not json");
+    vi.stubGlobal("fetch", guardFetcher({ noDoUsage: true }));
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await runUsageGuard(setup.env, Date.now());
+      await runUsageGuard(setup.env, Date.now() + 5 * 60_000);
+    } finally {
+      logSpy.mockRestore();
+    }
+    const registered = await db.prepare(`
+      SELECT dispatch_script_name, app_id, status, eligible_script_version, eligible_at
+      FROM app_usage_guard_state WHERE dispatch_script_name IN ('old-app--acme', 'exempt-app--acme') ORDER BY 1
+    `).all();
+    expect(registered.results).toEqual([
+      { dispatch_script_name: "exempt-app--acme", app_id: "org:exempt-app", status: "exempt", eligible_script_version: "v9", eligible_at: 0 },
+      { dispatch_script_name: "old-app--acme", app_id: "org:old-app", status: "active", eligible_script_version: "backfill:dynamic", eligible_at: 0 },
+    ]);
+    expect(await db.prepare("SELECT cursor, completed_at IS NOT NULL AS done FROM app_usage_guard_backfill WHERE id = 1").first())
+      .toEqual({ cursor: null, done: 1 });
+    // Shared D1: leave no tracked apps behind for the other tests' run summaries.
+    await db.prepare("DELETE FROM app_usage_guard_state WHERE dispatch_script_name IN ('old-app--acme', 'exempt-app--acme')").run();
+    await db.prepare("DELETE FROM app_usage_guard_backfill").run();
+  });
+});
 
 describe.sequential("usage guard state machine", () => {
   it("requires two normal strikes, quarantines without an artifact, and suspends", async () => {

@@ -572,6 +572,31 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect(abortFacet).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses HTTP, RPC and alarms for an app the usage guard suspended, then resumes when lifted', async () => {
+    const { supervisor, facet, setAlarm, setAppAccessInfo } = setup(undefined, { record: largeBundle() });
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
+    expect((await supervisor.fetch(request(bundleR2Key))).status).toBe(200);
+    const fetchesBefore = facet.fetch.mock.calls.length;
+
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha, usage_guard_status: 'suspended' });
+    const blocked = await supervisor.fetch(request(bundleR2Key));
+    expect(blocked.status).toBe(503);
+    expect(blocked.headers.get('X-CamelAI-App-Status')).toBe('suspended');
+    await expect(supervisor.rpcCall(identity, 'read', [])).rejects.toThrow('suspended by the usage guard');
+    const alarmsBefore = facet.__chiridionRunAlarm.mock.calls.length;
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(alarmsBefore);
+    expect(facet.fetch).toHaveBeenCalledTimes(fetchesBefore);
+    expect(facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    // The alarm chain is kept alive for when the suspension lifts.
+    expect(setAlarm).toHaveBeenCalledTimes(1);
+
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha, usage_guard_status: 'probation' });
+    expect((await supervisor.fetch(request(bundleR2Key))).status).toBe(200);
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(alarmsBefore + 1);
+  });
+
   it('re-homes a streamed facet RPC result before returning it over RPC', async () => {
     const { supervisor, facet, backgroundTasks, setAppAccessInfo } = setup();
     setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });

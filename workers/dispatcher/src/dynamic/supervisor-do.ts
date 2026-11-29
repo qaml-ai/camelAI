@@ -22,7 +22,7 @@ import {
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
 import { forwardRpcStream } from '../../../main/src/rpc-result';
-import { getWorkerAccessInfo, type WorkerAccessInfo } from '../access-control';
+import { getWorkerAccessInfo, isUsageGuardBlocked, type WorkerAccessInfo } from '../access-control';
 import { createQuotaExceededResponse } from '../error-pages';
 import {
   isDynamicLogsTailEnabled,
@@ -122,6 +122,16 @@ interface BundleRead {
 }
 
 class WorkerBundleNotFoundError extends Error {}
+
+export const USAGE_GUARD_SUSPENDED_MESSAGE = 'App suspended by the usage guard';
+export const USAGE_GUARD_ALARM_RECHECK_MS = 5 * 60_000;
+
+function suspendedByUsageGuardResponse(): Response {
+  return new Response(USAGE_GUARD_SUSPENDED_MESSAGE, {
+    status: 503,
+    headers: { 'Retry-After': '300', 'Cache-Control': 'no-store', 'X-CamelAI-App-Status': 'suspended' },
+  });
+}
 
 function isVirtualTableSql(sqlText: string | undefined): boolean {
   return /^CREATE\s+VIRTUAL\s+TABLE\b/i.test(String(sqlText || '').trim());
@@ -567,6 +577,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
+      if (isUsageGuardBlocked(accessInfo)) return suspendedByUsageGuardResponse();
       if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier))) {
         return migrationPendingResponse();
       }
@@ -676,6 +687,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!identity) throw new Error('Missing Durable Object supervisor identity');
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
+      if (isUsageGuardBlocked(accessInfo)) throw new Error(USAGE_GUARD_SUSPENDED_MESSAGE);
       if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier))) {
         throw new Error(MIGRATION_PENDING_MESSAGE);
       }
@@ -737,6 +749,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!identity) return;
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
+      if (isUsageGuardBlocked(accessInfo)) {
+        // The tenant handler must not run, and nothing else re-arms a
+        // self-rescheduling alarm chain: poll until the suspension is lifted.
+        await this.ctx.storage.setAlarm(Date.now() + USAGE_GUARD_ALARM_RECHECK_MS);
+        return;
+      }
       if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier))) {
         await this.ctx.storage.setAlarm(Date.now() + MIGRATION_RETRY_AFTER_SECONDS * 1_000);
         return;

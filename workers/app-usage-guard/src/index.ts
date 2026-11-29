@@ -5,10 +5,14 @@ import {
   type UsageGuardStatus,
 } from "../../main/src/usage-guard-state.js";
 import { evaluateUsage, estimatedSqliteCostUsd, USAGE_GUARD_POLICY_VERSION, type UsageWindow } from "./policy.js";
+import { isDynamicRuntimeMode } from "../../main/src/dynamic-worker-registry.js";
+import { backfillGuardState } from "./backfill.js";
 import { quarantineDispatchScript } from "./quarantine.js";
 import {
   createNamespaceOwnerResolver,
   d1NamespaceOwnerStore,
+  mergeUsageSources,
+  queryAppUsageAnalyticsEngine,
   queryDurableObjectRows,
   type NamespaceOwnerResolver,
 } from "./telemetry.js";
@@ -20,6 +24,8 @@ interface Env {
   CF_API_TOKEN: string;
   CF_DISPATCH_NAMESPACE: string;
   USAGE_GUARD_MODE?: string;
+  /** Analytics Engine dataset the dispatcher meters per-app rows into (default chiridion_app_usage_prod). */
+  APP_USAGE_AE_DATASET?: string;
   USAGE_GUARD_INGESTION_LAG_MINUTES?: string;
 }
 
@@ -82,6 +88,12 @@ async function updateRegistry(env: Env, state: GuardStateRow, status: UsageGuard
     usage_guard_status: status,
     usage_guard_reason: reason,
   }));
+}
+
+async function isDynamicApp(env: Env, state: GuardStateRow): Promise<boolean> {
+  const stored = await env.APP_KV.get(`script:${state.dispatch_script_name}`);
+  if (!stored) return false;
+  return isDynamicRuntimeMode((JSON.parse(stored) as { runtime_mode?: string }).runtime_mode);
 }
 
 async function updateRegistryBestEffort(
@@ -183,13 +195,20 @@ async function suspendApp(env: Env, state: GuardStateRow, reason: string, decisi
         await mirrorExemptionToRegistry(env, state, now);
         return;
       }
-      const quarantineVersion = await quarantineDispatchScript({
-        accountId: env.CF_ACCOUNT_ID,
-        dispatchNamespace: env.CF_DISPATCH_NAMESPACE,
-        scriptName: state.dispatch_script_name,
-        apiToken: env.CF_API_TOKEN,
-        expectedVersion: state.eligible_script_version,
-      });
+      // A Dynamic Workers app has no dispatch-namespace script to replace: it runs
+      // as a facet of the dispatcher's supervisor DO, which refuses HTTP, RPC and
+      // alarms for an app whose registry record says suspended. The registry write
+      // below is the whole enforcement.
+      const dynamic = await isDynamicApp(env, state);
+      const quarantineVersion = dynamic
+        ? `dynamic:${state.eligible_script_version}`
+        : await quarantineDispatchScript({
+          accountId: env.CF_ACCOUNT_ID,
+          dispatchNamespace: env.CF_DISPATCH_NAMESPACE,
+          scriptName: state.dispatch_script_name,
+          apiToken: env.CF_API_TOKEN,
+          expectedVersion: state.eligible_script_version,
+        });
       const suspended = await env.APP_DB.prepare(`
         UPDATE app_usage_guard_state
         SET status = 'suspended', suspended_at = ?, quarantine_version = ?,
@@ -203,7 +222,13 @@ async function suspendApp(env: Env, state: GuardStateRow, reason: string, decisi
         await mirrorExemptionToRegistry(env, state, now);
         return;
       }
-      await updateRegistryBestEffort(env, state, "suspended", reason, now);
+      if (dynamic) {
+        // Nothing else enforces a dynamic suspension, so unlike the best-effort
+        // mirror for WfP apps a failed write must fail the attempt (retried).
+        await updateRegistry(env, state, "suspended", reason);
+      } else {
+        await updateRegistryBestEffort(env, state, "suspended", reason, now);
+      }
       try {
         await appendEvent(env.APP_DB, state.app_id, "suspended", { reason, decision, quarantineVersion }, now);
       } catch (error) {
@@ -319,6 +344,15 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
       env.APP_DB.prepare("DELETE FROM app_usage_guard_evaluations WHERE created_at < ?").bind(now - RETENTION_MS),
       env.APP_DB.prepare("DELETE FROM app_usage_guard_events WHERE created_at < ?").bind(now - RETENTION_MS),
     ]);
+    // Lazy, bounded, idempotent: registers apps the deploy hook never saw. A
+    // failure is loud but must not stop the evaluation of already-tracked apps.
+    let backfill: Awaited<ReturnType<typeof backfillGuardState>> | { error: string } = { scanned: 0, registered: 0, skipped: 0, complete: false };
+    try {
+      backfill = await backfillGuardState(env, now);
+    } catch (error) {
+      backfill = { error: error instanceof Error ? error.message : String(error) };
+      console.error("[usage-guard] eligibility backfill failed", backfill);
+    }
     const statesResult = await env.APP_DB.prepare(`
       SELECT app_id, dispatch_script_name, org_id, workspace_id, script_name, status,
              eligible_script_version, eligible_at, probation_until,
@@ -357,6 +391,16 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
     const queryResults = await Promise.all(WINDOWS.map(async (windowMinutes) => ({
       windowMinutes,
       from: windowEnd - windowMinutes * 60_000,
+      // Dynamic Workers apps are invisible to the per-namespace billing analytics
+      // (their rows land on the dispatcher's namespace); the dispatcher's own
+      // Analytics Engine meter is the second source.
+      aeUsage: await queryAppUsageAnalyticsEngine({
+        accountId: env.CF_ACCOUNT_ID,
+        apiToken: env.CF_API_TOKEN,
+        dataset: env.APP_USAGE_AE_DATASET,
+        from: windowEnd - windowMinutes * 60_000,
+        to: windowEnd,
+      }).then((usage) => new Map(usage.map((entry) => [entry.scriptName, entry]))),
       result: await queryDurableObjectRows({
         accountId: env.CF_ACCOUNT_ID,
         apiToken: env.CF_API_TOKEN,
@@ -380,6 +424,7 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
       });
     }
 
+    const sourceCounts = { durableObjects: 0, analyticsEngine: 0, both: 0 };
     for (const state of statesResult.results) {
       if (state.status === "suspended") continue;
       if (state.status === "suspending" || state.status === "error") {
@@ -390,11 +435,14 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
         if (state.eligible_at > query.from) continue;
         // Analytics are per namespace, not per version; eligible_at above keeps
         // windows from reaching back before the eligible deployment.
-        const usage = query.result.usageByScript.get(state.dispatch_script_name) ?? {
-          scriptName: state.dispatch_script_name,
-          rowsRead: 0,
-          rowsWritten: 0,
-        };
+        const doUsage = query.result.usageByScript.get(state.dispatch_script_name);
+        const aeUsage = query.aeUsage.get(state.dispatch_script_name);
+        if (query.windowMinutes === 1440) {
+          if (doUsage) sourceCounts.durableObjects += 1;
+          if (aeUsage) sourceCounts.analyticsEngine += 1;
+          if (doUsage && aeUsage) sourceCounts.both += 1;
+        }
+        const usage = mergeUsageSources(doUsage, aeUsage, state.dispatch_script_name);
         windows.push({
           ...usage,
           windowMinutes: query.windowMinutes,
@@ -444,6 +492,12 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
       decisions: counts,
       suspendCalls,
       retriedQuarantines,
+      sources: {
+        ...sourceCounts,
+        durableObjectApps: queryResults.find((query) => query.windowMinutes === 1440)?.result.usage.length ?? 0,
+        analyticsEngineApps: queryResults.find((query) => query.windowMinutes === 1440)?.aeUsage.size ?? 0,
+      },
+      backfill,
       unresolvedNamespaces: unresolvedNamespaces.length,
       lookups: resolver.stats.lookups,
       rateLimited: resolver.stats.rateLimited,

@@ -38,6 +38,7 @@ import {
 import {
   getWorkerAccessInfo,
   isPublicAppRequest,
+  isUsageGuardBlocked,
   isSelfhostPublishingMode,
   type WorkerAccessInfo,
 } from './access-control';
@@ -1921,8 +1922,7 @@ function quarantinedAppResponse(
   accessInfo: Pick<WorkerAccessInfo, 'usage_guard_status'> | null,
   mainAppUrl: string,
 ): Response | null {
-  const status = accessInfo?.usage_guard_status;
-  if (status !== 'suspending' && status !== 'suspended' && status !== 'error') return null;
+  if (!isUsageGuardBlocked(accessInfo)) return null;
 
   const response = errorResponse(suspendedAppPage(mainAppUrl));
   response.headers.set('Retry-After', '300');

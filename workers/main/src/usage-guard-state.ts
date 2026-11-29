@@ -79,6 +79,11 @@ export async function ensureUsageGuardSchema(db: D1Database): Promise<void> {
       script_name TEXT,
       resolved_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS app_usage_guard_backfill (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      cursor TEXT,
+      completed_at INTEGER
+    );
     CREATE INDEX IF NOT EXISTS idx_usage_guard_status ON app_usage_guard_state(status, updated_at);
     CREATE INDEX IF NOT EXISTS idx_usage_guard_eval_retention ON app_usage_guard_evaluations(created_at);
     CREATE INDEX IF NOT EXISTS idx_usage_guard_events_app ON app_usage_guard_events(app_id, created_at DESC);

@@ -10,6 +10,12 @@ export interface WorkerAccessInfo extends DynamicWorkerRegistryFields {
   usage_guard_probation_until?: number | null;
 }
 
+/** Statuses under which the app must not run: the HTTP gate and the supervisor DO share this. */
+export function isUsageGuardBlocked(accessInfo: Pick<WorkerAccessInfo, 'usage_guard_status'> | null | undefined): boolean {
+  const status = accessInfo?.usage_guard_status;
+  return status === 'suspending' || status === 'suspended' || status === 'error';
+}
+
 interface KvReader {
   get(key: string): Promise<string | null>;
 }

@@ -89,6 +89,11 @@ export async function quarantineDispatchScript(input: {
   const detailsBody = await detailsResponse.json<unknown>();
   if (!detailsResponse.ok) throw new Error(`Failed to read live script version: HTTP ${detailsResponse.status}`);
   const liveVersion = dispatchScriptVersionFromApiBody(detailsBody, input.scriptName);
+  // A backfilled app never recorded a deployed version: its eligible version is a
+  // `backfill:` placeholder and the live script is the one to quarantine.
+  const backfilled = input.expectedVersion.startsWith("backfill:");
+  if (backfilled && !liveVersion) throw new Error(`Cannot quarantine ${input.scriptName}: live version is unknown`);
+  if (backfilled) input = { ...input, expectedVersion: liveVersion! };
   if (liveVersion !== input.expectedVersion) {
     throw new Error(`Refusing to quarantine stale deployment ${input.expectedVersion}; live version is ${liveVersion ?? "unknown"}`);
   }

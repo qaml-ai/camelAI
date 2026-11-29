@@ -336,3 +336,72 @@ export async function queryDurableObjectRows(input: {
     unresolvedNamespaces: [...resolution.unresolved.keys()].sort(),
   };
 }
+
+export const DEFAULT_APP_USAGE_DATASET = "chiridion_app_usage_prod";
+const AE_DATASET_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// AE SQL answers at most this many groups per query; a full page could hide
+// an app, so it is an error rather than a silent undercount.
+const AE_GROUP_LIMIT = 100_000;
+
+function aeTimestamp(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
+
+/**
+ * Per-app Durable Object rows metered by the dispatcher into Analytics Engine
+ * (`index1` = dispatch script name, `double1` rows read, `double2` rows
+ * written). This is the only source that sees Dynamic Workers apps: they run
+ * as facets of the dispatcher's own TenantObjectSupervisorDO, so Cloudflare's
+ * per-namespace billing analytics attribute their rows to the dispatcher.
+ * `_sample_interval` scales each stored point back to the traffic it stands for.
+ */
+export async function queryAppUsageAnalyticsEngine(input: {
+  accountId: string;
+  apiToken: string;
+  dataset?: string;
+  from: number;
+  to: number;
+  fetcher?: typeof fetch;
+}): Promise<ScriptUsage[]> {
+  const dataset = input.dataset?.trim() || DEFAULT_APP_USAGE_DATASET;
+  if (!AE_DATASET_PATTERN.test(dataset)) throw new Error(`Invalid app usage dataset name: ${dataset}`);
+  const fetcher = input.fetcher ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const sql = `SELECT index1 AS script, SUM(_sample_interval * double1) AS rows_read, SUM(_sample_interval * double2) AS rows_written ` +
+    `FROM ${dataset} ` +
+    `WHERE timestamp >= toDateTime('${aeTimestamp(input.from)}') AND timestamp < toDateTime('${aeTimestamp(input.to)}') ` +
+    `GROUP BY index1 LIMIT ${AE_GROUP_LIMIT} FORMAT JSON`;
+  const response = await fetcher(
+    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(input.accountId)}/analytics_engine/sql`,
+    { method: "POST", headers: { Authorization: `Bearer ${input.apiToken}` }, body: sql },
+  );
+  const body = await response.json<{ data?: Array<Record<string, unknown>> }>().catch(() => null);
+  if (!response.ok || !body || !Array.isArray(body.data)) {
+    throw new Error(`App usage analytics query failed: HTTP ${response.status}`);
+  }
+  if (body.data.length >= AE_GROUP_LIMIT) {
+    throw new Error(`App usage analytics query reached its ${AE_GROUP_LIMIT} group limit`);
+  }
+  const usage: ScriptUsage[] = [];
+  for (const row of body.data) {
+    if (typeof row.script !== "string" || !row.script) continue;
+    const rowsRead = finiteCounter(Number(row.rows_read));
+    const rowsWritten = finiteCounter(Number(row.rows_written));
+    if (rowsRead === 0 && rowsWritten === 0) continue;
+    usage.push({ scriptName: row.script, rowsRead, rowsWritten });
+  }
+  return usage;
+}
+
+/**
+ * One app seen by both sources (an app mid-migration has its own namespace and
+ * dispatcher facets) must not be counted twice: the dispatcher's meter and
+ * Cloudflare's billing analytics describe the same SQLite work, so the larger
+ * reading wins rather than the sum.
+ */
+export function mergeUsageSources(a: ScriptUsage | undefined, b: ScriptUsage | undefined, scriptName: string): ScriptUsage {
+  return {
+    scriptName,
+    rowsRead: Math.max(a?.rowsRead ?? 0, b?.rowsRead ?? 0),
+    rowsWritten: Math.max(a?.rowsWritten ?? 0, b?.rowsWritten ?? 0),
+  };
+}

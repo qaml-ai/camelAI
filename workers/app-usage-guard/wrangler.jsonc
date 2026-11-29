@@ -13,6 +13,7 @@
       "vars": {
         "CF_ACCOUNT_ID": "85bbd288051330fb51ee1c86031a299b",
         "CF_DISPATCH_NAMESPACE": "chiridion-platform",
+        "APP_USAGE_AE_DATASET": "chiridion_app_usage_prod",
         "USAGE_GUARD_MODE": "enforce",
         "USAGE_GUARD_INGESTION_LAG_MINUTES": "5"
       },
@@ -35,6 +36,7 @@
       "vars": {
         "CF_ACCOUNT_ID": "85bbd288051330fb51ee1c86031a299b",
         "CF_DISPATCH_NAMESPACE": "chiridion-platform-staging",
+        "APP_USAGE_AE_DATASET": "chiridion_app_usage_staging",
         "USAGE_GUARD_MODE": "enforce",
         "USAGE_GUARD_INGESTION_LAG_MINUTES": "5"
       },

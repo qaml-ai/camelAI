@@ -54,13 +54,16 @@ async function sha256Hex(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// list() materialises values; DO KV values reach 128 KiB, so keep pages small (16 x 128 KiB = 2 MiB).
+const KV_COUNT_PAGE = 16;
+
 async function countKvEntries(storage) {
   let kvCount = 0;
   let startAfter = undefined;
   while (true) {
     const page = await storage.list({
       ...(startAfter ? { startAfter } : {}),
-      limit: 1000,
+      limit: KV_COUNT_PAGE,
     });
     if (page.size === 0) break;
     let lastKey = null;
@@ -68,7 +71,7 @@ async function countKvEntries(storage) {
       lastKey = key;
       kvCount += 1;
     }
-    if (page.size < 1000 || lastKey === null) break;
+    if (page.size < KV_COUNT_PAGE || lastKey === null) break;
     startAfter = lastKey;
   }
   return kvCount;

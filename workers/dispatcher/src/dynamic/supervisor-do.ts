@@ -181,7 +181,15 @@ interface MigrationCheckpoint {
   kvDone: boolean;
   streamedKvCount: number;
   startedAt: number;
+  /** Adaptive page sizes. Halved when a prior attempt died (OOM/reset) mid-page. */
+  sqlLimit?: number;
+  kvLimit?: number;
+  /** Set right before a page is fetched/imported, cleared after the page is checkpointed. */
+  inflight?: 'sql' | 'kv';
 }
+
+const MIGRATION_SQL_LIMIT_START = 1000;
+const MIGRATION_KV_LIMIT_START = 32;
 
 interface MigrationProgress {
   databaseSize: number;
@@ -1267,9 +1275,26 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       class: importerWorker.getDurableObjectClass('ChiridionMigrationImporterDO'),
     })) as unknown as { fetch(req: Request): Promise<Response> };
 
+    // A checkpoint that still carries `inflight` means the previous attempt died (isolate OOM /
+    // reset) while a page was in flight. Retrying the same page size would loop forever, so shrink.
+    if (checkpoint.inflight === 'sql') {
+      checkpoint.sqlLimit = Math.max(1, Math.floor((checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) / 2));
+    } else if (checkpoint.inflight === 'kv') {
+      checkpoint.kvLimit = Math.max(1, Math.floor((checkpoint.kvLimit ?? MIGRATION_KV_LIMIT_START) / 2));
+    }
+    if (checkpoint.inflight) {
+      console.warn('[supervisor] migration resumed after interrupted page; shrinking page size', {
+        supervisorKey: identity.supervisorKey,
+        phase: checkpoint.inflight,
+        sqlLimit: checkpoint.sqlLimit,
+        kvLimit: checkpoint.kvLimit,
+      });
+      checkpoint.inflight = undefined;
+      await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
+    }
+
     try {
       const { freeze, cleanSchema, cleanTables, orderedTables } = checkpoint;
-      let pagesSinceCheckpoint = 0;
 
       // 2. Stream every table in up to 1000-row / 768KB pages and verify read-back SHA-256 parity
       // on EVERY page immediately after commit. Supports resumable chunking when budgetMs is set.
@@ -1281,12 +1306,15 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           continue;
         }
         while (true) {
+          // Durable marker BEFORE the page is pulled: if this isolate dies mid-page the next run shrinks it.
+          checkpoint.inflight = 'sql';
+          await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
           const page = await this.fetchWfpShim<SqlPagePayload>(
             identity.dispatchScriptName,
             identity.className,
             identity.objectId,
             '/__migrate/export-sql',
-            { table: table.name, afterRowid: String(checkpoint.cursor), limit: '1000' },
+            { table: table.name, afterRowid: String(checkpoint.cursor), limit: String(checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) },
           );
           if (page.rows.length > 0) {
             const importResp = await importerFacet.fetch(
@@ -1326,19 +1354,16 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
               .map((b) => b.toString(16).padStart(2, '0'))
               .join('');
           }
+          checkpoint.inflight = undefined;
           if (page.done || page.nextCursor === null) {
             checkpoint.tableIndex += 1;
             checkpoint.cursor = Number.MIN_SAFE_INTEGER;
             await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
-            pagesSinceCheckpoint = 0;
             break;
           }
           checkpoint.cursor = page.nextCursor;
-          pagesSinceCheckpoint += 1;
-          if (pagesSinceCheckpoint >= 10) {
-            await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
-            pagesSinceCheckpoint = 0;
-          }
+          // Cursor, row counts and digests persist together after every page so a reset resumes here.
+          await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
 
           if (budgetMs > 0 && Date.now() - callStartedAt >= budgetMs) {
             await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
@@ -1363,12 +1388,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
       // 3. Stream DO KV entries directly to /__import/kv in bounded pages (O(1) RAM)
       while (!checkpoint.kvDone) {
+        checkpoint.inflight = 'kv';
+        await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
         const kvPage = await this.fetchWfpShim<KvPagePayload>(
           identity.dispatchScriptName,
           identity.className,
           identity.objectId,
           '/__migrate/export-kv',
-          { ...(checkpoint.kvAfterKey ? { afterKey: checkpoint.kvAfterKey } : {}), limit: '256' },
+          { ...(checkpoint.kvAfterKey ? { afterKey: checkpoint.kvAfterKey } : {}), limit: String(checkpoint.kvLimit ?? MIGRATION_KV_LIMIT_START) },
         );
         if (kvPage.entries.length > 0) {
           const kvResp = await importerFacet.fetch(
@@ -1383,11 +1410,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           }
           checkpoint.streamedKvCount += kvPage.entries.length;
         }
+        checkpoint.inflight = undefined;
         if (kvPage.done || !kvPage.nextAfterKey) {
           checkpoint.kvDone = true;
+          await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
           break;
         }
         checkpoint.kvAfterKey = kvPage.nextAfterKey;
+        await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
       }
 
       // 4. Finalize indexes/triggers/views/sqlite_sequence + verify final table & KV counts
@@ -1511,6 +1541,15 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         kvCount: finalized.kvCount,
         overallDigest,
       };
+    } catch (error) {
+      // Only an OOM-class failure should shrink the next attempt's page size; any other error
+      // (network blip, shim 5xx) must not ratchet it down, so drop the in-flight marker.
+      const message = error instanceof Error ? error.message : String(error);
+      if (checkpoint.inflight && !/memory limit|exceeded|reset/i.test(message)) {
+        checkpoint.inflight = undefined;
+        await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint).catch(() => {});
+      }
+      throw error;
     } finally {
       // Always unmount the one-shot importer facet after each chunk/completion to release V8 heap
       // (the "main" facet SQLite DB persists durably across chunks) and load user DO code on completion.

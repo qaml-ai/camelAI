@@ -185,7 +185,7 @@ function setup(
     accessInfo: { runtime_mode: mode, is_public: true, org_id: bundle.orgId, bundle_r2_key: recordKey },
   });
   return {
-    edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm, sourceFetch, tenantDoRouter, values,
+    edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm, sourceFetch, tenantDoRouter, values, importerFetch,
     workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled,
   };
 }
@@ -779,6 +779,94 @@ describe('Dynamic Workers DO migration gate', () => {
     expect(sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual([
       '/__migrate/freeze', '/__migrate/export-sql', '/__migrate/export-sql', '/__migrate/export-kv', '/__migrate/verify-counts',
     ]);
+  });
+
+  it('pages a large DB within a memory budget, shrinks pages after an OOM reset and resumes from the checkpoint', async () => {
+    const { supervisor, createSupervisor, sourceFetch, importerFetch, values } = setup('wfp');
+    const totalRows = 3_000;
+    const totalKv = 40;
+    const table = { name: 'rows', rowCount: totalRows, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
+    const freeze = {
+      ok: true, hexId: 'b'.repeat(64), databaseSize: 64 << 20, alarmMs: null, kvCount: totalKv,
+      sqliteSequence: [], tables: [table],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY)' }],
+    };
+    // "Memory budget": the importer isolate dies when a single request carries more than this many items.
+    const rowBudget = 200;
+    const kvBudget = 5;
+    const sqlLimits: number[] = [];
+    const kvLimits: number[] = [];
+    let kvPagesFromStart = 0;
+    let importedRows = 0;
+    const importedKv = new Set<string>();
+    let resets = 0;
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      const q = url.searchParams;
+      switch (url.pathname) {
+        case '/__migrate/freeze': return Response.json(freeze);
+        case '/__migrate/export-sql': {
+          const limit = Number(q.get('limit'));
+          sqlLimits.push(limit);
+          const after = Number(q.get('afterRowid'));
+          const start = Math.max(0, after);
+          const end = Math.min(totalRows, start + limit);
+          const rows = Array.from({ length: end - start }, (_, i) => ({ rowid: start + i + 1, values: [start + i + 1] }));
+          return Response.json({ table: 'rows', columns: ['id'], hasRowid: true, rows, nextCursor: end, done: end >= totalRows });
+        }
+        case '/__migrate/export-kv': {
+          const limit = Number(q.get('limit'));
+          kvLimits.push(limit);
+          const after = q.get('afterKey');
+          if (!after) kvPagesFromStart += 1;
+          const start = after ? Number(after.slice(1)) + 1 : 0;
+          const end = Math.min(totalKv, start + limit);
+          const entries = Array.from({ length: end - start }, (_, i) => ({ key: `k${start + i}`, value: 'x' }));
+          return Response.json({ entries, nextAfterKey: end >= totalKv ? null : `k${end - 1}`, done: end >= totalKv });
+        }
+        case '/__migrate/verify-counts':
+          return Response.json({ ...freeze, tableCounts: { rows: totalRows }, frozen: true });
+        default: throw new Error(`Unexpected source request ${url}`);
+      }
+    });
+    importerFetch.mockImplementation(async (request: Request) => {
+      const body = request.method === 'POST' ? await request.json() as { rows?: unknown[]; entries?: Array<{ key: string }> } : {};
+      switch (new URL(request.url).pathname) {
+        case '/__import/schema': return Response.json({ ok: true });
+        case '/__import/rows':
+          if ((body.rows?.length ?? 0) > rowBudget) { resets += 1; throw new Error("Durable Object's isolate exceeded its memory limit and was reset."); }
+          importedRows += body.rows?.length ?? 0;
+          return Response.json({ ok: true, inserted: body.rows?.length ?? 0 });
+        case '/__import/kv':
+          if ((body.entries?.length ?? 0) > kvBudget) { resets += 1; throw new Error("Durable Object's isolate exceeded its memory limit and was reset."); }
+          for (const e of body.entries ?? []) importedKv.add(e.key);
+          return Response.json({ ok: true });
+        case '/__import/finalize':
+          return Response.json({ ok: true, integrityOk: true, kvCount: importedKv.size, tableCounts: { rows: totalRows } });
+        default: throw new Error(`Unexpected importer request ${request.url}`);
+      }
+    });
+
+    // Each failed gate leaves a durable checkpoint; every retry is a cold supervisor reading the same storage.
+    let result: Awaited<ReturnType<typeof supervisor.migrateFromWfpShim>> | undefined;
+    for (let attempt = 0; attempt < 30 && result?.status !== 'migrated'; attempt += 1) {
+      try {
+        result = await createSupervisor().migrateFromWfpShim(identity, {});
+      } catch (error) {
+        expect(String(error)).toContain('memory limit');
+      }
+    }
+    expect(result).toMatchObject({ status: 'migrated' });
+    expect(resets).toBeGreaterThan(0);
+    // Pages shrank below the budget, never exceeded it once shrunk, and nothing was re-streamed from the start.
+    expect(Math.min(...sqlLimits)).toBeLessThanOrEqual(rowBudget);
+    expect(Math.min(...kvLimits)).toBeLessThanOrEqual(kvBudget);
+    // 32 -> 16 -> 8 -> 4: three failed first pages plus one success; after that no restart from the beginning.
+    expect(kvPagesFromStart).toBeLessThanOrEqual(4);
+    expect(importedRows).toBe(totalRows);
+    expect(importedKv.size).toBe(totalKv);
+    expect(values.has('__chiridion_migration_checkpoint')).toBe(false);
+    await expect(createSupervisor().getMigrationState()).resolves.toMatchObject({ status: 'migrated' });
   });
 
   it('requires durable completion with missing KV and keeps the gate on cold starts from older routers', async () => {

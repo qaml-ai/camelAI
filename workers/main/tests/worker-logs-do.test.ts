@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
-import type { WorkerLogsDO } from '../src/worker-logs-do';
+import { MAX_LOG_BUFFER_BYTES, MAX_LOG_TEXT_CHARS, type WorkerLogsDO } from '../src/worker-logs-do';
 
 interface TestEnvWithLogs {
   WORKER_LOGS: DurableObjectNamespace<WorkerLogsDO>;
@@ -69,7 +69,7 @@ describe('WorkerLogsDO (in-memory)', () => {
     await stub.clearLogs();
 
     expect(await stub.getLogs()).toEqual([]);
-    expect(await stub.getStats()).toEqual({ logCount: 0, lastLogAt: null });
+    expect(await stub.getStats()).toEqual({ logCount: 0, lastLogAt: null, bufferBytes: 0 });
   });
 
   it('samples when the write window is exceeded and does not touch SQLite', async () => {
@@ -101,5 +101,39 @@ describe('WorkerLogsDO (in-memory)', () => {
         .map((row) => row.name);
       expect(tables).not.toContain('logs');
     });
+  });
+
+  it('truncates oversize entries at ingest and bounds the buffer by bytes', async () => {
+    const stub = logsStub();
+    const huge = 'x'.repeat(200_000);
+
+    await stub.ingestLogs([{ timestamp: 1, level: 'log', message: huge, exception: huge, scriptVersion: null }]);
+    const [entry] = await stub.getLogs({ limit: 1 });
+    expect(entry.message!.length).toBe(MAX_LOG_TEXT_CHARS);
+    expect(entry.message!.endsWith('[truncated]')).toBe(true);
+    expect(entry.exception!.length).toBe(MAX_LOG_TEXT_CHARS);
+
+    // Each entry holds ~2 × 2 × 8 KiB; well under 10k of them exceed the byte
+    // budget, so the count bound alone would not have kept this in memory.
+    // The write-rate sampler admits 200 per window, so ingest across windows.
+    await runInDurableObject(stub, async (instance) => {
+      const target = instance as unknown as { rotateWriteWindow(now: number): void; writeWindowStartedAt: number };
+      for (let batch = 0; batch < 6; batch += 1) {
+        target.writeWindowStartedAt = 0;
+        await instance.ingestLogs(
+          Array.from({ length: 199 }, (_, index) => ({
+            timestamp: 10 + batch * 1_000 + index,
+            level: 'log',
+            message: huge,
+            exception: huge,
+            scriptVersion: null,
+          })),
+        );
+      }
+    });
+    const stats = await stub.getStats();
+    expect(stats.bufferBytes).toBeLessThanOrEqual(MAX_LOG_BUFFER_BYTES);
+    expect(stats.logCount).toBeLessThan(6 * 199 + 1);
+    expect(stats.logCount).toBeGreaterThan(100);
   });
 });

@@ -42,6 +42,17 @@ export interface GetLogsOptions {
 }
 
 const MAX_LOGS = 10000;
+/**
+ * The buffer is bounded by BYTES as well as by count. Messages and exceptions
+ * arrive verbatim from the tail worker (a JSON.stringify of every console
+ * argument), so a count-only bound let 10k × 50 KB entries grow one DO past
+ * its memory limit — and an OOM reset drops every log of that app. Each text
+ * field is truncated at ingest and the whole buffer is pruned to a byte
+ * budget; the estimate is UTF-16 code units, what the heap actually holds.
+ */
+export const MAX_LOG_TEXT_CHARS = 8 * 1024;
+export const MAX_LOG_BUFFER_BYTES = 16 * 1024 * 1024;
+const LOG_TRUNCATION_MARKER = '… [truncated]';
 const LOG_WRITE_WINDOW_MS = 5_000;
 const MAX_LOG_WRITES_PER_WINDOW = 200;
 const LOG_SAMPLING_WARNING_LEVEL = 'warn';
@@ -56,8 +67,23 @@ function createLogSamplingWarning(now: number): LogEvent {
   };
 }
 
+function truncateLogText(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (value.length <= MAX_LOG_TEXT_CHARS) return value;
+  return value.slice(0, MAX_LOG_TEXT_CHARS - LOG_TRUNCATION_MARKER.length) + LOG_TRUNCATION_MARKER;
+}
+
+/** Heap bytes one entry holds, approximately: its two strings as UTF-16 plus a fixed overhead. */
+function logEntryBytes(entry: Pick<LogEntry, 'message' | 'exception' | 'level' | 'scriptVersion'>): number {
+  return (
+    2 * ((entry.message?.length ?? 0) + (entry.exception?.length ?? 0) + entry.level.length + (entry.scriptVersion?.length ?? 0)) +
+    64
+  );
+}
+
 export class WorkerLogsDO extends DurableObject<Env> {
   private logs: LogEntry[] = [];
+  private bufferBytes = 0;
   private nextId = 1;
   private lastLogAt: number | null = null;
   private writeWindowStartedAt = 0;
@@ -90,8 +116,8 @@ export class WorkerLogsDO extends DurableObject<Env> {
       this.insertLog({
         timestamp: event.timestamp ?? now,
         level: event.level ?? 'log',
-        message: event.message ?? null,
-        exception: event.exception ?? null,
+        message: truncateLogText(event.message),
+        exception: truncateLogText(event.exception),
         scriptVersion: event.scriptVersion ?? null,
       });
       inserted = true;
@@ -138,6 +164,7 @@ export class WorkerLogsDO extends DurableObject<Env> {
     };
 
     this.logs.push(entry);
+    this.bufferBytes += logEntryBytes(entry);
     this.lastLogAt = this.lastLogAt === null ? entry.timestamp : Math.max(this.lastLogAt, entry.timestamp);
   }
 
@@ -162,10 +189,11 @@ export class WorkerLogsDO extends DurableObject<Env> {
   /**
    * Get log statistics for the script.
    */
-  async getStats(): Promise<{ logCount: number; lastLogAt: number | null }> {
+  async getStats(): Promise<{ logCount: number; lastLogAt: number | null; bufferBytes: number }> {
     return {
       logCount: this.logs.length,
       lastLogAt: this.lastLogAt,
+      bufferBytes: this.bufferBytes,
     };
   }
 
@@ -174,17 +202,26 @@ export class WorkerLogsDO extends DurableObject<Env> {
    */
   async clearLogs(): Promise<void> {
     this.logs = [];
+    this.bufferBytes = 0;
     this.nextId = 1;
     this.lastLogAt = null;
   }
 
   /**
-   * Drop oldest entries once the in-memory ring buffer is full.
+   * Drop oldest entries once the in-memory ring buffer is full, by count or
+   * by bytes.
    */
   private pruneOldLogs(): void {
-    const overflow = this.logs.length - MAX_LOGS;
-    if (overflow <= 0) return;
-    this.logs.splice(0, overflow);
+    let drop = Math.max(0, this.logs.length - MAX_LOGS);
+    let bytes = this.bufferBytes;
+    for (let index = 0; index < drop; index += 1) bytes -= logEntryBytes(this.logs[index]);
+    while (bytes > MAX_LOG_BUFFER_BYTES && drop < this.logs.length) {
+      bytes -= logEntryBytes(this.logs[drop]);
+      drop += 1;
+    }
+    if (drop <= 0) return;
+    this.logs.splice(0, drop);
+    this.bufferBytes = Math.max(0, bytes);
   }
 }
 

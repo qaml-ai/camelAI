@@ -703,6 +703,9 @@ export async function handleWorkspaceEmailIngress(
       userName: authorizedSender.userName,
       userEmail: authorizedSender.userEmail,
       message: userMessage,
+      // Stable across MTA redeliveries (a throw below makes the MTA retry):
+      // the runtime treats a repeat of the same id as the same request.
+      clientMessageId: normalizedMessageId ? `email:${normalizedMessageId}` : undefined,
     });
 
     if (enqueueResult.status !== "accepted") {

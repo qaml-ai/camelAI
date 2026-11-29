@@ -219,6 +219,8 @@ describe('handleWorkspaceEmailIngress', () => {
     expect(startInitialUserMessageMock).toHaveBeenCalledWith(
       expect.objectContaining({
         threadId: 'thread-1',
+        // The RFC 5322 Message-ID keys the turn, so an MTA redelivery is a no-op.
+        clientMessageId: expect.stringMatching(/^email:/),
         message: expect.stringContaining(`Here is the report.\n\n(user uploaded file to uploads/${storedFilename})`),
       })
     );

@@ -12,6 +12,7 @@ import {
 } from "./generate-image.js";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths.js";
 import {
+  AUDIO_TRANSCRIPTION_MAX_BYTES,
   transcribeAudioBase64,
   transcribeAudioBytes,
   type AudioTranscriptionResult,
@@ -49,6 +50,12 @@ export function createCamelAiService(
     );
     if (!object) {
       throw new Error(`Audio file not found: ${path}`);
+    }
+    // Check the size BEFORE reading: `CAMELAI` is bound into every hosted app
+    // and this runs in the shared isolate, so an oversize upload must be
+    // refused from its metadata, not after a multi-hundred-MB arrayBuffer().
+    if (object.size > AUDIO_TRANSCRIPTION_MAX_BYTES) {
+      throw new Error("Audio file too large. Maximum size is 25MB.");
     }
     return object.arrayBuffer();
   }

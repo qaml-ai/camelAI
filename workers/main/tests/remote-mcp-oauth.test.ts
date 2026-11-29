@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  remoteMcpTokenExpiresAt,
   buildRemoteMcpAuthorizationUrl,
   discoverRemoteMcpOAuth,
   exchangeRemoteMcpOAuthCode,
@@ -254,4 +255,18 @@ it('marks permanent refresh failures (4xx / invalid_grant / missing metadata) so
       serverErrorFetch as typeof fetch,
     ),
   ).rejects.toMatchObject({ code: 'refresh_failed', permanent: false, status: 503 });
+});
+
+describe('remoteMcpTokenExpiresAt', () => {
+  it('schedules a refresh only for tokens that expire or can be refreshed', () => {
+    const now = 1_000_000;
+    expect(remoteMcpTokenExpiresAt({ expires_in: 600, refresh_token: 'r' }, now)).toBe(now + 600_000);
+    // Expires, cannot refresh: scheduled, so it goes needs_reauth at its REAL expiry.
+    expect(remoteMcpTokenExpiresAt({ expires_in: 600 }, now)).toBe(now + 600_000);
+    // Unknown lifetime but refreshable: the hourly default.
+    expect(remoteMcpTokenExpiresAt({ refresh_token: 'r' }, now)).toBe(now + 3_600_000);
+    // Neither: a long-lived bearer, never force-expired an hour after authorizing.
+    expect(remoteMcpTokenExpiresAt({}, now)).toBeNull();
+    expect(remoteMcpTokenExpiresAt({ expires_in: null, refresh_token: null }, now)).toBeNull();
+  });
 });

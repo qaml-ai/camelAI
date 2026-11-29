@@ -455,6 +455,25 @@ export async function exchangeRemoteMcpOAuthCode(
   return payload;
 }
 
+/**
+ * When a freshly authorized remote MCP token should be refreshed, or null when
+ * it should never be: a token with no `expires_in` AND no `refresh_token` is,
+ * as far as the provider told us, a long-lived bearer. Defaulting it to an hour
+ * made the refresher throw its permanent "missing refresh metadata" error one
+ * hour after every authorization and mark a working connection needs_reauth.
+ * A token that does expire stays scheduled even without a refresh token: the
+ * refresh then fails permanently at its REAL expiry, which is correct.
+ */
+export function remoteMcpTokenExpiresAt(
+  token: { expires_in?: number | null; refresh_token?: string | null },
+  nowMs = Date.now(),
+): number | null {
+  if (typeof token.expires_in === "number" && Number.isFinite(token.expires_in)) {
+    return nowMs + token.expires_in * 1000;
+  }
+  return token.refresh_token ? nowMs + 3600 * 1000 : null;
+}
+
 export async function refreshRemoteMcpOAuthToken(
   credentials: Record<string, unknown>,
   fetchFn: FetchLike = fetch

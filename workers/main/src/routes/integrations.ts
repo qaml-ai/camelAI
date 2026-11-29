@@ -36,6 +36,7 @@ import {
   type SlackTeamInstallationRecord,
 } from "../channel-registries.js";
 import {
+  remoteMcpTokenExpiresAt,
   buildRemoteMcpAuthorizationUrl,
   createPkceChallenge,
   createPkceVerifier,
@@ -555,13 +556,13 @@ export async function handleRemoteMcpOAuthCallback({
       codeVerifier,
       resource,
     });
-    const tokenExpiresAt = Date.now() + (tokenData.expires_in ?? 3600) * 1000;
+    const tokenExpiresAt = remoteMcpTokenExpiresAt(tokenData);
     const credentials = {
       access_token: tokenData.access_token,
       refresh_token: tokenData.refresh_token,
       token_type: tokenData.token_type,
       scope: tokenData.scope ?? remoteMcpOAuthStateValue(stateData, "oauth_scope") ?? undefined,
-      expires_at: tokenExpiresAt,
+      expires_at: tokenExpiresAt ?? undefined,
       oauth_client_id: clientId,
       oauth_client_secret: remoteMcpOAuthStateValue(stateData, "oauth_client_secret") ?? undefined,
       oauth_token_endpoint: tokenEndpoint,

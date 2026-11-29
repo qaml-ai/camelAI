@@ -3,9 +3,10 @@
 // Every exec-class call in this repo forwards a `timeout` to the container,
 // which is the PRIMARY enforcement and produces the better error (it knows the
 // exit code and the partial output). But nothing bounded the await on THIS
-// side: a wedged container, a hung capnweb call, or a shell that died under the
-// command leaves the caller waiting until the 20-minute
-// PI_TURN_TOOL_HARD_TIMEOUT backstop fires. Production saw an `analysis_exec`
+// side: a wedged container, a hung RPC, or a shell that died under the command
+// left the caller waiting until the outer backstop fired (then the in-DO
+// agent loop's 20-minute tool timeout; now the runtime's own tool-call timeout,
+// or the edge's for a deployed app). Production saw an `analysis_exec`
 // declaring `timeoutMs: 120000` occupy a turn for 1,200,000ms.
 //
 // This module is the upper bound with grace: it never replaces the
@@ -69,8 +70,9 @@ export const SANDBOX_EXEC_DEADLINE_GRACE_MS = 15_000;
 
 /**
  * Distinct failure for "we stopped waiting", never for "the command failed".
- * The message mirrors the PI_TURN_TOOL_TIMEOUT_MESSAGE tone: say what the
- * budget was, tell the agent to shrink the work, make clear the turn survives.
+ * The message keeps the tone of the tool-timeout messages the agent already
+ * knows: say what the budget was, tell the agent to shrink the work, make clear
+ * the turn survives.
  *
  * `started: false` is the budget-exhausted refusal — we never dispatched, so
  * the agent can retry freely. `started: true` means the work WAS dispatched and

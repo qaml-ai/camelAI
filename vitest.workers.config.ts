@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'path';
 import { defineConfig } from 'vitest/config';
+import { TimingsReporter, TimingsSequencer } from './vitest-shard-timings';
 
 const smithyCoreConfigNodeEntry = path.resolve(
   'node_modules/@smithy/core/dist-es/submodules/config/index.js',
@@ -178,5 +179,8 @@ export default defineConfig({
     // real harness errors keep failing eval runs through the signal. Regular
     // worker test runs keep vitest's strict default.
     dangerouslyIgnoreUnhandledErrors: process.env.RUN_AGENT_EVALS === '1',
+    // CI shards by measured per-file time; see vitest-shard-timings.ts.
+    sequence: { sequencer: TimingsSequencer },
+    reporters: ['default', new TimingsReporter()],
   },
 });

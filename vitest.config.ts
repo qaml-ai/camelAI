@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { TimingsReporter, TimingsSequencer } from './vitest-shard-timings';
 
 export default defineConfig({
   plugins: [react()],
@@ -19,5 +20,8 @@ export default defineConfig({
     globals: true,
     include: ['tests/**/*.test.ts', 'tests/**/*.test.tsx'],
     exclude: ['tests/integration/**'],
+    // CI shards by measured per-file time; see vitest-shard-timings.ts.
+    sequence: { sequencer: TimingsSequencer },
+    reporters: ['default', new TimingsReporter()],
   },
 });

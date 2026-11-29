@@ -988,7 +988,7 @@ describe("DiscordControlDO delivery recovery", () => {
     });
   });
 
-  it("uses DLQ authority over an active lease, advances ordering, and notices once", async () => {
+  it("waits for a live lease before dead-lettering, then advances ordering and notices once", async () => {
     const sendNotice = vi.fn(async () => ({ id: "failure-notice-1" }));
     const stub = controlStub();
     await installRest(stub, fakeDiscordRest({ createStarterFailureNotice: sendNotice }));
@@ -1050,6 +1050,34 @@ describe("DiscordControlDO delivery recovery", () => {
       { method: "POST" },
     );
     expect(activeLease.body.status).toBe("claimed");
+
+    // A second claim while the lease is live waits for the WHOLE remaining
+    // lease (one queue retry per lease), not a 5 s slice of it.
+    const competing = await requestJson(
+      stub,
+      "/internal/v1/deliveries/event-1/claim",
+      { method: "POST" },
+    );
+    expect(competing.body.status).toBe("wait");
+    expect(competing.body.retryAfterMs).toBeGreaterThan(4 * 60_000);
+    expect(competing.body.retryAfterMs).toBeLessThanOrEqual(5 * 60_000);
+
+    const whileLeased = await requestJson(
+      stub,
+      "/internal/v1/deliveries/event-1/dead-letter",
+      { method: "POST" },
+    );
+    expect(whileLeased.body.status).toBe("wait");
+    expect(whileLeased.body.retryAfterMs).toBeGreaterThan(4 * 60_000);
+    expect(sendNotice).not.toHaveBeenCalled();
+
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE ingress_outbox SET lease_expires_at = ? WHERE event_id = ?",
+        Date.now() - 1,
+        "event-1",
+      );
+    });
 
     const deadLetter = await requestJson(
       stub,

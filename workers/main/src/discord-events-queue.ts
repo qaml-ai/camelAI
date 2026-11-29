@@ -532,7 +532,19 @@ async function processClaimedDelivery(
       await finishDelivery(env, eventId, leaseToken, "complete");
       return "completed";
     }
-    await finishDelivery(env, eventId, leaseToken, "retry").catch(() => undefined);
+    await finishDelivery(env, eventId, leaseToken, "retry").catch((releaseError) => {
+      // The lease stays held until it expires; the queue retry waits for it.
+      recordErrorEvent(env, {
+        event: "discord.ingress.retried",
+        component: "discord_events_queue",
+        operation: "lease_release",
+        status: "failed",
+        workspaceId: payload.workspaceId,
+        orgId: payload.orgId,
+        sampleIndex: eventId,
+        error: releaseError,
+      });
+    });
     throw error;
   }
 }

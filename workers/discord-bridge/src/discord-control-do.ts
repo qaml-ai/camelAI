@@ -1564,7 +1564,11 @@ export class DiscordControlDO extends DurableObject<DiscordBridgeEnv> {
       }
       const now = Date.now();
       if (row.state === "leased" && (row.lease_expires_at ?? 0) > now) {
-        return { status: "wait" as const, retryAfterMs: Math.min(5_000, (row.lease_expires_at ?? now) - now) };
+        // The consumer retries after this delay and each retry consumes one
+        // of its max_retries: the wait must span the whole remaining lease,
+        // or a 5-minute lease burns the budget in 25 s and the message is
+        // dead-lettered while its owner is still working on it.
+        return { status: "wait" as const, retryAfterMs: (row.lease_expires_at ?? now) - now };
       }
       if (!row.payload_json) return { status: "invalid" as const };
       const leaseToken = crypto.randomUUID();
@@ -1748,6 +1752,13 @@ export class DiscordControlDO extends DurableObject<DiscordBridgeEnv> {
         return { status: "wait" as const, retryAfterMs: 2_000 };
       }
       const now = Date.now();
+      if (row.state === "leased" && (row.lease_expires_at ?? 0) > now) {
+        // A live lease means a consumer claimed this delivery within the
+        // lease window and may still complete it. Failing it here would post
+        // a false "couldn't process" notice and discard that consumer's
+        // completion; wait for the lease to run out first.
+        return { status: "wait" as const, retryAfterMs: (row.lease_expires_at ?? now) - now };
+      }
       let notice = existingNotice;
       if (!notice && row.payload_json) {
         const payload = JSON.parse(row.payload_json) as DiscordDeliveryPayload;

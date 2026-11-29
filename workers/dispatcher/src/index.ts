@@ -82,6 +82,7 @@ import {
   LEGACY_CONFLICT_PATH, legacyConflictSigningScope, parseLegacyConflictRequest,
   type LegacyConflictRequest,
 } from './dynamic/legacy-conflict-protocol';
+import { canonicalLegacyName } from './dynamic/hex-routing';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
 export { CamelAiService } from '../../main/src/camelai-service';
@@ -1175,17 +1176,40 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
       if (!env.TENANT_DO_SUPERVISOR) {
         return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
       }
-      const identity = {
-        dispatchScriptName: body.dispatchScriptName, className: body.className, objectId: body.hexId,
-        supervisorKey: `${body.dispatchScriptName}:${body.className}:${body.hexId}`,
-      };
-      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(identity.supervisorKey));
+      let stub: DurableObjectStub<TenantObjectSupervisorDO> | undefined;
       try {
+        let hexId = body.hexId;
+        let discovery: { hexId: string; source: 'shim' | 'metadata'; metadataHexIds: string[] } | undefined;
+        if (!hexId) {
+          const objectId = canonicalLegacyName(body.name);
+          const namedIdentity = {
+            dispatchScriptName: body.dispatchScriptName, className: body.className, objectId,
+            supervisorKey: `${body.dispatchScriptName}:${body.className}:${objectId}`,
+          };
+          const namedStub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(namedIdentity.supervisorKey));
+          try {
+            const resolved = await forwardRpcResult<Awaited<ReturnType<TenantObjectSupervisorDO['resolveLegacyConflictName']>>>(
+              ctx, namedStub.resolveLegacyConflictName(namedIdentity, body.name),
+            );
+            discovery = resolved;
+            hexId = resolved.hexId.toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(hexId)) throw new Error('Name resolution returned an invalid WfP hex id');
+          } finally {
+            disposeRpcResource(namedStub);
+          }
+        }
+        const identity = {
+          dispatchScriptName: body.dispatchScriptName, className: body.className, objectId: hexId,
+          supervisorKey: `${body.dispatchScriptName}:${body.className}:${hexId}`,
+        };
+        stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(identity.supervisorKey));
         const call = body.apply
           ? stub.resolveLegacyConflict(identity, body.name, body.expectedRevision!, body.winner)
           : stub.inspectLegacyConflict(identity, body.name);
-        const result = await forwardRpcResult(ctx, call);
-        return Response.json({ ok: true, result });
+        type ConflictResult = Awaited<ReturnType<TenantObjectSupervisorDO['resolveLegacyConflict']>> |
+          Awaited<ReturnType<TenantObjectSupervisorDO['inspectLegacyConflict']>>;
+        const result = await forwardRpcResult<ConflictResult>(ctx, call);
+        return Response.json({ ok: true, result: { ...result, ...(discovery ? { discovery } : {}) } });
       } catch (error) {
         return Response.json({ ok: false, error: error instanceof Error ? error.message : 'Conflict operation failed' }, { status: body.apply ? 409 : 500 });
       } finally {

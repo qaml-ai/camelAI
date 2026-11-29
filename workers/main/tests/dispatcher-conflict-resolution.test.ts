@@ -7,17 +7,18 @@ const secret = 'synthetic-conflict-secret';
 const identity = { dispatchScriptName: 'synthetic-app', className: 'Store', hexId: 'a'.repeat(64), name: 'legacy-room', apply: false } satisfies LegacyConflictRequest;
 
 function fixture() {
-  const inspect = vi.fn(async () => ({ revision: 'revision-1', candidates: [{ objectId: identity.hexId }] }));
+  const inspect = vi.fn(async (): Promise<Record<string, unknown>> => ({ revision: 'revision-1', candidates: [{ objectId: identity.hexId }] }));
   const resolve = vi.fn(async () => ({ revision: 'revision-2', resolved: true }));
+  const resolveName = vi.fn(async () => ({ hexId: identity.hexId, source: 'shim' as const, metadataHexIds: [identity.hexId] }));
   const dispose = vi.fn();
   const dispatcher = new DispatcherEntrypoint({ waitUntil: vi.fn() } as unknown as ExecutionContext, {
     MIGRATION_HMAC_SECRET: secret,
     TENANT_DO_SUPERVISOR: {
       idFromName: (name: string) => name,
-      get: () => ({ inspectLegacyConflict: inspect, resolveLegacyConflict: resolve, [Symbol.dispose]: dispose }),
+      get: () => ({ inspectLegacyConflict: inspect, resolveLegacyConflict: resolve, resolveLegacyConflictName: resolveName, [Symbol.dispose]: dispose }),
     },
   } as unknown as ConstructorParameters<typeof DispatcherEntrypoint>[1]);
-  return { dispatcher, inspect, resolve, dispose };
+  return { dispatcher, inspect, resolve, resolveName, dispose };
 }
 
 async function request(body: LegacyConflictRequest, signedBody = body): Promise<Request> {
@@ -35,14 +36,47 @@ async function request(body: LegacyConflictRequest, signedBody = body): Promise<
 
 describe('signed legacy-conflict endpoint', () => {
   it('only inspects by default and releases the supervisor stub', async () => {
-    const { dispatcher, inspect, resolve, dispose } = fixture();
+    const { dispatcher, inspect, resolve, resolveName, dispose } = fixture();
     const response = await dispatcher.fetch(await request(identity));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, result: { revision: 'revision-1', candidates: [{ objectId: identity.hexId }] } });
     expect(inspect).toHaveBeenCalledWith({ dispatchScriptName: identity.dispatchScriptName, className: identity.className, objectId: identity.hexId,
       supervisorKey: `${identity.dispatchScriptName}:${identity.className}:${identity.hexId}` }, identity.name);
     expect(resolve).not.toHaveBeenCalled();
+    expect(resolveName).not.toHaveBeenCalled();
     expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves a name server-side and preserves all mismatched-source evidence in inspection', async () => {
+    const { dispatcher, inspect, resolve, resolveName, dispose } = fixture();
+    const named = { ...identity, hexId: undefined };
+    const candidates = [
+      { objectId: identity.hexId, legacyHexId: identity.hexId, eligible: true },
+      { objectId: identity.name, legacyHexId: 'b'.repeat(64), eligible: false, exclusionReason: 'source_hex_mismatch' },
+    ];
+    inspect.mockResolvedValueOnce({ revision: 'revision-1', candidates });
+    const response = await dispatcher.fetch(await request(named));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, result: {
+      revision: 'revision-1', candidates,
+      discovery: { hexId: identity.hexId, source: 'shim', metadataHexIds: [identity.hexId] },
+    } });
+    expect(resolveName).toHaveBeenCalledWith({
+      dispatchScriptName: identity.dispatchScriptName, className: identity.className,
+      objectId: `name:${identity.name}`, supervisorKey: `${identity.dispatchScriptName}:${identity.className}:name:${identity.name}`,
+    }, identity.name);
+    expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ objectId: identity.hexId }), identity.name);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it('resolves the name again for apply and forwards the inspected revision unchanged', async () => {
+    const { dispatcher, resolve, resolveName, dispose } = fixture();
+    const response = await dispatcher.fetch(await request({ ...identity, hexId: undefined, apply: true, expectedRevision: 'revision-1' }));
+    expect(response.status).toBe(200);
+    expect(resolveName).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ objectId: identity.hexId }), identity.name, 'revision-1', undefined);
+    expect(dispose).toHaveBeenCalledTimes(2);
   });
 
   it('requires a fresh inspection revision and signed apply operation', async () => {

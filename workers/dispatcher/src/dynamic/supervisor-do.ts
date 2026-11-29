@@ -426,36 +426,58 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   readLegacyRoute(): HexRoute | undefined { return getHexRoute(this.ctx.storage.kv); }
 
+  /** Operator discovery only: no identity initialization, freeze, claim, or facet load. */
+  async resolveLegacyConflictName(identity: SupervisorIdentity, name: string) {
+    const canonical = canonicalLegacyName(name);
+    const candidates = await Promise.all([canonical, canonical.slice(5)].map(async (objectId) => {
+      const target = this.routedIdentity(identity, objectId);
+      return objectId === identity.objectId ? this.readLegacyConflictMetadata(target) :
+        this.awaitLegacyControl(this.peer(identity, objectId).readLegacyConflictMetadata(target));
+    }));
+    const metadataHexIds = [...new Set(candidates.flatMap((candidate) => candidate.legacyHexId ? [candidate.legacyHexId.toLowerCase()] : []))];
+    try {
+      const resolved = await this.fetchWfpShim<{ hexId: string }>(identity.dispatchScriptName, identity.className,
+        canonical, '/__migrate/resolve-id', {}, 'GET', AbortSignal.timeout(LAZY_MIGRATION_REQUEST_BUDGET_MS));
+      if (!HEX_ID_RE.test(resolved.hexId)) throw new Error('WfP name resolution returned an invalid hex id');
+      return { hexId: resolved.hexId.toLowerCase(), source: 'shim' as const, metadataHexIds, candidates };
+    } catch (error) {
+      if (metadataHexIds.length !== 1) throw error;
+      return { hexId: metadataHexIds[0]!, source: 'metadata' as const, metadataHexIds, candidates };
+    }
+  }
+
   private conflictCandidates(identity: SupervisorIdentity, name: string, route: HexRoute): string[] {
     const canonical = canonicalLegacyName(name);
     if (route.claimedName && canonicalLegacyName(route.claimedName) !== canonical) throw new Error('WfP hex id has already been adopted by another name');
-    return [...new Set([identity.objectId, route.objectId, name, canonical, canonical.slice(5)])].sort();
+    return [...new Set([identity.objectId, route.objectId, name, canonical, canonical.slice(5), ...(route.conflict?.retainedIds ?? [])])].sort();
   }
 
   private async collectLegacyConflict(identity: SupervisorIdentity, name: string, hold?: { token: string; expiresAt: number }) {
     if (!HEX_ID_RE.test(identity.objectId)) throw new Error('Conflict inspection requires a WfP hex identity');
     const route = getHexRoute(this.ctx.storage.kv);
-    if (!route) throw new Error('No durable legacy route to inspect');
-    const reads = await Promise.allSettled(this.conflictCandidates(identity, name, route).map(async (objectId) => {
+    const effectiveRoute = route ?? { objectId: identity.objectId };
+    const reads = await Promise.allSettled(this.conflictCandidates(identity, name, effectiveRoute).map(async (objectId) => {
       const target = this.routedIdentity(identity, objectId);
-      const metadata = await (objectId === identity.objectId
-        ? hold ? this.prepareLegacyConflict(target, hold.token, hold.expiresAt, identity.objectId) : this.readLegacyConflictMetadata(target)
-        : await this.awaitLegacyControl(hold
-          ? this.peer(identity, objectId).prepareLegacyConflict(target, hold.token, hold.expiresAt, identity.objectId)
-          : this.peer(identity, objectId).readLegacyConflictMetadata(target)));
-      if (metadata.legacyHexId && metadata.legacyHexId.toLowerCase() !== identity.objectId.toLowerCase()) throw new Error('Conflict candidate belongs to another WfP hex id');
-      return metadata;
+      let metadata = await (objectId === identity.objectId ? this.readLegacyConflictMetadata(target)
+        : this.awaitLegacyControl(this.peer(identity, objectId).readLegacyConflictMetadata(target)));
+      const eligible = !metadata.legacyHexId || metadata.legacyHexId.toLowerCase() === identity.objectId.toLowerCase();
+      if (hold && eligible) metadata = await (objectId === identity.objectId
+        ? this.prepareLegacyConflict(target, hold.token, hold.expiresAt, identity.objectId)
+        : this.awaitLegacyControl(this.peer(identity, objectId).prepareLegacyConflict(target, hold.token, hold.expiresAt, identity.objectId)));
+      return { ...metadata, eligible, ...(!eligible ? { exclusionReason: 'different_source_hex' as const } : {}) };
     }));
     const failed = reads.find((read) => read.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;
-    const candidates = reads.map((read) => (read as PromiseFulfilledResult<LegacyConflictCandidate & { legacyHexId?: string; alarmAt: number | null }>).value);
-    const routeSnapshot = { objectId: route.objectId, claimedName: route.claimedName, served: route.served, revision: route.revision ?? 0 };
-    return { route, candidates, revision: diagnosticId(JSON.stringify({ route: routeSnapshot, candidates })) };
+    const candidates = reads.map((read) => (read as PromiseFulfilledResult<LegacyConflictCandidate & { legacyHexId?: string; alarmAt: number | null; eligible: boolean; exclusionReason?: 'different_source_hex' }>).value);
+    const routeSnapshot = { exists: Boolean(route), objectId: effectiveRoute.objectId, claimedName: effectiveRoute.claimedName, served: effectiveRoute.served, revision: effectiveRoute.revision ?? 0 };
+    return { route: effectiveRoute, routeExists: Boolean(route), candidates, revision: diagnosticId(JSON.stringify({ route: routeSnapshot, candidates })) };
   }
 
   async inspectLegacyConflict(identity: SupervisorIdentity, name: string) {
     const snapshot = await this.collectLegacyConflict(identity, name);
-    return { ...snapshot, recommendation: selectLegacyConflictOwner({ currentOwnerId: snapshot.route.objectId, candidates: snapshot.candidates }) };
+    const eligible = snapshot.candidates.filter((candidate) => candidate.eligible);
+    return { ...snapshot, recommendation: eligible.some((candidate) => candidate.objectId === snapshot.route.objectId)
+      ? selectLegacyConflictOwner({ currentOwnerId: snapshot.route.objectId, candidates: eligible }) : null };
   }
 
   async resolveLegacyConflict(identity: SupervisorIdentity, name: string, expectedRevision: string, winner?: string) {
@@ -465,8 +487,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   private async resolveLegacyConflictInternal(identity: SupervisorIdentity, name: string, expectedRevision?: string, winner?: string) {
     if (this.conflictResolving) throw migrationPendingError();
-    const initial = getHexRoute(this.ctx.storage.kv);
-    if (!initial) throw new Error('No durable legacy route to resolve');
+    const initial = getHexRoute(this.ctx.storage.kv) ?? { objectId: identity.objectId };
     const ids = this.conflictCandidates(identity, name, initial);
     const token = crypto.randomUUID();
     const expiresAt = Date.now() + LAZY_MIGRATION_REQUEST_BUDGET_MS;
@@ -475,8 +496,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     try {
       const snapshot = await this.collectLegacyConflict(identity, name, { token, expiresAt });
       if (expectedRevision && snapshot.revision !== expectedRevision) throw new Error('Conflict metadata changed; inspect again before applying');
-      if (Date.now() >= expiresAt || JSON.stringify(getHexRoute(this.ctx.storage.kv)) !== JSON.stringify(snapshot.route)) throw new Error('Conflict resolution changed or expired; retry inspection');
-      const selection = selectLegacyConflictOwner({ currentOwnerId: snapshot.route.objectId, candidates: snapshot.candidates, requestedOwnerId: winner });
+      if (Date.now() >= expiresAt || JSON.stringify(getHexRoute(this.ctx.storage.kv)) !== JSON.stringify(snapshot.routeExists ? snapshot.route : undefined)) throw new Error('Conflict resolution changed or expired; retry inspection');
+      const selection = selectLegacyConflictOwner({ currentOwnerId: snapshot.route.objectId,
+        candidates: snapshot.candidates.filter((candidate) => candidate.eligible), requestedOwnerId: winner });
+      selection.retainedIds = snapshot.candidates.filter((candidate) => candidate.objectId !== selection.winnerId).map((candidate) => candidate.objectId);
       const selected = snapshot.candidates.find((candidate) => candidate.objectId === selection.winnerId)!;
       if (!selected.migrationStatus && !selected.hasCheckpoint && !selected.tenantServed) throw new Error('Selected conflict owner has no recorded state');
       const next: HexRoute = {
@@ -516,12 +539,15 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   /** Runs only on the deterministic hex supervisor; the claim itself has no await. */
   async claimLegacyName(identity: SupervisorIdentity, name: string, existingNamedState: boolean, errorsAsValues = false, diagnostic?: RouterDiagnosticContext): Promise<HexRoute | BrokeredFailure> {
     const diag = createRouterDiagnostic(identity, 'supervisor.claimLegacyName', diagnostic);
-    diag?.phase('claim.enter', { nameHash: diagnosticId(name), nameKind: diagnosticObjectKind(name), existingNamedState });
+    diag?.phase('claim.enter', { nameHash: diagnosticId(name), nameKind: diagnosticObjectKind(name), existingNamedState, recoveryVersion: 2 });
     try {
       if (!HEX_ID_RE.test(identity.objectId)) throw new Error('Expected a WfP hex identity');
       await this.ensureIdentity(identity);
       this.preserveExistingHexOwner(identity.objectId);
       const elected = getHexRoute(this.ctx.storage.kv);
+      diag?.phase('claim.current_owner', { ownerHash: elected ? diagnosticId(elected.objectId) : undefined,
+        ownerKind: elected ? diagnosticObjectKind(elected.objectId) : undefined,
+        revision: elected?.revision ?? 0, recovered: Boolean(elected?.conflict) });
       if (elected?.conflict && elected.claimedName === canonicalLegacyName(name)) {
         diag?.phase('claim.elected', { destinationHash: diagnosticId(elected.objectId), reason: elected.conflict.reason });
         return elected;
@@ -530,8 +556,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       try {
         route = claimHexRoute(this.ctx.storage.kv, { hexId: identity.objectId, name, existingNamedState });
       } catch (error) {
-        const message = error instanceof Error ? error.message : '';
-        if (!existingNamedState || !['Cannot replace an active hex destination with existing named state', 'Cannot replace an existing named destination with different named state'].includes(message)) throw error;
+        // workerd errors may originate in another realm; instanceof must not
+        // decide whether the durable recovery path runs.
+        const { errorCode } = rpcErrorMetadata(error);
+        if (!existingNamedState || !['LEGACY_ACTIVE_STATE_CONFLICT', 'LEGACY_NAMED_STATE_CONFLICT'].includes(errorCode)) throw error;
         diag?.error('claim.conflict', error);
         route = (await this.resolveLegacyConflictInternal(identity, name)).route;
       }

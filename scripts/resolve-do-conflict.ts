@@ -3,8 +3,9 @@
  * Inspect legacy DO conflict metadata. Read-only unless --apply is explicit.
  * Requires MIGRATION_HMAC_SECRET in the operator's environment; never loads secret files.
  *
- * bun scripts/resolve-do-conflict.ts --env prod --app APP --class CLASS --hex HEX --name NAME
- * bun scripts/resolve-do-conflict.ts --env prod --app APP --class CLASS --hex HEX --name NAME --apply --expected-revision REV [--winner IDENTITY]
+ * bun scripts/resolve-do-conflict.ts --env prod --app APP --class CLASS --name NAME [--hex HEX]
+ * bun scripts/resolve-do-conflict.ts --env prod --app APP --class CLASS --name NAME --apply --expected-revision REV [--winner IDENTITY] [--hex HEX]
+ * The dispatcher resolves name -> WfP hex when --hex is omitted.
  *
  * Keep both physical facets. This changes only the coordinator's routing decision.
  */

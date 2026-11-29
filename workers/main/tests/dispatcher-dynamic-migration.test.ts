@@ -1814,6 +1814,62 @@ describe('hex-keyed lazy migration adoption', () => {
     expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toMatchObject({ revision: 1 });
   });
 
+  it('recovers a claim conflict whose error value has a foreign Error prototype', async () => {
+    const { f, bareName } = await seededLegacyConflict(false);
+    const coordinator = f.supervisor(hexId);
+    const storage = f.get(hexId).ctx.storage.kv;
+    const originalGet = storage.get.bind(storage) as <T>(key: string) => T | undefined;
+    const foreignError = Object.assign(Object.create({ name: 'Error' }), {
+      message: 'Cannot replace an active hex destination with existing named state',
+    });
+    expect(foreignError instanceof Error).toBe(false);
+    let routeReads = 0;
+    const read = vi.spyOn(storage, 'get').mockImplementation(<T>(key: string): T | undefined => {
+      // preserveExistingHexOwner and the elected-route check read first. Throw
+      // only inside claimHexRoute, as a foreign realm/RPC can present an Error.
+      if (key === HEX_ROUTE_KEY && ++routeReads === 3) throw foreignError;
+      return originalGet<T>(key);
+    });
+    try {
+      expect(await coordinator.claimLegacyName(identityFor(hexId), bareName, true)).toMatchObject({
+        objectId: bareName, conflict: { winnerId: bareName, reason: 'tenant_served' },
+      });
+    } finally {
+      read.mockRestore();
+    }
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(202);
+    expect(f.importedRows()).toBe(0);
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+  });
+
+  it('serves the current hex owner when both copies have indistinguishable historical writes', async () => {
+    const { f, bareName } = await seededLegacyConflict();
+    for (const id of [hexId, bareName]) {
+      const storage = f.get(id).ctx.storage.kv;
+      storage.delete('__chiridion_meta:tenant_activity');
+      const quota = storage.get(META_QUOTA_KEY) as PersistedShardQuotaState;
+      storage.put(META_QUOTA_KEY, { ...quota, rowsWritten: 1 });
+      f.cold(id);
+    }
+    const route = await f.supervisor(hexId).claimLegacyName(identityFor(hexId), bareName, true);
+    expect(route).toMatchObject({
+      objectId: hexId,
+      conflict: {
+        winnerId: hexId, reason: 'current_owner_tie', retainedIds: expect.arrayContaining([bareName]),
+        uncertainty: expect.arrayContaining(['historical_write_order_unknown']),
+      },
+    });
+    expect(await (await f.fetch(bareName)).json()).toEqual({ owner: hexId, value: 101 });
+    expect(await (await f.fetch(hexId)).json()).toEqual({ owner: hexId, value: 101 });
+    expect(await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true, resume: true }))
+      .toMatchObject({ status: 'already_migrated', hexId });
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(202);
+    expect(f.importedRows()).toBe(0);
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+  });
+
   it('inspects a legacy conflict without mutating metadata, rows, alarms or facets', async () => {
     const { f, bareName, canonicalName } = await seededLegacyConflict(false);
     for (const id of [hexId, bareName, canonicalName]) f.get(id);
@@ -1831,6 +1887,73 @@ describe('hex-keyed lazy migration adoption', () => {
     expect(await f.get(bareName).ctx.storage.getAlarm()).toBe(222_222);
     expect(f.get(hexId).abortFacet).not.toHaveBeenCalled();
     expect(f.get(bareName).abortFacet).not.toHaveBeenCalled();
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+  });
+
+  it('discovers a logical name through the shim without claiming or loading a facet', async () => {
+    const { f, bareName, canonicalName } = await seededLegacyConflict(false);
+    const ids = [hexId, bareName, canonicalName];
+    for (const id of ids) f.get(id);
+    const before = ids.map((id) => structuredClone([...f.get(id).values.entries()]));
+    const loads = ids.map((id) => f.get(id).loaderGet.mock.calls.length);
+
+    expect(await f.supervisor(canonicalName).resolveLegacyConflictName(identityFor(canonicalName), bareName))
+      .toMatchObject({
+        hexId, source: 'shim', metadataHexIds: [hexId],
+        candidates: expect.arrayContaining([
+          expect.objectContaining({ objectId: bareName, legacyHexId: hexId }),
+          expect.objectContaining({ objectId: canonicalName }),
+        ]),
+      });
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
+    expect(ids.map((id) => [...f.get(id).values.entries()])).toEqual(before);
+    expect(ids.map((id) => f.get(id).loaderGet.mock.calls.length)).toEqual(loads);
+    for (const id of ids) expect(f.get(id).abortFacet).not.toHaveBeenCalled();
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(202);
+  });
+
+  it('reports foreign source metadata when an operator inspects the wrong explicit hex', async () => {
+    const { f, bareName, canonicalName } = await seededLegacyConflict(false);
+    const wrongHex = 'b'.repeat(64);
+    const ids = [wrongHex, bareName, canonicalName];
+    for (const id of ids) f.get(id);
+    const before = ids.map((id) => structuredClone([...f.get(id).values.entries()]));
+    const loads = ids.map((id) => f.get(id).loaderGet.mock.calls.length);
+
+    const snapshot = await f.supervisor(wrongHex).inspectLegacyConflict(identityFor(wrongHex), bareName);
+    expect(snapshot.routeExists).toBe(false);
+    expect(snapshot.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ objectId: wrongHex, eligible: true }),
+      expect.objectContaining({ objectId: canonicalName, eligible: true }),
+      expect.objectContaining({ objectId: bareName, legacyHexId: hexId, eligible: false, exclusionReason: 'different_source_hex' }),
+    ]));
+    expect(ids.map((id) => [...f.get(id).values.entries()])).toEqual(before);
+    expect(ids.map((id) => f.get(id).loaderGet.mock.calls.length)).toEqual(loads);
+    for (const id of ids) expect(f.get(id).abortFacet).not.toHaveBeenCalled();
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+  });
+
+  it('inspects discovered copies before a coordinator route exists without creating one', async () => {
+    const { f, bareName, canonicalName } = await seededLegacyConflict(false);
+    f.get(hexId).ctx.storage.kv.delete(HEX_ROUTE_KEY);
+    const ids = [hexId, bareName, canonicalName];
+    for (const id of ids) f.get(id);
+    const before = ids.map((id) => structuredClone([...f.get(id).values.entries()]));
+    const loads = ids.map((id) => f.get(id).loaderGet.mock.calls.length);
+
+    const snapshot = await f.supervisor(hexId).inspectLegacyConflict(identityFor(hexId), bareName);
+    expect(snapshot).toMatchObject({
+      routeExists: false, route: { objectId: hexId },
+      recommendation: { winnerId: bareName, reason: 'tenant_served' },
+    });
+    expect(snapshot.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ objectId: bareName, legacyHexId: hexId, eligible: true }),
+    ]));
+    expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toBeUndefined();
+    expect(ids.map((id) => [...f.get(id).values.entries()])).toEqual(before);
+    expect(ids.map((id) => f.get(id).loaderGet.mock.calls.length)).toEqual(loads);
+    for (const id of ids) expect(f.get(id).abortFacet).not.toHaveBeenCalled();
     expect(f.sourceFetch).not.toHaveBeenCalled();
   });
 

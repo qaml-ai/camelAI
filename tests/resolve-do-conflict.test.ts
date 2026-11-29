@@ -4,13 +4,13 @@ import { legacyConflictSigningScope, parseLegacyConflictRequest } from '../worke
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER, verifyMigrationSignature } from '../workers/dispatcher/src/dynamic/migration-protocol';
 
 const hex = 'a'.repeat(64);
-const required = ['--app', 'synthetic-app', '--class', 'Store', '--hex', hex, '--name', 'legacy-room'];
+const required = ['--app', 'synthetic-app', '--class', 'Store', '--name', 'legacy-room'];
 
 describe('DO conflict operator command', () => {
   it('defaults to read-only metadata inspection against staging', () => {
     expect(parseArgs(required)).toEqual({
       env: 'staging',
-      request: { dispatchScriptName: 'synthetic-app', className: 'Store', hexId: hex, name: 'legacy-room', apply: false },
+      request: { dispatchScriptName: 'synthetic-app', className: 'Store', name: 'legacy-room', apply: false },
     });
   });
 
@@ -42,6 +42,7 @@ describe('DO conflict operator command', () => {
     expect(legacyConflictSigningScope(applied.request)).not.toBe(inspectScope);
     expect(legacyConflictSigningScope({ ...applied.request, winner: 'legacy-room' }))
       .not.toBe(legacyConflictSigningScope(applied.request));
+    expect(legacyConflictSigningScope({ ...options.request, hexId: hex })).not.toBe(inspectScope);
     const secret = 'synthetic-only-secret';
     const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
       const headers = new Headers(init?.headers);
@@ -62,6 +63,19 @@ describe('DO conflict operator command', () => {
     });
     expect(await resolveConflict(options, 'synthetic-secret', fetcher)).toEqual({ resolved: true });
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains resolved-name and mismatched-source evidence from metadata inspection', async () => {
+    const metadata = {
+      revision: 'revision-1',
+      discovery: { hexId: hex, source: 'wfp_name' },
+      candidates: [
+        { objectId: 'legacy-room', legacyHexId: 'b'.repeat(64), sourceHexMatches: false },
+        { objectId: hex, legacyHexId: hex, sourceHexMatches: true },
+      ],
+    };
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ ok: true, result: metadata }));
+    expect(await resolveConflict(parseArgs(required), 'synthetic-secret', fetcher)).toEqual(metadata);
   });
 
   it('refuses missing signing credentials and reports stale inspection without retrying apply', async () => {

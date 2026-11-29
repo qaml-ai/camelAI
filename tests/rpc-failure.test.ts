@@ -3,6 +3,7 @@ import {
   brokeredFailureToError,
   forwardRpcResult,
   rpcErrorMetadata,
+  toBrokeredFailure,
   unwrapRpcOutcome,
   type BrokeredFailure,
 } from '../workers/main/src/rpc-result';
@@ -17,6 +18,13 @@ function failure(fields?: object): BrokeredFailure {
 }
 
 describe('RPC failure ownership', () => {
+  it('uses ordinary serializable records for primitive error fields', () => {
+    const source = Object.assign(new Error('migration pending'), { code: 'DYNAMIC_MIGRATION_PENDING', status: 503 });
+    const result = toBrokeredFailure(source);
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(result.fields)).toBe(Object.prototype);
+    expect(result.fields).toEqual({ code: 'DYNAMIC_MIGRATION_PENDING', status: 503 });
+  });
   it.each([
     ['WfP hex id has already been adopted by another name', 'LEGACY_NAME_CONFLICT'],
     ['Cannot replace an existing named destination with different named state', 'LEGACY_NAMED_STATE_CONFLICT'],

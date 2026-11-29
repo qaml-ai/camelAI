@@ -274,7 +274,8 @@ function errorName(value: unknown): string {
 }
 
 function scalarErrorFields(value: unknown): Record<string, string | number | boolean | null> {
-  const fields: Record<string, string | number | boolean | null> = Object.create(null);
+  // Workerd RPC requires an ordinary object prototype on transferred records.
+  const fields: Record<string, string | number | boolean | null> = {};
   if (typeof value !== 'object' || value === null) return fields;
   try {
     for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {

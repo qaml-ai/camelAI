@@ -1480,6 +1480,71 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
       });
     }
 
+    // Operator read-only views for a lazy import. Both are signed over the exact target so a
+    // signature for one shard cannot read another; neither writes to the source or the supervisor.
+    if (
+      (url.pathname === '/__chiridion_migrate/shim-read' || url.pathname === '/__chiridion_migrate/status') &&
+      request.method === 'GET'
+    ) {
+      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
+      const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
+      const className = url.searchParams.get('className')?.trim() || '';
+      const objectId = url.searchParams.get('objectId')?.trim() || '';
+      const isShimRead = url.pathname === '/__chiridion_migrate/shim-read';
+      const op = isShimRead ? url.searchParams.get('op')?.trim() || '' : 'status';
+      const target = `${op}:${dispatchScriptName}:${className}:${objectId}`;
+      const valid = secret && dispatchScriptName && className && objectId
+        ? await verifyMigrationSignature(
+            secret,
+            target,
+            request.headers.get(MIGRATION_SIG_HEADER),
+            request.headers.get(MIGRATION_TS_HEADER),
+          )
+        : false;
+      if (!valid) return new Response('Forbidden', { status: 403 });
+
+      if (!isShimRead) {
+        if (!env.TENANT_DO_SUPERVISOR) {
+          return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
+        }
+        const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
+        const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+        return Response.json({ ok: true, supervisorKey, ...(await stub.getMigrationStatus()) });
+      }
+
+      // Only the shim's read-only exports; never /__migrate/freeze (it writes the frozen flag).
+      const READ_OPS: Record<string, string[]> = {
+        'export-sql': ['table', 'afterRowid', 'limit'],
+        'export-kv': ['afterKey', 'limit'],
+        'verify-counts': [],
+      };
+      const allowed = READ_OPS[op];
+      if (!allowed) return Response.json({ ok: false, error: `Unsupported op: ${op}` }, { status: 400 });
+      if (!env.DISPATCHER) {
+        return Response.json({ ok: false, error: 'DISPATCHER not configured' }, { status: 500 });
+      }
+      const shimPath = `/__migrate/${op}`;
+      const shimUrl = new URL(`https://migrate.internal${shimPath}`);
+      shimUrl.searchParams.set('className', className);
+      shimUrl.searchParams.set('objectId', objectId);
+      for (const key of allowed) {
+        const value = url.searchParams.get(key);
+        if (value !== null) shimUrl.searchParams.set(key, value);
+      }
+      const ts = Date.now();
+      const shimSig = await signMigrationRequest(secret, shimPath, ts);
+      const shimResp = await env.DISPATCHER.get(dispatchScriptName).fetch(
+        new Request(shimUrl.toString(), {
+          method: 'GET',
+          headers: { [MIGRATION_TS_HEADER]: String(ts), [MIGRATION_SIG_HEADER]: shimSig },
+        }),
+      );
+      return new Response(shimResp.body, {
+        status: shimResp.ok ? 200 : 502,
+        headers: { 'Content-Type': shimResp.headers.get('Content-Type') || 'application/json' },
+      });
+    }
+
     if (url.pathname === '/__chiridion_migrate/export-secrets' && request.method === 'POST') {
       const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
       const body = (await request.json()) as { dispatchScriptName?: string };

@@ -872,8 +872,9 @@ describe('Dynamic Workers DO migration gate', () => {
     // Pages shrank below the budget, never exceeded it once shrunk, and nothing was re-streamed from the start.
     expect(Math.min(...sqlLimits)).toBeLessThanOrEqual(rowBudget);
     expect(Math.min(...kvLimits)).toBeLessThanOrEqual(kvBudget);
-    // 32 -> 16 -> 8 -> 4: three failed first pages plus one success; after that no restart from the beginning.
-    expect(kvPagesFromStart).toBeLessThanOrEqual(4);
+    // 32 -> 32 -> 16 -> 8 -> 4: the first interruption is retried at the same size (it may be an
+    // eviction), repeats at the same page halve it; after that no restart from the beginning.
+    expect(kvPagesFromStart).toBeLessThanOrEqual(5);
     expect(importedRows).toBe(totalRows);
     expect(importedKv.size).toBe(totalKv);
     expect(values.has('__chiridion_migration_checkpoint')).toBe(false);
@@ -989,12 +990,62 @@ describe('Dynamic Workers DO migration gate', () => {
     }
     expect(result).toMatchObject({ status: 'migrated' });
     expect(Math.min(...sqlLimits)).toBe(100);
-    expect(sqlLimits.slice(0, 6)).toEqual([1000, 500, 250, 125, 100, 100]);
+    // The first interruption is retried at full size; only repeats at the same page halve it.
+    expect(sqlLimits.slice(0, 6)).toEqual([1000, 1000, 500, 250, 125, 100]);
     // Eight clean pages at the floor, then the page doubles back toward 1000.
     const firstClean = 10;
     expect(sqlLimits.slice(firstClean, firstClean + 8)).toEqual(Array(8).fill(100));
     expect(sqlLimits[firstClean + 8]).toBe(200);
     expect(Math.max(...sqlLimits.slice(firstClean))).toBe(1000);
+  });
+
+  it('does not shrink the page for a one-off interruption (an eviction after the caller hung up)', async () => {
+    const { createSupervisor, sourceFetch, importerFetch } = setup('wfp');
+    const totalRows = 3_000;
+    importerFetch.mockImplementation(async (request: Request) => {
+      switch (new URL(request.url).pathname) {
+        case '/__import/schema': return Response.json({ ok: true });
+        case '/__import/rows': return Response.json({ ok: true, inserted: 0 });
+        case '/__import/finalize': return Response.json({ ok: true, integrityOk: true, kvCount: 0, tableCounts: { rows: totalRows } });
+        default: throw new Error(`Unexpected importer request ${request.url}`);
+      }
+    });
+    const table = { name: 'rows', rowCount: totalRows, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id'] };
+    const freeze = {
+      ok: true, hexId: 'e'.repeat(64), databaseSize: 1 << 20, alarmMs: null, kvCount: 0,
+      sqliteSequence: [], tables: [table],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY)' }],
+    };
+    const sqlLimits: number[] = [];
+    let calls = 0;
+    sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      switch (url.pathname) {
+        case '/__migrate/freeze': return Response.json(freeze);
+        case '/__migrate/export-sql': {
+          calls += 1;
+          const limit = Number(url.searchParams.get('limit'));
+          sqlLimits.push(limit);
+          // Interrupted once on the first and once on the second page.
+          if (calls === 1 || calls === 3) throw new Error("Durable Object's isolate exceeded its memory limit and was reset.");
+          const start = Math.max(0, Number(url.searchParams.get('afterRowid')));
+          const end = Math.min(totalRows, start + limit);
+          const rows = Array.from({ length: end - start }, (_, i) => ({ rowid: start + i + 1, values: [start + i + 1] }));
+          return Response.json({ table: 'rows', columns: ['id'], hasRowid: true, rows, nextCursor: end, done: end >= totalRows });
+        }
+        case '/__migrate/export-kv': return Response.json({ entries: [], done: true });
+        case '/__migrate/verify-counts': return Response.json({ ...freeze, tableCounts: { rows: totalRows }, frozen: true });
+        default: throw new Error(`Unexpected source request ${url}`);
+      }
+    });
+    let result: Awaited<ReturnType<TenantObjectSupervisorDO['migrateFromWfpShim']>> | undefined;
+    for (let attempt = 0; attempt < 5 && result?.status !== 'migrated'; attempt += 1) {
+      try { result = await createSupervisor().migrateFromWfpShim(identity, {}); } catch { /* interrupted */ }
+    }
+    expect(result).toMatchObject({ status: 'migrated' });
+    expect(new Set(sqlLimits)).toEqual(new Set([1000]));
+    const status = await createSupervisor().getMigrationStatus();
+    expect(status).toMatchObject({ state: { status: 'migrated' }, checkpoint: null });
   });
 
   it('requires durable completion with missing KV and keeps the gate on cold starts from older routers', async () => {

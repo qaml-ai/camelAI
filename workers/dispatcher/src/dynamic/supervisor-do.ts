@@ -190,6 +190,12 @@ interface MigrationCheckpoint {
   inflight?: 'sql' | 'kv';
   /** Consecutive clean SQL pages at a shrunk size; regrows the page after MIGRATION_SQL_REGROW_AFTER_PAGES. */
   sqlCleanPages?: number;
+  /**
+   * Page position (`sql:<tableIndex>:<cursor>` / `kv:<afterKey>`) of the last interrupted page. An
+   * interruption is counted as an OOM (and the page halved) only when it repeats at the same
+   * position: an OOM is deterministic, an eviction after the caller hung up is not.
+   */
+  interruptedAt?: string;
 }
 
 const MIGRATION_SQL_LIMIT_START = 1000;
@@ -1097,6 +1103,61 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return (await this.ctx.storage.get<SupervisorMigrationState>(META_MIGRATION_KEY)) ?? null;
   }
 
+  /**
+   * Read-only operator view of a lazy import: the terminal/in-progress marker plus the checkpoint's
+   * position and counts. Never runs the migration gate, never writes, never touches the facet.
+   */
+  async getMigrationStatus(): Promise<{
+    state: SupervisorMigrationState | null;
+    checkpoint: null | {
+      databaseSize: number;
+      tableIndex: number;
+      totalTables: number;
+      currentTable: string | null;
+      cursor: number;
+      rowsCopied: number;
+      totalRows: number;
+      tableCounts: Record<string, number>;
+      streamedRowCounts: Record<string, number>;
+      kvDone: boolean;
+      streamedKvCount: number;
+      sqlLimit: number;
+      kvLimit: number;
+      inflight: 'sql' | 'kv' | null;
+      interruptedAt: string | null;
+      startedAt: number;
+    };
+    alarmMs: number | null;
+  }> {
+    const state = await this.getMigrationState();
+    const cp = await this.ctx.storage.get<MigrationCheckpoint>(MIGRATION_CHECKPOINT_KEY);
+    const alarmMs = await this.ctx.storage.getAlarm();
+    return {
+      state,
+      alarmMs: alarmMs ?? null,
+      checkpoint: cp
+        ? {
+            databaseSize: cp.freeze.databaseSize,
+            tableIndex: cp.tableIndex,
+            totalTables: cp.orderedTables.length,
+            currentTable: cp.orderedTables[cp.tableIndex]?.name ?? null,
+            cursor: cp.cursor,
+            rowsCopied: Object.values(cp.streamedRowCounts).reduce((a, b) => a + b, 0),
+            totalRows: cp.orderedTables.reduce((a, t) => a + t.rowCount, 0),
+            tableCounts: Object.fromEntries(cp.orderedTables.map((t) => [t.name, t.rowCount])),
+            streamedRowCounts: { ...cp.streamedRowCounts },
+            kvDone: cp.kvDone,
+            streamedKvCount: cp.streamedKvCount,
+            sqlLimit: cp.sqlLimit ?? MIGRATION_SQL_LIMIT_START,
+            kvLimit: cp.kvLimit ?? MIGRATION_KV_LIMIT_START,
+            inflight: cp.inflight ?? null,
+            interruptedAt: cp.interruptedAt ?? null,
+            startedAt: cp.startedAt,
+          }
+        : null,
+    };
+  }
+
   async setMigrationState(state: SupervisorMigrationState): Promise<void> {
     await this.ctx.storage.put(META_MIGRATION_KEY, state);
     this.migrationNeedsResume = state.status === 'in_progress';
@@ -1350,22 +1411,28 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
     // A checkpoint that still carries `inflight` means the previous attempt died (isolate OOM /
     // reset) while a page was in flight. Retrying the same page size would loop forever, so shrink.
-    if (checkpoint.inflight === 'sql') {
-      checkpoint.sqlLimit = Math.max(
-        MIGRATION_SQL_LIMIT_FLOOR,
-        Math.floor((checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) / 2),
-      );
-      checkpoint.sqlCleanPages = 0;
-    } else if (checkpoint.inflight === 'kv') {
-      checkpoint.kvLimit = Math.max(1, Math.floor((checkpoint.kvLimit ?? MIGRATION_KV_LIMIT_START) / 2));
-    }
     if (checkpoint.inflight) {
-      console.warn('[supervisor] migration resumed after interrupted page; shrinking page size', {
+      const position = checkpoint.inflight === 'sql'
+        ? `sql:${checkpoint.tableIndex}:${checkpoint.cursor}`
+        : `kv:${checkpoint.kvAfterKey ?? ''}`;
+      const repeated = checkpoint.interruptedAt === position;
+      if (repeated && checkpoint.inflight === 'sql') {
+        checkpoint.sqlLimit = Math.max(
+          MIGRATION_SQL_LIMIT_FLOOR,
+          Math.floor((checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START) / 2),
+        );
+        checkpoint.sqlCleanPages = 0;
+      } else if (repeated && checkpoint.inflight === 'kv') {
+        checkpoint.kvLimit = Math.max(1, Math.floor((checkpoint.kvLimit ?? MIGRATION_KV_LIMIT_START) / 2));
+      }
+      console.warn('[supervisor] migration resumed after interrupted page', {
         supervisorKey: identity.supervisorKey,
         phase: checkpoint.inflight,
+        repeatedAtSamePage: repeated,
         sqlLimit: checkpoint.sqlLimit,
         kvLimit: checkpoint.kvLimit,
       });
+      checkpoint.interruptedAt = position;
       checkpoint.inflight = undefined;
       await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);
     }
@@ -1432,6 +1499,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
               .join('');
           }
           checkpoint.inflight = undefined;
+          checkpoint.interruptedAt = undefined;
           const sqlLimit = checkpoint.sqlLimit ?? MIGRATION_SQL_LIMIT_START;
           if (sqlLimit < MIGRATION_SQL_LIMIT_START) {
             checkpoint.sqlCleanPages = (checkpoint.sqlCleanPages ?? 0) + 1;
@@ -1496,6 +1564,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           checkpoint.streamedKvCount += kvPage.entries.length;
         }
         checkpoint.inflight = undefined;
+        checkpoint.interruptedAt = undefined;
         if (kvPage.done || !kvPage.nextAfterKey) {
           checkpoint.kvDone = true;
           await this.ctx.storage.put(MIGRATION_CHECKPOINT_KEY, checkpoint);

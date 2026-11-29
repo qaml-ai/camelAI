@@ -13,7 +13,13 @@ import type {
   BrokeredVirtualServiceName,
   DynamicServiceBroker,
 } from '../../../main/src/dynamic-service-broker';
-import { disposeRpcResource, forwardRpcStream, materializeRpcResult } from '../../../main/src/rpc-result';
+import {
+  brokeredFailureToError,
+  disposeRpcResource,
+  forwardRpcStream,
+  isBrokeredFailure,
+  materializeRpcResult,
+} from '../../../main/src/rpc-result';
 
 export interface ServiceProxyEnv {
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
@@ -42,7 +48,9 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
       workspaceId: this.ctx.props.workspaceId,
       ...(this.ctx.props.userId ? { userId: this.ctx.props.userId } : {}),
     };
-    const call = this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args);
+    const call = this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args, {
+      errorsAsValues: true,
+    });
     let raw: unknown;
     try {
       raw = await call;
@@ -58,7 +66,11 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
       // pump running for as long as it flows.
       return forwardRpcStream(this.ctx, raw);
     }
-    return materializeRpcResult(raw);
+    const result = materializeRpcResult(raw);
+    // The broker hands failures back as values (a rejected invoke leaves its
+    // invocation reported as hung); surface them as a local throw.
+    if (isBrokeredFailure(result)) throw brokeredFailureToError(result);
+    return result;
   }
 }
 

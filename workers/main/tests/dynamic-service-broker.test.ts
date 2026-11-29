@@ -266,6 +266,29 @@ describe('DynamicServiceBroker.invoke bounds and telemetry', () => {
     expect(JSON.stringify([errorWrites.mock.calls, consoleError.mock.calls])).not.toContain('secret prompt');
   });
 
+  it('returns a refusal as a value, never a rejection, when the dispatcher opts in', async () => {
+    const { scope, errorWrites } = createBroker();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const error = Object.assign(new Error('Hosted model credits are used up.'), { code: 'credits', cause: { x: 1 } });
+    const out = await invokeBrokeredVirtualService(scope, 'AIVirtualBinding', 'run', ['m', {}],
+      () => Promise.reject(error), { errorsAsValues: true });
+    expect(out).toEqual({
+      __brokerFailure: true, name: 'Error', message: 'Hosted model credits are used up.',
+      fields: { code: 'credits' },
+    });
+    expect(blobsOf(errorWrites)[3]).toBe('exception');
+  });
+
+  it('the proxy rethrows a brokered failure locally and asks for value failures', async () => {
+    const invoke = vi.fn(async () => ({
+      __brokerFailure: true, name: 'TypeError', message: 'nope', fields: { code: 'X' },
+    }));
+    const failure = await createProxy(invoke).run('m', {}).catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).toMatchObject({ name: 'TypeError', message: 'nope', code: 'X' });
+    expect(invoke.mock.calls[0]?.[4]).toEqual({ errorsAsValues: true });
+  });
+
   it('rejects services and methods before invoking any implementation', async () => {
     const { scope } = createBroker();
     const dispatch = vi.fn();

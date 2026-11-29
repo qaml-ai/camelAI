@@ -22,7 +22,13 @@ import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { needsIntegrationTokenRefresh } from './integration-token-refresh.js';
 import { buildIntegrationEnvVars, getIntegrationEnvVarPrefix } from './legacy-integration-env.js';
 import { recordErrorEvent, recordObservabilityEvent } from './observability.js';
-import { materializeRpcResult } from './rpc-result.js';
+import {
+  materializeRpcResult,
+  toBrokeredFailure,
+  type BrokerInvokeOptions,
+} from './rpc-result.js';
+
+export type { BrokerInvokeOptions, BrokeredFailure } from './rpc-result.js';
 import { executeVirtualAiRun, type AIVirtualBindingProps } from './ai-virtual-binding.js';
 import { createCamelAiService } from './camelai-service.js';
 import { createConnectionsService } from './connections-service.js';
@@ -175,6 +181,7 @@ export async function invokeBrokeredVirtualService(
   method: string,
   args: unknown[],
   dispatch: InProcessDispatch = dispatchInProcess,
+  options: BrokerInvokeOptions = {},
 ): Promise<unknown> {
   if (!ALLOWED_BROKERED_SERVICES.has(serviceName)) {
     throw new Error(`Unsupported brokered virtual service: ${String(serviceName)}`);
@@ -243,6 +250,7 @@ export async function invokeBrokeredVirtualService(
       durationMs,
       error,
     });
+    if (options.errorsAsValues) return toBrokeredFailure(error);
     throw error;
   }
 }
@@ -326,12 +334,15 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     props: Record<string, unknown>,
     method: string,
     args: unknown[],
+    options?: BrokerInvokeOptions,
   ): Promise<unknown> {
     return invokeBrokeredVirtualService(
       { env: this.env, props, waitUntil: (promise) => this.ctx.waitUntil(promise) },
       serviceName,
       method,
       args,
+      dispatchInProcess,
+      { errorsAsValues: options?.errorsAsValues === true },
     );
   }
 }

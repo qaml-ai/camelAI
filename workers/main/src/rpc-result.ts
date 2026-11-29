@@ -85,3 +85,57 @@ export function materializeRpcResult<T>(result: T): T {
     if (release) dispose.call(result);
   }
 }
+
+/**
+ * A brokered failure carried as a plain RETURN value instead of a rejection.
+ *
+ * Production telemetry shows every rejected `DynamicServiceBroker.invoke` (and
+ * only those; DTO and stream returns never do) is reported by the runtime as
+ * "Worker's code had hung" once the caller releases the call: the callee
+ * invocation outlives its own rejection until the dispatcher drops the
+ * pipeline, then is cancelled. Returning the failure as data lets the
+ * invocation end normally; the dispatcher rethrows it locally.
+ */
+export interface BrokeredFailure {
+  __brokerFailure: true;
+  name: string;
+  message: string;
+  /** Shallow own enumerable primitive fields of the original error (code, status...). */
+  fields?: Record<string, string | number | boolean | null>;
+}
+
+export interface BrokerInvokeOptions {
+  /** Return failures as a BrokeredFailure value instead of rejecting. */
+  errorsAsValues?: boolean;
+}
+
+export function toBrokeredFailure(error: unknown): BrokeredFailure {
+  const failure: BrokeredFailure = {
+    __brokerFailure: true,
+    name: error instanceof Error ? error.name : 'Error',
+    message: error instanceof Error ? error.message : String(error),
+  };
+  if (error instanceof Error) {
+    const fields: Record<string, string | number | boolean | null> = {};
+    for (const [key, value] of Object.entries(error)) {
+      if (key === 'name' || key === 'message' || key === 'stack') continue;
+      if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
+        fields[key] = value as string | number | boolean | null;
+      }
+    }
+    if (Object.keys(fields).length > 0) failure.fields = fields;
+  }
+  return failure;
+}
+
+export function isBrokeredFailure(value: unknown): value is BrokeredFailure {
+  return typeof value === 'object' && value !== null &&
+    (value as { __brokerFailure?: unknown }).__brokerFailure === true;
+}
+
+export function brokeredFailureToError(failure: BrokeredFailure): Error {
+  const error = new Error(failure.message);
+  error.name = failure.name;
+  if (failure.fields) Object.assign(error, failure.fields);
+  return error;
+}

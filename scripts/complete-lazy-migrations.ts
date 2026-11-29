@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Force-complete pending lazy Durable Object migrations for `dynamic_migrating` apps.
+ * Complete pending lazy Durable Object migrations for `dynamic_migrating` apps.
  *
  * For every `dynamic_migrating` registry entry it enumerates the DO instances that still hold
  * state in the legacy Workers-for-Platforms script (Cloudflare DO namespace objects API), asks the
@@ -10,25 +10,33 @@
  *
  * Safety invariants:
  *  - Only `dynamic_migrating` entries are ever touched; `dynamic` apps are skipped untouched.
- *  - An app is flipped only when EVERY listed instance is resolvable to the supervisor identity live
- *    traffic would use (alias -> name, statically named singleton, or hex id for apps that never
- *    call idFromName) and every import returned migrated/empty/already_migrated. Anything else
- *    leaves the app `dynamic_migrating` (which keeps serving and keeps lazily migrating).
+ *  - Unknown names import through the dispatcher's coordinated pending-by-hex path. The hex
+ *    supervisor owns the data; later name resolution adopts that destination without copying rows.
+ *  - An app flips only when EVERY listed instance has a terminal import and a durable status.
+ *    Missing receipts on pre-existing terminal imports are reported, never force-reimported.
  *  - Idempotent and resumable: `/import` returns `already_migrated` for finished shards.
  *
  * Usage:
- *   bun scripts/complete-lazy-migrations.ts --env prod --all --dry-run [--out pending.json]
- *   MIGRATION_HMAC_SECRET=... bun scripts/complete-lazy-migrations.ts --env prod --script <name>
+ *   # CF_API_TOKEN and MIGRATION_HMAC_SECRET are loaded in the operator's environment.
+ *   # HMAC is optional for dry-run discovery; include it for read-only counts/readiness probes.
+ *   bun scripts/complete-lazy-migrations.ts --env prod --all --dry-run --out /tmp/hex-plan.json --log-file /tmp/hex-plan.jsonl
+ *   bun scripts/complete-lazy-migrations.ts --env prod --all --limit 5 --concurrency 1 --out /tmp/hex-canary.json --log-file /tmp/hex-canary.jsonl
+ *   bun scripts/complete-lazy-migrations.ts --env prod --all --concurrency 3 --out /tmp/hex-all.json --log-file /tmp/hex-all.jsonl
+ *
+ * Real runs first refresh the installed WfP export shim and persist the R2 hex-routing marker.
+ * Keep both (and the source namespaces) after the flip so as-yet-unseen names can still adopt.
  */
 import fs from 'node:fs';
 
 import path from 'node:path';
-import { dynamicDoAliasKey } from '../workers/main/src/dynamic-worker-registry';
+import { dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../workers/main/src/dynamic-worker-registry';
 import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
   signMigrationRequest,
 } from '../workers/dispatcher/src/dynamic/migration-protocol';
+import type { MigrationVerification } from '../workers/dispatcher/src/dynamic/supervisor-do';
+import { refreshLazyShim } from './lib/refresh-lazy-shim';
 
 const ACCOUNT_ID = '85bbd288051330fb51ee1c86031a299b';
 export const ENV_CONFIG = {
@@ -78,6 +86,7 @@ export function scanBundleSource(jsSource: string): BundleSourceScan {
 export type InstanceResolution =
   | { kind: 'aliased'; objectId: string }
   | { kind: 'hex'; objectId: string }
+  | { kind: 'hex_pending'; objectId: string; reason: string }
   | { kind: 'unresolved'; reason: string };
 
 /**
@@ -96,7 +105,8 @@ export function resolveInstance(
   if (named) return { kind: 'aliased', objectId: named };
   if (scan.usesIdFromName) {
     return {
-      kind: 'unresolved',
+      kind: 'hex_pending',
+      objectId: hexId,
       reason: scan.dynamicNames
         ? 'app uses dynamic idFromName; instance name unknown'
         : 'instance not reachable through its static names',
@@ -110,6 +120,7 @@ export interface ImportOutcome {
   status?: string;
   hexId?: string;
   error?: string;
+  verification?: 'verified' | 'legacy_terminal';
 }
 
 export function isImportDone(o: ImportOutcome): boolean {
@@ -158,6 +169,7 @@ export interface Ctx {
   hmacSecret: string;
   fetcher: Fetcher;
   log: (entry: Record<string, unknown>) => void;
+  estimateRows?: boolean;
 }
 
 async function cf<T>(ctx: Ctx, url: string, init: RequestInit = {}, attempts = 5): Promise<T> {
@@ -172,7 +184,7 @@ async function cf<T>(ctx: Ctx, url: string, init: RequestInit = {}, attempts = 5
       continue;
     }
     const text = await resp.text();
-    if (!resp.ok) throw new Error(`CF API ${init.method ?? 'GET'} ${url} -> ${resp.status}: ${text.slice(0, 200)}`);
+    if (!resp.ok) throw new Error(`CF API ${init.method ?? 'GET'} ${new URL(url).pathname} -> ${resp.status}`);
     return JSON.parse(text) as T;
   }
 }
@@ -195,7 +207,7 @@ async function kvPutText(ctx: Ctx, key: string, value: string): Promise<void> {
     headers: { Authorization: `Bearer ${ctx.apiToken}`, 'Content-Type': 'text/plain; charset=utf-8' },
     body: value,
   });
-  if (!resp.ok) throw new Error(`KV PUT ${key} -> ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+  if (!resp.ok) throw new Error(`KV PUT ${key} -> ${resp.status}`);
 }
 
 // Keep in sync with PROTECTED_ENTERPRISE_ORG_SLUGS in migrate-dynamic-workers.ts (not imported:
@@ -240,7 +252,7 @@ async function listMigratingScripts(ctx: Ctx): Promise<Array<{ script: string; r
   return found.sort((a, b) => a.script.localeCompare(b.script));
 }
 
-interface DoNamespace {
+export interface DoNamespace {
   id: string;
   script: string;
   class: string;
@@ -265,11 +277,20 @@ async function listDoNamespaces(ctx: Ctx): Promise<Map<string, DoNamespace[]>> {
   return byScript;
 }
 
-async function listObjects(ctx: Ctx, namespaceId: string): Promise<Array<{ id: string; hasStoredData?: boolean }>> {
-  const out: Array<{ id: string; hasStoredData?: boolean }> = [];
+interface NamespaceObject {
+  id: string;
+  hasStoredData?: boolean;
+  // The public objects API currently guarantees only id/hasStoredData. Preserve optional
+  // byte metadata when returned, and report unknown rather than inventing a size otherwise.
+  storageSizeBytes?: number;
+  databaseSize?: number;
+}
+
+async function listObjects(ctx: Ctx, namespaceId: string): Promise<NamespaceObject[]> {
+  const out: NamespaceObject[] = [];
   let cursor = '';
   while (true) {
-    const r = await cf<{ result: Array<{ id: string; hasStoredData?: boolean }>; result_info?: { cursor?: string } }>(
+    const r = await cf<{ result: NamespaceObject[]; result_info?: { cursor?: string } }>(
       ctx,
       `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/durable_objects/namespaces/${namespaceId}/objects?limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
     );
@@ -296,10 +317,91 @@ async function loadBundleScan(ctx: Ctx, registry: Record<string, any>): Promise<
   return scanBundleSource(source);
 }
 
+interface ShardIdentity {
+  dispatchScriptName: string;
+  className: string;
+  objectId: string;
+}
+
+export interface CompletionStatus {
+  ok: boolean;
+  hexRoutingVersion?: number;
+  state: { status: string; legacyHexId?: string } | null;
+  checkpoint: { totalRows: number; streamedKvCount: number; databaseSize: number } | null;
+  verification?: MigrationVerification | null;
+}
+
+async function readShard<T>(ctx: Ctx, shard: ShardIdentity, op: 'status' | 'verify-counts' | 'resolve-id'): Promise<T> {
+  const endpoint = op === 'status' ? 'status' : 'shim-read';
+  const url = new URL(`/__chiridion_migrate/${endpoint}`, ENV_CONFIG[ctx.env].dispatcherOrigin);
+  for (const key of ['dispatchScriptName', 'className', 'objectId'] as const) url.searchParams.set(key, shard[key]);
+  if (op !== 'status') url.searchParams.set('op', op);
+  const ts = Date.now();
+  const sig = await signMigrationRequest(ctx.hmacSecret, `${op}:${shard.dispatchScriptName}:${shard.className}:${shard.objectId}`, ts);
+  const response = await ctx.fetcher(url.toString(), {
+    headers: { [MIGRATION_TS_HEADER]: String(ts), [MIGRATION_SIG_HEADER]: sig },
+    signal: AbortSignal.timeout(30_000),
+    redirect: 'error',
+  });
+  if (!response.ok) throw new Error(`${endpoint} HTTP ${response.status}`);
+  const json = await response.json() as T & { ok?: boolean };
+  if (!json?.ok) throw new Error(`${endpoint} returned non-success`);
+  return json;
+}
+
+/** Check the durable import receipt, not live user state: an adopted app may already be writing. */
+export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean): 'verified' | 'legacy_terminal' {
+  if (!['migrated', 'empty'].includes(status.state?.status ?? '') || status.checkpoint !== null) {
+    throw new Error('Import is not durably complete');
+  }
+  const receipt = status.verification;
+  if (!receipt) {
+    if (status.state?.status === 'empty') return 'verified';
+    if (allowLegacy) return 'legacy_terminal';
+    throw new Error('New import has no verification receipt');
+  }
+  const { source, target } = receipt;
+  if (!source || !target || !Number.isFinite(receipt.startedAt) || !Number.isFinite(receipt.completedAt) ||
+      receipt.completedAt < receipt.startedAt || target.integrityOk !== true) {
+    throw new Error('Invalid import verification receipt');
+  }
+  const tables = new Set([...Object.keys(source.tableCounts), ...Object.keys(target.tableCounts)]);
+  for (const table of tables) {
+    const count = source.tableCounts[table];
+    if (!Number.isSafeInteger(count) || count! < 0 || count !== target.tableCounts[table]) {
+      throw new Error('Import table count mismatch');
+    }
+  }
+  if (!Number.isSafeInteger(source.kvCount) || source.kvCount < 0 || source.kvCount !== target.kvCount) {
+    throw new Error('Import KV count mismatch');
+  }
+  const sourceSequence = new Map(source.sqliteSequence.map(({ name, seq }) => [name, seq]));
+  const targetSequence = new Map(target.sqliteSequence.map(({ name, seq }) => [name, seq]));
+  if (sourceSequence.size !== source.sqliteSequence.length || targetSequence.size !== target.sqliteSequence.length) {
+    throw new Error('Duplicate import sqlite_sequence entry');
+  }
+  for (const table of new Set([...source.autoIncrementTables, ...sourceSequence.keys(), ...targetSequence.keys()])) {
+    const seq = sourceSequence.get(table);
+    if (!Number.isSafeInteger(seq) || seq! < 0 || seq !== targetSequence.get(table)) {
+      throw new Error('Import sqlite_sequence mismatch');
+    }
+  }
+  if (source.alarmMs === null ? target.alarmMs !== null :
+    !Number.isFinite(source.alarmMs) || !Number.isFinite(target.alarmMs) || target.alarmMs! < source.alarmMs) {
+    throw new Error('Import alarm was not restored');
+  }
+  return 'verified';
+}
+
 export async function postImport(
   ctx: Ctx,
-  body: { dispatchScriptName: string; className: string; objectId: string; orgId: string },
+  body: ShardIdentity & { orgId: string; pendingByHex?: boolean },
 ): Promise<ImportOutcome> {
+  // Fail before sending a mutation to a dispatcher which predates coordinated hex imports.
+  if (body.pendingByHex) {
+    const status = await readShard<CompletionStatus>(ctx, body, 'status');
+    if (status.hexRoutingVersion !== 1) return { ok: false, error: 'Dispatcher lacks hex routing support' };
+  }
   let resume = false;
   for (let round = 0; round < MAX_IMPORT_ROUNDS; round += 1) {
     const ts = Date.now();
@@ -314,9 +416,11 @@ export async function postImport(
           [MIGRATION_SIG_HEADER]: sig,
         },
         body: JSON.stringify({ ...body, resume, budgetMs: IMPORT_BUDGET_MS }),
+        signal: AbortSignal.timeout(30_000),
+        redirect: 'error',
       });
-    } catch (e) {
-      return { ok: false, error: `fetch failed: ${e instanceof Error ? e.message : String(e)}` };
+    } catch {
+      return { ok: false, error: 'Import network failure or timeout; retry safely to resume' };
     }
     const text = await resp.text();
     let json: any = null;
@@ -326,25 +430,36 @@ export async function postImport(
       /* non-JSON */
     }
     if (!resp.ok || !json?.ok) {
-      return { ok: false, error: `HTTP ${resp.status}: ${(json?.error ?? text).toString().slice(0, 240)}` };
+      // Upstream bodies can contain credentials or tenant data. Log status only.
+      return { ok: false, error: `Import HTTP ${resp.status}${json?.ok === false ? ' non-success' : ''}` };
     }
     if (json.status === 'in_progress') {
       resume = true;
       continue;
     }
-    return { ok: true, status: json.status, hexId: json.hexId };
+    if (!isImportDone({ ok: true, status: json.status })) return { ok: false, error: 'Unexpected import status' };
+    try {
+      const status = await readShard<CompletionStatus>(ctx, body, 'status');
+      if (body.pendingByHex && status.state?.legacyHexId !== body.objectId) {
+        return { ok: false, error: 'Completed import does not match the requested WfP hex ID' };
+      }
+      const verification = verifyCompletion(status, json.status === 'already_migrated');
+      return { ok: true, status: json.status, hexId: json.hexId ?? status.state?.legacyHexId, verification };
+    } catch {
+      return { ok: false, error: 'Import completion verification failed' };
+    }
   }
   return { ok: false, error: 'import still in_progress after max rounds' };
 }
 
-async function flipToDynamic(ctx: Ctx, script: string): Promise<void> {
+async function flipToDynamic(ctx: Ctx, script: string): Promise<boolean> {
   const cfg = ENV_CONFIG[ctx.env];
   const key = `script:${script}`;
   // Re-read right before the write: never overwrite an entry that changed under us.
   const raw = await kvGetText(ctx, key);
   if (!raw) throw new Error('registry vanished');
   const registry = JSON.parse(raw) as Record<string, any>;
-  if (registry.runtime_mode !== 'dynamic_migrating') return;
+  if (registry.runtime_mode !== 'dynamic_migrating' || isExcludedApp(script, registry)) return false;
   registry.runtime_mode = 'dynamic';
   const r2Key = `dynamic-bundles/${encodeURIComponent(script)}/latest.json`;
   const r2Url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${cfg.r2Bucket}/objects/${encodeURIComponent(r2Key)}`;
@@ -361,6 +476,7 @@ async function flipToDynamic(ctx: Ctx, script: string): Promise<void> {
     }
   }
   await kvPutText(ctx, key, JSON.stringify(registry));
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +489,9 @@ export interface PendingInstance {
   hexId: string;
   resolution: InstanceResolution;
   outcome?: ImportOutcome;
+  bytes: number | null;
+  estimatedRowsWritten: number | null;
+  estimateError?: string;
 }
 
 export interface AppPlan {
@@ -381,7 +500,31 @@ export interface AppPlan {
   classes: string[];
   instances: PendingInstance[];
   scan: BundleSourceScan | null;
+  summary: ReturnType<typeof summarizeInstances>;
+  readiness?: { dispatcher: boolean; shimResolveId: boolean; error?: string };
   result?: { flipped: boolean; reason: string };
+}
+
+/** Base import writes only; indexes, FTS rebuilds, metadata, checkpoints and retries add writes. */
+export function summarizeInstances(instances: PendingInstance[]) {
+  const knownBytes = instances.filter((i) => i.bytes !== null);
+  const knownRows = instances.filter((i) => i.estimatedRowsWritten !== null);
+  return {
+    instances: instances.length,
+    resolvable: instances.filter((i) => i.resolution.kind === 'aliased' || i.resolution.kind === 'hex').length,
+    hexImportable: instances.filter((i) => i.resolution.kind === 'hex_pending').length,
+    unresolved: instances.filter((i) => i.resolution.kind === 'unresolved').length,
+    bytes: knownBytes.length === instances.length ? knownBytes.reduce((n, i) => n + i.bytes!, 0) : null,
+    knownBytes: knownBytes.reduce((n, i) => n + i.bytes!, 0),
+    instancesWithBytes: knownBytes.length,
+    estimatedRowsWritten: knownRows.length === instances.length ? knownRows.reduce((n, i) => n + i.estimatedRowsWritten!, 0) : null,
+    knownEstimatedRowsWritten: knownRows.reduce((n, i) => n + i.estimatedRowsWritten!, 0),
+    instancesWithRowEstimates: knownRows.length,
+    // https://developers.cloudflare.com/durable-objects/platform/pricing/: $1/million rows.
+    estimatedRowsWrittenCostUsd: knownRows.length === instances.length
+      ? knownRows.reduce((n, i) => n + i.estimatedRowsWritten!, 0) / 1_000_000 : null,
+    estimateBasis: 'One write per source SQL/KV row at $1/million; excludes indexes, FTS rebuilds, schema, metadata, checkpoints, retries and included allowance. Not a bill or upper bound.',
+  };
 }
 
 export async function planApp(
@@ -394,49 +537,104 @@ export async function planApp(
   const instances: PendingInstance[] = [];
   for (const ns of namespaces) {
     const objects = await listObjects(ctx, ns.id);
-    // Static names: ask the dispatcher which hex they map to is only possible via import, so
-    // static-name instances are resolved at run time; here they stay unresolved unless aliased.
     for (const o of objects) {
       if (o.hasStoredData === false) continue;
       const alias = await kvGetText(ctx, dynamicDoAliasKey(script, ns.class, o.id));
-      instances.push({
+      const rawBytes = o.storageSizeBytes ?? o.databaseSize;
+      const instance: PendingInstance = {
         className: ns.class,
         namespaceId: ns.id,
         hexId: o.id,
-        resolution: resolveInstance(o.id, alias, scan, new Map()),
-      });
+        resolution: HEX_ID_RE.test(o.id) ? resolveInstance(o.id, alias, scan, new Map())
+          : { kind: 'unresolved', reason: 'Namespace API returned an invalid hex ID' },
+        bytes: typeof rawBytes === 'number' && Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : null,
+        estimatedRowsWritten: null,
+      };
+      if (ctx.estimateRows && ctx.hmacSecret) {
+        try {
+          const counts = await readShard<{ ok: boolean; tableCounts: Record<string, number>; kvCount: number }>(ctx,
+            { dispatchScriptName: script, className: ns.class, objectId: o.id }, 'verify-counts');
+          const values = [...Object.values(counts.tableCounts), counts.kvCount];
+          if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) throw new Error('Invalid row counts');
+          instance.estimatedRowsWritten = values.reduce((a, b) => a + b, 0);
+        } catch {
+          instance.estimateError = 'Read-only source counts unavailable';
+        }
+      } else {
+        instance.estimateError = ctx.estimateRows ? 'MIGRATION_HMAC_SECRET required for read-only source row counts' : 'Row estimation only runs during dry run';
+      }
+      instances.push(instance);
     }
   }
-  return {
+  const plan: AppPlan = {
     script,
     orgId: String(registry.org_id ?? ''),
     classes: namespaces.map((n) => n.class),
     instances,
     scan,
+    summary: summarizeInstances(instances),
   };
+  if (ctx.estimateRows && ctx.hmacSecret && instances.length > 0) {
+    const first = instances[0]!;
+    const shard = { dispatchScriptName: script, className: first.className, objectId: first.hexId };
+    plan.readiness = { dispatcher: false, shimResolveId: false };
+    try {
+      const status = await readShard<CompletionStatus>(ctx, shard, 'status');
+      plan.readiness.dispatcher = status.hexRoutingVersion === 1;
+      const resolved = await readShard<{ ok: boolean; hexId: string }>(ctx, shard, 'resolve-id');
+      plan.readiness.shimResolveId = resolved.hexId === first.hexId;
+    } catch {
+      plan.readiness.error = 'Dispatcher or shim read-only readiness probe unavailable';
+    }
+  }
+  return plan;
 }
 
 export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<string, any>, concurrency: number): Promise<void> {
-  // Phase 1: static singleton names. Importing `name:<x>` reveals its hexId; that resolves the
-  // matching listed instance (and writes the hex->name alias in the supervisor).
-  const nameHexes = new Map<string, string>();
-  const scan = plan.scan;
-  if (scan?.usesIdFromName && scan.staticNames.length > 0) {
-    for (const className of plan.classes) {
-      for (const objectId of scan.staticNames) {
-        const outcome = await postImport(ctx, { dispatchScriptName: plan.script, className, objectId, orgId: plan.orgId });
-        ctx.log({ event: 'import', script: plan.script, className, objectId, ...outcome });
-        if (outcome.ok && outcome.hexId) {
-          const inst = plan.instances.find((i) => i.className === className && i.hexId === outcome.hexId);
-          if (inst) {
-            inst.resolution = { kind: 'aliased', objectId };
-            inst.outcome = outcome;
-          }
-          nameHexes.set(outcome.hexId, objectId);
-        }
-      }
+  // Recheck discovery before changing the source shim or publishing any routing marker.
+  const currentRaw = await kvGetText(ctx, `script:${plan.script}`);
+  if (!currentRaw) throw new Error('registry vanished');
+  const current = JSON.parse(currentRaw) as Record<string, any>;
+  if (current.runtime_mode !== 'dynamic_migrating' || isExcludedApp(plan.script, current)) {
+    plan.result = { flipped: false, reason: 'registry_changed_or_excluded' };
+    return;
+  }
+  const probe = plan.instances[0];
+  const capability = await readShard<CompletionStatus>(ctx, {
+    dispatchScriptName: plan.script,
+    className: probe?.className ?? plan.classes[0] ?? '__hex_routing_probe',
+    objectId: probe?.hexId ?? '0'.repeat(64),
+  }, 'status');
+  if (capability.hexRoutingVersion !== 1) {
+    throw new Error('Dispatcher lacks hex routing support; deploy the coordinated routing implementation first');
+  }
+  // Check all unknown names before starting any imports; a pre-upgrade dispatcher cannot
+  // safely coordinate the name identity with its pending-by-hex destination.
+  for (const inst of plan.instances.filter((i) => i.resolution.kind === 'hex_pending')) {
+    const status = await readShard<CompletionStatus>(ctx,
+      { dispatchScriptName: plan.script, className: inst.className, objectId: inst.hexId }, 'status');
+    if (status.hexRoutingVersion !== 1) {
+      throw new Error('Dispatcher lacks hex routing support; deploy the coordinated routing implementation first');
     }
   }
+  // The source shim must resolve names without enumerating rows. Upgrade it in place before
+  // publishing the durable marker; this also handles apps with no currently listed instances.
+  const shim = await refreshLazyShim({
+    apiToken: ctx.apiToken, accountId: ACCOUNT_ID, namespace: ENV_CONFIG[ctx.env].dispatchNamespace,
+    script: plan.script, fetcher: ctx.fetcher,
+  });
+  ctx.log({ event: 'shim_ready', script: plan.script, status: shim });
+  const markerKey = dynamicDoHexRoutingKey(plan.script);
+  const markerResponse = await ctx.fetcher(
+    `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${ENV_CONFIG[ctx.env].r2Bucket}/objects/${markerKey.split('/').map(encodeURIComponent).join('/')}`,
+    {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ctx.apiToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: 1 }),
+    },
+  );
+  if (!markerResponse.ok) throw new Error(`Hex routing marker PUT -> ${markerResponse.status}`);
+  await markerResponse.body?.cancel();
   await mapLimit(
     plan.instances.filter((i) => i.resolution.kind !== 'unresolved' && !i.outcome),
     concurrency,
@@ -447,13 +645,34 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
         className: inst.className,
         objectId,
         orgId: plan.orgId,
+        ...(HEX_ID_RE.test(objectId) ? { pendingByHex: true } : {}),
       });
+      // A stale KV alias must never let a different, already-migrated source satisfy this ID.
+      if (inst.outcome.ok && inst.outcome.hexId?.toLowerCase() !== inst.hexId.toLowerCase()) {
+        inst.outcome = { ok: false, error: 'Migration result belongs to a different WfP hex ID' };
+      }
       ctx.log({ event: 'import', script: plan.script, className: inst.className, objectId, hex: inst.hexId, ...inst.outcome });
     },
   );
   const verdict = canFlip({ runtimeMode: registry.runtime_mode, instances: plan.instances });
   if (verdict.flip) {
-    await flipToDynamic(ctx, plan.script);
+    // Recheck durable destinations immediately before the registry write. Completion receipts
+    // describe the import; tenant writes/alarms after adoption legitimately change live data.
+    for (const inst of plan.instances) {
+      const status = await readShard<CompletionStatus>(ctx, {
+        dispatchScriptName: plan.script, className: inst.className,
+        objectId: (inst.resolution as { objectId: string }).objectId,
+      }, 'status');
+      if (status.state?.legacyHexId?.toLowerCase() !== inst.hexId.toLowerCase()) {
+        throw new Error('Migration status belongs to a different WfP hex ID');
+      }
+      verifyCompletion(status, inst.outcome?.verification === 'legacy_terminal');
+    }
+    if (!await flipToDynamic(ctx, plan.script)) {
+      plan.result = { flipped: false, reason: 'registry_changed_or_excluded' };
+      ctx.log({ event: 'app_done', script: plan.script, ...plan.result });
+      return;
+    }
   }
   plan.result = { flipped: verdict.flip, reason: verdict.reason };
   ctx.log({ event: 'app_done', script: plan.script, ...plan.result });
@@ -494,7 +713,7 @@ export function parseArgs(argv: string[]): Opts {
   return o;
 }
 
-async function main() {
+export async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.all && !opts.script) throw new Error('pass --all or --script <dispatchScriptName>');
   const apiToken = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || '';
@@ -511,6 +730,7 @@ async function main() {
       console.log(line);
       fs.appendFileSync(opts.logFile, `${line}\n`);
     },
+    estimateRows: opts.dryRun,
   };
 
   let apps = await listMigratingScripts(ctx);
@@ -520,15 +740,18 @@ async function main() {
   ctx.log({ event: 'start', env: opts.env, dryRun: opts.dryRun, apps: apps.length });
 
   const plans: AppPlan[] = [];
+  let appErrors = 0;
   for (const { script, registry } of apps) {
     try {
       const plan = await planApp(ctx, script, registry, namespaces.get(script) ?? []);
       plans.push(plan);
+      ctx.log({ event: 'app_plan', script, ...plan.summary, ...(plan.readiness ? { readiness: plan.readiness } : {}) });
       if (!opts.dryRun) {
         await executeApp(ctx, plan, registry, opts.concurrency);
       }
     } catch (error) {
       // Leave the app dynamic_migrating (still serving) and move on.
+      appErrors += 1;
       ctx.log({ event: 'app_error', script, error: error instanceof Error ? error.message : String(error) });
     }
     if (opts.dryRun || plans.length % 10 === 0) fs.writeFileSync(opts.out, JSON.stringify(plans, null, 2));
@@ -540,10 +763,13 @@ async function main() {
     apps: plans.length,
     appsNoInstances: plans.filter((p) => p.instances.length === 0).length,
     instances: instances.length,
-    resolvable: instances.filter((i) => i.resolution.kind !== 'unresolved').length,
+    resolvable: instances.filter((i) => i.resolution.kind === 'aliased' || i.resolution.kind === 'hex').length,
+    hexImportable: instances.filter((i) => i.resolution.kind === 'hex_pending').length,
     unresolved: instances.filter((i) => i.resolution.kind === 'unresolved').length,
     flipped: plans.filter((p) => p.result?.flipped).length,
+    errors: appErrors,
   });
+  if (appErrors || (!opts.dryRun && plans.some((p) => !p.result?.flipped))) process.exitCode = 1;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

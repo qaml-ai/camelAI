@@ -11,10 +11,11 @@ import { clearBundleStoreCachesForTest, type ManagedAppEnvVar } from '../../disp
 import { dispatchDynamicWorkerEdge } from '../../dispatcher/src/dynamic/edge-dispatch';
 import { TenantDoRouter, type TenantDoRouterProps } from '../../dispatcher/src/dynamic/entrypoints';
 import { currentUtcDayBucket, nextUtcDayStartMs, type PersistedShardQuotaState } from '../../dispatcher/src/dynamic/quota-policy';
-import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
+import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
+import { HEX_ROUTE_KEY } from '../../dispatcher/src/dynamic/hex-routing';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from '../../dispatcher/src/dynamic/importer-facet';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
-import { dynamicBundleObjectKey, dynamicCutoverPointerKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { dynamicBundleObjectKey, dynamicCutoverPointerKey, dynamicDoHexRoutingKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
 
 const appId = 'migration-test--acme';
 const className = 'Store';
@@ -46,7 +47,8 @@ const bundle: DynamicWorkerBundleRecord = {
 
 function setup(
   kvMode?: AppRuntimeMode,
-  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota }: {
+  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota, storage }: {
+    storage?: DurableObjectStorage;
     appQuota?: unknown;
     record?: DynamicWorkerBundleRecord;
     broker?: Pick<DynamicServiceBroker, 'resolveLegacyIntegrationEnvVars'>;
@@ -105,7 +107,7 @@ function setup(
   const settled = async () => { await Promise.allSettled(backgroundTasks.splice(0)); };
   const ctx = {
     waitUntil: (task: Promise<unknown>) => { backgroundTasks.push(task); },
-    storage: {
+    storage: storage ?? {
       get: async (key: string) => values.get(key),
       kv: {
         get: (key: string) => values.get(key),
@@ -205,7 +207,7 @@ function setup(
   });
   return {
     edgeFetch, supervisor, createSupervisor, makeRouter, facet, setAlarm, deleteAlarm, sourceFetch, tenantDoRouter, values, importerFetch,
-    workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled,
+    workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled, env, ctx,
   };
 }
 
@@ -1572,6 +1574,409 @@ describe('Dynamic Workers DO migration gate', () => {
       const codes = [...workerCodes].filter(([id]) => id.startsWith(kind)).map(([, code]) => code.env);
       expect(codes).toEqual([expect.objectContaining({ [key]: 'initial-token' }), expect.objectContaining({ [key]: 'fresh-token' })]);
     }
+  });
+});
+
+describe('hex-keyed lazy migration adoption', () => {
+  const hexId = 'a'.repeat(64);
+  const nameId = 'name:room';
+  const identityFor = (id: string): SupervisorIdentity => ({
+    supervisorKey: `${appId}:${className}:${id}`, dispatchScriptName: appId,
+    className, objectId: id, bundleR2Key,
+  });
+
+  beforeEach(clearBundleStoreCachesForTest);
+  afterEach(() => vi.restoreAllMocks());
+
+  /**
+   * Each synthetic supervisor has its own metadata and physical facet. Passing real
+   * storage persists those metadata in SQLite KV and the facet rows in a SQL table;
+   * the loader boundary stays synthetic so no remote account or user code runs.
+   */
+  function adoptionFixture(durable?: DurableObjectStorage, initialMode: AppRuntimeMode = 'dynamic_migrating', initialMarker = true) {
+    const fixtures = new Map<string, ReturnType<typeof setup>>();
+    const supervisors = new Map<string, TenantObjectSupervisorDO>();
+    const rows = new Map<string, Map<number, number>>();
+    const aliases = new Map<string, string>();
+    let mode = initialMode;
+    let marker = initialMarker;
+    let importedRows = 0;
+    if (durable) durable.sql.exec('CREATE TABLE hex_adoption_rows (owner TEXT, id INTEGER, value INTEGER, PRIMARY KEY (owner, id))');
+
+    const readValue = (owner: string) => durable
+      ? durable.sql.exec<{ value: number }>('SELECT value FROM hex_adoption_rows WHERE owner = ? AND id = 1', owner).toArray()[0]?.value
+      : rows.get(owner)?.get(1);
+    const writeRow = (owner: string, id: number, value: number) => {
+      if (durable) durable.sql.exec('INSERT OR REPLACE INTO hex_adoption_rows (owner, id, value) VALUES (?, ?, ?)', owner, id, value);
+      else {
+        if (!rows.has(owner)) rows.set(owner, new Map());
+        rows.get(owner)!.set(id, value);
+      }
+    };
+    const countRows = (owner: string) => durable
+      ? durable.sql.exec<{ count: number }>('SELECT count(*) AS count FROM hex_adoption_rows WHERE owner = ?', owner).one().count
+      : rows.get(owner)?.size ?? 0;
+    const freeze = {
+      ok: true, hexId, databaseSize: 4096, alarmMs: null as number | null, kvCount: 0,
+      sqliteSequence: [{ name: 'rows', seq: 9 }],
+      tables: [{ name: 'rows', rowCount: 2, hasRowid: true, primaryKeyColumns: ['id'], columns: ['id', 'value'] }],
+      schema: [{ type: 'table', name: 'rows', tblName: 'rows', sql: 'CREATE TABLE rows (id INTEGER PRIMARY KEY AUTOINCREMENT, value INTEGER)' }],
+    };
+    const sourceFetch = vi.fn(async (request: Request) => {
+      switch (new URL(request.url).pathname) {
+        case '/__migrate/resolve-id': return Response.json({ ok: true, hexId });
+        case '/__migrate/freeze': return Response.json(freeze);
+        case '/__migrate/export-sql': return Response.json({ table: 'rows', columns: ['id', 'value'], hasRowid: true,
+          rows: [{ rowid: 1, values: [1, 10] }, { rowid: 2, values: [2, 20] }], done: true });
+        case '/__migrate/export-kv': return Response.json({ entries: [], done: true });
+        case '/__migrate/verify-counts': return Response.json({ ...freeze, tableCounts: { rows: 2 }, frozen: true });
+        default: throw new Error(`Unexpected source request ${request.url}`);
+      }
+    });
+    const prefixedStorage = (id: string): DurableObjectStorage | undefined => {
+      if (!durable) return undefined;
+      const key = (suffix: string) => `hex-test:${id}:${suffix}`;
+      const kv = {
+        get: <T>(suffix: string) => durable.kv.get<T>(key(suffix)),
+        put: (suffix: string, value: unknown) => durable.kv.put(key(suffix), value),
+        delete: (suffix: string) => durable.kv.delete(key(suffix)),
+      };
+      return {
+        kv,
+        get: async (suffix: string) => kv.get(suffix),
+        put: async (suffix: string, value: unknown) => kv.put(suffix, value),
+        delete: async (suffix: string) => kv.delete(suffix),
+        getAlarm: async () => kv.get<number>('alarm') ?? null,
+        setAlarm: async (time: number) => kv.put('alarm', time),
+        deleteAlarm: async () => { kv.delete('alarm'); },
+      } as unknown as DurableObjectStorage;
+    };
+    const get = (id: string): ReturnType<typeof setup> => {
+      const existing = fixtures.get(id);
+      if (existing) return existing;
+      const fixture = setup(mode, { storage: prefixedStorage(id) });
+      fixtures.set(id, fixture);
+      supervisors.set(id, fixture.supervisor);
+      fixture.env.TENANT_DO_SUPERVISOR = {
+        idFromName: (key: string) => key,
+        get: (key: string) => {
+          const target = key.slice(`${appId}:${className}:`.length);
+          get(target);
+          return supervisors.get(target)!;
+        },
+      } as unknown as NonNullable<SupervisorEnv['TENANT_DO_SUPERVISOR']>;
+      fixture.env.APP_KV = {
+        get: async (key: string) => key === `script:${appId}`
+          ? JSON.stringify({ org_id: bundle.orgId, is_public: true, runtime_mode: mode, bundle_r2_key: bundleR2Key })
+          : aliases.get(key) ?? null,
+        put: async (key: string, value: string) => { aliases.set(key, value); },
+      } as unknown as KVNamespace;
+      if (marker) fixture.bundleBodies.set(dynamicDoHexRoutingKey(appId), JSON.stringify({ version: 1 }));
+      fixture.sourceFetch.mockImplementation(sourceFetch);
+      fixture.importerFetch.mockImplementation(async (request: Request) => {
+        const pathname = new URL(request.url).pathname;
+        if (pathname === '/__import/schema') {
+          if (durable) durable.sql.exec('DELETE FROM hex_adoption_rows WHERE owner = ?', id);
+          else rows.set(id, new Map());
+        } else if (pathname === '/__import/rows') {
+          const body = await request.json() as { rows: Array<{ values: [number, number] }> };
+          for (const row of body.rows) {
+            writeRow(id, row.values[0], row.values[1]);
+            importedRows += 1;
+          }
+        } else if (pathname === '/__import/finalize') {
+          return Response.json({ ok: true, integrityOk: true, sqliteSequence: freeze.sqliteSequence, kvCount: 0, tableCounts: { rows: countRows(id) } });
+        }
+        return Response.json({ ok: true });
+      });
+      fixture.facet.fetch.mockImplementation(async (request: Request) => {
+        if (request.method === 'PUT') writeRow(id, 1, Number(await request.text()));
+        return Response.json({ owner: id, value: readValue(id) });
+      });
+      fixture.facet.__chiridionCallMethod.mockImplementation(async () => JSON.stringify({ owner: id, value: readValue(id) }));
+      return fixture;
+    };
+    const supervisor = (id: string) => { get(id); return supervisors.get(id)!; };
+    const cold = (id: string) => { supervisors.set(id, get(id).createSupervisor()); };
+    const fetch = (id: string, value?: number) => supervisor(id).fetch(new Request('https://adoption.test/', {
+      method: value === undefined ? 'GET' : 'PUT',
+      ...(value === undefined ? {} : { body: String(value) }),
+      headers: {
+        'x-chiridion-app-id': appId, 'x-chiridion-do-class': className,
+        'x-chiridion-do-id': id, 'x-chiridion-supervisor-key': identityFor(id).supervisorKey,
+        'x-chiridion-bundle-key': bundleR2Key, 'x-chiridion-runtime-mode': mode,
+      },
+    }));
+    return {
+      get, supervisor, cold, fetch, sourceFetch, freeze, readValue,
+      importedRows: () => importedRows,
+      setMode: (value: AppRuntimeMode) => { mode = value; },
+      enableMarker: () => {
+        marker = true;
+        for (const fixture of fixtures.values()) fixture.bundleBodies.set(dynamicDoHexRoutingKey(appId), JSON.stringify({ version: 1 }));
+      },
+    };
+  }
+
+  it('adopts a verified hex import after flip, preserves a write across cold starts and resumes without copying rows', async () => {
+    const org = (testEnv as typeof testEnv & { ORG: NonNullable<SupervisorEnv['ORG']> }).ORG;
+    const stub = org.get(org.idFromName('hex-adoption-real-sqlite'));
+    await runInDurableObject(stub, async (_instance, state) => {
+      const f = adoptionFixture(state.storage);
+      expect(await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true })).toMatchObject({ status: 'migrated', hexId });
+      expect(f.importedRows()).toBe(2);
+      f.setMode('dynamic');
+      f.sourceFetch.mockClear();
+
+      expect(await (await f.fetch(nameId)).json()).toEqual({ owner: hexId, value: 10 });
+      expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
+      expect(f.get(nameId).importerFetch).not.toHaveBeenCalled();
+      expect(f.importedRows()).toBe(2);
+      expect(await (await f.fetch(nameId, 41)).json()).toEqual({ owner: hexId, value: 41 });
+      f.cold(hexId);
+      f.cold(nameId);
+      f.sourceFetch.mockClear();
+      expect(await (await f.fetch(nameId)).json()).toEqual({ owner: hexId, value: 41 });
+      expect(await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true, resume: true })).toMatchObject({ status: 'already_migrated', hexId });
+      expect(f.sourceFetch).not.toHaveBeenCalled();
+      expect(f.importedRows()).toBe(2);
+      expect(state.storage.sql.exec<{ owner: string; value: number }>('SELECT owner, value FROM hex_adoption_rows WHERE id = 1').toArray())
+        .toEqual([{ owner: hexId, value: 41 }]);
+      expect(await f.supervisor(nameId).getMigrationStatus()).toEqual(await f.supervisor(hexId).getMigrationStatus());
+      expect((await f.supervisor(nameId).getMigrationStatus()).verification).toMatchObject({
+        source: { tableCounts: { rows: 2 }, sqliteSequence: [{ name: 'rows', seq: 9 }] },
+        target: { tableCounts: { rows: 2 }, integrityOk: true },
+      });
+    });
+  });
+
+  it('coalesces simultaneous name access and hex callers onto the same imported facet', async () => {
+    const f = adoptionFixture();
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    f.sourceFetch.mockClear();
+    const responses = await Promise.all([
+      f.fetch(nameId), f.fetch(nameId), f.fetch(hexId), f.fetch(nameId),
+    ]);
+    for (const response of responses) expect(await response.json()).toEqual({ owner: hexId, value: 10 });
+    expect(JSON.parse(String(await f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []))))
+      .toEqual({ owner: hexId, value: 10 });
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
+    expect(f.importedRows()).toBe(2);
+    expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+    expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toMatchObject({ objectId: hexId, claimedName: nameId, served: true });
+  });
+
+  it('keeps forwarded HTTP and RPC streams alive across the adopted-name hop', async () => {
+    const f = adoptionFixture();
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    const httpStream = new Response('event: ready\ndata: ok\n\n').body!;
+    f.get(hexId).facet.fetch.mockResolvedValueOnce(new Response(httpStream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    const response = await f.fetch(nameId);
+    expect(response.body).not.toBe(httpStream);
+    expect(f.get(nameId).backgroundTasks).toHaveLength(1);
+    expect(await response.text()).toBe('event: ready\ndata: ok\n\n');
+
+    const rpcStream = new Response('rpc chunk').body!;
+    f.get(hexId).facet.__chiridionCallMethod.mockResolvedValueOnce(rpcStream as never);
+    const remoteCall = f.supervisor(hexId).rpcCall.bind(f.supervisor(hexId));
+    vi.spyOn(f.supervisor(hexId), 'rpcCall').mockImplementation(async (...args) => {
+      const remoteResult = await remoteCall(...args);
+      if (!(remoteResult instanceof ReadableStream)) return remoteResult;
+      // A real RPC hop exposes a remote stream. Direct fixture calls otherwise
+      // pipe one IdentityTransformStream into another in the same isolate, which
+      // workerd explicitly does not implement. Model the RPC stream boundary.
+      const reader = remoteResult.getReader();
+      return new ReadableStream({
+        async pull(controller) {
+          const chunk = await reader.read();
+          if (chunk.done) controller.close();
+          else controller.enqueue(chunk.value);
+        },
+        cancel: (reason) => reader.cancel(reason),
+      });
+    });
+    const result = await f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []);
+    expect(result).toBeInstanceOf(ReadableStream);
+    expect(result).not.toBe(rpcStream);
+    expect(f.get(nameId).backgroundTasks).toHaveLength(2);
+    expect(await new Response(result as ReadableStream).text()).toBe('rpc chunk');
+    await f.get(nameId).settled();
+    await f.get(hexId).settled();
+    expect(f.importedRows()).toBe(2);
+  });
+
+  it('keeps user code behind the durable admission fence when the coordinator call fails', async () => {
+    const f = adoptionFixture();
+    await f.supervisor(nameId).migrateFromWfpShim(identityFor(nameId));
+    const mark = vi.spyOn(f.supervisor(hexId), 'markLegacyRouteServed').mockRejectedValueOnce(new Error('coordinator unavailable'));
+    await expect(f.fetch(nameId)).rejects.toThrow('coordinator unavailable');
+    expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+    expect(await (await f.fetch(nameId, 35)).json()).toEqual({ owner: nameId, value: 35 });
+    expect(mark).toHaveBeenCalledTimes(2);
+    expect(f.importedRows()).toBe(2);
+  });
+
+  it('arbitrates concurrent first name access and background import without making two writable copies', async () => {
+    const f = adoptionFixture();
+    const [response, result] = await Promise.all([
+      f.fetch(nameId),
+      f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true }),
+    ]);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ value: 10 });
+    expect(['migrated', 'already_migrated']).toContain(result.status);
+    expect(f.importedRows()).toBe(2);
+    await f.fetch(nameId, 72);
+    expect(await (await f.fetch(hexId)).json()).toMatchObject({ value: 72 });
+    const route = f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY) as { objectId: string };
+    expect(f.readValue(route.objectId)).toBe(72);
+    expect(f.readValue(route.objectId === hexId ? nameId : hexId)).toBeUndefined();
+  });
+
+  it('claims a legacy checkpoint hex before resuming its rows without the old shim resolver', async () => {
+    const f = adoptionFixture(undefined, 'dynamic_migrating', false);
+    const epoch = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    const source = f.sourceFetch.getMockImplementation()!;
+    f.sourceFetch.mockImplementation(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === '/__migrate/resolve-id') return new Response('Unknown migration path', { status: 404 });
+      if (url.pathname === '/__migrate/export-sql') {
+        if (url.searchParams.get('afterRowid') === '1') {
+          return Response.json({ table: 'rows', columns: ['id', 'value'], hasRowid: true,
+            rows: [{ rowid: 2, values: [2, 20] }], done: true });
+        }
+        clock.mockReturnValue(epoch + 5_000);
+        return Response.json({ table: 'rows', columns: ['id', 'value'], hasRowid: true,
+          rows: [{ rowid: 1, values: [1, 10] }], nextCursor: 1, done: false });
+      }
+      return source(request);
+    });
+    expect(await f.supervisor(nameId).migrateFromWfpShim(identityFor(nameId), { budgetMs: 5_000 }))
+      .toMatchObject({ status: 'in_progress' });
+    const namedStorage = f.get(nameId).ctx.storage.kv;
+    namedStorage.put('__chiridion_meta:migration', { status: 'in_progress' });
+    namedStorage.delete('__chiridion_meta:legacy_route');
+    const hexStorage = f.get(hexId).ctx.storage.kv;
+    hexStorage.delete(HEX_ROUTE_KEY);
+    f.cold(nameId);
+    f.cold(hexId);
+    const importRows = f.get(nameId).importerFetch.getMockImplementation()!;
+    f.get(nameId).importerFetch.mockImplementation(async (request) => {
+      if (new URL(request.url).pathname === '/__import/rows') {
+        expect(hexStorage.get(HEX_ROUTE_KEY)).toMatchObject({ objectId: nameId, claimedName: nameId });
+      }
+      return importRows(request);
+    });
+    clock.mockReturnValue(epoch + 6_000);
+    f.sourceFetch.mockClear();
+    const outcomes = await Promise.all([
+      f.supervisor(nameId).migrateFromWfpShim(identityFor(nameId), { resume: true, budgetMs: 5_000 }),
+      f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true }),
+    ]);
+    expect(outcomes.every((outcome) => ['migrated', 'already_migrated'].includes(outcome.status))).toBe(true);
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).not.toContain('/__migrate/resolve-id');
+    expect(f.importedRows()).toBe(2);
+    expect(await (await f.fetch(hexId)).json()).toEqual({ owner: nameId, value: 10 });
+  });
+
+  it('keeps the native alarm on the physical destination through name adoption', async () => {
+    const f = adoptionFixture();
+    f.freeze.alarmMs = Date.now() + 60_000;
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    const before = await f.supervisor(hexId).getMigrationStatus();
+    await f.fetch(nameId);
+    expect((await f.supervisor(nameId).getMigrationStatus()).alarmMs).toBe(before.alarmMs);
+    expect(before.alarmMs).toBe(f.freeze.alarmMs);
+    await f.supervisor(nameId).alarm();
+    expect(f.get(nameId).facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    expect(f.get(hexId).facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    await f.supervisor(hexId).alarm();
+    expect(f.get(hexId).facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
+    expect(f.importedRows()).toBe(2);
+  });
+
+  it('preserves pre-existing named Dynamic state and rejects an import over its writes', async () => {
+    const f = adoptionFixture(undefined, 'dynamic', false);
+    expect(await (await f.fetch(nameId, 99)).json()).toEqual({ owner: nameId, value: 99 });
+    f.enableMarker();
+    f.setMode('dynamic_migrating');
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    expect(await (await f.fetch(nameId)).json()).toEqual({ owner: nameId, value: 99 });
+    expect(await (await f.fetch(hexId)).json()).toEqual({ owner: nameId, value: 99 });
+    expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toMatchObject({ objectId: nameId, claimedName: nameId, served: true });
+    const copied = f.importedRows();
+    await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true, resume: true }))
+      .rejects.toThrow('already admitted Dynamic tenant work');
+    expect(f.importedRows()).toBe(copied);
+    expect(f.readValue(nameId)).toBe(99);
+    await f.supervisor(hexId).alarm();
+    expect(f.get(hexId).facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+  });
+
+  it('preserves a legacy completed hex facet before any routing metadata exists', async () => {
+    const f = adoptionFixture(undefined, 'dynamic', false);
+    expect(await (await f.fetch(hexId, 103)).json()).toEqual({ owner: hexId, value: 103 });
+    // Old supervisor versions recorded completion but not the later admission or
+    // routing markers. Its facet may already contain writes newer than WfP.
+    const storage = f.get(hexId).ctx.storage.kv;
+    storage.put('__chiridion_meta:migration', { status: 'migrated', legacyHexId: hexId });
+    storage.delete('__chiridion_meta:tenant_served');
+    expect(storage.get(HEX_ROUTE_KEY)).toBeUndefined();
+    f.cold(hexId);
+    f.enableMarker();
+    f.setMode('dynamic_migrating');
+    expect(await (await f.fetch(nameId)).json()).toEqual({ owner: hexId, value: 103 });
+    expect(storage.get(HEX_ROUTE_KEY)).toMatchObject({ objectId: hexId, claimedName: nameId, served: true });
+    expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+    expect(f.importedRows()).toBe(0);
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
+  });
+
+  it('rejects another name for an adopted hex and rejects force after tenant work', async () => {
+    const f = adoptionFixture();
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    await f.fetch(nameId, 56);
+    await expect(f.fetch('name:other')).rejects.toThrow('another name');
+    await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { force: true }))
+      .rejects.toThrow('already admitted Dynamic tenant work');
+    expect(f.readValue(hexId)).toBe(56);
+    expect(f.importedRows()).toBe(2);
+  });
+
+  it('keeps new unique Dynamic identities independent from legacy name resolution', async () => {
+    const f = adoptionFixture();
+    const uniqueId = 'unique:15a2052b-63c0-4cc1-8ccf-d22ce4a619b4';
+    expect(await (await f.fetch(uniqueId, 27)).json()).toEqual({ owner: uniqueId, value: 27 });
+    f.cold(uniqueId);
+    expect(await (await f.fetch(uniqueId)).json()).toEqual({ owner: uniqueId, value: 27 });
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+    expect(f.importedRows()).toBe(0);
+    expect(f.get(uniqueId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toBeUndefined();
+  });
+
+  it('keeps legacy lazy imports usable before the resolver shim capability is installed', async () => {
+    const f = adoptionFixture(undefined, 'dynamic_migrating', false);
+    const source = f.sourceFetch.getMockImplementation()!;
+    f.sourceFetch.mockImplementation(async (request) => new URL(request.url).pathname === '/__migrate/resolve-id'
+      ? new Response('Unknown migration path', { status: 404 })
+      : source(request));
+    expect(await (await f.fetch(nameId)).json()).toEqual({ owner: nameId, value: 10 });
+    expect(f.importedRows()).toBe(2);
+    expect(await (await f.fetch(hexId)).json()).toEqual({ owner: nameId, value: 10 });
+    expect(f.importedRows()).toBe(2);
+  });
+
+  it('fails closed on a missing resolver after the permanent routing marker is published', async () => {
+    const f = adoptionFixture();
+    const source = f.sourceFetch.getMockImplementation()!;
+    f.sourceFetch.mockImplementation(async (request) => new URL(request.url).pathname === '/__migrate/resolve-id'
+      ? new Response('Unknown migration path', { status: 404 })
+      : source(request));
+    await expect(f.fetch(nameId)).rejects.toThrow('resolve-id');
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
+    expect(f.importedRows()).toBe(0);
+    expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
   });
 });
 

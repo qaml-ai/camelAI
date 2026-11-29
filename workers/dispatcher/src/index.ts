@@ -1176,6 +1176,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
         budgetMs?: number;
         orgId?: string;
         holdAlarmUntilCutover?: boolean;
+        pendingByHex?: boolean;
       };
       if (!body.dispatchScriptName || !body.className || !body.objectId) {
         return Response.json({ ok: false, error: 'Missing migration identity fields' }, { status: 400 });
@@ -1196,6 +1197,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
             budgetMs: body.budgetMs,
             orgId: body.orgId,
             holdAlarmUntilCutover: body.holdAlarmUntilCutover === true,
+            pendingByHex: body.pendingByHex === true,
           },
         );
         return Response.json({ ok: true, supervisorKey, ...result });
@@ -1566,6 +1568,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
 
       // Only the shim's read-only exports; never /__migrate/freeze (it writes the frozen flag).
       const READ_OPS: Record<string, string[]> = {
+        'resolve-id': [],
         'export-sql': ['table', 'afterRowid', 'limit'],
         'export-kv': ['afterKey', 'limit'],
         'verify-counts': [],

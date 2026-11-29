@@ -90,6 +90,11 @@ export function dynamicCutoverPointerKey(dispatchScriptName: string): string {
   return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/latest.json`;
 }
 
+/** Retained with the WfP shim after completion: cold names still need name -> hex adoption. */
+export function dynamicDoHexRoutingKey(dispatchScriptName: string): string {
+  return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/hex-routing.json`;
+}
+
 export function dynamicDoAliasKey(
   appId: string,
   className: string,

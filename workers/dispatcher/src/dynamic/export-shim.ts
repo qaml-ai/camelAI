@@ -30,6 +30,17 @@ export interface BuildExportShimOptions {
   secretNames?: string[];
 }
 
+/** Also inserted into already-installed shims by the lazy completion operator. */
+export const SHIM_RESOLVE_ID_HANDLER = `    if (url.pathname === "/__migrate/resolve-id") {
+      if (!(await verifyRequest(request, "/__migrate/resolve-id"))) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      // Resolving a namespace id never constructs or wakes the source object. This
+      // must remain outside the DO: adoption cannot scan rows or touch its alarm.
+      return Response.json({ ok: true, hexId: doId.toString() });
+    }
+`;
+
 export function buildWfpExportShimSource(options: BuildExportShimOptions): string {
   const uniqueClasses = [...new Set(options.classNames)];
   for (const cls of uniqueClasses) {
@@ -520,7 +531,7 @@ export default {
     } else {
       doId = ns.idFromName(objectId);
     }
-    const stub = ns.get(doId);
+${SHIM_RESOLVE_ID_HANDLER}    const stub = ns.get(doId);
     return stub.fetch(request);
   },
 };

@@ -1,12 +1,30 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   canFlip,
   isImportDone,
   mapLimit,
   resolveInstance,
   scanBundleSource,
+  postImport,
+  main,
+  executeApp,
+  planApp,
+  summarizeInstances,
+  verifyCompletion,
+  type AppPlan,
+  type Ctx,
+  type PendingInstance,
+  type CompletionStatus,
   type InstanceResolution,
 } from '../scripts/complete-lazy-migrations';
+import { refreshLazyShim } from '../scripts/lib/refresh-lazy-shim';
+import { verifyMigrationSignature, MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from '../workers/dispatcher/src/dynamic/migration-protocol';
+
+vi.mock('../scripts/lib/refresh-lazy-shim', () => ({ refreshLazyShim: vi.fn(async () => 'already_current') }));
+beforeEach(() => vi.clearAllMocks());
 
 const HEX = 'a'.repeat(64);
 const noName = scanBundleSource('env.DO.get(env.DO.newUniqueId())');
@@ -30,9 +48,19 @@ describe('resolveInstance', () => {
   it('uses hex only when the app never calls idFromName', () => {
     expect(resolveInstance(HEX, null, noName, new Map())).toEqual({ kind: 'hex', objectId: HEX });
   });
-  it('refuses hex for apps with idFromName (would split-brain)', () => {
+  it('uses coordinated pending-by-hex imports for unknown dynamic names', () => {
     const scan = scanBundleSource('ns.idFromName(id)');
-    expect(resolveInstance(HEX, null, scan, new Map()).kind).toBe('unresolved');
+    expect(resolveInstance(HEX, null, scan, new Map())).toEqual({
+      kind: 'hex_pending', objectId: HEX, reason: 'app uses dynamic idFromName; instance name unknown',
+    });
+  });
+  it('also imports instances not reached by known static names', () => {
+    expect(resolveInstance(HEX, null, scanBundleSource('ns.idFromName("static")'), new Map())).toEqual({
+      kind: 'hex_pending', objectId: HEX, reason: 'instance not reachable through its static names',
+    });
+    expect(resolveInstance(HEX, null, noName, new Map([[HEX, 'name:static']]))).toEqual({
+      kind: 'aliased', objectId: 'name:static',
+    });
   });
 });
 
@@ -80,5 +108,280 @@ describe('isExcludedApp', () => {
     expect(isExcludedApp('x--gmie6a', {})).toBe(true);
     expect(isExcludedApp('x--zzzzzz', { quota_tier: 'enterprise' })).toBe(true);
     expect(isExcludedApp('x--zzzzzz', { quota_tier: 'pro' })).toBe(false);
+  });
+});
+
+const script = 'test--acme';
+const shard = { dispatchScriptName: script, className: 'Counter', objectId: HEX, orgId: 'org-test' };
+function completedStatus(hexId = HEX): CompletionStatus {
+  return {
+    ok: true, hexRoutingVersion: 1, state: { status: 'migrated', legacyHexId: hexId }, checkpoint: null,
+    verification: {
+      startedAt: 1, completedAt: 2,
+      source: { tableCounts: { counter: 3 }, kvCount: 2, sqliteSequence: [{ name: 'counter', seq: 9 }], autoIncrementTables: ['counter'], alarmMs: 100 },
+      target: { tableCounts: { counter: 3 }, kvCount: 2, sqliteSequence: [{ name: 'counter', seq: 9 }], integrityOk: true, alarmMs: 101 },
+    },
+  };
+}
+function context(fetcher: typeof fetch, extras: Partial<Ctx> = {}): Ctx {
+  return { env: 'staging', apiToken: 'test-api-token', hmacSecret: 'test-signing-secret', fetcher, log: vi.fn(), ...extras };
+}
+function pending(hexId: string, resolution: InstanceResolution): PendingInstance {
+  return { className: 'Counter', namespaceId: 'ns-test', hexId, resolution, bytes: null, estimatedRowsWritten: null };
+}
+function appPlan(instances: PendingInstance[]): AppPlan {
+  return { script, orgId: shard.orgId, classes: ['Counter'], instances, scan: scanBundleSource('ns.idFromName(id)'), summary: summarizeInstances(instances) };
+}
+
+describe('completion verification', () => {
+  it('checks durable counts, integrity, sequences and restored alarm without inspecting later live state', () => {
+    expect(verifyCompletion(completedStatus(), false)).toBe('verified');
+    const bad = completedStatus();
+    bad.verification!.target.sqliteSequence[0]!.seq = 8;
+    expect(() => verifyCompletion(bad, false)).toThrow('sqlite_sequence');
+    bad.verification!.target.sqliteSequence[0]!.seq = 9;
+    bad.verification!.target.integrityOk = false;
+    expect(() => verifyCompletion(bad, false)).toThrow('verification receipt');
+    const badAlarm = completedStatus();
+    badAlarm.verification!.target.alarmMs = null;
+    expect(() => verifyCompletion(badAlarm, false)).toThrow('alarm');
+  });
+  it('preserves legacy terminal imports, accepts verified empty markers and rejects native or incomplete state', () => {
+    const legacy = completedStatus();
+    legacy.verification = null;
+    expect(verifyCompletion(legacy, true)).toBe('legacy_terminal');
+    expect(() => verifyCompletion(legacy, false)).toThrow('no verification receipt');
+    legacy.state!.status = 'empty';
+    expect(verifyCompletion(legacy, false)).toBe('verified');
+    legacy.state!.status = 'native';
+    expect(() => verifyCompletion(legacy, true)).toThrow('not durably complete');
+  });
+});
+
+describe('postImport', () => {
+  it('preflights hex capability, resumes bounded calls without force, and verifies terminal state', async () => {
+    const calls: Array<{ url: URL; init?: RequestInit }> = [];
+    let imports = 0;
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      calls.push({ url, init });
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+      return Response.json({ ok: true, status: ++imports === 1 ? 'in_progress' : 'migrated', hexId: HEX });
+    });
+    expect(await postImport(context(fetcher as typeof fetch), { ...shard, pendingByHex: true })).toEqual({
+      ok: true, status: 'migrated', hexId: HEX, verification: 'verified',
+    });
+    const posts = calls.filter((c) => c.init?.method === 'POST');
+    expect(posts.map((c) => JSON.parse(c.init!.body as string))).toEqual([
+      { ...shard, pendingByHex: true, resume: false, budgetMs: 20_000 },
+      { ...shard, pendingByHex: true, resume: true, budgetMs: 20_000 },
+    ]);
+    for (const call of calls) {
+      const headers = new Headers(call.init?.headers);
+      const target = call.url.pathname.endsWith('/status') ? `status:${script}:Counter:${HEX}` : '/__chiridion_migrate/import';
+      expect(await verifyMigrationSignature('test-signing-secret', target, headers.get(MIGRATION_SIG_HEADER), headers.get(MIGRATION_TS_HEADER))).toBe(true);
+      expect(call.init?.signal).toBeInstanceOf(AbortSignal);
+    }
+  });
+  it('fails before import on old dispatcher capability and never logs an upstream error body', async () => {
+    const old = vi.fn(async () => Response.json({ ...completedStatus(), hexRoutingVersion: undefined }));
+    expect(await postImport(context(old as typeof fetch), { ...shard, pendingByHex: true })).toMatchObject({ ok: false });
+    expect(old).toHaveBeenCalledTimes(1);
+    const failed = vi.fn(async () => Response.json({ ok: false, error: 'secret-marker' }, { status: 500 }));
+    const result = await postImport(context(failed as typeof fetch), shard);
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('does not import again when an already-migrated legacy shard lacks a receipt', async () => {
+    const legacy = completedStatus();
+    legacy.verification = null;
+    const fetcher = vi.fn(async (_input: unknown, init?: RequestInit) => Response.json(init?.method === 'POST'
+      ? { ok: true, status: 'already_migrated', hexId: HEX } : legacy));
+    expect(await postImport(context(fetcher as typeof fetch), shard)).toMatchObject({ ok: true, verification: 'legacy_terminal' });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+});
+
+describe('planning and execution', () => {
+  it('dry planning only reads and reports partial byte coverage and source-row costs explicitly', async () => {
+    const second = 'b'.repeat(64);
+    const calls: Array<{ url: URL; init?: RequestInit }> = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      calls.push({ url, init });
+      if (url.pathname.endsWith('/objects')) return Response.json({ result: [{ id: HEX, storageSizeBytes: 123 }, { id: second }] });
+      if (url.pathname.includes('/storage/kv/')) return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+      if (url.searchParams.get('op') === 'resolve-id') return Response.json({ ok: true, hexId: url.searchParams.get('objectId') });
+      if (url.searchParams.get('op') === 'verify-counts') return Response.json({ ok: true, tableCounts: { items: 10 }, kvCount: 2 });
+      throw new Error('Unexpected test request');
+    });
+    const plan = await planApp(context(fetcher as typeof fetch, { estimateRows: true }), script, {}, [{ id: 'ns-test', script, class: 'Counter' }]);
+    expect(plan.summary).toMatchObject({
+      instances: 2, hexImportable: 2, resolvable: 0, bytes: null, knownBytes: 123, instancesWithBytes: 1,
+      estimatedRowsWritten: 24, estimatedRowsWrittenCostUsd: 24 / 1_000_000,
+    });
+    expect(plan.readiness).toEqual({ dispatcher: true, shimResolveId: true });
+    expect(calls.every((call) => !call.init?.method || call.init.method === 'GET')).toBe(true);
+    expect(refreshLazyShim).not.toHaveBeenCalled();
+  });
+  it('keeps estimates unknown when source counts are not available', async () => {
+    const fetcher = vi.fn(async (input: string | URL | Request) => new URL(String(input)).pathname.endsWith('/objects')
+      ? Response.json({ result: [{ id: HEX }] }) : new Response(null, { status: 404 }));
+    const plan = await planApp(context(fetcher as typeof fetch, { estimateRows: true, hmacSecret: '' }), script, {}, [{ id: 'ns-test', script, class: 'Counter' }]);
+    expect(plan.summary).toMatchObject({ estimatedRowsWritten: null, estimatedRowsWrittenCostUsd: null, bytes: null });
+    expect(plan.instances[0]!.estimateError).toContain('MIGRATION_HMAC_SECRET');
+  });
+  it('flips mixed named, hex and hex-pending instances only after all imports and durable rechecks', async () => {
+    const b = 'b'.repeat(64);
+    const c = 'c'.repeat(64);
+    const plan = appPlan([
+      pending(HEX, { kind: 'aliased', objectId: 'name:static' }),
+      pending(b, { kind: 'hex', objectId: b }),
+      pending(c, { kind: 'hex_pending', objectId: c, reason: 'unknown' }),
+    ]);
+    const events: string[] = [];
+    const imports: Record<string, unknown>[] = [];
+    const identities = new Map([['name:static', HEX], [b, b], [c, c]]);
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith('/status')) {
+        events.push('status');
+        return Response.json(completedStatus(identities.get(url.searchParams.get('objectId')!) ?? HEX));
+      }
+      if (url.pathname.endsWith('/import')) {
+        const body = JSON.parse(init!.body as string);
+        imports.push(body);
+        events.push('import');
+        return Response.json({ ok: true, status: 'migrated', hexId: identities.get(body.objectId) });
+      }
+      if (url.pathname.endsWith('/hex-routing.json')) { events.push('marker'); return new Response(null, { status: 200 }); }
+      if (url.pathname.includes('/r2/')) return Response.json({ runtime_mode: 'dynamic_migrating' });
+      if (init?.method === 'PUT') { events.push('flip'); return new Response(null, { status: 200 }); }
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    });
+    await executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 3);
+    expect(plan.result).toEqual({ flipped: true, reason: 'all_instances_migrated' });
+    expect(imports).toHaveLength(3);
+    expect(imports.find((i) => i.objectId === c)).toMatchObject({ pendingByHex: true, resume: false });
+    expect(events.indexOf('marker')).toBeLessThan(events.indexOf('import'));
+    expect(events.lastIndexOf('status')).toBeLessThan(events.indexOf('flip'));
+    expect(refreshLazyShim).toHaveBeenCalledOnce();
+  });
+  it('does not refresh source, write a marker or flip against an old dispatcher', async () => {
+    const plan = appPlan([]);
+    const fetcher = vi.fn(async (input: string | URL | Request) => Response.json(String(input).includes('/storage/kv/')
+      ? { runtime_mode: 'dynamic_migrating' } : { ...completedStatus(), hexRoutingVersion: undefined }));
+    await expect(executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow('hex routing support');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(refreshLazyShim).not.toHaveBeenCalled();
+  });
+  it('rejects a stale name alias whose completed source is a different listed hex ID', async () => {
+    const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);
+    const writes: string[] = [];
+    const wrongHex = 'b'.repeat(64);
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (init?.method) writes.push(url.pathname);
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus(wrongHex));
+      if (url.pathname.endsWith('/import')) return Response.json({ ok: true, status: 'already_migrated', hexId: wrongHex });
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    });
+    await executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result?.flipped).toBe(false);
+    expect(plan.instances[0]!.outcome).toEqual({ ok: false, error: 'Migration result belongs to a different WfP hex ID' });
+    expect(writes.some((url) => url.includes('/storage/kv/'))).toBe(false);
+  });
+  it('rejects a changed source identity in the final status before writing the registry', async () => {
+    const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);
+    let imported = false;
+    let afterImportReads = 0;
+    const writes: string[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (init?.method) writes.push(url.pathname);
+      if (url.pathname.endsWith('/status')) {
+        if (imported) afterImportReads += 1;
+        return Response.json(completedStatus(afterImportReads > 1 ? 'b'.repeat(64) : HEX));
+      }
+      if (url.pathname.endsWith('/import')) {
+        imported = true;
+        return Response.json({ ok: true, status: 'migrated', hexId: HEX });
+      }
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    });
+    await expect(executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow('different WfP hex ID');
+    expect(writes.some((url) => url.includes('/storage/kv/'))).toBe(false);
+  });
+  it.each([{ runtime_mode: 'wfp' }, { runtime_mode: 'dynamic_migrating', quota_tier: 'enterprise' }])(
+    'reports no flip when the final registry changes to %j', async (changed) => {
+      const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);
+      let registryReads = 0;
+      const writes: string[] = [];
+      const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (init?.method) writes.push(url.pathname);
+        if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+        if (url.pathname.endsWith('/import')) return Response.json({ ok: true, status: 'migrated', hexId: HEX });
+        if (url.pathname.includes('/storage/kv/') && !init?.method) {
+          return Response.json(++registryReads === 1 ? { runtime_mode: 'dynamic_migrating' } : changed);
+        }
+        return Response.json({ runtime_mode: 'dynamic_migrating' });
+      });
+      await executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1);
+      expect(plan.result).toEqual({ flipped: false, reason: 'registry_changed_or_excluded' });
+      expect(writes.some((url) => url.includes('/storage/kv/'))).toBe(false);
+    },
+  );
+  it('skips newly excluded enterprise apps before refreshing or publishing routing state', async () => {
+    const plan = appPlan([]);
+    const fetcher = vi.fn(async () => Response.json({ runtime_mode: 'dynamic_migrating', quota_tier: 'enterprise' }));
+    await executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result).toEqual({ flipped: false, reason: 'registry_changed_or_excluded' });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(refreshLazyShim).not.toHaveBeenCalled();
+  });
+  it('runs the complete dry-run CLI with only GET requests and local report writes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-complete-cli-'));
+    const oldArgv = process.argv;
+    const oldExitCode = process.exitCode;
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const methods: string[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      methods.push(init?.method ?? 'GET');
+      if (url.pathname.endsWith('/keys')) return Response.json({ result: [{ name: `script:${script}` }] });
+      if (url.pathname.includes('/values/script')) return Response.json({ runtime_mode: 'dynamic_migrating', org_id: 'org-test' });
+      if (url.pathname.includes('/storage/kv/')) return new Response(null, { status: 404 });
+      if (url.pathname.endsWith('/namespaces')) return Response.json({ result: [
+        { id: 'ns-test', class: 'Counter', script, dispatch_namespace: 'chiridion-platform' },
+      ], result_info: { per_page: 100, total_count: 1 } });
+      if (url.pathname.endsWith('/objects')) return Response.json({ result: [{ id: HEX }] });
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+      if (url.searchParams.get('op') === 'resolve-id') return Response.json({ ok: true, hexId: HEX });
+      if (url.searchParams.get('op') === 'verify-counts') return Response.json({ ok: true, tableCounts: { items: 8 }, kvCount: 2 });
+      throw new Error('Unexpected dry-run test request');
+    });
+    try {
+      vi.stubEnv('CF_API_TOKEN', 'test-token');
+      vi.stubEnv('CLOUDFLARE_API_TOKEN', '');
+      vi.stubEnv('MIGRATION_HMAC_SECRET', 'test-secret');
+      vi.stubGlobal('fetch', fetcher);
+      process.argv = ['bun', 'scripts/complete-lazy-migrations.ts', '--env', 'prod', '--all', '--dry-run',
+        '--out', path.join(dir, 'plan.json'), '--log-file', path.join(dir, 'plan.jsonl')];
+      await main();
+      expect(methods.every((method) => method === 'GET')).toBe(true);
+      expect(refreshLazyShim).not.toHaveBeenCalled();
+      const output = JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8'));
+      expect(output).toHaveLength(1);
+      expect(output[0].summary).toMatchObject({ instances: 1, hexImportable: 1, estimatedRowsWritten: 10 });
+    } finally {
+      process.argv = oldArgv;
+      process.exitCode = oldExitCode;
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      consoleLog.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -25,7 +25,7 @@ import {
 } from '../../../main/src/dynamic-worker-registry';
 import {
   brokeredFailureToError, disposeRpcResource, forwardRpcResult, forwardRpcStream,
-  isBrokeredFailure, materializeRpcResult, toBrokeredFailure, unwrapRpcOutcome,
+  isBrokeredFailure, materializeRpcResult, rpcErrorMetadata, toBrokeredFailure, unwrapRpcOutcome,
   type BrokeredFailure, type BrokerInvokeOptions,
 } from '../../../main/src/rpc-result';
 import { getWorkerAccessInfo, isUsageGuardBlocked, type WorkerAccessInfo } from '../access-control';
@@ -64,7 +64,9 @@ import {
   type AppQuotaVerdict,
 } from './quota-policy';
 import type { AppQuotaDO } from './app-quota-do';
-import { claimHexRoute, getHexRoute, markHexRouteServed, type HexRoute } from './hex-routing';
+import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, markHexRouteServed, type HexRoute } from './hex-routing';
+import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legacy-conflict';
+import { wrapperDiagnosticRevision } from './wrapper-generator';
 import {
   createRouterDiagnostic, diagnosticId, diagnosticObjectKind, diagnosticResultKind,
   type RouterDiagnostic, type RouterDiagnosticContext,
@@ -93,6 +95,8 @@ export const META_QUOTA_KEY = '__chiridion_meta:quota';
 const META_MIGRATION_KEY = '__chiridion_meta:migration';
 const META_LEGACY_ROUTE_KEY = '__chiridion_meta:legacy_route';
 const META_TENANT_SERVED_KEY = '__chiridion_meta:tenant_served';
+const META_TENANT_ACTIVITY_KEY = '__chiridion_meta:tenant_activity';
+const META_CONFLICT_HOLD_KEY = '__chiridion_meta:conflict_hold';
 const HEX_ID_RE = /^[0-9a-f]{64}$/i;
 
 interface LegacyRoute { objectId: string; hexId: string }
@@ -369,6 +373,135 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private migrationInFlight: Promise<MigrationRunResult> | null = null;
   private migrationNeedsResume: boolean | undefined;
   private routeInFlight?: Promise<LegacyRoute>;
+  private conflictResolving = false;
+  private conflictEpoch = 0;
+
+  /** Metadata reads do not initialize identities or load tenant code. */
+  async readLegacyConflictMetadata(identity: SupervisorIdentity): Promise<LegacyConflictCandidate & { legacyHexId?: string; alarmAt: number | null }> {
+    const stored = this.identityCache ?? this.ctx.storage.kv.get<SupervisorIdentity>(META_IDENTITY_KEY);
+    if (stored && (stored.dispatchScriptName !== identity.dispatchScriptName || stored.className !== identity.className || stored.objectId !== identity.objectId)) {
+      throw new Error('Conflict metadata identity mismatch');
+    }
+    const state = this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY);
+    const checkpoint = this.ctx.storage.kv.get<MigrationCheckpoint>(MIGRATION_CHECKPOINT_KEY);
+    const quota = this.quotaCache ?? this.ctx.storage.kv.get<PersistedShardQuotaState>(META_QUOTA_KEY);
+    const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY);
+    return {
+      objectId: identity.objectId, migrationStatus: state?.status, hasCheckpoint: Boolean(checkpoint),
+      legacyHexId: state?.legacyHexId ?? checkpoint?.freeze.hexId,
+      tenantServed: this.ctx.storage.kv.get(META_TENANT_SERVED_KEY) === true,
+      lastTenantServedAt: activity?.lastTenantServedAt, lastTenantWriteAt: activity?.lastTenantWriteAt,
+      quotaRowsWritten: quota?.rowsWritten, quotaLastUpdatedAt: quota?.lastUpdatedAt,
+      alarmAt: await this.ctx.storage.getAlarm(),
+    };
+  }
+
+  private assertNoConflictHold(): void {
+    const hold = this.ctx.storage.kv.get<{ expiresAt: number }>(META_CONFLICT_HOLD_KEY);
+    if (hold && hold.expiresAt > Date.now()) throw migrationPendingError();
+  }
+
+  async prepareLegacyConflict(identity: SupervisorIdentity, token: string, expiresAt: number, expectedHexId: string) {
+    const metadata = await this.readLegacyConflictMetadata(identity);
+    if (metadata.legacyHexId && metadata.legacyHexId.toLowerCase() !== expectedHexId.toLowerCase()) throw new Error('Conflict candidate belongs to another WfP hex id');
+    this.assertNoConflictHold();
+    // Let an existing bounded import chunk finish before electing an owner. A
+    // suspended importer must never resume writing after its destination loses.
+    if (this.migrationInFlight) throw migrationPendingError();
+    if (expiresAt <= Date.now() || expiresAt > Date.now() + LAZY_MIGRATION_REQUEST_BUDGET_MS) throw new Error('Invalid conflict hold deadline');
+    this.ctx.storage.kv.put(META_CONFLICT_HOLD_KEY, { token, expiresAt });
+    this.conflictEpoch += 1;
+    // Stop live streams/capabilities and importer work without deleting SQLite.
+    // New facet mounts remain fenced until the route has committed or the lease expires.
+    this.abortMainFacet('Quiescing retained facet for legacy conflict resolution');
+    return this.readLegacyConflictMetadata(identity);
+  }
+
+  releaseLegacyConflict(token: string, route?: LegacyRoute): void {
+    const hold = this.ctx.storage.kv.get<{ token: string }>(META_CONFLICT_HOLD_KEY);
+    if (hold?.token !== token) return;
+    if (route) this.ctx.storage.kv.put(META_LEGACY_ROUTE_KEY, route);
+    this.ctx.storage.kv.delete(META_CONFLICT_HOLD_KEY);
+  }
+
+  readLegacyRoute(): HexRoute | undefined { return getHexRoute(this.ctx.storage.kv); }
+
+  private conflictCandidates(identity: SupervisorIdentity, name: string, route: HexRoute): string[] {
+    const canonical = canonicalLegacyName(name);
+    if (route.claimedName && canonicalLegacyName(route.claimedName) !== canonical) throw new Error('WfP hex id has already been adopted by another name');
+    return [...new Set([identity.objectId, route.objectId, name, canonical, canonical.slice(5)])].sort();
+  }
+
+  private async collectLegacyConflict(identity: SupervisorIdentity, name: string, hold?: { token: string; expiresAt: number }) {
+    if (!HEX_ID_RE.test(identity.objectId)) throw new Error('Conflict inspection requires a WfP hex identity');
+    const route = getHexRoute(this.ctx.storage.kv);
+    if (!route) throw new Error('No durable legacy route to inspect');
+    const reads = await Promise.allSettled(this.conflictCandidates(identity, name, route).map(async (objectId) => {
+      const target = this.routedIdentity(identity, objectId);
+      const metadata = await (objectId === identity.objectId
+        ? hold ? this.prepareLegacyConflict(target, hold.token, hold.expiresAt, identity.objectId) : this.readLegacyConflictMetadata(target)
+        : await this.awaitLegacyControl(hold
+          ? this.peer(identity, objectId).prepareLegacyConflict(target, hold.token, hold.expiresAt, identity.objectId)
+          : this.peer(identity, objectId).readLegacyConflictMetadata(target)));
+      if (metadata.legacyHexId && metadata.legacyHexId.toLowerCase() !== identity.objectId.toLowerCase()) throw new Error('Conflict candidate belongs to another WfP hex id');
+      return metadata;
+    }));
+    const failed = reads.find((read) => read.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
+    const candidates = reads.map((read) => (read as PromiseFulfilledResult<LegacyConflictCandidate & { legacyHexId?: string; alarmAt: number | null }>).value);
+    const routeSnapshot = { objectId: route.objectId, claimedName: route.claimedName, served: route.served, revision: route.revision ?? 0 };
+    return { route, candidates, revision: diagnosticId(JSON.stringify({ route: routeSnapshot, candidates })) };
+  }
+
+  async inspectLegacyConflict(identity: SupervisorIdentity, name: string) {
+    const snapshot = await this.collectLegacyConflict(identity, name);
+    return { ...snapshot, recommendation: selectLegacyConflictOwner({ currentOwnerId: snapshot.route.objectId, candidates: snapshot.candidates }) };
+  }
+
+  async resolveLegacyConflict(identity: SupervisorIdentity, name: string, expectedRevision: string, winner?: string) {
+    if (!expectedRevision) throw new Error('Conflict resolution requires an inspected revision');
+    return this.resolveLegacyConflictInternal(identity, name, expectedRevision, winner);
+  }
+
+  private async resolveLegacyConflictInternal(identity: SupervisorIdentity, name: string, expectedRevision?: string, winner?: string) {
+    if (this.conflictResolving) throw migrationPendingError();
+    const initial = getHexRoute(this.ctx.storage.kv);
+    if (!initial) throw new Error('No durable legacy route to resolve');
+    const ids = this.conflictCandidates(identity, name, initial);
+    const token = crypto.randomUUID();
+    const expiresAt = Date.now() + LAZY_MIGRATION_REQUEST_BUDGET_MS;
+    this.conflictResolving = true;
+    let committed: LegacyRoute | undefined;
+    try {
+      const snapshot = await this.collectLegacyConflict(identity, name, { token, expiresAt });
+      if (expectedRevision && snapshot.revision !== expectedRevision) throw new Error('Conflict metadata changed; inspect again before applying');
+      if (Date.now() >= expiresAt || JSON.stringify(getHexRoute(this.ctx.storage.kv)) !== JSON.stringify(snapshot.route)) throw new Error('Conflict resolution changed or expired; retry inspection');
+      const selection = selectLegacyConflictOwner({ currentOwnerId: snapshot.route.objectId, candidates: snapshot.candidates, requestedOwnerId: winner });
+      const selected = snapshot.candidates.find((candidate) => candidate.objectId === selection.winnerId)!;
+      if (!selected.migrationStatus && !selected.hasCheckpoint && !selected.tenantServed) throw new Error('Selected conflict owner has no recorded state');
+      const next: HexRoute = {
+        ...snapshot.route, objectId: selection.winnerId, claimedName: canonicalLegacyName(name),
+        served: selected.tenantServed === true,
+        revision: (snapshot.route.revision ?? 0) + 1,
+        conflict: { ...selection, candidates: snapshot.candidates, resolvedAt: Date.now() },
+      };
+      // One atomic record changes routing and retains the losing identities/evidence.
+      // No tenant tables, KV values, sequences, or alarms are copied or removed.
+      this.ctx.storage.kv.put(HEX_ROUTE_KEY, next);
+      committed = { objectId: next.objectId, hexId: identity.objectId };
+      return { route: next, candidates: snapshot.candidates, recommendation: selection, revision: snapshot.revision, applied: true };
+    } finally {
+      try {
+        const released = await Promise.allSettled(ids.map(async (objectId) => {
+          if (objectId === identity.objectId) this.releaseLegacyConflict(token);
+          else await this.awaitLegacyControl(this.peer(identity, objectId).releaseLegacyConflict(token, committed));
+        }));
+        if (released.some((result) => result.status === 'rejected')) {
+          createRouterDiagnostic(identity, 'supervisor.conflict')?.phase('release.failed');
+        }
+      } finally { this.conflictResolving = false; }
+    }
+  }
 
   private peer(identity: SupervisorIdentity, objectId: string): DurableObjectStub<TenantObjectSupervisorDO> {
     const ns = this.env.TENANT_DO_SUPERVISOR;
@@ -388,11 +521,24 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       if (!HEX_ID_RE.test(identity.objectId)) throw new Error('Expected a WfP hex identity');
       await this.ensureIdentity(identity);
       this.preserveExistingHexOwner(identity.objectId);
-      const route = claimHexRoute(this.ctx.storage.kv, { hexId: identity.objectId, name, existingNamedState });
+      const elected = getHexRoute(this.ctx.storage.kv);
+      if (elected?.conflict && elected.claimedName === canonicalLegacyName(name)) {
+        diag?.phase('claim.elected', { destinationHash: diagnosticId(elected.objectId), reason: elected.conflict.reason });
+        return elected;
+      }
+      let route: HexRoute;
+      try {
+        route = claimHexRoute(this.ctx.storage.kv, { hexId: identity.objectId, name, existingNamedState });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        if (!existingNamedState || !['Cannot replace an active hex destination with existing named state', 'Cannot replace an existing named destination with different named state'].includes(message)) throw error;
+        diag?.error('claim.conflict', error);
+        route = (await this.resolveLegacyConflictInternal(identity, name)).route;
+      }
       diag?.phase('claim.return', { destinationHash: diagnosticId(route.objectId), destinationKind: diagnosticObjectKind(route.objectId), served: route.served });
       return route;
     } catch (error) {
-      diag?.error('claim.error', error);
+      diag?.phase('claim.error', rpcErrorMetadata(error));
       if (errorsAsValues) return toBrokeredFailure(error);
       throw error;
     }
@@ -412,6 +558,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const diag = this.identityCache ? createRouterDiagnostic(this.identityCache, 'supervisor.markLegacyRouteServed', diagnostic) : undefined;
     diag?.phase('admission.mark.enter', { destinationHash: diagnosticId(objectId), destinationKind: diagnosticObjectKind(objectId) });
     try {
+      if (this.conflictResolving) throw migrationPendingError();
       markHexRouteServed(this.ctx.storage.kv, objectId);
       diag?.phase('admission.mark.return');
     } catch (error) {
@@ -446,6 +593,18 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return this.ctx.storage.kv.get<LegacyRoute>(META_LEGACY_ROUTE_KEY)?.objectId;
   }
 
+  /** Read the coordinator even when best-effort post-election cache refresh failed. */
+  private async currentLegacyDestination(identity?: SupervisorIdentity): Promise<string | undefined> {
+    const stored = this.storedLegacyDestination(identity);
+    if (!identity || HEX_ID_RE.test(identity.objectId)) return stored;
+    const route = this.ctx.storage.kv.get<LegacyRoute>(META_LEGACY_ROUTE_KEY);
+    if (!route) return stored;
+    const current = await this.awaitLegacyControl(this.peer(identity, route.hexId).readLegacyRoute());
+    if (!current) throw new Error('Missing durable legacy route');
+    if (current.objectId !== route.objectId && !current.conflict) throw new Error('Legacy routing cycle detected');
+    return current.objectId;
+  }
+
   /** One durable owner per source hex. A name adopts by forwarding, never by moving SQLite rows. */
   private resolveLegacyRoute(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<LegacyRoute> {
     diag?.phase('routing.resolve.enter', { joined: Boolean(this.routeInFlight) });
@@ -478,8 +637,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     const stored = this.ctx.storage.kv.get<LegacyRoute>(META_LEGACY_ROUTE_KEY);
     if (stored) {
-      diag?.phase('routing.name.stored', { destinationHash: diagnosticId(stored.objectId), destinationKind: diagnosticObjectKind(stored.objectId) });
-      return stored;
+      // A conflict election can change ownership after this alias was cached.
+      const current = await this.awaitLegacyControl(this.peer(identity, stored.hexId).readLegacyRoute(), diag, 'routing.current');
+      if (!current) throw new Error('Missing durable legacy route');
+      if (current.objectId !== stored.objectId && !current.conflict) throw new Error('Legacy routing cycle detected');
+      const refreshed = { objectId: current.objectId, hexId: stored.hexId };
+      this.ctx.storage.kv.put(META_LEGACY_ROUTE_KEY, refreshed);
+      diag?.phase('routing.name.stored', { destinationHash: diagnosticId(refreshed.objectId), destinationKind: diagnosticObjectKind(refreshed.objectId) });
+      return refreshed;
     }
     const state = this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY);
     const checkpoint = this.ctx.storage.kv.get<MigrationCheckpoint>(MIGRATION_CHECKPOINT_KEY);
@@ -537,19 +702,23 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   private async admitTenantWork(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<void> {
+    this.assertNoConflictHold();
     diag?.phase('admission.before');
     // Fence imports locally before the coordinator RPC can yield. A failed
     // admission can be retried, but must never open a window for an overwrite.
     if (!this.ctx.storage.kv.get(META_MIGRATION_KEY)) {
       this.ctx.storage.kv.put<SupervisorMigrationState>(META_MIGRATION_KEY, { status: 'native' });
     }
-    this.ctx.storage.kv.put(META_TENANT_SERVED_KEY, true);
     const route = this.ctx.storage.kv.get<LegacyRoute>(META_LEGACY_ROUTE_KEY);
     if (HEX_ID_RE.test(identity.objectId) && getHexRoute(this.ctx.storage.kv)) {
       markHexRouteServed(this.ctx.storage.kv, identity.objectId);
     } else if (route) {
       await this.awaitLegacyControl<void>(this.peer(identity, route.hexId).markLegacyRouteServed(identity.objectId, true, diag?.context), diag, 'admission.mark');
     }
+    this.assertNoConflictHold();
+    this.ctx.storage.kv.put(META_TENANT_SERVED_KEY, true);
+    const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
+    this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, { ...activity, lastTenantServedAt: Date.now() });
     diag?.phase('admission.after');
   }
 
@@ -857,6 +1026,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     quotaState: PersistedShardQuotaState,
     run: (facet: MeteredFacetStub) => Promise<T>,
   ): Promise<T> {
+    this.assertNoConflictHold();
     const loader = this.env.USER_APP_LOADER;
     if (!loader) {
       throw new Error('USER_APP_LOADER binding is not configured on dispatcher');
@@ -867,7 +1037,23 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 
-    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaTier}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}`;
+    this.assertNoConflictHold();
+    const localRoute = HEX_ID_RE.test(identity.objectId)
+      ? getHexRoute(this.ctx.storage.kv)
+      : this.ctx.storage.kv.get<LegacyRoute>(META_LEGACY_ROUTE_KEY);
+    if (localRoute) {
+      const current = HEX_ID_RE.test(identity.objectId) ? localRoute :
+        await this.awaitLegacyControl(this.peer(identity, (localRoute as LegacyRoute).hexId).readLegacyRoute());
+      if (!current || current.objectId !== identity.objectId) throw migrationPendingError();
+    }
+    this.assertNoConflictHold();
+
+    const wrapperRevision = wrapperDiagnosticRevision(identity.dispatchScriptName);
+    if (wrapperRevision && this.ctx.storage.kv.get('__chiridion_meta:wrapper_revision') !== wrapperRevision) {
+      this.abortMainFacet('Refreshing incident diagnostic wrapper');
+      this.ctx.storage.kv.put('__chiridion_meta:wrapper_revision', wrapperRevision);
+    }
+    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaTier}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}${wrapperRevision}`;
     if (this.activeFacetConfig && this.activeFacetConfig.key !== nextFacetBundleKey) {
       this.abortMainFacet('Bundle or env version updated');
     }
@@ -940,6 +1126,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const state = await this.loadQuotaState();
       state.rowsRead += metrics.rowsRead;
       state.rowsWritten += metrics.rowsWritten;
+      if (metrics.rowsWritten > 0) {
+        const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
+        this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, { ...activity, lastTenantWriteAt: Date.now() });
+      }
       this.noteAppQuotaUsage(identity, orgId, quotaTier, metrics.rowsRead, metrics.rowsWritten);
       if (metrics.trips > 0) {
         state.trips += metrics.trips;
@@ -1267,6 +1457,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   async alarm(): Promise<void> {
+    this.assertNoConflictHold();
     // Explicit cohort-B imports must keep tenant alarms alive until the operator finishes cutover.
     // This must precede identity/bundle resolution: a pre-cutover shard has no published bundle yet.
     const hold = this.ctx.storage.kv.get<MigrationAlarmHold>(MIGRATION_ALARM_HOLD_KEY);
@@ -1281,7 +1472,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!identity) return;
     // A superseded background copy/forwarding name never owns a tenant alarm.
     // The chosen physical destination keeps its original alarm untouched.
-    const destination = this.storedLegacyDestination(identity);
+    const destination = await this.currentLegacyDestination(identity);
     if (destination && destination !== identity.objectId) return;
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
@@ -1369,10 +1560,15 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     options?: DurableObjectSetAlarmOptions,
     quotaTierInput?: AppQuotaTier,
   ): Promise<void> {
+    this.assertNoConflictHold();
+    const epoch = this.conflictEpoch;
     const now = Date.now();
     const quotaTier = resolveQuotaTier(quotaTierInput);
     const limits = quotaLimitsForTier(quotaTier);
     const quotaState = await this.loadQuotaState();
+    const destination = await this.currentLegacyDestination(this.identityCache ?? undefined);
+    this.assertNoConflictHold();
+    if (epoch !== this.conflictEpoch || (destination && destination !== this.identityCache?.objectId)) throw migrationPendingError();
 
     let targetTime = Number.isFinite(scheduledTimeMs) ? scheduledTimeMs : now;
     if (limits) {
@@ -1408,6 +1604,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   async deleteFacetAlarm(options?: DurableObjectSetAlarmOptions): Promise<void> {
+    this.assertNoConflictHold();
+    const epoch = this.conflictEpoch;
+    const destination = await this.currentLegacyDestination(this.identityCache ?? undefined);
+    this.assertNoConflictHold();
+    if (epoch !== this.conflictEpoch || (destination && destination !== this.identityCache?.objectId)) throw migrationPendingError();
     await this.ctx.storage.deleteAlarm(options);
   }
 
@@ -1483,7 +1684,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     alarmMs: number | null;
   }> {
     const identity = this.ctx.storage.kv.get<SupervisorIdentity>(META_IDENTITY_KEY);
-    const destination = this.storedLegacyDestination(identity);
+    const destination = await this.currentLegacyDestination(identity);
     if (identity && destination && destination !== identity.objectId) {
       if (forwarded) throw new Error('Legacy routing cycle detected');
       return this.awaitLegacyControl(this.peer(identity, destination).getMigrationStatus(true));
@@ -1676,6 +1877,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier; holdAlarmUntilCutover?: boolean },
     diag?: RouterDiagnostic,
   ): Promise<MigrationRunResult> {
+    this.assertNoConflictHold();
     const callStartedAt = Date.now();
     const budgetMs =
       typeof options?.budgetMs === 'number' && options.budgetMs >= 5_000
@@ -1816,6 +2018,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         },
         globalOutbound: null,
       }));
+      this.assertNoConflictHold();
       const importerFacet = this.ctx.facets.get('main', () => ({
         class: importerWorker.getDurableObjectClass('ChiridionMigrationImporterDO'),
       })) as unknown as { fetch(req: Request): Promise<Response> };
@@ -1877,6 +2080,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       globalOutbound: null,
     }));
 
+    this.assertNoConflictHold();
     const importerFacet = this.ctx.facets.get('main', () => ({
       class: importerWorker.getDurableObjectClass('ChiridionMigrationImporterDO'),
     })) as unknown as { fetch(req: Request): Promise<Response> };

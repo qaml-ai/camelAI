@@ -106,7 +106,9 @@ export default {
         await stub.seed(body.key, body.value);
         return Response.json({ ok: true });
       }
-      call = q.get('surface') === 'import' ? stub.migrateFromWfpShim(identity, { pendingByHex: true })
+      call = q.get('surface') === 'route' ? stub.readLegacyRoute()
+        : q.get('surface') === 'metadata' ? stub.readLegacyConflictMetadata(identity)
+        : q.get('surface') === 'import' ? stub.migrateFromWfpShim(identity, { pendingByHex: true })
         : q.get('surface') === 'direct'
         ? stub.rpcCall(identity, method, args)
         : env.ROUTER.rpcObject(env.APP, env.CLASS, id, method, args);
@@ -214,6 +216,35 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string, test
 afterEach(async () => { await Promise.all(instances.splice(0).map((mf) => mf.dispose())); });
 
 describe('real RPC migration routing lifetime', () => {
+  it('elects a retained alias through a reentrant RPC claim without hanging the waiting name', async () => {
+    const bareName = 'global-reset-20261123';
+    const namedId = 'name:' + bareName;
+    const f = await fixture(true, true, bareName, 'telegram-loop-bot--hypcaq');
+    for (const [id, lastTenantWriteAt] of [[hex, 10], [namedId, 20], [bareName, 30]] as const) {
+      expect((await f.seed(id, '__chiridion_meta:migration', { status: 'migrated', legacyHexId: hex })).status).toBe(200);
+      expect((await f.seed(id, '__chiridion_meta:tenant_served', true)).status).toBe(200);
+      expect((await f.seed(id, '__chiridion_meta:tenant_activity', { lastTenantWriteAt })).status).toBe(200);
+    }
+
+    // The named supervisor is waiting on hex.claimLegacyName while the hex
+    // coordinator calls back into that same supervisor to read/fence metadata.
+    expect(await f.request('router', namedId)).toMatchObject({ status: 200, ok: true, value: { value: 'read-ok' } });
+    expect(await f.request('route', hex)).toMatchObject({
+      status: 200, ok: true, value: {
+        objectId: bareName,
+        conflict: { winnerId: bareName, reason: 'latest_observed_write', retainedIds: expect.arrayContaining([hex, namedId]) },
+      },
+    });
+    for (const [id, lastTenantWriteAt] of [[hex, 10], [namedId, 20], [bareName, 30]] as const) {
+      expect(await f.request('metadata', id)).toMatchObject({
+        status: 200, ok: true, value: { objectId: id, migrationStatus: 'migrated', lastTenantWriteAt },
+      });
+      expect(await f.request('router', id)).toMatchObject({ status: 200, ok: true, value: { value: 'read-ok' } });
+    }
+    expect(f.runtimeOutput.join('')).not.toMatch(/code had hung/i);
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
   it('restores 503 Retry-After when an unrefreshed shim prevents the RPC migration gate', async () => {
     const f = await fixture(false, true, undefined, 'spinback--j7ao5f');
     expect(await f.request('http', 'name:waiting-for-migration')).toMatchObject({

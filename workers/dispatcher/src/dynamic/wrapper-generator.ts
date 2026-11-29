@@ -15,6 +15,12 @@ import {
   extractCodemodeLoaderBindingNames,
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
+import { createHash } from 'node:crypto';
+
+/** Force regeneration of the temporary instrumented wrappers on dispatcher deploy. */
+export function wrapperDiagnosticRevision(app: string): string {
+  return app === 'telegram-loop-bot--hypcaq' || app === 'spinback--j7ao5f' ? ':router-boundary-v2' : '';
+}
 
 function quotedModuleSpecifier(moduleName: string): string {
   return JSON.stringify(moduleName.startsWith('.') ? moduleName : `./${moduleName}`);
@@ -67,6 +73,10 @@ export function generateDynamicWorkerWrapperSource(
     assertValidClassIdentifier(className);
   }
   const codemodeBindingNames = extractCodemodeLoaderBindingNames(record.bindings);
+  const diagnosticConfig = wrapperDiagnosticRevision(record.dispatchScriptName) ? {
+    appHash: createHash('sha256').update(record.dispatchScriptName).digest('hex').slice(0, 24),
+    classHashes: Object.fromEntries(classNames.map((name) => [name, createHash('sha256').update(name).digest('hex').slice(0, 24)])),
+  } : null;
 
   const durableObjectExports = classNames
     .map(
@@ -82,6 +92,41 @@ import { DurableObject } from "cloudflare:workers";
 
 const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
+const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
+
+// No tenant object ids, method names, arguments, values, or error text leave here.
+function appDiagnostic(component, className) {
+  if (!ROUTER_DIAGNOSTIC) return undefined;
+  try {
+    const startedAt = Date.now();
+    const context = { traceId: crypto.randomUUID(), startedAt };
+    const spanId = crypto.randomUUID();
+    return {
+      context,
+      phase(phase, fields = {}) {
+        try {
+          console.log("tenant_router_diagnostic", {
+            ...fields, event: "tenant_router_diagnostic", version: 1, component, phase,
+            traceId: context.traceId, spanId, appHash: ROUTER_DIAGNOSTIC.appHash,
+            classHash: ROUTER_DIAGNOSTIC.classHashes[className],
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            traceElapsedMs: Math.max(0, Date.now() - context.startedAt),
+          });
+        } catch {}
+      },
+      error(phase, error) {
+        let errorName = "Error", errorCode = "RPC_FAILURE";
+        try {
+          const name = Object.getOwnPropertyDescriptor(error, "name")?.value;
+          if (["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "AbortError", "TimeoutError", "DataCloneError"].includes(name)) errorName = name;
+          const code = Object.getOwnPropertyDescriptor(error, "code")?.value;
+          if (["DYNAMIC_MIGRATION_PENDING", "CHIRIDION_QUOTA_EXCEEDED"].includes(code)) errorCode = code;
+        } catch {}
+        this.phase(phase, { errorName, errorCode });
+      },
+    };
+  } catch { return undefined; }
+}
 
 class QuotaExceededError extends Error {
   constructor(reason, limit, observed) {
@@ -125,13 +170,30 @@ class DynamicDurableObjectStub {
     );
   }
   __rpc(method, args) {
-    return this.__router.rpcObject(
+    const diagnostic = appDiagnostic("app.doRpc", this.__className);
+    if (!diagnostic) return this.__router.rpcObject(
       this.__appId,
       this.__className,
       this.id.toString(),
       method,
       args,
     );
+    // Return the observed chain itself: no detached/un-awaited observer promise.
+    return (async () => {
+      diagnostic.phase("call.before");
+      try {
+        const call = this.__router.rpcObject(this.__appId, this.__className, this.id.toString(), method, args, diagnostic.context);
+        diagnostic.phase("call.created");
+        const result = await call;
+        diagnostic.phase("call.fulfilled", { valueType: typeof result });
+        diagnostic.phase("return");
+        return result;
+      } catch (error) {
+        diagnostic.error("call.rejected", error);
+        diagnostic.phase("throw");
+        throw error;
+      }
+    })();
   }
 }
 
@@ -558,13 +620,27 @@ class ChiridionMeteredDurableObject extends DurableObject {
   }
 
   async __chiridionCallMethod(method, args) {
+    const diagnostic = appDiagnostic("app.facetRpc", this.constructor.__chiridionClassName);
     this.__beginEvent();
-    const instance = await this.__getUserInstance();
-    const fn = instance?.[method];
-    if (typeof fn !== "function") {
-      throw new Error("Durable Object method not found: " + method);
+    diagnostic?.phase("loader.before");
+    try {
+      const instance = await this.__getUserInstance();
+      diagnostic?.phase("loader.after");
+      const fn = instance?.[method];
+      if (typeof fn !== "function") {
+        throw new Error("Durable Object method not found: " + method);
+      }
+      if (!diagnostic) return fn.apply(instance, args);
+      diagnostic.phase("handler.before");
+      const result = await fn.apply(instance, args);
+      diagnostic.phase("handler.after", { valueType: typeof result });
+      diagnostic.phase("return");
+      return result;
+    } catch (error) {
+      diagnostic?.error("error", error);
+      diagnostic?.phase("throw");
+      throw error;
     }
-    return fn.apply(instance, args);
   }
 }
 
@@ -572,13 +648,27 @@ ${durableObjectExports}
 
 export default {
   async fetch(request, env, ctx) {
+    const diagnostic = appDiagnostic("app.fetch");
     const tenantEnv = buildTenantEnv(env);
-    const mod = await getUserModule();
-    const handler = mod.default;
-    if (!handler || typeof handler.fetch !== "function") {
-      return new Response("User worker default fetch handler not found", { status: 500 });
+    diagnostic?.phase("loader.before");
+    try {
+      const mod = await getUserModule();
+      diagnostic?.phase("loader.after");
+      const handler = mod.default;
+      if (!handler || typeof handler.fetch !== "function") {
+        return new Response("User worker default fetch handler not found", { status: 500 });
+      }
+      if (!diagnostic) return handler.fetch(request, tenantEnv, ctx);
+      diagnostic.phase("handler.before");
+      const response = await handler.fetch(request, tenantEnv, ctx);
+      diagnostic.phase("handler.after");
+      diagnostic.phase("return");
+      return response;
+    } catch (error) {
+      diagnostic?.error("error", error);
+      diagnostic?.phase("throw");
+      throw error;
     }
-    return handler.fetch(request, tenantEnv, ctx);
   },
 };
 `;

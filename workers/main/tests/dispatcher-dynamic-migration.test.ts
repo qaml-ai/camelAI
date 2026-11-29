@@ -183,6 +183,8 @@ function setup(
   const createSupervisor = (): TenantObjectSupervisorDO => Object.create(TenantObjectSupervisorDO.prototype, {
     ctx: { value: ctx },
     env: { value: env },
+    // Object.create bypasses class field initializers in this synthetic fixture.
+    conflictEpoch: { value: 0, writable: true },
   });
   const supervisor = createSupervisor();
   const makeRouter = (
@@ -1758,6 +1760,184 @@ describe('hex-keyed lazy migration adoption', () => {
     };
   }
 
+  async function seededLegacyConflict(actualHexService = true) {
+    const f = adoptionFixture(undefined, 'dynamic', false);
+    const bareName = 'global-reset-20261123';
+    const canonicalName = `name:${bareName}`;
+    await f.fetch(hexId, 101);
+    await f.fetch(bareName, 202);
+    for (const id of [hexId, bareName]) {
+      f.get(id).ctx.storage.kv.put('__chiridion_meta:migration', { status: 'migrated', legacyHexId: hexId });
+    }
+    if (!actualHexService) {
+      // A completed import was conservatively marked served by old routing,
+      // even though its physical facet never admitted tenant traffic.
+      f.get(hexId).ctx.storage.kv.delete('__chiridion_meta:tenant_served');
+      f.get(hexId).ctx.storage.kv.delete('__chiridion_meta:tenant_activity');
+    }
+    f.get(hexId).ctx.storage.kv.put(HEX_ROUTE_KEY, { objectId: hexId, claimedName: canonicalName, served: true });
+    await f.get(hexId).ctx.storage.setAlarm(111_111);
+    await f.get(bareName).ctx.storage.setAlarm(222_222);
+    f.setMode('dynamic_migrating');
+    f.enableMarker();
+    f.sourceFetch.mockClear();
+    return { f, bareName, canonicalName };
+  }
+
+  it('recovers an active-state conflict using actual served metadata and retains every physical copy', async () => {
+    const { f, bareName, canonicalName } = await seededLegacyConflict(false);
+    expect(await (await f.fetch(bareName)).json()).toEqual({ owner: bareName, value: 202 });
+    const route = f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY);
+    expect(route).toMatchObject({
+      objectId: bareName, claimedName: canonicalName, revision: 1,
+      conflict: {
+        winnerId: bareName, reason: 'tenant_served', requiresReview: true,
+        retainedIds: expect.arrayContaining([hexId, canonicalName]),
+      },
+    });
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(202);
+    expect(f.get(hexId).abortFacet).toHaveBeenCalled();
+    expect(f.get(bareName).abortFacet).toHaveBeenCalled();
+    expect(await f.get(hexId).ctx.storage.getAlarm()).toBe(111_111);
+    expect(await f.get(bareName).ctx.storage.getAlarm()).toBe(222_222);
+
+    // Both aliases and a completion rerun continue using the elected facet;
+    // the retained copy is never replayed over newer tenant work.
+    expect(await (await f.fetch(canonicalName, 203)).json()).toEqual({ owner: bareName, value: 203 });
+    expect(await (await f.fetch(hexId)).json()).toEqual({ owner: bareName, value: 203 });
+    expect(await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true, resume: true }))
+      .toMatchObject({ status: 'already_migrated', hexId });
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.importedRows()).toBe(0);
+    expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).not.toContain('/__migrate/freeze');
+    expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toMatchObject({ revision: 1 });
+  });
+
+  it('inspects a legacy conflict without mutating metadata, rows, alarms or facets', async () => {
+    const { f, bareName, canonicalName } = await seededLegacyConflict(false);
+    for (const id of [hexId, bareName, canonicalName]) f.get(id);
+    const before = [hexId, bareName, canonicalName].map((id) => structuredClone([...f.get(id).values.entries()]));
+    const snapshot = await f.supervisor(hexId).inspectLegacyConflict(identityFor(hexId), bareName);
+    expect(snapshot.recommendation).toMatchObject({ winnerId: bareName, requiresReview: true });
+    expect(snapshot.candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ objectId: bareName, tenantServed: true, migrationStatus: 'migrated' }),
+      expect.objectContaining({ objectId: hexId, tenantServed: false, migrationStatus: 'migrated' }),
+    ]));
+    expect([hexId, bareName, canonicalName].map((id) => [...f.get(id).values.entries()])).toEqual(before);
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(202);
+    expect(await f.get(hexId).ctx.storage.getAlarm()).toBe(111_111);
+    expect(await f.get(bareName).ctx.storage.getAlarm()).toBe(222_222);
+    expect(f.get(hexId).abortFacet).not.toHaveBeenCalled();
+    expect(f.get(bareName).abortFacet).not.toHaveBeenCalled();
+    expect(f.sourceFetch).not.toHaveBeenCalled();
+  });
+
+  it('applies an explicit conflict choice with revision fencing and refreshes stale aliases', async () => {
+    const { f, bareName, canonicalName } = await seededLegacyConflict();
+    const coordinator = f.supervisor(hexId);
+    const first = await coordinator.inspectLegacyConflict(identityFor(hexId), bareName);
+    f.get(bareName).ctx.storage.kv.put('__chiridion_meta:tenant_activity', { lastTenantServedAt: Date.now() + 1 });
+    await expect(coordinator.resolveLegacyConflict(identityFor(hexId), bareName, first.revision, bareName))
+      .rejects.toThrow('metadata changed');
+    expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toMatchObject({ objectId: hexId });
+    for (const id of [hexId, bareName, canonicalName]) {
+      expect(f.get(id).ctx.storage.kv.get('__chiridion_meta:conflict_hold')).toBeUndefined();
+    }
+
+    const current = await coordinator.inspectLegacyConflict(identityFor(hexId), bareName);
+    const applied = await coordinator.resolveLegacyConflict(identityFor(hexId), bareName, current.revision, bareName);
+    expect(applied).toMatchObject({
+      applied: true, route: {
+        objectId: bareName, revision: 1,
+        conflict: { explicitOverride: true, reason: 'operator_selected', retainedIds: expect.arrayContaining([hexId]) },
+      },
+    });
+    await expect(coordinator.resolveLegacyConflict(identityFor(hexId), bareName, current.revision, hexId))
+      .rejects.toThrow('metadata changed');
+    // An old local forwarding record cannot keep writing to the losing copy.
+    f.get(canonicalName).ctx.storage.kv.put('__chiridion_meta:legacy_route', { objectId: hexId, hexId });
+    expect(await (await f.fetch(canonicalName, 204)).json()).toEqual({ owner: bareName, value: 204 });
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(204);
+    expect(await f.get(hexId).ctx.storage.getAlarm()).toBe(111_111);
+    expect(await f.get(bareName).ctx.storage.getAlarm()).toBe(222_222);
+    expect(f.importedRows()).toBe(0);
+  });
+
+  it('refreshes a stale winning pointer for status and alarms after a conflict election', async () => {
+    const { f, bareName } = await seededLegacyConflict(false);
+    expect((await f.fetch(bareName)).status).toBe(200);
+    const winner = f.get(bareName);
+    const stalePointer = { objectId: hexId, hexId };
+
+    // A failed release RPC can leave the elected owner with its old forwarding
+    // pointer. Read-only status and native alarms must consult the coordinator.
+    winner.ctx.storage.kv.put('__chiridion_meta:legacy_route', stalePointer);
+    expect(await f.supervisor(bareName).getMigrationStatus()).toMatchObject({
+      state: { status: 'migrated', legacyHexId: hexId }, alarmMs: 222_222,
+    });
+    expect(winner.ctx.storage.kv.get('__chiridion_meta:legacy_route')).toEqual(stalePointer);
+
+    winner.ctx.storage.kv.put('__chiridion_meta:legacy_route', stalePointer);
+    await f.supervisor(bareName).alarm();
+    expect(winner.facet.__chiridionRunAlarm).toHaveBeenCalledTimes(1);
+    expect(f.get(hexId).facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    expect(winner.ctx.storage.kv.get('__chiridion_meta:legacy_route')).toEqual(stalePointer);
+    expect(f.readValue(hexId)).toBe(101);
+    expect(f.readValue(bareName)).toBe(202);
+  });
+
+  it('holds native alarm mutations while a conflict candidate is quiesced', async () => {
+    const { f, bareName } = await seededLegacyConflict(false);
+    expect((await f.fetch(bareName)).status).toBe(200);
+    const candidate = f.supervisor(bareName);
+    const token = 'synthetic-conflict-hold';
+    await candidate.prepareLegacyConflict(identityFor(bareName), token, Date.now() + 10_000, hexId);
+    try {
+      await expect(candidate.setFacetAlarm(333_333)).rejects.toMatchObject({ code: 'DYNAMIC_MIGRATION_PENDING' });
+      await expect(candidate.deleteFacetAlarm()).rejects.toMatchObject({ code: 'DYNAMIC_MIGRATION_PENDING' });
+      expect(await f.get(bareName).ctx.storage.getAlarm()).toBe(222_222);
+    } finally {
+      candidate.releaseLegacyConflict(token);
+    }
+    await candidate.deleteFacetAlarm();
+    expect(await f.get(bareName).ctx.storage.getAlarm()).toBeNull();
+  });
+
+  it('fences an alarm RPC started before a conflict hold even after the hold releases', async () => {
+    const { f, bareName } = await seededLegacyConflict(false);
+    expect((await f.fetch(bareName)).status).toBe(200);
+    const candidate = f.supervisor(bareName);
+    const quotaReader = candidate as unknown as { loadQuotaState(): Promise<PersistedShardQuotaState> };
+    const originalLoad = quotaReader.loadQuotaState.bind(candidate);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const read = vi.spyOn(quotaReader, 'loadQuotaState').mockImplementationOnce(async () => {
+      entered.resolve();
+      await resume.promise;
+      return originalLoad();
+    });
+    const pendingAlarm = candidate.setFacetAlarm(333_333);
+    // Observe rejection immediately so a deliberately blocked call cannot become
+    // an unhandled rejection while the coordinator prepares the candidate.
+    const rejected = expect(pendingAlarm).rejects.toMatchObject({ code: 'DYNAMIC_MIGRATION_PENDING' });
+    await entered.promise;
+    const token = 'synthetic-raced-alarm-hold';
+    try {
+      await candidate.prepareLegacyConflict(identityFor(bareName), token, Date.now() + 10_000, hexId);
+      candidate.releaseLegacyConflict(token);
+      resume.resolve();
+      await rejected;
+      expect(await f.get(bareName).ctx.storage.getAlarm()).toBe(222_222);
+    } finally {
+      resume.resolve();
+      candidate.releaseLegacyConflict(token);
+      read.mockRestore();
+    }
+  });
+
   it('adopts a verified hex import after flip, preserves a write across cold starts and resumes without copying rows', async () => {
     const org = (testEnv as typeof testEnv & { ORG: NonNullable<SupervisorEnv['ORG']> }).ORG;
     const stub = org.get(org.idFromName('hex-adoption-real-sqlite'));
@@ -2087,7 +2267,7 @@ describe('hex-keyed lazy migration adoption', () => {
 
     expect((await f.fetch(nameId)).status).toBe(503);
     await expect(f.supervisor(nameId).rpcCall(identityFor(nameId), 'read', []))
-      .rejects.toThrow('Legacy routing cycle detected');
+      .rejects.toMatchObject({ code: 'DYNAMIC_MIGRATION_PENDING', status: 503 });
     await expect(f.supervisor(nameId).getMigrationStatus())
       .rejects.toThrow('Legacy routing cycle detected');
     await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true }))

@@ -12,6 +12,18 @@ export interface HexRoute {
   claimedName?: string;
   /** Tenant work has been admitted to this destination; it can no longer move. */
   served?: boolean;
+  revision?: number;
+  /** Retained physical copies and metadata for operator review; never tenant rows. */
+  conflict?: {
+    winnerId: string;
+    retainedIds: string[];
+    reason: string;
+    requiresReview: boolean;
+    uncertainty: string[];
+    explicitOverride: boolean;
+    resolvedAt: number;
+    candidates: import('./legacy-conflict').LegacyConflictCandidate[];
+  };
 }
 
 /** A small structural interface also usable by tests without a Workers runtime. */

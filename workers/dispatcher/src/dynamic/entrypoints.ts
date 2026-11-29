@@ -17,7 +17,7 @@ import {
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
-import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic } from './router-diagnostics';
+import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic, type RouterDiagnosticContext } from './router-diagnostics';
 
 export interface EntrypointsEnv {
   APP_KV: KVNamespace;
@@ -260,8 +260,9 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     objectId: string,
     method: string,
     args: unknown[],
+    diagnosticContext?: RouterDiagnosticContext,
   ): Promise<unknown> {
-    const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject');
+    const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject', diagnosticContext);
     diagnostic?.phase('enter', { methodHash: diagnosticId(method), runtimeMode: this.ctx.props?.runtimeMode });
     this.enforceHopBudget();
     const expectedApp = this.ctx.props?.dispatchScriptName;

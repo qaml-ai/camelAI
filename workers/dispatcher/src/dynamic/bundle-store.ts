@@ -20,7 +20,7 @@ import {
   dynamicSecretsR2Key,
   type EncryptedSecretsEnvelope,
 } from './secret-crypto';
-import { generateDynamicWorkerWrapperSource } from './wrapper-generator';
+import { generateDynamicWorkerWrapperSource, wrapperDiagnosticRevision } from './wrapper-generator';
 
 export interface DynamicRuntimeExports {
   AIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
@@ -677,7 +677,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${enableLogsTail ? 't1' : 't0'}`
     : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${enableLogsTail ? 't1' : 't0'}`;
-  const isolateId = runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase;
+  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + wrapperDiagnosticRevision(dispatchScriptName);
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
     const modules: Record<string, WorkerLoaderModule | string> = {

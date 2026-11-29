@@ -77,6 +77,11 @@ import {
 import { dynamicSecretsR2Key, encryptSecretsPayload } from './dynamic/secret-crypto';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
 import { createRouterDiagnostic } from './dynamic/router-diagnostics';
+import { disposeRpcResource, forwardRpcResult } from '../../main/src/rpc-result';
+import {
+  LEGACY_CONFLICT_PATH, legacyConflictSigningScope, parseLegacyConflictRequest,
+  type LegacyConflictRequest,
+} from './dynamic/legacy-conflict-protocol';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
 export { CamelAiService } from '../../main/src/camelai-service';
@@ -1153,6 +1158,40 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
     const ctx = this.ctx;
     const url = new URL(request.url);
     const hostname = getRequestHostname(request, url);
+
+    if (url.pathname === LEGACY_CONFLICT_PATH && request.method === 'POST') {
+      let body: LegacyConflictRequest;
+      try {
+        body = parseLegacyConflictRequest(await request.json());
+      } catch (error) {
+        return Response.json({ ok: false, error: error instanceof Error ? error.message : 'Invalid conflict request' }, { status: 400 });
+      }
+      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
+      const valid = secret && await verifyMigrationSignature(
+        secret, legacyConflictSigningScope(body),
+        request.headers.get(MIGRATION_SIG_HEADER), request.headers.get(MIGRATION_TS_HEADER),
+      );
+      if (!valid) return new Response('Forbidden', { status: 403 });
+      if (!env.TENANT_DO_SUPERVISOR) {
+        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
+      }
+      const identity = {
+        dispatchScriptName: body.dispatchScriptName, className: body.className, objectId: body.hexId,
+        supervisorKey: `${body.dispatchScriptName}:${body.className}:${body.hexId}`,
+      };
+      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(identity.supervisorKey));
+      try {
+        const call = body.apply
+          ? stub.resolveLegacyConflict(identity, body.name, body.expectedRevision!, body.winner)
+          : stub.inspectLegacyConflict(identity, body.name);
+        const result = await forwardRpcResult(ctx, call);
+        return Response.json({ ok: true, result });
+      } catch (error) {
+        return Response.json({ ok: false, error: error instanceof Error ? error.message : 'Conflict operation failed' }, { status: body.apply ? 409 : 500 });
+      } finally {
+        disposeRpcResource(stub);
+      }
+    }
 
     if (url.pathname === '/__chiridion_migrate/import' && request.method === 'POST') {
       const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();

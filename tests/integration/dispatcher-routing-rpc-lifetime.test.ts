@@ -146,9 +146,9 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string, test
   const runtimeOutput: string[] = [];
   const mf = new Miniflare({
     log,
-    handleRuntimeStdio(stdout, stderr) {
-      stdout.on('data', (chunk) => runtimeOutput.push(String(chunk)));
-      stderr.on('data', (chunk) => runtimeOutput.push(String(chunk)));
+    handleRuntimeStdio(stdout: NodeJS.ReadableStream, stderr: NodeJS.ReadableStream) {
+      stdout.on('data', (chunk: unknown) => runtimeOutput.push(String(chunk)));
+      stderr.on('data', (chunk: unknown) => runtimeOutput.push(String(chunk)));
     },
     workers: [
       { name: 'caller', modules: true, script: callerSource, compatibilityDate: '2026-07-13',

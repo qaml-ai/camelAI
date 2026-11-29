@@ -2,6 +2,7 @@ import { type Files, type S3GatewayBinding, SandboxFileError, SandboxS3MountErro
 import { DurableObject } from "cloudflare:workers";
 
 import { createContainerFiles } from "./container-files.js";
+import { ContainerIdleReaper } from "./container-idle.js";
 import { DB_QUERY_IDLE_TIMEOUT_MS, DB_QUERY_INSTANCE_TYPE } from "./container-sizing.js";
 import {
   ContainerStartFailedError,
@@ -128,10 +129,34 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
   private setup: Promise<void> | null = null;
   /** A start (with its retry) is in flight: callers join it, even while it destroys between attempts. */
   private starting = false;
+  /** Stops the container when its DO never goes idle (container-idle.ts). */
+  private readonly idle: ContainerIdleReaper;
 
   constructor(ctx: DurableObjectState, env: Env, deps: DbQueryContainerDeps = {}) {
     super(ctx, env);
     const container = ctx.container;
+    this.idle = new ContainerIdleReaper({
+      storage: ctx.storage,
+      container: () => ctx.container,
+      idleMs: () => DB_QUERY_IDLE_TIMEOUT_MS,
+      stop: async () => {
+        this.setup = null;
+        this.starting = false;
+        if (ctx.container?.running) await ctx.container.destroy();
+      },
+      onStopped: (outcome) => {
+        recordObservabilityEvent(env, {
+          event: "container_idle_stop",
+          severity: outcome.reason === "wedged" ? "warn" : "info",
+          component: "DbQueryContainer",
+          operation: "alarm",
+          status: outcome.reason,
+          durationMs: outcome.idleMs,
+          count: outcome.inFlight,
+          workspaceId: this.workspaceId,
+        });
+      },
+    });
     this.files = deps.files ?? (container ? createContainerFiles(container, env) : null);
     this.mountsImpl = deps.mounts ?? null;
     this.placement = new SandboxPlacement({
@@ -151,8 +176,14 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
     if (container?.running) {
       void ctx.blockConcurrencyWhile(async () => {
         await container.setInactivityTimeout(DB_QUERY_IDLE_TIMEOUT_MS);
+        await this.idle.ensureArmed();
       });
     }
+  }
+
+  /** The idle reaper's alarm (container-idle.ts); this DO has no other alarm. */
+  async alarm(): Promise<void> {
+    await this.idle.onAlarm();
   }
 
   /**
@@ -226,7 +257,7 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
         // 124 (TERM) or 137 (KILL after the grace), only once the bound passed.
         timedOut: (output.exitCode === 124 || output.exitCode === 137) && Date.now() - startedAt >= boundMs,
       };
-    });
+    }, boundMs);
   }
 
   /**
@@ -332,12 +363,13 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
    * DbQueryContainerUnavailableError, which db-query-service.ts retries once;
    * the next call starts a new container.
    */
-  private async withContainer<T>(operation: string, run: () => Promise<T>): Promise<T> {
+  private async withContainer<T>(operation: string, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
     // A retired generation does nothing: the caller re-sends to the current one.
     await this.placement.assertCurrent();
     try {
+      await this.idle.touch();
       await this.ensureRunning();
-      return await run();
+      return await this.idle.track(timeoutMs, run);
     } catch (error) {
       // A start that failed after its retry already says so in plain words,
       // and the caller must not retry it again: that would double the wait.

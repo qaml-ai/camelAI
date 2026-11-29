@@ -2,6 +2,7 @@ import { SandboxFileError, type Files } from "@cloudflare/sandbox";
 import { DurableObject } from "cloudflare:workers";
 
 import { createContainerFiles } from "./container-files.js";
+import { ContainerIdleReaper } from "./container-idle.js";
 import {
   PROJECT_BUILD_ACTIVE_SESSION_MAX_WINDOW_MS,
   PROJECT_BUILD_ACTIVE_SESSION_WINDOW_MS,
@@ -103,10 +104,34 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
   private setup: Promise<void> | null = null;
   /** A start (with its retry) is in flight: callers join it, even while it destroys between attempts. */
   private starting = false;
+  /** Stops the container when its DO never goes idle (container-idle.ts). */
+  private readonly idle: ContainerIdleReaper;
 
   constructor(ctx: DurableObjectState, env: Env, deps: { files?: ProjectBuildFiles } = {}) {
     super(ctx, env);
     const container = ctx.container;
+    this.idle = new ContainerIdleReaper({
+      storage: ctx.storage,
+      container: () => ctx.container,
+      idleMs: () => this.inactivityTimeoutMs(),
+      stop: async () => {
+        this.setup = null;
+        this.starting = false;
+        if (ctx.container?.running) await ctx.container.destroy();
+      },
+      onStopped: (outcome) => {
+        recordObservabilityEvent(env, {
+          event: "container_idle_stop",
+          severity: outcome.reason === "wedged" ? "warn" : "info",
+          component: "ProjectBuildContainer",
+          operation: "alarm",
+          status: outcome.reason,
+          durationMs: outcome.idleMs,
+          count: outcome.inFlight,
+          orgId: this.orgId,
+        });
+      },
+    });
     this.files = deps.files ?? (container ? createContainerFiles(container, env) : null);
     this.placement = new SandboxPlacement({
       storage: ctx.storage,
@@ -125,12 +150,18 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
     if (container?.running) {
       void ctx.blockConcurrencyWhile(async () => {
         await container.setInactivityTimeout(await this.inactivityTimeoutMs());
+        await this.idle.ensureArmed();
       });
     }
   }
 
+  /** The idle reaper's alarm (container-idle.ts); this DO has no other alarm. */
+  async alarm(): Promise<void> {
+    await this.idle.onAlarm();
+  }
+
   async exec(command: string, options: ProjectBuildExecOptions = {}): Promise<ProjectBuildExecResult> {
-    return this.withContainer("exec", () => this.runShell(command, options));
+    return this.withContainer("exec", () => this.runShell(command, options), normalizeTimeoutMs(options.timeout));
   }
 
   async mkdir(path: string, options: { recursive?: boolean } = {}): Promise<void> {
@@ -222,6 +253,8 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
     if (deadline !== null) await this.ctx.storage.put(PROJECT_BUILD_SESSION_ACTIVITY_KEY, deadline);
     const container = this.ctx.container;
     if (container?.running) await container.setInactivityTimeout(await this.inactivityTimeoutMs());
+    // The reaper's window is the same stretched one; re-arm it from now.
+    await this.idle.touch();
   }
 
   /** Generation 0 only: moves this org's sandbox to a new DO (sandbox-placement.ts). */
@@ -254,12 +287,13 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
    * container stopped (it failed to start, or died under the call) becomes
    * ProjectBuildContainerUnavailableError; the next call starts a new container.
    */
-  private async withContainer<T>(operation: string, run: () => Promise<T>): Promise<T> {
+  private async withContainer<T>(operation: string, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
     // A retired generation does nothing: the caller re-sends to the current one.
     await this.placement.assertCurrent();
     try {
+      await this.idle.touch();
       await this.ensureRunning();
-      return await run();
+      return await this.idle.track(timeoutMs, run);
     } catch (error) {
       // A start that failed after its retry says so itself; the callers'
       // retry ladder must not run it again.

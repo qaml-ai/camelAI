@@ -45,6 +45,7 @@ afterEach(() => {
 
 function fakeStorage() {
   const values = new Map<string, unknown>();
+  let alarmAt: number | null = null;
   return {
     values,
     get: vi.fn(async <T>(key: string) => values.get(key) as T | undefined),
@@ -52,6 +53,13 @@ function fakeStorage() {
       values.set(key, structuredClone(value));
     }),
     delete: vi.fn(async (key: string) => values.delete(key)),
+    getAlarm: vi.fn(async () => alarmAt),
+    setAlarm: vi.fn(async (at: number | Date) => {
+      alarmAt = typeof at === "number" ? at : at.getTime();
+    }),
+    deleteAlarm: vi.fn(async () => {
+      alarmAt = null;
+    }),
   };
 }
 

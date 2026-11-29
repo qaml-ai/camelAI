@@ -122,6 +122,7 @@ function fakeContainer(options: {
 
 function fakeState(container: unknown, stored: Record<string, unknown> = {}) {
   const storage = new Map<string, unknown>(Object.entries(stored));
+  let alarmAt: number | null = null;
   return {
     storage,
     ctx: {
@@ -133,6 +134,13 @@ function fakeState(container: unknown, stored: Record<string, unknown> = {}) {
           storage.set(key, value);
         }),
         delete: vi.fn(async (key: string) => storage.delete(key)),
+        getAlarm: vi.fn(async () => alarmAt),
+        setAlarm: vi.fn(async (at: number | Date) => {
+          alarmAt = typeof at === "number" ? at : at.getTime();
+        }),
+        deleteAlarm: vi.fn(async () => {
+          alarmAt = null;
+        }),
       },
       blockConcurrencyWhile: vi.fn(async <T>(fn: () => Promise<T>) => fn()),
       waitUntil: vi.fn(),

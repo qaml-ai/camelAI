@@ -4,6 +4,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { getWorkspaceR2Prefix } from "../../../src/lib/workspace-r2-paths.js";
 import { createContainerFiles } from "./container-files.js";
 import { ANALYSIS_IDLE_TIMEOUT_MS, ANALYSIS_INSTANCE_TYPE } from "./container-sizing.js";
+import { ContainerIdleReaper } from "./container-idle.js";
 import {
   ANALYSIS_START_POLICY,
   ContainerStartFailedError,
@@ -252,10 +253,36 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
   private starting = false;
   /** What the running container was set up for, once known in this instance. */
   private current: StoredSetup | null = null;
+  /** Stops the container when its DO never goes idle (container-idle.ts). */
+  private readonly idle: ContainerIdleReaper;
 
   constructor(ctx: DurableObjectState, env: Env, deps: AnalysisContainerDeps = {}) {
     super(ctx, env);
     const container = ctx.container;
+    this.idle = new ContainerIdleReaper({
+      storage: ctx.storage,
+      container: () => ctx.container,
+      idleMs: () => ANALYSIS_IDLE_TIMEOUT_MS,
+      stop: async () => {
+        this.setup = null;
+        this.starting = false;
+        this.current = null;
+        await ctx.storage.delete(SETUP_KEY);
+        if (ctx.container?.running) await ctx.container.destroy();
+      },
+      onStopped: (outcome) => {
+        recordObservabilityEvent(env, {
+          event: "container_idle_stop",
+          severity: outcome.reason === "wedged" ? "warn" : "info",
+          component: "AnalysisContainer",
+          operation: "alarm",
+          status: outcome.reason,
+          durationMs: outcome.idleMs,
+          count: outcome.inFlight,
+          workspaceId: this.workspaceId,
+        });
+      },
+    });
     this.files = deps.files ?? (container ? createContainerFiles(container, env) : null);
     this.mountsImpl = deps.mounts ?? null;
     this.placement = new SandboxPlacement({
@@ -273,8 +300,16 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     // deploy, an eviction) must set it again or the container stops shortly
     // after the DO goes idle.
     if (container?.running) {
-      void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS));
+      void ctx.blockConcurrencyWhile(async () => {
+        await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
+        await this.idle.ensureArmed();
+      });
     }
+  }
+
+  /** The idle reaper's alarm (container-idle.ts); these DOs have no other alarm. */
+  async alarm(): Promise<void> {
+    await this.idle.onAlarm();
   }
 
   /**
@@ -287,6 +322,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     this.assertAccess(access);
     // A retired generation does nothing: the caller re-sends to the current one.
     await this.placement.assertCurrent();
+    await this.idle.touch();
     const started = await this.ensureStarted(access);
     if (started) return;
     try {
@@ -307,7 +343,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
   }
 
   async exec(command: string, options: AnalysisExecOptions): Promise<AnalysisCommandResult> {
-    return this.withContainer("exec", () => this.run(command, options));
+    return this.withContainer("exec", () => this.run(command, options), options.timeoutMs);
   }
 
   async mkdir(path: string): Promise<void> {
@@ -425,7 +461,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
    * container stopped (out of memory, killed) becomes the user-facing restart
    * message; the next prepare() starts a new container.
    */
-  private async withContainer<T>(operation: string, run: () => Promise<T>): Promise<T> {
+  private async withContainer<T>(operation: string, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
     await this.placement.assertCurrent();
     // Only prepare() starts a container: one that stopped since took the run's
     // materialized files with it, so the run cannot simply carry on.
@@ -433,7 +469,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
       throw this.stopped(operation, new Error("The analysis container is not running; call prepare() first"));
     }
     try {
-      return await run();
+      return await this.idle.track(timeoutMs, run);
     } catch (error) {
       if (this.ctx.container?.running || SandboxFileError.is(error)) throw error;
       throw this.stopped(operation, error);

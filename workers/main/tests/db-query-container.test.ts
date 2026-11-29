@@ -115,6 +115,7 @@ function fakeMounts() {
 
 function fakeStorage() {
   const values = new Map<string, unknown>();
+  let alarmAt: number | null = null;
   return {
     values,
     get: vi.fn(async (key: string) => values.get(key)),
@@ -122,6 +123,13 @@ function fakeStorage() {
       values.set(key, value);
     }),
     delete: vi.fn(async (key: string) => values.delete(key)),
+    getAlarm: vi.fn(async () => alarmAt),
+    setAlarm: vi.fn(async (at: number | Date) => {
+      alarmAt = typeof at === "number" ? at : at.getTime();
+    }),
+    deleteAlarm: vi.fn(async () => {
+      alarmAt = null;
+    }),
   };
 }
 

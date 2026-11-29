@@ -174,6 +174,7 @@ function build(options: {
   const mounts = fakeMounts(steps, options.failingMount);
   const files = fakeFiles();
   const storage = new Map<string, unknown>(Object.entries(options.stored ?? {}));
+  let alarmAt: number | null = null;
   const events: string[] = [];
   const ctx = {
     container,
@@ -184,6 +185,13 @@ function build(options: {
         storage.set(key, value);
       }),
       delete: vi.fn(async (key: string) => storage.delete(key)),
+      getAlarm: vi.fn(async () => alarmAt),
+      setAlarm: vi.fn(async (at: number | Date) => {
+        alarmAt = typeof at === "number" ? at : at.getTime();
+      }),
+      deleteAlarm: vi.fn(async () => {
+        alarmAt = null;
+      }),
     },
     blockConcurrencyWhile: vi.fn(async <T>(fn: () => Promise<T>) => fn()),
     waitUntil: vi.fn(),
@@ -494,6 +502,33 @@ describe("AnalysisContainer commands", () => {
     await sandbox.destroy();
     expect(container.running).toBe(false);
     expect(storage.has("analysis-container-setup")).toBe(false);
+  });
+  it("stops an idle container from the alarm even though its Durable Object never went inactive", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-11-29T00:00:00Z"));
+      const { sandbox, container, ctx, events } = build({ handler: () => ({ exitCode: 0 }) });
+      await sandbox.prepare(AGENT);
+      await sandbox.exec("python -c 1", { cwd: "/", timeoutMs: 1_000 });
+      expect(container.running).toBe(true);
+      const armedAt = await ctx.storage.getAlarm();
+      expect(armedAt).toBe(Date.now() + ANALYSIS_IDLE_TIMEOUT_MS);
+
+      // The alarm before the window is up only re-arms.
+      vi.setSystemTime(new Date(Date.now() + ANALYSIS_IDLE_TIMEOUT_MS - 1_000));
+      await sandbox.alarm();
+      expect(container.destroy).not.toHaveBeenCalled();
+
+      vi.setSystemTime(new Date(Date.now() + 1_000));
+      await sandbox.alarm();
+      expect(container.destroy).toHaveBeenCalledTimes(1);
+      expect(container.running).toBe(false);
+      expect(events).toContain("container_idle_stop:idle");
+      // The stored setup went with the container; the next prepare starts fresh.
+      expect(await ctx.storage.get("analysis-container-setup")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -15,7 +15,15 @@ import { listConnections, type ConnectionsRuntimeEnv } from "./connections-runti
 import { annotateWarehouseConnections, withWarehouseParams, type WarehouseConnection } from "./warehouse-service.js";
 import { recordObservabilityEvent, type ObservabilityEnv } from "./observability.js";
 import type { VirtualServiceScope } from "./virtual-service-scope.js";
-import { SANDBOX_EXEC_TIMEOUT_EVENT, sandboxExecTimeoutMessage } from "./sandbox-exec-deadline.js";
+import {
+  createSandboxExecDeadline,
+  SANDBOX_EXEC_DEADLINE_GRACE_MS,
+  SANDBOX_EXEC_TIMEOUT_EVENT,
+  sandboxExecTimeoutMessage,
+  type SandboxDeadlineExceededEvent,
+  type SandboxExecDeadlineOptions,
+} from "./sandbox-exec-deadline.js";
+import { ANALYSIS_START_POLICY, containerStartWorstCaseMs } from "./container-start.js";
 import { ProjectFilesystemClient, type WorkspaceFileStoreLike } from "./workspace-filesystem-do.js";
 
 /**
@@ -868,10 +876,16 @@ export interface AnalysisServiceProps {
 type AnalysisScope = "agent" | "app";
 
 /** Shared implementation for RPC entrypoints and the in-process service broker. */
+/** Test seams for the deployed-app deadline (createSandboxExecDeadline's own). */
+export type AnalysisServiceOptions = Pick<SandboxExecDeadlineOptions, "now" | "timer">;
+
 class InProcessAnalysisService {
   private readonly sandboxes = new Map<AnalysisScope, AnalysisContainerStub>();
 
-  constructor(private readonly scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>) {}
+  constructor(
+    private readonly scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>,
+    private readonly options: AnalysisServiceOptions = {},
+  ) {}
 
   private get env(): AnalysisEnv {
     return this.scope.env;
@@ -932,8 +946,47 @@ class InProcessAnalysisService {
    * egress at all; no CAMELAI_CONNECTIONS_RPC_URL is injected either.
    */
   async runCodeForApps(request: { code: string; params?: Record<string, unknown> }): Promise<AnalysisRunCodeResult> {
-    return this.runOperation("run_code_for_apps", (sandbox) =>
-      runAnalysisCode(request, { sandbox, scratchId: crypto.randomUUID(), connections: false }), "app");
+    // Deployed apps reach this through the broker with no tool boundary around
+    // it (the agent's legs are bounded in code-mode-tools.ts), so this is the
+    // only client-side bound on the await: the command's container timeout,
+    // plus the DO's own worst-case start (prepare() blocks on it), plus the
+    // marshalling grace. Without it a container that never answered held the
+    // app's request — and the broker's — until the edge gave up.
+    const deadline = createSandboxExecDeadline({
+      operation: "run_code_for_apps",
+      defaultTimeoutMs: DEFAULT_EXEC_TIMEOUT_MS,
+      maxTimeoutMs: DEFAULT_EXEC_TIMEOUT_MS,
+      overheadMs: containerStartWorstCaseMs(ANALYSIS_START_POLICY),
+      graceMs: SANDBOX_EXEC_DEADLINE_GRACE_MS,
+      onExceeded: (event) => this.recordDeadlineExceeded(event),
+      now: this.options.now,
+      timer: this.options.timer,
+    });
+    return deadline.run(() =>
+      this.runOperation("run_code_for_apps", (sandbox) =>
+        runAnalysisCode(request, { sandbox, scratchId: crypto.randomUUID(), connections: false }), "app"));
+  }
+
+  private recordDeadlineExceeded(event: SandboxDeadlineExceededEvent): void {
+    console.error("[AnalysisService] deployed-app run exceeded its client deadline", {
+      operation: event.operation,
+      budgetMs: event.budgetMs,
+      waitedMs: event.waitedMs,
+      started: event.started,
+      workspaceId: this.scope.props.workspaceId,
+    });
+    recordObservabilityEvent(this.env, {
+      event: "sandbox_exec_deadline_exceeded",
+      severity: "error",
+      component: "AnalysisService",
+      operation: event.operation,
+      status: "deadline_exceeded",
+      durationMs: event.waitedMs,
+      size: event.budgetMs,
+      errorName: "SandboxDeadlineExceededError",
+      workspaceId: this.scope.props.workspaceId,
+      orgId: this.scope.props.orgId,
+    });
   }
 
   async listConnections(): Promise<WarehouseConnection[]> {
@@ -1038,8 +1091,11 @@ class InProcessAnalysisService {
 }
 
 /** Creates ordinary request-scoped state; no WorkerEntrypoint is constructed. */
-export function createAnalysisService(scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>) {
-  return new InProcessAnalysisService(scope);
+export function createAnalysisService(
+  scope: VirtualServiceScope<AnalysisEnv, AnalysisServiceProps>,
+  options: AnalysisServiceOptions = {},
+) {
+  return new InProcessAnalysisService(scope, options);
 }
 
 /** Legacy/platform RPC surface, backed by the same implementation as the broker. */

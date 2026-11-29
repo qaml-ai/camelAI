@@ -652,6 +652,36 @@ describe("AnalysisService container access", () => {
     expect(stub.flushes).toBe(0);
   });
 
+  it("bounds a deployed-app run whose container never answers", async () => {
+    // Nothing else wraps the app path (the agent's legs are bounded at the tool
+    // boundary): a prepare() that never settles must not hold the request.
+    const events: Array<{ blobs: unknown[]; doubles: unknown[] }> = [];
+    const stub = fakeStub(async () => exited(0));
+    stub.prepare = () => new Promise<void>(() => {});
+    const env: AnalysisEnv = {
+      OBSERVABILITY_EVENTS: {
+        writeDataPoint: (point: { blobs: unknown[]; doubles: unknown[] }) => events.push(point),
+      } as unknown as AnalyticsEngineDataset,
+      ANALYSIS_SANDBOX: { getByName: () => stub } as unknown as NonNullable<AnalysisEnv["ANALYSIS_SANDBOX"]>,
+    };
+    let fired: (() => void) | undefined;
+    const service = createAnalysisService(
+      { env, props: { orgId: "org-1", workspaceId: "ws-1" }, waitUntil: () => {} },
+      {
+        now: () => 0,
+        timer: () => ({ promise: new Promise<void>((resolve) => { fired = resolve; }), cancel: () => {} }),
+      },
+    );
+    const pending = service.runCodeForApps({ code: "print('never')" });
+    const outcome = pending.then(() => "resolved", (error: Error) => error.name);
+    expect(fired).toBeDefined();
+    fired!();
+    await expect(outcome).resolves.toBe("SandboxDeadlineExceededError");
+    const recorded = eventsNamed(events, "sandbox_exec_deadline_exceeded");
+    expect(recorded).toHaveLength(1);
+    expect((recorded[0].blobs as string[])[2]).toBe("AnalysisService");
+  });
+
   it("initializes and reuses request-scoped sandbox state without crossing service instances", async () => {
     const first = serviceWith(async () => exited(0));
     const second = serviceWith(async () => exited(0));

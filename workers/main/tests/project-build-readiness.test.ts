@@ -17,6 +17,7 @@ import {
   type ProjectBuildReadinessEvent,
 } from "../src/project-build-readiness";
 import { ProjectBuildContainerUnavailableError } from "../src/project-build-contracts";
+import { containerStartWorstCaseMs, PROJECT_BUILD_START_POLICY } from "../src/container-start";
 import type { ProjectBuildSandboxLike } from "../src/project-worker-bundle";
 
 /** Virtual clock: sleeps advance time, so the tests never wait in real life. */
@@ -393,6 +394,14 @@ describe("cold-start budget sizing", () => {
   it("keeps one probe inside the cold-start budget", () => {
     // A probe deadline at or above the budget would leave no room to re-probe.
     expect(PROJECT_BUILD_PROBE_TIMEOUT_MS).toBeLessThan(PROJECT_BUILD_COLD_START_BUDGET_MS);
+  });
+
+  it("waits at least as long as the Durable Object's own bounded start", () => {
+    // The DO retries a start once (a fresh image gets the long retry); a probe
+    // blocks for all of that. Budgets below it fail a start the DO completes.
+    const worstCase = containerStartWorstCaseMs(PROJECT_BUILD_START_POLICY);
+    expect(PROJECT_BUILD_PROBE_TIMEOUT_MS).toBeGreaterThan(worstCase);
+    expect(PROJECT_BUILD_COLD_START_BUDGET_MS).toBeGreaterThan(worstCase);
   });
 });
 

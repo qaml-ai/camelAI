@@ -22,17 +22,27 @@ import {
   type SandboxExecDeadline,
 } from "./sandbox-exec-deadline.js";
 import type { ProjectBuildSandboxLike } from "./project-worker-bundle.js";
-
-/** Cold-boot budget: how long one tool call waits for the container overall. */
-export const PROJECT_BUILD_COLD_START_BUDGET_MS = 240_000;
+import { containerStartWorstCaseMs, PROJECT_BUILD_START_POLICY } from "./container-start.js";
 
 /**
- * Per-probe deadline. A probe on a stopped container blocks while it boots, so
- * this sits well above a normal boot; it only stops a call that never returns
- * from holding the whole budget. Always further clamped to the remaining
- * cold-start budget.
+ * The longest the Durable Object itself lets a start take (one attempt, the
+ * destroy, the fresh-image retry: container-start.ts). A probe on a stopped
+ * container blocks for up to this long, so both budgets below sit ABOVE it:
+ * a budget below it turned every post-deploy fresh-image start into "Build
+ * service temporarily unavailable" although the DO would have finished.
  */
-export const PROJECT_BUILD_PROBE_TIMEOUT_MS = 180_000;
+const PROJECT_BUILD_START_WORST_CASE_MS = containerStartWorstCaseMs(PROJECT_BUILD_START_POLICY);
+
+/** Cold-boot budget: how long one tool call waits for the container overall. */
+export const PROJECT_BUILD_COLD_START_BUDGET_MS = PROJECT_BUILD_START_WORST_CASE_MS + 30_000;
+
+/**
+ * Per-probe deadline. A probe on a stopped container blocks while the DO's
+ * bounded start runs, so this sits just above that worst case; it only stops
+ * a call that never returns from holding the whole budget. Always further
+ * clamped to the remaining cold-start budget.
+ */
+export const PROJECT_BUILD_PROBE_TIMEOUT_MS = PROJECT_BUILD_START_WORST_CASE_MS + 15_000;
 
 /** Gentle re-probe cadence while the container boots. */
 export const PROJECT_BUILD_READY_PROBE_INTERVAL_MS = 1_500;

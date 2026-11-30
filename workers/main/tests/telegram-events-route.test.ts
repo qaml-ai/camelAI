@@ -74,6 +74,7 @@ function createTelegramOrgNamespace({
   updateIntegration?: ReturnType<typeof vi.fn>;
 } = {}) {
   const orgStub = {
+    claimCamelCodeLimitNotice: vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false),
     getWorkspaceRecord: vi.fn(async () => ({
       id: 'ws-1',
       org_id: 'org-1',
@@ -247,6 +248,33 @@ describe('handleTelegramWebhook', () => {
     });
     expect(startInitialUserMessage.mock.calls[0][0].message).toContain('hello from Telegram');
     expect(kv._store.get('channel_event:telegram:ws-1:12345:101')).toBe('done');
+  });
+
+  it.each([false, true])('acks a daily-limit refusal once without webhook retry (reply fails: %s)', async (replyFails) => {
+    const kv = createMockKV({ 'channel_thread:telegram:ws-1:telegram-int:12345': 'thread-1' });
+    const registry = createTelegramRegistryStub({ binding: { workspaceId: 'ws-1', orgId: 'org-1', integrationId: 'telegram-int' } });
+    const startInitialUserMessage = vi.fn(async () => ({ status: 'error', code: 'camel_code_daily_limit', error: 'Daily limit reached.' }));
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      if (replyFails) throw new Error('Telegram unavailable');
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const env = {
+      APP_KV: kv, TELEGRAM_BOT_TOKEN: 'bot-token', TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
+      TELEGRAM_REGISTRY: registry.namespace, ORG: createTelegramOrgNamespace(),
+      WORKER_BASE_URL: 'https://staging.camelai.dev',
+      CHAT_THREAD: { idFromName: (id: string) => id, get: () => ({ startInitialUserMessage }) },
+    };
+    const send = () => handleTelegramWebhook({
+      req: telegramRequest({ update_id: 2, message: { message_id: 101, text: 'hello', chat: { id: 12345, type: 'private', first_name: 'Ada' }, from: { id: 777, first_name: 'Ada' } } }),
+      env: env as never, ctx: {} as never,
+      url: new URL('https://camelai.dev/api/integrations/telegram/webhook'), match: [] as unknown as RegExpMatchArray,
+    });
+    expect((await send()).status).toBe(200);
+    expect((await send()).status).toBe(200);
+    expect(startInitialUserMessage).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string).text).toBe('Daily limit reached.\n\nhttps://staging.camelai.dev/settings/organization/billing');
   });
 
   it('does not enqueue Telegram messages from stale chat bindings', async () => {

@@ -1,6 +1,7 @@
 import { isOrgBanned } from "./ban-list.js";
 import {
   enqueueChannelMessage,
+  handleTerminalChannelRefusal,
   getChannelDedupeKey,
   getOrCreateChannelThread,
 } from "./channels.js";
@@ -21,6 +22,7 @@ import { recordErrorEvent, recordObservabilityEvent } from "./observability.js";
 const MAX_DISCORD_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const DISCORD_ATTACHMENT_TIMEOUT_MS = 15_000;
 const DISCORD_DEDUPE_TTL_SECONDS = 24 * 60 * 60;
+const DISCORD_DAILY_LIMIT_DEDUPE_VALUE = "camel_code_daily_limit";
 const DISCORD_BUSY_RETRY_SECONDS = 30;
 const DISCORD_WAIT_RETRY_SECONDS = 2;
 
@@ -421,7 +423,29 @@ async function processClaimedDelivery(
     payload.workspaceId,
     payload.discordMessageId,
   );
-  const dedupe = await env.APP_KV.get(dedupeKey);
+  // The bridge can republish after both its completion and the KV write fail.
+  // Check the durable refusal before enqueue, including after the UTC reset.
+  const wasRefused = await validated.orgStub.hasCamelCodeLimitNotice({
+    kind: "discord",
+    workspaceId: payload.workspaceId,
+    messageId: payload.discordMessageId,
+  }).catch((error) => {
+    recordErrorEvent(env, {
+      event: "discord_daily_limit_lookup_failed", component: "discord_channel",
+      operation: "lookup", orgId: payload.orgId, workspaceId: payload.workspaceId, error,
+    });
+    return false;
+  });
+  const dedupe = wasRefused ? DISCORD_DAILY_LIMIT_DEDUPE_VALUE : await env.APP_KV.get(dedupeKey);
+  if (dedupe === DISCORD_DAILY_LIMIT_DEDUPE_VALUE) {
+    await finishDelivery(env, eventId, leaseToken, "complete").catch((error) => {
+      recordErrorEvent(env, {
+        event: "discord_daily_limit_complete_failed", component: "discord_channel",
+        operation: "complete", orgId: payload.orgId, workspaceId: payload.workspaceId, error,
+      });
+    });
+    return "completed";
+  }
   if (dedupe === "done") {
     await finishDelivery(env, eventId, leaseToken, "complete");
     return "completed";
@@ -510,6 +534,27 @@ async function processClaimedDelivery(
       message: userMessage,
       clientMessageId: `discord:${payload.discordMessageId}`,
     });
+
+    if (await handleTerminalChannelRefusal(env, {
+      result,
+      kind: "discord",
+      orgId: payload.orgId,
+      workspaceId: payload.workspaceId,
+      messageId: payload.discordMessageId,
+      reply: (notice) => discordBridgeClient(env.DISCORD_BRIDGE).sendMessage({
+        integrationId: payload.integrationId,
+        threadId,
+        text: notice,
+        idempotencyKey: `discord-camel-code-limit:${payload.discordMessageId}`,
+      }),
+    })) {
+      // Neither a failed notice nor a failed cleanup may redeliver this turn.
+      await Promise.allSettled([
+        env.APP_KV.put(dedupeKey, DISCORD_DAILY_LIMIT_DEDUPE_VALUE, { expirationTtl: DISCORD_DEDUPE_TTL_SECONDS }),
+        finishDelivery(env, eventId, leaseToken, "complete"),
+      ]);
+      return "completed";
+    }
     if (result.status === "busy") {
       await env.APP_KV.delete(dedupeKey);
       await finishDelivery(env, eventId, leaseToken, "retry");

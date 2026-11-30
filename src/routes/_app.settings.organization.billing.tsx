@@ -49,6 +49,7 @@ import {
   type InvoiceRow,
 } from "@/components/billing/invoices-table";
 import { CancelPlanDialog } from "@/components/billing/cancel-plan-dialog";
+import { formatCamelCodePlanAllowance } from "@/components/billing/plan-picker-content";
 import {
   formatDate,
   formatInteger,
@@ -469,6 +470,7 @@ export async function action({ request, context }: Route.ActionArgs) {
           await orgStub.updateBillingState({
             billing_status: "inactive",
             billing_plan: "payg",
+            billing_subscription_canceled: false,
             billing_seat_count: 1,
             billing_subscription_id: null,
             billing_subscription_status: null,
@@ -691,6 +693,7 @@ export default function BillingPage() {
               ) : null}
             </div>
             <div className="space-y-0.5 text-sm text-muted-foreground">
+              <p>{formatCamelCodePlanAllowance(plan)}{isEnterprise ? "." : ". Resets at midnight UTC."}</p>
               {planSummaryLines.map((line) => (
                 <p key={line}>{line}</p>
               ))}

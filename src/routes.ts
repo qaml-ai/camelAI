@@ -187,6 +187,7 @@ export default [
     "routes/api/threads.$id.runtime.ts",
   ),
   route("api/threads/:id/messages", "routes/api/threads.$id.messages.ts"),
+  route("api/workspaces/:id/camel-code-allowance", "routes/api/workspaces.$id.camel-code-allowance.ts"),
   route(
     "api/threads/:id/inputs/:inputId",
     "routes/api/threads.$id.inputs.$inputId.ts",

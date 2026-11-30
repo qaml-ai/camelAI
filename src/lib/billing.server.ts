@@ -810,6 +810,7 @@ export async function deleteStripeTestCustomerForOrg(
     billing_customer_id: null,
     billing_subscription_id: null,
     billing_subscription_status: null,
+    billing_subscription_canceled: false,
     billing_trial_started_at: null,
     billing_trial_ends_at: null,
   });
@@ -1543,6 +1544,7 @@ export async function activatePayAsYouGoPlan(args: {
     billing_seat_count: 1,
     billing_subscription_id: null,
     billing_subscription_status: null,
+    billing_subscription_canceled: false,
     billing_trial_started_at: latestOrg.billing_trial_started_at ?? null,
     billing_trial_ends_at: latestOrg.billing_trial_ends_at ?? null,
   });
@@ -2770,6 +2772,11 @@ async function syncOrgSubscriptionState(
         shouldClearStripeSubscription ? null : subscription.id,
       billing_subscription_status:
         shouldClearStripeSubscription ? null : (subscription.status ?? null),
+      // A terminal replay must not undo a later explicit PAYG selection.
+      billing_subscription_canceled: nextStatus === "canceled" && (
+        existing.billing_subscription_canceled === true ||
+        existing.billing_subscription_id === subscription.id
+      ),
       billing_trial_started_at: subscription.trial_start
         ? subscription.trial_start * 1000
         : null,

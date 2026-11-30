@@ -7,6 +7,11 @@ INTEGRATION_SECRET_KEY=replace-with-a-random-encryption-secret
 # The account id and gateway name have local defaults in wrangler.jsonc.
 # CF_GATEWAY_TOKEN=
 
+# Hosted camelCode daily messages: enforce (default) or count-only observe.
+# CAMEL_CODE_DAILY_LIMITS_MODE=enforce
+# Optional comma-separated org IDs or slugs exempt from the daily allowance.
+# CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS=
+
 # Optional OAuth providers for exercising non-bypass authentication locally.
 # GITHUB_CLIENT_ID=
 # GITHUB_CLIENT_SECRET=

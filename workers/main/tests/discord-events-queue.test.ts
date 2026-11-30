@@ -77,7 +77,16 @@ function baseEnv(args: {
     credentials_encrypted: "encrypted-empty-credentials",
     created_by: "user-1",
   };
+  const limitNotices = new Set<string>();
+  const noticeKey = (input: { kind: string; workspaceId: string; messageId: string }) => JSON.stringify(input);
   const orgStub = {
+    claimCamelCodeLimitNotice: vi.fn(async (input) => {
+      const key = noticeKey(input);
+      if (limitNotices.has(key)) return false;
+      limitNotices.add(key);
+      return true;
+    }),
+    hasCamelCodeLimitNotice: vi.fn(async (input) => limitNotices.has(noticeKey(input))),
     getWorkspaceRecord: vi.fn(async () => ({
       id: "workspace-1",
       org_id: "org-1",
@@ -282,6 +291,87 @@ describe("Discord event queue", () => {
     expect(paths.at(-1)).toBe("/internal/v1/deliveries/event-1/retry");
     expect(message.retry).toHaveBeenCalledWith({ delaySeconds: 30 });
     expect(message.ack).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("acks a daily-limit refusal and never retries, including notice failure (%s)", async (replyFails) => {
+    const notices: Record<string, unknown>[] = [];
+    const paths: string[] = [];
+    const bridgeFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      paths.push(path);
+      if (path.endsWith('/claim')) return Response.json({ ok: true, status: 'claimed', leaseToken: 'lease-1', payload: delivery() });
+      if (path.endsWith('/complete')) {
+        if (replyFails) throw new Error('Bridge completion unavailable');
+        return Response.json({ ok: true });
+      }
+      if (path.endsWith('/messages')) {
+        notices.push(await request.json() as Record<string, unknown>);
+        if (replyFails) throw new Error('Discord unavailable');
+        return Response.json({ ok: true, messageIds: ['notice-1'] });
+      }
+      throw new Error(`Unexpected bridge path: ${path}`);
+    });
+    const env = baseEnv({ bridgeFetch });
+    env._startInitialUserMessage.mockResolvedValue({ status: 'error', code: 'camel_code_daily_limit', error: 'Daily limit reached.' } as never);
+    const message = queueMessage({ version: 1, eventId: 'event-limit' });
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    expect(message.ack).toHaveBeenCalledTimes(2);
+    expect(message.retry).not.toHaveBeenCalled();
+    expect(paths.some((path) => path.endsWith('/retry') || path.endsWith('/fail'))).toBe(false);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ idempotencyKey: 'discord-camel-code-limit:message-1', text: expect.stringContaining('/settings/organization/billing') });
+  });
+
+  it("keeps a refused delivery terminal after midnight when both cleanup writes failed", async () => {
+    const notices: unknown[] = [];
+    const bridgeFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/claim')) return Response.json({ ok: true, status: 'claimed', leaseToken: 'lease-1', payload: delivery() });
+      if (path.endsWith('/complete')) throw new Error('Completion unavailable');
+      if (path.endsWith('/messages')) {
+        notices.push(await request.json());
+        return Response.json({ ok: true, messageIds: ['notice-1'] });
+      }
+      throw new Error(`Unexpected bridge path: ${path}`);
+    });
+    const env = baseEnv({ bridgeFetch });
+    const put = env.APP_KV.put.getMockImplementation()!;
+    env.APP_KV.put.mockImplementation(async (key, value) => {
+      if (value === 'camel_code_daily_limit') throw new Error('KV unavailable');
+      await put(key, value);
+    });
+    env._startInitialUserMessage.mockResolvedValueOnce({ status: 'error', code: 'camel_code_daily_limit', error: 'Daily limit reached.' } as never);
+    const message = queueMessage({ version: 1, eventId: 'event-limit' });
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    const nextDay = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86_400_000);
+    try {
+      // The turn double now allows admission, as the next UTC day would.
+      await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    } finally {
+      nextDay.mockRestore();
+    }
+    expect(env._startInitialUserMessage).toHaveBeenCalledOnce();
+    expect(env._orgStub.hasCamelCodeLimitNotice).toHaveBeenCalledTimes(2);
+    expect(notices).toHaveLength(1);
+    expect(message.ack).toHaveBeenCalledTimes(2);
+    expect(message.retry).not.toHaveBeenCalled();
+  });
+
+  it("admits a fresh delivery when the optional refusal lookup fails", async () => {
+    const bridgeFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/claim')) return Response.json({ ok: true, status: 'claimed', leaseToken: 'lease-1', payload: delivery() });
+      if (path.endsWith('/complete')) return Response.json({ ok: true });
+      throw new Error(`Unexpected bridge path: ${path}`);
+    });
+    const env = baseEnv({ bridgeFetch });
+    env._orgStub.hasCamelCodeLimitNotice.mockRejectedValue(new Error('no such table: camel_code_limit_notices'));
+    const message = queueMessage({ version: 1, eventId: 'event-fresh' });
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    expect(env._startInitialUserMessage).toHaveBeenCalledOnce();
+    expect(message.ack).toHaveBeenCalledOnce();
+    expect(message.retry).not.toHaveBeenCalled();
   });
 
   it("posts one actionable notice and degrades verification when Discord cannot start a thread", async () => {

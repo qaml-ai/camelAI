@@ -7,6 +7,7 @@ import {
   INDIVIDUAL_PLANS,
   PLAN_CONTENT,
   TEAM_PLANS,
+  formatCamelCodePlanAllowance,
 } from "./plan-picker-content";
 
 export type PlanPickerCta =
@@ -201,6 +202,9 @@ export function PlanPicker({
         <div className="space-y-2">
           <p className="text-center text-sm text-muted-foreground">
             Subscription plans include monthly credits that renew each billing period.
+          </p>
+          <p className="text-center text-sm text-muted-foreground">
+            Free: {formatCamelCodePlanAllowance("free")}. Daily allowances reset at midnight UTC.
           </p>
           <p className="text-center text-sm text-muted-foreground">
             <a

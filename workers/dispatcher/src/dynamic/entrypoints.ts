@@ -40,8 +40,8 @@ const HEX_DO_ID_RE = /^[0-9a-f]{64}$/i;
 const MAX_BUFFERED_DO_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 function replayBody(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  prefix: Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>,
+  prefix: Uint8Array<ArrayBuffer>[],
 ): ReadableStream<Uint8Array> {
   let canceled = false;
   return new ReadableStream({

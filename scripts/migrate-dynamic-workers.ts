@@ -589,7 +589,7 @@ async function restoreWfpScriptFromBundle(input: {
   form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
   for (const [name, mod] of Object.entries(input.bundle.modules)) {
     let mime = 'application/javascript+module';
-    let body: string | Uint8Array = mod.content;
+    let body: string | Uint8Array<ArrayBuffer> = mod.content;
     if (mod.type === 'wasm') {
       mime = 'application/wasm';
       body = Buffer.from(mod.content, 'base64');

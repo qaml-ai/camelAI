@@ -6,7 +6,7 @@ function makeGate(props: Partial<OutboundGateProps> = {}, mode = 'observe') {
   const writeDataPoint = vi.fn();
   const gate: OutboundGate = Object.create(OutboundGate.prototype, {
     ctx: { value: { props: { dispatchScriptName: 'demo--acme85', orgId: 'org-1', quotaTier: 'free', ...props } } },
-    env: { value: { APP_USAGE_AE: { writeDataPoint }, APP_TIER_QUOTA_MODE: mode } },
+    env: { value: { APP_USAGE_AE: { writeDataPoint }, APP_TIER_QUOTA_MODE: mode, APP_TIER_QUOTA_ENFORCE_LIMITS: 'subrequests' } },
     requestCount: { value: 0, writable: true },
   });
   return { gate, writeDataPoint };

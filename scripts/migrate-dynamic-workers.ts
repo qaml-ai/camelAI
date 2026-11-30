@@ -6,7 +6,7 @@
  * - By default, every org in PROTECTED_ENTERPRISE_ORG_SLUGS is PROTECTED and SKIPPED unless explicitly
  *   opted in via `--include-enterprise` or `--script <exact-dispatch-name>`.
  * - When an Enterprise org IS migrated, it automatically receives `quota_tier: "enterprise"`
- *   (100x Free SQLite limits + 8 GiB shard DB cap + no CPU clamp).
+ *   (protected from tier quota enforcement).
  * - Always supports instant `<1s` rollback via `--rollback <dispatchScriptName>`.
  *
  * Usage:
@@ -27,7 +27,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import * as esbuild from 'esbuild';
 import {
-  billingPlanToQuotaTier,
+  orgBillingToQuotaTier,
   dynamicBundleObjectKey,
   extractHasAssetsBinding,
   extractHasCodemodeLoaderBinding,
@@ -193,6 +193,15 @@ export function isProtectedEnterpriseScript(dispatchScriptName: string): boolean
   return PROTECTED_ENTERPRISE_ORG_SLUGS.has(orgSlug);
 }
 
+export function migrationQuotaTier(
+  dispatchScriptName: string,
+  billing: { billing_plan: string | null; billing_status: string | null } | null,
+  registryQuotaTier?: string,
+): AppQuotaTier {
+  if (isProtectedEnterpriseScript(dispatchScriptName)) return 'enterprise';
+  return orgBillingToQuotaTier(billing?.billing_plan ?? registryQuotaTier, billing?.billing_status);
+}
+
 let lastApiCallAt = 0;
 const MIN_API_INTERVAL_MS = 280; // ~3.5 req/s keeps us cleanly under Cloudflare's 1,200 req/5min limit.
 
@@ -281,6 +290,7 @@ interface AppDbMetadataRow {
   created_by: string | null;
   artifact_cache_key: string | null;
   billing_plan: string | null;
+  billing_status: string | null;
 }
 
 async function queryAppDbMetadata(
@@ -301,7 +311,7 @@ async function queryAppDbMetadata(
       sql: `
         SELECT a.org_id, a.workspace_id, a.project_id, a.created_by,
                g.artifact_cache_key AS artifact_cache_key,
-               o.billing_plan
+               o.billing_plan, o.billing_status
         FROM apps a
         LEFT JOIN orgs o ON o.id = a.org_id
         LEFT JOIN app_usage_guard_state g ON g.org_id = a.org_id AND g.script_name = a.script_name
@@ -715,7 +725,7 @@ async function migrateSingleScript(
   const scriptName = dispatchScriptName.slice(0, Math.max(0, dispatchScriptName.indexOf('--')));
   const orgId = String(registry.org_id ?? '');
 
-  // Look up authoritative org/workspace/billing_plan/artifact_cache_key from APP_DB
+  // Look up authoritative org/workspace/billing state/artifact_cache_key from APP_DB
   // so R2VirtualBucket, KVVirtualNamespace, ConnectionsService, DataProxyService,
   // AIVirtualBinding, CamelAiService, AnalysisAppService, and WarehouseService get
   // 100% exact tenant `props` (Cloudflare /settings strips `props` from service bindings!).
@@ -785,10 +795,7 @@ async function migrateSingleScript(
   }
   const hydratedBindings = hydratedResult.bindings;
 
-  const quotaTier: AppQuotaTier =
-    isProtectedEnterpriseScript(dispatchScriptName) || appDbRow?.billing_plan === 'enterprise'
-      ? 'enterprise'
-      : billingPlanToQuotaTier(appDbRow?.billing_plan ?? (registry.quota_tier as string | undefined));
+  const quotaTier = migrationQuotaTier(dispatchScriptName, appDbRow, registry.quota_tier as string | undefined);
 
   if (opts.dryRun) {
     return {

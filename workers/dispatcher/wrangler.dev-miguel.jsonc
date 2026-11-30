@@ -12,6 +12,7 @@
 	"compatibility_flags": ["nodejs_compat"],
 	"vars": {
 		"APP_TIER_QUOTA_MODE": "observe",
+		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://dev-miguel.camelai.dev"
 	},

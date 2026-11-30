@@ -740,9 +740,11 @@ class ChiridionMeteredDurableObject extends DurableObject {
     const maxRowsWrittenPerDay = limits ? limits.maxRowsWrittenPerDay : 0;
     const maxRowsReadPerDay = limits ? limits.maxRowsReadPerDay : 0;
     this.__limits = limits;
-    this.__dailyRowsRead = _Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0;
-    this.__dailyRowsWritten = _Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
+    this.__enforcedLimits = snapshotQuotaLimits(env?.__CHIRIDION_ENFORCED_QUOTA_LIMITS);
     this.__quotaDay = _MathFloor(_DateNow() / 86400000);
+    const snapshotIsCurrent = _Number(env?.__CHIRIDION_DAILY_QUOTA_DAY) === this.__quotaDay;
+    this.__dailyRowsRead = snapshotIsCurrent ? (_Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0) : 0;
+    this.__dailyRowsWritten = snapshotIsCurrent ? (_Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0) : 0;
     this.__eventRowsRead = 0;
     this.__eventRowsWritten = 0;
     this.__totalDeltaRead = 0;
@@ -803,7 +805,14 @@ class ChiridionMeteredDurableObject extends DurableObject {
         }
       } catch {}
     }
-    throw new QuotaExceededError(this.__rawEnv.__CHIRIDION_QUOTA_TIER || "free", reason, limit, observed);
+    const key = reason === "daily_rows_written" ? "maxRowsWrittenPerDay"
+      : reason === "daily_rows_read" ? "maxRowsReadPerDay"
+      : reason === "event_rows_written" ? "maxRowsWrittenPerEvent"
+      : reason === "event_rows_read" ? "maxRowsReadPerEvent"
+      : reason === "db_size_bytes" ? "maxDbSizeBytes" : "";
+    if (key && this.__enforcedLimits && this.__enforcedLimits[key] > 0) {
+      throw new QuotaExceededError(this.__rawEnv.__CHIRIDION_QUOTA_TIER || "exempt", reason, limit, observed);
+    }
   }
 
   __beginEvent() {

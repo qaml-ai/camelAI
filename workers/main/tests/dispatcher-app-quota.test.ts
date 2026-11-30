@@ -7,7 +7,7 @@ import {
   estimateAppUsageCostUsd,
   RUNAWAY_DAILY_ROWS_READ,
   RUNAWAY_DAILY_ROWS_WRITTEN,
-  QUOTA_LIMITS_BY_TIER,
+  QUOTA_LIMITS_BY_TIER, QUOTA_LIMIT_FIELDS,
   UTC_DAY_MS, type AppTierQuotaEnv } from '../../dispatcher/src/dynamic/quota-policy';
 import { TenantObjectSupervisorDO, type SupervisorEnv, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { AppQuotaTier } from '../src/dynamic-worker-registry';
@@ -18,27 +18,33 @@ const identity = (n: number): SupervisorIdentity => ({
 });
 
 function makeAppQuotaNamespace(opts: { failing?: () => boolean; mode?: string } = {}) {
-  const env: AppTierQuotaEnv = { APP_TIER_QUOTA_MODE: opts.mode };
+  const env: AppTierQuotaEnv = { APP_TIER_QUOTA_MODE: opts.mode, APP_TIER_QUOTA_ENFORCE_LIMITS: Object.keys(QUOTA_LIMIT_FIELDS).join(',') };
   const store = new Map<string, unknown>();
   const puts = vi.fn();
   const ctx = { storage: {
     get: async (k: string) => store.get(k),
     put: async (k: string, v: unknown) => { puts(); store.set(k, structuredClone(v)); },
+    kv: { get: (k: string) => structuredClone(store.get(k)), put: (k: string, v: unknown) => store.set(k, structuredClone(v)) },
   } };
   const instances = new Map<string, AppQuotaDO>();
   const report = vi.fn();
+  const instance = (name: string) => {
+    let inst = instances.get(name);
+    if (!inst) {
+      inst = Object.create(AppQuotaDO.prototype, { ctx: { value: ctx }, env: { value: env } }) as AppQuotaDO;
+      instances.set(name, inst);
+    }
+    return inst;
+  };
   const ns = {
+    testEnv: env,
     idFromName: (name: string) => name,
     get: (name: string) => ({
+      recordQuotaTrip: (input: Parameters<AppQuotaDO['recordQuotaTrip']>[0]) => instance(name).recordQuotaTrip(input),
       report: async (input: Parameters<AppQuotaDO['report']>[0]) => {
         report(input);
         if (opts.failing?.()) throw new Error('unreachable');
-        let inst = instances.get(name);
-        if (!inst) {
-          inst = Object.create(AppQuotaDO.prototype, { ctx: { value: ctx }, env: { value: env } }) as AppQuotaDO;
-          instances.set(name, inst);
-        }
-        return inst.report(input);
+        return instance(name).report(input);
       },
     }),
   };
@@ -49,7 +55,7 @@ function makeShard(ns: unknown, tasks: Promise<unknown>[] = [], ae?: { writeData
   const ctx = { waitUntil: (p: Promise<unknown>) => { tasks.push(p); } };
   const shard = Object.create(TenantObjectSupervisorDO.prototype, {
     ctx: { value: ctx },
-    env: { value: Object.assign(modeEnv, { APP_QUOTA: ns, APP_USAGE_AE: ae }) as unknown as SupervisorEnv },
+    env: { value: Object.assign((ns as { testEnv: AppTierQuotaEnv }).testEnv, modeEnv, { APP_QUOTA: ns, APP_USAGE_AE: ae }) as unknown as SupervisorEnv },
   }) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
   const check = (n: number, tier: AppQuotaTier) => shard.enforceAppLimit(identity(n), 'org-1', tier) as Promise<unknown>;
   const note = (n: number, tier: AppQuotaTier, r: number, w: number) => { (shard as never as { noteAppQuotaUsage: (...a: unknown[]) => void }).noteAppQuotaUsage(identity(n), 'org-1', tier, r, w); };
@@ -64,7 +70,7 @@ describe('per-app daily quota', () => {
     return ae.mock.calls.map((c) => c[0] as { blobs: string[] }).filter((p) => p.blobs[2] === 'quota_trip');
   }
 
-  it('observes an app whose 10 shards are each small but over the runaway cap in total, never refusing while the switch is off', async () => {
+  it('deduplicates tier observations across ten shards without refusing in observe mode', async () => {
     const { ns } = makeAppQuotaNamespace();
     const ae = vi.fn();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -80,21 +86,23 @@ describe('per-app daily quota', () => {
       await expect(s.check(i, 'free')).resolves.toBeNull();
     }
     const trips = observed(ae);
-    expect(trips.length).toBe(10);
+    expect(trips.length).toBe(1);
     expect(trips[0].blobs[4]).toBe('app');
-    expect(trips[0].blobs[5]).toBe('observed');
-    expect(trips[0].blobs[6]).toBe('runaway');
-    expect(warn.mock.calls.filter((c) => String(c[0]).includes('observe-only')).length).toBe(10); // once per shard (per app per DO)
+    expect(trips[0].blobs[5]).toBe('would_block');
+    expect(trips[0].blobs[6]).toBe('daily_rows_written');
+    expect(warn.mock.calls.some(([message]) => String(message).includes('over daily cap'))).toBe(false);
   });
 
-  it('logs once per day per shard however often it is checked', async () => {
+  it('observes once per app however often it is checked', async () => {
     const { ns } = makeAppQuotaNamespace();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const s = makeShard(ns);
+    const ae = vi.fn();
+    const s = makeShard(ns, [], { writeDataPoint: ae });
     s.note(1, 'free', 0, RUNAWAY_DAILY_ROWS_WRITTEN + 1);
     await s.drain();
     for (let i = 0; i < 5; i++) { vi.advanceTimersByTime(31_000); await s.check(1, 'free'); }
-    expect(warn.mock.calls.filter((c) => String(c[0]).includes('observe-only')).length).toBe(1);
+    expect(observed(ae)).toHaveLength(1);
+    expect(warn.mock.calls.some(([message]) => String(message).includes('over daily cap'))).toBe(false);
   });
 
   it('emits nothing when the total stays under the cap', async () => {
@@ -163,13 +171,14 @@ describe('per-app daily quota', () => {
     await expect(shard.check(1, 'exempt')).resolves.toBeNull();
   });
 
-  it('trips non-exempt tiers at exactly the runaway caps, writes or reads', () => {
+  it('observes non-exempt tiers at exactly their daily caps, writes or reads', () => {
     const day = currentUtcDayBucket();
     for (const tier of ['free', 'starter', 'pro'] as const) {
-      expect(checkAppQuota({ tier, day, rowsRead: 0, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN - 1 }).over).toBe(false);
-      expect(checkAppQuota({ tier, day, rowsRead: 0, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN })).toMatchObject({ over: true, reason: 'app_daily_rows_written' });
-      expect(checkAppQuota({ tier, day, rowsRead: RUNAWAY_DAILY_ROWS_READ - 1, rowsWritten: 0 }).over).toBe(false);
-      expect(checkAppQuota({ tier, day, rowsRead: RUNAWAY_DAILY_ROWS_READ, rowsWritten: 0 })).toMatchObject({ over: true, reason: 'app_daily_rows_read' });
+      const limits = QUOTA_LIMITS_BY_TIER[tier];
+      expect(checkAppQuota({ tier, day, rowsRead: 0, rowsWritten: limits.maxRowsWrittenPerDay - 1 }).over).toBe(false);
+      expect(checkAppQuota({ tier, day, rowsRead: 0, rowsWritten: limits.maxRowsWrittenPerDay })).toMatchObject({ over: true, reason: 'app_daily_rows_written' });
+      expect(checkAppQuota({ tier, day, rowsRead: limits.maxRowsReadPerDay - 1, rowsWritten: 0 }).over).toBe(false);
+      expect(checkAppQuota({ tier, day, rowsRead: limits.maxRowsReadPerDay, rowsWritten: 0 })).toMatchObject({ over: true, reason: 'app_daily_rows_read' });
     }
   });
 
@@ -202,7 +211,7 @@ describe('per-app daily quota', () => {
       await expect(s.check(1, tier)).resolves.toBeNull();
       expect(alerts(ae)).toHaveLength(1);
       expect(warn.mock.calls.filter((c) => c[1] && (c[1] as { event?: string }).event === 'app_usage_high')).toHaveLength(1);
-      expect(observed(ae)).toHaveLength(0);
+      expect(observed(ae)).toHaveLength(tier === 'free' ? 1 : 0);
       // next UTC day: fires again
       vi.setSystemTime(new Date(Math.ceil(Date.now() / UTC_DAY_MS) * UTC_DAY_MS + 1_000));
       s.note(1, tier, 0, 5_000_000);

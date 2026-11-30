@@ -603,6 +603,7 @@ describe('Bug 7: wrapper isolates __CHIRIDION_* env keys and snapshots __CHIRIDI
         __CHIRIDION_DO_BINDINGS: { STORE: 'Store' },
         __CHIRIDION_DO_ROUTER: { fetchObject: vi.fn(), rpcObject: vi.fn() },
         __CHIRIDION_QUOTA_LIMITS: liveLimits,
+        __CHIRIDION_ENFORCED_QUOTA_LIMITS: liveLimits,
       },
     );
 

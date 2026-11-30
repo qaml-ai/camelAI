@@ -672,9 +672,11 @@ interface DynamicWorkerOptions {
   quotaTier: AppQuotaTier;
   runtimeMode?: AppRuntimeMode;
   quotaLimits?: ShardQuotaLimits | null;
+  observedQuotaLimits?: ShardQuotaLimits | null;
   supervisorKey?: string;
   dailyRowsRead?: number;
   dailyRowsWritten?: number;
+  dailyQuotaDay?: number;
   preferBroker?: boolean;
   enableLogsTail?: boolean;
 }
@@ -696,9 +698,11 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     quotaTier,
     runtimeMode,
     quotaLimits,
+    observedQuotaLimits,
     supervisorKey,
     dailyRowsRead = 0,
     dailyRowsWritten = 0,
+    dailyQuotaDay,
     preferBroker = false,
     enableLogsTail = false,
   } = opts;
@@ -706,7 +710,9 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const { bundleSha, dispatchScriptName } = 'record' in opts ? opts.record : opts.bundleIdentity;
   // Quota mode changes must replace warm HTTP and DO isolates, whose native
   // metering patches capture an immutable limits snapshot at construction.
-  const quotaIdentity = quotaLimits ? JSON.stringify(quotaLimits) : 'observe';
+  const quotaIdentity = observedQuotaLimits || quotaLimits
+    ? JSON.stringify([observedQuotaLimits ?? null, quotaLimits ?? null])
+    : 'unlimited';
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
     : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
@@ -773,10 +779,12 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       });
     }
 
-    if (quotaLimits) {
-      dynamicEnv.__CHIRIDION_QUOTA_LIMITS = quotaLimits;
+    if (observedQuotaLimits || quotaLimits) {
+      dynamicEnv.__CHIRIDION_QUOTA_LIMITS = observedQuotaLimits ?? quotaLimits;
+      dynamicEnv.__CHIRIDION_ENFORCED_QUOTA_LIMITS = quotaLimits ?? null;
       dynamicEnv.__CHIRIDION_DAILY_ROWS_READ = dailyRowsRead;
       dynamicEnv.__CHIRIDION_DAILY_ROWS_WRITTEN = dailyRowsWritten;
+      dynamicEnv.__CHIRIDION_DAILY_QUOTA_DAY = dailyQuotaDay;
     }
 
     const globalOutbound = exports.OutboundGate

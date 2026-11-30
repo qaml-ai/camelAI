@@ -228,7 +228,7 @@ describe("dynamic-worker-registry helpers", () => {
 
 describe("quota-policy", () => {
   it("keeps the per-shard tier caps as reference data that block nothing", () => {
-    expect(resolveQuotaTier(undefined)).toBe("free");
+    expect(resolveQuotaTier(undefined)).toBe("exempt");
     expect(resolveQuotaTier("pro")).toBe("pro");
     expect(resolveQuotaTier("exempt")).toBe("exempt");
     expect(QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay).toBe(100_000);

@@ -3,7 +3,7 @@ import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import { finishMigrationAlarmHolds, importAndVerifyShards, pollMigratedApp } from '../scripts/lib/cohort-b-migration';
 import * as cohortMigration from '../scripts/lib/cohort-b-migration';
-import { cohortBDryRunPlan, main, parseArgs } from '../scripts/migrate-dynamic-workers';
+import { cohortBDryRunPlan, main, migrationQuotaTier, parseArgs } from '../scripts/migrate-dynamic-workers';
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER, verifyMigrationSignature } from '../workers/dispatcher/src/dynamic/migration-protocol';
 
 // These operator tests never build a bundle; avoid loading native esbuild inside jsdom.
@@ -17,6 +17,21 @@ const shard = {
   orgId: 'org-test',
 };
 const epoch = 1_800_000_000_000;
+
+describe('migration quota tier', () => {
+  it.each(['free', 'starter', 'pro', null])('protects enterprise billing status with plan %s', (billing_plan) => {
+    expect(migrationQuotaTier('app--ordinary', { billing_plan, billing_status: 'enterprise' }, 'free')).toBe('enterprise');
+  });
+
+  it('protects the enterprise plan and the explicit protected org list', () => {
+    expect(migrationQuotaTier('app--ordinary', { billing_plan: 'enterprise', billing_status: 'active' })).toBe('enterprise');
+    expect(migrationQuotaTier('app--seclock', { billing_plan: 'free', billing_status: 'active' }, 'free')).toBe('enterprise');
+  });
+
+  it('uses the current billing plan for ordinary paid organizations', () => {
+    expect(migrationQuotaTier('app--ordinary', { billing_plan: 'pro', billing_status: 'active' }, 'free')).toBe('pro');
+  });
+});
 
 function verifiedStatus() {
   return {

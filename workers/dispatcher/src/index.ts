@@ -114,6 +114,8 @@ export {
 interface Env {
   /** Tier quotas are enforced only by an explicit production/runtime opt-in. */
   APP_TIER_QUOTA_MODE?: string;
+  APP_TIER_QUOTA_ENFORCE_LIMITS?: string;
+  APP_QUOTA_PROTECTED_ORG_SLUGS?: string;
   DISPATCHER: {
     get(
       name: string,

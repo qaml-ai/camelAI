@@ -9,7 +9,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from './migration-protocol';
-import { emitAppUsageMetric, quotaExceededResponse, quotaLimitsForTier, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
+import { emitAppUsageMetric, observedQuotaLimitsForTier, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
 export interface OutboundGateEnv extends AppTierQuotaEnv {
   APP_USAGE_AE?: AnalyticsEngineDataset;
@@ -190,15 +190,6 @@ function outboundBlockedResponse(
     quotaTripped: true,
   });
   if (detail === 'budget') {
-    emitAppUsageMetric(env.APP_USAGE_AE, {
-      dispatchScriptName: props?.dispatchScriptName ?? 'unknown',
-      orgId: props?.orgId ?? '',
-      eventKind: 'quota_trip',
-      quotaTier,
-      reason: 'subrequests',
-      subrequests: requestCount,
-      quotaTripped: true,
-    });
     return quotaExceededResponse(quotaTier, 'subrequests');
   }
   return new Response(
@@ -219,11 +210,24 @@ function outboundBlockedResponse(
 export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGateProps> {
   async fetch(request: Request): Promise<Response> {
     const quotaTier = resolveQuotaTier(this.ctx.props?.quotaTier);
-    const limits = quotaLimitsForTier(quotaTier, this.env);
-    const maxSubrequests = limits ? (this.ctx.props?.maxSubrequests ?? limits.maxSubrequestsPerRequest) : 0;
+    const app = this.ctx.props?.dispatchScriptName;
+    const candidates = observedQuotaLimitsForTier(quotaTier, this.env, app);
+    const maxSubrequests = candidates ? (this.ctx.props?.maxSubrequests ?? candidates.maxSubrequestsPerRequest) : 0;
+    const budgetExceeded = async (count: number): Promise<boolean> => {
+      if (maxSubrequests <= 0 || count < maxSubrequests) return false;
+      await reportTierQuotaTrip(this.env, {
+        dispatchScriptName: app ?? 'unknown',
+        orgId: this.ctx.props?.orgId ?? '',
+        quotaTier,
+        reason: 'subrequests',
+        limit: maxSubrequests,
+        observed: count,
+      });
+      return (quotaLimitsForTier(quotaTier, this.env, app)?.maxSubrequestsPerRequest ?? 0) > 0;
+    };
 
     let requestCount = outboundGateRequestCounts.get(this) ?? 0;
-    if (maxSubrequests > 0 && requestCount >= maxSubrequests) {
+    if (await budgetExceeded(requestCount)) {
       return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, 'budget');
     }
 
@@ -274,7 +278,7 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
         throw new TypeError(`Too many redirects following ${request.url}`);
       }
       // Each followed hop is a subrequest of its own.
-      if (maxSubrequests > 0 && requestCount >= maxSubrequests) {
+      if (await budgetExceeded(requestCount)) {
         discardBody(response);
         return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, 'budget');
       }

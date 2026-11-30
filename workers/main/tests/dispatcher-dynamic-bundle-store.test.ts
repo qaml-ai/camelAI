@@ -18,7 +18,7 @@ import {
   secretsMasterKeyId,
 } from "../../dispatcher/src/dynamic/secret-crypto";
 import type { DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
-import { quotaLimitsForTier, type AppTierQuotaEnv } from "../../dispatcher/src/dynamic/quota-policy";
+import { observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from "../../dispatcher/src/dynamic/quota-policy";
 
 const SCRIPT = "demo--acme85";
 const WORKSPACE = "ws-1";
@@ -664,7 +664,7 @@ describe("dispatcher legacy integration env overlay", () => {
 
   it("replaces warm HTTP and DO isolates when quota mode changes and passes the trusted tier", () => {
     const record = makeRecord([]);
-    const env: AppTierQuotaEnv = { APP_TIER_QUOTA_MODE: "observe" };
+    const env: AppTierQuotaEnv = { APP_TIER_QUOTA_MODE: "observe", APP_TIER_QUOTA_ENFORCE_LIMITS: "daily_rows_written" };
     const capture = (supervisorKey?: string) => {
       const captured: { isolateId: string; code?: WorkerLoaderWorkerCode } = { isolateId: "" };
       loadDynamicUserWorker({
@@ -681,6 +681,8 @@ describe("dispatcher legacy integration env overlay", () => {
         envHash: "0",
         quotaTier: "free",
         quotaLimits: quotaLimitsForTier("free", env),
+        observedQuotaLimits: observedQuotaLimitsForTier("free", env),
+        dailyQuotaDay: 20_000,
         supervisorKey,
       });
       return { isolateId: captured.isolateId, env: captured.code?.env };
@@ -689,7 +691,11 @@ describe("dispatcher legacy integration env overlay", () => {
     const observedHttp = capture();
     const observedDo = capture("facet-1");
     expect(observedHttp.env).toMatchObject({ __CHIRIDION_QUOTA_TIER: "free" });
-    expect(observedDo.env).not.toHaveProperty("__CHIRIDION_QUOTA_LIMITS");
+    expect(observedDo.env).toMatchObject({
+      __CHIRIDION_QUOTA_LIMITS: { maxRowsWrittenPerDay: 100_000 },
+      __CHIRIDION_ENFORCED_QUOTA_LIMITS: null,
+      __CHIRIDION_DAILY_QUOTA_DAY: 20_000,
+    });
 
     env.APP_TIER_QUOTA_MODE = "enforce";
     expect(capture().isolateId).not.toBe(observedHttp.isolateId);
@@ -698,10 +704,50 @@ describe("dispatcher legacy integration env overlay", () => {
     expect(enforcedDo.env).toMatchObject({
       __CHIRIDION_QUOTA_TIER: "free",
       __CHIRIDION_QUOTA_LIMITS: { maxRowsWrittenPerDay: 100_000 },
+      __CHIRIDION_ENFORCED_QUOTA_LIMITS: { maxRowsWrittenPerDay: 100_000, maxRowsReadPerDay: 0 },
     });
 
     env.APP_TIER_QUOTA_MODE = "observe";
     expect(capture().isolateId).toBe(observedHttp.isolateId);
     expect(capture("facet-1").isolateId).toBe(observedDo.isolateId);
+  });
+
+  it("keeps protected HTTP and DO isolates unchanged across mode and enabled-limit changes", () => {
+    const name = "protected-app--seclock";
+    const record = { ...makeRecord([]), dispatchScriptName: name, appId: name };
+    const env: AppTierQuotaEnv = {
+      APP_QUOTA_PROTECTED_ORG_SLUGS: "seclock",
+      APP_TIER_QUOTA_MODE: "observe",
+    };
+    const capture = (supervisorKey?: string) => {
+      const quotaTier = resolveAppQuotaTier("free", env, name);
+      const result: { isolateId?: string; code?: WorkerLoaderWorkerCode } = {};
+      loadDynamicUserWorker({
+        loader: {
+          get: (id: string, makeCode: () => WorkerLoaderWorkerCode) => {
+            result.isolateId = id;
+            result.code = makeCode();
+            return {};
+          },
+        } as unknown as WorkerLoader,
+        record,
+        exports: {},
+        managedOverlay: [],
+        envHash: "0",
+        quotaTier,
+        quotaLimits: quotaLimitsForTier(quotaTier, env),
+        observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, env),
+        supervisorKey,
+      });
+      return result;
+    };
+    const http = capture();
+    const object = capture("protected-facet");
+    env.APP_TIER_QUOTA_MODE = "enforce";
+    env.APP_TIER_QUOTA_ENFORCE_LIMITS = "daily_rows_written,subrequests,do_hops";
+    expect(capture().isolateId).toBe(http.isolateId);
+    expect(capture("protected-facet").isolateId).toBe(object.isolateId);
+    expect(http.code?.env).not.toHaveProperty("__CHIRIDION_QUOTA_LIMITS");
+    expect(http.code?.env).not.toHaveProperty("__CHIRIDION_ENFORCED_QUOTA_LIMITS");
   });
 });

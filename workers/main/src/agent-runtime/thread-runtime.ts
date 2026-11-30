@@ -581,7 +581,7 @@ type RuntimeTurnInput = {
   text: string;
   clientMessageId: string;
   source?: string;
-  /** Trusted scheduler only: scheduled runs have separate per-plan bounds. */
+  /** Trusted scheduler only: clock-triggered runs have separate plan bounds. */
   skipCamelCodeAllowance?: boolean;
   waitUntil(promise: Promise<unknown>): void;
 };
@@ -652,6 +652,7 @@ async function sendRuntimeTurn(
   const marked = markThreadRunning(env, context, startedAt);
   let agentId: string;
   let request: { id?: unknown; state?: unknown; steeredInto?: unknown };
+  let usedV2 = input.row.runtimeVersion === "v2";
   let promptStarted = false;
   try {
     const row = input.row.runtimeVersion === "v2"
@@ -665,6 +666,7 @@ async function sendRuntimeTurn(
     // The message's uploads, attached as runtime files too (native images and
     // PDFs); alongside the configuration when the agent already exists.
     const v2 = row.runtimeVersion === "v2";
+    usedV2 = v2;
     const attach = v2 ? attachV2Uploads : attachUploads;
     const files = (row.agentId ? Promise.resolve(row.agentId) : configured)
       .then((id) => timed(timings, "uploads", () => attach(env, context, id, input.clientMessageId, text)));
@@ -750,22 +752,20 @@ async function sendRuntimeTurn(
     throw error;
   }
   input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true));
-  // Keep a user's model choice on every refused send, including a refusal
-  // from the runtime. CAS also preserves a model picked during this send.
-  let fallback = run.fallback;
-  if (fallback) {
+  // v2 fallbacks are per-turn: preserve the picker so replenished credits
+  // restore the chosen model. v1 retains its accepted-fallback persistence.
+  const fallback = run.fallback;
+  if (fallback && !usedV2) {
     try {
       const org = env.ORG.get(env.ORG.idFromName(context.orgId));
-      const updated = await org.updateThreadModel(
+      await org.updateThreadModel(
         context.threadId,
         normalizeLlmModel(fallback.toModel),
         context.userId ?? undefined,
         normalizeLlmModel(fallback.fromModel),
       );
-      if (!updated) fallback = null;
     } catch (error) {
       recordErrorEvent(env, { event: "runtime_thread_fallback_persist_failed", component: "runtime_thread", operation: "send", ...context, error });
-      fallback = null;
     }
   }
   // A retry of a request that already finished starts no run, whose events

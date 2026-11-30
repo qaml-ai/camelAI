@@ -123,6 +123,8 @@ export interface ChatEnv extends WorkspaceFilesystemEnv {
   TEST_LLM_REPLAY_URL?: string;
   /** Counts without refusing only when explicitly set to observe. */
   CAMEL_CODE_DAILY_LIMITS_MODE?: "enforce" | "observe";
+  /** Comma-separated org IDs or slugs exempt from the hosted daily allowance. */
+  CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS?: string;
   SELFHOST_AI_PROVIDER?: string;
   SELFHOST_AI_API_KEY?: string;
   SELFHOST_AI_BASE_URL?: string;

@@ -10,6 +10,7 @@ import { startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns"
 import { readCamelCodeDailyAllowance, reserveCamelCodeRuntimeTurn } from "../src/agent-runtime/camel-code-allowance";
 import { v2RuntimeUrl } from "../src/agent-runtime/runtime-api";
 import { createOrg, createUser, updateUserProfile, type TestEnv } from "./test-helpers";
+import type { WorkspaceCronDO } from "../src/workspace-cron";
 
 const testEnv = env as unknown as TestEnv;
 const RUNTIME = "https://allowance-runtime.test";
@@ -238,6 +239,23 @@ describe("camelCode runtime allowance admission", () => {
     expect(calls.some((call) => call.path.endsWith("/runs") || call.path.endsWith("/prompt"))).toBe(false);
   });
 
+  it.each(["v1", "v2"] as const)("returns the accepted %s fallback banner and persists only on v1", async (version) => {
+    const setup = await fixture("starter", version);
+    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 });
+    await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
+    fakeRuntime();
+    expect(await send(setup, "accepted-fallback", version === "v2" ? v2Env : runtimeEnv)).toMatchObject({
+      status: "accepted", fallback: { fromModel: "sonnet", toModel: CAMEL_CODE_LLM_MODEL },
+    });
+    expect((await setup.orgStub.getThread(setup.context.threadId))?.model)
+      .toBe(version === "v2" ? "sonnet" : CAMEL_CODE_LLM_MODEL);
+    if (version === "v2") {
+      await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 });
+      expect(await send(setup, "credits-restored", v2Env)).toMatchObject({ status: "accepted", fallback: null });
+      expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(1);
+    }
+  });
+
   it.each(["past_due", "canceled"] as const)("uses the Free allowance and payment recovery for %s billing", async (billingStatus) => {
     const setup = await fixture("pro");
     await setup.orgStub.updateBillingState({ billing_status: billingStatus, billing_credit_grant_total_cents: 1000 });
@@ -283,16 +301,21 @@ describe("camelCode runtime allowance admission", () => {
     expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(25);
   });
 
-  it.each(["enterprise", "personal_superuser"] as const)("exempts %s", async (exemption) => {
-    const setup = await fixture(exemption === "enterprise" ? "enterprise" : "team");
-    if (exemption === "personal_superuser") {
-      await exhaust(setup);
-      await updateUserProfile(testEnv, setup.context.userId, { is_superuser: true });
-    }
+  it("exempts enterprise", async () => {
+    const setup = await fixture("enterprise");
     fakeRuntime();
     expect(await send(setup, "exempt")).toMatchObject({ status: "accepted" });
-    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(exemption === "enterprise" ? 0 : 900);
+    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(0);
     expect(await readCamelCodeDailyAllowance(runtimeEnv, setup.context)).toBeNull();
+  });
+
+  it("caps a superuser's own org without an explicit org exemption", async () => {
+    const setup = await fixture();
+    await updateUserProfile(testEnv, setup.context.userId, { is_superuser: true });
+    await exhaust(setup);
+    fakeRuntime();
+    expect(await send(setup, "personal-not-exempt")).toMatchObject({ status: "error", code: "camel_code_daily_limit" });
+    expect(await readCamelCodeDailyAllowance(runtimeEnv, setup.context)).toMatchObject({ limit: 25, remaining: 0 });
   });
 
   it.each(["acting_superuser", "creator_superuser"] as const)("does not exempt a customer org for %s", async (exemption) => {
@@ -353,7 +376,7 @@ describe("camelCode runtime allowance admission", () => {
       ...setup.context, channelKind: "slack", systemMessage: "Channel context", message: "hello", clientMessageId: "slack_message",
     })).toMatchObject({ status: "accepted" });
     expect(await startScheduledRuntimeTurn(runtimeEnv, {
-      ...setup.context, runId: "scheduled_run", message: "scheduled hello",
+      ...setup.context, runId: "scheduled_run", trigger: "schedule", message: "scheduled hello",
     })).toMatchObject({ status: "accepted" });
     expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(1);
     await exhaust(setup);
@@ -361,8 +384,49 @@ describe("camelCode runtime allowance admission", () => {
       ...setup.context, channelKind: "email", systemMessage: "Email context", message: "blocked", clientMessageId: "email_message",
     })).toMatchObject({ status: "error", code: "camel_code_daily_limit", error: expect.stringContaining("25 free camelCode messages") });
     expect(await startScheduledRuntimeTurn(runtimeEnv, {
-      ...setup.context, runId: "scheduled_blocked", message: "blocked",
+      ...setup.context, runId: "scheduled_blocked", trigger: "schedule", message: "blocked",
     })).toMatchObject({ status: "accepted" });
     expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(25);
+  });
+
+  it("counts free manual run-now admissions once by runId and refuses at the daily limit", async () => {
+    const setup = await fixture();
+    const cronEnv = env as unknown as TestEnv & { WORKSPACE_CRON: DurableObjectNamespace<WorkspaceCronDO> };
+    const cron = cronEnv.WORKSPACE_CRON.get(cronEnv.WORKSPACE_CRON.idFromName(setup.context.workspaceId));
+    const prompt = await cron.createScheduledPrompt({
+      workspaceId: setup.context.workspaceId, name: "Manual digest", prompt: "Summarize.",
+      cronExpression: "0 9 * * *", createdBy: setup.context.userId, enabled: false,
+    });
+    setup.context.threadId = prompt.thread_id;
+    await setup.orgStub.updateThreadModel(prompt.thread_id, CAMEL_CODE_LLM_MODEL);
+    await setup.orgStub.pinThreadRuntime(prompt.thread_id, null, "v1");
+    const calls = fakeRuntime();
+    // Exercise the real cron manual entrypoint with a local fake runtime.
+    const runNow = () => runInDurableObject(cron, async (instance) => {
+      const target = instance as unknown as { env: ChatEnv };
+      const original = target.env;
+      target.env = runtimeEnv;
+      try {
+        return await instance.runScheduledPromptNow(setup.context.workspaceId, prompt.id);
+      } finally {
+        target.env = original;
+      }
+    });
+    expect(await runNow()).toMatchObject({ dispatch: { status: "success" } });
+    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(1);
+    const runs = await cron.listAutomationRuns(setup.context.workspaceId, { limitPerAutomation: 5 });
+    const run = runs[`scheduled_prompt:${prompt.id}`]![0]!;
+    expect(run.trigger).toBe("manual");
+    expect(await startScheduledRuntimeTurn(runtimeEnv, {
+      ...setup.context, trigger: "manual", runId: run.id, message: "Retry the same manual run.",
+    })).toMatchObject({ status: "accepted" });
+    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(1);
+    await exhaust(setup);
+    calls.length = 0;
+    expect(await runNow()).toMatchObject({
+      dispatch: { status: "error", error: expect.stringContaining("25 free camelCode messages") },
+    });
+    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(25);
+    expect(calls.some((call) => call.path.endsWith("/prompt") || call.path.endsWith("/runs"))).toBe(false);
   });
 });

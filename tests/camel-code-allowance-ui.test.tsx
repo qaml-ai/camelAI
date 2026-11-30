@@ -4,6 +4,7 @@ import { CamelCodeAllowanceIndicator } from "@/components/camel-code-allowance-i
 import { ChatApiErrorNotice } from "@/components/chat-api-error-notice";
 import { getChatApiErrorPresentation } from "@/lib/chat-api-errors";
 import { CAMEL_CODE_LLM_MODEL } from "@/lib/llm-provider-config";
+import type { Organization } from "@/types";
 import type { CamelCodeAllowanceSnapshot } from "@/lib/camel-code-allowance";
 import { camelCodeAllowanceSnapshot, getCamelCodeAllowancePlan } from "@/lib/camel-code-allowance";
 import { formatCamelCodePlanAllowance } from "@/components/billing/plan-picker-content";
@@ -141,11 +142,13 @@ describe("camelCode daily allowance UI", () => {
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
 
-  it("keeps active/trialing paid allowances and enterprise exemptions", () => {
-    for (const billing_status of ["active", "trialing"] as const) {
-      expect(camelCodeAllowanceSnapshot({ billing_plan: "pro", billing_status }, 0, now).limit).toBe(500);
+  it("keeps active/trialing and legacy paying allowances and enterprise exemptions", () => {
+    for (const billing_status of ["active", "trialing", "paying"] as const) {
+      expect(camelCodeAllowanceSnapshot({ billing_plan: "pro", billing_status: billing_status as Organization["billing_status"] }, 0, now).limit).toBe(500);
     }
     expect(getCamelCodeAllowancePlan({ billing_plan: "team", billing_status: "inactive" })).toBe("payg");
+    expect(getCamelCodeAllowancePlan({ billing_status: "paying" as Organization["billing_status"] })).toBe("starter");
+    expect(getCamelCodeAllowancePlan({ billing_plan: "enterprise", billing_status: "active" })).toBe("payg");
     expect(camelCodeAllowanceSnapshot({ billing_plan: "enterprise", billing_status: "enterprise" }, 0, now).limit).toBeNull();
   });
 

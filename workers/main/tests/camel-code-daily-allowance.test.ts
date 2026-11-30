@@ -209,23 +209,55 @@ describe("OrgDO camelCode daily allowance", () => {
     });
   });
 
-  it("limits legacy superuser exemption to their first owned, sole-member personal org and logs each decision", async () => {
+  it("does not infer an exemption from a solo creator or query UserDO", async () => {
     const personal = await fixture("team");
     const info = (await personal.getInfo())!;
     await updateUserProfile(testEnv, info.created_by, { is_superuser: true });
     const events: Array<{ blobs?: string[] }> = [];
     await runInDurableObject(personal, (instance) => {
       const internals = instance as unknown as { env: Record<string, unknown> };
-      internals.env = { ...internals.env, OBSERVABILITY_EVENTS: { writeDataPoint: (event: { blobs: string[] }) => events.push(event) } };
+      internals.env = {
+        ...internals.env,
+        USER: { idFromName: () => { throw new Error("Allowance must not call UserDO"); } },
+        OBSERVABILITY_EVENTS: { writeDataPoint: (event: { blobs: string[] }) => events.push(event) },
+      };
     });
-    await expect(personal.reserveCamelCodeDailyMessage(request("personal"))).resolves.toMatchObject({ limit: null, count: 0 });
-    const { org: other } = await createOrg(testEnv, "Customer org", info.created_by, { billingPlan: "payg" });
-    const otherOrg = testEnv.ORG.get(testEnv.ORG.idFromName(other.id));
-    await expect(otherOrg.reserveCamelCodeDailyMessage(request("customer"))).resolves.toMatchObject({ limit: 25, count: 1 });
-    const { userId } = await createUser(testEnv, `ordinary-${crypto.randomUUID()}@example.test`, "password123", "Member");
-    await personal.addMember(userId, "member", info.created_by);
-    await expect(personal.reserveCamelCodeDailyMessage(request("shared"))).resolves.toMatchObject({ limit: 900, count: 1 });
-    expect(events.filter((event) => event.blobs?.[0] === "camel_code_daily_limit_exemption").map((event) => event.blobs?.[4])).toEqual(["exempt", "counted"]);
+    await expect(personal.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ limit: 900, count: 0 });
+    await expect(personal.reserveCamelCodeDailyMessage(request("personal"))).resolves.toMatchObject({ limit: 900, count: 1 });
+    expect(events.filter((event) => event.blobs?.[0] === "camel_code_daily_limit_exemption")).toEqual([]);
+  });
+
+  it.each(["id", "slug"] as const)("exempts configured org %s without a lookup and logs only admissions", async (match) => {
+    const org = await fixture();
+    const info = (await org.getInfo())!;
+    const events: Array<{ blobs?: string[] }> = [];
+    const value = match === "id" ? info.id : info.slug;
+    await runInDurableObject(org, (instance) => {
+      const internals = instance as unknown as { env: Record<string, unknown> };
+      internals.env = {
+        ...internals.env,
+        CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS: `unrelated, , ${value} ,another-org`,
+        USER: { idFromName: () => { throw new Error("Allowance must not call UserDO"); } },
+        OBSERVABILITY_EVENTS: { writeDataPoint: (event: { blobs: string[] }) => events.push(event) },
+      };
+    });
+    await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ limit: null, count: 0 });
+    expect(events).toEqual([]);
+    await expect(org.reserveCamelCodeDailyMessage(request("staff"))).resolves.toMatchObject({ allowed: true, limit: null, count: 0 });
+    expect(events.filter((event) => event.blobs?.[0] === "camel_code_daily_limit_exemption").map((event) => event.blobs?.[3]))
+      .toEqual(["configured_org"]);
+    await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ limit: null, count: 0 });
+    expect(events.filter((event) => event.blobs?.[0] === "camel_code_daily_limit_exemption")).toHaveLength(1);
+  });
+
+  it("does not match partial org IDs or slugs in the exemption list", async () => {
+    const org = await fixture();
+    const info = (await org.getInfo())!;
+    await runInDurableObject(org, (instance) => {
+      const internals = instance as unknown as { env: Record<string, unknown> };
+      internals.env = { ...internals.env, CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS: `${info.id}-other,${info.slug}-other` };
+    });
+    await expect(org.reserveCamelCodeDailyMessage(request("ordinary"))).resolves.toMatchObject({ limit: 25, count: 1 });
   });
 
   it("claims each channel refusal notice atomically and expires old claims", async () => {

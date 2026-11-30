@@ -4246,6 +4246,11 @@ export class OrgDO extends DurableObject<DOEnv> {
         billing_credit_purchase_total_cents:
           (existingOrg.billing_credit_purchase_total_cents ?? 0) +
           normalizedAmountCents,
+        // Purchasing PAYG credits explicitly resumes credit-billed access
+        // after cancellation, just like choosing PAYG in billing settings.
+        ...(existingOrg.billing_plan === "payg"
+          ? { billing_subscription_canceled: false }
+          : {}),
       };
 
       this.sql.exec(
@@ -10730,43 +10735,17 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.usageControls.checkAccess(input);
   }
 
-  private async camelCodeAllowanceState(input: CamelCodeDailyAllowanceInput): Promise<CamelCodeAllowanceState> {
+  private camelCodeAllowanceState(input: CamelCodeDailyAllowanceInput): CamelCodeAllowanceState {
     const org = input.orgInfo ?? this.getInfoSync();
     if (!org) throw new Error("Organization not found");
     // A caller supplies the snapshot already fetched by turn preparation. This
     // method remains the sole RPC for allowance, recovery and exemption state.
-    const members = this.sql.exec<{ user_id: string; role: string }>(
-      "SELECT user_id, role FROM members LIMIT 2",
-    ).toArray();
-    let reason = "customer_org";
-    let exempt = isSelfhostRuntime(this.env) || org.billing_status === "enterprise";
-    if (exempt) {
-      reason = isSelfhostRuntime(this.env) ? "selfhost" : "enterprise";
-    } else if (members.length === 1 && members[0].user_id === org.created_by) {
-      // There is no staff/operator org flag in the identity schema. Legacy
-      // superuser access applies only to the creator's own personal org: their
-      // first owned membership, still containing only the creator. Merely
-      // creating or visiting a customer's org never exempts that org.
-      const creator = this.env.USER.get(this.env.USER.idFromName(org.created_by));
-      const profile = await creator.getProfile();
-      if (profile?.is_superuser) {
-        const owned = (await creator.getOrgs()).filter((membership) => membership.role === "owner");
-        const firstOwned = owned.sort((a, b) => a.joined_at - b.joined_at)[0];
-        exempt = firstOwned?.org_id === org.id;
-        reason = exempt ? "creator_personal_org" : "superuser_other_org";
-      }
-    }
-    recordObservabilityEvent(this.env, {
-      event: "camel_code_daily_limit_exemption",
-      component: "camel_code_allowance",
-      operation: reason,
-      status: exempt ? "exempt" : "counted",
-      orgId: org.id,
-      userId: input.userId,
-      workspaceId: input.workspaceId,
-      model: getCamelCodeAllowancePlan(org),
-      count: exempt ? 1 : 0,
-    });
+    // Read only org state and explicit operator configuration. Never infer a
+    // billing exemption from the creator's mutable UserDO privileges.
+    const explicitlyExempt = (this.env.CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS ?? "")
+      .split(",")
+      .some((value) => value.trim() !== "" && (value.trim() === org.id || value.trim() === org.slug));
+    const exempt = explicitlyExempt || isSelfhostRuntime(this.env) || org.billing_status === "enterprise";
     const member = input.userId ? this.sql.exec<{ role: string }>(
       "SELECT role FROM members WHERE user_id = ?", input.userId,
     ).toArray()[0] : undefined;
@@ -10790,15 +10769,28 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
   }
 
-  async getCamelCodeDailyAllowance(input: number | CamelCodeDailyAllowanceInput = {}) {
+  getCamelCodeDailyAllowance(input: number | CamelCodeDailyAllowanceInput = {}) {
     const options = typeof input === "number" ? { nowMs: input } : input;
-    const state = await this.camelCodeAllowanceState(options);
+    const state = this.camelCodeAllowanceState(options);
     const snapshot = this.camelCodeAllowance.get(options.nowMs ?? Date.now(), state);
     return options.observe ? { ...snapshot, limit: null, remaining: null } : snapshot;
   }
 
-  async reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
-    const state = await this.camelCodeAllowanceState(input);
+  reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
+    const state = this.camelCodeAllowanceState(input);
+    if (state.exempt) {
+      recordObservabilityEvent(this.env, {
+        event: "camel_code_daily_limit_exemption",
+        component: "camel_code_allowance",
+        operation: isSelfhostRuntime(this.env) ? "selfhost" : state.org.billing_status === "enterprise" ? "enterprise" : "configured_org",
+        status: "exempt",
+        orgId: state.org.id,
+        userId: input.userId,
+        workspaceId: input.workspaceId,
+        model: getCamelCodeAllowancePlan(state.org),
+        count: 1,
+      });
+    }
     return this.camelCodeAllowance.reserve(input, state);
   }
 

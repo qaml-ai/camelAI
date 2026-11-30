@@ -145,6 +145,33 @@ describe("OrgDO billing grant idempotency", () => {
       .toMatchObject({ billing_plan: "payg", billing_subscription_canceled: false });
   });
 
+  it("clears cancellation recovery when a canceled PAYG org buys credits, once per checkout", async () => {
+    const { userId } = await createUser(testEnv, testEmail(), "password", "Owner");
+    const { org } = await createOrg(testEnv, "Canceled credit checkout", userId, { billingPlan: "pro" });
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    await orgStub.updateBillingState({
+      billing_status: "canceled",
+      billing_subscription_id: "sub_canceled_credit_checkout",
+      billing_subscription_status: "canceled",
+    });
+    expect(await orgStub.getInfo()).toMatchObject({
+      billing_plan: "payg", billing_status: "inactive", billing_subscription_canceled: true,
+    });
+
+    expect(await orgStub.applyCreditCheckout("cs_resume_canceled_payg", 2500, "cus_canceled_payg")).toMatchObject({
+      applied: true,
+      org: { billing_plan: "payg", billing_status: "inactive", billing_subscription_canceled: false, billing_credit_purchase_total_cents: 2500 },
+    });
+    expect(await orgStub.getCamelCodeDailyAllowance({ userId })).toMatchObject({
+      plan: "payg", recovery: { kind: "free" },
+    });
+    expect(await orgStub.applyCreditCheckout("cs_resume_canceled_payg", 2500, "cus_canceled_payg")).toMatchObject({
+      applied: false,
+      org: { billing_subscription_canceled: false, billing_credit_purchase_total_cents: 2500 },
+    });
+    expect(await orgStub.getInfo()).toMatchObject({ billing_subscription_canceled: false });
+  });
+
   it("uses paid Team capacity locally without mutating billing", async () => {
     const { userId: ownerId } = await createUser(
       testEnv,

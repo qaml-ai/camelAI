@@ -36,6 +36,8 @@ export interface ScheduledTurnRequest {
   /** The prompt's creator, who the run acts for. */
   userId: string;
   runId: string;
+  /** Only clock-triggered runs are exempt; a manual run is a user turn. */
+  trigger: "schedule" | "manual";
   /** The scheduled message ("Scheduled prompt … fired at …" and the prompt). */
   message: string;
 }
@@ -98,8 +100,8 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     text: `<camelai system message>${RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION}</camelai system message>\n\n${request.message}`,
     clientMessageId: request.runId,
     source: "scheduled prompt",
-    // Cron frequency and run counts already have their own plan limits.
-    skipCamelCodeAllowance: true,
+    // Only timed runs have cron frequency/count bounds; run-now counts.
+    skipCamelCodeAllowance: request.trigger === "schedule",
     waitUntil: (promise) => { pending.push(promise); },
   });
   await Promise.allSettled(pending);

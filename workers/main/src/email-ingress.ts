@@ -3,6 +3,7 @@ import type { Env } from "./types.js";
 import { getOrgStub, getUserStub, getWorkspaceStub } from "./helpers/stubs.js";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths.js";
 import {
+  buildWorkspaceEmailSenderAddress,
   getWorkspaceEmailRoutingConfig,
   parseMailboxAddress,
   parseWorkspaceEmailAddress,
@@ -718,9 +719,15 @@ export async function handleWorkspaceEmailIngress(
       workspaceId: authorizedSender.workspaceId,
       messageId: normalizedMessageId || `${message.from}:${message.headers.get("date") || ""}:${message.headers.get("subject") || ""}`,
       reply: async (notice) => {
+        // Match agent email sends: use the workspace's current handle, never
+        // reflect the inbound recipient as an outbound sender.
+        const workspace = await getOrgStub(env, authorizedSender.orgId)
+          .getWorkspaceRecord(authorizedSender.workspaceId);
+        const emailHandle = workspace?.email_handle?.trim();
+        if (!emailHandle) return;
         if (!env.EMAIL) throw new Error("Email sending is not configured");
         return env.EMAIL.send({
-          from: message.to,
+          from: buildWorkspaceEmailSenderAddress(emailHandle, routingConfig.domain),
           to: message.from,
           subject: `Re: ${sanitizeHeaderValue(message.headers.get("subject") || "camelCode daily allowance")}`,
           text: notice,

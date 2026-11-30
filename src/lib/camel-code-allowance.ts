@@ -72,8 +72,11 @@ type AllowanceOrg = Pick<
 /** A stale paid plan must not retain its allowance after billing stops. */
 export function getCamelCodeAllowancePlan(org: AllowanceOrg): BillingPlan {
   if (org.billing_status === "enterprise") return "enterprise";
-  if (!["active", "trialing"].includes(org.billing_status)) return "payg";
-  return getOrgBillingPlan(org);
+  if (!["active", "trialing", "paying"].includes(org.billing_status)) return "payg";
+  const plan = getOrgBillingPlan(org);
+  // As with hosted capabilities, only an enterprise billing status grants
+  // the enterprise allowance; a stale enterprise plan is insufficient.
+  return plan === "enterprise" ? "payg" : plan;
 }
 
 export function getCamelCodeDailyLimit(org: AllowanceOrg): number | null {

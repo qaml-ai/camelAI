@@ -138,6 +138,16 @@ callback as a fallback. Non-shim/rolled-back scripts are refused with
 `errorCode: SHIM_NOT_GENERATED` before any upload.
 No source check can prove that an already-resident DO has switched implementations.
 
+Historical classes can remain exported after their application binding was removed.
+Their objects still appear in the namespace inventory, but the shim cannot address
+them and returns `WFP_IDENTITY_INVALID` before it validates the hex ID. During a
+real-run refresh, the operator now finds each such class's existing namespace by
+exact script, dispatch namespace, and class, then adds a migration-only binding to
+that namespace ID. It refuses missing or ambiguous namespace metadata before any
+upload. This neither creates a namespace nor changes or discards stored data; the
+objects still go through the normal import and verification gates. A read-only
+investigation must not refresh the shim or infer an empty object from this error.
+
 Before version 2 the only explicit 503 reachable at `/__migrate/freeze` was failed
 HMAC verification in the source DO: missing headers, invalid/expired timestamp,
 or mismatched signature/key. The other explicit 503 was public maintenance

@@ -1,0 +1,17 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "chiridion-scan-login",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["global_fetch_private_origin"],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Attach HOST/__scan/login* as an opt-in Workers Route in front of the app Custom Domain.
+  // Invocation telemetry at this layer can expose the original query string.
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false, "invocation_logs": false },
+    "traces": { "enabled": false }
+  },
+  "logpush": false
+}

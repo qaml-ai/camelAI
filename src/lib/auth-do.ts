@@ -34,6 +34,7 @@ import type { WorkspaceIntegrationRecord } from "../../workers/main/src/workspac
 import type { WorkspaceIntegrationDefinitionRecord } from "@/lib/integration-definition";
 import type { LlmProviderConfigRecord } from "./llm-provider-config";
 import { getAppIndexDatabase, getAppIndexReadDatabase } from "../../workers/main/src/app-index-db";
+import { SCAN_LOGIN_USER_ID_PREFIX } from "../../workers/main/src/scan-login-account";
 import {
   d1ReadMode,
   diffById,
@@ -154,55 +155,7 @@ export async function resetOnboardingForUser(
 
 // Session functions — signed cookies replace KV storage
 
-/**
- * Create a new signed session token. Returns the HMAC-signed token string
- * that should be set as the session cookie value.
- */
-export async function createSession(
-  env: AuthEnv,
-  userId: string,
-  orgId: string,
-  workspaceId: string | null = null,
-  userInfo?: { name?: string | null; email?: string | null },
-  options?: {
-    authSource?: SignedSessionData["auth_source"];
-    expiresAt?: number;
-    ssoConnectionId?: string;
-    ssoConfigVersion?: number;
-  },
-): Promise<{ signedToken: string; sessionData: SessionData }> {
-  const now = Date.now();
-  const sessionData: SessionData = {
-    user_id: userId,
-    org_id: orgId,
-    workspace_id: workspaceId,
-    created_at: now,
-    last_accessed: now,
-    expires_at: options?.expiresAt,
-    sso_connection_id: options?.ssoConnectionId ?? null,
-    sso_config_version: options?.ssoConfigVersion ?? null,
-    user_name: userInfo?.name ?? null,
-    user_email: userInfo?.email ?? null,
-    auth_source: options?.authSource ?? null,
-  };
-  const signedSession: SignedSessionData = {
-    user_id: userId,
-    org_id: orgId,
-    workspace_id: workspaceId,
-    created_at: now,
-    expires_at: options?.expiresAt,
-    sso_connection_id: options?.ssoConnectionId ?? null,
-    sso_config_version: options?.ssoConfigVersion ?? null,
-    user_name: userInfo?.name ?? null,
-    user_email: userInfo?.email ?? null,
-    auth_source: options?.authSource ?? null,
-  };
-  const signedToken = await createSignedSession(
-    env.TOKEN_SIGNING_SECRET,
-    signedSession,
-  );
-  return { signedToken, sessionData };
-}
+export { createSession } from "../../workers/main/src/session-issuance";
 
 /**
  * Re-sign a session with updated org/workspace. Returns new signed token.
@@ -783,6 +736,10 @@ export async function createOrg(
   name: string,
   createdBy: string,
 ): Promise<{ org: Organization; defaultWorkspaceId: string }> {
+  if (createdBy.startsWith(SCAN_LOGIN_USER_ID_PREFIX) &&
+      await env.USER.get(env.USER.idFromName(createdBy)).getScanLoginAccount()) {
+    throw new Error("Scan accounts cannot create organizations");
+  }
   const orgId = crypto.randomUUID();
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
   // createOrg now creates the default workspace internally
@@ -1726,6 +1683,10 @@ export async function acceptInvitation(
   invitationId: string,
   userId: string,
 ): Promise<boolean> {
+  if (userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX) &&
+      await env.USER.get(env.USER.idFromName(userId)).getScanLoginAccount()) {
+    return false;
+  }
   // Validate invitation exists and org is not archived
   const validatedInvitation = await getInvitation(env, orgId, invitationId);
   if (!validatedInvitation) return false;

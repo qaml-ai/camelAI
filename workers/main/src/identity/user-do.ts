@@ -35,6 +35,18 @@ import { D1MirrorOutbox, scheduleEarliestAlarm } from "./d1-mirror-outbox";
 import { getDefaultOnboardingPreferences, sanitizeOnboardingPreferences, toOnboardingPreferences } from "./onboarding";
 import { isSuperuserEmail, parseSuperuserEmails } from "./superuser";
 import { recordObservabilityEvent } from "../observability";
+import {
+  sameScanLoginAccount,
+  scanLoginAccountEmail,
+  SCAN_LOGIN_USER_ID_PREFIX,
+  type ScanLoginAccount,
+} from "../scan-login-account";
+import {
+  initializeScanLoginStorage,
+  redeemStoredScanLoginToken,
+  revokeStoredScanLoginToken,
+  storeScanLoginToken,
+} from "./scan-login-tokens";
 
 // Re-export for consumers that import from this module
 export type { OrgRole, BillingStatus } from "../../../../src/types";
@@ -43,6 +55,8 @@ const USER_ONBOARDING_KEY = "onboarding";
 const USER_SIGNUP_IP_KEY = "signup_ip";
 const USER_NEW_CAMEL_ACTIVATION_KEY = "new_camel_activation";
 const PASSWORD_RESET_NONCE_KEY = "password_reset_nonce";
+const SCAN_LOGIN_ACCOUNT_KEY = "scanLoginAccount";
+const SCAN_LOGIN_DISABLED_KEY = "scanLoginDisabled";
 const CHAT_GROUP_ICON_GENERATION_LEASE_MS = 2 * 60 * 1000;
 const CHAT_GROUP_ICON_MAX_CONCURRENCY = 3;
 
@@ -752,12 +766,16 @@ export class UserDO extends DurableObject<DOEnv> {
     return row ? pickExport(exportJson(row.value), "id email name") : null;
   }
 
-  async getProfile(): Promise<User | null> {
+  private readStoredProfile(): User | null {
     const rows = this.sql
-      .exec("SELECT value FROM profile WHERE key = ?", "data")
+      .exec<{ value: string }>("SELECT value FROM profile WHERE key = ?", "data")
       .toArray();
-    if (rows.length === 0) return null;
-    const profile = JSON.parse((rows[0] as { value: string }).value) as User;
+    return rows.length ? JSON.parse(rows[0].value) as User : null;
+  }
+
+  async getProfile(): Promise<User | null> {
+    const profile = this.readStoredProfile();
+    if (!profile) return null;
     let changed = false;
 
     if (typeof profile.is_superuser !== "boolean") {
@@ -849,12 +867,110 @@ export class UserDO extends DurableObject<DOEnv> {
   }
 
   async setProfile(profile: User): Promise<void> {
+    this.writeProfile(profile);
+  }
+
+  private writeProfile(profile: User): void {
+    if (profile.is_superuser && this.getScanLoginAccount()) {
+      throw new Error("Scan accounts cannot become superusers");
+    }
     this.sql.exec(
       "INSERT OR REPLACE INTO profile (key, value) VALUES (?, ?)",
       "data",
       JSON.stringify(profile),
     );
     this.markMirrorDirty();
+  }
+
+  getScanLoginAccount(): ScanLoginAccount | null {
+    return this.ctx.storage.kv.get<ScanLoginAccount>(SCAN_LOGIN_ACCOUNT_KEY) ?? null;
+  }
+
+  private matchesScanLoginAccount(account: ScanLoginAccount): boolean {
+    return sameScanLoginAccount(this.getScanLoginAccount() ?? undefined, account);
+  }
+
+  async provisionScanLoginAccount(account: ScanLoginAccount): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      if (this.matchesScanLoginAccount(account) && this.readStoredProfile()) return;
+      const email = scanLoginAccountEmail(account.id);
+      if (!account.id.startsWith(SCAN_LOGIN_USER_ID_PREFIX) ||
+          !this.ctx.id.equals(this.env.USER.idFromName(account.id)) ||
+          this.getScanLoginAccount() || this.readStoredProfile() ||
+          isSuperuserEmail(email, this.superuserAllowlist())) {
+        throw new Error("Cannot provision scan login profile");
+      }
+      const now = Date.now();
+      initializeScanLoginStorage(this.sql);
+      this.sql.exec(
+        "INSERT INTO orgs (org_id, role, joined_at, last_workspace_id) VALUES (?, 'member', ?, ?)",
+        account.orgId,
+        now,
+        account.workspaceId,
+      );
+      this.writeProfile({
+        id: account.id,
+        email,
+        name: account.name,
+        created_at: now,
+        email_verified_at: now,
+        is_superuser: false,
+        is_orphaned: false,
+        orphaned_at: null,
+        avatar: generateDefaultAvatar(account.name),
+      });
+      this.ctx.storage.kv.put(SCAN_LOGIN_ACCOUNT_KEY, account);
+    });
+    await this.updateOnboarding({ completed_at: Date.now() });
+  }
+
+  async disableScanLoginAccount(account: ScanLoginAccount): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      if (!this.matchesScanLoginAccount(account)) return;
+      this.ctx.storage.kv.put(SCAN_LOGIN_DISABLED_KEY, true);
+      // The normal session check rejects issuance times strictly before this value.
+      this.ctx.storage.kv.put("sessionInvalidatedAt", Math.max(
+        this.getSessionInvalidatedAt() ?? 0, Date.now() + 1,
+      ));
+      this.sql.exec("DELETE FROM scan_login_tokens");
+      this.deleteUserIdentity();
+    });
+  }
+
+  private eligibleScanLoginProfile(account: ScanLoginAccount): User | null {
+    if (!this.matchesScanLoginAccount(account) ||
+        this.ctx.storage.kv.get<boolean>(SCAN_LOGIN_DISABLED_KEY)) return null;
+    const profile = this.readStoredProfile();
+    if (!profile || profile.id !== account.id || profile.is_superuser !== false ||
+        profile.is_orphaned || profile.email !== scanLoginAccountEmail(account.id) ||
+        isSuperuserEmail(profile.email, this.superuserAllowlist())) return null;
+    if (this.sql.exec("SELECT 1 FROM profile WHERE key = 'password_hash'").toArray().length ||
+        this.sql.exec("SELECT 1 FROM oauth_providers LIMIT 1").toArray().length) return null;
+    const [membership, ...otherOrgs] = this.sql.exec<{ org_id: string; role: string }>(
+      "SELECT org_id, role FROM orgs LIMIT 2",
+    ).toArray();
+    return !otherOrgs.length && membership?.org_id === account.orgId &&
+      membership.role === "member" ? profile : null;
+  }
+
+  storeScanLoginToken(account: ScanLoginAccount, hash: string): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.eligibleScanLoginProfile(account)) return false;
+      storeScanLoginToken(this.sql, hash);
+      return true;
+    });
+  }
+
+  revokeScanLoginToken(account: ScanLoginAccount, hashPrefix: string): boolean {
+    return this.matchesScanLoginAccount(account) && revokeStoredScanLoginToken(this.sql, hashPrefix);
+  }
+
+  async redeemScanLoginToken(account: ScanLoginAccount, hash: string, ip: string): Promise<string | null> {
+    const signingSecret = this.env.TOKEN_SIGNING_SECRET;
+    if (!signingSecret) throw new Error("Session signing is unavailable");
+    return redeemStoredScanLoginToken(
+      this.ctx.storage, account, () => this.eligibleScanLoginProfile(account), hash, ip, signingSecret,
+    );
   }
 
   async getPasswordHash(): Promise<string | null> {
@@ -2225,6 +2341,10 @@ export class UserDO extends DurableObject<DOEnv> {
    * Wipes profile, org memberships, OAuth providers, onboarding, and password.
    */
   async hardDeleteUser(): Promise<void> {
+    this.deleteUserIdentity();
+  }
+
+  private deleteUserIdentity(): void {
     this.sql.exec("DELETE FROM profile");
     this.sql.exec("DELETE FROM orgs");
     this.sql.exec("DELETE FROM oauth_providers");

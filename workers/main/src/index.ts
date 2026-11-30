@@ -29,6 +29,10 @@ import {
 
 // Route handlers
 import { handleAdminMcp } from './routes/admin-mcp.js';
+import { handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from './routes/scan-login-admin.js';
+import { handleScanLoginDoor, mintScanLoginToken, revokeScanLoginToken, scanLoginAppOrigin } from './routes/scan-login-door.js';
+import { createScanLoginAccount, listScanLoginAccounts, removeScanLoginAccount } from './scan-login-account.js';
+import { SCAN_LOGIN_PATH } from './scan-login-handoff.js';
 import { handleAgentMcp } from './routes/agent-mcp.js';
 import { handleAgentRuntimeEvents } from './routes/agent-runtime-events.js';
 import { handleAgentRuntimeV2Events } from './routes/agent-runtime-v2-events.js';
@@ -272,8 +276,23 @@ const reactRouterHandler = createRequestHandler(
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const startedAt = Date.now();
     const url = new URL(req.url);
+    // Keep credential-bearing endpoints out of application request instrumentation.
+    if (url.pathname === SCAN_LOGIN_PATH) return handleScanLoginDoor(req, env);
+    if (url.pathname === SCAN_LOGIN_ADMIN_PATH) {
+      const token = env.SCAN_LOGIN_ADMIN_TOKEN?.trim();
+      const adminToken = url.origin !== scanLoginAppOrigin(env) ||
+        token === env.ADMIN_API_KEY?.trim() || token === env.TOKEN_SIGNING_SECRET?.trim() ||
+        token === env.SCAN_LOGIN_SECRET?.trim() ? undefined : token;
+      return handleScanLoginAdmin(req, adminToken, {
+        listAccounts: () => listScanLoginAccounts(env),
+        createAccount: (name) => createScanLoginAccount(env, name),
+        removeAccount: (name) => removeScanLoginAccount(env, name),
+        mintToken: () => mintScanLoginToken(env),
+        revokeToken: (hashPrefix) => revokeScanLoginToken(env, hashPrefix),
+      });
+    }
+    const startedAt = Date.now();
     const method = req.method;
     const normalizedPath = normalizePathForObservability(url.pathname);
     const obsCtx = createRequestObservabilityContext(req);

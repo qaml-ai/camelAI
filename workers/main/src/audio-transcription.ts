@@ -1,8 +1,10 @@
 export const AUDIO_TRANSCRIPTION_MAX_BYTES = 25 * 1024 * 1024;
 
+type AudioTranscriptionModel = "@cf/openai/whisper-large-v3-turbo" | "@cf/openai/whisper";
+
 export interface AudioTranscriptionAiBinding {
   run(
-    model: string,
+    model: AudioTranscriptionModel,
     input: { audio: string; task?: "transcribe" | "translate"; language?: string },
   ): Promise<{ text?: string; vtt?: string; word_count?: number }>;
 }

@@ -1069,9 +1069,10 @@ function toGatewayPayload(
   input: unknown,
   model: string,
 ): Record<string, unknown> {
-  const payload = input && typeof input === "object" && !Array.isArray(input)
-    ? { ...(input as Record<string, unknown>), model }
-    : { model };
+  const payload: Record<string, unknown> & { model: string } =
+    input && typeof input === "object" && !Array.isArray(input)
+      ? { ...(input as Record<string, unknown>), model }
+      : { model };
   if (payload.stream === true) {
     const streamOptions = asRecord(payload.stream_options) ?? {};
     return {

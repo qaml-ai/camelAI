@@ -27,6 +27,13 @@ export interface ConnectionsServiceProps {
 
 const LEGACY_CONNECTION_INVOKE_METHOD = ["_", "_", "invoke"].join("") as "__invoke";
 
+// This named RPC entrypoint exposes the legacy CONNECTIONS.test method. The
+// workerd test-runner hook of the same name is outside its RPC contract.
+const ConnectionsEntrypoint: abstract new (
+  ctx: ExecutionContext,
+  env: ConnectionsRuntimeEnv,
+) => Omit<WorkerEntrypoint<ConnectionsRuntimeEnv, ConnectionsServiceProps>, 'test'> = WorkerEntrypoint;
+
 /** The same implementation serves the broker and legacy service bindings. */
 export function createConnectionsService(
   scope: VirtualServiceScope<ConnectionsRuntimeEnv, ConnectionsServiceProps>,
@@ -88,10 +95,10 @@ export function createConnectionsService(
  * When CONNECTIONS_BINDING_ENABLED is false, every method fails closed so
  * already-deployed apps cannot pull connection-backed data.
  */
-export class ConnectionsService extends WorkerEntrypoint<
-  ConnectionsRuntimeEnv,
-  ConnectionsServiceProps
-> {
+export class ConnectionsService extends ConnectionsEntrypoint {
+  declare protected ctx: ExecutionContext<ConnectionsServiceProps>;
+  declare protected env: ConnectionsRuntimeEnv;
+
   get #service() {
     return createConnectionsService({
       env: this.env,

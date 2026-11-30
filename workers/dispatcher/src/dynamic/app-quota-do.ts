@@ -47,7 +47,7 @@ export class AppQuotaDO extends DurableObject {
       this.state.rowsWritten += written;
       dirty = true;
     }
-    const verdict = checkAppQuota({ tier: input.tier, day, ...this.state });
+    const verdict = checkAppQuota({ tier: input.tier, ...this.state });
     let alerted = false;
     if ((verdict.costUsd ?? 0) >= APP_USAGE_ALERT_USD_PER_DAY && this.state.alertedDay !== day) {
       this.state.alertedDay = day;

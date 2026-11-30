@@ -1,6 +1,7 @@
 import type {
   AssistantMessage,
   ImageContent,
+  JsonObject,
   Message,
   TextContent,
   Tool,
@@ -191,20 +192,19 @@ function openAiToolCallToPi(call: unknown): ToolCall | null {
   const name = typeof fn?.name === "string" ? fn.name : "";
   if (!id || !name) return null;
 
-  let args: Record<string, unknown> = {};
-  const rawArgs = fn?.arguments;
+  let rawArgs = fn?.arguments;
   if (typeof rawArgs === "string" && rawArgs.trim()) {
     try {
-      const parsed = JSON.parse(rawArgs) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        args = parsed as Record<string, unknown>;
-      }
+      rawArgs = JSON.parse(rawArgs) as unknown;
     } catch {
       // Malformed historical tool arguments replay as an empty object.
+      rawArgs = undefined;
     }
-  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-    args = rawArgs as Record<string, unknown>;
   }
+  // OpenAI-compatible callers may pass the JSON object already decoded.
+  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? rawArgs as JsonObject
+    : {};
   return { type: "toolCall", id, name, arguments: args };
 }
 

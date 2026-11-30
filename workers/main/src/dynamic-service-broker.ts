@@ -33,7 +33,7 @@ import { executeVirtualAiRun, type AIVirtualBindingProps } from './ai-virtual-bi
 import { createCamelAiService } from './camelai-service.js';
 import { createConnectionsService } from './connections-service.js';
 import { createDataProxyService } from './data-proxy-service.js';
-import { createAnalysisAppService } from './analysis-service.js';
+import { createAnalysisAppService, type AnalysisServiceProps } from './analysis-service.js';
 import { createWarehouseService } from './warehouse-service.js';
 import type { VirtualServiceScope } from './virtual-service-scope.js';
 import type { Env } from './types.js';
@@ -130,17 +130,20 @@ function withTimeout<T>(
   });
 }
 
-function tenantScope(props: Record<string, unknown>): {
+function tenantScope(props: AIVirtualBindingProps): {
   orgId: string | null;
   workspaceId: string | null;
   userId: string | null;
 } {
-  const pick = (key: string): string | null =>
-    typeof props[key] === 'string' ? (props[key] as string) : null;
+  const pick = (key: keyof AIVirtualBindingProps): string | null => {
+    const value = props[key];
+    return typeof value === 'string' ? value : null;
+  };
   return { orgId: pick('orgId'), workspaceId: pick('workspaceId'), userId: pick('userId') };
 }
 
-type BrokerScope = VirtualServiceScope<Env, Record<string, unknown>>;
+type BrokerProps = AIVirtualBindingProps & AnalysisServiceProps;
+type BrokerScope = VirtualServiceScope<Env, BrokerProps>;
 type InProcessDispatch = (
   scope: BrokerScope,
   serviceName: BrokeredVirtualServiceName,
@@ -149,9 +152,7 @@ type InProcessDispatch = (
 ) => Promise<unknown>;
 
 /** No WorkerEntrypoint instances or loopback RPC stubs are created here. */
-const dispatchInProcess: InProcessDispatch = async (scope, serviceName, method, args) => {
-  // Tenant props are supplied by the trusted dispatcher, as for legacy bindings.
-  const serviceScope = { ...scope, props: scope.props as AIVirtualBindingProps };
+const dispatchInProcess: InProcessDispatch = async (serviceScope, serviceName, method, args) => {
   const service = (() => {
     switch (serviceName) {
       case 'AIVirtualBinding':
@@ -331,7 +332,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
 
   async invoke(
     serviceName: BrokeredVirtualServiceName,
-    props: Record<string, unknown>,
+    props: BrokerProps,
     method: string,
     args: unknown[],
     options?: BrokerInvokeOptions,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { AdminMcpOAuthProvider } from "../src/admin-mcp-oauth";
 import { getAppIndexDatabase } from "../src/app-index-db";
+import { handleAdminApi } from "../src/routes/admin/index";
 import { handleAdminMcp } from "../src/routes/admin-mcp";
 import { handleOAuthMetadata, handleResourceMetadata } from "../src/routes/well-known";
 import type { Env as WorkerEnv } from "../src/types";
@@ -250,6 +251,82 @@ describe("admin MCP OAuth resource", () => {
       client_name: "Untrusted Cursor callback path",
       redirect_uris: ["cursor://anysphere.cursor-mcp/other"],
     })).rejects.toMatchObject({ error: "invalid_client_metadata" });
+  });
+
+  it("rejects arbitrary external HTTPS redirect URIs during dynamic registration while allowing known MCP clients", async () => {
+    const oauth = new AdminMcpOAuthProvider(testEnv.APP_KV, testEnv.USER);
+
+    await expect(oauth.registerClient({
+      client_name: "Phishing Client",
+      redirect_uris: ["https://attacker.example/steal"],
+    })).rejects.toMatchObject({ error: "invalid_client_metadata" });
+    await expect(oauth.registerClient({
+      client_name: "Lookalike Claude",
+      redirect_uris: ["https://claude.ai.attacker.example/api/mcp/auth_callback"],
+    })).rejects.toMatchObject({ error: "invalid_client_metadata" });
+    await expect(oauth.registerClient({
+      client_name: "Wrong Claude path",
+      redirect_uris: ["https://claude.ai/other"],
+    })).rejects.toMatchObject({ error: "invalid_client_metadata" });
+
+    const knownClient = await oauth.registerClient({
+      client_name: "Claude Desktop",
+      redirect_uris: [
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://claude.com/api/mcp/auth_callback",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://vscode.dev/redirect",
+        "https://localhost:8443/callback",
+      ],
+    });
+    expect(knownClient.redirect_uris).toHaveLength(5);
+
+    // Pre-existing dynamically registered clients with untrusted HTTPS redirects are also rejected on validateClient.
+    await testEnv.APP_KV.put(
+      "admin_mcp_client:legacy_poisoned_client",
+      JSON.stringify({
+        client_id: "legacy_poisoned_client",
+        client_name: "Legacy Poisoned",
+        redirect_uris: ["https://attacker.example/steal"],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        created_at: Math.floor(Date.now() / 1000),
+      }),
+    );
+    await expect(
+      oauth.validateClient("legacy_poisoned_client", "https://attacker.example/steal"),
+    ).resolves.toBe(false);
+  });
+
+  it("validates ADMIN_API_KEY with constant-time comparison", async () => {
+    const adminEnv = { ...testEnv, ADMIN_API_KEY: "super-secret-admin-key" };
+
+    for (const bearer of ["wrong", "super-secret-admin-ke", "super-secret-admin-key-extra", "super-secret-admin-kez"]) {
+      const req = new Request("https://example.com/api/admin/stats", {
+        headers: { Authorization: `Bearer ${bearer}` },
+      });
+      const res = await handleAdminApi({
+        req,
+        env: adminEnv,
+        ctx: {} as ExecutionContext,
+        url: new URL(req.url),
+        match: [] as unknown as RegExpMatchArray,
+      });
+      expect(res?.status).toBe(401);
+    }
+
+    const okReq = new Request("https://example.com/api/admin/openapi.json", {
+      headers: { Authorization: "Bearer super-secret-admin-key" },
+    });
+    const okRes = await handleAdminApi({
+      req: okReq,
+      env: adminEnv,
+      ctx: {} as ExecutionContext,
+      url: new URL(okReq.url),
+      match: [] as unknown as RegExpMatchArray,
+    });
+    expect(okRes?.status).toBe(200);
   });
 
   it("requires redirect_uri during authorization-code token exchange", async () => {

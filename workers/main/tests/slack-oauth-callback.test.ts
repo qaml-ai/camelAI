@@ -492,4 +492,154 @@ describe("handleSlackOAuthCallback", () => {
       bot_user_id: "B_A",
     });
   });
+
+  it("allows legitimate reauth when reauth_integration_id matches the workspace's existing Slack integration", async () => {
+    const teamId = `T_REAUTH_${crypto.randomUUID()}`;
+    const realRegistry = cfEnv.SLACK_TEAM_REGISTRY.get(
+      cfEnv.SLACK_TEAM_REGISTRY.idFromName(teamId),
+    );
+    await realRegistry.upsertInstallation({
+      workspace_id: "ws_1",
+      org_id: "org_1",
+      integration_id: "int_existing",
+      team_id: teamId,
+      bot_user_id: "B_OLD",
+      updated_at: Date.now() - 5_000,
+    });
+
+    const { env, orgStub } = createEnv();
+    env.SLACK_TEAM_REGISTRY = cfEnv.SLACK_TEAM_REGISTRY as never;
+    orgStub.getWorkspaceIntegration.mockResolvedValue({
+      id: "int_existing",
+      integration_type: "slack",
+      name: "Acme",
+      config: JSON.stringify({ team_id: teamId, team_name: "Acme", bot_user_id: "B_OLD" }),
+      credentials_encrypted: "old-encrypted",
+    } as never);
+
+    const state = await createIntegrationOAuthState(
+      env.SESSIONS,
+      "slack",
+      "ws_1",
+      "user_1",
+      "/connections",
+      { reauth_integration_id: "int_existing" },
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          ok: true,
+          access_token: "xoxb-reauthed",
+          token_type: "bot",
+          scope: "chat:write,team:read",
+          bot_user_id: "B_NEW",
+          app_id: "A123",
+          team: { id: teamId, name: "Acme" },
+        }),
+      ),
+    );
+
+    const response = await handleSlackOAuthCallback({
+      env,
+      url: new URL(
+        `https://camelai.dev/api/integrations/slack/callback?code=code-reauth&state=${state}`,
+      ),
+    } as never);
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "https://camelai.dev/connections?success=slack_connected",
+    );
+    expect(orgStub.createWorkspaceIntegration).not.toHaveBeenCalled();
+    expect(orgStub.updateWorkspaceIntegration).toHaveBeenCalledWith(
+      "ws_1",
+      "int_existing",
+      expect.objectContaining({ name: "Acme" }),
+      "user_1",
+    );
+
+    const finalRecords = await realRegistry.listInstallations();
+    expect(finalRecords).toHaveLength(1);
+    expect(finalRecords[0]).toMatchObject({
+      org_id: "org_1",
+      workspace_id: "ws_1",
+      integration_id: "int_existing",
+      team_id: teamId,
+      bot_user_id: "B_NEW",
+    });
+  });
+
+  it("rejects reauth that switches to a Slack team owned by another workspace", async () => {
+    const { env, orgStub, slackTeamRegistryStub } = createEnv();
+    const victimOrgStub = {
+      getWorkspaceRecord: vi.fn(async () => ({
+        id: "ws_victim",
+        org_id: "org_victim",
+        archived: false,
+      })),
+      getWorkspaceIntegration: vi.fn(async () => ({
+        id: "int_victim",
+        integration_type: "slack",
+        config: JSON.stringify({ team_id: "T_VICTIM", team_name: "Victim" }),
+      })),
+    };
+    env.ORG.get = vi.fn((id: string) =>
+      id === "org_victim" ? victimOrgStub : orgStub,
+    ) as never;
+    orgStub.getWorkspaceIntegration.mockResolvedValue({
+      id: "int_existing",
+      integration_type: "slack",
+      name: "Acme",
+      config: JSON.stringify({ team_id: "T_OWN", team_name: "Acme" }),
+      credentials_encrypted: "old-encrypted",
+    } as never);
+    slackTeamRegistryStub.listInstallations.mockResolvedValue([
+      {
+        workspace_id: "ws_victim",
+        org_id: "org_victim",
+        integration_id: "int_victim",
+        team_id: "T_VICTIM",
+        bot_user_id: "B_VICTIM",
+        updated_at: Date.now() - 1000,
+      },
+    ]);
+
+    const state = await createIntegrationOAuthState(
+      env.SESSIONS,
+      "slack",
+      "ws_1",
+      "user_1",
+      "/connections",
+      { reauth_integration_id: "int_existing" },
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          ok: true,
+          access_token: "xoxb-hijack",
+          token_type: "bot",
+          scope: "chat:write,team:read",
+          bot_user_id: "B_HIJACK",
+          app_id: "A123",
+          team: { id: "T_VICTIM", name: "Victim" },
+        }),
+      ),
+    );
+
+    const response = await handleSlackOAuthCallback({
+      env,
+      url: new URL(
+        `https://camelai.dev/api/integrations/slack/callback?code=code-reauth&state=${state}`,
+      ),
+    } as never);
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "https://camelai.dev/connections?error=slack_team_already_connected",
+    );
+    expect(orgStub.updateWorkspaceIntegration).not.toHaveBeenCalled();
+    expect(slackTeamRegistryStub.upsertInstallation).not.toHaveBeenCalled();
+  });
 });

@@ -37,6 +37,14 @@ function hasAdminMcpScope(scope: string): boolean {
   return scope.split(/\s+/).includes(ADMIN_MCP_SCOPE);
 }
 
+export function formatAdminOAuthRedirectDestination(redirectUri: string): string {
+  const parsed = new URL(redirectUri);
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+  return `${parsed.protocol}//${parsed.host}`;
+}
+
 export async function loader({ request, context }: Route.LoaderArgs) {
   const env = getEnv(context);
   const oauth = getAdminMcpOAuth(env);
@@ -74,8 +82,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     return new OAuthError("invalid_target", "Invalid resource").toResponse();
   }
 
+  const registeredClient = await oauth.getClient(params.clientId);
+  const clientName =
+    registeredClient?.client_name?.trim() ||
+    (oauth.isStaticClient(params.clientId) ? "Configured Admin MCP Client" : null);
+  const redirectDestination = formatAdminOAuthRedirectDestination(params.redirectUri);
+
   return {
     ...params,
+    clientName,
+    redirectDestination,
     resource,
     authorizeUrl: url.pathname + url.search,
     userName: authContext.user.name || authContext.user.email || authContext.user.id,
@@ -149,7 +165,9 @@ export default function AdminMcpAuthorizePage({ loaderData }: Route.ComponentPro
       }
     | {
         clientId: string;
+        clientName: string | null;
         redirectUri: string;
+        redirectDestination: string;
         responseType: string;
         codeChallenge: string;
         codeChallengeMethod: string;
@@ -173,6 +191,8 @@ export default function AdminMcpAuthorizePage({ loaderData }: Route.ComponentPro
     );
   }
 
+  const displayClientName = data.clientName || "Unnamed MCP client";
+
   return (
     <div className="flex min-h-svh items-center justify-center bg-background p-4">
       <Card className="w-full max-w-md">
@@ -182,7 +202,7 @@ export default function AdminMcpAuthorizePage({ loaderData }: Route.ComponentPro
           </div>
           <CardTitle>Authorize Admin MCP</CardTitle>
           <CardDescription>
-            Allow this MCP client to access the camelAI admin API as {data.userName}.
+            Allow <span className="font-medium text-foreground">{displayClientName}</span> to access the camelAI admin API as {data.userName}.
           </CardDescription>
         </CardHeader>
         <form method="POST" action={data.authorizeUrl}>
@@ -196,7 +216,28 @@ export default function AdminMcpAuthorizePage({ loaderData }: Route.ComponentPro
             <input type="hidden" name="scope" value={data.scope} />
             <input type="hidden" name="resource" value={data.resource} />
 
+            <div className="space-y-3 rounded-lg border bg-muted/50 p-3 text-xs/relaxed">
+              <div>
+                <div className="font-medium text-foreground">Client</div>
+                <div className="text-foreground">{displayClientName}</div>
+                <div className="font-mono text-[11px] break-all text-muted-foreground">
+                  {data.clientId}
+                </div>
+              </div>
+              <div>
+                <div className="font-medium text-foreground">Redirect destination</div>
+                <div className="font-mono font-medium text-foreground break-all">
+                  {data.redirectDestination}
+                </div>
+                <div className="font-mono text-[11px] break-all text-muted-foreground">
+                  {data.redirectUri}
+                </div>
+              </div>
+            </div>
+
             <div className="rounded-lg border bg-muted/50 p-3 text-xs/relaxed text-muted-foreground">
+              Clicking Authorize will send an admin authorization code to{" "}
+              <span className="font-mono font-medium text-foreground break-all">{data.redirectDestination}</span>.
               The MCP client will be able to list and call admin API endpoints. Admin status is checked again on every request.
             </div>
           </CardContent>

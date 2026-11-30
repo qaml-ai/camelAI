@@ -130,6 +130,21 @@ app.notFound((c) => {
 // Export: wrapper that preserves the null-return contract
 // ---------------------------------------------------------------------------
 
+async function timingSafeSecretEqual(a: string, b: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(a)),
+    crypto.subtle.digest('SHA-256', encoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let mismatch = 0;
+  for (let index = 0; index < bytesA.length; index += 1) {
+    mismatch |= bytesA[index]! ^ bytesB[index]!;
+  }
+  return mismatch === 0;
+}
+
 export async function handleAdminApi({ req, env }: RouteContext): Promise<Response | null> {
   // No Bearer token → fall through to React Router (session-auth admin routes)
   const auth = req.headers.get('Authorization');
@@ -143,7 +158,7 @@ export async function handleAdminApi({ req, env }: RouteContext): Promise<Respon
     });
   }
 
-  if (auth !== `Bearer ${key}`) {
+  if (!(await timingSafeSecretEqual(auth.slice('Bearer '.length), key))) {
     return Response.json({ error: 'Unauthorized' }, {
       status: 401,
       headers: { 'Content-Type': 'application/json' },

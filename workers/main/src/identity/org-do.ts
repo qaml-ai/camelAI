@@ -7831,6 +7831,21 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
+  private async resolveMemberWorkspaceAccess(
+    workspaceId: string,
+    userId: string,
+    member: Pick<OrgMember, "workspace_access_default">,
+  ): Promise<WorkspaceAccessLevel> {
+    const storedAccess = this.getStoredWorkspaceAccess(workspaceId, userId);
+    if (storedAccess) return storedAccess;
+
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
+    return (
+      this.getStoredWorkspaceAccess(workspaceId, userId) ??
+      this.getMemberWorkspaceAccessDefault(member)
+    );
+  }
+
   async getWorkspaceAccess(
     workspaceId: string,
     userId: string,
@@ -7841,14 +7856,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     ]);
     if (!member || !workspace || workspace.archived) return "none";
 
-    const storedAccess = this.getStoredWorkspaceAccess(workspaceId, userId);
-    if (storedAccess) return storedAccess;
-
-    await this.ensureWorkspaceAccessMigrated(workspaceId);
-    return (
-      this.getStoredWorkspaceAccess(workspaceId, userId) ??
-      this.getMemberWorkspaceAccessDefault(member)
-    );
+    return this.resolveMemberWorkspaceAccess(workspaceId, userId, member);
   }
 
   async setWorkspaceAccess(
@@ -9813,8 +9821,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     const member = this.sql
-      .exec<{ found: number }>(
-        "SELECT 1 AS found FROM members WHERE user_id = ?",
+      .exec<{ workspace_access_default: string | null }>(
+        "SELECT workspace_access_default FROM members WHERE user_id = ?",
         userId,
       )
       .toArray()[0];
@@ -9822,8 +9830,14 @@ export class OrgDO extends DurableObject<DOEnv> {
       return { ok: false, reason: "forbidden" };
     }
 
-    const workspaceAccess =
-      this.getStoredWorkspaceAccess(workspaceId, userId) ?? "full";
+    const workspaceAccess = await this.resolveMemberWorkspaceAccess(
+      workspaceId,
+      userId,
+      {
+        workspace_access_default:
+          member.workspace_access_default === "none" ? "none" : "full",
+      },
+    );
     if (workspaceAccess !== "full") {
       return { ok: false, reason: "forbidden" };
     }

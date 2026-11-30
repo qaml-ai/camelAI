@@ -56,6 +56,7 @@
 		// Fallback origin for Cloudflare for SaaS custom hostnames
 		{ "pattern": "custom-domains.camelai.app", "custom_domain": true }
 	],
+	// Read-only imported name lookup; user requests always run as Dynamic Workers.
 	"dispatch_namespaces": [
 		{
 			"binding": "DISPATCHER",
@@ -70,7 +71,6 @@
 		"bindings": [
 			{ "name": "ORG", "class_name": "OrgDO", "script_name": "chiridion-app" },
 			{ "name": "WORKER_LOGS", "class_name": "WorkerLogsDO", "script_name": "chiridion-app" },
-			{ "name": "WORKSPACE_FS", "class_name": "WorkspaceFilesystemDO", "script_name": "chiridion-app" },
 			{ "name": "TENANT_DO_SUPERVISOR", "class_name": "TenantObjectSupervisorDO" },
 			{ "name": "APP_QUOTA", "class_name": "AppQuotaDO" }
 		]

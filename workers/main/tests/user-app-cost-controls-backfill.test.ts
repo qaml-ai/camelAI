@@ -53,8 +53,15 @@ function backfillEnv() {
     CF_DISPATCH_NAMESPACE: "dispatch-ns",
     WORKER_BASE_URL: "https://camelai.dev",
     APP_DB: db,
+    APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) } as unknown as KVNamespace,
     R2_BUCKET: artifactBucket() as unknown as R2Bucket,
   };
+}
+
+function storedBundle(env: ReturnType<typeof backfillEnv>) {
+  const write = vi.mocked(env.R2_BUCKET.put).mock.calls.find(([key]) => String(key).startsWith("dynamic-bundles/"));
+  expect(write).toBeDefined();
+  return JSON.parse(String(write![1]));
 }
 
 async function seedGuardState(status = "active", artifact: string | null = artifactCacheKey) {
@@ -81,26 +88,22 @@ describe.sequential("backfillUserAppCostControls", () => {
     const fetcher = cloudflareApi({ settings: { bindings: [doBinding] } });
     const onDeploySideEffects = vi.fn(async () => undefined);
 
-    const result = await backfillUserAppCostControls(backfillEnv(), dispatchScriptName, {
+    const environment = backfillEnv();
+    const result = await backfillUserAppCostControls(environment, dispatchScriptName, {
       fetcher: fetcher as unknown as typeof fetch,
       onDeploySideEffects,
     });
 
-    expect(result).toEqual({ status: "applied", dispatchScriptName, artifactCacheKey, scriptVersion: "version-2" });
-    const upload = fetcher.mock.calls.find((call) => call[1]?.method === "PUT")!;
-    expect(String(upload[0])).toBe(
-      "https://api.cloudflare.com/client/v4/accounts/account-id/workers/dispatch/namespaces/dispatch-ns/scripts/backfill-app--acme",
-    );
-    const form = upload[1]!.body as FormData;
-    const metadata = JSON.parse(await (form.get("metadata") as Blob).text());
-    expect(metadata).toMatchObject({ main_module: "__camelai_entry.js", limits: { cpu_ms: 15_000 } });
+    expect(result).toEqual({ status: "applied", dispatchScriptName, artifactCacheKey, scriptVersion: expect.any(String) });
+    expect(fetcher.mock.calls.some((call) => call[1]?.method === "PUT")).toBe(false);
+    expect(storedBundle(environment)).toMatchObject({ mainModule: "index.js", cpuMs: 15_000 });
     expect(onDeploySideEffects).toHaveBeenCalledWith(expect.objectContaining({
       dispatchScriptName,
       orgId: "org-1",
-      scriptVersion: "version-2",
+      scriptVersion: result.scriptVersion,
       artifactCacheKey,
     }));
-    // The operation lease is released after the upload.
+    // No operation lease is left behind after replay.
     expect(await db.prepare("SELECT 1 FROM app_usage_guard_leases WHERE name = ?").bind(`app-operation:${appId}`).first()).toBeNull();
   });
 
@@ -122,14 +125,19 @@ describe.sequential("backfillUserAppCostControls", () => {
       settings: { ...(cpuMs === undefined ? {} : { limits: { cpu_ms: cpuMs } }), bindings: [doBinding] },
       entrypoint: "__camelai_entry.js",
     });
-    const run = (fetcher: ReturnType<typeof cloudflareApi>, overrides?: string) => backfillUserAppCostControls(
-      { ...backfillEnv(), ...(overrides === undefined ? {} : { USER_APP_CPU_MS_OVERRIDES: overrides }) },
-      dispatchScriptName,
-      { fetcher: fetcher as unknown as typeof fetch, onDeploySideEffects: async () => undefined },
-    );
+    let environment = backfillEnv();
+    const run = (fetcher: ReturnType<typeof cloudflareApi>, overrides?: string) => {
+      environment = backfillEnv();
+      return backfillUserAppCostControls(
+        { ...environment, ...(overrides === undefined ? {} : { USER_APP_CPU_MS_OVERRIDES: overrides }) },
+        dispatchScriptName,
+        { fetcher: fetcher as unknown as typeof fetch, onDeploySideEffects: async () => undefined },
+      );
+    };
     const uploadedLimits = async (fetcher: ReturnType<typeof cloudflareApi>) => {
-      const form = fetcher.mock.calls.find((call) => call[1]?.method === "PUT")![1]!.body as FormData;
-      return JSON.parse(await (form.get("metadata") as Blob).text()).limits;
+      expect(fetcher.mock.calls.some((call) => call[1]?.method === "PUT")).toBe(false);
+      const bundle = storedBundle(environment);
+      return bundle.cpuMs === undefined ? undefined : { cpu_ms: bundle.cpuMs };
     };
 
     const old = guarded(1000);
@@ -161,14 +169,12 @@ describe.sequential("backfillUserAppCostControls", () => {
     expect(fetcher.mock.calls.some((call) => call[1]?.method === "PUT")).toBe(false);
   });
 
-  it("fails loudly when the re-upload is rejected", async () => {
+  it("fails loudly when the bundle cannot be stored", async () => {
     await seedGuardState();
-    const api = cloudflareApi({ settings: { bindings: [doBinding] } });
-    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) =>
-      init?.method === "PUT"
-        ? Response.json({ success: false, errors: [{ message: "bad bundle" }] }, { status: 400 })
-        : api(input, init));
-    await expect(backfillUserAppCostControls(backfillEnv(), dispatchScriptName, { fetcher: fetcher as unknown as typeof fetch }))
-      .rejects.toThrow(/HTTP 400.*bad bundle/);
+    const fetcher = cloudflareApi({ settings: { bindings: [doBinding] } });
+    const environment = backfillEnv();
+    vi.mocked(environment.R2_BUCKET.put).mockRejectedValue(new Error("bad bundle"));
+    await expect(backfillUserAppCostControls(environment, dispatchScriptName, { fetcher: fetcher as unknown as typeof fetch }))
+      .rejects.toThrow("bad bundle");
   });
 });

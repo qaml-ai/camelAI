@@ -26,6 +26,7 @@
 		"MAIN_APP_URL": "https://local.camelai.dev",
 		"SKIP_AUTH": "true"
 	},
+	// Read-only imported name lookup; user requests always run as Dynamic Workers.
 	"dispatch_namespaces": [
 		{
 			"binding": "DISPATCHER",

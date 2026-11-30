@@ -38,6 +38,7 @@
 		// Fallback origin for Cloudflare for SaaS custom hostnames
 		{ "pattern": "custom-domains.staging.camelai.app", "custom_domain": true }
 	],
+	// Read-only imported name lookup; user requests always run as Dynamic Workers.
 	"dispatch_namespaces": [
 		{
 			"binding": "DISPATCHER",

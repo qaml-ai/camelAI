@@ -1,9 +1,8 @@
 /**
  * camelAI Dispatch Worker
  *
- * Routes requests to user workers deployed in the Workers for Platforms
- * dispatch namespace. Supports subdomain-based routing with private worker
- * access control.
+ * Routes requests to hosted Dynamic Workers with subdomain routing and
+ * private worker access control.
  *
  * Example: hello-world-acme85.apps.camelai.dev -> routes to worker "hello-world--acme85"
  *          hello-world-acme85.camelai.app -> routes to worker "hello-world--acme85"
@@ -54,9 +53,8 @@ import {
 import { getSessionCookieName } from '../../main/src/cookies';
 import { parseSignedSession } from '../../main/src/signed-session';
 import type { OrgDO } from '../../main/src/auth';
-import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
-import { dynamicCutoverPointerKey, isDynamicRuntimeMode } from '../../main/src/dynamic-worker-registry';
+import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
@@ -68,22 +66,8 @@ import {
 } from '../../main/src/workspace-app-fetcher.js';
 import { dispatchDynamicWorkerEdge } from './dynamic/edge-dispatch';
 import type { DynamicRuntimeExports } from './dynamic/bundle-store';
-import {
-  MIGRATION_SIG_HEADER,
-  MIGRATION_TS_HEADER,
-  signMigrationRequest,
-  verifyMigrationSignature,
-} from './dynamic/migration-protocol';
-import { dynamicSecretsR2Key, encryptSecretsPayload } from './dynamic/secret-crypto';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
-import { createRouterDiagnostic, diagnosticId } from './dynamic/router-diagnostics';
-import { normalizeImportError } from './dynamic/import-errors';
-import { disposeRpcResource, forwardRpcResult } from '../../main/src/rpc-result';
-import {
-  LEGACY_CONFLICT_PATH, legacyConflictSigningScope, parseLegacyConflictRequest,
-  type LegacyConflictRequest,
-} from './dynamic/legacy-conflict-protocol';
-import { canonicalLegacyName } from './dynamic/hex-routing';
+import { forwardRpcResult } from '../../main/src/rpc-result';
 import { assertValidClassIdentifier } from './dynamic/wrapper-generator';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
@@ -116,20 +100,10 @@ interface Env {
   APP_TIER_QUOTA_MODE?: string;
   APP_TIER_QUOTA_ENFORCE_LIMITS?: string;
   APP_QUOTA_PROTECTED_ORG_SLUGS?: string;
-  DISPATCHER: {
-    get(
-      name: string,
-      args?: Record<string, unknown>,
-      options?: { limits?: { subRequests?: number } }
-    ): {
-      fetch(request: Request): Promise<Response>;
-    };
-  };
   APP_KV: KVNamespace;
   SESSIONS: KVNamespace;
   ORG: DurableObjectNamespace<OrgDO>;
   WORKER_LOGS?: DurableObjectNamespace<WorkerLogsDO>;
-  WORKSPACE_FS?: DurableObjectNamespace<import('../../main/src/workspace-filesystem-do.js').WorkspaceFilesystemDO>;
   USER_APP_LOADER?: WorkerLoader;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_USAGE_AE?: AnalyticsEngineDataset;
@@ -143,13 +117,13 @@ interface Env {
   R2_BUCKET?: R2Bucket;
   AI?: Ai;
   INTEGRATION_SECRET_KEY?: string;
+  /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;
   // Set to "true" to skip all auth checks (local development only)
   SKIP_AUTH?: string;
   MAIN_APP_URL?: string;
   CF_ACCOUNT_ID?: string;
-  CF_DISPATCH_NAMESPACE?: string;
   CF_GATEWAY_NAME?: string;
   CF_GATEWAY_TOKEN?: string;
   AI_GATEWAY_AUTH_TOKEN?: string;
@@ -157,32 +131,6 @@ interface Env {
   DATA_PROXY_MAX_RESPONSE_BYTES?: string;
   LOCAL_APP_VANITY_DOMAIN?: string;
   LOCAL_APP_IFRAME_DOMAIN?: string;
-  USER_WORKER_SUBREQUEST_LIMIT?: string;
-}
-
-// Cloudflare's own paid-plan default. Virtualized bindings (KV, AI, data
-// proxy) are service calls into the main worker and each one counts, so this
-// stays well above 1,000; it only needs to stop runaway fan-out loops.
-// CPU is capped per script by `limits.cpu_ms` at upload time (which also
-// covers Durable Object requests and alarms), not here.
-const DEFAULT_USER_WORKER_SUBREQUEST_LIMIT = 10_000;
-
-function userWorkerSubrequestLimit(env: Env): number {
-  const configured = Number(env.USER_WORKER_SUBREQUEST_LIMIT);
-  return Number.isInteger(configured) && configured > 0 ? configured : DEFAULT_USER_WORKER_SUBREQUEST_LIMIT;
-}
-
-function getUserWorker(env: Env, dispatchScriptName: string) {
-  return env.DISPATCHER.get(dispatchScriptName, {}, {
-    limits: {
-      subRequests: userWorkerSubrequestLimit(env),
-    },
-  });
-}
-type UserWorkerBinding = ReturnType<typeof getUserWorker>;
-
-async function fetchUserWorker(worker: UserWorkerBinding, request: Request): Promise<Response> {
-  return worker.fetch(request);
 }
 
 function base64ToArrayBuffer(value: string): ArrayBuffer {
@@ -1264,7 +1212,7 @@ async function fetchPlatformWorkspaceApp(
  *
  * Service bindings are only invocable from workers we configure, so fetchWorkspaceApp
  * skips browser auth. Use the default export (no named service-binding entrypoint) so
- * dispatch-namespace subrequests do not inherit a named entrypoint context.
+ * platform subrequests do not inherit a named entrypoint context.
  */
 export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
   async fetchWorkspaceApp(request: Request): Promise<Response> {
@@ -1276,731 +1224,6 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
     const ctx = this.ctx;
     const url = new URL(request.url);
     const hostname = getRequestHostname(request, url);
-
-    if (url.pathname === LEGACY_CONFLICT_PATH && request.method === 'POST') {
-      let body: LegacyConflictRequest;
-      try {
-        body = parseLegacyConflictRequest(await request.json());
-      } catch (error) {
-        return Response.json({ ok: false, error: error instanceof Error ? error.message : 'Invalid conflict request' }, { status: 400 });
-      }
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const valid = secret && await verifyMigrationSignature(
-        secret, legacyConflictSigningScope(body),
-        request.headers.get(MIGRATION_SIG_HEADER), request.headers.get(MIGRATION_TS_HEADER),
-      );
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.TENANT_DO_SUPERVISOR) {
-        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
-      }
-      let stub: DurableObjectStub<TenantObjectSupervisorDO> | undefined;
-      try {
-        let hexId = body.hexId;
-        let discovery: { hexId: string; source: 'shim' | 'metadata'; metadataHexIds: string[] } | undefined;
-        if (!hexId) {
-          const objectId = canonicalLegacyName(body.name);
-          const namedIdentity = {
-            dispatchScriptName: body.dispatchScriptName, className: body.className, objectId,
-            supervisorKey: `${body.dispatchScriptName}:${body.className}:${objectId}`,
-          };
-          const namedStub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(namedIdentity.supervisorKey));
-          try {
-            const resolved = await forwardRpcResult<Awaited<ReturnType<TenantObjectSupervisorDO['resolveLegacyConflictName']>>>(
-              ctx, namedStub.resolveLegacyConflictName(namedIdentity, body.name),
-            );
-            discovery = resolved;
-            hexId = resolved.hexId.toLowerCase();
-            if (!/^[0-9a-f]{64}$/.test(hexId)) throw new Error('Name resolution returned an invalid WfP hex id');
-          } finally {
-            disposeRpcResource(namedStub);
-          }
-        }
-        const identity = {
-          dispatchScriptName: body.dispatchScriptName, className: body.className, objectId: hexId,
-          supervisorKey: `${body.dispatchScriptName}:${body.className}:${hexId}`,
-        };
-        stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(identity.supervisorKey));
-        const call = body.apply
-          ? stub.resolveLegacyConflict(identity, body.name, body.expectedRevision!, body.winner)
-          : stub.inspectLegacyConflict(identity, body.name);
-        type ConflictResult = Awaited<ReturnType<TenantObjectSupervisorDO['resolveLegacyConflict']>> |
-          Awaited<ReturnType<TenantObjectSupervisorDO['inspectLegacyConflict']>>;
-        const result = await forwardRpcResult<ConflictResult>(ctx, call);
-        return Response.json({ ok: true, result: { ...result, ...(discovery ? { discovery } : {}) } });
-      } catch (error) {
-        return Response.json({ ok: false, error: error instanceof Error ? error.message : 'Conflict operation failed' }, { status: body.apply ? 409 : 500 });
-      } finally {
-        disposeRpcResource(stub);
-      }
-    }
-
-    if (url.pathname === '/__chiridion_migrate/import' && request.method === 'POST') {
-      const startedAt = Date.now();
-      let diagnostic: ReturnType<typeof createRouterDiagnostic>;
-      let stub: DurableObjectStub<TenantObjectSupervisorDO> | undefined;
-      let identity: { dispatchScriptName: string; className: string; objectId: string } | undefined;
-      const failure = (error: unknown, status = 500) => {
-        const result = normalizeImportError(error, { httpStatus: status });
-        diagnostic?.error('supervisor_call.error', error);
-        // Emit a safe record even when authentication/JSON parsing fails before
-        // a supervisor exists. No source body, tenant text, or arbitrary code.
-        try {
-          console.error('tenant_import_failure', {
-            component: 'dispatcher.import', phase: result.phase,
-            errorCode: result.errorCode, retryable: result.retryable,
-            errorName: result.errorName, sourceHttpStatus: result.sourceHttpStatus,
-            shimVersion: result.shimVersion, responseKind: result.responseKind,
-            sourceBody: result.sourceBody,
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            ...(identity ? {
-              appHash: diagnosticId(identity.dispatchScriptName),
-              classHash: diagnosticId(identity.className),
-              objectHash: diagnosticId(identity.objectId),
-            } : {}),
-          });
-        } catch { /* Diagnostics cannot change the import result. */ }
-        return Response.json(result, {
-          status: status === 500 && result.retryable ? 503 : status,
-          ...(result.retryAfterSeconds ? { headers: { 'Retry-After': String(result.retryAfterSeconds) } } : {}),
-        });
-      };
-      try {
-        const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-        const valid = secret
-          ? await verifyMigrationSignature(
-              secret,
-              url.pathname,
-              request.headers.get(MIGRATION_SIG_HEADER),
-              request.headers.get(MIGRATION_TS_HEADER),
-            )
-          : false;
-        if (!valid) return failure({ errorCode: 'IMPORT_ACCESS_DENIED' }, 403);
-        if (!env.TENANT_DO_SUPERVISOR) {
-          return failure({ errorCode: 'IMPORT_CONFIGURATION_ERROR' });
-        }
-        let body: {
-          dispatchScriptName: string;
-          className: string;
-          objectId: string;
-          force?: boolean;
-          resume?: boolean;
-          budgetMs?: number;
-          orgId?: string;
-          holdAlarmUntilCutover?: boolean;
-          pendingByHex?: boolean;
-        };
-        try {
-          body = await request.json();
-        } catch {
-          return failure({ errorCode: 'IMPORT_INVALID_REQUEST' }, 400);
-        }
-        if (!body || typeof body.dispatchScriptName !== 'string' || !body.dispatchScriptName ||
-            typeof body.className !== 'string' || !body.className ||
-            typeof body.objectId !== 'string' || !body.objectId) {
-          return failure({ errorCode: 'IMPORT_INVALID_REQUEST' }, 400);
-        }
-        identity = body;
-        const supervisorKey = `${body.dispatchScriptName}:${body.className}:${body.objectId}`;
-        diagnostic = createRouterDiagnostic(body, 'dispatcher.import');
-        diagnostic?.phase('start', {
-          force: body.force === true,
-          resume: body.resume === true,
-          pendingByHex: body.pendingByHex === true,
-        });
-        stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
-        diagnostic?.phase('supervisor_call.start');
-        const outcome = await forwardRpcResult<Awaited<ReturnType<TenantObjectSupervisorDO['migrateFromWfpShimResult']>>>(ctx, stub.migrateFromWfpShimResult(
-          { supervisorKey, dispatchScriptName: identity.dispatchScriptName, className: identity.className, objectId: identity.objectId },
-          {
-            force: body.force,
-            resume: body.resume,
-            budgetMs: body.budgetMs,
-            orgId: body.orgId,
-            holdAlarmUntilCutover: body.holdAlarmUntilCutover === true,
-            pendingByHex: body.pendingByHex === true,
-            ...(diagnostic ? { diagnostic: diagnostic.context } : {}),
-          },
-        ));
-        if (!outcome.ok) return failure(outcome);
-        const result = outcome.value;
-        diagnostic?.phase('supervisor_call.ok', { status: result.status });
-        return Response.json({ ok: true, supervisorKey, ...result });
-      } catch (error) {
-        return failure(error);
-      } finally {
-        disposeRpcResource(stub);
-      }
-    }
-
-    if (url.pathname === '/__chiridion_migrate/alarm-discovered' && request.method === 'POST') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const body = (await request.json()) as {
-        dispatchScriptName?: string;
-        className: string;
-        hexId: string;
-      };
-      const dispatchScriptName =
-        body.dispatchScriptName?.trim() || url.searchParams.get('appId')?.trim() || '';
-      const valid = secret && dispatchScriptName && body.className && body.hexId
-        ? await verifyMigrationSignature(
-            secret,
-            `alarm:${body.className}:${body.hexId}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.TENANT_DO_SUPERVISOR) {
-        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
-      }
-      const supervisorKey = `${dispatchScriptName}:${body.className}:${body.hexId}`;
-      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
-      const result = await stub.migrateFromWfpShim({
-        supervisorKey,
-        dispatchScriptName,
-        className: body.className,
-        objectId: body.hexId,
-      });
-      return Response.json({ ok: true, supervisorKey, ...result });
-    }
-
-    // Signed operator repair: re-arm one dead alarm chain once (see rearmAlarmOnce). Signed over the
-    // exact shard target; skips when an alarm is already pending, so retries are harmless.
-    if (url.pathname === '/__chiridion_migrate/rearm-alarm' && request.method === 'POST') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
-      const className = url.searchParams.get('className')?.trim() || '';
-      const objectId = url.searchParams.get('objectId')?.trim() || '';
-      const valid = secret && dispatchScriptName && className && objectId
-        ? await verifyMigrationSignature(
-            secret,
-            `rearm-alarm:${dispatchScriptName}:${className}:${objectId}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.TENANT_DO_SUPERVISOR) {
-        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
-      }
-      const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
-      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
-      return Response.json({ ok: true, supervisorKey, ...(await stub.rearmAlarmOnce()) });
-    }
-
-    if (url.pathname === '/__chiridion_migrate/fetch-wfp-asset' && request.method === 'GET') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const script = url.searchParams.get('script')?.trim() || '';
-      const assetPath = url.searchParams.get('path')?.trim() || '/';
-      const valid = secret && script
-        ? await verifyMigrationSignature(
-            secret,
-            `wfp-asset:${script}:${assetPath}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.DISPATCHER) {
-        return new Response('DISPATCHER not configured', { status: 500 });
-      }
-      const normalizedPath = assetPath.startsWith('/') ? assetPath : `/${assetPath}`;
-      const worker = env.DISPATCHER.get(script);
-      return worker.fetch(
-        new Request(`https://${script}.camelai.app${normalizedPath}`, { method: 'GET' }),
-      );
-    }
-
-    if (url.pathname === '/__chiridion_migrate/backfill-assets' && request.method === 'POST') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const body = (await request.json().catch(() => null)) as {
-        script?: string;
-        seedPaths?: string[];
-        dryRun?: boolean;
-        force?: boolean;
-        seedFromBundle?: boolean;
-      } | null;
-      const script = body?.script?.trim() || '';
-      const valid = secret && script
-        ? await verifyMigrationSignature(
-            secret,
-            `backfill-assets:${script}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.DISPATCHER || !env.R2_BUCKET || !env.APP_KV) {
-        return Response.json({ ok: false, error: 'DISPATCHER/R2_BUCKET/APP_KV not configured' }, { status: 500 });
-      }
-
-      const kvKey = `selfhost:assets:${script}`;
-      const existingRaw = await env.APP_KV.get(kvKey);
-      const existingRecord = existingRaw
-        ? (JSON.parse(existingRaw) as {
-            schemaVersion?: number;
-            appId?: string;
-            createdAt?: string;
-            manifest?: Record<string, { hash: string; size: number; contentType: string }>;
-          })
-        : null;
-      if (existingRecord && !body?.force) {
-        return Response.json({ dispatchScriptName: script, status: 'skipped', reason: 'already_has_assets_mirror' });
-      }
-
-      const normalizeRelPath = (raw: string): string | null => {
-        const cleaned = raw.split('?')[0]!.split('#')[0]!.replace(/^\/+/, '').trim();
-        if (!cleaned || cleaned.includes('..') || cleaned.startsWith('http://') || cleaned.startsWith('https://') || cleaned.startsWith('data:')) {
-          return null;
-        }
-        if (!/\.[A-Za-z0-9]{1,12}$/.test(cleaned)) return null;
-        return cleaned;
-      };
-      const extractPaths = (text: string, baseDir = ''): string[] => {
-        const found = new Set<string>();
-        for (const m of text.matchAll(/["'`(](\/(?:assets|images|img|fonts|icons|static|_assets|src)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})["'`)]/g)) {
-          const p = normalizeRelPath(m[1]!);
-          if (p) found.add(p);
-        }
-        // Also catch root-level static files referenced in bundles/HTML (e.g. "/undhari-logo.png", "/hero.jpeg")
-        for (const m of text.matchAll(/["'`](\/[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|svg|ico|woff2?|ttf|css|js|webmanifest|json))["'`]/gi)) {
-          const p = normalizeRelPath(m[1]!);
-          if (p) found.add(p);
-        }
-        for (const m of text.matchAll(/(?:href|src)=["']([^"']+\.[A-Za-z0-9]{1,12}(?:\?[^"']*)?)["']/g)) {
-          const raw = m[1]!;
-          if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('//') || raw.startsWith('data:')) continue;
-          const p = normalizeRelPath(raw.startsWith('./') && baseDir ? `${baseDir}/${raw.slice(2)}` : raw);
-          if (p) found.add(p);
-        }
-        if (baseDir) {
-          for (const m of text.matchAll(/["'`(](\.\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})["'`)]/g)) {
-            const p = normalizeRelPath(`${baseDir}/${m[1]!.slice(2)}`);
-            if (p) found.add(p);
-          }
-        }
-        return [...found];
-      };
-
-      const standardPaths = [
-        'favicon.svg', 'favicon.ico', 'favicon-16x16.png', 'favicon-32x32.png',
-        'apple-touch-icon.png', 'android-chrome-192x192.png', 'android-chrome-512x512.png',
-        'site.webmanifest', 'manifest.webmanifest', 'manifest.json', 'robots.txt', 'og-image.png', 'index.html',
-      ];
-      const queue = new Set<string>(body?.force ? [] : standardPaths);
-      for (const s of body?.seedPaths ?? []) {
-        const p = normalizeRelPath(s);
-        if (p) queue.add(p);
-      }
-
-      if (body?.seedFromBundle) {
-        try {
-          const regRaw = await env.APP_KV.get(`script:${script}`);
-          const reg = regRaw ? (JSON.parse(regRaw) as { bundle_r2_key?: string; has_assets?: boolean }) : null;
-          if (reg?.bundle_r2_key) {
-            const obj = await env.R2_BUCKET.get(reg.bundle_r2_key);
-            if (obj) {
-              const bundle = (await obj.json()) as { modules?: Record<string, { content?: string }> };
-              for (const mod of Object.values(bundle.modules ?? {})) {
-                if (typeof mod?.content === 'string') {
-                  for (const p of extractPaths(mod.content)) queue.add(p);
-                }
-              }
-            }
-          }
-        } catch {
-          // Best-effort bundle scan
-        }
-      }
-
-      const worker = env.DISPATCHER.get(script);
-      if (!body?.seedFromBundle) {
-        try {
-          const rootResp = await worker.fetch(new Request(`https://${script}.camelai.app/`, { method: 'GET' }));
-          if (rootResp.status === 200) {
-            const html = await rootResp.text();
-            for (const p of extractPaths(html)) queue.add(p);
-          }
-        } catch {
-          // Ignore root fetch failure; seedPaths may still succeed
-        }
-      }
-
-      const existingManifest = existingRecord?.manifest ?? {};
-      const manifest: Record<string, { hash: string; size: number; contentType: string }> = {
-        ...existingManifest,
-      };
-      const visited = new Set<string>();
-      // When refreshing an existing manifest, skip paths already present in manifest!
-      const pending = [...queue].filter((p) => !(body?.force && p in existingManifest));
-      const dryRun = Boolean(body?.dryRun);
-      let addedCount = 0;
-
-      if (body?.force && pending.length === 0) {
-        return Response.json({
-          dispatchScriptName: script,
-          status: 'up_to_date',
-          existingCount: Object.keys(existingManifest).length,
-          checkedPaths: queue.size,
-        });
-      }
-
-      while (pending.length > 0 && visited.size < 300) {
-        const batch: string[] = [];
-        while (batch.length < 8 && pending.length > 0 && visited.size + batch.length < 300) {
-          const next = pending.shift()!;
-          if (!visited.has(next)) {
-            visited.add(next);
-            batch.push(next);
-          }
-        }
-        if (batch.length === 0) break;
-
-        await Promise.all(
-          batch.map(async (relPath) => {
-            try {
-              const resp = await worker.fetch(
-                new Request(`https://${script}.camelai.app/${relPath}`, { method: 'GET' }),
-              );
-              if (resp.status !== 200) return;
-              const contentType = (resp.headers.get('content-type') || 'application/octet-stream').split(';')[0]!.trim();
-              const buf = await resp.arrayBuffer();
-              if (buf.byteLength === 0) return;
-              if (!relPath.endsWith('.html') && contentType === 'text/html') return;
-
-              if (
-                (contentType.includes('javascript') || contentType === 'text/css' || relPath.endsWith('.js') || relPath.endsWith('.css')) &&
-                buf.byteLength < 5 * 1024 * 1024
-              ) {
-                const text = new TextDecoder().decode(buf);
-                const slash = relPath.lastIndexOf('/');
-                const baseDir = slash >= 0 ? relPath.slice(0, slash) : '';
-                for (const nextPath of extractPaths(text, baseDir)) {
-                  if (!visited.has(nextPath) && !(body?.force && nextPath in manifest)) {
-                    pending.push(nextPath);
-                  }
-                }
-              }
-
-              const digestBuf = await crypto.subtle.digest('SHA-256', buf);
-              const hash = Array.from(new Uint8Array(digestBuf))
-                .map((b) => b.toString(16).padStart(2, '0'))
-                .join('');
-              if (!dryRun) {
-                await env.R2_BUCKET!.put(`selfhost-assets/${script}/${hash}`, buf, {
-                  httpMetadata: { contentType },
-                });
-              }
-              manifest[relPath] = { hash, size: buf.byteLength, contentType };
-              addedCount += 1;
-            } catch {
-              // Skip individual asset errors
-            }
-          }),
-        );
-      }
-
-      const assetCount = Object.keys(manifest).length;
-      if (addedCount === 0 && !existingRecord) {
-        return Response.json({ dispatchScriptName: script, status: 'skipped', reason: 'no_static_assets_discovered' });
-      }
-      if (addedCount === 0 && existingRecord) {
-        return Response.json({ dispatchScriptName: script, status: 'up_to_date', existingCount: assetCount, checkedPaths: queue.size });
-      }
-      if (!dryRun) {
-        await env.APP_KV.put(
-          kvKey,
-          JSON.stringify({
-            schemaVersion: 1,
-            appId: script,
-            createdAt: new Date().toISOString(),
-            manifest,
-          }),
-        );
-      }
-      return Response.json({
-        dispatchScriptName: script,
-        status: dryRun ? 'dry_run_ready' : existingRecord ? 'repaired' : 'backfilled',
-        addedCount,
-        assetCount,
-        samplePaths: Object.keys(manifest).slice(-8),
-      });
-    }
-
-    if (url.pathname === '/__chiridion_migrate/alarm-hold' && request.method === 'POST') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
-      const className = url.searchParams.get('className')?.trim() || '';
-      const objectId = url.searchParams.get('objectId')?.trim() || '';
-      const valid = secret && dispatchScriptName && className && objectId
-        ? await verifyMigrationSignature(
-            secret,
-            `alarm-hold:${dispatchScriptName}:${className}:${objectId}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.TENANT_DO_SUPERVISOR) {
-        return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
-      }
-      const body = (await request.json()) as { action?: string };
-      if (body.action !== 'release' && body.action !== 'cancel') {
-        return Response.json({ ok: false, error: 'Expected alarm hold action release or cancel' }, { status: 400 });
-      }
-      const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
-      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
-      return Response.json({ ok: true, supervisorKey, ...(await stub.finishMigrationAlarmHold(body.action)) });
-    }
-
-    // Operator read-only views for a lazy import. Both are signed over the exact target so a
-    // signature for one shard cannot read another; neither writes to the source or the supervisor.
-    if (
-      (url.pathname === '/__chiridion_migrate/shim-read' || url.pathname === '/__chiridion_migrate/status') &&
-      request.method === 'GET'
-    ) {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
-      const className = url.searchParams.get('className')?.trim() || '';
-      const objectId = url.searchParams.get('objectId')?.trim() || '';
-      const isShimRead = url.pathname === '/__chiridion_migrate/shim-read';
-      const op = isShimRead ? url.searchParams.get('op')?.trim() || '' : 'status';
-      const target = `${op}:${dispatchScriptName}:${className}:${objectId}`;
-      const valid = secret && dispatchScriptName && className && objectId
-        ? await verifyMigrationSignature(
-            secret,
-            target,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-
-      if (!isShimRead) {
-        if (!env.TENANT_DO_SUPERVISOR) {
-          return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
-        }
-        const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
-        const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
-        return Response.json({ ok: true, supervisorKey, ...(await stub.getMigrationStatus()) });
-      }
-
-      // Only the shim's read-only exports; never /__migrate/freeze (it writes the frozen flag).
-      const READ_OPS: Record<string, string[]> = {
-        'resolve-id': [],
-        'export-sql': ['table', 'afterRowid', 'limit'],
-        'export-kv': ['afterKey', 'limit'],
-        'verify-counts': [],
-      };
-      const allowed = READ_OPS[op];
-      if (!allowed) return Response.json({ ok: false, error: `Unsupported op: ${op}` }, { status: 400 });
-      if (!env.DISPATCHER) {
-        return Response.json({ ok: false, error: 'DISPATCHER not configured' }, { status: 500 });
-      }
-      const shimPath = `/__migrate/${op}`;
-      const shimUrl = new URL(`https://migrate.internal${shimPath}`);
-      shimUrl.searchParams.set('className', className);
-      shimUrl.searchParams.set('objectId', objectId);
-      for (const key of allowed) {
-        const value = url.searchParams.get(key);
-        if (value !== null) shimUrl.searchParams.set(key, value);
-      }
-      const ts = Date.now();
-      const shimSig = await signMigrationRequest(secret, shimPath, ts);
-      const shimResp = await env.DISPATCHER.get(dispatchScriptName).fetch(
-        new Request(shimUrl.toString(), {
-          method: 'GET',
-          headers: { [MIGRATION_TS_HEADER]: String(ts), [MIGRATION_SIG_HEADER]: shimSig },
-        }),
-      );
-      return new Response(shimResp.body, {
-        status: shimResp.ok ? 200 : 502,
-        headers: {
-          'Content-Type': shimResp.headers.get('Content-Type') || 'application/json',
-          'X-Chiridion-Shim-Source-Status': String(shimResp.status),
-        },
-      });
-    }
-
-    if (url.pathname === '/__chiridion_migrate/export-secrets' && request.method === 'POST') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const body = (await request.json()) as { dispatchScriptName?: string };
-      const dispatchScriptName = body.dispatchScriptName?.trim() || '';
-      const valid = secret && dispatchScriptName
-        ? await verifyMigrationSignature(
-            secret,
-            `export-secrets:${dispatchScriptName}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.DISPATCHER || !env.R2_BUCKET) {
-        return Response.json({ ok: false, error: 'DISPATCHER or R2_BUCKET not configured' }, { status: 500 });
-      }
-      const ts = Date.now();
-      const shimSig = await signMigrationRequest(secret, '/__migrate/export-secrets', ts);
-      const shimResp = await env.DISPATCHER.get(dispatchScriptName).fetch(
-        new Request('https://migrate.internal/__migrate/export-secrets', {
-          method: 'POST',
-          headers: {
-            [MIGRATION_TS_HEADER]: String(ts),
-            [MIGRATION_SIG_HEADER]: shimSig,
-          },
-        }),
-      );
-      if (!shimResp.ok) {
-        return Response.json(
-          {
-            ok: false,
-            error: `WfP shim export-secrets failed (${shimResp.status}): ${(await shimResp.text()).slice(0, 256)}`,
-          },
-          { status: 502 },
-        );
-      }
-      const payload = (await shimResp.json()) as { ok?: boolean; secrets?: Record<string, string> };
-      const secrets = payload.secrets ?? {};
-      const secretNames = Object.keys(secrets).sort();
-      const envelope = await encryptSecretsPayload(secret, secrets);
-      await env.R2_BUCKET.put(dynamicSecretsR2Key(dispatchScriptName), JSON.stringify(envelope), {
-        httpMetadata: { contentType: 'application/json' },
-      });
-      // Never return plaintext secret values — only names & count.
-      return Response.json({
-        ok: true,
-        dispatchScriptName,
-        secretCount: secretNames.length,
-        secretNames,
-      });
-    }
-
-    if (url.pathname === '/__chiridion_migrate/worker-logs' && request.method === 'GET') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const script = url.searchParams.get('script')?.trim() || '';
-      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || '30')));
-      const valid = secret && script
-        ? await verifyMigrationSignature(
-            secret,
-            `worker-logs:${script}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.WORKER_LOGS) {
-        return Response.json({ ok: false, error: 'WORKER_LOGS not configured' }, { status: 500 });
-      }
-      const logsStub = env.WORKER_LOGS.get(env.WORKER_LOGS.idFromName(script));
-      // Enable on-demand live tailing for 15 minutes whenever ops inspects worker logs.
-      const enableTail = env.APP_KV
-        ? env.APP_KV.put(`logs-tail-enabled:${script}`, '1', { expirationTtl: 900 }).catch(() => {})
-        : Promise.resolve();
-      const [logs, stats] = await Promise.all([
-        logsStub.getLogs({ limit }),
-        logsStub.getStats(),
-        enableTail,
-      ]);
-      return Response.json({ ok: true, script, stats, logs });
-    }
-
-    if (url.pathname === '/__chiridion_migrate/project-wrangler-bindings' && request.method === 'GET') {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-      const projectId = url.searchParams.get('projectId')?.trim() || '';
-      const valid = secret && projectId
-        ? await verifyMigrationSignature(
-            secret,
-            `project-wrangler:${projectId}`,
-            request.headers.get(MIGRATION_SIG_HEADER),
-            request.headers.get(MIGRATION_TS_HEADER),
-          )
-        : false;
-      if (!valid) return new Response('Forbidden', { status: 403 });
-      if (!env.WORKSPACE_FS) {
-        return Response.json({ ok: false, error: 'WORKSPACE_FS not configured' }, { status: 500 });
-      }
-      const stub = env.WORKSPACE_FS.get(env.WORKSPACE_FS.idFromName(projectId));
-      const candidatePaths = ['/wrangler.jsonc', '/wrangler.json', '/wrangler.toml', '/build/server/wrangler.json'];
-      const stripJsonc = (raw: string): string => {
-        let out = '';
-        let inStr = false;
-        let esc = false;
-        for (let i = 0; i < raw.length; i += 1) {
-          const ch = raw[i]!;
-          const next = raw[i + 1];
-          if (inStr) {
-            out += ch;
-            if (esc) esc = false;
-            else if (ch === '\\') esc = true;
-            else if (ch === '"') inStr = false;
-            continue;
-          }
-          if (ch === '"') {
-            inStr = true;
-            out += ch;
-            continue;
-          }
-          if (ch === '/' && next === '/') {
-            while (i < raw.length && raw[i] !== '\n') i += 1;
-            out += '\n';
-            continue;
-          }
-          if (ch === '/' && next === '*') {
-            i += 2;
-            while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
-            i += 1;
-            continue;
-          }
-          out += ch;
-        }
-        return out.replace(/,\s*([}\]])/g, '$1');
-      };
-
-      const r2Buckets: Array<{ binding: string; bucket_name: string }> = [];
-      const kvNamespaces: Array<{ binding: string; id: string }> = [];
-      let matchedPath: string | null = null;
-
-      for (const p of candidatePaths) {
-        try {
-          const res = await stub.projectReadFile(p);
-          const content = (res as { content?: string; found?: boolean })?.content;
-          if (typeof content !== 'string' || !content.trim()) continue;
-          matchedPath = p;
-          if (p.endsWith('.toml')) {
-            for (const block of content.split(/\[\[r2_buckets\]\]/i).slice(1)) {
-              const section = block.split(/^\s*\[/m)[0] || '';
-              const b = /binding\s*=\s*["']([^"']+)["']/.exec(section)?.[1];
-              const bn = /bucket_name\s*=\s*["']([^"']+)["']/.exec(section)?.[1];
-              if (b && bn) r2Buckets.push({ binding: b, bucket_name: bn });
-            }
-            for (const block of content.split(/\[\[kv_namespaces\]\]/i).slice(1)) {
-              const section = block.split(/^\s*\[/m)[0] || '';
-              const b = /binding\s*=\s*["']([^"']+)["']/.exec(section)?.[1];
-              const id = /id\s*=\s*["']([^"']+)["']/.exec(section)?.[1];
-              if (b && id) kvNamespaces.push({ binding: b, id });
-            }
-          } else {
-            const parsed = JSON.parse(stripJsonc(content)) as {
-              r2_buckets?: Array<{ binding?: string; bucket_name?: string }>;
-              kv_namespaces?: Array<{ binding?: string; id?: string }>;
-            };
-            for (const item of parsed.r2_buckets ?? []) {
-              if (item?.binding && item?.bucket_name) {
-                r2Buckets.push({ binding: item.binding, bucket_name: item.bucket_name });
-              }
-            }
-            for (const item of parsed.kv_namespaces ?? []) {
-              if (item?.binding && item?.id) {
-                kvNamespaces.push({ binding: item.binding, id: item.id });
-              }
-            }
-          }
-          if (r2Buckets.length > 0 || kvNamespaces.length > 0) break;
-        } catch {
-          // Try next wrangler config path
-        }
-      }
-      return Response.json({ ok: true, projectId, path: matchedPath, r2Buckets, kvNamespaces });
-    }
 
     if (url.pathname === '/__selfhost_do/fetch') {
       // Self-host Durable Objects are routed exclusively through the host-bound
@@ -2256,20 +1479,9 @@ function quarantinedAppResponse(
   return response;
 }
 
-async function readDynamicCutoverPointer(bucket: R2Bucket, dispatchScriptName: string) {
-  try {
-    const object = await bucket.get(dynamicCutoverPointerKey(dispatchScriptName));
-    const pointer = await object?.json<Partial<WorkerAccessInfo>>();
-    if (isDynamicRuntimeMode(pointer?.runtime_mode) && pointer?.bundle_r2_key) return pointer;
-  } catch {
-    // An unavailable pointer leaves the original WfP result in place.
-  }
-  return null;
-}
-
 /**
  * Dispatch request to the user worker
- * @param dispatchScriptName - The script name in the dispatch namespace ({org-slug}--{script})
+ * @param dispatchScriptName - The app registry key ({script}--{org-slug})
  * @param userFacingScriptName - The user-facing script name for error messages
  */
 async function dispatchToWorker(
@@ -2294,7 +1506,6 @@ async function dispatchToWorker(
   const quarantine = quarantinedAppResponse(resolvedAccess, pageHomeUrl);
   if (quarantine) return quarantine;
 
-  let retryRequest: Request | undefined;
   try {
     console.log(`[dispatcher] Routing to worker: ${dispatchScriptName}`);
     const headers = new Headers(request.headers);
@@ -2314,45 +1525,13 @@ async function dispatchToWorker(
     }
 
     const sanitizedRequest = new Request(request, { headers });
-    if (!resolvedAccess || !isDynamicRuntimeMode(resolvedAccess.runtime_mode)) {
-      const cutoverBucket = env.USER_APP_LOADER ? env.R2_BUCKET : undefined;
-      let wfpResponse: Response | undefined;
-      let missingWorker: Error | undefined;
-      try {
-        const userWorker = getUserWorker(env, dispatchScriptName);
-        if (cutoverBucket && sanitizedRequest.body) retryRequest = sanitizedRequest.clone() as Request;
-        wfpResponse = await fetchUserWorker(userWorker, sanitizedRequest);
-        if (!cutoverBucket || wfpResponse.status !== 503 || wfpResponse.headers.get('x-chiridion-migrating') !== '1') {
-          return wfpResponse;
-        }
-      } catch (error) {
-        if (!cutoverBucket || !(error instanceof Error) || !error.message.startsWith('Worker not found')) {
-          throw error;
-        }
-        missingWorker = error;
-      }
-
-      // A stale KV record can outlive the WfP export shim. R2 holds the cutover pointer.
-      const pointer = await readDynamicCutoverPointer(cutoverBucket, dispatchScriptName);
-      if (!pointer) {
-        if (wfpResponse) return wfpResponse;
-        throw missingWorker;
-      }
-
-      void wfpResponse?.body?.cancel().catch(() => {});
-      const cutoverQuarantine = quarantinedAppResponse(pointer, pageHomeUrl);
-      if (cutoverQuarantine) return cutoverQuarantine;
-      resolvedAccess = {
-        ...(resolvedAccess ?? { org_id: '', is_public: false }),
-        ...pointer,
-      };
+    if (!resolvedAccess) {
+      throw new Error(`Worker not found: missing registry entry for ${dispatchScriptName}`);
     }
 
-    const dynamicRequest = retryRequest ?? sanitizedRequest;
-    retryRequest = undefined; // Transfer ownership of the retained body to Dynamic Workers.
     const exports = ((ctx as unknown as { exports?: DynamicRuntimeExports })?.exports ?? {}) as DynamicRuntimeExports;
     return await dispatchDynamicWorkerEdge({
-      request: dynamicRequest,
+      request: sanitizedRequest,
       env,
       ctx,
       exports,
@@ -2371,12 +1550,6 @@ async function dispatchToWorker(
       return errorResponse(error404Page(pageHomeUrl, userFacingScriptName));
     }
     return errorResponse(error500Page(pageHomeUrl));
-  } finally {
-    // Release the unused branch without waiting for the WfP consumer to finish.
-    // `body.cancel()` can throw synchronously if the response was already sent.
-    try {
-      void retryRequest?.body?.cancel().catch(() => {});
-    } catch {}
   }
 }
 

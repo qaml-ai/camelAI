@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { env as testEnv, runInDurableObject } from "cloudflare:test";
 
 import {
   billingPlanToQuotaTier,
@@ -34,16 +33,7 @@ import {
   isDbReclaimSql,
 } from "../../dispatcher/src/dynamic/wrapper-generator";
 import { clearBundleStoreCachesForTest, loadDynamicUserWorker } from "../../dispatcher/src/dynamic/bundle-store";
-import {
-  decodeTypedValue,
-  encodeTypedValue,
-  signMigrationRequest,
-  verifyMigrationSignature,
-} from "../../dispatcher/src/dynamic/migration-protocol";
-import { buildWfpExportShimSource } from "../../dispatcher/src/dynamic/export-shim";
-import { MIGRATION_IMPORTER_FACET_SOURCE } from "../../dispatcher/src/dynamic/importer-facet";
 import { buildDynamicAppUsageSql, queryDynamicAppUsage } from "../src/dynamic-usage-analytics";
-import { hydrateMigratedBindings } from "../src/dynamic-migration-bindings";
 import { handleWorkerRequest } from "../../dispatcher/src/index";
 import {
   createQuotaExceededResponse,
@@ -60,145 +50,6 @@ function makeAsset(path: string, body: string, contentType?: string): DirectDepl
   };
 }
 
-interface ImporterRowsBody {
-  table: string;
-  columns: string[];
-  hasRowid: boolean;
-  rows: Array<{ rowid: number | null; values: unknown[] }>;
-}
-
-async function runImporterRows(body: ImporterRowsBody) {
-  const runnerSource = `
-    import { WorkerEntrypoint } from 'cloudflare:workers';
-    import { ChiridionMigrationImporterDO } from './importer.js';
-    export class ImporterRowsTest extends WorkerEntrypoint {
-      async run(body) {
-        const statements = [];
-        let transactions = 0;
-        const storage = {
-          transactionSync(fn) { transactions += 1; return fn(); },
-          sql: { exec(query, ...bindings) {
-            if (bindings.length > 100) throw new Error('Exceeded SQLite bound parameter limit');
-            statements.push({ query, bindings });
-            // Read-back comes through the SQL cursor, independently of the insert arguments.
-            return { raw: () => body.rows.map(row => [row.rowid, ...row.values.map(value => {
-              if (value && value.__t === 'u8') {
-                return Uint8Array.from(atob(value.b64), char => char.charCodeAt(0)).buffer;
-              }
-              return value;
-            })]) };
-          } },
-        };
-        const response = await ChiridionMigrationImporterDO.prototype.fetch.call({ ctx: { storage } }, new Request('https://import.internal/__import/rows', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-        }));
-        return { result: await response.json(), statements, transactions };
-      }
-    }
-  `;
-  const loader = testEnv.CODE_MODE_LOADER as WorkerLoader & { load(code: WorkerLoaderWorkerCode): WorkerStub };
-  const worker = loader.load({
-    compatibilityDate: '2026-07-13',
-    mainModule: 'runner.js',
-    modules: { 'importer.js': { js: MIGRATION_IMPORTER_FACET_SOURCE }, 'runner.js': { js: runnerSource } },
-    globalOutbound: null,
-  });
-  const runner = worker.getEntrypoint('ImporterRowsTest') as unknown as {
-    run(body: ImporterRowsBody): Promise<{
-      result: { ok: boolean; inserted: number; pageDigest: string };
-      statements: Array<{ query: string; bindings: SqlStorageValue[] }>;
-      transactions: number;
-    }>;
-  };
-  return runner.run(body);
-}
-
-describe("migration importer SQL batching", () => {
-  it("batches typed rowid rows within 100 parameters and preserves the read-back digest and replay", async () => {
-    const body: ImporterRowsBody = {
-      table: "batched_rows",
-      columns: ["label", "payload", "optional", "n"],
-      hasRowid: true,
-      rows: Array.from({ length: 43 }, (_, i) => ({
-        rowid: i * 3 + 1,
-        values: ["café-" + i, encodeTypedValue(new Uint8Array([0, i, 255])), null, i + 0.5],
-      })),
-    };
-    const { result, statements, transactions } = await runImporterRows(body);
-    const inserts = statements.filter(({ query }) => query.startsWith("INSERT OR REPLACE"));
-    expect(inserts.map(({ bindings }) => bindings.length)).toEqual([100, 100, 15]);
-    expect(transactions).toBe(1);
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body.rows)));
-    const expectedDigest = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
-    expect(result).toEqual({ ok: true, inserted: 43, pageDigest: expectedDigest });
-
-    const stub = testEnv.ORG.get(testEnv.ORG.idFromName("migration-importer-batches-" + crypto.randomUUID()));
-    await runInDurableObject(stub, (_instance, state) => {
-      const sql = state.storage.sql;
-      sql.exec("CREATE TABLE batched_rows (label TEXT, payload BLOB, optional TEXT, n REAL)");
-      // Execute both the first import and its crash-retry with the generated SQL against real SQLite.
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        state.storage.transactionSync(() => {
-          for (const { query, bindings } of inserts) sql.exec(query, ...bindings);
-        });
-      }
-      const stored = [...sql.exec("SELECT rowid, label, payload, optional, n FROM batched_rows ORDER BY rowid").raw()]
-        .map(tuple => ({ rowid: tuple[0], values: tuple.slice(1).map(encodeTypedValue) }));
-      expect(stored).toEqual(body.rows);
-    });
-  });
-
-  it("sizes wide rows by column count and rolls all batches back on a late constraint failure", async () => {
-    const columns = Array.from({ length: 49 }, (_, i) => "c" + i);
-    const body: ImporterRowsBody = {
-      table: "wide_rows",
-      columns,
-      hasRowid: true,
-      rows: Array.from({ length: 5 }, (_, i) => ({ rowid: i + 1, values: columns.map((_, j) => j === 0 ? i : null) })),
-    };
-    const { statements } = await runImporterRows(body);
-    const inserts = statements.filter(({ query }) => query.startsWith("INSERT OR REPLACE"));
-    expect(inserts.map(({ bindings }) => bindings.length)).toEqual([100, 100, 50]);
-    const stub = testEnv.ORG.get(testEnv.ORG.idFromName("migration-importer-wide-" + crypto.randomUUID()));
-    await runInDurableObject(stub, (_instance, state) => {
-      const sql = state.storage.sql;
-      sql.exec("CREATE TABLE wide_rows (c0 INTEGER CHECK (c0 < 3), " + columns.slice(1).map(name => name + " TEXT").join(", ") + ")");
-      expect(() => state.storage.transactionSync(() => {
-        for (const { query, bindings } of inserts) sql.exec(query, ...bindings);
-      })).toThrow();
-      expect(sql.exec("SELECT count(*) AS n FROM wide_rows").one()).toEqual({ n: 0 });
-    });
-  });
-
-  it("keeps WITHOUT ROWID page order and typed values while batching primary-key inserts", async () => {
-    const body: ImporterRowsBody = {
-      table: "keyed_rows",
-      columns: ["id", "label", "payload"],
-      hasRowid: false,
-      rows: Array.from({ length: 71 }, (_, i) => ({
-        rowid: null,
-        values: [i, "row-" + i, encodeTypedValue(new Uint8Array([i, 255]))],
-      })),
-    };
-    const { result, statements } = await runImporterRows(body);
-    const inserts = statements.filter(({ query }) => query.startsWith("INSERT OR REPLACE"));
-    expect(inserts.map(({ bindings }) => bindings.length)).toEqual([99, 99, 15]);
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body.rows)));
-    expect(result.pageDigest).toBe([...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join(""));
-    const stub = testEnv.ORG.get(testEnv.ORG.idFromName("migration-importer-keyed-" + crypto.randomUUID()));
-    await runInDurableObject(stub, (_instance, state) => {
-      const sql = state.storage.sql;
-      sql.exec("CREATE TABLE keyed_rows (id INTEGER PRIMARY KEY, label TEXT, payload BLOB) WITHOUT ROWID");
-      state.storage.transactionSync(() => {
-        for (const { query, bindings } of inserts) sql.exec(query, ...bindings);
-      });
-      const stored = [...sql.exec("SELECT id, label, payload FROM keyed_rows ORDER BY id").raw()]
-        .map(tuple => ({ rowid: null, values: tuple.map(encodeTypedValue) }));
-      expect(stored).toEqual(body.rows);
-    });
-  });
-});
-
 describe("dynamic-worker-registry helpers", () => {
   it("builds stable R2 bundle keys and DO alias keys", () => {
     expect(dynamicBundleObjectKey("my-app--acme85", "0123456789abcdef")).toBe(
@@ -207,6 +58,7 @@ describe("dynamic-worker-registry helpers", () => {
     expect(dynamicDoAliasKey("my-app--acme85", "CounterDO", "abc123")).toBe(
       "do_alias:my-app--acme85:CounterDO:abc123",
     );
+    // The usage guard still distinguishes legacy registry values.
     expect(isDynamicRuntimeMode("dynamic")).toBe(true);
     expect(isDynamicRuntimeMode("dynamic_migrating")).toBe(true);
     expect(isDynamicRuntimeMode("wfp")).toBe(false);
@@ -355,14 +207,13 @@ describe("wrapper-generator", () => {
 });
 
 describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", () => {
-  it("publishes directly to R2 bundle + APP_KV without calling WfP API when DYNAMIC_WORKERS_NEW_APPS_ENABLED=true", async () => {
+  it("publishes directly to R2 bundle + APP_KV without calling WfP API", async () => {
     const kv = new Map<string, string>();
     const r2 = new Map<string, string | Uint8Array>();
     const fetcher = vi.fn();
 
     const env = {
       CF_WORKER_NAME: "chiridion-app",
-      DYNAMIC_WORKERS_NEW_APPS_ENABLED: "true",
       APP_KV: {
         get: vi.fn(async (k: string) => kv.get(k) ?? null),
         put: vi.fn(async (k: string, v: string) => {
@@ -566,7 +417,7 @@ describe("dispatcher edge routing for runtime_mode=dynamic", () => {
   });
 });
 
-describe("enterprise tier & zero-data-loss migration protocol", () => {
+describe("enterprise tier & usage analytics", () => {
   it("maps enterprise billing plans to the enterprise tier; enterprise and exempt are never runaway-limited", () => {
     expect(billingPlanToQuotaTier("enterprise")).toBe("enterprise");
     expect(billingPlanToQuotaTier("pro")).toBe("pro");
@@ -594,58 +445,6 @@ describe("enterprise tier & zero-data-loss migration protocol", () => {
         dbSizeBytes: 3 * 1024 * 1024 * 1024,
       }).allowed,
     ).toBe(true);
-  });
-
-  it("round-trips Uint8Array, BigInt, and Date values losslessly and verifies HMAC signatures", async () => {
-    const payload = {
-      bin: new Uint8Array([0, 1, 2, 254, 255]),
-      big: 9007199254740993n,
-      when: new Date("2026-11-26T18:00:00Z"),
-      nested: [{ ok: true, empty: null }],
-    };
-    const encoded = JSON.parse(JSON.stringify(encodeTypedValue(payload)));
-    const decoded = decodeTypedValue(encoded) as typeof payload;
-    expect(decoded.bin).toBeInstanceOf(Uint8Array);
-    expect([...decoded.bin]).toEqual([0, 1, 2, 254, 255]);
-    expect(decoded.big).toBe(9007199254740993n);
-    expect(decoded.when).toBeInstanceOf(Date);
-    expect(decoded.when.toISOString()).toBe("2026-11-26T18:00:00.000Z");
-
-    const now = 1_700_000_000_000;
-    const sig = await signMigrationRequest("top-secret", "/__migrate/freeze", now);
-    await expect(
-      verifyMigrationSignature("top-secret", "/__migrate/freeze", sig, String(now), now + 5_000),
-    ).resolves.toBe(true);
-    // Reject tampered path, wrong secret, and expired timestamp (>60s)
-    await expect(
-      verifyMigrationSignature("top-secret", "/__migrate/verify", sig, String(now), now + 5_000),
-    ).resolves.toBe(false);
-    await expect(
-      verifyMigrationSignature("wrong-secret", "/__migrate/freeze", sig, String(now), now + 5_000),
-    ).resolves.toBe(false);
-    await expect(
-      verifyMigrationSignature("top-secret", "/__migrate/freeze", sig, String(now), now + 120_000),
-    ).resolves.toBe(false);
-  });
-
-  it("generates class-preserving WfP Export Shim and privileged Migration Importer Facet", () => {
-    const shim = buildWfpExportShimSource({
-      classNames: ["FreightAnalyzerDO", "ChatSessionDO"],
-      bindingMap: { FREIGHT: "FreightAnalyzerDO", CHAT: "ChatSessionDO" },
-      hmacSecret: "test-secret",
-      discoveryWebhookUrl: "https://custom-domains.camelai.app/__chiridion_migrate/alarm-discovered",
-    });
-    expect(shim).toContain("export class FreightAnalyzerDO extends ChiridionExportShimDO");
-    expect(shim).toContain("export class ChatSessionDO extends ChiridionExportShimDO");
-    expect(shim).toContain("/__migrate/freeze");
-    expect(shim).toContain("/__migrate/export-sql");
-    expect(shim).toContain("/__migrate/export-kv");
-    expect(shim).toContain("/__migrate/verify");
-    expect(MIGRATION_IMPORTER_FACET_SOURCE).toContain("export class ChiridionMigrationImporterDO extends DurableObject");
-    // An AUTOINCREMENT table that is empty at export has no sqlite_sequence row: finalize must insert it, not only update.
-    expect(MIGRATION_IMPORTER_FACET_SOURCE).toContain("INSERT INTO sqlite_sequence(name, seq) SELECT ?, ? WHERE NOT EXISTS");
-    expect(MIGRATION_IMPORTER_FACET_SOURCE).not.toContain("ignore if table has no sequence row yet");
-    expect(MIGRATION_IMPORTER_FACET_SOURCE).toContain("PRAGMA defer_foreign_keys = ON");
   });
 
   it("builds safe Analytics Engine SQL rollups and parses real-time per-app usage", async () => {
@@ -709,77 +508,7 @@ describe("enterprise tier & zero-data-loss migration protocol", () => {
   });
 });
 
-describe("virtual binding props hydration & zero-drift broker routing", () => {
-  it("hydrates stripped WfP /settings props from R2 artifact cache (preserving exact R2/KV prefixes) and fails closed if unverified", () => {
-    const liveSettingsBindings: Array<Record<string, unknown>> = [
-      { type: "service", name: "UPLOADS", service: "chiridion-app", entrypoint: "R2VirtualBucket" },
-      { type: "service", name: "CACHE_KV", service: "chiridion-app", entrypoint: "KVVirtualNamespace" },
-      { type: "service", name: "CONNECTIONS", service: "chiridion-app", entrypoint: "ConnectionsService" },
-      { type: "service", name: "ANALYSIS", service: "chiridion-app", entrypoint: "AnalysisAppService" },
-      { type: "service", name: "AI", service: "chiridion-app", entrypoint: "AIVirtualBinding" },
-    ];
-    const artifactCacheBindings: Array<Record<string, unknown>> = [
-      {
-        type: "service",
-        name: "UPLOADS",
-        service: "chiridion-app",
-        entrypoint: "R2VirtualBucket",
-        props: { workspaceId: "ws-real", bucketName: "custom-uploads-bucket" },
-      },
-      {
-        type: "service",
-        name: "CACHE_KV",
-        service: "chiridion-app",
-        entrypoint: "KVVirtualNamespace",
-        props: { workspaceId: "ws-real", appId: "app--acme", namespaceId: "kv-custom-ns" },
-      },
-      {
-        type: "service",
-        name: "CONNECTIONS",
-        service: "chiridion-app",
-        entrypoint: "ConnectionsService",
-        props: { orgId: "org-real", workspaceId: "ws-real", userId: "usr-1" },
-      },
-    ];
-
-    const okRes = hydrateMigratedBindings({
-      dispatchScriptName: "app--acme",
-      orgId: "org-real",
-      workspaceId: "ws-real",
-      liveSettingsBindings,
-      artifactCacheBindings,
-    });
-    expect(okRes.ok).toBe(true);
-    if (okRes.ok) {
-      expect(okRes.source).toBe("artifact_cache");
-      const uploads = okRes.bindings.find((b) => b.name === "UPLOADS");
-      expect(uploads?.props).toEqual({ workspaceId: "ws-real", bucketName: "custom-uploads-bucket" });
-      const kv = okRes.bindings.find((b) => b.name === "CACHE_KV");
-      expect(kv?.props).toEqual({ workspaceId: "ws-real", appId: "app--acme", namespaceId: "kv-custom-ns" });
-      const analysis = okRes.bindings.find((b) => b.name === "ANALYSIS");
-      expect(analysis?.props).toEqual({
-        orgId: "org-real",
-        workspaceId: "ws-real",
-        appId: "app--acme",
-        allowedR2Buckets: ["custom-uploads-bucket"],
-      });
-    }
-
-    // Without artifact cache, R2VirtualBucket / KVVirtualNamespace MUST fail closed rather than guessing prefix!
-    const failRes = hydrateMigratedBindings({
-      dispatchScriptName: "app--acme",
-      orgId: "org-real",
-      workspaceId: "ws-real",
-      liveSettingsBindings,
-      artifactCacheBindings: null,
-    });
-    expect(failRes).toEqual({
-      ok: false,
-      reason: "unverified_virtual_storage_props",
-      missingBindings: ["UPLOADS:R2VirtualBucket", "CACHE_KV:KVVirtualNamespace"],
-    });
-  });
-
+describe("virtual binding broker routing", () => {
   it("routes platform services via zero-drift Dynamic* broker proxies while keeping R2/KV/Assets local on dispatcher", () => {
     const brokerAi = vi.fn(({ props }) => ({ kind: "broker-ai", props }));
     const brokerConn = vi.fn(({ props }) => ({ kind: "broker-conn", props }));

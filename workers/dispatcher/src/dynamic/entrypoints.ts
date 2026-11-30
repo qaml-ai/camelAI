@@ -12,12 +12,10 @@ import type { WorkerLogsDO } from '../../../main/src/worker-logs-do';
 import {
   dynamicDoAliasKey,
   type AppQuotaTier,
-  type AppRuntimeMode,
 } from '../../../main/src/dynamic-worker-registry';
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { currentUtcDayBucket, observedQuotaLimitsForTier, quotaExceededMessage, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
-import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic, type RouterDiagnosticContext } from './router-diagnostics';
 import { assertValidClassIdentifier } from './wrapper-generator';
 
 export interface EntrypointsEnv extends AppTierQuotaEnv {
@@ -33,7 +31,6 @@ export interface TenantDoRouterProps {
   orgId: string;
   quotaTier?: AppQuotaTier;
   bundleR2Key?: string;
-  runtimeMode?: AppRuntimeMode;
   classNames?: string[];
 }
 
@@ -187,18 +184,12 @@ async function resolveCanonicalObjectId(
   appId: string,
   className: string,
   rawObjectId: string,
-  diagnostic?: RouterDiagnostic,
 ): Promise<string> {
-  diagnostic?.phase('alias.lookup.before', { rawKind: diagnosticObjectKind(rawObjectId) });
   if (HEX_DO_ID_RE.test(rawObjectId)) {
+    // Existing imports may have stored their physical facet under a named alias.
     const aliased = await env.APP_KV.get(dynamicDoAliasKey(appId, className, rawObjectId));
-    diagnostic?.phase('alias.lookup.after', {
-      found: Boolean(aliased), aliasKind: aliased ? diagnosticObjectKind(aliased) : undefined,
-      aliasHash: aliased ? diagnosticId(aliased) : undefined,
-    });
     if (aliased) return aliased;
   }
-  diagnostic?.phase('alias.identity', { canonicalHash: diagnosticId(rawObjectId) });
   return rawObjectId;
 }
 
@@ -208,7 +199,6 @@ async function getTenantDoSupervisor(
   appId: string,
   className: string,
   rawObjectId: string,
-  diagnostic?: RouterDiagnostic,
 ): Promise<{
   stub: DurableObjectStub<TenantObjectSupervisorDO>;
   identity: SupervisorIdentity;
@@ -216,13 +206,11 @@ async function getTenantDoSupervisor(
   if (!env.TENANT_DO_SUPERVISOR) {
     throw new Error('TENANT_DO_SUPERVISOR binding is not configured on dispatcher');
   }
-  const canonicalId = await resolveCanonicalObjectId(env, appId, className, rawObjectId, diagnostic);
+  const canonicalId = await resolveCanonicalObjectId(env, appId, className, rawObjectId);
   const supervisorKey = `${appId}:${className}:${canonicalId}`;
-  diagnostic?.phase('supervisor.stub.before', { canonicalHash: diagnosticId(canonicalId), canonicalKind: diagnosticObjectKind(canonicalId) });
   const stub = env.TENANT_DO_SUPERVISOR.get(
     env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey),
   );
-  diagnostic?.phase('supervisor.stub.created');
   return {
     stub,
     identity: {
@@ -232,7 +220,6 @@ async function getTenantDoSupervisor(
       objectId: canonicalId,
       ...(props?.bundleR2Key ? { bundleR2Key: props.bundleR2Key } : {}),
       ...(props?.quotaTier ? { quotaTier: props.quotaTier } : {}),
-      ...(props?.runtimeMode ? { runtimeMode: props.runtimeMode } : {}),
     },
   };
 }
@@ -281,14 +268,9 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
       headers.set('x-chiridion-do-class', identity.className);
       headers.set('x-chiridion-do-id', identity.objectId);
       headers.set('x-chiridion-supervisor-key', identity.supervisorKey);
-      headers.delete('x-chiridion-legacy-forwarded');
       if (identity.bundleR2Key) headers.set('x-chiridion-bundle-key', identity.bundleR2Key);
       if (identity.quotaTier) headers.set('x-chiridion-quota-tier', identity.quotaTier);
-      if (identity.runtimeMode) {
-        headers.set('x-chiridion-runtime-mode', identity.runtimeMode);
-      } else {
-        headers.delete('x-chiridion-runtime-mode');
-      }
+      headers.delete('x-chiridion-runtime-mode');
 
       const init: RequestInit = { method: request.method, headers };
       if (request.body && request.method !== 'GET' && request.method !== 'HEAD') {
@@ -312,10 +294,7 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     objectId: string,
     method: string,
     args: unknown[],
-    diagnosticContext?: RouterDiagnosticContext,
   ): Promise<unknown> {
-    const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject', diagnosticContext);
-    diagnostic?.phase('enter', { methodHash: diagnosticId(method), runtimeMode: this.ctx.props?.runtimeMode });
     if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx, this.ctx.props)) {
       throw new Error(quotaExceededMessage(resolveQuotaTier(this.ctx.props?.quotaTier), 'do_hops'));
     }
@@ -330,17 +309,13 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
     if (!method || method === 'fetch' || method.startsWith('__chiridion')) {
       throw new Error(`Disallowed Durable Object RPC method: ${method}`);
     }
-    diagnostic?.phase('guards.passed');
-    const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId, diagnostic);
+    const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId);
     // Rejections across an RPC hop can pin its invocation in workerd. Receive
     // failures as data, release that pipeline, and throw in this invocation.
-    diagnostic?.phase('supervisor.call.before');
     const call = stub.rpcCall(identity, method, args, {
       errorsAsValues: true,
-      ...(diagnostic ? { diagnostic: diagnostic.context } : {}),
     });
-    diagnostic?.phase('supervisor.call.created');
-    return forwardRpcResult(this.ctx, call, unwrapRpcOutcome, diagnostic?.phase);
+    return forwardRpcResult(this.ctx, call, unwrapRpcOutcome);
   }
 }
 

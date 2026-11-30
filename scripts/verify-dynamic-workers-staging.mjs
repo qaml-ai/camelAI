@@ -10,9 +10,8 @@
  *  5. Alarm bridging (`AlarmMediator` workaround for workerd #6810)
  *  6. Outbound SSRF Gate (`OutboundGate` blocks 169.254.169.254 & 127.0.0.1 with 403)
  *  7. 2-Hop `@cloudflare/codemode` RPC (`env.LOADER.load(spec).getEntrypoint().evaluate(dispatchers)`)
- *  8. Live WfP -> Dynamic Worker DO Migration (Export Shim -> TenantObjectSupervisorDO Importer -> 100% SHA-256 parity)
  *
- * Cleans up all temporary canary KV keys, R2 objects, and WfP canary scripts on exit.
+ * Cleans up temporary canary KV keys and R2 objects on exit.
  */
 
 import crypto from 'node:crypto';

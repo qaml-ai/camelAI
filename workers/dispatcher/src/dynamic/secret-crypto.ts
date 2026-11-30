@@ -1,24 +1,11 @@
 /**
- * Edge-only AES-256-GCM encryption for WfP-migrated `secret_text` bindings
- * stored at rest in R2 (`dynamic-secrets/<script>.enc.json`).
+ * AES-256-GCM envelopes for existing app secret_text bindings stored in R2.
  *
- * Plaintext secret values are extracted edge-to-edge from WfP Export Shims
- * over the internal `env.DISPATCHER` binding, immediately encrypted using a
- * key derived from `MIGRATION_HMAC_SECRET || TOKEN_SIGNING_SECRET`, and
- * decrypted only inside `chiridion-dispatcher` when booting the tenant's
- * Dynamic Worker isolate. Plaintext secrets never leave Cloudflare's edge.
- *
- * KEY ROTATION: there is exactly one master key and no key ring. Every stored
- * envelope is bound to the key that was active when the app's secrets were
- * exported, so rotating that key (TOKEN_SIGNING_SECRET while
- * MIGRATION_HMAC_SECRET is unset, or MIGRATION_HMAC_SECRET itself) makes every
- * existing envelope undecryptable and the affected apps refuse to boot (see
- * `loadMigratedSecretsOverlay`). Set MIGRATION_HMAC_SECRET before any
- * TOKEN_SIGNING_SECRET rotation, and re-export every app's secrets
- * (`/__chiridion_migrate/export-secrets`) before retiring the old key.
- * Envelopes carry the id of the key that wrote them (`kid`, optional for
- * envelopes written before it existed) so a mismatch is reported as such
- * instead of as an opaque AES-GCM failure.
+ * Completed migrations left encrypted app secrets in this format. The runtime
+ * must continue reading them until the secrets are moved to managed app env vars.
+ * Envelopes remain bound to the original MIGRATION_HMAC_SECRET (when configured)
+ * or TOKEN_SIGNING_SECRET; changing that key without re-encryption prevents boot.
+ * The optional key id reports a mismatch without exposing secret material.
  */
 
 export interface EncryptedSecretsEnvelope {
@@ -36,7 +23,7 @@ export class SecretsKeyMismatchError extends Error {
   constructor(readonly envelopeKid: string, readonly currentKid: string) {
     super(
       `Secrets envelope was encrypted with master key ${envelopeKid} but the dispatcher runs with ${currentKid}: ` +
-        'MIGRATION_HMAC_SECRET/TOKEN_SIGNING_SECRET changed since the secrets were exported; re-export them.',
+        'The app secrets encryption key changed; restore the original key or re-encrypt the envelope.',
     );
     this.name = 'SecretsKeyMismatchError';
   }

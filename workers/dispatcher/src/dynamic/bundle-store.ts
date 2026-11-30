@@ -8,7 +8,6 @@ import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import {
   type AppQuotaTier,
-  type AppRuntimeMode,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
 } from '../../../main/src/dynamic-worker-registry';
@@ -21,7 +20,7 @@ import {
   dynamicSecretsR2Key,
   type EncryptedSecretsEnvelope,
 } from './secret-crypto';
-import { generateDynamicWorkerWrapperSource, wrapperDiagnosticRevision } from './wrapper-generator';
+import { generateDynamicWorkerWrapperSource } from './wrapper-generator';
 
 export interface DynamicRuntimeExports {
   AIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
@@ -53,6 +52,7 @@ export interface BundleStoreEnv extends ObservabilityEnv {
   ORG?: DurableObjectNamespace<OrgDO>;
   USER_APP_LOADER?: WorkerLoader;
   MAIN_APP_BROKER?: Pick<Service<DynamicServiceBroker>, 'resolveLegacyIntegrationEnvVars'>;
+  /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET?: string;
 }
@@ -670,7 +670,6 @@ interface DynamicWorkerOptions {
   managedOverlay: ManagedAppEnvVar[];
   envHash: string;
   quotaTier: AppQuotaTier;
-  runtimeMode?: AppRuntimeMode;
   quotaLimits?: ShardQuotaLimits | null;
   observedQuotaLimits?: ShardQuotaLimits | null;
   supervisorKey?: string;
@@ -696,7 +695,6 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     managedOverlay,
     envHash,
     quotaTier,
-    runtimeMode,
     quotaLimits,
     observedQuotaLimits,
     supervisorKey,
@@ -713,10 +711,9 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const quotaIdentity = observedQuotaLimits || quotaLimits
     ? JSON.stringify([observedQuotaLimits ?? null, quotaLimits ?? null])
     : 'unlimited';
-  const isolateIdBase = supervisorKey
+  const isolateId = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
     : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
-  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + wrapperDiagnosticRevision(dispatchScriptName);
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
     const modules: Record<string, WorkerLoaderModule | string> = {
@@ -742,7 +739,6 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
           orgId: record.orgId,
           quotaTier,
           bundleR2Key: `dynamic-bundles/${encodeURIComponent(record.dispatchScriptName)}/${record.bundleSha}.json`,
-          runtimeMode,
           classNames: [...new Set(Object.values(record.doBindings))],
         },
       });

@@ -36,6 +36,7 @@
 		{ "pattern": "*.apps.evals.camelai.dev/*", "zone_name": "camelai.dev" },
 		{ "pattern": "*.evals.camelai.app/*", "zone_name": "camelai.app" }
 	],
+	// Read-only imported name lookup; user requests always run as Dynamic Workers.
 	"dispatch_namespaces": [
 		{
 			"binding": "DISPATCHER",

@@ -296,20 +296,7 @@ export function rpcErrorMetadata(error: unknown): { errorName: string; errorCode
     'DOMException', 'AbortError', 'TimeoutError', 'DataCloneError', 'QuotaExceededError'].includes(name) ? name : 'CustomError';
   const message = stringData(error, 'message') ?? '';
   let errorCode = 'RPC_FAILURE';
-  if (ownData(error, 'code') === 'DYNAMIC_MIGRATION_PENDING') errorCode = 'DYNAMIC_MIGRATION_PENDING';
-  else if (message === 'Invalid durable legacy hex route') errorCode = 'LEGACY_ROUTE_INVALID';
-  else if (message === 'WfP hex id has already been adopted by another name') errorCode = 'LEGACY_NAME_CONFLICT';
-  else if (message === 'Cannot replace an existing named destination with different named state') errorCode = 'LEGACY_NAMED_STATE_CONFLICT';
-  else if (message === 'Cannot replace an active hex destination with existing named state') errorCode = 'LEGACY_ACTIVE_STATE_CONFLICT';
-  else if (message === 'Legacy routing coordination timed out') errorCode = 'LEGACY_CONTROL_TIMEOUT';
-  else if (message === 'Legacy routing cycle detected') errorCode = 'LEGACY_ROUTING_CYCLE';
-  else if (message === 'WfP name resolution returned an invalid hex id') errorCode = 'LEGACY_RESOLUTION_INVALID';
-  else if (message.startsWith('WfP export shim ') && message.includes('failed (HTTP')) errorCode = 'WFP_SHIM_HTTP';
-  else if (message.includes('returned non-shim response')) errorCode = 'WFP_SHIM_NOT_READY';
-  else if (message.startsWith('Migration refused: destination has already admitted')) errorCode = 'MIGRATION_DESTINATION_ACTIVE';
-  else if (message.startsWith('Importer ')) errorCode = 'MIGRATION_IMPORTER_FAILED';
-  else if (message.startsWith('Migration parity mismatch') || message.startsWith('Page SHA-256 parity mismatch')) errorCode = 'MIGRATION_PARITY_FAILED';
-  else if (message.startsWith('Durable Object quota exceeded')) errorCode = 'DYNAMIC_QUOTA_EXCEEDED';
+  if (message.startsWith('Durable Object quota exceeded')) errorCode = 'DYNAMIC_QUOTA_EXCEEDED';
   else if (safeName === 'SyntaxError') errorCode = 'RPC_SYNTAX_ERROR';
   return { errorName: safeName, errorCode };
 }

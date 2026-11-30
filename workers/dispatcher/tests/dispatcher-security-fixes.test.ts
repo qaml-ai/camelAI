@@ -5,18 +5,9 @@ import DispatcherEntrypoint, {
   dynamicWorkerWrapperSource,
   type SelfhostDoRouterProps,
 } from '../src/index';
-import { HEX_ROUTE_KEY } from '../src/dynamic/hex-routing';
-import {
-  MIGRATION_SIG_HEADER,
-  MIGRATION_TS_HEADER,
-} from '../src/dynamic/migration-protocol';
 import { OutboundGate, type OutboundGateProps } from '../src/dynamic/outbound-gate';
 import { DynamicAIVirtualBinding } from '../src/dynamic/service-proxies';
 import { generateDynamicWorkerWrapperSource } from '../src/dynamic/wrapper-generator';
-import {
-  TenantObjectSupervisorDO,
-  type SupervisorIdentity,
-} from '../src/dynamic/supervisor-do';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerRecord,
@@ -27,42 +18,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-
-const HEX_A = 'a'.repeat(64);
-const HEX_B = 'b'.repeat(64);
-
-function makeMemoryStorage() {
-  const store = new Map<string, unknown>();
-  let alarmAt: number | null = null;
-  return {
-    store,
-    getAlarmValue: () => alarmAt,
-    storage: {
-      kv: {
-        get: <T,>(key: string) => store.get(key) as T | undefined,
-        put: <T,>(key: string, value: T) => { store.set(key, value); },
-        delete: (key: string) => store.delete(key),
-      },
-      get: async <T,>(key: string) => store.get(key) as T | undefined,
-      put: async <T,>(key: string, value: T) => { store.set(key, value); },
-      delete: async (key: string) => store.delete(key),
-      getAlarm: async () => alarmAt,
-      setAlarm: async (time: number) => { alarmAt = time; },
-      deleteAlarm: async () => { alarmAt = null; },
-    },
-  };
-}
-
-function makeSupervisor(storage: unknown, env: Record<string, unknown>): TenantObjectSupervisorDO {
-  return Object.create(TenantObjectSupervisorDO.prototype, {
-    ctx: { value: { storage, waitUntil: vi.fn() } },
-    env: { value: env },
-    identityCache: { value: null, writable: true },
-    quotaCache: { value: null, writable: true },
-    conflictEpoch: { value: 0, writable: true },
-    conflictResolving: { value: false, writable: true },
-  }) as TenantObjectSupervisorDO;
-}
 
 function makeSelfhostRecord(overrides: Partial<SelfhostWorkerRecord> = {}): SelfhostWorkerRecord {
   return {
@@ -91,164 +46,6 @@ function makeSelfhostRecord(overrides: Partial<SelfhostWorkerRecord> = {}): Self
     ...overrides,
   };
 }
-
-describe('Bug 1: supervisor conflict resolution rejects empty and colliding bare candidates', () => {
-  it('resolveLegacyConflictName skips bare candidates for empty, hex, name:, and unique: names', async () => {
-    const cases = [
-      { name: 'name:', expectedIds: ['name:'] },
-      { name: `name:${HEX_B}`, expectedIds: [`name:${HEX_B}`] },
-      { name: 'name:name:other', expectedIds: ['name:name:other'] },
-      { name: 'name:unique:123', expectedIds: ['name:unique:123'] },
-      { name: 'name:room', expectedIds: ['name:room', 'room'] },
-    ];
-
-    for (const { name, expectedIds } of cases) {
-      const queried: string[] = [];
-      const mem = makeMemoryStorage();
-      const supervisor = makeSupervisor(mem.storage, {
-        TENANT_DO_SUPERVISOR: {
-          idFromName: (key: string) => key,
-          get: () => ({
-            readLegacyConflictMetadata: async (target: SupervisorIdentity) => {
-              queried.push(target.objectId);
-              return { objectId: target.objectId, hasMainFacet: false, alarmAt: null, legacyHexId: HEX_A };
-            },
-            [Symbol.dispose]: () => {},
-          }),
-        },
-        DISPATCHER: {
-          get: () => ({
-            fetch: async () => Response.json({ hexId: HEX_A }),
-          }),
-        },
-        MIGRATION_HMAC_SECRET: 'test-hmac',
-      });
-
-      vi.spyOn(supervisor, 'readLegacyConflictMetadata').mockImplementation(async (target) => {
-        queried.push(target.objectId);
-        return {
-          objectId: target.objectId,
-          supervisorKey: target.supervisorKey,
-          status: 'none',
-          hasMainFacet: false,
-          tableCounts: {},
-          kvCount: 0,
-          alarmAt: null,
-          legacyHexId: HEX_A,
-        } as Awaited<ReturnType<TenantObjectSupervisorDO['readLegacyConflictMetadata']>>;
-      });
-
-      const identity: SupervisorIdentity = {
-        supervisorKey: `app--org:Store:${name}`,
-        dispatchScriptName: 'app--org',
-        className: 'Store',
-        objectId: name,
-      };
-      const result = await supervisor.resolveLegacyConflictName(identity, name);
-      expect(result.hexId).toBe(HEX_A);
-      expect(queried).toEqual(expectedIds);
-    }
-  });
-
-  it('inspectLegacyConflict omits empty and colliding bare candidates', async () => {
-    const queried: string[] = [];
-    const mem = makeMemoryStorage();
-    const supervisor = makeSupervisor(mem.storage, {
-      TENANT_DO_SUPERVISOR: {
-        idFromName: (key: string) => key,
-        get: () => ({
-          readLegacyConflictMetadata: async (target: SupervisorIdentity) => {
-            queried.push(target.objectId);
-            return { objectId: target.objectId, hasMainFacet: false, alarmAt: null };
-          },
-          [Symbol.dispose]: () => {},
-        }),
-      },
-    });
-    vi.spyOn(supervisor, 'readLegacyConflictMetadata').mockImplementation(async (target) => {
-      queried.push(target.objectId);
-      return {
-        objectId: target.objectId,
-        supervisorKey: target.supervisorKey,
-        status: 'none',
-        hasMainFacet: false,
-        tableCounts: {},
-        kvCount: 0,
-        alarmAt: null,
-      } as Awaited<ReturnType<TenantObjectSupervisorDO['readLegacyConflictMetadata']>>;
-    });
-
-    const hexIdentity: SupervisorIdentity = {
-      supervisorKey: `app--org:Store:${HEX_A}`,
-      dispatchScriptName: 'app--org',
-      className: 'Store',
-      objectId: HEX_A,
-    };
-
-    for (const trickyName of ['name:', `name:${HEX_B}`, 'name:name:other', 'name:unique:xyz']) {
-      queried.length = 0;
-      await supervisor.inspectLegacyConflict(hexIdentity, trickyName);
-      expect(queried.sort()).toEqual([HEX_A, trickyName].sort());
-    }
-  });
-});
-
-describe('Bug 2: cold supervisor alarm ownership check loads identity before checking destination', () => {
-  it('allows setFacetAlarm and deleteFacetAlarm on a cold named owner', async () => {
-    const mem = makeMemoryStorage();
-    const identity: SupervisorIdentity = {
-      supervisorKey: 'app--org:Store:name:room',
-      dispatchScriptName: 'app--org',
-      className: 'Store',
-      objectId: 'name:room',
-    };
-    mem.store.set('__chiridion_meta:identity', identity);
-    mem.store.set('__chiridion_meta:legacy_route', { hexId: HEX_A, objectId: 'name:room' });
-
-    const peerReadLegacyRoute = vi.fn(async () => ({ objectId: 'name:room', claimedName: 'name:room' }));
-    const supervisor = makeSupervisor(mem.storage, {
-      TENANT_DO_SUPERVISOR: {
-        idFromName: (key: string) => key,
-        get: () => ({
-          readLegacyRoute: peerReadLegacyRoute,
-          [Symbol.dispose]: () => {},
-        }),
-      },
-    });
-
-    const targetTime = Date.now() + 60_000;
-    await supervisor.setFacetAlarm(targetTime);
-    expect(mem.getAlarmValue()).toBeGreaterThanOrEqual(targetTime);
-    expect(peerReadLegacyRoute).toHaveBeenCalledTimes(1);
-
-    await supervisor.deleteFacetAlarm();
-    expect(mem.getAlarmValue()).toBeNull();
-    expect(peerReadLegacyRoute).toHaveBeenCalledTimes(2);
-  });
-
-  it('rejects setFacetAlarm and deleteFacetAlarm on a cold hex shard whose route moved away', async () => {
-    const mem = makeMemoryStorage();
-    const identity: SupervisorIdentity = {
-      supervisorKey: `app--org:Store:${HEX_A}`,
-      dispatchScriptName: 'app--org',
-      className: 'Store',
-      objectId: HEX_A,
-    };
-    mem.store.set('__chiridion_meta:identity', identity);
-    mem.store.set(HEX_ROUTE_KEY, { objectId: 'name:room', claimedName: 'name:room', served: true });
-
-    const supervisor = makeSupervisor(mem.storage, {});
-
-    await expect(supervisor.setFacetAlarm(Date.now() + 60_000)).rejects.toMatchObject({
-      code: 'DYNAMIC_MIGRATION_PENDING',
-    });
-    expect(mem.getAlarmValue()).toBeNull();
-
-    await expect(supervisor.deleteFacetAlarm()).rejects.toMatchObject({
-      code: 'DYNAMIC_MIGRATION_PENDING',
-    });
-  });
-});
 
 describe('Bug 3: self-host DO bridge isolation, className validation, and OutboundGate', () => {
   it('rejects invalid className in dynamicWorkerWrapperSource and embeds no secrets or HTTP loopback', () => {
@@ -514,8 +311,8 @@ describe('Bug 6: OutboundGate strips chiridion migration signature and timestamp
     const resp = await gate.fetch(
       new Request('https://example.com/hook', {
         headers: {
-          [MIGRATION_SIG_HEADER]: 'sig-secret',
-          [MIGRATION_TS_HEADER]: '1234567890',
+          ['x-chiridion-migration-sig']: 'sig-secret',
+          ['x-chiridion-migration-ts']: '1234567890',
           'x-camelai-selfhost-do-bridge': 'bridge-secret',
           'x-custom-keep': 'yes',
         },
@@ -523,8 +320,8 @@ describe('Bug 6: OutboundGate strips chiridion migration signature and timestamp
     );
     expect(resp.status).toBe(200);
     expect(seenHeaders).toHaveLength(1);
-    expect(seenHeaders[0]!.has(MIGRATION_SIG_HEADER)).toBe(false);
-    expect(seenHeaders[0]!.has(MIGRATION_TS_HEADER)).toBe(false);
+    expect(seenHeaders[0]!.has('x-chiridion-migration-sig')).toBe(false);
+    expect(seenHeaders[0]!.has('x-chiridion-migration-ts')).toBe(false);
     expect(seenHeaders[0]!.has('x-camelai-selfhost-do-bridge')).toBe(false);
     expect(seenHeaders[0]!.get('x-custom-keep')).toBe('yes');
   });

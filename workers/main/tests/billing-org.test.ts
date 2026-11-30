@@ -553,6 +553,100 @@ describe("OrgDO billing grant idempotency", () => {
     );
   });
 
+  it.each([
+    ["a replacement subscription", { id: "sub_old", status: "active" }],
+    ["a changed subscription status", { id: "sub_current", status: "trialing" }],
+    ["a newly current subscription", { id: null, status: null }],
+  ] as const)("rejects a stale billing projection after %s without granting trial credits", async (_description, expectedSubscription) => {
+    const { userId: ownerId } = await createUser(
+      testEnv,
+      testEmail(),
+      "password",
+      "Owner",
+    );
+    const { org } = await createOrg(testEnv, "Concurrent Billing Org", ownerId, {
+      billingPlan: "payg",
+    });
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    await orgStub.updateBillingState({
+      billing_status: "active",
+      billing_plan: "pro",
+      billing_seat_count: 1,
+      billing_subscription_id: "sub_current",
+      billing_subscription_status: "active",
+    });
+    const before = await orgStub.getInfo();
+    const trialStart = Date.now();
+
+    await expect(
+      orgStub.syncSubscriptionBillingState(
+        {
+          billing_status: "trialing",
+          billing_plan: "starter",
+          billing_seat_count: 1,
+          billing_subscription_id: "sub_old",
+          billing_subscription_status: "trialing",
+          billing_trial_started_at: trialStart,
+          billing_trial_ends_at: trialStart + 7 * 24 * 60 * 60 * 1000,
+        },
+        1200,
+        expectedSubscription,
+      ),
+    ).resolves.toMatchObject({
+      org: before,
+      trialCreditGranted: false,
+      subscriptionChanged: true,
+    });
+    await expect(orgStub.getInfo()).resolves.toEqual(before);
+  });
+
+  it("applies a billing projection when the expected current subscription still matches", async () => {
+    const { userId: ownerId } = await createUser(
+      testEnv,
+      testEmail(),
+      "password",
+      "Owner",
+    );
+    const { org } = await createOrg(testEnv, "Matching Billing Org", ownerId, {
+      billingPlan: "payg",
+    });
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    await orgStub.updateBillingState({
+      billing_status: "active",
+      billing_plan: "pro",
+      billing_seat_count: 1,
+      billing_subscription_id: "sub_current",
+      billing_subscription_status: "active",
+    });
+    const trialStart = Date.now();
+
+    const result = await orgStub.syncSubscriptionBillingState(
+      {
+        billing_status: "trialing",
+        billing_plan: "starter",
+        billing_seat_count: 1,
+        billing_subscription_id: "sub_new",
+        billing_subscription_status: "trialing",
+        billing_trial_started_at: trialStart,
+        billing_trial_ends_at: trialStart + 7 * 24 * 60 * 60 * 1000,
+      },
+      1200,
+      { id: "sub_current", status: "active" },
+    );
+
+    expect(result).toMatchObject({
+      trialCreditGranted: true,
+      org: {
+        billing_status: "trialing",
+        billing_plan: "starter",
+        billing_subscription_id: "sub_new",
+        billing_subscription_status: "trialing",
+        billing_credit_grant_total_cents: 1200,
+        billing_trial_credit_grant_cents: 1200,
+      },
+    });
+  });
+
   it("applies trial credits once when subscription events are delivered more than once", async () => {
     const { userId: ownerId } = await createUser(
       testEnv,

@@ -15,6 +15,10 @@ import {
 } from "@/lib/billing-plans";
 import { canBuyCreditsForBillingState } from "@/lib/billing-credit-packs";
 import { isSelfhostRuntime, type SelfhostRuntimeEnv } from "@/lib/selfhost-runtime";
+import {
+  recordObservabilityEvent,
+  type ObservabilityEnv,
+} from "../../workers/main/src/observability";
 
 const STRIPE_API_BASE = "https://api.stripe.com/v1";
 export const STRIPE_API_VERSION = "2026-06-24.dahlia";
@@ -40,7 +44,7 @@ type SubscriptionBillingPlan = Exclude<
   "free" | "payg" | "enterprise"
 >;
 
-export interface StripeBillingEnv {
+export interface StripeBillingEnv extends ObservabilityEnv {
   ORG: DurableObjectNamespace<OrgDO>;
   APP_KV?: KVNamespace;
   STRIPE_MODE?: string;
@@ -68,6 +72,7 @@ export interface StripeCustomer {
 export interface StripeSubscription {
   id: string;
   status: string;
+  created?: number;
   customer?: string | StripeCustomer | null;
   metadata?: Record<string, string>;
   quantity?: number | null;
@@ -2514,9 +2519,10 @@ async function enforceTeamSubscriptionCapacityInvariant(args: {
 
 export type StripeSubscriptionEventSync = {
   org: Organization | null;
+  ignoredReason: string | null;
   /** The status the webhook payload carried. */
   eventStatus: string | null;
-  /** The status Stripe reports now; the one applied. */
+  /** The status Stripe reports now; applied unless the subscription is ignored. */
   liveStatus: string | null;
   /** `event`: the live read answered 404 and the payload (terminal) was applied. */
   source: "live" | "event";
@@ -2557,9 +2563,13 @@ export async function syncOrgSubscriptionFromStripeEvent(
   if (live && live.id !== subscriptionId) {
     throw new Error(`Stripe subscription ${subscriptionId} read back as ${live.id}.`);
   }
-  const org = await syncOrgSubscriptionFromStripe(env, live ?? payload);
+  const result = await syncOrgSubscriptionState(env, live ?? payload, {
+    id: event.id,
+    type: event.type,
+    status: payload.status,
+  });
   return {
-    org,
+    ...result,
     eventStatus: payload.status ?? null,
     liveStatus: live?.status ?? null,
     source: live ? "live" : "event",
@@ -2570,6 +2580,60 @@ export async function syncOrgSubscriptionFromStripe(
   env: StripeBillingEnv,
   subscription: StripeSubscription,
 ): Promise<Organization | null> {
+  const result = await syncOrgSubscriptionState(env, subscription);
+  return result.org;
+}
+
+// Use this broader exclusion only when selecting a different subscription.
+// In particular, past_due and unpaid retain their current-subscription behavior.
+function isTerminalSubscriptionEvent(status: string | null | undefined): boolean {
+  return (
+    isTerminalStripeSubscriptionStatus(status) ||
+    status === "unpaid" ||
+    status === "past_due"
+  );
+}
+
+async function subscriptionReplacementIgnoredReason(
+  env: StripeBillingEnv,
+  existing: Organization,
+  subscription: StripeSubscription,
+  event?: { type: string; status: string },
+): Promise<string | null> {
+  const currentId = existing.billing_subscription_id?.trim();
+  if (!currentId || currentId === subscription.id) return null;
+
+  if (
+    event?.type === "customer.subscription.deleted" ||
+    isTerminalSubscriptionEvent(event?.status) ||
+    isTerminalSubscriptionEvent(subscription.status)
+  ) {
+    return "non_current_terminal";
+  }
+  if (subscription.status !== "active" && subscription.status !== "trialing") {
+    return "non_current_inactive";
+  }
+  // Cached past_due/unpaid can already have recovered. Only Stripe's current
+  // status or a provably later creation time can authorize a replacement.
+  const current = await fetchStripeSubscription(env, currentId);
+  if (current.id !== currentId) {
+    throw new Error(`Stripe subscription ${currentId} read back as ${current.id}.`);
+  }
+  if (isTerminalSubscriptionEvent(current.status)) return null;
+
+  const incomingCreated = stripeTimestampMs(subscription.created);
+  const currentCreated = stripeTimestampMs(current.created);
+  if (incomingCreated === null || currentCreated === null) {
+    return "subscription_creation_unknown";
+  }
+  return incomingCreated > currentCreated ? null : "subscription_not_newer";
+}
+
+async function syncOrgSubscriptionState(
+  env: StripeBillingEnv,
+  subscription: StripeSubscription,
+  event?: { id: string; type: string; status: string },
+): Promise<Pick<StripeSubscriptionEventSync, "org" | "ignoredReason">> {
   const directOrgId = subscription.metadata?.org_id?.trim();
   let customerId = getStripeCustomerId(subscription.customer);
   let customerMetadata =
@@ -2594,12 +2658,35 @@ export async function syncOrgSubscriptionFromStripe(
     pendingLegacyMigrationOrgId ||
     resolveOrgIdFromStripeCustomerMetadata(customerMetadata);
   if (!orgId) {
-    return null;
+    return { org: null, ignoredReason: null };
   }
 
   const orgStub = getOrgStub(env, orgId);
   const existing = await orgStub.getInfo();
-  if (!existing) return null;
+  if (!existing) return { org: null, ignoredReason: null };
+
+  const expectedSubscription = {
+    id: existing.billing_subscription_id?.trim() || null,
+    status: existing.billing_subscription_status ?? null,
+  };
+  const ignoredReason = await subscriptionReplacementIgnoredReason(
+    env, existing, subscription, event,
+  );
+  if (ignoredReason) {
+    recordObservabilityEvent(env, {
+      event: "stripe_subscription_event_ignored",
+      component: "billing_webhook",
+      operation: event?.type ?? "subscription.sync",
+      status: ignoredReason,
+      orgId,
+      requestId: event?.id,
+      // blob8 = incoming subscription id; blob15 = current subscription id.
+      path: subscription.id,
+      model: expectedSubscription.id,
+      sampleIndex: orgId,
+    });
+    return { org: existing, ignoredReason };
+  }
 
   subscription = await enforceTeamSubscriptionCapacityInvariant({
     env,
@@ -2674,12 +2761,18 @@ export async function syncOrgSubscriptionFromStripe(
         existing.billing_credit_usage_started_at ?? null,
     },
     trialCreditCents,
+    expectedSubscription,
   );
   if (result?.capacityInvariantError) {
     throw new Error(result.capacityInvariantError);
   }
+  if (result?.subscriptionChanged) {
+    throw new Error(
+      "Stripe subscription changed while billing state was being synchronized; retry the event.",
+    );
+  }
 
-  return result?.org ?? null;
+  return { org: result?.org ?? null, ignoredReason: null };
 }
 
 async function hasProcessedIncludedCreditInvoice(

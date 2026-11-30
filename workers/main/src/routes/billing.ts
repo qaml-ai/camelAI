@@ -71,7 +71,7 @@ export async function handleStripeWebhook({
           event as StripeWebhookEvent<StripeSubscription>,
         );
         const stale = result.liveStatus !== null && result.liveStatus !== result.eventStatus;
-        if (stale) {
+        if (stale && !result.ignoredReason) {
           console.warn("[billing] subscription webhook payload was stale; applied live state", {
             eventType: event.type,
             eventId: event.id,
@@ -83,7 +83,7 @@ export async function handleStripeWebhook({
           event: "stripe_subscription_event",
           component: "billing_webhook",
           operation: event.type,
-          status: stale ? "stale_payload" : result.source === "event" ? "live_missing" : "applied",
+          status: result.ignoredReason ? "ignored" : stale ? "stale_payload" : result.source === "event" ? "live_missing" : "applied",
           orgId: result.org?.id ?? null,
           requestId: event.id,
           provider: result.liveStatus ?? result.eventStatus,

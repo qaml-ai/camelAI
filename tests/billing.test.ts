@@ -1196,6 +1196,7 @@ describe("billing helpers", () => {
         billing_subscription_id: "sub_team",
       }),
       4000,
+      expect.any(Object),
     );
   });
 
@@ -1863,6 +1864,7 @@ describe("billing helpers", () => {
         billing_subscription_id: "sub_team",
       }),
       expect.any(Number),
+      expect.any(Object),
     );
     expect(
       fetchMock.mock.calls.some(([url]) =>
@@ -1995,6 +1997,7 @@ describe("billing helpers", () => {
         billing_subscription_id: "sub_trial",
       }),
       1000,
+      expect.any(Object),
     );
   });
 
@@ -2060,6 +2063,7 @@ describe("billing helpers", () => {
         billing_subscription_id: "sub_trial",
       }),
       1000,
+      expect.any(Object),
     );
   });
 
@@ -2162,6 +2166,7 @@ describe("billing helpers", () => {
         billing_seat_count: 6,
       }),
       expect.any(Number),
+      expect.any(Object),
     );
   });
 
@@ -2237,6 +2242,7 @@ describe("billing helpers", () => {
         billing_seat_count: 7,
       }),
       expect.any(Number),
+      expect.any(Object),
     );
   });
 
@@ -2324,6 +2330,7 @@ describe("billing helpers", () => {
         billing_seat_count: 4,
       }),
       1000,
+      expect.any(Object),
     );
   });
 
@@ -2383,6 +2390,7 @@ describe("billing helpers", () => {
         billing_seat_count: 4,
       }),
       1000,
+      expect.any(Object),
     );
   });
 
@@ -2459,6 +2467,7 @@ describe("billing helpers", () => {
         billing_subscription_id: "sub_team",
       }),
       1000,
+      expect.any(Object),
     );
   });
 
@@ -4190,6 +4199,8 @@ describe("billing helpers", () => {
       org: {
         billing_status: "active",
         billing_plan: "starter",
+        billing_subscription_id: "sub_process",
+        billing_subscription_status: "active",
         billing_credit_grant_total_cents: 0,
       },
       memberCount: 1,

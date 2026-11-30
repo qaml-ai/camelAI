@@ -912,6 +912,7 @@ export interface SyncSubscriptionBillingStateResult {
   org: Organization;
   trialCreditGranted: boolean;
   capacityInvariantError?: string | null;
+  subscriptionChanged?: boolean;
 }
 
 export interface ApplyCreditCheckoutResult {
@@ -4076,6 +4077,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   syncSubscriptionBillingState(
     updates: OrgBillingStateUpdate,
     trialCreditGrantCents: number,
+    expectedSubscription?: { id: string | null; status: string | null },
   ): SyncSubscriptionBillingStateResult | null {
     const normalizedTrialCreditGrantCents = Math.max(
       0,
@@ -4086,6 +4088,22 @@ export class OrgDO extends DurableObject<DOEnv> {
     const result = this.ctx.storage.transactionSync(() => {
       const existingOrg = this.getInfoSync();
       if (!existingOrg) return null;
+      // Stripe reads happen outside this transaction. Refuse a projection if
+      // another delivery changed the current subscription in the meantime.
+      if (
+        expectedSubscription &&
+        ((existingOrg.billing_subscription_id?.trim() || null) !==
+          (expectedSubscription.id?.trim() || null) ||
+          (existingOrg.billing_subscription_status?.trim() || null) !==
+            (expectedSubscription.status?.trim() || null))
+      ) {
+        return {
+          org: existingOrg,
+          trialCreditGranted: false,
+          capacityInvariantError: null,
+          subscriptionChanged: true,
+        };
+      }
       prevTier = orgBillingToQuotaTier(
         existingOrg.billing_plan,
         existingOrg.billing_status,

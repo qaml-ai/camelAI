@@ -567,10 +567,11 @@ describe("Stripe paid-invoice webhook routing", () => {
 describe("Stripe subscription webhook ordering", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  function subscription(orgId: string, id: string, status: string) {
+  function subscription(orgId: string, id: string, status: string, created = 1_790_000_000) {
     return {
       id,
       status,
+      created,
       customer: "cus_order_test",
       metadata: { org_id: orgId, billing_plan: "starter", seat_count: "1" },
       items: { data: [{ id: "si_order_test", quantity: 1, price: { id: "price_starter_test", unit_amount: 2000, currency: "usd" } }] },
@@ -578,11 +579,13 @@ describe("Stripe subscription webhook ordering", () => {
   }
 
   /** Stripe as the webhook sees it: `live` answers GET /subscriptions/:id (a Response for an error). */
-  function stubStripe(live: object | Response) {
+  function stubStripe(live: object | Response, otherSubscriptions: Record<string, object | Response> = {}) {
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       if (url.includes("/subscriptions/") && (init?.method ?? "GET") === "GET") {
-        return live instanceof Response ? live.clone() : Response.json(live);
+        const id = new URL(url).pathname.split("/").at(-1) ?? "";
+        const result = otherSubscriptions[id] ?? live;
+        return result instanceof Response ? result.clone() : Response.json(result);
       }
       return Response.json({});
     });
@@ -590,8 +593,8 @@ describe("Stripe subscription webhook ordering", () => {
     return fetchMock;
   }
 
-  async function sendSubscriptionEvent(args: { type: string; object: object }) {
-    const payload = JSON.stringify({ id: `evt_${crypto.randomUUID()}`, type: args.type, data: { object: args.object } });
+  async function sendSubscriptionEvent(args: { type: string; object: object; eventId?: string; envOverrides?: Partial<Env> }) {
+    const payload = JSON.stringify({ id: args.eventId ?? `evt_${crypto.randomUUID()}`, type: args.type, data: { object: args.object } });
     const url = new URL("https://camelai.test/api/billing/stripe/webhook");
     const req = new Request(url, {
       method: "POST",
@@ -607,6 +610,7 @@ describe("Stripe subscription webhook ordering", () => {
         STRIPE_SECRET_KEY: "sk_test_webhook",
         STRIPE_WEBHOOK_SECRET: "whsec_current",
         STRIPE_STARTER_PRICE_ID: "price_starter_test",
+        ...args.envOverrides,
       },
       ctx: {} as ExecutionContext,
       match: [] as unknown as RegExpMatchArray,
@@ -629,6 +633,157 @@ describe("Stripe subscription webhook ordering", () => {
     });
     return { org, orgStub, subscriptionId };
   }
+
+  function observabilityCapture() {
+    const writeDataPoint = vi.fn();
+    return {
+      writeDataPoint,
+      envOverrides: {
+        OBSERVABILITY_EVENTS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+      },
+    };
+  }
+
+  function expectIgnoredEvent(
+    writeDataPoint: ReturnType<typeof vi.fn>,
+    args: { orgId: string; eventType: string; incomingId: string; currentId: string; reason: string },
+  ) {
+    const ignored = writeDataPoint.mock.calls
+      .map(([point]) => point)
+      .filter((point) => point.blobs[0] === "stripe_subscription_event_ignored");
+    expect(ignored.length).toBeGreaterThan(0);
+    expect(ignored.at(-1).blobs).toEqual(expect.arrayContaining([
+      args.orgId, args.eventType, args.incomingId, args.currentId, args.reason,
+    ]));
+  }
+
+  it("ignores an old subscription deletion and its replay after an upgrade", async () => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    await orgStub.updateBillingState({
+      billing_credit_purchase_total_cents: 1700,
+      billing_credit_grant_total_cents: 2100,
+    });
+    const before = await orgStub.getInfo();
+    const oldId = `sub_old_${crypto.randomUUID()}`;
+    const oldSubscription = subscription(org.id, oldId, "canceled");
+    const fetchMock = stubStripe(oldSubscription);
+    const { writeDataPoint, envOverrides } = observabilityCapture();
+    const eventId = `evt_replayed_${crypto.randomUUID()}`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await sendSubscriptionEvent({
+        type: "customer.subscription.deleted",
+        object: oldSubscription,
+        eventId,
+        envOverrides,
+      });
+      expect(response.status).toBe(200);
+      await expect(orgStub.getInfo()).resolves.toEqual(before);
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expectIgnoredEvent(writeDataPoint, {
+      orgId: org.id,
+      eventType: "customer.subscription.deleted",
+      incomingId: oldId,
+      currentId: subscriptionId,
+      reason: "non_current_terminal",
+    });
+    expect(writeDataPoint.mock.calls.filter(([point]) => point.blobs[0] === "stripe_subscription_event_ignored")).toHaveLength(2);
+    expect(writeDataPoint.mock.calls.filter(([point]) => point.blobs[0] === "stripe_subscription_event").every(([point]) => point.blobs[4] === "ignored")).toBe(true);
+  });
+
+  it.each([
+    ["customer.subscription.updated", "canceled", "canceled"],
+    ["customer.subscription.updated", "incomplete_expired", "incomplete_expired"],
+    ["customer.subscription.updated", "unpaid", "unpaid"],
+    ["customer.subscription.updated", "past_due", "past_due"],
+    ["customer.subscription.deleted", "canceled", "active"],
+    ["customer.subscription.updated", "past_due", "active"],
+  ])("ignores non-current %s with payload %s and live status %s", async (eventType, payloadStatus, liveStatus) => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    const before = await orgStub.getInfo();
+    const oldId = `sub_old_${crypto.randomUUID()}`;
+    const fetchMock = stubStripe(subscription(org.id, oldId, liveStatus));
+    const { writeDataPoint, envOverrides } = observabilityCapture();
+
+    const response = await sendSubscriptionEvent({
+      type: eventType,
+      object: subscription(org.id, oldId, payloadStatus),
+      envOverrides,
+    });
+
+    expect(response.status).toBe(200);
+    await expect(orgStub.getInfo()).resolves.toEqual(before);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expectIgnoredEvent(writeDataPoint, {
+      orgId: org.id, eventType, incomingId: oldId, currentId: subscriptionId,
+      reason: "non_current_terminal",
+    });
+  });
+
+  it.each(["active", "trialing"])("ignores an out-of-order %s update from an older subscription", async (status) => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    const before = await orgStub.getInfo();
+    const oldId = `sub_old_${crypto.randomUUID()}`;
+    const old = subscription(org.id, oldId, status, 1_790_000_000);
+    stubStripe(old, {
+      [subscriptionId]: subscription(org.id, subscriptionId, "active", 1_790_000_100),
+    });
+    const { writeDataPoint, envOverrides } = observabilityCapture();
+
+    const response = await sendSubscriptionEvent({
+      type: "customer.subscription.updated", object: old, envOverrides,
+    });
+
+    expect(response.status).toBe(200);
+    await expect(orgStub.getInfo()).resolves.toEqual(before);
+    expectIgnoredEvent(writeDataPoint, {
+      orgId: org.id, eventType: "customer.subscription.updated", incomingId: oldId,
+      currentId: subscriptionId, reason: "subscription_not_newer",
+    });
+  });
+
+  it.each(["active", "trialing"])("makes a newer %s subscription current", async (status) => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    const newId = `sub_new_${crypto.randomUUID()}`;
+    const incoming = subscription(org.id, newId, status, 1_790_000_100);
+    stubStripe(incoming, {
+      [subscriptionId]: subscription(org.id, subscriptionId, "active", 1_790_000_000),
+    });
+
+    const response = await sendSubscriptionEvent({
+      type: "customer.subscription.created", object: incoming,
+    });
+
+    expect(response.status).toBe(200);
+    await expect(orgStub.getInfo()).resolves.toMatchObject({
+      billing_status: status,
+      billing_plan: "starter",
+      billing_subscription_id: newId,
+      billing_subscription_status: status,
+    });
+  });
+
+  it.each(["canceled", "incomplete_expired", "unpaid", "past_due"])("makes an active subscription current when the prior one is %s", async (status) => {
+    const { org, orgStub, subscriptionId } = await activeStarterOrg();
+    const newId = `sub_new_${crypto.randomUUID()}`;
+    const incoming = subscription(org.id, newId, "active", 1_790_000_000);
+    stubStripe(incoming, {
+      [subscriptionId]: subscription(org.id, subscriptionId, status, 1_790_000_100),
+    });
+
+    const response = await sendSubscriptionEvent({
+      type: "customer.subscription.updated", object: incoming,
+    });
+
+    expect(response.status).toBe(200);
+    await expect(orgStub.getInfo()).resolves.toMatchObject({
+      billing_status: "active",
+      billing_subscription_id: newId,
+      billing_subscription_status: "active",
+    });
+  });
 
   it("applies Stripe's live state, so a late updated{active} after deleted does not re-open access", async () => {
     const { org, orgStub, subscriptionId } = await activeStarterOrg();

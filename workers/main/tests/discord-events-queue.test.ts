@@ -358,6 +358,22 @@ describe("Discord event queue", () => {
     expect(message.retry).not.toHaveBeenCalled();
   });
 
+  it("admits a fresh delivery when the optional refusal lookup fails", async () => {
+    const bridgeFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/claim')) return Response.json({ ok: true, status: 'claimed', leaseToken: 'lease-1', payload: delivery() });
+      if (path.endsWith('/complete')) return Response.json({ ok: true });
+      throw new Error(`Unexpected bridge path: ${path}`);
+    });
+    const env = baseEnv({ bridgeFetch });
+    env._orgStub.hasCamelCodeLimitNotice.mockRejectedValue(new Error('no such table: camel_code_limit_notices'));
+    const message = queueMessage({ version: 1, eventId: 'event-fresh' });
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    expect(env._startInitialUserMessage).toHaveBeenCalledOnce();
+    expect(message.ack).toHaveBeenCalledOnce();
+    expect(message.retry).not.toHaveBeenCalled();
+  });
+
   it("posts one actionable notice and degrades verification when Discord cannot start a thread", async () => {
     const payload = delivery({
       discordMessageId: "starter-limit",

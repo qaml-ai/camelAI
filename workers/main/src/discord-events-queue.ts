@@ -429,6 +429,12 @@ async function processClaimedDelivery(
     kind: "discord",
     workspaceId: payload.workspaceId,
     messageId: payload.discordMessageId,
+  }).catch((error) => {
+    recordErrorEvent(env, {
+      event: "discord_daily_limit_lookup_failed", component: "discord_channel",
+      operation: "lookup", orgId: payload.orgId, workspaceId: payload.workspaceId, error,
+    });
+    return false;
   });
   const dedupe = wasRefused ? DISCORD_DAILY_LIMIT_DEDUPE_VALUE : await env.APP_KV.get(dedupeKey);
   if (dedupe === DISCORD_DAILY_LIMIT_DEDUPE_VALUE) {

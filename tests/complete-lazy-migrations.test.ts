@@ -7,6 +7,7 @@ import {
   canFlip,
   isImportDone,
   isUnaddressable,
+  enterpriseScriptOptIn,
   mapLimit,
   resolveInstance,
   scanBundleSource,
@@ -167,6 +168,43 @@ describe('isExcludedApp', () => {
     expect(isExcludedApp('x--gmie6a', {})).toBe(true);
     expect(isExcludedApp('x--zzzzzz', { quota_tier: 'enterprise' })).toBe(true);
     expect(isExcludedApp('x--zzzzzz', { quota_tier: 'pro' })).toBe(false);
+  });
+  it('allows only the exact opted-in enterprise script, including protected slugs', () => {
+    const selected = 'accounts-by-state--gmie6a';
+    expect(isExcludedApp(selected, { quota_tier: 'enterprise' }, selected)).toBe(false);
+    expect(isExcludedApp('po-ack-validator--gmie6a', { quota_tier: 'enterprise' }, selected)).toBe(true);
+    expect(isExcludedApp('x--zzzzzz', { quota_tier: 'pro' }, selected)).toBe(true);
+    expect(isExcludedApp('bq-agent--rubicon9-c7c', {}, 'bq-agent--rubicon9-c7c')).toBe(false);
+    expect(isExcludedApp('x--other-enterprise', { quota_tier: 'ENTERPRISE' }, 'x--other-enterprise')).toBe(false);
+  });
+  it('never opts in the held freight analyzer, even with an exact match', () => {
+    expect(isExcludedApp('freight-analyzer--gmie6a', {}, 'freight-analyzer--gmie6a')).toBe(true);
+  });
+  it('keeps the existing internal-team opt-in separate from protected customer orgs', () => {
+    vi.stubEnv('COMPLETE_INTERNAL_TEAM_ORGS', '1');
+    try {
+      expect(isExcludedApp('x--camelai-team-d9e', { quota_tier: 'enterprise' })).toBe(false);
+      expect(isExcludedApp('x--gmie6a', { quota_tier: 'enterprise' })).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe('enterpriseScriptOptIn', () => {
+  const selected = 'accounts-by-state--gmie6a';
+  it('requires both the environment and the exact selected script', () => {
+    expect(enterpriseScriptOptIn({ all: false, script: selected }, '')).toBeUndefined();
+    expect(enterpriseScriptOptIn({ all: false, script: selected }, selected)).toBe(selected);
+  });
+  it.each([
+    { all: true },
+    { all: true, script: selected },
+    { all: false },
+    { all: false, script: 'po-ack-validator--gmie6a' },
+    { all: false, script: `${selected} ` },
+  ])('refuses broad or mismatched selection %j', (opts) => {
+    expect(() => enterpriseScriptOptIn(opts, selected)).toThrow('exactly matching --script');
   });
 });
 
@@ -706,7 +744,29 @@ describe('planning and execution', () => {
     expect(fetcher).toHaveBeenCalledOnce();
     expect(refreshLazyShim).not.toHaveBeenCalled();
   });
-  it('runs the complete dry-run CLI with only GET requests and local report writes', async () => {
+  it('rechecks the exact enterprise authorization before source changes and the final registry flip', async () => {
+    const selected = 'accounts-by-state--gmie6a';
+    const plan = { ...appPlan([]), script: selected };
+    const registry = { runtime_mode: 'dynamic_migrating', quota_tier: 'enterprise' };
+    const writes: string[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (init?.method === 'PUT') writes.push(url.pathname);
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+      return Response.json(registry);
+    });
+    await executeApp(context(fetcher as typeof fetch, { enterpriseScript: selected }), plan, registry, 1);
+    expect(plan.result?.flipped).toBe(true);
+    expect(refreshLazyShim).toHaveBeenCalledWith(expect.objectContaining({ script: selected }));
+    expect(writes.filter((url) => url.includes('/storage/kv/'))).toEqual([
+      expect.stringContaining(encodeURIComponent(`script:${selected}`)),
+    ]);
+  });
+  it.each([
+    ['all', script, false],
+    ['selected protected enterprise', 'accounts-by-state--gmie6a', true],
+    ['selected enterprise tier', 'dashboard--other-org', true],
+  ] as const)('runs the %s dry-run CLI with only GET requests and local report writes', async (_label, selected, enterprise) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-complete-cli-'));
     const oldArgv = process.argv;
     const oldExitCode = process.exitCode;
@@ -715,11 +775,14 @@ describe('planning and execution', () => {
     const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       methods.push(init?.method ?? 'GET');
-      if (url.pathname.endsWith('/keys')) return Response.json({ result: [{ name: `script:${script}` }] });
-      if (url.pathname.includes('/values/script')) return Response.json({ runtime_mode: 'dynamic_migrating', org_id: 'org-test' });
+      if (url.pathname.endsWith('/keys')) return Response.json({ result: [{ name: `script:${selected}` }] });
+      if (url.pathname.includes('/values/script')) {
+        expect(url.pathname).toContain(encodeURIComponent(`script:${selected}`));
+        return Response.json({ runtime_mode: 'dynamic_migrating', org_id: 'org-test', ...(enterprise ? { quota_tier: 'enterprise' } : {}) });
+      }
       if (url.pathname.includes('/storage/kv/')) return new Response(null, { status: 404 });
       if (url.pathname.endsWith('/namespaces')) return Response.json({ result: [
-        { id: 'ns-test', class: 'Counter', script, dispatch_namespace: 'chiridion-platform' },
+        { id: 'ns-test', class: 'Counter', script: selected, dispatch_namespace: 'chiridion-platform' },
       ], result_info: { per_page: 100, total_count: 1 } });
       if (url.pathname.endsWith('/objects')) return Response.json({ result: [{ id: HEX }] });
       if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
@@ -731,15 +794,18 @@ describe('planning and execution', () => {
       vi.stubEnv('CF_API_TOKEN', 'test-token');
       vi.stubEnv('CLOUDFLARE_API_TOKEN', '');
       vi.stubEnv('MIGRATION_HMAC_SECRET', 'test-secret');
+      vi.stubEnv('COMPLETE_ENTERPRISE_SCRIPT', enterprise ? selected : '');
       vi.stubGlobal('fetch', fetcher);
-      process.argv = ['bun', 'scripts/complete-lazy-migrations.ts', '--env', 'prod', '--all', '--dry-run',
+      process.argv = ['bun', 'scripts/complete-lazy-migrations.ts', '--env', 'prod', ...(enterprise ? ['--script', selected] : ['--all']), '--dry-run',
         '--out', path.join(dir, 'plan.json'), '--log-file', path.join(dir, 'plan.jsonl')];
       await main();
       expect(methods.every((method) => method === 'GET')).toBe(true);
       expect(refreshLazyShim).not.toHaveBeenCalled();
       const output = JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8'));
       expect(output).toHaveLength(1);
+      expect(output[0].script).toBe(selected);
       expect(output[0].summary).toMatchObject({ instances: 1, hexImportable: 1, estimatedRowsWritten: 10 });
+      if (enterprise) expect(fetcher.mock.calls.some(([input]) => new URL(String(input)).pathname.endsWith('/keys'))).toBe(false);
     } finally {
       process.argv = oldArgv;
       process.exitCode = oldExitCode;
@@ -747,6 +813,26 @@ describe('planning and execution', () => {
       vi.unstubAllGlobals();
       consoleLog.mockRestore();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it.each([
+    { selection: ['--all'] },
+    { selection: ['--script', 'po-ack-validator--gmie6a'] },
+    { selection: ['--all', '--script', 'accounts-by-state--gmie6a'] },
+  ])('rejects an invalid enterprise opt-in before any network request: %j', async ({ selection }) => {
+    const oldArgv = process.argv;
+    const fetcher = vi.fn();
+    try {
+      vi.stubEnv('COMPLETE_ENTERPRISE_SCRIPT', 'accounts-by-state--gmie6a');
+      vi.stubGlobal('fetch', fetcher);
+      process.argv = ['bun', 'scripts/complete-lazy-migrations.ts', ...selection, '--dry-run'];
+      await expect(main()).rejects.toThrow('exactly matching --script');
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(refreshLazyShim).not.toHaveBeenCalled();
+    } finally {
+      process.argv = oldArgv;
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -20,9 +20,11 @@
 ## What camelAI does
 
 camelAI gives teams persistent AI coding workspaces backed by Cloudflare. Each
-chat thread runs its own coding agent in a Durable Object. Users can connect
-external services and data, build applications, and publish them to managed app
-hosts.
+chat thread's coding agent runs on [camelRun](https://run.camelai.com)
+([`qaml-ai/run`](https://github.com/qaml-ai/run)), our hosted agent runtime.
+camelAI supplies the agent's tools, model keys, billing, and UI. Users can
+connect external services and data, build applications, and publish them to
+managed app hosts.
 
 The platform includes:
 
@@ -77,14 +79,16 @@ The port defaults to `3001` and can be changed with `VITE_DEV_PORT`.
 ## Architecture
 
 ```text
-React Router SSR + browser HTTP/SSE
+React Router SSR + browser (reads the camelRun agent with a short-lived token)
                   |
                   v
-       Cloudflare main Worker
-                  |
-                  v
-       ChatThreadDO (coding agent)
-       custom harness built on pi
+       Cloudflare main Worker + Durable Objects
+       (OrgDO, UserDO, WorkspaceDO, WorkspaceFilesystemDO, ...)
+            |                         ^
+            | messages, config        | tool calls over MCP (/mcp/agent),
+            v                         | usage webhooks
+       camelRun agent runtime (the harness)
+       model loop, history, compaction
                   |
        +----------+-----------+----------------+
        |                      |                |
@@ -103,15 +107,21 @@ deploy_project: project files -> build sandbox -> bundle in R2 + registry in KV
                                  TenantObjectSupervisorDO (app Durable Objects)
 ```
 
-The agent is camelAI's own harness, built from pi's lower-level agent loop and
-state-management libraries. It is not Claude Code or Codex. Anthropic, OpenAI,
-OpenRouter, Bedrock, and custom endpoints can provide the underlying model, but
-they do not provide the agent harness.
+The agent harness is camelRun, our hosted agent runtime. It owns the model loop,
+conversation history, and compaction for every chat thread; hosted threads use
+its v2 API, and the self-hosted target runs its v1 container. It is not Claude
+Code or Codex. Anthropic, OpenAI, OpenRouter, Bedrock, and custom endpoints can
+provide the underlying model, but they do not provide the harness.
 
-`ChatThreadDO` owns the agent loop and persistent chat state. The agent uses
-native file tools and writes JavaScript instead of bash; Code Mode runs that
-JavaScript in fresh V8 isolates with explicit platform and connection methods.
-Credentials remain outside the execution sandbox.
+camelAI is the platform around the harness. The main Worker checks access,
+creates and configures each thread's camelRun agent
+(`workers/main/src/agent-runtime/`), and serves the agent's tools over MCP. It
+supplies model keys from hosted or per-organization (BYOK) key scopes, and
+bills usage reported back by webhook. The agent uses native file tools and
+writes JavaScript instead of bash; Code Mode runs that JavaScript in fresh V8
+isolates with explicit platform and connection methods. Credentials remain
+outside the execution sandbox. `ChatThreadDO` survives only as a read-only
+exporter for older threads that have not yet moved to camelRun.
 
 Project files live in `WorkspaceFilesystemDO`, with small files in Durable
 Object SQLite and larger files in R2. Cloudflare Artifacts provides git history.
@@ -131,9 +141,10 @@ or `dynamic`, and its Durable Object data is copied on first use or ahead of tim
 with `scripts/complete-lazy-migrations.ts`. Once every app is `dynamic`, the
 Workers for Platforms path and the migration code will be removed.
 
-Read [Our coding agent runs in a Cloudflare Durable Object, not a
-VM](https://camelai.com/blog/our-coding-agent-runs-in-a-cloudflare-durable-object-not-a-vm)
-for the design progression and tradeoffs behind this architecture.
+For the earlier design, where the agent loop ran inside a Durable Object, and
+the tradeoffs that led here, read [Our coding agent runs in a Cloudflare Durable
+Object, not a
+VM](https://camelai.com/blog/our-coding-agent-runs-in-a-cloudflare-durable-object-not-a-vm).
 
 For deeper implementation details and repository conventions, see
 [AGENTS.md](AGENTS.md).
@@ -143,7 +154,8 @@ For deeper implementation details and repository conventions, see
 | Path | Purpose |
 | --- | --- |
 | `src/` | React Router application, routes, UI, and shared libraries |
-| `workers/main/` | Main Worker, Durable Objects, HTTP/SSE transports, MCP, and sandbox services |
+| `workers/main/` | Main Worker, Durable Objects, MCP tools for the agent, and sandbox services |
+| `workers/main/src/agent-runtime/` | Threads on camelRun: turns, model routes, key scopes, usage webhooks |
 | `workers/dispatcher/` | Routing for published user applications |
 | `workers/app-usage-guard/` | Usage monitoring for published apps (observe mode in production) |
 | `workers/discord-bridge/` | Discord Gateway connection and control Worker |

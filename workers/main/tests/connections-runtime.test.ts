@@ -1210,17 +1210,17 @@ describe('connections runtime', () => {
     });
   });
 
-  it('allows custom API fetches to absolute http URLs for migration compatibility', async () => {
+  it('blocks cross-origin custom API fetches by default and never attaches credentials off-origin', async () => {
     const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       expect(String(url)).toBe('https://uploads.example.net/items');
       expect(init?.method).toBe('GET');
-      expect(Object.fromEntries(new Headers(init?.headers).entries())).toMatchObject({
-        authorization: 'Bearer secret-token',
-      });
+      expect(new Headers(init?.headers).get('authorization')).toBeNull();
       return new Response('ok');
     });
     vi.stubGlobal('fetch', fetchMock);
-    const records = [
+
+    // Default (restrict_to_base_origin omitted) blocks cross-origin requests.
+    const defaultRecords = [
       integration({
         id: 'custom_api',
         integration_type: 'other',
@@ -1234,8 +1234,35 @@ describe('connections runtime', () => {
         credentials_encrypted: await encryptedCredentials({ api_key: 'secret-token' }),
       }),
     ];
+    await expect(invokeConnectionMethod(envWith(defaultRecords), context, {
+      connection: 'otherCustomApi',
+      method: 'fetch',
+      input: {
+        input: 'https://uploads.example.net/items',
+      },
+    })).rejects.toMatchObject({
+      message: 'This API connection only allows requests to https://api.example.com.',
+      status: 400,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
 
-    await expect(invokeConnectionMethod(envWith(records), context, {
+    // Explicit opt-out allows public cross-origin fetch, but NEVER sends stored credentials.
+    const optedOutRecords = [
+      integration({
+        id: 'custom_api',
+        integration_type: 'other',
+        name: 'custom-api',
+        category: 'saas',
+        config: JSON.stringify({
+          display_name: 'Custom API',
+          base_url: 'https://api.example.com',
+          auth_type: 'bearer',
+          restrict_to_base_origin: false,
+        }),
+        credentials_encrypted: await encryptedCredentials({ api_key: 'secret-token' }),
+      }),
+    ];
+    await expect(invokeConnectionMethod(envWith(optedOutRecords), context, {
       connection: 'otherCustomApi',
       method: 'fetch',
       input: {
@@ -1245,6 +1272,185 @@ describe('connections runtime', () => {
       status: 200,
       bodyText: 'ok',
     });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks SSRF targets in custom API base_url, fetch input, and ClickHouse endpoints', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const ssrfUrls = [
+      'http://127.0.0.1/admin',
+      'http://169.254.169.254/latest/meta-data',
+      'https://10.0.0.1/internal',
+      'https://192.168.1.10/api',
+      'https://[::1]/secret',
+      'https://[fc00::1]/ula',
+      'https://[fe80::1]/link-local',
+      'https://connections.internal/rpc',
+      'https://service.local/api',
+      'https://sub.localhost/api',
+    ];
+
+    for (const badUrl of ssrfUrls) {
+      const badBaseRecords = [
+        integration({
+          id: 'custom_api',
+          integration_type: 'other',
+          name: 'custom-api',
+          category: 'saas',
+          config: JSON.stringify({ base_url: badUrl, auth_type: 'none' }),
+        }),
+      ];
+      await expect(invokeConnectionMethod(envWith(badBaseRecords), context, {
+        connection: 'otherCustomApi',
+        method: 'fetch',
+        input: { input: '/v1/items' },
+      })).rejects.toMatchObject({ status: 400 });
+
+      const optedOutRecords = [
+        integration({
+          id: 'custom_api',
+          integration_type: 'other',
+          name: 'custom-api',
+          category: 'saas',
+          config: JSON.stringify({
+            base_url: 'https://api.example.com',
+            auth_type: 'none',
+            restrict_to_base_origin: false,
+          }),
+        }),
+      ];
+      await expect(invokeConnectionMethod(envWith(optedOutRecords), context, {
+        connection: 'otherCustomApi',
+        method: 'fetch',
+        input: { input: badUrl },
+      })).rejects.toMatchObject({ status: 400 });
+    }
+
+    for (const badHost of ['127.0.0.1', '169.254.169.254', '10.0.0.5', '[::1]', 'db.internal', 'clickhouse.local', 'foo.localhost']) {
+      const chRecords = [
+        integration({
+          id: 'clickhouse_ssrf',
+          integration_type: 'clickhouse',
+          name: 'ssrf',
+          category: 'databases',
+          config: JSON.stringify({ host: badHost, port: 8443, database: 'default' }),
+          credentials_encrypted: await encryptedCredentials({ username: 'default', password: 'secret' }),
+        }),
+      ];
+      await expect(callConnectionTool(envWith(chRecords), context, 'clickhouse_ssrf', 'execute_sql_readonly', {
+        query: 'SELECT 1',
+      })).rejects.toMatchObject({ status: 400 });
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('validates redirects manually in fetchMcpHttp and strips auth headers cross-origin', async () => {
+    // 1) Blocks SSRF redirect targets
+    const ssrfRedirectFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response('', {
+        status: 302,
+        headers: { location: 'http://169.254.169.254/latest/meta-data' },
+      });
+    });
+    vi.stubGlobal('fetch', ssrfRedirectFetch);
+    await expect(
+      fetchMcpHttp('https://api.example.com/start', { headers: { authorization: 'Bearer s3cr3t' } }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(ssrfRedirectFetch).toHaveBeenCalledTimes(1);
+
+    // 2) Strips Authorization, Cookie, and custom auth headers on cross-origin redirect
+    const seenHops: Array<{ url: string; headers: Headers }> = [];
+    const crossOriginFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      seenHops.push({ url: String(url), headers: new Headers(init?.headers) });
+      if (seenHops.length === 1) {
+        return new Response('', {
+          status: 307,
+          headers: { location: 'https://cdn.other.example/file' },
+        });
+      }
+      return new Response('ok');
+    });
+    vi.stubGlobal('fetch', crossOriginFetch);
+    const res = await fetchMcpHttp(
+      'https://api.example.com/download',
+      {
+        method: 'GET',
+        headers: {
+          authorization: 'Bearer secret-token',
+          cookie: 'session=abc',
+          'x-custom-secret': 'custom-val',
+          accept: 'application/json',
+        },
+      },
+      5_000,
+      { sensitiveHeaders: ['X-Custom-Secret'] },
+    );
+    expect(await res.text()).toBe('ok');
+    expect(seenHops).toHaveLength(2);
+    expect(seenHops[0]!.headers.get('authorization')).toBe('Bearer secret-token');
+    expect(seenHops[1]!.headers.get('authorization')).toBeNull();
+    expect(seenHops[1]!.headers.get('cookie')).toBeNull();
+    expect(seenHops[1]!.headers.get('x-custom-secret')).toBeNull();
+    expect(seenHops[1]!.headers.get('accept')).toBe('application/json');
+
+    // 3) Enforces max 5 redirect hops
+    const loopFetch = vi.fn(async () =>
+      new Response('', { status: 302, headers: { location: 'https://api.example.com/next' } }),
+    );
+    vi.stubGlobal('fetch', loopFetch);
+    await expect(fetchMcpHttp('https://api.example.com/start')).rejects.toMatchObject({ status: 502 });
+    expect(loopFetch).toHaveBeenCalledTimes(6);
+  });
+
+  it('blocks SSRF redirects and strips custom auth headers cross-origin in nativeMcpHttp', async () => {
+    const records = [
+      integration({
+        id: 'remote_mcp_redirect',
+        integration_type: 'remote_mcp',
+        name: 'redirecting',
+        category: 'saas',
+        config: JSON.stringify({
+          server_url: 'https://mcp.example.com/mcp',
+          auth_type: 'custom_header',
+          auth_header: 'X-MCP-Key',
+        }),
+        credentials_encrypted: await encryptedCredentials({ token: 'top-secret' }),
+      }),
+    ];
+
+    // Redirect to metadata IP is blocked
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response('', {
+        status: 307,
+        headers: { location: 'http://169.254.169.254/latest/meta-data' },
+      });
+    }));
+    await expect(listConnectionTools(envWith(records), context, 'remote_mcp_redirect')).rejects.toMatchObject({
+      status: 400,
+    });
+
+    // Cross-origin redirect strips custom auth header before second hop
+    const seenHeaders: Headers[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      seenHeaders.push(new Headers(init?.headers));
+      if (seenHeaders.length === 1) {
+        return new Response('', {
+          status: 307,
+          headers: { location: 'https://other.example.net/mcp' },
+        });
+      }
+      return Response.json({ jsonrpc: '2.0', id: 1, result: { tools: [] } });
+    }));
+    await listConnectionTools(envWith(records), context, 'remote_mcp_redirect');
+    expect(seenHeaders[0]!.get('x-mcp-key')).toBe('top-secret');
+    expect(seenHeaders[1]!.get('x-mcp-key')).toBeNull();
   });
 
   it('runs a database smoke test through the normalized query method', async () => {

@@ -248,6 +248,342 @@ function fail(message) {
   throw error;
 }
 
+// ===========================================================================
+// Read-only SQL lexer & statement guard
+// ===========================================================================
+
+const POSTGRES_DISALLOWED_LEADING_KEYWORDS = new Set([
+  "BEGIN",
+  "CALL",
+  "COMMIT",
+  "DEALLOCATE",
+  "DISCARD",
+  "DO",
+  "END",
+  "EXECUTE",
+  "PREPARE",
+  "RELEASE",
+  "RESET",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "SET",
+  "START",
+]);
+
+const MSSQL_ALLOWED_LEADING_KEYWORDS = new Set([
+  "SELECT",
+  "WITH",
+  "SHOW",
+]);
+
+const MSSQL_FORBIDDEN_KEYWORDS = new Set([
+  "ALTER",
+  "BACKUP",
+  "BEGIN",
+  "BULK",
+  "COMMIT",
+  "CREATE",
+  "DBCC",
+  "DECLARE",
+  "DELETE",
+  "DENY",
+  "DROP",
+  "EXEC",
+  "EXECUTE",
+  "GRANT",
+  "INSERT",
+  "INTO",
+  "KILL",
+  "MERGE",
+  "OPENDATASOURCE",
+  "OPENQUERY",
+  "OPENROWSET",
+  "RECONFIGURE",
+  "RESTORE",
+  "REVOKE",
+  "ROLLBACK",
+  "SAVE",
+  "SET",
+  "SHUTDOWN",
+  "TRUNCATE",
+  "UPDATE",
+  "UPDATETEXT",
+  "USE",
+  "WAITFOR",
+  "WRITETEXT",
+]);
+
+/**
+ * Lex SQL into structural tokens while properly stripping line comments (`--`),
+ * nested block comments (`/* ... *\/`), string literals (`'...'`, `N'...'`,
+ * Postgres `E'...'` and `$tag$...$tag$`), and quoted identifiers (`"..."`,
+ * MSSQL `[...]`).
+ *
+ * @param {string} sql
+ * @param {"postgres" | "mssql" | "mysql"} dialect
+ */
+export function tokenizeSql(sql, dialect = "mssql") {
+  const tokens = [];
+  const len = sql.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+
+    // Whitespace
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Line comment: -- ... \n
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+
+    // Block comment (nested in Postgres and T-SQL): /* ... */
+    if (ch === "/" && sql[i + 1] === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (depth !== 0) {
+        return { ok: false, error: "Unterminated block comment in SQL." };
+      }
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string literal: $$...$$ or $tag$...$tag$
+    if (dialect === "postgres" && ch === "$") {
+      const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (match) {
+        const tag = match[0];
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        if (closeIdx === -1) {
+          return { ok: false, error: "Unterminated dollar-quoted string in SQL." };
+        }
+        i = closeIdx + tag.length;
+        tokens.push({ type: "string" });
+        continue;
+      }
+    }
+
+    // Single-quoted string literal, including MSSQL N'...' and Postgres E'...'
+    const isPrefixedString =
+      ((dialect === "mssql" && (ch === "N" || ch === "n")) ||
+        (dialect === "postgres" && (ch === "E" || ch === "e" || ch === "B" || ch === "b" || ch === "X" || ch === "x"))) &&
+      sql[i + 1] === "'";
+    if (ch === "'" || isPrefixedString) {
+      const allowBackslashEscape = dialect === "postgres" && (ch === "E" || ch === "e") && sql[i + 1] === "'";
+      i += isPrefixedString ? 2 : 1;
+      let closed = false;
+      while (i < len) {
+        if (allowBackslashEscape && sql[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: "Unterminated string literal in SQL." };
+      }
+      tokens.push({ type: "string" });
+      continue;
+    }
+
+    // Double-quoted identifier: "..." (with "" escaping)
+    if (ch === '"') {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: "Unterminated quoted identifier in SQL." };
+      }
+      tokens.push({ type: "quoted" });
+      continue;
+    }
+
+    // MSSQL bracketed identifier: [...] (with ]] escaping)
+    if (dialect === "mssql" && ch === "[") {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "]") {
+          if (sql[i + 1] === "]") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: "Unterminated bracketed identifier in SQL." };
+      }
+      tokens.push({ type: "quoted" });
+      continue;
+    }
+
+    if (ch === ";") {
+      tokens.push({ type: "semicolon" });
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ type: "lparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ type: "rparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ".") {
+      tokens.push({ type: "dot" });
+      i += 1;
+      continue;
+    }
+
+    // Unquoted keyword or identifier
+    if (/[A-Za-z_@#]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_@#$]/.test(sql[i])) i += 1;
+      const value = sql.slice(start, i);
+      tokens.push({ type: "word", value, upper: value.toUpperCase() });
+      continue;
+    }
+
+    // Numbers or operators
+    if (/[0-9]/.test(ch)) {
+      i += 1;
+      while (i < len && /[0-9A-Za-z_]/.test(sql[i])) i += 1;
+      tokens.push({ type: "other" });
+      continue;
+    }
+
+    tokens.push({ type: "other", value: ch });
+    i += 1;
+  }
+
+  return { ok: true, tokens };
+}
+
+/**
+ * Validate that a read-only SQL statement cannot escape the read-only
+ * transaction wrapper via stacked queries, transaction control, or write/exec
+ * statements. Throws Error{status:400} on violation.
+ */
+export function assertReadOnlySql(engine, sql) {
+  if (engine !== "postgres" && engine !== "mssql") return;
+  const lexed = tokenizeSql(sql, engine);
+  if (!lexed.ok) fail(lexed.error);
+
+  const tokens = lexed.tokens;
+  if (tokens.length === 0) {
+    fail("sql must contain a statement");
+  }
+
+  // Determine allowed slice after an optional single trailing semicolon
+  // (and for T-SQL, an optional single leading `;` immediately before `WITH`).
+  let startIndex = 0;
+  let endIndex = tokens.length;
+  if (engine === "mssql" && tokens[0].type === "semicolon" && tokens[1]?.type === "word" && tokens[1].upper === "WITH") {
+    startIndex = 1;
+  }
+  if (endIndex > startIndex && tokens[endIndex - 1].type === "semicolon") {
+    endIndex -= 1;
+  }
+
+  const body = tokens.slice(startIndex, endIndex);
+  if (body.length === 0) {
+    fail("sql must contain a statement");
+  }
+
+  // Reject any remaining semicolon (multiple statements).
+  if (body.some((token) => token.type === "semicolon")) {
+    fail("Multiple SQL statements are not allowed in read-only mode.");
+  }
+
+  // Locate leading keyword (skipping outer parentheses, e.g. `(SELECT 1)`).
+  let leadIndex = 0;
+  while (leadIndex < body.length && body[leadIndex].type === "lparen") {
+    leadIndex += 1;
+  }
+  const lead = body[leadIndex];
+  if (!lead || lead.type !== "word") {
+    fail("Read-only mode requires a valid read query.");
+  }
+
+  if (engine === "postgres") {
+    if (POSTGRES_DISALLOWED_LEADING_KEYWORDS.has(lead.upper)) {
+      fail(`Statement "${lead.upper}" is not allowed in read-only mode.`);
+    }
+    return;
+  }
+
+  // MSSQL: T-SQL allows statement chaining without semicolons AND CTE-attached
+  // DML (`WITH cte AS (...) DELETE FROM ...`), so validate both the leading
+  // keyword and every unquoted keyword in the batch.
+  if (!MSSQL_ALLOWED_LEADING_KEYWORDS.has(lead.upper)) {
+    fail(`Statement "${lead.upper}" is not allowed in MSSQL read-only mode. Only SELECT, WITH ... SELECT, and SHOW queries are permitted.`);
+  }
+
+  for (let idx = 0; idx < body.length; idx += 1) {
+    const token = body[idx];
+    if (token.type !== "word") continue;
+
+    // System execution procedures must be blocked even when schema-qualified
+    // (e.g. `sys.sp_executesql`, `master..xp_cmdshell`).
+    if (token.upper === "SP_EXECUTESQL" || token.upper.startsWith("XP_")) {
+      fail(`Procedure "${token.value}" is not allowed in MSSQL read-only mode.`);
+    }
+
+    // Qualified column/table references after `.` (e.g. `git.commit`, `t.save`)
+    // are identifiers, not SQL commands.
+    const prev = idx > 0 ? body[idx - 1] : null;
+    if (prev && prev.type === "dot") continue;
+
+    if (MSSQL_FORBIDDEN_KEYWORDS.has(token.upper)) {
+      fail(`Keyword "${token.upper}" is not allowed in MSSQL read-only mode.`);
+    }
+  }
+}
+
 /**
  * Validate and normalize a query/export request. Throws Error{status:400}
  * with a caller-safe message on any shape problem. The worker validates too,
@@ -263,6 +599,9 @@ export function validateQueryRequest(body) {
   if (!QUERY_MODES.includes(mode)) fail(`mode must be one of: ${QUERY_MODES.join(", ")}`);
   if (op === "export" && mode !== "read") fail("export is always read-only");
   if (typeof sql !== "string" || !sql.trim()) fail("sql must be a non-empty string");
+  if (mode === "read") {
+    assertReadOnlySql(engine, sql);
+  }
   if (!target || typeof target !== "object" || Array.isArray(target)) fail("target must be an object");
   if (typeof target.host !== "string" || !target.host.trim()) fail("target.host must be a non-empty string");
   const port = target.port;
@@ -577,7 +916,36 @@ async function connectPostgres(socket, request) {
   return client;
 }
 
+/**
+ * Execute a read-only PostgreSQL query with defense-in-depth:
+ *   1. Validate single-statement read-only SQL client-side.
+ *   2. Set session-level `TRANSACTION READ ONLY` so even an unexpected
+ *      transaction boundary cannot leave the session writable.
+ *   3. Wrap in `BEGIN TRANSACTION READ ONLY` ... `ROLLBACK`.
+ *   4. Force `queryMode: "extended"` so `node-pg` uses the Extended Query
+ *      Protocol even when `values` is empty (`[]`), causing PostgreSQL's Parse
+ *      phase to strictly reject stacked/multi-statement SQL (`42601`).
+ */
+export async function executePostgresReadQuery(client, request) {
+  assertReadOnlySql("postgres", request.sql);
+  await client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+  await client.query("BEGIN TRANSACTION READ ONLY");
+  try {
+    const result = await client.query({
+      text: request.sql,
+      values: request.params,
+      queryMode: "extended",
+    });
+    return normalizeReadResult(result.rows ?? [], result.fields, request.rowLimit);
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+  }
+}
+
 async function runPostgresQuery(socket, request, progress) {
+  if (request.mode !== "modify") {
+    assertReadOnlySql("postgres", request.sql);
+  }
   const client = await connectPostgres(socket, request);
   progress.connectedAtMs = Date.now();
   try {
@@ -585,14 +953,7 @@ async function runPostgresQuery(socket, request, progress) {
       const result = await client.query({ text: request.sql, values: request.params });
       return modifyResult(result.rowCount ?? 0);
     }
-    // Read mode runs inside a transaction that is always rolled back.
-    await client.query("BEGIN TRANSACTION READ ONLY");
-    try {
-      const result = await client.query({ text: request.sql, values: request.params });
-      return normalizeReadResult(result.rows ?? [], result.fields, request.rowLimit);
-    } finally {
-      await client.query("ROLLBACK").catch(() => {});
-    }
+    return await executePostgresReadQuery(client, request);
   } finally {
     client.end().catch(() => socket.destroy());
   }
@@ -756,6 +1117,9 @@ function mssqlTransaction(connection, method) {
 }
 
 async function runMssqlQuery(socket, request, progress) {
+  if (request.mode !== "modify") {
+    assertReadOnlySql("mssql", request.sql);
+  }
   const connection = await connectMssql(socket, request);
   progress.connectedAtMs = Date.now();
   try {
@@ -763,8 +1127,8 @@ async function runMssqlQuery(socket, request, progress) {
       const rowCount = await mssqlExecute(connection, request.sql, request.params, {});
       return modifyResult(rowCount);
     }
-    // Read mode runs inside a transaction that is always rolled back (mssql
-    // has no read-only transactions — Go fell back to a plain one).
+    // Read mode validates read-only single-statement SQL and runs inside a
+    // transaction that is always rolled back (mssql has no read-only tx).
     await mssqlTransaction(connection, "beginTransaction");
     try {
       const rows = [];
@@ -1012,9 +1376,11 @@ export async function exportFileSizeAfterClose(path, stat) {
 }
 
 async function exportPostgres(socket, request, sink) {
+  assertReadOnlySql("postgres", request.sql);
   const client = await connectPostgres(socket, request);
   const Cursor = (await import(String("pg-cursor"))).default;
   try {
+    await client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
     await client.query("BEGIN TRANSACTION READ ONLY");
     try {
       const cursor = client.query(new Cursor(request.sql, request.params));
@@ -1111,6 +1477,7 @@ async function exportMysql(socket, request, relay, sink) {
 }
 
 async function exportMssql(socket, request, sink) {
+  assertReadOnlySql("mssql", request.sql);
   const connection = await connectMssql(socket, request);
   try {
     await mssqlTransaction(connection, "beginTransaction");

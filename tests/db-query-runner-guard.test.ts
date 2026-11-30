@@ -8,6 +8,8 @@ import {
   blockedHostnameReason,
   isPublicIpAddress,
   assertPublicAddress,
+  assertReadOnlySql,
+  executePostgresReadQuery,
   validateQueryRequest,
   parquetKindForPostgres,
   parquetKindForMysql,
@@ -413,5 +415,161 @@ describe('runner result delivery', () => {
     expect(child.status).toBe(0);
     expect(child.stdout).toBe('{"ok":true}');
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});
+
+describe('read-only SQL enforcement (Postgres & MSSQL)', () => {
+  describe('Postgres', () => {
+    it('sets session read-only, runs inside READ ONLY tx with extended queryMode, and rolls back', async () => {
+      const queries: unknown[] = [];
+      const client = {
+        query: vi.fn(async (arg: unknown) => {
+          queries.push(arg);
+          if (typeof arg === 'object' && arg !== null) {
+            return { rows: [{ ok: 1 }], fields: [{ name: 'ok' }] };
+          }
+          return { rows: [], fields: [] };
+        }),
+      };
+
+      const result = await executePostgresReadQuery(client, {
+        sql: 'SELECT 1 AS ok',
+        params: [],
+        rowLimit: 100,
+      });
+
+      expect(result).toEqual({
+        rows: [{ ok: 1 }],
+        fields: [{ name: 'ok' }],
+        rowCount: 1,
+        truncated: false,
+      });
+      expect(queries).toEqual([
+        'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY',
+        'BEGIN TRANSACTION READ ONLY',
+        { text: 'SELECT 1 AS ok', values: [], queryMode: 'extended' },
+        'ROLLBACK',
+      ]);
+    });
+
+    it('always rolls back when the Postgres read query throws', async () => {
+      const queries: unknown[] = [];
+      const client = {
+        query: vi.fn(async (arg: unknown) => {
+          queries.push(arg);
+          if (typeof arg === 'object' && arg !== null) {
+            throw new Error('permission denied');
+          }
+          return { rows: [], fields: [] };
+        }),
+      };
+
+      await expect(
+        executePostgresReadQuery(client, { sql: 'SELECT * FROM secret', params: [], rowLimit: 10 }),
+      ).rejects.toThrow('permission denied');
+      expect(queries.at(-1)).toBe('ROLLBACK');
+    });
+
+    it.each([
+      'COMMIT; DROP TABLE users; BEGIN TRANSACTION READ ONLY; SELECT 1',
+      'SELECT 1; DELETE FROM users',
+      'SELECT 1; SELECT 2',
+      '/* bypass */ COMMIT; CREATE TABLE evil(x int)',
+      'CALL write_proc()',
+      'DO $$ BEGIN INSERT INTO t VALUES (1); END $$',
+      'SET TRANSACTION READ WRITE',
+      'SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE',
+      'ROLLBACK',
+      'SELECT /* unclosed /* nested */',
+      "SELECT 'unterminated",
+      'SELECT $$unterminated',
+    ])('rejects Postgres read-only bypass %j', (sql) => {
+      expect(() => assertReadOnlySql('postgres', sql)).toThrow();
+    });
+
+    it.each([
+      'SELECT 1',
+      'SELECT 1; -- trailing comment',
+      'WITH cte AS (SELECT id FROM users) SELECT * FROM cte;',
+      "SELECT 'COMMIT; DROP TABLE users;' AS txt, E'don\\'t; DELETE' AS esc",
+      'SELECT $$COMMIT; DROP TABLE users;$$ AS dollar, $tag$; SELECT 2;$tag$ WHERE id = $1',
+      'SELECT /* /* nested ; COMMIT; */ */ 1',
+      'SHOW server_version',
+      'EXPLAIN SELECT * FROM users',
+      'TABLE users',
+    ])('allows legitimate Postgres read query %j', (sql) => {
+      expect(() => assertReadOnlySql('postgres', sql)).not.toThrow();
+    });
+  });
+
+  describe('MSSQL', () => {
+    it.each([
+      'COMMIT TRANSACTION; DROP TABLE users; BEGIN TRANSACTION; SELECT 1',
+      'COMMIT TRAN; INSERT INTO users VALUES (1); BEGIN TRAN; SELECT 1',
+      '/* comment */ COMMIT TRANSACTION; DELETE FROM users; BEGIN TRANSACTION; SELECT 1',
+      'SELECT 1; DROP TABLE users',
+      'SELECT 1 COMMIT TRAN DROP TABLE users BEGIN TRAN SELECT 2',
+      'WITH cte AS (SELECT 1 AS a) DELETE FROM users WHERE id IN (SELECT a FROM cte)',
+      'WITH cte AS (SELECT 1 AS a) UPDATE users SET active = 0 WHERE id IN (SELECT a FROM cte)',
+      'WITH cte AS (SELECT 1 AS a) INSERT INTO users SELECT a FROM cte',
+      'WITH cte AS (SELECT 1 AS a) MERGE INTO users USING cte ON users.id = cte.a WHEN MATCHED THEN DELETE',
+      'SELECT * INTO dbo.exfil FROM dbo.users',
+      "EXEC sp_executesql N'DROP TABLE users'",
+      "EXECUTE ('DROP TABLE users')",
+      "SELECT 1 EXEC sys.sp_executesql N'SELECT 1'",
+      "SELECT dbo.xp_cmdshell('whoami')",
+      'SAVE TRANSACTION sp1',
+      'ROLLBACK TRANSACTION',
+      'BEGIN TRANSACTION',
+      'TRUNCATE TABLE users',
+      'ALTER TABLE users ADD pwn int',
+      'CREATE TABLE pwn (id int)',
+      'GRANT CONTROL TO public',
+      'REVOKE SELECT ON users FROM app',
+      'DENY SELECT ON users TO app',
+      "BULK INSERT users FROM '/tmp/x'",
+      'WRITETEXT users.bio 0x1 0',
+      'UPDATETEXT users.bio 0x1 0 0',
+      'SELECT /* nested /* unclosed */',
+      "SELECT N'unterminated",
+      'SELECT [unterminated FROM users',
+    ])('rejects MSSQL read-only bypass %j', (sql) => {
+      expect(() => assertReadOnlySql('mssql', sql)).toThrow();
+    });
+
+    it.each([
+      'SELECT 1',
+      'SELECT 1; -- trailing comment',
+      'WITH cte AS (SELECT id, name FROM dbo.users) SELECT * FROM cte;',
+      ';WITH cte AS (SELECT id FROM dbo.users) SELECT id FROM cte',
+      'SHOW PLAN_ALL',
+      "SELECT 'COMMIT; DROP TABLE users' AS msg, N'don''t; DELETE' AS nmsg",
+      'SELECT [commit], [delete], [into], "update", t.save, t.commit FROM [dbo].[users] t',
+      'SELECT /* /* nested ; COMMIT; DROP TABLE */ */ u.update_time, u.created_at FROM dbo.users u WHERE u.id = @id',
+    ])('allows legitimate MSSQL read query %j', (sql) => {
+      expect(() => assertReadOnlySql('mssql', sql)).not.toThrow();
+    });
+
+    it('still permits DML statements in modify mode via validateQueryRequest', () => {
+      const target = { host: 'db.example.com', port: 1433, user: 'u', password: 'p', database: 'd' };
+      expect(() =>
+        validateQueryRequest({
+          engine: 'mssql',
+          mode: 'modify',
+          sql: 'UPDATE dbo.users SET active = 1 WHERE id = @id',
+          params: { id: 1 },
+          target,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        validateQueryRequest({
+          engine: 'mssql',
+          mode: 'read',
+          sql: 'COMMIT TRAN; DROP TABLE users; BEGIN TRAN; SELECT 1',
+          params: {},
+          target,
+        }),
+      ).toThrow(/read-only|Multiple SQL statements/);
+    });
   });
 });

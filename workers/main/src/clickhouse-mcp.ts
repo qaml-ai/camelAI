@@ -1,4 +1,5 @@
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
+import { validateOutboundHttpUrl } from '../../../src/lib/remote-mcp';
 import { ANALYTICS_MCP_HTTP_TIMEOUT_MS, fetchMcpHttp, parseJsonObject, readBoundedResponseText, requireString, textToolResult } from './mcp-values.js';
 import type { WorkspaceIntegrationRecord } from './workspace.js';
 import { warehouseExportKey, stageWarehouseExport } from './warehouse-export.js';
@@ -218,7 +219,7 @@ async function executeClickHouseJson(client: ClickHouseClient, query: string): P
       'content-type': 'text/plain; charset=utf-8',
     },
     body: query,
-  }, ANALYTICS_MCP_HTTP_TIMEOUT_MS);
+  }, ANALYTICS_MCP_HTTP_TIMEOUT_MS, { requireHttps: true });
   const text = await readBoundedResponseText(response);
   if (!response.ok) {
     throw Object.assign(new Error(text || `ClickHouse request failed with HTTP ${response.status}`), {
@@ -245,7 +246,7 @@ async function executeClickHouseParquet(client: ClickHouseClient, query: string)
       'content-type': 'text/plain; charset=utf-8',
     },
     body: query,
-  }, ANALYTICS_MCP_HTTP_TIMEOUT_MS);
+  }, ANALYTICS_MCP_HTTP_TIMEOUT_MS, { requireHttps: true });
   if (!response.ok) {
     const text = await readBoundedResponseText(response, 64 * 1024);
     throw Object.assign(new Error(text || `ClickHouse request failed with HTTP ${response.status}`), {
@@ -260,13 +261,10 @@ function validateClickHouseEndpoint(host: string, port: number): string {
     throw Object.assign(new Error('port must be a valid TCP port.'), { status: 400 });
   }
   const raw = host.includes('://') ? host : `https://${host}`;
-  const url = new URL(raw);
-  if (url.protocol !== 'https:') {
-    throw Object.assign(new Error('ClickHouse host must use HTTPS.'), { status: 400 });
-  }
-  if (url.username || url.password) {
-    throw Object.assign(new Error('ClickHouse host must not include embedded credentials.'), { status: 400 });
-  }
+  const url = validateOutboundHttpUrl(raw, {
+    requireHttps: true,
+    label: 'ClickHouse host',
+  });
   if (!url.port) url.port = String(port);
   url.pathname = '';
   url.search = '';

@@ -9,7 +9,10 @@
 
 import type { OrgDO } from "./auth.js";
 import type { DynamicWorkerRegistryFields } from "./dynamic-worker-registry.js";
-import { sanitizeAllowedR2Buckets } from "./r2-virtual-bucket.js";
+import {
+  isValidAppR2BucketName,
+  sanitizeAllowedR2Buckets,
+} from "./r2-virtual-bucket.js";
 import type { WorkspaceDO } from "./workspace.js";
 import type { WorkspaceFilesystemDO } from "./workspace-filesystem-do.js";
 
@@ -143,6 +146,19 @@ export function validateBindings(
 
     // Check if it's a transformed type (allowed through, rewritten before forwarding)
     if (TRANSFORMED_BINDING_TYPES.has(type)) {
+      if (type === "r2_bucket") {
+        const candidateBucketName = binding.bucket_name ?? binding.name;
+        if (
+          typeof candidateBucketName !== "string" ||
+          !isValidAppR2BucketName(candidateBucketName)
+        ) {
+          forbiddenBindings.push({
+            name,
+            type,
+            reason: `R2 bucket name "${String(candidateBucketName)}" is invalid. Bucket names must be a single path segment using only letters, numbers, ".", "_", or "-" (no ".." or slashes).`,
+          });
+        }
+      }
       continue;
     }
 

@@ -133,7 +133,7 @@ export class R2VirtualBucket extends WorkerEntrypoint<R2VirtualBucketEnv, R2Virt
 
   /** Full prefix for this workspace + bucket. */
   private get scopePrefix(): string {
-    return `${appR2WorkspacePrefix(this.workspaceId)}/${this.bucketName}/`;
+    return `${appR2BucketPrefix(this.workspaceId, this.bucketName)}/`;
   }
 
   /** Prefix a user-provided key with the workspace + bucket scope. */

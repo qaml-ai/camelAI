@@ -126,6 +126,22 @@ describe('Worker Binding Validation', () => {
       expect(result.forbiddenBindings).toHaveLength(0);
     });
 
+    it.each(['../escape', 'foo/bar', '.', '..', '', 'has space'])(
+      'blocks R2 bucket binding with invalid bucket_name %j',
+      (badBucketName) => {
+        const bindings: WorkerBinding[] = [
+          { type: 'r2_bucket', name: 'UPLOADS', bucket_name: badBucketName },
+        ];
+        const result = validateBindings(bindings);
+        expect(result.valid).toBe(false);
+        expect(result.forbiddenBindings).toHaveLength(1);
+        expect(result.forbiddenBindings[0]).toMatchObject({
+          name: 'UPLOADS',
+          type: 'r2_bucket',
+        });
+      },
+    );
+
     it('blocks queue bindings', () => {
       const bindings: WorkerBinding[] = [
         { type: 'queue', name: 'MY_QUEUE' },

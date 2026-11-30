@@ -32,12 +32,19 @@ export class AssetsVirtualBinding extends WorkerEntrypoint<AssetsVirtualBindingE
       return new Response("Method Not Allowed", { status: 405 });
     }
 
+    const url = new URL(request.url);
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+
     const stored = await this.env.APP_KV.get(selfhostAssetsKey(this.ctx.props.appId));
     if (!stored) return new Response("Not Found", { status: 404 });
 
     const record = JSON.parse(stored) as SelfhostAssetsRecord;
-    const url = new URL(request.url);
-    const entry = lookupAsset(record, decodeURIComponent(url.pathname));
+    const entry = lookupAsset(record, decodedPath);
     if (!entry) return new Response("Not Found", { status: 404 });
 
     const object = await this.env.R2_BUCKET.get(

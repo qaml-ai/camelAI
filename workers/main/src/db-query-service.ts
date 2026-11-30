@@ -251,8 +251,10 @@ async function withTransientRetry<T>(
 
 const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
 const READINESS_POLL_INTERVAL_MS = 500;
-/** Extra wall-clock beyond the query timeout for node start + driver import + connect. */
+/** Extra wall-clock for node startup, driver imports, and result serialization. */
 const EXEC_OVERHEAD_MS = 15_000;
+/** Initial TCP/SOCKS connect runs before the runner's query timer. Keep in sync with the runner. */
+export const DB_QUERY_SOCKET_CONNECT_TIMEOUT_MS = 20_000;
 /** Runner-side default when the caller declares no timeout. */
 const DEFAULT_QUERY_TIMEOUT_MS = 30_000;
 const DEFAULT_EXPORT_TIMEOUT_MS = 300_000;
@@ -503,7 +505,13 @@ export async function runDbQuery(deps: DbQueryDeps, request: DbQueryRequest): Pr
       await ensureRelayPrelude(deps, dbQuerySetupDeadline(deps, "db_query_setup"));
     });
 
-    const containerTimeoutMs = (request.timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS) + EXEC_OVERHEAD_MS;
+    const queryTimeoutMs = request.timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS;
+    // openSocket runs before the query timer, so its full allowance must fit
+    // outside that timer. A slow connect must not turn a 30s query into a 45s
+    // process kill. The MySQL TLS fallback connects inside the query timer and
+    // does not need another allowance here.
+    const containerTimeoutMs =
+      queryTimeoutMs + Math.min(queryTimeoutMs, DB_QUERY_SOCKET_CONNECT_TIMEOUT_MS) + EXEC_OVERHEAD_MS;
     markDispatched();
     const exec = await dbQueryDeadline(deps, "db_query", containerTimeoutMs).run(() =>
       deps.container.runRunner(runnerEnv(deps, request), containerTimeoutMs));

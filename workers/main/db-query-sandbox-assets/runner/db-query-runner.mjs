@@ -227,6 +227,9 @@ export const QUERY_MODES = ["read", "modify"];
 export const DEFAULT_ROW_LIMIT = 1_000;
 export const MAX_ROW_LIMIT = 10_000;
 export const DEFAULT_TIMEOUT_MS = 30_000;
+// Initial socket establishment precedes the query timer. Keep this bound in
+// sync with DB_QUERY_SOCKET_CONNECT_TIMEOUT_MS in db-query-service.ts.
+export const SOCKET_CONNECT_TIMEOUT_MS = 20_000;
 export const MAX_QUERY_TIMEOUT_MS = 120_000;
 // Bulk exports stream to R2 and can legitimately spend longer in a remote
 // GROUP BY than inline queries. Keep this in sync with db-query-compat.ts and
@@ -1093,7 +1096,7 @@ async function openSocket(target, timeoutMs, relay) {
       },
       command: "connect",
       destination: { host: address, port: target.port },
-      timeout: Math.min(timeoutMs, 20_000),
+      timeout: Math.min(timeoutMs, SOCKET_CONNECT_TIMEOUT_MS),
     });
     socket.setNoDelay(true);
     return socket;
@@ -1107,7 +1110,7 @@ async function openSocket(target, timeoutMs, relay) {
       socket.destroy();
       reject(error);
     };
-    socket.setTimeout(Math.min(timeoutMs, 20_000), () => onError(new Error(`Connect to ${target.host}:${target.port} timed out`)));
+    socket.setTimeout(Math.min(timeoutMs, SOCKET_CONNECT_TIMEOUT_MS), () => onError(new Error(`Connect to ${target.host}:${target.port} timed out`)));
     socket.once("error", onError);
     socket.once("connect", () => {
       socket.setTimeout(0);

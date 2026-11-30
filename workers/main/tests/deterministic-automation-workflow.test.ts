@@ -636,7 +636,9 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
       const allowed = [
         'import { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
         'import { WorkflowEntrypoint as Base } from "cloudflare:workers"; export class AutomationWorkflow extends Base {}',
-        '// import { env } from "cloudflare:workers"\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'import type { WorkflowEntrypoint } from "cloudflare:workers";',
+        '// plain comment mentioning cloudflare:workers without quotes\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'const u = import.meta.url\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
         'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport async function helper() { if (0) /a/.test("a"); const x = {} / 1; const y = 1 / 2; return x + y; }\nexport class AutomationWorkflow extends WorkflowEntrypoint {}',
       ];
       for (const src of allowed) {
@@ -653,6 +655,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
         'import * as cf from "cloudflare:workers";',
         'import * as async from "cloudflare:workers";',
         'import async, { env } from "cloudflare:workers";',
+        'import type, { WorkflowEntrypoint } from "cloudflare:workers";',
+        'import as, { WorkflowEntrypoint } from "cloudflare:workers";',
         'export * as async from "cloudflare:workers";',
         'import cf from "cloudflare:workers";',
         'export { env } from "cloudflare:workers";',
@@ -663,6 +667,10 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
         'const x = {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;',
         'const x = 1 / 2; import { env } from "cloudflare:workers"; const y = 1 / 2;',
         'const f = function() {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'import { WorkflowEntrypoint } from "cloudflare:workers"\n/[//]/; import { env } from "cloudflare:workers";',
+        'debugger\n/[/*]/\nimport { env } from "cloudflare:workers";\n// */',
+        'L: {}\n/[//]/; import { env } from "cloudflare:workers";',
+        '// import { env } from "cloudflare:workers"\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
         'const m = "cloudflare:workers";',
         'const m = `cloudflare:workers`;',
       ];

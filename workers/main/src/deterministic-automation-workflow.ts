@@ -214,6 +214,7 @@ interface JsSpan {
 const REGEX_PREFIX_KEYWORDS = new Set([
   "await",
   "case",
+  "debugger",
   "default",
   "delete",
   "do",
@@ -421,12 +422,8 @@ function classifyOpenBraceIsExpression(tokens: ReadonlyArray<JsToken>): boolean 
   return false;
 }
 
-function scanAutomationJs(source: string): {
-  tokens: JsToken[];
-  commentSpans: JsSpan[];
-} {
+function scanAutomationJsTokens(source: string): JsToken[] {
   const tokens: JsToken[] = [];
-  const commentSpans: JsSpan[] = [];
   const len = source.length;
   const templateBraceDepths: number[] = [];
   const parenStack: Array<
@@ -468,7 +465,6 @@ function scanAutomationJs(source: string): {
 
     // Line comment
     if (ch === "/" && source[i + 1] === "/") {
-      const start = i;
       i += 2;
       while (
         i < len &&
@@ -479,19 +475,16 @@ function scanAutomationJs(source: string): {
       ) {
         i += 1;
       }
-      commentSpans.push({ start, end: i });
       continue;
     }
 
     // Block comment
     if (ch === "/" && source[i + 1] === "*") {
-      const start = i;
       i += 2;
       while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
         i += 1;
       }
       if (i < len) i += 2;
-      commentSpans.push({ start, end: i });
       continue;
     }
 
@@ -703,21 +696,15 @@ function scanAutomationJs(source: string): {
     i += 1;
   }
 
-  return { tokens, commentSpans };
-}
-
-function scanAutomationJsTokens(source: string): JsToken[] {
-  return scanAutomationJs(source).tokens;
+  return tokens;
 }
 
 function hasUnvalidatedCloudflareWorkersReference(
   source: string,
   allowedSpecifierSpans: ReadonlyArray<JsSpan>,
-  commentSpans: ReadonlyArray<JsSpan>,
 ): boolean {
   const isAllowed = (start: number, end: number): boolean =>
-    allowedSpecifierSpans.some((span) => span.start === start && span.end === end) ||
-    commentSpans.some((span) => start >= span.start && end <= span.end);
+    allowedSpecifierSpans.some((span) => span.start === start && span.end === end);
 
   const len = source.length;
   for (let i = 0; i < len; i += 1) {
@@ -774,7 +761,7 @@ export function findAutomationWorkflowExportSpan(
 }
 
 export function findForbiddenAutomationImports(source: string): string[] {
-  const { tokens, commentSpans } = scanAutomationJs(source);
+  const tokens = scanAutomationJsTokens(source);
   const errors: string[] = [];
   const seen = new Set<string>();
   const allowedCloudflareWorkersSpecifierSpans: JsSpan[] = [];
@@ -795,6 +782,8 @@ export function findForbiddenAutomationImports(source: string): string[] {
       addError("dynamic import() is not allowed in deterministic automations");
       continue;
     }
+
+    if (tok.value === "import" && tokens[i + 1]?.value === ".") continue;
 
     if (tok.depth !== 0 || tok.kind !== "word" || prev?.value === ".") continue;
     if (tok.value !== "import" && tok.value !== "export") continue;
@@ -853,7 +842,11 @@ export function findForbiddenAutomationImports(source: string): string[] {
           j += 1;
           continue;
         }
-        if (tok.value === "import" && cur.kind === "word" && cur.value !== "type" && cur.value !== "as") {
+        if (
+          tok.value === "import" &&
+          cur.kind === "word" &&
+          !(j === i + 1 && cur.value === "type" && tokens[j + 1]?.value === "{")
+        ) {
           hasNamespaceOrDefault = true;
         }
         j += 1;
@@ -929,12 +922,11 @@ export function findForbiddenAutomationImports(source: string): string[] {
   }
 
   // Fail-closed secondary check: reject any reference to "cloudflare:workers"
-  // outside a validated static named import (or genuine comment).
+  // outside a validated static named import.
   if (
     hasUnvalidatedCloudflareWorkersReference(
       source,
       allowedCloudflareWorkersSpecifierSpans,
-      commentSpans,
     )
   ) {
     addError(

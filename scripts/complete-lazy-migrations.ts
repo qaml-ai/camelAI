@@ -245,13 +245,23 @@ const isProtectedEnterpriseScript = (script: string) => {
   return i >= 0 && PROTECTED_ORG_SLUGS.has(script.slice(i + 2));
 };
 
+// camelAI's own team workspaces. They sit on the enterprise tier but hold no customer data, so
+// an operator may opt them in with COMPLETE_INTERNAL_TEAM_ORGS=1. Protected customer orgs and
+// held apps stay excluded regardless.
+export const INTERNAL_TEAM_ORG_SLUGS = new Set([
+  'camelai-team-d9e', 'ms-workspace-b3c', 'illianas-workspace-9bf', 'isabellas-workspace-613',
+]);
+const orgSlugOf = (script: string) => {
+  const i = script.indexOf('--');
+  return i >= 0 ? script.slice(i + 2) : '';
+};
+
 /** Enterprise apps (and explicitly held ones) are never touched by this tool. */
 export function isExcludedApp(script: string, registry: Record<string, any>): boolean {
-  return (
-    script === 'freight-analyzer--gmie6a' ||
-    isProtectedEnterpriseScript(script) ||
-    String(registry.quota_tier ?? '').toLowerCase() === 'enterprise'
-  );
+  if (script === 'freight-analyzer--gmie6a' || isProtectedEnterpriseScript(script)) return true;
+  if (String(registry.quota_tier ?? '').toLowerCase() !== 'enterprise') return false;
+  const internalOptIn = process.env.COMPLETE_INTERNAL_TEAM_ORGS === '1';
+  return !(internalOptIn && INTERNAL_TEAM_ORG_SLUGS.has(orgSlugOf(script)));
 }
 
 async function listMigratingScripts(ctx: Ctx): Promise<Array<{ script: string; registry: Record<string, any> }>> {

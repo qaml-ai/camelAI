@@ -3,7 +3,7 @@ import { isSelfhostRuntime } from "../../../../src/lib/selfhost-ai-provider";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { CamelCodeDailyMessageReservation } from "../identity/org/camel-code-allowance";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
-import { materializeRpcResult } from "../rpc-result";
+import { awaitRpc, materializeRpcResult } from "../rpc-result";
 import { CamelCodeDailyLimitError } from "../user-llm-usage-policy";
 
 type AllowanceContext = Pick<ChatContextState, "orgId" | "workspaceId" | "userId"> & Partial<Pick<ChatContextState, "threadId">>;
@@ -13,10 +13,11 @@ type AllowanceContext = Pick<ChatContextState, "orgId" | "workspaceId" | "userId
 async function isExempt(env: ChatEnv, context: AllowanceContext): Promise<boolean> {
   if (isSelfhostRuntime(env)) return true;
   const org = env.ORG.get(env.ORG.idFromName(context.orgId));
-  const info = await org.getInfo();
+  const info = materializeRpcResult(await awaitRpc(org.getInfo()));
   if (info?.billing_status === "enterprise" || info?.billing_plan === "enterprise") return true;
   const users = [...new Set([context.userId, info?.created_by].filter((id): id is string => Boolean(id)))];
-  const profiles = await Promise.all(users.map((id) => env.USER.get(env.USER.idFromName(id)).getProfile()));
+  const profiles = await Promise.all(users.map(async (id) =>
+    materializeRpcResult(await awaitRpc(env.USER.get(env.USER.idFromName(id)).getProfile()))));
   return profiles.some((profile) => profile?.is_superuser);
 }
 
@@ -39,7 +40,7 @@ export async function readCamelCodeDailyAllowance(
 ): Promise<CamelCodeAllowanceSnapshot | null> {
   try {
     if (await isExempt(env, context)) return null;
-    return materializeRpcResult(await env.ORG.get(env.ORG.idFromName(context.orgId)).getCamelCodeDailyAllowance());
+    return materializeRpcResult(await awaitRpc(env.ORG.get(env.ORG.idFromName(context.orgId)).getCamelCodeDailyAllowance()));
   } catch {
     recordCounterFailure(env, context, "read");
     return null;
@@ -56,11 +57,11 @@ export async function reserveCamelCodeRuntimeTurn(
   let reservation: CamelCodeDailyMessageReservation;
   try {
     if (await isExempt(env, context)) return null;
-    reservation = materializeRpcResult(await env.ORG.get(env.ORG.idFromName(context.orgId)).reserveCamelCodeDailyMessage({
+    reservation = materializeRpcResult(await awaitRpc(env.ORG.get(env.ORG.idFromName(context.orgId)).reserveCamelCodeDailyMessage({
       threadId: context.threadId,
       clientMessageId,
       observe: env.CAMEL_CODE_DAILY_LIMITS_MODE === "observe",
-    }));
+    })));
   } catch {
     recordCounterFailure(env, context, "reserve");
     return null;
@@ -92,12 +93,12 @@ export async function settleCamelCodeRuntimeTurn(
 ): Promise<void> {
   if (!reservation) return;
   try {
-    await env.ORG.get(env.ORG.idFromName(context.orgId)).settleCamelCodeDailyMessage({
+    await awaitRpc(env.ORG.get(env.ORG.idFromName(context.orgId)).settleCamelCodeDailyMessage({
       threadId: context.threadId,
       clientMessageId,
       reservationId: reservation.reservationId,
       accepted,
-    });
+    }));
   } catch {
     recordCounterFailure(env, context, accepted ? "confirm" : "release");
   }

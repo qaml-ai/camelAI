@@ -671,17 +671,17 @@ async function sendRuntimeTurn(
     const startV2Run = async (runFiles: typeof attached) => {
       promptStarted = true;
       return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
-      method: "POST",
-      body: {
-        prompt: promptText,
-        actor: sender.userId,
-        ...(wireKeyScope ? { keyScope: wireKeyScope } : {}),
-        idempotencyKey: input.clientMessageId,
-        whileRunning: "queue",
-        wait: false,
-        ...(runFiles.length > 0 ? { files: runFiles } : {}),
-        ...(run.spendLimitUsd === null ? {} : { spendLimitUsd: run.spendLimitUsd }),
-      },
+        method: "POST",
+        body: {
+          prompt: promptText,
+          actor: sender.userId,
+          ...(wireKeyScope ? { keyScope: wireKeyScope } : {}),
+          idempotencyKey: input.clientMessageId,
+          whileRunning: "queue",
+          wait: false,
+          ...(runFiles.length > 0 ? { files: runFiles } : {}),
+          ...(run.spendLimitUsd === null ? {} : { spendLimitUsd: run.spendLimitUsd }),
+        },
       });
     };
     request = v2
@@ -717,20 +717,20 @@ async function sendRuntimeTurn(
       : await timed(timings, "prompt", () => {
         promptStarted = true;
         return runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
-      text: promptText,
-      ...(attached.length > 0 ? { files: attached } : {}),
-      from: { id: sender.userId, ...(name ? { name: name.slice(0, 200) } : {}) },
-      actor: sender.userId,
-      // The run's budget: what the org's and the user's limits leave now. It ends the run that
-      // spends it; a message that joins a running turn leaves that turn's budget as it was.
-      ...(run.spendLimitUsd !== null ? { spendLimit: { usd: run.spendLimitUsd } } : {}),
-      // Echoed on the user message: the page matches its optimistic bubble by it.
-      requestId: input.clientMessageId,
-      // A message sent while a turn runs joins it, as in the DO's chat; with
-      // none running it starts one.
-      whileRunning: "steer",
-      // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
-      metadata: runtimeMessageMetadata(context, input.source ?? "web"),
+          text: promptText,
+          ...(attached.length > 0 ? { files: attached } : {}),
+          from: { id: sender.userId, ...(name ? { name: name.slice(0, 200) } : {}) },
+          actor: sender.userId,
+          // The run's budget: what the org's and the user's limits leave now. It ends the run that
+          // spends it; a message that joins a running turn leaves that turn's budget as it was.
+          ...(run.spendLimitUsd !== null ? { spendLimit: { usd: run.spendLimitUsd } } : {}),
+          // Echoed on the user message: the page matches its optimistic bubble by it.
+          requestId: input.clientMessageId,
+          // A message sent while a turn runs joins it, as in the DO's chat; with
+          // none running it starts one.
+          whileRunning: "steer",
+          // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
+          metadata: runtimeMessageMetadata(context, input.source ?? "web"),
         });
       }) as { id?: unknown; state?: unknown; steeredInto?: unknown };
   } catch (error) {

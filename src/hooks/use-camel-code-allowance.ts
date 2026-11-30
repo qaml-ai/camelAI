@@ -50,8 +50,9 @@ export function useCamelCodeAllowance({
 
   useEffect(() => {
     if (!active || fetcher.state !== "idle") return;
-    if (fetcher.data?.workspaceId === workspaceId) {
-      setAllowance(fetcher.data.allowance);
+    const data = fetcher.data;
+    if (data && data.workspaceId === workspaceId) {
+      setAllowance(data.allowance);
     }
     if (refreshQueued.current) refresh();
   }, [active, workspaceId, fetcher.state, fetcher.data, refresh]);

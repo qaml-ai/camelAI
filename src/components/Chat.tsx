@@ -1352,7 +1352,10 @@ export default function Chat({
       current?.kind === "camel_code_daily_limit" &&
       (selectedThreadModel !== CAMEL_CODE_LLM_MODEL ||
         (camelCodeAllowance !== null &&
-          camelCodeAllowance.resetsAt > current.allowance.resetsAt))
+          (camelCodeAllowance.resetsAt > current.allowance.resetsAt ||
+            camelCodeAllowance.remaining === null ||
+            (camelCodeAllowance.limit !== current.allowance.limit &&
+              camelCodeAllowance.remaining !== null && camelCodeAllowance.remaining > 0))))
         ? null
         : current,
     );

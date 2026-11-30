@@ -1,5 +1,6 @@
 import type { AppQuotaTier } from "../../main/src/dynamic-worker-registry.js";
-import { QUOTA_LIMITS_BY_TIER, resolveQuotaTier } from "../../dispatcher/src/dynamic/quota-policy.js";
+import { QUOTA_LIMITS_BY_TIER } from "../../dispatcher/src/dynamic/quota-policy.js";
+import { resolveUsageGuardQuotaTier } from "./quota-tier.js";
 import type { ScriptUsage } from "./telemetry.js";
 
 export const USAGE_GUARD_POLICY_VERSION = "2026-11-29-v2-tiers";
@@ -60,7 +61,7 @@ export interface Thresholds {
  */
 export function thresholdsFor(tier: AppQuotaTier, windowMinutes: 15 | 60 | 1440): Thresholds | null {
   if (tier === "exempt") return null;
-  const limits = QUOTA_LIMITS_BY_TIER[resolveQuotaTier(tier) as Exclude<AppQuotaTier, "exempt">];
+  const limits = QUOTA_LIMITS_BY_TIER[resolveUsageGuardQuotaTier(tier) as Exclude<AppQuotaTier, "exempt">];
   const dailyUsd = limits.maxRowsWrittenPerDay / 1_000_000 + limits.maxRowsReadPerDay / 1_000_000 * 0.001;
   const free24 = BASE_THRESHOLDS[1440];
   const tier24 = {

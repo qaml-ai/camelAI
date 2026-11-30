@@ -740,7 +740,24 @@ class ChiridionMeteredDurableObject extends DurableObject {
     const maxRowsWrittenPerDay = limits ? limits.maxRowsWrittenPerDay : 0;
     const maxRowsReadPerDay = limits ? limits.maxRowsReadPerDay : 0;
     this.__limits = limits;
-    this.__enforcedLimits = snapshotQuotaLimits(env?.__CHIRIDION_ENFORCED_QUOTA_LIMITS);
+    // Unversioned legacy hosts supplied one enforced snapshot and no quota tier.
+    // Current hosts supply tier metadata and an explicit enforcement snapshot;
+    // a missing snapshot on that path must still fail open. Honor Workerd's
+    // inherited bindings, but never an Object.prototype injection.
+    let enforcedOwner = env;
+    let hasEnforcedLimits = false;
+    let hasQuotaTier = false;
+    while (enforcedOwner && enforcedOwner !== _ObjectProto) {
+      if (_getOwnPropertyDescriptor(enforcedOwner, "__CHIRIDION_ENFORCED_QUOTA_LIMITS")) {
+        hasEnforcedLimits = true;
+        break;
+      }
+      if (_getOwnPropertyDescriptor(enforcedOwner, "__CHIRIDION_QUOTA_TIER")) hasQuotaTier = true;
+      enforcedOwner = _getPrototypeOf(enforcedOwner);
+    }
+    const enforcedLimits = hasEnforcedLimits ? env.__CHIRIDION_ENFORCED_QUOTA_LIMITS
+      : hasQuotaTier ? null : env?.__CHIRIDION_QUOTA_LIMITS;
+    this.__enforcedLimits = snapshotQuotaLimits(enforcedLimits);
     this.__quotaDay = _MathFloor(_DateNow() / 86400000);
     this.__observedQuotaDay = this.__quotaDay;
     this.__observedQuotaReasons = _ObjectCreate(null);

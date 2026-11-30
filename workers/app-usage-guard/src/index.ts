@@ -4,7 +4,7 @@ import {
   releaseUsageGuardOperationLease,
   type UsageGuardStatus,
 } from "../../main/src/usage-guard-state.js";
-import { resolveQuotaTier } from "../../dispatcher/src/dynamic/quota-policy.js";
+import { resolveUsageGuardQuotaTier } from "./quota-tier.js";
 import type { AppQuotaTier } from "../../main/src/dynamic-worker-registry.js";
 import { evaluateUsage, estimatedSqliteCostUsd, USAGE_GUARD_POLICY_VERSION, type UsageWindow } from "./policy.js";
 import { isDynamicRuntimeMode } from "../../main/src/dynamic-worker-registry.js";
@@ -319,7 +319,7 @@ export async function resolveQuotaTiers(kv: KVNamespace, scriptNames: string[]):
           console.error("[usage-guard] unparseable registry record; treating as free tier", { app: name });
         }
       }
-      tiers.set(name, resolveQuotaTier(tier));
+      tiers.set(name, resolveUsageGuardQuotaTier(tier));
     }
   }
   return tiers;

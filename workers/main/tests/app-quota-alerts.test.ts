@@ -7,6 +7,7 @@ import {
   ORG_QUOTA_ALERT_KV_PREFIX,
   QUOTA_EMAIL_SENT_KV_PREFIX,
   readOrgQuotaAlertSummary,
+  resolveAppQuotaAlertTier,
 } from "../src/app-quota-alerts";
 import type { Env } from "../src/types";
 
@@ -15,6 +16,15 @@ const testEmail = () =>
 
 describe("hosted app quota alerts & email notifications", () => {
   const testEnv = env as unknown as TestEnv;
+
+  it("preserves alert metadata's Free fallback independently of dispatcher admission", () => {
+    for (const tier of [undefined, "", "free", "FREE", " pro", "future-plan"]) {
+      expect(resolveAppQuotaAlertTier(tier)).toBe("free");
+    }
+    for (const tier of ["starter", "pro", "enterprise", "exempt"] as const) {
+      expect(resolveAppQuotaAlertTier(tier)).toBe(tier);
+    }
+  });
 
   it("never evaluates an app as near or at a customer-facing limit (shard caps are reference data)", () => {
     for (const tier of ["free", "starter", "pro", "enterprise", "exempt"] as const) {

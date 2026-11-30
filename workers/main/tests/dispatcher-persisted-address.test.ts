@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { TenantDoRouter } from '../../dispatcher/src/dynamic/entrypoints';
 import { TenantObjectSupervisorDO, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
 
 const appId = 'persisted-address--acme';
@@ -71,7 +72,7 @@ function cluster(
       return node;
     },
   };
-  return { node: (id: string) => namespace.get(identity(id).supervisorKey), fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch };
+  return { node: (id: string) => namespace.get(identity(id).supervisorKey), fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch, namespace };
 }
 
 function request(objectId: string): Request {
@@ -164,4 +165,52 @@ describe('persisted Dynamic Worker facet addresses', () => {
     await expect(c.node(namedId).rpcCall(identity(namedId), 'read', [])).resolves.toEqual({ objectId: namedId });
     expect(c.sourceFetch).not.toHaveBeenCalled();
   });
+  it('keeps a native named facet local on a marked app without consulting the source', async () => {
+    const c = cluster({ [namedId]: { '__chiridion_meta:migration': { status: 'native' } } }, { marker: true });
+    expect(await (await c.node(namedId).fetch(request(namedId))).json()).toEqual({ objectId: namedId });
+    await expect(c.node(namedId).rpcCall(identity(namedId), 'read', [])).resolves.toEqual({ objectId: namedId });
+    await c.node(namedId).alarm();
+    expect(c.fetched).toEqual([namedId]);
+    expect(c.called).toEqual([namedId]);
+    expect(c.alarmed).toEqual([namedId]);
+    expect(c.sourceFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { '__chiridion_meta:migration': { status: 'in_progress' } },
+    { '__chiridion_meta:migration': { status: 'migrated' }, '__chiridion_migration_checkpoint': { tableIndex: 1 } },
+  ])('refuses partial direct and named-target facets without running HTTP, RPC or alarms', async (partial) => {
+    const c = cluster({ [hexId]: partial, [namedId]: { [routeKey]: { objectId: hexId } } });
+    for (const id of [hexId, namedId]) {
+      await expect(c.node(id).fetch(request(id))).rejects.toThrow('import is incomplete');
+      await expect(c.node(id).rpcCall(identity(id), 'read', [])).rejects.toThrow('import is incomplete');
+    }
+    await expect(c.node(hexId).alarm()).rejects.toThrow('import is incomplete');
+    expect(c.node(hexId).hasPersistedFacetState()).toBe(false);
+    expect(c.fetched).toEqual([]);
+    expect(c.called).toEqual([]);
+    expect(c.alarmed).toEqual([]);
+  });
+
+  it('normalizes uppercase direct hex callers onto the original lowercase facet', async () => {
+    const upper = hexId.toUpperCase();
+    const c = cluster({ [hexId]: { '__chiridion_meta:migration': { status: 'migrated' } } });
+    expect(await (await c.node(upper).fetch(request(upper))).json()).toEqual({ objectId: hexId });
+    await expect(c.node(upper).rpcCall(identity(upper), 'read', [])).resolves.toEqual({ objectId: hexId });
+    expect(c.fetched).toEqual([hexId]);
+    expect(c.called).toEqual([hexId]);
+  });
+
+  it.each([null, bareId])('normalizes uppercase router hex lookups before reading alias %s', async (alias) => {
+    const c = cluster({});
+    const get = vi.fn(async () => alias);
+    const router = Object.create(TenantDoRouter.prototype, {
+      ctx: { value: { props: { dispatchScriptName: appId, orgId: 'org-1', classNames: [className] }, waitUntil() {} } },
+      env: { value: { APP_KV: { get }, TENANT_DO_SUPERVISOR: c.namespace } },
+    }) as TenantDoRouter;
+    await expect(router.rpcObject(appId, className, hexId.toUpperCase(), 'read', [])).resolves.toEqual({ objectId: alias ?? hexId });
+    expect(get).toHaveBeenCalledWith(`do_alias:${appId}:${className}:${hexId}`);
+    expect(c.called).toEqual([alias ?? hexId]);
+  });
+
 });

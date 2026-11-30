@@ -279,10 +279,10 @@ The WfP cost-control wrapper implements an alarm throttle and per-script CPU lim
 per app: a comma- or whitespace-separated list of `<dispatchScriptName>=<ms>`,
 for example `example-app--acme=30000 other-app--acme=0`, where `0` leaves
 that app without a `cpu_ms` limit. Malformed entries are ignored with a warning.
-The backfill script reads both from the target's `wrangler.<env>.jsonc` vars, so
-set overrides there for "already applied" to match what an upload produces.
-Apps deployed before a change only pick it up on their next deploy. To backfill
-them, replay each live app's latest cached deploy artifact:
+The backfill script reads both from the target's `wrangler.<env>.jsonc` vars and
+retains its legacy eligibility scan. Replaying a cached deploy artifact now
+publishes a Dynamic Worker bundle with the configured CPU limit; it no longer
+uploads a WfP script. Dynamic quota enforcement remains in the dispatcher.
 
 ```bash
 # Dry run (default): read-only Cloudflare API calls, lists what would be redeployed
@@ -295,8 +295,8 @@ CLOUDFLARE_API_TOKEN=... ADMIN_API_KEY=... bun run backfill:user-app-cost-contro
 
 - `--scripts a,b,c` limits the run to those dispatch script names; `--limit N`
   stops after N redeploys; `--delay-ms N` sets the pause between them (default 2000).
-- **Replaying uploads a new script version, which resets every Durable Object
-  instance of that app** (in-memory state and open WebSockets are dropped;
+- **Replaying publishes a new bundle, which can reset active Durable Object
+  facets** (in-memory state and open WebSockets are dropped;
   storage is kept). Run it off-peak and start with a small `--limit`.
 - Apps are skipped when they already carry the current controls, have no
   artifact record in the usage-guard state, are quarantined or suspended by the

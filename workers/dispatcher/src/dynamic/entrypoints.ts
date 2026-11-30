@@ -187,8 +187,10 @@ async function resolveCanonicalObjectId(
 ): Promise<string> {
   if (HEX_DO_ID_RE.test(rawObjectId)) {
     // Existing imports may have stored their physical facet under a named alias.
-    const aliased = await env.APP_KV.get(dynamicDoAliasKey(appId, className, rawObjectId));
-    if (aliased) return aliased;
+    const hexId = rawObjectId.toLowerCase();
+    const aliased = await env.APP_KV.get(dynamicDoAliasKey(appId, className, hexId));
+    if (aliased) return HEX_DO_ID_RE.test(aliased) ? aliased.toLowerCase() : aliased;
+    return hexId;
   }
   return rawObjectId;
 }

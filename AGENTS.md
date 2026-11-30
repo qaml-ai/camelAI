@@ -134,9 +134,9 @@ bun run deploy:usage-guard:staging
 
 ### Real-deploy evals (testing grounds)
 
-Agent evals deploy apps for real to a dedicated testing-grounds namespace so they are actually
+Agent evals deploy apps for real to dedicated testing-grounds storage so they are actually
 usable. The agent deploys with the normal `deploy_project` tool, which uploads via
-`deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) straight to the Cloudflare API from
+`deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) through the worker's R2/KV bindings from
 the worker, so nothing eval-specific sits in the deploy path. It publishes to the
 testing-grounds Dynamic Worker bundle store and registers in OrgDO exactly like production —
 so `list_apps` / `set_preview` and `AgentEvalSessionResult.deployedApps` surface the app through
@@ -375,6 +375,7 @@ if any of them drift apart.
 - Apps deploy directly to the Dynamic Worker R2 bundle store (`direct-dispatch-deploy.ts`, `services/deploy.ts`); nothing in the deploy path runs in a container. The dispatcher always uses **Dynamic Workers**, retaining registry reads for org, quota and bundle metadata. `TenantObjectSupervisorDO` hosts each tenant Durable Object as a sharded SQLite facet, with `quota-policy.ts` tiers, `outbound-gate.ts`, and encrypted secrets. Dynamic Workers reach platform services (AI, connections, data proxy, analysis, warehouse, logs) only through `DynamicServiceBroker`, the trusted entrypoint the main worker exports as `MAIN_APP_BROKER`.
 - WfP import, lazy migration, live forwarding and operator migration routes/scripts are removed. This cleanup must only merge after every registry entry is `runtime_mode=dynamic` and 24h of zero `lazy_migration_hit` / live forwarding. It does not delete WfP scripts or stored state. Tests: `bun run test:workers -- dynamic-workers-runtime dispatcher-dynamic dynamic-service-broker`.
 - Read-only WfP shim name lookup and persisted DO address records remain: completed imports can still need them to locate an existing facet. Remove these only after every named instance has a verified persisted mapping. Keep the installed source shims until then; this repo no longer generates or installs them. `MIGRATION_HMAC_SECRET` remains for authenticating that read-only lookup and decrypting existing secret overlays; operator migration routes are gone.
+- Explicitly incomplete imports (an `in_progress` marker or import checkpoint) refuse tenant execution; this is a read-only safety check, with no importer or resumption path. On legacy-marked apps, an unresolved name also needs a completed destination before execution.
 - Quotas and cost: the app quota tier (`AppQuotaTier`: free / starter / pro / enterprise / exempt) follows the org's billing plan (`billingPlanToQuotaTier`) and is re-synced on billing changes; fleet-wide alerts, usage dashboards and limit emails come from one 15-minute Analytics Engine query (`app-quota-alerts.ts`, dataset `APP_USAGE_AE`); the account-wide quarantine is `workers/app-usage-guard/`. Legacy WfP cost-control maintenance remains separate from the dynamic deploy path.
 - Per-app runtime secrets and env vars: `/api/workspaces/:id/apps/:scriptName/env-vars` plus the agent tools `prompt_app_secrets` / `list_app_secrets` (the user enters values in a dialog; the agent never sees them). Custom domains: `code-mode-custom-domains.ts`. Tests: `bun run test:workers -- org-do-app-env-vars user-app-cost-controls app-quota-alerts`.
 

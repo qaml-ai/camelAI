@@ -52,7 +52,12 @@ function setup(access: object = registry, options: { dynamic?: boolean } = {}) {
   return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry };
 }
 
-beforeEach(() => clearBundleStoreCachesForTest());
+beforeEach(async () => {
+  clearBundleStoreCachesForTest();
+  // The worker pool retains Cache API entries across tests independently of
+  // the in-isolate caches. Each fixture must exercise its own R2 response.
+  await caches.default.delete(`https://chiridion-bundle-cache.internal/${encodeURIComponent(bundleKey)}`);
+});
 
 describe('dispatcher workspace app quarantine', () => {
   it.each(['suspending', 'suspended', 'error'])('quarantines %s apps on trusted RPC and HTTP', async (status) => {

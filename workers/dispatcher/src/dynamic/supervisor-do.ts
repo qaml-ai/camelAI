@@ -66,6 +66,10 @@ const PERSISTED_HEX_ROUTE_KEY = '__chiridion_meta:hex_route';
 const PERSISTED_NAMED_ROUTE_KEY = '__chiridion_meta:legacy_route';
 interface PersistedFacetRoute { objectId: string; hexId?: string }
 
+function canonicalFacetObjectId(objectId: string): string {
+  return /^[0-9a-f]{64}$/i.test(objectId) ? objectId.toLowerCase() : objectId;
+}
+
 /** App-level verdict cache TTL: the hot path makes no extra round trip inside this window. */
 export const APP_QUOTA_VERDICT_TTL_MS = 30_000;
 /** Flush early once this many unreported rows pile up on a shard. */
@@ -175,12 +179,20 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         (route.hexId !== undefined && !/^[0-9a-f]{64}$/i.test(route.hexId))) {
       throw new Error('Invalid persisted Dynamic Worker facet address');
     }
-    return { objectId: route.objectId, ...(route.hexId ? { hexId: route.hexId } : {}) };
+    return { objectId: canonicalFacetObjectId(route.objectId), ...(route.hexId ? { hexId: route.hexId.toLowerCase() } : {}) };
   }
 
   hasPersistedFacetState(): boolean {
+    if (this.ctx.storage.kv.get('__chiridion_migration_checkpoint') !== undefined) return false;
     const state = this.ctx.storage.kv.get<{ status?: string }>('__chiridion_meta:migration');
     return state?.status === 'migrated' || state?.status === 'empty' || state?.status === 'native';
+  }
+
+  private assertPersistedFacetComplete(): void {
+    const state = this.ctx.storage.kv.get<{ status?: string }>('__chiridion_meta:migration');
+    if (state?.status === 'in_progress' || this.ctx.storage.kv.get('__chiridion_migration_checkpoint') !== undefined) {
+      throw new Error('Dynamic Worker facet import is incomplete');
+    }
   }
 
   private facetPeer(identity: SupervisorIdentity, objectId: string): DurableObjectStub<TenantObjectSupervisorDO> {
@@ -200,23 +212,24 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   private async resolvePersistedFacetIdentity(identity: SupervisorIdentity): Promise<SupervisorIdentity> {
-    let objectId = identity.objectId;
+    let objectId = canonicalFacetObjectId(identity.objectId);
     const visited = new Set<string>();
     for (;;) {
       if (visited.has(objectId)) throw new Error('Persisted Dynamic Worker facet address cycle');
       visited.add(objectId);
       let route = await this.readPeerFacetRoute(identity, objectId);
       if (!route && objectId === identity.objectId && objectId.startsWith('name:')) {
-        const state = this.ctx.storage.kv.get<{ legacyHexId?: string }>('__chiridion_meta:migration');
+        const state = this.ctx.storage.kv.get<{ status?: string; legacyHexId?: string }>('__chiridion_meta:migration');
+        if (state?.status === 'native') break;
         if (state?.legacyHexId) {
           // Named imports already own a physical facet; consult a later persisted
           // coordinator election without needing the source namespace.
-          route = { objectId, hexId: state.legacyHexId };
+          route = { objectId, hexId: state.legacyHexId.toLowerCase() };
         } else if (await hasPersistedNameLookupMarker(this.env, identity.dispatchScriptName)) {
           const hexId = await lookupImportedNameHex(this.env, identity.dispatchScriptName, identity.className, objectId);
           const coordinator = await this.readPeerFacetRoute(identity, hexId);
           const alias = coordinator ? null : await this.env.APP_KV.get(dynamicDoAliasKey(identity.dispatchScriptName, identity.className, hexId));
-          const destination = coordinator?.objectId ?? alias ?? hexId;
+          const destination = canonicalFacetObjectId(coordinator?.objectId ?? alias ?? hexId);
           const peer = this.facetPeer(identity, destination);
           try {
             if (!await forwardRpcResult(this.ctx, peer.hasPersistedFacetState())) {
@@ -739,6 +752,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         ? new Response(forwardRpcStream(this.ctx, response.body), response) : response;
     }
 
+    this.assertPersistedFacetComplete();
+
     return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) return suspendedByUsageGuardResponse();
       const quotaState = await this.loadQuotaState();
@@ -849,6 +864,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
     }
 
+    this.assertPersistedFacetComplete();
+
     return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) throw new Error(USAGE_GUARD_SUSPENDED_MESSAGE);
       const quotaState = await this.loadQuotaState();
@@ -897,6 +914,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const startedAt = Date.now();
     const identity = await this.ensureIdentity();
     if (!identity || await this.resolvePersistedFacetIdentity(identity) !== identity) return;
+    this.assertPersistedFacetComplete();
+
     return this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) {
         // The tenant handler must not run, and nothing else re-arms a

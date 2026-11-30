@@ -49,6 +49,7 @@ import {
   type InvoiceRow,
 } from "@/components/billing/invoices-table";
 import { CancelPlanDialog } from "@/components/billing/cancel-plan-dialog";
+import { formatCamelCodePlanAllowance } from "@/components/billing/plan-picker-content";
 import {
   formatDate,
   formatInteger,
@@ -691,6 +692,7 @@ export default function BillingPage() {
               ) : null}
             </div>
             <div className="space-y-0.5 text-sm text-muted-foreground">
+              <p>{formatCamelCodePlanAllowance(plan)}{isEnterprise ? "." : ". Resets at midnight UTC."}</p>
               {planSummaryLines.map((line) => (
                 <p key={line}>{line}</p>
               ))}

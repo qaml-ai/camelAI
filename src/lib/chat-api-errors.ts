@@ -1,5 +1,7 @@
 import type { LlmModel, LlmProvider } from "@/types";
 import { isLlmModelCoveredByByokProvider } from "./llm-provider-config";
+import { isBillingPlan } from "./billing-plans";
+import { camelCodeDailyLimitMessage, type CamelCodeAllowanceSnapshot } from "./camel-code-allowance";
 
 export const CREDIT_SEND_BLOCKED_MESSAGE =
   "Message not sent — top up credits or add an API key to continue.";
@@ -9,6 +11,7 @@ export interface ChatApiErrorDetails {
   status: number | null;
   providerErrorType: string | null;
   providerMessage: string | null;
+  camelCodeAllowance: CamelCodeAllowanceSnapshot | null;
 }
 
 export interface ChatApiErrorContext {
@@ -18,6 +21,16 @@ export interface ChatApiErrorContext {
 }
 
 export type ChatApiErrorPresentation =
+  | {
+      kind: "camel_code_daily_limit";
+      title: string;
+      message: string;
+      allowance: CamelCodeAllowanceSnapshot;
+      actionHref: string;
+      actionLabel: string;
+      secondaryActionHref: string;
+      secondaryActionLabel: string;
+    }
   | {
       kind: "billing_action";
       title: string;
@@ -168,6 +181,28 @@ function extractProviderMessage(parsed: unknown): string | null {
   return null;
 }
 
+function extractCamelCodeAllowance(parsed: unknown): CamelCodeAllowanceSnapshot | null {
+  const root = objectRecord(parsed);
+  const nestedError = objectRecord(root?.error);
+  const source = nestedError?.code === "camel_code_daily_limit" ? nestedError : root;
+  if (source?.code !== "camel_code_daily_limit") return null;
+  const details = objectRecord(source.details);
+  if (
+    !details ||
+    typeof details.plan !== "string" || !isBillingPlan(details.plan) ||
+    typeof details.limit !== "number" || !Number.isFinite(details.limit) || details.limit < 0 ||
+    typeof details.count !== "number" || !Number.isFinite(details.count) || details.count < 0 ||
+    typeof details.resetsAt !== "number" || !Number.isFinite(details.resetsAt)
+  ) return null;
+  return {
+    plan: details.plan,
+    limit: details.limit,
+    count: details.count,
+    remaining: Math.max(0, details.limit - details.count),
+    resetsAt: details.resetsAt,
+  };
+}
+
 export function parseChatApiError(error: unknown): ChatApiErrorDetails {
   const rawMessage = valueToRawMessage(error);
   const parsed =
@@ -184,6 +219,7 @@ export function parseChatApiError(error: unknown): ChatApiErrorDetails {
     status,
     providerErrorType,
     providerMessage,
+    camelCodeAllowance: extractCamelCodeAllowance(parsed),
   };
 }
 
@@ -243,6 +279,19 @@ export function getChatApiErrorPresentation(
 ): ChatApiErrorPresentation {
   const details = parseChatApiError(error);
   const message = details.providerMessage || "An unknown error occurred";
+
+  if (details.camelCodeAllowance) {
+    return {
+      kind: "camel_code_daily_limit",
+      title: "Today's camelCode allowance is used up",
+      message: camelCodeDailyLimitMessage(details.camelCodeAllowance),
+      allowance: details.camelCodeAllowance,
+      actionHref: "/settings/organization/billing?view=plans",
+      actionLabel: "Upgrade",
+      secondaryActionHref: "/settings/organization/models",
+      secondaryActionLabel: "Use your own model key",
+    };
+  }
 
   const lowerMessage = message.toLowerCase();
   if (isOpenAiSubscriptionReconnectRequired(lowerMessage)) {

@@ -44,6 +44,9 @@ import { recordRuntimeAgentPrewarm, recordRuntimeSendTiming } from "./runtime-th
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { v2ThreadAgentKey, type DoHistorySeedResult, type HistorySeedRecord } from "./v2-history";
 import { recordWorkspaceThreadStreaming } from "../thread-status";
+import { reserveCamelCodeRuntimeTurn, settleCamelCodeRuntimeTurn } from "./camel-code-allowance";
+import { CamelCodeDailyLimitError } from "../user-llm-usage-policy";
+import type { CamelCodeAllowanceSnapshot } from "../../../../src/lib/camel-code-allowance";
 
 /** How long a browser token lives; the watcher renews it a minute before. */
 export const BROWSER_TOKEN_TTL_SECONDS = 900;
@@ -69,7 +72,7 @@ export interface RuntimeThreadSender {
 
 export type RuntimeTurnResult =
   | { status: "accepted"; requestId: string; agentId: string; fallback: ThreadModelFallback | null }
-  | { status: "busy" | "error"; error: string; code?: string };
+  | { status: "busy" | "error"; error: string; code?: string; details?: CamelCodeAllowanceSnapshot };
 
 /** Whether threads run on the runtime here: either CamelRun v2 or self-host v1 is configured. */
 export function runtimeDirectThreadsEnabled(env: Partial<ChatEnv>): boolean {
@@ -629,12 +632,24 @@ async function sendRuntimeTurn(
   if (banned) return { status: "error", error: "Organization is blocked" };
   if ("refused" in prepared) return { status: "error", error: prepared.refused.message, code: prepared.refused.code };
   const { run } = prepared;
+  let allowance: Awaited<ReturnType<typeof reserveCamelCodeRuntimeTurn>> = null;
+  if (run.camelCodeHosted) {
+    try {
+      allowance = await reserveCamelCodeRuntimeTurn(env, context, input.clientMessageId);
+    } catch (error) {
+      if (error instanceof CamelCodeDailyLimitError) {
+        return { status: "error", error: error.message, code: error.code, details: error.details };
+      }
+      throw error;
+    }
+  }
   const name = resolveMessageAuthorDisplayName(sender.userName, sender.userEmail);
   // Running from when the message was taken, and before the prompt, so the
   // run's own events can end the mark but a quick run never finds it after.
   const marked = markThreadRunning(env, context, startedAt);
   let agentId: string;
   let request: { id?: unknown; state?: unknown; steeredInto?: unknown };
+  let promptStarted = false;
   try {
     const row = input.row.runtimeVersion === "v2"
       ? input.row
@@ -653,7 +668,9 @@ async function sendRuntimeTurn(
     const [id, attached, promptText] = await Promise.all([configured, files, modelText(env, context, text), marked]);
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
-    const startV2Run = async (runFiles: typeof attached) => await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
+    const startV2Run = async (runFiles: typeof attached) => {
+      promptStarted = true;
+      return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
       method: "POST",
       body: {
         prompt: promptText,
@@ -665,7 +682,8 @@ async function sendRuntimeTurn(
         ...(runFiles.length > 0 ? { files: runFiles } : {}),
         ...(run.spendLimitUsd === null ? {} : { spendLimitUsd: run.spendLimitUsd }),
       },
-    });
+      });
+    };
     request = v2
       ? await timed(timings, "prompt", async () => {
         try {
@@ -696,7 +714,9 @@ async function sendRuntimeTurn(
         id: result.idempotencyKey ?? result.id,
         state: ["completed", "failed", "cancelled"].includes(result.status) ? "completed" : result.status,
       }))
-      : await timed(timings, "prompt", () => runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
+      : await timed(timings, "prompt", () => {
+        promptStarted = true;
+        return runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
       text: promptText,
       ...(attached.length > 0 ? { files: attached } : {}),
       from: { id: sender.userId, ...(name ? { name: name.slice(0, 200) } : {}) },
@@ -711,14 +731,22 @@ async function sendRuntimeTurn(
       whileRunning: "steer",
       // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
       metadata: runtimeMessageMetadata(context, input.source ?? "web"),
-    })) as { id?: unknown; state?: unknown; steeredInto?: unknown };
+        });
+      }) as { id?: unknown; state?: unknown; steeredInto?: unknown };
   } catch (error) {
+    // A failure before sending, or a definite runtime refusal, consumed no
+    // user turn. A lost response/5xx may already have accepted it: retain its
+    // receipt so a retry under the same id remains free and can settle it.
+    if (!promptStarted || (error instanceof RuntimeApiError && error.status >= 400 && error.status < 500)) {
+      await settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, false);
+    }
     if (await marked) await unmarkThreadRunning(env, context, startedAt);
     if (error instanceof RuntimeApiError && error.status === 429) {
       return { status: "busy", error: "The agent has too many messages queued; try again when it finishes." };
     }
     throw error;
   }
+  await settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true);
   // A retry of a request that already finished starts no run, whose events
   // would end the mark. A steer the running turn already read completes at
   // once while that turn goes on: its events end the mark.

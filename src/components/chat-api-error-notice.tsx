@@ -26,19 +26,27 @@ export function ChatApiErrorNotice({
 }) {
   if (
     presentation.kind === "billing_action" ||
-    presentation.kind === "provider_auth_action"
+    presentation.kind === "provider_auth_action" ||
+    presentation.kind === "camel_code_daily_limit"
   ) {
     const ActionIcon =
-      presentation.kind === "billing_action" ? CreditCard : KeyRound;
+      presentation.kind === "provider_auth_action" ? KeyRound : CreditCard;
     return (
       <Alert className={cn("px-3 py-2 text-sm", className)}>
         <ActionIcon className="h-4 w-4 text-muted-foreground" />
         <AlertTitle className="text-sm">{presentation.title}</AlertTitle>
         <AlertDescription className="space-y-2 text-sm text-muted-foreground">
           <p>{presentation.message}</p>
-          <Button asChild size="sm" className="h-7">
-            <a href={presentation.actionHref}>{presentation.actionLabel}</a>
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button asChild size="sm" className="h-7">
+              <a href={presentation.actionHref}>{presentation.actionLabel}</a>
+            </Button>
+            {presentation.kind === "camel_code_daily_limit" ? (
+              <Button asChild size="sm" variant="outline" className="h-7">
+                <a href={presentation.secondaryActionHref}>{presentation.secondaryActionLabel}</a>
+              </Button>
+            ) : null}
+          </div>
         </AlertDescription>
         {onDismiss ? (
           <AlertAction>

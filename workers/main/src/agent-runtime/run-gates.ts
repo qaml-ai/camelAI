@@ -211,6 +211,8 @@ export interface PreparedRuntimeRun extends RuntimeRunConfig {
   threadModel: LlmModel;
   thinkingLevel: RuntimeAgentModel["thinkingLevel"];
   fallback: ThreadModelFallback | null;
+  /** The effective route, including credit fallback, uses hosted camelCode. */
+  camelCodeHosted: boolean;
 }
 
 /** Milliseconds per step of one send, for its timing event (runtime-thread-telemetry). */
@@ -301,6 +303,7 @@ export async function prepareThreadRuntimeRun(
     spendLimitUsd: budgets.length > 0 ? Math.max(0, Math.min(...budgets)) : null,
     threadModel,
     fallback,
+    camelCodeHosted: config.billingSource === "hosted" && isCreditFreeHostedModel(threadModel),
   };
 }
 

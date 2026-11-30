@@ -81,6 +81,7 @@ interface WelcomeScreenProps {
   recentModelScope?: RecentModelScope | null;
   noModelsMessage?: string | null;
   noModelsNotice?: ReactNode;
+  composerNotice?: ReactNode;
 }
 
 const EMPTY_INTEGRATIONS: Integration[] = [];
@@ -218,6 +219,7 @@ export function WelcomeScreen({
   recentModelScope,
   noModelsMessage,
   noModelsNotice,
+  composerNotice,
 }: WelcomeScreenProps) {
   const navigate = useNavigate();
   const [referenceTime] = useState(() => renderedAt ?? Date.now());
@@ -335,6 +337,7 @@ export function WelcomeScreen({
           />
         )}
       </AnimatedPlaceholder>
+      {composerNotice}
     </div>
   );
 

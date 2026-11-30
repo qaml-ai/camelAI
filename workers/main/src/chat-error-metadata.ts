@@ -60,6 +60,7 @@ export function normalizeChatErrorKind(value: unknown, message?: string, status?
   if (explicit) return explicit.replace(/[^a-z0-9_-]+/g, "_").slice(0, 64);
 
   const text = message?.toLowerCase() ?? "";
+  if (text.includes("camelcode messages") && text.includes("midnight utc")) return "camel_code_daily_limit";
   if (status === 401 || status === 403 || /\bauth(orization|entication)?\b/.test(text)) return "auth";
   if (status === 402 || /\bbilling\b|\bcredit\b|\bpayment\b/.test(text)) return "billing";
   if (status === 429 || /\brate limit\b|\bquota\b|\btoo many requests\b/.test(text)) return "rate_limit";

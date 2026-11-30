@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppQuotaDO } from '../../dispatcher/src/dynamic/app-quota-do';
 import {
   APP_USAGE_ALERT_USD_PER_DAY,
+  APP_QUOTA_ENFORCEMENT,
+  checkAppRunawayQuota,
   checkAppQuota,
   currentUtcDayBucket,
   estimateAppUsageCostUsd,
@@ -48,7 +50,7 @@ function makeAppQuotaNamespace(opts: { failing?: () => boolean; mode?: string } 
       },
     }),
   };
-  return { ns, report, puts, env };
+  return { ns, report, puts, env, evict: (name: string) => instances.delete(name) };
 }
 
 function makeShard(ns: unknown, tasks: Promise<unknown>[] = [], ae?: { writeDataPoint: (p: unknown) => void }, modeEnv: AppTierQuotaEnv = {}) {
@@ -74,7 +76,7 @@ describe('per-app daily quota', () => {
     const { ns } = makeAppQuotaNamespace();
     const ae = vi.fn();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const cap = RUNAWAY_DAILY_ROWS_WRITTEN;
+    const cap = QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay;
     const perShard = Math.floor(cap / 10) + 1;
     const shards = Array.from({ length: 10 }, () => makeShard(ns, [], { writeDataPoint: ae }));
     for (const [i, s] of shards.entries()) {
@@ -84,6 +86,7 @@ describe('per-app daily quota', () => {
     vi.advanceTimersByTime(61_000);
     for (const [i, s] of shards.entries()) {
       await expect(s.check(i, 'free')).resolves.toBeNull();
+      await s.drain();
     }
     const trips = observed(ae);
     expect(trips.length).toBe(1);
@@ -98,9 +101,9 @@ describe('per-app daily quota', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const ae = vi.fn();
     const s = makeShard(ns, [], { writeDataPoint: ae });
-    s.note(1, 'free', 0, RUNAWAY_DAILY_ROWS_WRITTEN + 1);
+    s.note(1, 'free', 0, QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay + 1);
     await s.drain();
-    for (let i = 0; i < 5; i++) { vi.advanceTimersByTime(31_000); await s.check(1, 'free'); }
+    for (let i = 0; i < 5; i++) { vi.advanceTimersByTime(31_000); await s.check(1, 'free'); await s.drain(); }
     expect(observed(ae)).toHaveLength(1);
     expect(warn.mock.calls.some(([message]) => String(message).includes('over daily cap'))).toBe(false);
   });
@@ -140,6 +143,7 @@ describe('per-app daily quota', () => {
     }
     vi.advanceTimersByTime(31_000);
     await expect(shards[0].check(0, tier)).resolves.toMatchObject({ over: true, reason: 'app_daily_rows_written', limit: limits.maxRowsWrittenPerDay });
+    await shards[0].drain();
     expect(observed(ae).at(-1)?.blobs[5]).toBe('enforced');
 
     // A warm counter and supervisor must re-evaluate mode without waiting for either cache TTL.
@@ -242,13 +246,15 @@ describe('per-app daily quota', () => {
     const { ns } = makeAppQuotaNamespace();
     const ae = vi.fn();
     const s = makeShard(ns, [], { writeDataPoint: ae });
-    s.note(1, 'free', 0, RUNAWAY_DAILY_ROWS_WRITTEN);
+    s.note(1, 'free', 0, QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay);
     await s.drain();
     vi.advanceTimersByTime(61_000);
     await s.check(1, 'free');
+    await s.drain();
     expect(observed(ae)).toHaveLength(1);
     vi.setSystemTime(new Date(Math.ceil(Date.now() / UTC_DAY_MS) * UTC_DAY_MS + 1_000));
     await s.check(1, 'free');
+    await s.drain();
     expect(observed(ae)).toHaveLength(1);
   });
 
@@ -314,6 +320,73 @@ describe('per-app daily quota', () => {
     const s = makeShard(ns);
     await s.check(1, 'free');
     expect(warn).toHaveBeenCalledWith('[app-quota] counter unreachable, failing open', expect.objectContaining({ failOpenCount: 1 }));
+  });
+
+  describe('existing runaway safety caps', () => {
+    it('retains the origin/main master switch', () => {
+      expect(APP_QUOTA_ENFORCEMENT).toBe(true);
+    });
+
+    it.each(['free', 'starter', 'pro'] as const)('reports exact runaway thresholds separately from %s tier limits in every mode', (tier) => {
+      for (const mode of [undefined, 'observe', 'enforce']) {
+        for (const selected of ['', 'daily_rows_read', 'daily_rows_written']) {
+          const env = { APP_TIER_QUOTA_MODE: mode, APP_TIER_QUOTA_ENFORCE_LIMITS: selected };
+          const base = { tier, day: currentUtcDayBucket(), rowsRead: 0, rowsWritten: 0 };
+          expect(checkAppRunawayQuota({ ...base, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN - 1 }, env)).toBeUndefined();
+          expect(checkAppRunawayQuota({ ...base, rowsRead: RUNAWAY_DAILY_ROWS_READ - 1 }, env)).toBeUndefined();
+          expect(checkAppQuota({ ...base, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN }, env).runaway).toEqual({ reason: 'app_daily_rows_written', limit: RUNAWAY_DAILY_ROWS_WRITTEN, observed: RUNAWAY_DAILY_ROWS_WRITTEN });
+          expect(checkAppQuota({ ...base, rowsRead: RUNAWAY_DAILY_ROWS_READ }, env).runaway).toEqual({ reason: 'app_daily_rows_read', limit: RUNAWAY_DAILY_ROWS_READ, observed: RUNAWAY_DAILY_ROWS_READ });
+        }
+      }
+    });
+
+    it.each(['observe', 'enforce'])('blocks the existing app write and read runaway caps in %s mode with no selected tier limits', async (mode) => {
+      for (const metric of ['write', 'read'] as const) {
+        const { ns, env } = makeAppQuotaNamespace({ mode });
+        env.APP_TIER_QUOTA_ENFORCE_LIMITS = '';
+        const shard = makeShard(ns, [], undefined, env);
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        shard.note(1, 'free', metric === 'read' ? RUNAWAY_DAILY_ROWS_READ : 0, metric === 'write' ? RUNAWAY_DAILY_ROWS_WRITTEN : 0);
+        await shard.drain();
+        await expect(shard.check(1, 'free')).resolves.toMatchObject({
+          over: true,
+          reason: metric === 'write' ? 'app_daily_rows_written' : 'app_daily_rows_read',
+          limit: metric === 'write' ? RUNAWAY_DAILY_ROWS_WRITTEN : RUNAWAY_DAILY_ROWS_READ,
+        });
+        env.APP_TIER_QUOTA_MODE = mode === 'observe' ? 'enforce' : 'observe';
+        await expect(shard.check(1, 'free')).resolves.toMatchObject({ over: true, runaway: expect.any(Object) });
+      }
+    });
+
+    it.each(['enterprise', 'exempt'] as const)('retains the original %s runaway exemption', (tier) => {
+      const input = { tier, day: 1, rowsRead: RUNAWAY_DAILY_ROWS_READ * 100, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN * 100 };
+      expect(checkAppRunawayQuota(input, { APP_TIER_QUOTA_MODE: 'observe' })).toBeUndefined();
+      expect(checkAppRunawayQuota(input, { APP_TIER_QUOTA_MODE: 'enforce' })).toBeUndefined();
+    });
+
+    it('keeps protected apps exempt even when their stored tier is Free', async () => {
+      const env = { APP_TIER_QUOTA_MODE: 'enforce', APP_TIER_QUOTA_ENFORCE_LIMITS: 'daily_rows_written', APP_QUOTA_PROTECTED_ORG_SLUGS: 'seclock' };
+      const input = { tier: 'free' as const, day: 1, rowsRead: RUNAWAY_DAILY_ROWS_READ * 100, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN * 100, dispatchScriptName: 'inventory--seclock' };
+      expect(checkAppQuota(input, env)).toMatchObject({ over: false });
+      expect(checkAppQuota(input, env).runaway).toBeUndefined();
+      const { ns, env: sharedEnv } = makeAppQuotaNamespace({ mode: 'observe' });
+      sharedEnv.APP_QUOTA_PROTECTED_ORG_SLUGS = 'acme';
+      const shard = makeShard(ns, [], undefined, sharedEnv);
+      shard.note(1, 'free', input.rowsRead, input.rowsWritten);
+      await shard.drain();
+      await expect(shard.check(1, 'free')).resolves.toBeNull();
+    });
+
+    it('persists a newly crossed runaway cap even after the lower tier observation was already persisted', async () => {
+      const { ns, puts, evict } = makeAppQuotaNamespace({ mode: 'observe' });
+      const input = { tier: 'free' as const, rowsRead: 0 };
+      await ns.get(appId).report({ ...input, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN - 1 });
+      expect(puts).toHaveBeenCalledTimes(1);
+      expect((await ns.get(appId).report({ ...input, rowsWritten: 1 })).runaway).toMatchObject({ limit: RUNAWAY_DAILY_ROWS_WRITTEN });
+      expect(puts).toHaveBeenCalledTimes(2);
+      evict(appId);
+      expect((await ns.get(appId).report({ ...input, rowsWritten: 0 })).runaway).toMatchObject({ observed: RUNAWAY_DAILY_ROWS_WRITTEN });
+    });
   });
 
   it('the counter DO persists at most once per interval', async () => {

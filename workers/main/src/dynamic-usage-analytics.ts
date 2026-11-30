@@ -18,6 +18,7 @@ export interface DynamicAppUsageSummary {
   rowsWritten: number;
   totalDurationMs: number;
   maxDbSizeBytes: number;
+  /** Actual enforced quota trips; advisory would_block records are excluded. */
   quotaTrips: number;
   lazyMigrationHits: number;
 }
@@ -55,12 +56,14 @@ function safeWindowHours(windowHours: number): number {
  * - `blob2`: className
  * - `blob3`: eventKind ('http'|'asset'|'do_fetch'|'do_rpc'|'do_alarm'|'do_ws'|'quota_trip'|'quota_abort'|'alarm_deferred'|'outbound_blocked'|'lazy_migration_hit')
  * - `blob4`: quotaTier
+ * - `blob6`: quota mode ('enforced'|'would_block') on quota_trip records
  * - `double1`: rowsRead
  * - `double2`: rowsWritten
  * - `double3`: durationMs
  * - `double4`: dbSizeBytes
  * - `double5`: subrequests
- * - `double6`: quotaTripped (0|1)
+ * - `double6`: quotaTripped (0|1), zero on quota_trip diagnostics
+ * - `double7`, `double8`: observed value and limit on quota_trip diagnostics (never usage)
  */
 export function buildDynamicAppUsageSql(input: {
   dataset: string;
@@ -88,11 +91,13 @@ export function buildDynamicAppUsageSql(input: {
     "  sum(if(blob3 = 'http', _sample_interval, 0)) AS httpRequests,",
     "  sum(if(blob3 = 'asset', _sample_interval, 0)) AS assetRequests,",
     "  sum(if(blob3 IN ('do_fetch', 'do_rpc', 'do_alarm', 'do_ws'), _sample_interval, 0)) AS doEvents,",
-    '  sum(double1 * _sample_interval) AS rowsRead,',
-    '  sum(double2 * _sample_interval) AS rowsWritten,',
-    '  sum(double3 * _sample_interval) AS totalDurationMs,',
-    '  max(double4) AS maxDbSizeBytes,',
-    '  sum(double6 * _sample_interval) AS quotaTrips,',
+    // Trip records describe a limit crossing, not additional work. Older
+    // records can carry cumulative counters already included in DO usage.
+    "  sum(if(blob3 != 'quota_trip', double1 * _sample_interval, 0)) AS rowsRead,",
+    "  sum(if(blob3 != 'quota_trip', double2 * _sample_interval, 0)) AS rowsWritten,",
+    "  sum(if(blob3 != 'quota_trip', double3 * _sample_interval, 0)) AS totalDurationMs,",
+    "  max(if(blob3 != 'quota_trip', double4, 0)) AS maxDbSizeBytes,",
+    "  sum(if(blob3 = 'quota_trip' AND blob6 = 'enforced', _sample_interval, 0)) AS quotaTrips,",
     "  sum(if(blob3 = 'lazy_migration_hit', _sample_interval, 0)) AS lazyMigrationHits",
     `FROM ${dataset}`,
     `WHERE ${filters.join(' AND ')}`,

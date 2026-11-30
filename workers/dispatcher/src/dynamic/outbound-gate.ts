@@ -9,7 +9,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from './migration-protocol';
-import { emitAppUsageMetric, observedQuotaLimitsForTier, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
+import { currentUtcDayBucket, emitAppUsageMetric, observedQuotaLimitsForTier, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
 export interface OutboundGateEnv extends AppTierQuotaEnv {
   APP_USAGE_AE?: AnalyticsEngineDataset;
@@ -172,7 +172,7 @@ function discardBody(response: Response): void {
   } catch {}
 }
 
-const outboundGateRequestCounts = new WeakMap<OutboundGate, number>();
+const outboundGateRequestCounts = new WeakMap<OutboundGate, { count: number; observedDay?: number }>();
 
 function outboundBlockedResponse(
   env: OutboundGateEnv,
@@ -213,20 +213,33 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
     const app = this.ctx.props?.dispatchScriptName;
     const candidates = observedQuotaLimitsForTier(quotaTier, this.env, app);
     const maxSubrequests = candidates ? (this.ctx.props?.maxSubrequests ?? candidates.maxSubrequestsPerRequest) : 0;
+    let state = outboundGateRequestCounts.get(this);
+    if (!state) {
+      state = { count: 0 };
+      outboundGateRequestCounts.set(this, state);
+    }
+    const budgetState = state;
     const budgetExceeded = async (count: number): Promise<boolean> => {
       if (maxSubrequests <= 0 || count < maxSubrequests) return false;
-      await reportTierQuotaTrip(this.env, {
-        dispatchScriptName: app ?? 'unknown',
-        orgId: this.ctx.props?.orgId ?? '',
-        quotaTier,
-        reason: 'subrequests',
-        limit: maxSubrequests,
-        observed: count,
-      });
-      return (quotaLimitsForTier(quotaTier, this.env, app)?.maxSubrequestsPerRequest ?? 0) > 0;
+      const enforced = (quotaLimitsForTier(quotaTier, this.env, app)?.maxSubrequestsPerRequest ?? 0) > 0;
+      const day = currentUtcDayBucket();
+      if (enforced || budgetState.observedDay !== day) {
+        if (!enforced) budgetState.observedDay = day;
+        const reporting = reportTierQuotaTrip(this.env, {
+          dispatchScriptName: app ?? 'unknown',
+          orgId: this.ctx.props?.orgId ?? '',
+          quotaTier,
+          reason: 'subrequests',
+          limit: maxSubrequests,
+          observed: count,
+        });
+        if (enforced) await reporting;
+        else this.ctx.waitUntil(reporting);
+      }
+      return enforced;
     };
 
-    let requestCount = outboundGateRequestCounts.get(this) ?? 0;
+    let requestCount = budgetState.count;
     if (await budgetExceeded(requestCount)) {
       return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, 'budget');
     }
@@ -239,7 +252,7 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
     }
 
     requestCount += 1;
-    outboundGateRequestCounts.set(this, requestCount);
+    budgetState.count = requestCount;
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-do-bridge');
     headers.delete(MIGRATION_SIG_HEADER);
@@ -303,7 +316,7 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
       }
       discardBody(response);
       requestCount += 1;
-      outboundGateRequestCounts.set(this, requestCount);
+      budgetState.count = requestCount;
       url = nextCheck.url;
     }
   }

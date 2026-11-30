@@ -21,16 +21,20 @@ afterEach(() => {
 
 function gateFixture(tier: string | undefined, mode: string, selected = allLimits, app = 'quota-test') {
   const writeDataPoint = vi.fn();
+  const backgroundTasks: Promise<unknown>[] = [];
+  const waitUntil = vi.fn((task: Promise<unknown>) => { backgroundTasks.push(task); });
   const env: AppTierQuotaEnv = { APP_TIER_QUOTA_MODE: mode, APP_TIER_QUOTA_ENFORCE_LIMITS: selected, APP_USAGE_AE: { writeDataPoint } };
   const gate: OutboundGate = Object.create(OutboundGate.prototype, {
-    ctx: { value: { props: { dispatchScriptName: app, orgId: 'org-test', quotaTier: tier } } },
+    ctx: { value: { props: { dispatchScriptName: app, orgId: 'org-test', quotaTier: tier }, waitUntil } },
     env: { value: env },
   });
-  return { gate, env, writeDataPoint };
+  return { gate, env, writeDataPoint, waitUntil, backgroundTasks };
 }
 
 function routerFixture(tier: string | undefined, mode: string, selected = allLimits, app = 'quota-test') {
   const writeDataPoint = vi.fn();
+  const backgroundTasks: Promise<unknown>[] = [];
+  const waitUntil = vi.fn((task: Promise<unknown>) => { backgroundTasks.push(task); });
   const fetch = vi.fn(async () => new Response(null, { status: 204 }));
   const rpcCall = vi.fn(async () => ({ ok: true, value: 42 }));
   const env = {
@@ -43,10 +47,10 @@ function routerFixture(tier: string | undefined, mode: string, selected = allLim
     TENANT_DO_SUPERVISOR: { idFromName: (key: string) => key, get: () => ({ fetch, rpcCall }) },
   };
   const router: TenantDoRouter = Object.create(TenantDoRouter.prototype, {
-    ctx: { value: { props: { dispatchScriptName: app, orgId: 'org-test', quotaTier: tier }, waitUntil: vi.fn() } },
+    ctx: { value: { props: { dispatchScriptName: app, orgId: 'org-test', quotaTier: tier }, waitUntil } },
     env: { value: env },
   });
-  return { router, env, writeDataPoint, fetch, rpcCall };
+  return { router, env, writeDataPoint, fetch, rpcCall, waitUntil, backgroundTasks };
 }
 
 function quotaTrips(writeDataPoint: ReturnType<typeof vi.fn>) {
@@ -177,6 +181,65 @@ describe('request tier quotas', () => {
     expect(outboundReports).not.toHaveBeenCalled();
     expect(hopReports).not.toHaveBeenCalled();
   });
+
+  it('does not await outbound observations and reports only once per live gate per UTC day', async () => {
+    let now = Date.UTC(2026, 10, 30, 23, 59, 59);
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    const { gate, env, waitUntil, backgroundTasks } = gateFixture('free', 'observe');
+    const reports = captureQuotaReports(env);
+    let finishReport!: () => void;
+    const pending = new Promise<void>(resolve => { finishReport = resolve; });
+    reports.mockImplementation(() => pending);
+    try {
+      for (let i = 0; i < QUOTA_LIMITS_BY_TIER.free.maxSubrequestsPerRequest + 5; i += 1) {
+        expect((await gate.fetch(new Request('https://public.example'))).status).toBe(204);
+      }
+      expect(reports).toHaveBeenCalledTimes(1);
+      expect(waitUntil).toHaveBeenCalledTimes(1);
+      now += 2_000;
+      expect((await gate.fetch(new Request('https://public.example'))).status).toBe(204);
+      expect(reports).toHaveBeenCalledTimes(2);
+      expect(waitUntil).toHaveBeenCalledTimes(2);
+      // Observation dedupe must not suppress a newly enabled blocking limit.
+      env.APP_TIER_QUOTA_MODE = 'enforce';
+      finishReport();
+      expect((await gate.fetch(new Request('https://public.example'))).status).toBe(429);
+      expect((await gate.fetch(new Request('https://public.example'))).status).toBe(429);
+      expect(reports).toHaveBeenCalledTimes(4);
+    } finally {
+      finishReport();
+      await Promise.all(backgroundTasks);
+    }
+  });
+
+  it('does not await DO-hop observations and reports only once per live router per UTC day', async () => {
+    let now = Date.UTC(2026, 10, 30, 23, 59, 59);
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const { router, env, waitUntil, backgroundTasks } = routerFixture('free', 'observe');
+    const reports = captureQuotaReports(env);
+    let finishReport!: () => void;
+    const pending = new Promise<void>(resolve => { finishReport = resolve; });
+    reports.mockImplementation(() => pending);
+    try {
+      for (let i = 0; i < QUOTA_LIMITS_BY_TIER.free.maxDoHopsPerRequest + 5; i += 1) {
+        await expect(router.rpcObject('quota-test', 'Store', 'name:one', 'read', [])).resolves.toBe(42);
+      }
+      expect(reports).toHaveBeenCalledTimes(1);
+      expect(waitUntil).toHaveBeenCalledWith(expect.any(Promise));
+      now += 2_000;
+      await expect(router.rpcObject('quota-test', 'Store', 'name:one', 'read', [])).resolves.toBe(42);
+      expect(reports).toHaveBeenCalledTimes(2);
+      env.APP_TIER_QUOTA_MODE = 'enforce';
+      finishReport();
+      await expect(router.rpcObject('quota-test', 'Store', 'name:one', 'read', [])).rejects.toThrow(quotaExceededMessage('free', 'do_hops'));
+      await expect(router.rpcObject('quota-test', 'Store', 'name:one', 'read', [])).rejects.toThrow(quotaExceededMessage('free', 'do_hops'));
+      expect(reports).toHaveBeenCalledTimes(4);
+    } finally {
+      finishReport();
+      await Promise.all(backgroundTasks);
+    }
+  });
 });
 
 function wrapperFixture(tier: string | undefined, mode: string, usage: { read?: number; written?: number; size?: number; dailyRead?: number; dailyWritten?: number; day?: number }, constructorWrites = false, selected = allLimits, options: { omitEnforced?: boolean; protectedSlugs?: string } = {}) {
@@ -210,7 +273,7 @@ function wrapperFixture(tier: string | undefined, mode: string, usage: { read?: 
   };
   class Sql {
     get databaseSize() { return usage.size ?? 0; }
-    exec() {
+    exec(_query?: string) {
       return {
         rowsRead: usage.read ?? 0, rowsWritten: usage.written ?? 0, columnNames: [],
         next: () => ({ done: true }), one: () => ({}), raw: () => [][Symbol.iterator](), [Symbol.iterator]: () => [][Symbol.iterator](),
@@ -232,8 +295,8 @@ function wrapperFixture(tier: string | undefined, mode: string, usage: { read?: 
   });
   if (!constructorWrites) {
     wrapper.__userInstancePromise = Promise.resolve({
-      fetch: async () => { sql.exec(); return new Response('ok'); },
-      write: async () => { sql.exec(); return 'ok'; },
+      fetch: async () => { sql.exec('SELECT 1'); return new Response('ok'); },
+      write: async () => { sql.exec('SELECT 1'); return 'ok'; },
     });
   }
   return { wrapper, reportQuotaTrip, waitUntil, constructorCall };
@@ -352,5 +415,35 @@ describe('generated wrapper tier quota delivery', () => {
     const { wrapper, reportQuotaTrip } = wrapperFixture('free', 'enforce', { written: 1e12, read: 1e12, size: 1e12 }, false, allLimits, { protectedSlugs: 'gdkwju' });
     expect((await wrapper.fetch(new Request('https://app.example'))).status).toBe(200);
     expect(reportQuotaTrip).not.toHaveBeenCalled();
+  });
+
+  it('reports each observed SQL limit only once per UTC day before the reporter RPC', async () => {
+    let now = Date.UTC(2026, 10, 30, 23, 59, 59);
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const { wrapper, reportQuotaTrip } = wrapperFixture('free', 'observe', {
+      size: QUOTA_LIMITS_BY_TIER.free.maxDbSizeBytes + 1,
+      read: QUOTA_LIMITS_BY_TIER.free.maxRowsReadPerDay + 1,
+      written: QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay + 1,
+    });
+    const reasons = ['db_size_bytes', 'event_rows_written', 'event_rows_read', 'daily_rows_written', 'daily_rows_read'];
+    for (let i = 0; i < 5; i += 1) {
+      expect((await wrapper.fetch(new Request('https://app.example'))).status).toBe(200);
+      wrapper.__chiridionFlushMetrics();
+    }
+    expect(reportQuotaTrip.mock.calls.map(call => call[0])).toEqual(reasons);
+    now += 2_000;
+    expect((await wrapper.fetch(new Request('https://app.example'))).status).toBe(200);
+    expect(reportQuotaTrip.mock.calls.map(call => call[0])).toEqual([...reasons, ...reasons]);
+  });
+
+  it('keeps reporting and rejecting each enforced SQL trip', async () => {
+    const { wrapper, reportQuotaTrip } = wrapperFixture('free', 'enforce', {
+      size: QUOTA_LIMITS_BY_TIER.free.maxDbSizeBytes + 1,
+    }, false, 'db_size_bytes');
+    for (let i = 0; i < 3; i += 1) {
+      expect((await wrapper.fetch(new Request('https://app.example'))).status).toBe(429);
+    }
+    expect(reportQuotaTrip).toHaveBeenCalledTimes(3);
+    expect(reportQuotaTrip.mock.calls.every(call => call[0] === 'db_size_bytes')).toBe(true);
   });
 });

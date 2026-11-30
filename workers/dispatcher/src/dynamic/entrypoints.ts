@@ -15,7 +15,7 @@ import {
   type AppRuntimeMode,
 } from '../../../main/src/dynamic-worker-registry';
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
-import { observedQuotaLimitsForTier, quotaExceededMessage, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
+import { currentUtcDayBucket, observedQuotaLimitsForTier, quotaExceededMessage, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic, type RouterDiagnosticContext } from './router-diagnostics';
 import { assertValidClassIdentifier } from './wrapper-generator';
@@ -147,26 +147,38 @@ function cancelRequestBody(request: Request): void {
   } catch {}
 }
 
-const tenantDoRouterHopCounts = new WeakMap<TenantDoRouter, number>();
+const tenantDoRouterHopCounts = new WeakMap<TenantDoRouter, { count: number; observedDay?: number }>();
 
-async function tenantDoHopBudgetExceeded(router: TenantDoRouter, env: EntrypointsEnv, props?: TenantDoRouterProps): Promise<boolean> {
+async function tenantDoHopBudgetExceeded(router: TenantDoRouter, env: EntrypointsEnv, ctx: Pick<ExecutionContext, 'waitUntil'>, props?: TenantDoRouterProps): Promise<boolean> {
   const tier = resolveQuotaTier(props?.quotaTier);
   const app = props?.dispatchScriptName;
   const limits = observedQuotaLimitsForTier(tier, env, app);
   const maxHops = limits?.maxDoHopsPerRequest ?? 0;
-  const hopCount = tenantDoRouterHopCounts.get(router) ?? 0;
-  if (maxHops > 0 && hopCount >= maxHops) {
-    await reportTierQuotaTrip(env, {
-      dispatchScriptName: props?.dispatchScriptName ?? 'unknown',
-      orgId: props?.orgId ?? '',
-      quotaTier: tier,
-      reason: 'do_hops',
-      limit: maxHops,
-      observed: hopCount,
-    });
-    if ((quotaLimitsForTier(tier, env, app)?.maxDoHopsPerRequest ?? 0) > 0) return true;
+  let state = tenantDoRouterHopCounts.get(router);
+  if (!state) {
+    state = { count: 0 };
+    tenantDoRouterHopCounts.set(router, state);
   }
-  tenantDoRouterHopCounts.set(router, hopCount + 1);
+  const hopCount = state.count;
+  if (maxHops > 0 && hopCount >= maxHops) {
+    const enforced = (quotaLimitsForTier(tier, env, app)?.maxDoHopsPerRequest ?? 0) > 0;
+    const day = currentUtcDayBucket();
+    if (enforced || state.observedDay !== day) {
+      if (!enforced) state.observedDay = day;
+      const reporting = reportTierQuotaTrip(env, {
+        dispatchScriptName: props?.dispatchScriptName ?? 'unknown',
+        orgId: props?.orgId ?? '',
+        quotaTier: tier,
+        reason: 'do_hops',
+        limit: maxHops,
+        observed: hopCount,
+      });
+      if (enforced) await reporting;
+      else ctx.waitUntil(reporting);
+    }
+    if (enforced) return true;
+  }
+  state.count += 1;
   return false;
 }
 
@@ -244,7 +256,7 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
   ): Promise<Response> {
     let uploadAbort: AbortController | undefined;
     try {
-      if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx.props)) {
+      if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx, this.ctx.props)) {
         cancelRequestBody(request);
         return quotaExceededResponse(resolveQuotaTier(this.ctx.props?.quotaTier), 'do_hops');
       }
@@ -304,7 +316,7 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
   ): Promise<unknown> {
     const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject', diagnosticContext);
     diagnostic?.phase('enter', { methodHash: diagnosticId(method), runtimeMode: this.ctx.props?.runtimeMode });
-    if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx.props)) {
+    if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx, this.ctx.props)) {
       throw new Error(quotaExceededMessage(resolveQuotaTier(this.ctx.props?.quotaTier), 'do_hops'));
     }
     const expectedApp = this.ctx.props?.dispatchScriptName?.trim();

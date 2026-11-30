@@ -2582,6 +2582,7 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
   describe('runaway per-app cap', () => {
     const overVerdict = () => ({
       over: true, reason: 'app_daily_rows_written', limit: 25_000_000, observed: 25_000_001, day: currentUtcDayBucket(epoch),
+      runaway: { reason: 'app_daily_rows_written', limit: 25_000_000, observed: 25_000_001 },
     });
     const quotaNs = (verdict: () => unknown) => ({
       idFromName: (name: string) => name,
@@ -2610,8 +2611,8 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
       expect(setAlarm).toHaveBeenCalledTimes(1);
     });
 
-    it('answers fetch with the quota-exceeded 429 and throws on RPC while over the cap', async () => {
-      const { supervisor, setAppAccessInfo, facet } = setup(undefined, { appQuota: quotaNs(overVerdict), quotaMode: 'enforce' });
+    it.each(['enforce', 'observe'])('answers fetch with 429 and throws on RPC above the runaway cap in %s mode', async (quotaMode) => {
+      const { supervisor, setAppAccessInfo, facet } = setup(undefined, { appQuota: quotaNs(overVerdict), quotaMode, quotaEnforceLimits: '' });
       setAppAccessInfo(dynamicAccess);
       vi.spyOn(Date, 'now').mockReturnValue(epoch);
       const res = await supervisor.fetch(doRequest());
@@ -2625,8 +2626,8 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
       ).rejects.toThrow(quotaExceededMessage('free', 'app_daily_rows_written'));
     });
 
-    it('never blocks while the master switch is off', async () => {
-      const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(overVerdict) });
+    it('does not treat a tier-only observation as a runaway block', async () => {
+      const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(() => ({ ...overVerdict(), runaway: undefined })) });
       setAppAccessInfo(dynamicAccess);
       vi.spyOn(Date, 'now').mockReturnValue(epoch);
       expect((await supervisor.fetch(doRequest())).status).toBe(200);
@@ -2805,6 +2806,77 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
     for (let i = 1; i <= 5; i++) await supervisor.reportQuotaTrip('event_rows_written', 10_000, 10_001, i);
     expect(abortFacet).not.toHaveBeenCalled();
     expect((await supervisor.fetch(doRequest())).status).toBe(200);
+  });
+
+  it.each(['shard', 'app'] as const)('does not await %s observations and reports once per reason per day', async (scope) => {
+    const pending = Promise.withResolvers<void>();
+    const recordQuotaTrip = vi.fn((_input: { scope?: string }) => pending.promise);
+    const report = vi.fn(async () => ({
+      over: scope === 'app', day: currentUtcDayBucket(),
+      trips: scope === 'app' ? [{ reason: 'app_daily_rows_written', limit: 100_000, observed: 100_001 }] : [],
+    }));
+    const appQuota = { idFromName: (name: string) => name, get: () => ({ report, recordQuotaTrip }) };
+    const { supervisor, values, facet, setAppAccessInfo, settled } = setup(undefined, { appQuota, quotaMode: 'observe' });
+    setAppAccessInfo(dynamicAccess);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    if (scope === 'shard') values.set(META_QUOTA_KEY, quotaState({ rowsWritten: 100_000 }));
+    let response: Response | undefined;
+    const fetch = supervisor.fetch(doRequest()).then(value => { response = value; });
+    try {
+      await vi.waitFor(() => expect(response?.status).toBe(200));
+      await fetch;
+      await supervisor.fetch(doRequest());
+      await expect(supervisor.rpcCall(identity, 'read', [])).resolves.toBe('rpc');
+      expect(recordQuotaTrip).toHaveBeenCalledTimes(1);
+      expect(recordQuotaTrip.mock.calls[0][0].scope ?? 'shard').toBe(scope);
+      expect(facet.fetch).toHaveBeenCalledTimes(2);
+
+      clock.mockReturnValue(epoch + 86_400_000);
+      if (scope === 'shard') {
+        // Model the new day's usage after the supervisor rolls over its cache.
+        await supervisor.fetch(doRequest());
+        const state = await (supervisor as unknown as { loadQuotaState(): Promise<PersistedShardQuotaState> }).loadQuotaState();
+        state.rowsWritten = 100_000;
+      }
+      await supervisor.fetch(doRequest());
+      expect(recordQuotaTrip).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve();
+      await fetch;
+      await settled();
+    }
+  });
+
+  it('keeps wrapper observation reporting off the RPC path and deduplicates before metadata reads', async () => {
+    const { supervisor, env, setAppAccessInfo, settled } = setup(undefined, { quotaMode: 'observe' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    await supervisor.fetch(doRequest());
+    const pending = Promise.withResolvers<string>();
+    const read = vi.fn(() => pending.promise);
+    env.APP_KV = { get: read } as unknown as KVNamespace;
+    try {
+      await supervisor.reportQuotaTrip('db_size_bytes', 100, 101, 1);
+      await supervisor.reportQuotaTrip('db_size_bytes', 100, 101, 2);
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      pending.resolve(JSON.stringify(dynamicAccess));
+      await settled();
+    }
+  });
+
+  it('does not read alarm quota KV in observe mode, even when the tier is limited', async () => {
+    const { supervisor, env, setAlarm, values, setAppAccessInfo, settled } = setup(undefined, { quotaMode: 'observe' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ alarmsFired: QUOTA_LIMITS_BY_TIER.free.alarmDailyBudget }));
+    await supervisor.fetch(doRequest());
+    const read = vi.fn(async () => { throw new Error('Observe must not read quota metadata'); });
+    env.APP_KV = { get: read } as unknown as KVNamespace;
+    await supervisor.setFacetAlarm(epoch + 1, undefined, 'free');
+    expect(read).not.toHaveBeenCalled();
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1, undefined);
+    await settled();
   });
 
   it.each(['throw', 'bad-json'])('fails open on an alarm quota registry %s without clamping the requested time', async (failure) => {

@@ -742,6 +742,8 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__limits = limits;
     this.__enforcedLimits = snapshotQuotaLimits(env?.__CHIRIDION_ENFORCED_QUOTA_LIMITS);
     this.__quotaDay = _MathFloor(_DateNow() / 86400000);
+    this.__observedQuotaDay = this.__quotaDay;
+    this.__observedQuotaReasons = _ObjectCreate(null);
     const snapshotIsCurrent = _Number(env?.__CHIRIDION_DAILY_QUOTA_DAY) === this.__quotaDay;
     this.__dailyRowsRead = snapshotIsCurrent ? (_Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0) : 0;
     this.__dailyRowsWritten = snapshotIsCurrent ? (_Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0) : 0;
@@ -793,6 +795,21 @@ class ChiridionMeteredDurableObject extends DurableObject {
   }
 
   __trip(reason, limit, observed) {
+    const key = reason === "daily_rows_written" ? "maxRowsWrittenPerDay"
+      : reason === "daily_rows_read" ? "maxRowsReadPerDay"
+      : reason === "event_rows_written" ? "maxRowsWrittenPerEvent"
+      : reason === "event_rows_read" ? "maxRowsReadPerEvent"
+      : reason === "db_size_bytes" ? "maxDbSizeBytes" : "";
+    const enforced = key && this.__enforcedLimits && this.__enforcedLimits[key] > 0;
+    const day = _MathFloor(_DateNow() / 86400000);
+    if (day !== this.__observedQuotaDay) {
+      this.__observedQuotaDay = day;
+      this.__observedQuotaReasons = _ObjectCreate(null);
+    }
+    // Avoid a reporter RPC for every SQL operation after an observed limit. The
+    // app counter owns cross-facet deduplication; this bounds the facet's traffic.
+    if (!enforced && this.__observedQuotaReasons[reason]) return;
+    if (!enforced) this.__observedQuotaReasons[reason] = true;
     this.__quotaTrips += 1;
     this.__lastTripReason = reason;
     const reporter = this.__rawEnv.__CHIRIDION_QUOTA_REPORTER;
@@ -805,12 +822,7 @@ class ChiridionMeteredDurableObject extends DurableObject {
         }
       } catch {}
     }
-    const key = reason === "daily_rows_written" ? "maxRowsWrittenPerDay"
-      : reason === "daily_rows_read" ? "maxRowsReadPerDay"
-      : reason === "event_rows_written" ? "maxRowsWrittenPerEvent"
-      : reason === "event_rows_read" ? "maxRowsReadPerEvent"
-      : reason === "db_size_bytes" ? "maxDbSizeBytes" : "";
-    if (key && this.__enforcedLimits && this.__enforcedLimits[key] > 0) {
+    if (enforced) {
       throw new QuotaExceededError(this.__rawEnv.__CHIRIDION_QUOTA_TIER || "exempt", reason, limit, observed);
     }
   }

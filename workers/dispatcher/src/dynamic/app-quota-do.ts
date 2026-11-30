@@ -26,6 +26,7 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
   private state?: AppQuotaState;
   private lastPersistAt = 0;
   private wasOver = false;
+  private wasRunaway = false;
 
   async report(input: { tier: AppQuotaTier; rowsRead: number; rowsWritten: number; now?: number; dispatchScriptName?: string; orgSlug?: string }): Promise<AppQuotaVerdict> {
     const now = input.now ?? Date.now();
@@ -41,6 +42,7 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
     if (this.state.day !== day) {
       this.state = { day, rowsRead: 0, rowsWritten: 0 };
       this.wasOver = false;
+      this.wasRunaway = false;
       dirty = true;
     }
     const read = Math.max(0, Math.floor(input.rowsRead) || 0);
@@ -57,8 +59,9 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
       verdict.alertNew = true;
       alerted = true;
     }
-    if ((dirty || alerted) && (alerted || verdict.over !== this.wasOver || now - this.lastPersistAt >= APP_QUOTA_PERSIST_INTERVAL_MS)) {
+    if ((dirty || alerted) && (alerted || verdict.over !== this.wasOver || Boolean(verdict.runaway) !== this.wasRunaway || now - this.lastPersistAt >= APP_QUOTA_PERSIST_INTERVAL_MS)) {
       this.wasOver = verdict.over;
+      this.wasRunaway = Boolean(verdict.runaway);
       this.lastPersistAt = now;
       await this.ctx.storage.put(APP_QUOTA_STATE_KEY, this.state);
     }
@@ -75,8 +78,9 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
       const key = 'quota_would_block:v1';
       const stored = this.ctx.storage.kv.get<{ day: number; reasons: string[] }>(key);
       const state = stored?.day === day ? stored : { day, reasons: [] };
-      if (state.reasons.includes(reason)) return;
-      state.reasons.push(reason);
+      const observationKey = `${input.scope ?? 'shard'}:${reason}`;
+      if (state.reasons.includes(observationKey)) return;
+      state.reasons.push(observationKey);
       this.ctx.storage.kv.put(key, state);
     }
     emitTierQuotaTrip(this.env.APP_USAGE_AE, input, enforced ? 'enforced' : 'would_block');

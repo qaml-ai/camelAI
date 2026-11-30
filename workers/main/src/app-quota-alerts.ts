@@ -109,6 +109,8 @@ export async function handleAppQuotaAlertsCron(
     return { orgsEvaluated: 0, alertsWritten: 0, emailsSent: 0 };
   }
 
+  // The shared rollup counts only quota_trip records marked blob6='enforced'.
+  // would_block observations must never become customer limit-hit alerts.
   const rows = await queryDynamicAppUsage(
     {
       accountId: env.CF_ACCOUNT_ID,

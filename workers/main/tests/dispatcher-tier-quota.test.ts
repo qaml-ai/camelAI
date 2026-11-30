@@ -112,18 +112,34 @@ function recorder(mode: string = 'observe', selection = '') {
 }
 
 describe('durable would-block telemetry', () => {
-  it('deduplicates the app and canonical limit across shards, scopes and restarts until midnight', async () => {
+  it('deduplicates within each scope across shards and restarts until midnight', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-30T12:00:00Z'));
     const r = recorder();
     await reportTierQuotaTrip(r.env, r.input);
     r.restart();
-    await reportTierQuotaTrip(r.env, { ...r.input, className: 'OtherShard', reason: 'app_daily_rows_written', scope: 'app' });
+    await reportTierQuotaTrip(r.env, { ...r.input, className: 'OtherShard' });
     expect(r.writeDataPoint).toHaveBeenCalledTimes(1);
+    await reportTierQuotaTrip(r.env, { ...r.input, className: 'OtherShard', reason: 'app_daily_rows_written', scope: 'app' });
+    await reportTierQuotaTrip(r.env, { ...r.input, reason: 'app_daily_rows_written', scope: 'app' });
+    expect(r.writeDataPoint).toHaveBeenCalledTimes(2);
     expect(r.writeDataPoint.mock.calls[0][0].blobs).toEqual(['org', 'Store', 'quota_trip', 'free', 'shard', 'would_block', 'daily_rows_written']);
+    expect(r.writeDataPoint.mock.calls[1][0].blobs[4]).toBe('app');
     vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
     await reportTierQuotaTrip(r.env, r.input);
-    expect(r.writeDataPoint).toHaveBeenCalledTimes(2);
+    expect(r.writeDataPoint).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['observe', 'enforce'])('keeps diagnostic totals out of usage counters in %s mode', async (mode) => {
+    const r = recorder(mode, allLimits);
+    for (const reason of ['daily_rows_read', 'daily_rows_written', 'db_size_bytes', 'subrequests']) {
+      await reportTierQuotaTrip(r.env, { ...r.input, reason, observed: 123_456, limit: 123 });
+    }
+    expect(r.writeDataPoint).toHaveBeenCalledTimes(4);
+    for (const [point] of r.writeDataPoint.mock.calls) {
+      expect(point.doubles.slice(0, 6)).toEqual([0, 0, 0, 0, 0, 0]);
+      expect(point.doubles.slice(6)).toEqual([123_456, 123]);
+    }
   });
 
   it('enforces only selected limits, observes all others, and reflects mode changes immediately', async () => {

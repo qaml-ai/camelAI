@@ -53,7 +53,7 @@ function unaddressableResponse(hexId = HEX): Response {
     ok: false, errorCode: 'WFP_HEX_UNADDRESSABLE', retryable: false, phase: 'routing',
     shimVersion: 4, unaddressableEvidence: unaddressableOutcome(hexId).unaddressableEvidence,
     errorName: 'TypeError', error: 'private-upstream-message',
-  }, { status: 400 });
+  }, { status: 502, headers: { 'X-Chiridion-Shim-Source-Status': '400' } });
 }
 
 describe('scanBundleSource', () => {

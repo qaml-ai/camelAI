@@ -62,6 +62,29 @@ function expectSafeLogs(logs: ReturnType<typeof captureLogs>, forbidden: string[
 afterEach(() => vi.restoreAllMocks());
 
 describe('dispatcher import diagnostic logging', () => {
+  it('preserves the native source status and rejection proof on signed read-only probes', async () => {
+    const hexId = 'a'.repeat(64);
+    const sourceBody = { ok: false, errorCode: 'WFP_HEX_UNADDRESSABLE', phase: 'routing',
+      retryable: false, shimVersion: 4, unaddressableEvidence: {
+        kind: 'namespace_id_rejected', hexHash: 'b'.repeat(64), bindingsChecked: 2,
+        bindingFingerprint: 'c'.repeat(64),
+      } };
+    const sourceFetch = vi.fn(async () => Response.json(sourceBody, { status: 400 }));
+    const dispatcher = new DispatcherEntrypoint({ waitUntil: vi.fn() } as unknown as ExecutionContext,
+      { MIGRATION_HMAC_SECRET: secret, DISPATCHER: { get: () => ({ fetch: sourceFetch }) } } as unknown as ConstructorParameters<typeof DispatcherEntrypoint>[1]);
+    const timestamp = Date.now();
+    const url = new URL('https://dispatcher.invalid/__chiridion_migrate/shim-read');
+    for (const [key, value] of Object.entries({ dispatchScriptName: appId, className, objectId: hexId, op: 'resolve-id' })) url.searchParams.set(key, value);
+    const response = await dispatcher.fetch(new Request(url, { headers: {
+      [MIGRATION_TS_HEADER]: String(timestamp),
+      [MIGRATION_SIG_HEADER]: await signMigrationRequest(secret, `resolve-id:${appId}:${className}:${hexId}`, timestamp),
+    } }));
+    expect(response.status).toBe(502);
+    expect(response.headers.get('x-chiridion-shim-source-status')).toBe('400');
+    expect(await response.json()).toEqual(sourceBody);
+    expect(sourceFetch).toHaveBeenCalledOnce();
+  });
+
   it('preserves source failure metadata returned as data across the operator RPC boundary', async () => {
     const logs = captureLogs();
     const sourceError = Object.assign(new TypeError('private-source-marker'), {

@@ -178,11 +178,11 @@ export function runtimeModelRoute(
   const { model } = config;
   if (model.provider === "cloudflare-ai-gateway") {
     if (context.threadModel === CAMEL_CODE_LLM_MODEL) {
-      const previous = context.configuredModel;
-      const hostedModel = isPreviousCamelCodeRuntimeModel(previous)
-        ? previous
-        : CAMEL_CODE_RUNTIME_MODEL;
-      return { kind: "scope", model: hostedModel, keyScope: HOSTED_KEY_SCOPE };
+      // Every camelCode thread runs the current route, including agents configured on a
+      // previous one: the next turn reconfigures them (thread-runtime.ts, modelChanged).
+      // The previous routes stay listed only so usage reported for runs in flight at a
+      // switch is still billed as camelCode (usage.ts).
+      return { kind: "scope", model: CAMEL_CODE_RUNTIME_MODEL, keyScope: HOSTED_KEY_SCOPE };
     }
     if (context.freeTier && config.usageProvider === "compat") {
       return { kind: "scope", model: FREE_TIER_RUNTIME_MODEL, keyScope: HOSTED_KEY_SCOPE };

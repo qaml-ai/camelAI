@@ -252,7 +252,7 @@ describe("startRuntimeTurn", () => {
     const create = calls.find((call) => call.method === "POST" && call.path === "/v1/agents")!;
     expect(create.body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL, keyScope: "hosted", thinkingLevel: "low", runLimits: { contextTokens: 262_144 } });
 
-    // An existing camelCode thread keeps its previous model and cap.
+    // An existing camelCode thread on a previous route moves to the current one, keeping the cap.
     const existing = await runtimeThread();
     await existing.orgStub.updateThreadModel(existing.threadId, CAMEL_CODE_LLM_MODEL);
     await existing.orgStub.setThreadRuntimeAgent(existing.threadId, {
@@ -260,8 +260,9 @@ describe("startRuntimeTurn", () => {
     });
     calls = fakeRuntime();
     expect(await sendWith(existing, "again", "cm_cc2")).toMatchObject({ status: "accepted" });
-    expect(calls.some((call) => call.path.endsWith("/configuration"))).toBe(false);
-    expect(await existing.orgStub.getThreadRuntime(existing.threadId)).toMatchObject({ model: PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL });
+    const moved = calls.find((call) => call.path === "/v1/agents/agt_1/configuration")!;
+    expect(moved.body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL, thinkingLevel: "low", runLimits: { contextTokens: 262_144 } });
+    expect(await existing.orgStub.getThreadRuntime(existing.threadId)).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL });
 
     // Switched to another model, the cap goes.
     await existing.orgStub.updateThreadModel(existing.threadId, "opus");
@@ -272,7 +273,7 @@ describe("startRuntimeTurn", () => {
     expect(configure.body).toHaveProperty("runLimits", null);
   });
 
-  it.each([null, ...PREVIOUS_CAMEL_CODE_RUNTIME_MODELS])("uses Terra for a new v2 camelCode agent and keeps the existing model (%s)", async (configured) => {
+  it.each([null, ...PREVIOUS_CAMEL_CODE_RUNTIME_MODELS])("uses Terra for every v2 camelCode agent, moving one configured on a previous route (%s)", async (configured) => {
     const setup = await runtimeThread();
     const { orgStub, context, sender } = setup;
     const thread = await orgStub.createThread(context.workspaceId, "V2 camelCode", sender.userId);
@@ -299,12 +300,10 @@ describe("startRuntimeTurn", () => {
       context: { ...context, threadId: thread.id }, row, sender, text: "hello", clientMessageId: "cm_1", waitUntil: () => {},
     });
     expect(result).toMatchObject({ status: "accepted", agentId: "agt_1" });
-    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(configured
-      ? ["POST /v2/agents/agt_1/runs"]
-      : [`PUT ${agentPath}`, "POST /v2/agents/agt_1/runs"]);
-    if (!configured) expect(calls[0].body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([`PUT ${agentPath}`, "POST /v2/agents/agt_1/runs"]);
+    expect(calls[0].body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL });
     expect(await orgStub.getThreadRuntime(thread.id)).toMatchObject({
-      agentId: "agt_1", model: configured ?? CAMEL_CODE_RUNTIME_MODEL,
+      agentId: "agt_1", model: CAMEL_CODE_RUNTIME_MODEL,
     });
   });
 

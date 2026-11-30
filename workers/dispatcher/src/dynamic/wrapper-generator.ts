@@ -26,7 +26,7 @@ function quotedModuleSpecifier(moduleName: string): string {
   return JSON.stringify(moduleName.startsWith('.') ? moduleName : `./${moduleName}`);
 }
 
-function assertValidClassIdentifier(className: string): void {
+export function assertValidClassIdentifier(className: string): void {
   if (!/^[$A-Z_a-z][$\w]*$/.test(className) || className === 'default') {
     throw new Error(`Invalid Durable Object class name: ${className}`);
   }
@@ -412,18 +412,92 @@ function isDbReclaimSql(query) {
   return /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i.test(trimmed);
 }
 
+const meteredSqlInstances = new WeakMap();
+const nativeSqlExecByProto = new WeakMap();
+const nativeDbSizeGetterByProto = new WeakMap();
+
+function readNativeDbSize(sql) {
+  let proto = Object.getPrototypeOf(sql);
+  while (proto && proto !== Object.prototype) {
+    const getter = nativeDbSizeGetterByProto.get(proto);
+    if (getter) return Number(getter.call(sql)) || 0;
+    proto = Object.getPrototypeOf(proto);
+  }
+  return Number(sql.databaseSize) || 0;
+}
+
 function installNativeStoragePatches(ctx, env, meter) {
   const storage = ctx.storage;
   if (!storage) return;
 
-  // 1. Patch ctx.storage.sql.exec via Object.defineProperty (never Proxy(ctx)!).
+  // 1. Patch SqlStorage.prototype.exec and ctx.storage.sql.exec via Object.defineProperty
+  //    (never Proxy(ctx)!), locking both down (configurable: false, writable: false) so
+  //    user code cannot delete the own property or call SqlStorage.prototype.exec directly
+  //    to bypass row metering, AppQuotaDO, or maxDbSizeBytes.
   try {
     const sql = storage.sql;
     if (sql && typeof sql.exec === "function") {
-      const origExec = sql.exec.bind(sql);
+      let execOwner = Object.getPrototypeOf(sql);
+      while (
+        execOwner &&
+        execOwner !== Object.prototype &&
+        !Object.prototype.hasOwnProperty.call(execOwner, "exec")
+      ) {
+        execOwner = Object.getPrototypeOf(execOwner);
+      }
+      const hasProtoExec = Boolean(execOwner && execOwner !== Object.prototype);
+
+      // Capture native databaseSize getter on prototype before user code runs so
+      // own-property shadowing on sql.databaseSize cannot bypass maxDbSizeBytes.
+      let sizeOwner = Object.getPrototypeOf(sql);
+      while (
+        sizeOwner &&
+        sizeOwner !== Object.prototype &&
+        !Object.prototype.hasOwnProperty.call(sizeOwner, "databaseSize")
+      ) {
+        sizeOwner = Object.getPrototypeOf(sizeOwner);
+      }
+      if (sizeOwner && sizeOwner !== Object.prototype && !nativeDbSizeGetterByProto.has(sizeOwner)) {
+        const sizeDesc = Object.getOwnPropertyDescriptor(sizeOwner, "databaseSize");
+        if (sizeDesc && typeof sizeDesc.get === "function") {
+          nativeDbSizeGetterByProto.set(sizeOwner, sizeDesc.get);
+        }
+      }
+
+      let nativeExec = hasProtoExec ? nativeSqlExecByProto.get(execOwner) : undefined;
+      if (!nativeExec) {
+        const protoDesc = hasProtoExec ? Object.getOwnPropertyDescriptor(execOwner, "exec") : undefined;
+        nativeExec =
+          protoDesc && typeof protoDesc.value === "function"
+            ? protoDesc.value
+            : sql.exec;
+        if (hasProtoExec && protoDesc && typeof protoDesc.value === "function") {
+          nativeSqlExecByProto.set(execOwner, nativeExec);
+          try {
+            Object.defineProperty(execOwner, "exec", {
+              configurable: false,
+              writable: false,
+              value: function meteredProtoExec(query, ...bindings) {
+                const entry = meteredSqlInstances.get(this);
+                if (!entry) {
+                  throw new TypeError("Illegal invocation");
+                }
+                entry.meter.checkDbSize(this, query);
+                const rawCursor = entry.nativeExec.call(this, query, ...bindings);
+                return createMeteredSqlCursor(rawCursor, entry.meter);
+              },
+            });
+          } catch {
+            // Prototype property may already be non-configurable in some runtimes.
+          }
+        }
+      }
+
+      meteredSqlInstances.set(sql, { meter, nativeExec });
+      const origExec = nativeExec.bind(sql);
       Object.defineProperty(sql, "exec", {
-        configurable: true,
-        writable: true,
+        configurable: false,
+        writable: false,
         value: function meteredExec(query, ...bindings) {
           meter.checkDbSize(sql, query);
           const rawCursor = origExec(query, ...bindings);
@@ -486,7 +560,7 @@ class ChiridionMeteredDurableObject extends DurableObject {
       checkDbSize(sql, query) {
         const limits = self.__limits;
         if (!limits || !limits.maxDbSizeBytes) return;
-        const size = Number(sql.databaseSize) || 0;
+        const size = readNativeDbSize(sql);
         if (size > limits.maxDbSizeBytes && !isDbReclaimSql(query)) {
           self.__trip("db_size_bytes", limits.maxDbSizeBytes, size);
         }
@@ -545,7 +619,7 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__totalDeltaWritten = 0;
     let dbSizeBytes = 0;
     try {
-      dbSizeBytes = Number(this.__rawCtx.storage.sql.databaseSize) || 0;
+      dbSizeBytes = readNativeDbSize(this.__rawCtx.storage.sql);
     } catch {}
     const trips = this.__quotaTrips;
     const lastTripReason = this.__lastTripReason;

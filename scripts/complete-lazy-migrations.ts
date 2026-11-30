@@ -34,6 +34,7 @@ import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
   signMigrationRequest,
+  verifySqliteSequenceParity,
 } from '../workers/dispatcher/src/dynamic/migration-protocol';
 import type { MigrationVerification } from '../workers/dispatcher/src/dynamic/supervisor-do';
 import { normalizeImportError, type ImportErrorEnvelope } from '../workers/dispatcher/src/dynamic/import-errors';
@@ -58,7 +59,8 @@ export const ENV_CONFIG = {
 const HEX_ID_RE = /^[0-9a-f]{64}$/i;
 const IMPORT_BUDGET_MS = 20_000;
 const MAX_IMPORT_ROUNDS = 40;
-const MAX_IMPORT_RESPONSE_BYTES = 8 * 1024;
+const MAX_IMPORT_RESPONSE_BYTES = 512 * 1024;
+const MAX_IMPORT_ERROR_RESPONSE_BYTES = 8 * 1024;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested)
@@ -382,18 +384,17 @@ export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean)
   if (!Number.isSafeInteger(source.kvCount) || source.kvCount < 0 || source.kvCount !== target.kvCount) {
     throw new Error('Import KV count mismatch');
   }
-  const sourceSequence = new Map(source.sqliteSequence.map(({ name, seq }) => [name, seq]));
-  const targetSequence = new Map(target.sqliteSequence.map(({ name, seq }) => [name, seq]));
-  if (sourceSequence.size !== source.sqliteSequence.length || targetSequence.size !== target.sqliteSequence.length) {
-    throw new Error('Duplicate import sqlite_sequence entry');
-  }
-  for (const table of new Set([...source.autoIncrementTables, ...sourceSequence.keys(), ...targetSequence.keys()])) {
-    // A never-written AUTOINCREMENT table has no sqlite_sequence row yet.
-    if (!sourceSequence.has(table) && !targetSequence.has(table)) continue;
-    const seq = sourceSequence.get(table);
-    if (!Number.isSafeInteger(seq) || seq! < 0 || seq !== targetSequence.get(table)) {
-      throw new Error('Import sqlite_sequence mismatch');
-    }
+  const sequenceCheck = verifySqliteSequenceParity(
+    source.autoIncrementTables,
+    source.sqliteSequence,
+    target.sqliteSequence,
+  );
+  if (!sequenceCheck.ok) {
+    throw new Error(
+      sequenceCheck.reason === 'duplicate'
+        ? 'Duplicate import sqlite_sequence entry'
+        : 'Import sqlite_sequence mismatch',
+    );
   }
   if (source.alarmMs === null ? target.alarmMs !== null :
     !Number.isFinite(source.alarmMs) || !Number.isFinite(target.alarmMs) || target.alarmMs! < source.alarmMs) {
@@ -413,6 +414,7 @@ function importFailure(value: unknown, phase: ImportErrorEnvelope['phase'], http
 async function readImportResponse(response: Response): Promise<
   { value: unknown } | { errorCode: 'IMPORT_RESPONSE_TOO_LARGE' | 'IMPORT_MALFORMED_RESPONSE' | 'IMPORT_NETWORK_ERROR' }
 > {
+  const maxBytes = response.status === 200 ? MAX_IMPORT_RESPONSE_BYTES : MAX_IMPORT_ERROR_RESPONSE_BYTES;
   const reader = response.body?.getReader();
   if (!reader) return { errorCode: 'IMPORT_MALFORMED_RESPONSE' };
   const chunks: Uint8Array[] = [];
@@ -422,7 +424,7 @@ async function readImportResponse(response: Response): Promise<
       const chunk = await reader.read();
       if (chunk.done) break;
       bytes += chunk.value.byteLength;
-      if (bytes > MAX_IMPORT_RESPONSE_BYTES) {
+      if (bytes > maxBytes) {
         // Cancellation may itself wait on an untrusted producer; do not await it.
         void reader.cancel().catch(() => {});
         return { errorCode: 'IMPORT_RESPONSE_TOO_LARGE' };

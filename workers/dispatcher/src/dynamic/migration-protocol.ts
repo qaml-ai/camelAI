@@ -13,6 +13,38 @@ export const MIGRATION_MAX_SKEW_MS = 60_000;
 export const MIGRATION_RETRY_AFTER_SECONDS = 2;
 export const MIGRATION_PENDING_MESSAGE = `Durable Object migration is still in progress (retry after ${MIGRATION_RETRY_AFTER_SECONDS} seconds)`;
 
+export function verifySqliteSequenceParity(
+  autoIncrementTables: readonly string[],
+  sourceEntries: ReadonlyArray<{ name: string; seq: number }>,
+  targetEntries: ReadonlyArray<{ name: string; seq: number }>,
+): { ok: true } | { ok: false; reason: 'invalid' | 'duplicate' | 'mismatch' } {
+  if (!Array.isArray(sourceEntries) || !Array.isArray(targetEntries)) {
+    return { ok: false, reason: 'invalid' };
+  }
+  const sourceSequence = new Map<string, number>();
+  for (const entry of sourceEntries) {
+    if (!entry || typeof entry.name !== 'string') return { ok: false, reason: 'invalid' };
+    if (sourceSequence.has(entry.name)) return { ok: false, reason: 'duplicate' };
+    sourceSequence.set(entry.name, entry.seq);
+  }
+  const targetSequence = new Map<string, number>();
+  for (const entry of targetEntries) {
+    if (!entry || typeof entry.name !== 'string') return { ok: false, reason: 'invalid' };
+    if (targetSequence.has(entry.name)) return { ok: false, reason: 'duplicate' };
+    targetSequence.set(entry.name, entry.seq);
+  }
+  for (const table of new Set([...autoIncrementTables, ...sourceSequence.keys(), ...targetSequence.keys()])) {
+    // SQLite creates a sequence row only after an AUTOINCREMENT table has
+    // received an insert. Both sides absent is valid for a never-used table.
+    if (!sourceSequence.has(table) && !targetSequence.has(table)) continue;
+    const seq = sourceSequence.get(table);
+    if (!Number.isSafeInteger(seq) || seq! < 0 || seq !== targetSequence.get(table)) {
+      return { ok: false, reason: 'mismatch' };
+    }
+  }
+  return { ok: true };
+}
+
 export interface MigrationPendingError extends Error {
   code: 'DYNAMIC_MIGRATION_PENDING';
   status: 503;

@@ -84,6 +84,7 @@ import {
   type LegacyConflictRequest,
 } from './dynamic/legacy-conflict-protocol';
 import { canonicalLegacyName } from './dynamic/hex-routing';
+import { assertValidClassIdentifier } from './dynamic/wrapper-generator';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
 export { CamelAiService } from '../../main/src/camelai-service';
@@ -178,14 +179,6 @@ type UserWorkerBinding = ReturnType<typeof getUserWorker>;
 
 async function fetchUserWorker(worker: UserWorkerBinding, request: Request): Promise<Response> {
   return worker.fetch(request);
-}
-
-function selfhostDoBridgeSecret(env: Env): string {
-  const secret = env.SELFHOST_DO_BRIDGE_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-  if (!secret) {
-    throw new Error('Missing self-host Durable Object bridge secret');
-  }
-  return secret;
 }
 
 function base64ToArrayBuffer(value: string): ArrayBuffer {
@@ -293,7 +286,9 @@ type SelfhostRuntimeExports = {
   ConnectionsService?: (options: { props: Record<string, unknown> }) => unknown;
   DataProxyService?: (options: { props: Record<string, unknown> }) => unknown;
   KVVirtualNamespace?: (options: { props: Record<string, unknown> }) => unknown;
+  OutboundGate?: (options: { props: Record<string, unknown> }) => Fetcher;
   R2VirtualBucket?: (options: { props: Record<string, unknown> }) => unknown;
+  SelfhostDoRouter?: (options: { props: SelfhostDoRouterProps }) => unknown;
 };
 
 const SELFHOST_STATIC_PATHS = new Set([
@@ -455,8 +450,11 @@ function quotedModuleSpecifier(moduleName: string): string {
   return JSON.stringify(moduleName.startsWith('.') ? moduleName : `./${moduleName}`);
 }
 
-function dynamicWorkerWrapperSource(record: SelfhostWorkerRecord, bridgeSecret: string): string {
+export function dynamicWorkerWrapperSource(record: SelfhostWorkerRecord): string {
   const classNames = [...new Set(Object.values(getDoBindings(record)))];
+  for (const className of classNames) {
+    assertValidClassIdentifier(className);
+  }
   const durableObjectExports = classNames.map((className) => (
     `export class ${className} extends SelfhostUserDurableObject { ` +
       `static selfhostClassName = ${JSON.stringify(className)}; ` +
@@ -467,7 +465,6 @@ function dynamicWorkerWrapperSource(record: SelfhostWorkerRecord, bridgeSecret: 
 import { DurableObject } from "cloudflare:workers";
 
 const SELFHOST_USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
-const SELFHOST_DO_BRIDGE_SECRET = ${JSON.stringify(bridgeSecret)};
 
 class SelfhostDurableObjectId {
   constructor(value, name) {
@@ -483,53 +480,29 @@ class SelfhostDurableObjectId {
 }
 
 class SelfhostDurableObjectStub {
-  constructor(dispatcher, appId, className, id, name) {
-    this.dispatcher = dispatcher;
-    this.appId = appId;
-    this.className = className;
+  #router;
+  #className;
+  constructor(router, className, id, name) {
+    this.#router = router;
+    this.#className = className;
     this.id = id;
     if (name !== undefined) this.name = name;
   }
   fetch(input, init) {
     const request = input instanceof Request ? input : new Request(input, init);
-    const url = new URL("http://selfhost.local/__selfhost_do/fetch");
-    url.searchParams.set("appId", this.appId);
-    url.searchParams.set("className", this.className);
-    url.searchParams.set("id", this.id.toString());
-    const headers = new Headers(request.headers);
-    headers.set("x-camelai-selfhost-do-bridge", SELFHOST_DO_BRIDGE_SECRET);
-    headers.set("x-camelai-selfhost-do-original-url", request.url);
-    const forwardedInit = {
-      method: request.method,
-      headers,
-    };
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      forwardedInit.body = request.body;
-    }
-    return this.dispatcher.fetch(new Request(url, forwardedInit));
+    return this.#router.fetchObject(this.#className, this.id.toString(), request);
   }
-  async rpc(method, args) {
-    const url = new URL("http://selfhost.local/__selfhost_do_rpc");
-    url.searchParams.set("payload", JSON.stringify({ method, args }));
-    const response = await this.fetch(new Request(url));
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      throw new Error(await response.text());
-    }
-    if (!response.ok || !payload?.ok) {
-      throw new Error(payload?.error || "Self-host Durable Object RPC failed");
-    }
-    return payload.result;
+  rpc(method, args) {
+    return this.#router.rpcObject(this.#className, this.id.toString(), method, args);
   }
 }
 
 class SelfhostDurableObjectNamespace {
-  constructor(dispatcher, appId, className) {
-    this.dispatcher = dispatcher;
-    this.appId = appId;
-    this.className = className;
+  #router;
+  #className;
+  constructor(router, className) {
+    this.#router = router;
+    this.#className = className;
   }
   idFromName(name) {
     return new SelfhostDurableObjectId("name:" + String(name), String(name));
@@ -541,14 +514,15 @@ class SelfhostDurableObjectNamespace {
     return new SelfhostDurableObjectId("unique:" + crypto.randomUUID());
   }
   get(id) {
-    const stub = new SelfhostDurableObjectStub(this.dispatcher, this.appId, this.className, id, id.name);
+    const stub = new SelfhostDurableObjectStub(this.#router, this.#className, id, id.name);
     return new Proxy(stub, {
       get(target, property, receiver) {
         if (typeof property !== "string") {
           return Reflect.get(target, property, receiver);
         }
         if (property in target || property === "then") {
-          return Reflect.get(target, property, receiver);
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
         }
         return (...args) => target.rpc(property, args);
       },
@@ -587,13 +561,16 @@ function installUnsupportedCaches() {
 function withSelfhostNamespaces(env) {
   installUnsupportedCaches();
   const nextEnv = Object.create(env);
-  for (const [bindingName, className] of Object.entries(env.__SELFHOST_DO_BINDINGS || {})) {
-    nextEnv[bindingName] = new SelfhostDurableObjectNamespace(
-      env.__SELFHOST_DO_DISPATCH,
-      env.__SELFHOST_APP_ID,
-      className,
-    );
+  const router = env.__SELFHOST_DO_ROUTER;
+  if (router) {
+    for (const [bindingName, className] of Object.entries(env.__SELFHOST_DO_BINDINGS || {})) {
+      nextEnv[bindingName] = new SelfhostDurableObjectNamespace(router, className);
+    }
   }
+  Object.defineProperties(nextEnv, {
+    __SELFHOST_DO_BINDINGS: { value: undefined, enumerable: false },
+    __SELFHOST_DO_ROUTER: { value: undefined, enumerable: false },
+  });
   return nextEnv;
 }
 
@@ -669,11 +646,96 @@ export default {
 `;
 }
 
+export interface SelfhostDoRouterProps {
+  appId: string;
+  classNames: string[];
+}
+
+const DISALLOWED_SELFHOST_RPC_METHODS = new Set([
+  'fetch',
+  'constructor',
+  'getUserInstance',
+  'callUserMethod',
+]);
+
+/**
+ * Host-bound WorkerEntrypoint that routes self-host Durable Object fetch and
+ * RPC calls to the tenant's own `SelfhostAppRunner` using immutable host
+ * `props` (`appId`, `classNames`). User worker code can neither forge another
+ * tenant's `appId` nor read any dispatcher secret.
+ */
+export class SelfhostDoRouter extends WorkerEntrypoint<Env, SelfhostDoRouterProps> {
+  private getAppId(): string {
+    const appId = this.ctx.props?.appId?.trim();
+    if (!appId) {
+      throw new Error('Self-host Durable Object dispatch is not configured');
+    }
+    return appId;
+  }
+
+  private assertAllowedClass(className: string): void {
+    assertValidClassIdentifier(className);
+    const allowed = this.ctx.props?.classNames;
+    if (!Array.isArray(allowed) || !allowed.includes(className)) {
+      throw new Error(`Durable Object class not bound to app: ${className}`);
+    }
+  }
+
+  private getRunner(appId: string): DurableObjectStub<SelfhostAppRunner> {
+    if (!this.env.SELFHOST_APP_RUNNER) {
+      throw new Error('Self-host Durable Object dispatch is not configured');
+    }
+    return this.env.SELFHOST_APP_RUNNER.get(this.env.SELFHOST_APP_RUNNER.idFromName(appId));
+  }
+
+  async fetchObject(className: string, objectId: string, request: Request): Promise<Response> {
+    const appId = this.getAppId();
+    const id = typeof objectId === 'string' ? objectId.trim() : '';
+    if (!id) {
+      return new Response('Missing Durable Object facet target', { status: 400 });
+    }
+    try {
+      this.assertAllowedClass(className);
+    } catch {
+      return new Response('Forbidden Durable Object class', { status: 403 });
+    }
+    const runner = this.getRunner(appId);
+    return runner.fetchFacet(appId, className, id, request);
+  }
+
+  async rpcObject(
+    className: string,
+    objectId: string,
+    method: string,
+    args: unknown[],
+  ): Promise<unknown> {
+    const appId = this.getAppId();
+    const id = typeof objectId === 'string' ? objectId.trim() : '';
+    if (!id) {
+      throw new Error('Missing Durable Object facet target');
+    }
+    this.assertAllowedClass(className);
+    if (
+      typeof method !== 'string' ||
+      !method ||
+      method.startsWith('__') ||
+      DISALLOWED_SELFHOST_RPC_METHODS.has(method)
+    ) {
+      throw new Error('Invalid Durable Object RPC method');
+    }
+    if (!Array.isArray(args)) {
+      throw new Error('Invalid Durable Object RPC arguments');
+    }
+    const runner = this.getRunner(appId);
+    const call = runner.rpcFacet(appId, className, id, method, args);
+    return forwardRpcResult(this.ctx, call);
+  }
+}
+
 export class SelfhostAppRunner extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const appId = request.headers.get('x-camelai-selfhost-app-id')?.trim() ||
-      url.searchParams.get('appId')?.trim();
+    const appId = request.headers.get('x-camelai-selfhost-app-id')?.trim();
     if (!appId) {
       return new Response('Missing self-host app id', { status: 400 });
     }
@@ -686,9 +748,6 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       });
     }
 
-    if (url.pathname === '/__selfhost_do/facet') {
-      return this.fetchFacet(request, url, record);
-    }
     const assetResponse = await this.fetchStaticAsset(request, url, record);
     if (assetResponse) return assetResponse;
 
@@ -698,78 +757,92 @@ export class SelfhostAppRunner extends DurableObject<Env> {
     return worker.getEntrypoint().fetch(new Request(request, { headers }));
   }
 
-  private async fetchFacet(
+  async fetchFacet(
+    appId: string,
+    className: string,
+    objectId: string,
     request: Request,
-    url: URL,
-    record: SelfhostWorkerRecord,
   ): Promise<Response> {
-    const className = url.searchParams.get('className')?.trim();
-    const objectId = url.searchParams.get('id')?.trim();
-    if (!className || !objectId) {
+    const trimmedAppId = typeof appId === 'string' ? appId.trim() : '';
+    const trimmedClass = typeof className === 'string' ? className.trim() : '';
+    const trimmedObjectId = typeof objectId === 'string' ? objectId.trim() : '';
+    if (!trimmedAppId || !trimmedClass || !trimmedObjectId) {
       return new Response('Missing Durable Object facet target', { status: 400 });
+    }
+    try {
+      assertValidClassIdentifier(trimmedClass);
+    } catch {
+      return new Response('Invalid Durable Object class name', { status: 400 });
+    }
+
+    const record = await this.loadRecord(trimmedAppId);
+    if (!record) {
+      return new Response('Worker not found', {
+        status: 404,
+        headers: { 'x-camelai-selfhost-runner-error': 'worker_not_found' },
+      });
+    }
+    const allowedClasses = Object.values(getDoBindings(record));
+    if (!allowedClasses.includes(trimmedClass)) {
+      return new Response('Forbidden Durable Object class', { status: 403 });
     }
 
     const worker = this.loadWorker(record);
-    const facetName = `${record.appId}:${className}:${objectId}`;
+    const facetName = `${record.appId}:${trimmedClass}:${trimmedObjectId}`;
     const facet = this.ctx.facets.get(facetName, () => ({
-      id: objectId,
-      class: worker.getDurableObjectClass(className),
+      id: trimmedObjectId,
+      class: worker.getDurableObjectClass(trimmedClass),
     }));
-    const originalUrl = request.headers.get('x-camelai-selfhost-do-original-url') || request.url;
-    const originalParsedUrl = new URL(originalUrl);
-    if (originalParsedUrl.pathname === '/__selfhost_do_rpc') {
-      return this.fetchRpc(originalParsedUrl, facet);
-    }
-    const headers = new Headers(request.headers);
-    headers.delete('x-camelai-selfhost-do-bridge');
-    headers.delete('x-camelai-selfhost-do-original-url');
-    headers.delete('x-camelai-selfhost-app-id');
-    const forwardedInit: RequestInit = {
-      method: request.method,
-      headers,
-    };
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      forwardedInit.body = request.body;
-    }
-    return facet.fetch(new Request(originalUrl, forwardedInit));
+    return facet.fetch(request);
   }
 
-  private async fetchRpc(
-    url: URL,
-    facet: unknown,
-  ): Promise<Response> {
-    let payload: { method?: unknown; args?: unknown };
-    try {
-      payload = JSON.parse(url.searchParams.get('payload') ?? '') as { method?: unknown; args?: unknown };
-    } catch {
-      return Response.json({ ok: false, error: 'Invalid Durable Object RPC payload' }, { status: 400 });
+  async rpcFacet(
+    appId: string,
+    className: string,
+    objectId: string,
+    method: string,
+    args: unknown[],
+  ): Promise<unknown> {
+    const trimmedAppId = typeof appId === 'string' ? appId.trim() : '';
+    const trimmedClass = typeof className === 'string' ? className.trim() : '';
+    const trimmedObjectId = typeof objectId === 'string' ? objectId.trim() : '';
+    if (!trimmedAppId || !trimmedClass || !trimmedObjectId) {
+      throw new Error('Missing Durable Object facet target');
+    }
+    assertValidClassIdentifier(trimmedClass);
+    if (
+      typeof method !== 'string' ||
+      !method ||
+      method.startsWith('__') ||
+      DISALLOWED_SELFHOST_RPC_METHODS.has(method)
+    ) {
+      throw new Error('Invalid Durable Object RPC method');
+    }
+    if (!Array.isArray(args)) {
+      throw new Error('Invalid Durable Object RPC arguments');
     }
 
-    if (typeof payload.method !== 'string' || !payload.method || payload.method === 'fetch') {
-      return Response.json({ ok: false, error: 'Invalid Durable Object RPC method' }, { status: 400 });
+    const record = await this.loadRecord(trimmedAppId);
+    if (!record) {
+      throw new Error('Worker not found');
     }
-    if (!Array.isArray(payload.args)) {
-      return Response.json({ ok: false, error: 'Invalid Durable Object RPC arguments' }, { status: 400 });
-    }
-
-    const rpcFacet = facet as Record<string, (...args: unknown[]) => Promise<unknown>>;
-    const method = rpcFacet[payload.method];
-    if (typeof method !== 'function') {
-      return Response.json({
-        ok: false,
-        error: `Durable Object method not found: ${payload.method}`,
-      }, { status: 404 });
+    const allowedClasses = Object.values(getDoBindings(record));
+    if (!allowedClasses.includes(trimmedClass)) {
+      throw new Error(`Durable Object class not bound to app: ${trimmedClass}`);
     }
 
-    try {
-      const result = await rpcFacet[payload.method](...payload.args);
-      return Response.json({ ok: true, result });
-    } catch (error) {
-      return Response.json({
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      }, { status: 500 });
+    const worker = this.loadWorker(record);
+    const facetName = `${record.appId}:${trimmedClass}:${trimmedObjectId}`;
+    const facet = this.ctx.facets.get(facetName, () => ({
+      id: trimmedObjectId,
+      class: worker.getDurableObjectClass(trimmedClass),
+    }));
+    const rpcFacet = facet as unknown as Record<string, (...callArgs: unknown[]) => Promise<unknown>>;
+    const targetMethod = rpcFacet[method];
+    if (typeof targetMethod !== 'function') {
+      throw new Error(`Durable Object method not found: ${method}`);
     }
+    return rpcFacet[method](...args);
   }
 
   private async fetchStaticAsset(
@@ -799,15 +872,38 @@ export class SelfhostAppRunner extends DurableObject<Env> {
     if (!this.env.SELFHOST_WORKER_LOADER) {
       throw new Error('Missing SELFHOST_WORKER_LOADER binding');
     }
-    if (!this.env.SELFHOST_DO_DISPATCH) {
-      throw new Error('Missing SELFHOST_DO_DISPATCH binding');
+
+    const doBindings = getDoBindings(record);
+    const classNames = [...new Set(Object.values(doBindings))];
+    for (const className of classNames) {
+      assertValidClassIdentifier(className);
     }
 
     return this.env.SELFHOST_WORKER_LOADER.get(
       `${record.appId}:${record.version}`,
       () => {
+        const exports = this.ctx.exports as unknown as SelfhostRuntimeExports;
+        const doRouter = classNames.length > 0
+          ? exports.SelfhostDoRouter?.({
+              props: {
+                appId: record.appId,
+                classNames,
+              },
+            })
+          : undefined;
+        if (classNames.length > 0 && !doRouter) {
+          throw new Error('SelfhostDoRouter is not exported');
+        }
+        const globalOutbound = exports.OutboundGate
+          ? exports.OutboundGate({
+              props: {
+                dispatchScriptName: record.dispatchScriptName,
+                orgId: record.orgId,
+              },
+            })
+          : undefined;
         const modules: Record<string, WorkerLoaderModule | string> = {
-          'selfhost-wrapper.js': dynamicWorkerWrapperSource(record, selfhostDoBridgeSecret(this.env)),
+          'selfhost-wrapper.js': dynamicWorkerWrapperSource(record),
         };
         for (const [moduleName, module] of Object.entries(record.modules)) {
           modules[moduleName] = workerLoaderModule(module);
@@ -820,11 +916,15 @@ export class SelfhostAppRunner extends DurableObject<Env> {
           modules,
           env: {
             ...getPlainEnv(record),
-            ...getVirtualBindingEnv(record, this.ctx.exports as unknown as SelfhostRuntimeExports),
-            __SELFHOST_APP_ID: record.appId,
-            __SELFHOST_DO_BINDINGS: getDoBindings(record),
-            __SELFHOST_DO_DISPATCH: this.env.SELFHOST_DO_DISPATCH,
+            ...getVirtualBindingEnv(record, exports),
+            ...(doRouter
+              ? {
+                  __SELFHOST_DO_BINDINGS: doBindings,
+                  __SELFHOST_DO_ROUTER: doRouter,
+                }
+              : {}),
           },
+          ...(globalOutbound ? { globalOutbound } : {}),
         };
       },
     );
@@ -1879,27 +1979,9 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
     }
 
     if (url.pathname === '/__selfhost_do/fetch') {
-      const bridgeToken = request.headers.get('x-camelai-selfhost-do-bridge')?.trim();
-      if (!bridgeToken || bridgeToken !== selfhostDoBridgeSecret(env)) {
-        return new Response('Not found', { status: 404 });
-      }
-      const appId = url.searchParams.get('appId')?.trim();
-      if (!appId || !env.SELFHOST_APP_RUNNER) {
-        return new Response('Self-host Durable Object dispatch is not configured', { status: 500 });
-      }
-      const facetUrl = new URL(url);
-      facetUrl.pathname = '/__selfhost_do/facet';
-      const headers = new Headers(request.headers);
-      headers.set('x-camelai-selfhost-app-id', appId);
-      const runner = env.SELFHOST_APP_RUNNER.get(env.SELFHOST_APP_RUNNER.idFromName(appId));
-      const forwardedInit: RequestInit = {
-        headers,
-        method: request.method,
-      };
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        forwardedInit.body = request.body;
-      }
-      return runner.fetch(new Request(facetUrl.toString(), forwardedInit));
+      // Self-host Durable Objects are routed exclusively through the host-bound
+      // SelfhostDoRouter WorkerEntrypoint; the legacy HTTP bridge is disabled.
+      return new Response('Not found', { status: 404 });
     }
 
     // Parse worker route from hostname

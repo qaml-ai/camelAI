@@ -59,26 +59,41 @@ abstract class BrokeredServiceProxy extends WorkerEntrypoint<
     const call = this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args, {
       errorsAsValues: true,
     });
-    let raw: unknown;
+    let releaseCall = true;
     try {
-      raw = await call;
-    } catch (error) {
+      const raw = await call;
+      if (raw instanceof ReadableStream) {
+        // MAIN_APP_BROKER returns this stream over RPC. Forwarding it over RPC
+        // again leaves this invocation with no tracked work, so keep a local
+        // pump running for as long as it flows, then release the call pipeline
+        // once the pump finishes.
+        releaseCall = false;
+        return forwardRpcStream(this.ctx, raw, () => disposeRpcResource(call));
+      }
+      const result = materializeRpcResult(raw);
+      // The broker hands failures back as values (a rejected invoke leaves its
+      // invocation reported as hung); surface them as a local throw.
+      if (isBrokeredFailure(result)) throw brokeredFailureToError(result);
+      // A non-cloneable result owns live capabilities (e.g. Response or nested
+      // stream). Keep the call pipeline alive until the caller finishes with it.
+      if (
+        result === raw &&
+        raw !== null &&
+        (typeof raw === 'object' || typeof raw === 'function') &&
+        (typeof (raw as Partial<Disposable>)[Symbol.dispose] === 'function' ||
+          raw instanceof Request ||
+          raw instanceof Response ||
+          raw instanceof WritableStream)
+      ) {
+        releaseCall = false;
+      }
+      return result;
+    } finally {
       // This call owns a pipeline separately from MAIN_APP_BROKER. Leaving a
-      // rejected pipeline open pins DynamicServiceBroker.jsrpc in the callee.
-      disposeRpcResource(call);
-      throw error;
+      // settled DTO, brokered failure, or rejected pipeline open pins
+      // DynamicServiceBroker.jsrpc in the callee.
+      if (releaseCall) disposeRpcResource(call);
     }
-    if (raw instanceof ReadableStream) {
-      // MAIN_APP_BROKER returns this stream over RPC. Forwarding it over RPC
-      // again leaves this invocation with no tracked work, so keep a local
-      // pump running for as long as it flows.
-      return forwardRpcStream(this.ctx, raw);
-    }
-    const result = materializeRpcResult(raw);
-    // The broker hands failures back as values (a rejected invoke leaves its
-    // invocation reported as hung); surface them as a local throw.
-    if (isBrokeredFailure(result)) throw brokeredFailureToError(result);
-    return result;
   }
 }
 

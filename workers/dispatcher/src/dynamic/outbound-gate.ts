@@ -8,6 +8,7 @@
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
+import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from './migration-protocol';
 import { emitAppUsageMetric, quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 
 export interface OutboundGateEnv {
@@ -220,7 +221,8 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
     this.requestCount += 1;
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-do-bridge');
-    headers.delete('x-camelai-migration-sig');
+    headers.delete(MIGRATION_SIG_HEADER);
+    headers.delete(MIGRATION_TS_HEADER);
     let method = request.method;
     let body: ReadableStream | null = method !== 'GET' && method !== 'HEAD' ? request.body : null;
     let url = check.url;

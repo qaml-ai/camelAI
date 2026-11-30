@@ -251,6 +251,34 @@ describe('postImport', () => {
     expect(result).toMatchObject({ ok: false, errorCode: code, phase: 'response', httpStatus: 500 });
     expect(JSON.stringify(result)).not.toContain('secret-marker');
   });
+  it('accepts valid 200 OK JSON import replies larger than 8 KiB up to 512 KiB', async () => {
+    const largeOkBody = JSON.stringify({
+      ok: true,
+      status: 'migrated',
+      hexId: HEX,
+      padding: 'x'.repeat(24 * 1024),
+    });
+    const fetcher = vi.fn(async (_input: unknown, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? new Response(largeOkBody, { status: 200, headers: { 'Content-Type': 'application/json' } })
+        : Response.json(completedStatus()),
+    );
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: true, status: 'migrated', hexId: HEX, verification: 'verified' });
+  });
+  it('rejects 200 OK JSON import replies exceeding 512 KiB', async () => {
+    const oversizedOkBody = JSON.stringify({
+      ok: true,
+      status: 'migrated',
+      hexId: HEX,
+      padding: 'x'.repeat(512 * 1024 + 1024),
+    });
+    const result = await postImport(
+      context(vi.fn(async () => new Response(oversizedOkBody, { status: 200 })) as typeof fetch),
+      shard,
+    );
+    expect(result).toMatchObject({ ok: false, errorCode: 'IMPORT_RESPONSE_TOO_LARGE', phase: 'response', httpStatus: 200 });
+  });
   it('reports transport failures with a safe resumable error', async () => {
     const fetcher = vi.fn(async () => { throw new Error('secret-marker'); });
     const result = await postImport(context(fetcher as typeof fetch), shard);

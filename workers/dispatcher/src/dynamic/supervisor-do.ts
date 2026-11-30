@@ -46,6 +46,7 @@ import {
   migrationPendingError,
   migrationPendingResponse,
   signMigrationRequest,
+  verifySqliteSequenceParity,
   type FreezeResponsePayload,
   type KvPagePayload,
   type SqlPagePayload,
@@ -65,7 +66,7 @@ import {
   type AppQuotaVerdict,
 } from './quota-policy';
 import type { AppQuotaDO } from './app-quota-do';
-import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, markHexRouteServed, type HexRoute } from './hex-routing';
+import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, legacyBareCandidate, markHexRouteServed, type HexRoute } from './hex-routing';
 import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legacy-conflict';
 import { wrapperDiagnosticRevision } from './wrapper-generator';
 import {
@@ -430,7 +431,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   /** Operator discovery only: no identity initialization, freeze, claim, or facet load. */
   async resolveLegacyConflictName(identity: SupervisorIdentity, name: string) {
     const canonical = canonicalLegacyName(name);
-    const candidates = await Promise.all([canonical, canonical.slice(5)].map(async (objectId) => {
+    const bare = legacyBareCandidate(canonical);
+    const candidateIds = bare ? [canonical, bare] : [canonical];
+    const candidates = await Promise.all(candidateIds.map(async (objectId) => {
       const target = this.routedIdentity(identity, objectId);
       return objectId === identity.objectId ? this.readLegacyConflictMetadata(target) :
         this.awaitLegacyControl(this.peer(identity, objectId).readLegacyConflictMetadata(target));
@@ -450,7 +453,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private conflictCandidates(identity: SupervisorIdentity, name: string, route: HexRoute): string[] {
     const canonical = canonicalLegacyName(name);
     if (route.claimedName && canonicalLegacyName(route.claimedName) !== canonical) throw new Error('WfP hex id has already been adopted by another name');
-    return [...new Set([identity.objectId, route.objectId, name, canonical, canonical.slice(5), ...(route.conflict?.retainedIds ?? [])])].sort();
+    const bare = legacyBareCandidate(canonical);
+    return [...new Set([identity.objectId, route.objectId, name, canonical, ...(bare ? [bare] : []), ...(route.conflict?.retainedIds ?? [])])].sort();
   }
 
   private async collectLegacyConflict(identity: SupervisorIdentity, name: string, hold?: { token: string; expiresAt: number }) {
@@ -1594,10 +1598,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const now = Date.now();
     const quotaTier = resolveQuotaTier(quotaTierInput);
     const limits = quotaLimitsForTier(quotaTier);
+    const identity = await this.ensureIdentity();
     const quotaState = await this.loadQuotaState();
-    const destination = await this.currentLegacyDestination(this.identityCache ?? undefined);
+    const destination = await this.currentLegacyDestination(identity ?? undefined);
     this.assertNoConflictHold();
-    if (epoch !== this.conflictEpoch || (destination && destination !== this.identityCache?.objectId)) throw migrationPendingError();
+    if (epoch !== this.conflictEpoch || (destination && destination !== identity?.objectId)) throw migrationPendingError();
 
     let targetTime = Number.isFinite(scheduledTimeMs) ? scheduledTimeMs : now;
     if (limits) {
@@ -1635,9 +1640,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   async deleteFacetAlarm(options?: DurableObjectSetAlarmOptions): Promise<void> {
     this.assertNoConflictHold();
     const epoch = this.conflictEpoch;
-    const destination = await this.currentLegacyDestination(this.identityCache ?? undefined);
+    const identity = await this.ensureIdentity();
+    const destination = await this.currentLegacyDestination(identity ?? undefined);
     this.assertNoConflictHold();
-    if (epoch !== this.conflictEpoch || (destination && destination !== this.identityCache?.objectId)) throw migrationPendingError();
+    if (epoch !== this.conflictEpoch || (destination && destination !== identity?.objectId)) throw migrationPendingError();
     await this.ctx.storage.deleteAlarm(options);
   }
 
@@ -2396,15 +2402,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const autoIncrementTables = cleanSchema
         .filter((item) => item.type === 'table' && /\bAUTOINCREMENT\b/i.test(item.sql))
         .map((item) => item.name);
-      const sourceSequences = new Map(freeze.sqliteSequence.map((entry) => [entry.name, entry.seq]));
-      const targetSequences = new Map((finalized.sqliteSequence ?? []).map((entry) => [entry.name, entry.seq]));
-      if (
-        !Array.isArray(finalized.sqliteSequence) ||
-        freeze.sqliteSequence.some((entry) => targetSequences.get(entry.name) !== entry.seq) ||
-        // SQLite creates a sequence row only after an AUTOINCREMENT table has
-        // received an insert. Both sides absent is valid for a never-used table.
-        autoIncrementTables.some((name) => sourceSequences.get(name) !== targetSequences.get(name))
-      ) {
+      const sequenceCheck = verifySqliteSequenceParity(
+        autoIncrementTables,
+        freeze.sqliteSequence,
+        finalized.sqliteSequence,
+      );
+      if (!sequenceCheck.ok) {
         throw new Error(`Migration sqlite_sequence mismatch for ${identity.supervisorKey}`);
       }
 

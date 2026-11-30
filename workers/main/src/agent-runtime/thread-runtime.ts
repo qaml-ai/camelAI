@@ -44,6 +44,10 @@ import { recordRuntimeAgentPrewarm, recordRuntimeSendTiming } from "./runtime-th
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { v2ThreadAgentKey, type DoHistorySeedResult, type HistorySeedRecord } from "./v2-history";
 import { recordWorkspaceThreadStreaming } from "../thread-status";
+import { reserveCamelCodeRuntimeTurn, settleCamelCodeRuntimeTurn } from "./camel-code-allowance";
+import { CamelCodeDailyLimitError } from "../user-llm-usage-policy";
+import type { CamelCodeAllowanceSnapshot } from "../../../../src/lib/camel-code-allowance";
+import { normalizeLlmModel } from "../../../../src/lib/llm-provider-config";
 
 /** How long a browser token lives; the watcher renews it a minute before. */
 export const BROWSER_TOKEN_TTL_SECONDS = 900;
@@ -69,7 +73,7 @@ export interface RuntimeThreadSender {
 
 export type RuntimeTurnResult =
   | { status: "accepted"; requestId: string; agentId: string; fallback: ThreadModelFallback | null }
-  | { status: "busy" | "error"; error: string; code?: string };
+  | { status: "busy" | "error"; error: string; code?: string; details?: CamelCodeAllowanceSnapshot };
 
 /** Whether threads run on the runtime here: either CamelRun v2 or self-host v1 is configured. */
 export function runtimeDirectThreadsEnabled(env: Partial<ChatEnv>): boolean {
@@ -91,7 +95,7 @@ export async function pinNewThreadToRuntime(
   if (!runtimeDirectThreadsEnabled(env)) return null;
   let route: Awaited<ReturnType<typeof resolveThreadRuntimeRoute>>["route"];
   try {
-    ({ route } = await resolveThreadRuntimeRoute(env, context));
+    ({ route } = await resolveThreadRuntimeRoute(env, context, { persistFallback: false }));
   } catch (error) {
     console.warn("[runtime-thread] new thread not pinned: its model did not resolve", error);
     return null;
@@ -127,7 +131,7 @@ export async function ensureLegacyThreadPromotedToV2(
   let thinkingLevel = preparedRun?.thinkingLevel ?? (typeof row.configured?.thinkingLevel === "string" ? row.configured.thinkingLevel : null);
   if (!preparedRun) {
     try {
-      const resolved = await resolveThreadRuntimeRoute(env, context);
+      const resolved = await resolveThreadRuntimeRoute(env, context, { persistFallback: false });
       if (resolved.route) {
         model = resolved.route.model;
         keyScope = resolved.route.kind === "scope" ? resolved.route.keyScope : null;
@@ -577,6 +581,8 @@ type RuntimeTurnInput = {
   text: string;
   clientMessageId: string;
   source?: string;
+  /** Trusted scheduler only: clock-triggered runs have separate plan bounds. */
+  skipCamelCodeAllowance?: boolean;
   waitUntil(promise: Promise<unknown>): void;
 };
 
@@ -629,12 +635,25 @@ async function sendRuntimeTurn(
   if (banned) return { status: "error", error: "Organization is blocked" };
   if ("refused" in prepared) return { status: "error", error: prepared.refused.message, code: prepared.refused.code };
   const { run } = prepared;
+  let allowance: Awaited<ReturnType<typeof reserveCamelCodeRuntimeTurn>> = null;
+  if (run.camelCodeHosted && !input.skipCamelCodeAllowance) {
+    try {
+      allowance = await reserveCamelCodeRuntimeTurn(env, context, input.clientMessageId, run.orgInfo);
+    } catch (error) {
+      if (error instanceof CamelCodeDailyLimitError) {
+        return { status: "error", error: error.message, code: error.code, details: error.details };
+      }
+      throw error;
+    }
+  }
   const name = resolveMessageAuthorDisplayName(sender.userName, sender.userEmail);
   // Running from when the message was taken, and before the prompt, so the
   // run's own events can end the mark but a quick run never finds it after.
   const marked = markThreadRunning(env, context, startedAt);
   let agentId: string;
   let request: { id?: unknown; state?: unknown; steeredInto?: unknown };
+  let usedV2 = input.row.runtimeVersion === "v2";
+  let promptStarted = false;
   try {
     const row = input.row.runtimeVersion === "v2"
       ? input.row
@@ -647,25 +666,29 @@ async function sendRuntimeTurn(
     // The message's uploads, attached as runtime files too (native images and
     // PDFs); alongside the configuration when the agent already exists.
     const v2 = row.runtimeVersion === "v2";
+    usedV2 = v2;
     const attach = v2 ? attachV2Uploads : attachUploads;
     const files = (row.agentId ? Promise.resolve(row.agentId) : configured)
       .then((id) => timed(timings, "uploads", () => attach(env, context, id, input.clientMessageId, text)));
     const [id, attached, promptText] = await Promise.all([configured, files, modelText(env, context, text), marked]);
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
-    const startV2Run = async (runFiles: typeof attached) => await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
-      method: "POST",
-      body: {
-        prompt: promptText,
-        actor: sender.userId,
-        ...(wireKeyScope ? { keyScope: wireKeyScope } : {}),
-        idempotencyKey: input.clientMessageId,
-        whileRunning: "queue",
-        wait: false,
-        ...(runFiles.length > 0 ? { files: runFiles } : {}),
-        ...(run.spendLimitUsd === null ? {} : { spendLimitUsd: run.spendLimitUsd }),
-      },
-    });
+    const startV2Run = async (runFiles: typeof attached) => {
+      promptStarted = true;
+      return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
+        method: "POST",
+        body: {
+          prompt: promptText,
+          actor: sender.userId,
+          ...(wireKeyScope ? { keyScope: wireKeyScope } : {}),
+          idempotencyKey: input.clientMessageId,
+          whileRunning: "queue",
+          wait: false,
+          ...(runFiles.length > 0 ? { files: runFiles } : {}),
+          ...(run.spendLimitUsd === null ? {} : { spendLimitUsd: run.spendLimitUsd }),
+        },
+      });
+    };
     request = v2
       ? await timed(timings, "prompt", async () => {
         try {
@@ -696,28 +719,54 @@ async function sendRuntimeTurn(
         id: result.idempotencyKey ?? result.id,
         state: ["completed", "failed", "cancelled"].includes(result.status) ? "completed" : result.status,
       }))
-      : await timed(timings, "prompt", () => runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
-      text: promptText,
-      ...(attached.length > 0 ? { files: attached } : {}),
-      from: { id: sender.userId, ...(name ? { name: name.slice(0, 200) } : {}) },
-      actor: sender.userId,
-      // The run's budget: what the org's and the user's limits leave now. It ends the run that
-      // spends it; a message that joins a running turn leaves that turn's budget as it was.
-      ...(run.spendLimitUsd !== null ? { spendLimit: { usd: run.spendLimitUsd } } : {}),
-      // Echoed on the user message: the page matches its optimistic bubble by it.
-      requestId: input.clientMessageId,
-      // A message sent while a turn runs joins it, as in the DO's chat; with
-      // none running it starts one.
-      whileRunning: "steer",
-      // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
-      metadata: runtimeMessageMetadata(context, input.source ?? "web"),
-    })) as { id?: unknown; state?: unknown; steeredInto?: unknown };
+      : await timed(timings, "prompt", () => {
+        promptStarted = true;
+        return runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
+          text: promptText,
+          ...(attached.length > 0 ? { files: attached } : {}),
+          from: { id: sender.userId, ...(name ? { name: name.slice(0, 200) } : {}) },
+          actor: sender.userId,
+          // The run's budget: what the org's and the user's limits leave now. It ends the run that
+          // spends it; a message that joins a running turn leaves that turn's budget as it was.
+          ...(run.spendLimitUsd !== null ? { spendLimit: { usd: run.spendLimitUsd } } : {}),
+          // Echoed on the user message: the page matches its optimistic bubble by it.
+          requestId: input.clientMessageId,
+          // A message sent while a turn runs joins it, as in the DO's chat; with
+          // none running it starts one.
+          whileRunning: "steer",
+          // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
+          metadata: runtimeMessageMetadata(context, input.source ?? "web"),
+        });
+      }) as { id?: unknown; state?: unknown; steeredInto?: unknown };
   } catch (error) {
+    // A failure before sending, or a definite runtime refusal, consumed no
+    // user turn. A lost response/5xx may already have accepted it: retain its
+    // receipt so a retry under the same id remains free and can settle it.
+    if (!promptStarted || (error instanceof RuntimeApiError && error.status >= 400 && error.status < 500)) {
+      await settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, false);
+    }
     if (await marked) await unmarkThreadRunning(env, context, startedAt);
     if (error instanceof RuntimeApiError && error.status === 429) {
       return { status: "busy", error: "The agent has too many messages queued; try again when it finishes." };
     }
     throw error;
+  }
+  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true));
+  // v2 fallbacks are per-turn: preserve the picker so replenished credits
+  // restore the chosen model. v1 retains its accepted-fallback persistence.
+  const fallback = run.fallback;
+  if (fallback && !usedV2) {
+    try {
+      const org = env.ORG.get(env.ORG.idFromName(context.orgId));
+      await org.updateThreadModel(
+        context.threadId,
+        normalizeLlmModel(fallback.toModel),
+        context.userId ?? undefined,
+        normalizeLlmModel(fallback.fromModel),
+      );
+    } catch (error) {
+      recordErrorEvent(env, { event: "runtime_thread_fallback_persist_failed", component: "runtime_thread", operation: "send", ...context, error });
+    }
   }
   // A retry of a request that already finished starts no run, whose events
   // would end the mark. A steer the running turn already read completes at
@@ -744,7 +793,7 @@ async function sendRuntimeTurn(
     status: "accepted",
     requestId: typeof request?.id === "string" ? request.id : input.clientMessageId,
     agentId,
-    fallback: run.fallback,
+    fallback,
   };
 }
 

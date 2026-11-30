@@ -18,6 +18,16 @@ export interface PlanContent {
   features: string[];
 }
 
+export function formatCamelCodePlanAllowance(plan: BillingPlan): string {
+  const limits = BILLING_PLAN_LIMITS[plan];
+  if (limits.camelCodeDailyMessagesPerSeat !== null) {
+    return `${limits.camelCodeDailyMessagesPerSeat} camelCode messages / day / paid seat`;
+  }
+  return limits.camelCodeDailyMessages === null
+    ? "Unlimited camelCode messages"
+    : `${limits.camelCodeDailyMessages} camelCode messages / day per organization`;
+}
+
 export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
   free: {
     // Not rendered by the upgrade picker. It exists to keep BillingPlan content
@@ -25,7 +35,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     tagline: "Try it out",
     ctaLabel: "Continue",
     ctaKind: "payg",
-    features: [],
+    features: [formatCamelCodePlanAllowance("free")],
   },
   payg: {
     // Internal legacy id for the Free plan. Credit purchases are exposed as a
@@ -33,7 +43,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     tagline: "",
     ctaLabel: "",
     ctaKind: "payg",
-    features: [],
+    features: [formatCamelCodePlanAllowance("payg")],
   },
   starter: {
     tagline: "Solo builders",
@@ -42,6 +52,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     ctaKind: "subscribe",
     features: [
       "$10 of model credits / mo (at cost)",
+      formatCamelCodePlanAllowance("starter"),
       "5× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "30 deployed apps",
@@ -59,6 +70,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     ctaKind: "subscribe",
     features: [
       "$40 of model credits / mo (at cost)",
+      formatCamelCodePlanAllowance("pro"),
       "20× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "Unlimited deployed apps",
@@ -75,6 +87,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     ctaKind: "subscribe",
     features: [
       "$50 of model credits / seat / mo",
+      formatCamelCodePlanAllowance("team"),
       "20× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "2 shared workspaces",
@@ -87,6 +100,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     ctaLabel: "Contact sales",
     ctaKind: "contact",
     features: [
+      formatCamelCodePlanAllowance("enterprise"),
       "Priority over free traffic on camelCode",
       "8 GB app database & 100× app usage limits",
       "SSO / SAML",

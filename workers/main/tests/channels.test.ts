@@ -39,6 +39,7 @@ import {
   getChannelThreadMapKey,
   getEmailReplyReferenceKey,
   getOrCreateChannelThread,
+  handleTerminalChannelRefusal,
 } from "../src/channels.js";
 
 function createMockKvStore(initial?: Record<string, string>) {
@@ -76,6 +77,38 @@ describe("channels", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     startChannelRuntimeTurnMock.mockResolvedValue(null);
+  });
+
+  it("preserves the typed daily-limit refusal from the runtime", async () => {
+    const refusal = { status: "error", code: "camel_code_daily_limit", error: "Daily limit reached" };
+    startChannelRuntimeTurnMock.mockResolvedValue(refusal);
+    expect(await enqueueChannelMessage({} as never, {
+      channelKind: "slack", threadId: "thread-1", workspaceId: "workspace-1", orgId: "org-1", userId: "user-1", message: "hello",
+    })).toEqual(refusal);
+  });
+
+  it.each(["slack", "discord", "telegram", "email"])("claims a %s refusal notice once, including failed delivery", async (kind) => {
+    const claim = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+    getOrgStubMock.mockReturnValue({ claimCamelCodeLimitNotice: claim });
+    const reply = vi.fn().mockRejectedValue(new Error("Provider unavailable"));
+    const input = {
+      result: { status: "error" as const, code: "camel_code_daily_limit", error: "Today's limit reached." },
+      kind, workspaceId: "ws-1", orgId: "org-1", messageId: "stable-id", reply,
+    };
+    const env = { WORKER_BASE_URL: "https://staging.camelai.dev" } as never;
+    expect(await handleTerminalChannelRefusal(env, input)).toBe(true);
+    expect(await handleTerminalChannelRefusal(env, input)).toBe(true);
+    expect(claim).toHaveBeenCalledWith({ kind, workspaceId: "ws-1", messageId: "stable-id" });
+    expect(reply).toHaveBeenCalledExactlyOnceWith("Today's limit reached.\n\nhttps://staging.camelai.dev/settings/organization/billing");
+  });
+
+  it("acknowledges daily limits when notice storage fails and leaves other errors retryable", async () => {
+    getOrgStubMock.mockReturnValue({ claimCamelCodeLimitNotice: vi.fn().mockRejectedValue(new Error("storage unavailable")) });
+    const reply = vi.fn();
+    const input = { result: { status: "error" as const, code: "camel_code_daily_limit" }, kind: "slack", workspaceId: "ws-1", orgId: "org-1", messageId: "stable-id", reply };
+    expect(await handleTerminalChannelRefusal({} as never, input)).toBe(true);
+    expect(reply).not.toHaveBeenCalled();
+    expect(await handleTerminalChannelRefusal({} as never, { ...input, result: { status: "error", code: "transient" } })).toBe(false);
   });
 
   it("starts a direct runtime thread's turn there, not through ChatThreadDO", async () => {

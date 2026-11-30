@@ -53,6 +53,7 @@ import { useCompletedTurns } from "@/hooks/use-completed-turns";
 import { useFreeTierUpgradePrompt } from "@/hooks/use-free-tier-upgrade-prompt";
 import { useBillingDialogPresence } from "@/hooks/use-billing-dialog-presence";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { useCamelCodeAllowance } from "@/hooks/use-camel-code-allowance";
 import { APP_BUILD_ID } from "@/lib/app-build-id";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PromptInput } from "@/components/prompt-input";
@@ -89,6 +90,7 @@ import { OpenAiSignInDialog } from "@/components/billing/openai-sign-in-dialog";
 import { ByokKeyDialog } from "@/components/onboarding/byok-key-dialog";
 import { CamelCodeWelcomeDialog } from "@/components/camel-code-welcome-dialog";
 import { CamelCodePickerAlert } from "@/components/camel-code-picker-alert";
+import { CamelCodeAllowanceIndicator } from "@/components/camel-code-allowance-indicator";
 import { ModelFallbackBanner } from "@/components/model-fallback-banner";
 import { ChatErrorNotice } from "@/components/chat-error-notice";
 import { ChatMessagesView } from "@/components/chat-messages-view";
@@ -271,6 +273,8 @@ type ChatAgentClient = {
 type SendMessageResult = {
   status: "accepted" | "busy" | "error";
   error?: string;
+  code?: string;
+  details?: unknown;
 };
 
 type ChatBillingAccessMode =
@@ -1261,9 +1265,18 @@ export default function Chat({
       ? getChatApiErrorPresentation(initialError, {
           llmProvider,
           threadModel,
+          isOrgAdmin,
         })
       : null,
   );
+  useEffect(() => {
+    if (error?.kind !== "camel_code_daily_limit") return;
+    const timer = window.setTimeout(
+      () => setError((current) => current === error ? null : current),
+      Math.max(0, error.allowance.resetsAt - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [error]);
   const [welcomeInput, setWelcomeInput] = useState(
     () => initialWelcomeInput ?? "",
   );
@@ -1329,6 +1342,25 @@ export default function Chat({
       hasEffectivePickerDefault,
     }),
   );
+  const { allowance: camelCodeAllowance, refresh: refreshCamelCodeAllowance } =
+    useCamelCodeAllowance({
+      workspaceId: resolvedWorkspaceId,
+      model: selectedThreadModel,
+      enabled: !readOnly,
+    });
+  useEffect(() => {
+    setError((current) =>
+      current?.kind === "camel_code_daily_limit" &&
+      (selectedThreadModel !== CAMEL_CODE_LLM_MODEL ||
+        (camelCodeAllowance !== null &&
+          (camelCodeAllowance.resetsAt > current.allowance.resetsAt ||
+            camelCodeAllowance.remaining === null ||
+            (camelCodeAllowance.limit !== current.allowance.limit &&
+              camelCodeAllowance.remaining !== null && camelCodeAllowance.remaining > 0))))
+        ? null
+        : current,
+    );
+  }, [selectedThreadModel, camelCodeAllowance]);
   const selectedThreadModelRef = useRef<LlmModel>(selectedThreadModel);
   const locationSearchRef = useRef(locationSearch);
 
@@ -1519,10 +1551,11 @@ export default function Chat({
         ? getChatApiErrorPresentation(initialError, {
             llmProvider,
             threadModel,
+            isOrgAdmin,
           })
         : null,
     );
-  }, [initialError, llmProvider, threadModel]);
+  }, [initialError, isOrgAdmin, llmProvider, threadModel]);
 
   useLayoutEffect(() => {
     if (
@@ -2315,9 +2348,10 @@ export default function Chat({
       getChatApiErrorPresentation(value, {
         llmProvider,
         threadModel: selectedThreadModel,
+        isOrgAdmin,
         ...context,
       }),
-    [llmProvider, selectedThreadModel],
+    [isOrgAdmin, llmProvider, selectedThreadModel],
   );
 
   const showChatError = useCallback(
@@ -2361,7 +2395,7 @@ export default function Chat({
   );
 
   const failPendingMessageDelivery = useCallback(
-    (message: string, options?: { preserveReady?: boolean }): boolean => {
+    (message: unknown, options?: { preserveReady?: boolean }): boolean => {
       const failedMessages = getUnacceptedPendingUserMessages();
       if (failedMessages.length === 0) {
         return false;
@@ -2769,6 +2803,7 @@ export default function Chat({
           { timeout: SEND_ACK_TIMEOUT_MS },
         )
         .then((result) => {
+          refreshCamelCodeAllowance();
           if (result.status === "accepted") {
             sendTracker.accepted();
             trackNewChatStage(activeThreadId, "first_send_accepted");
@@ -2785,7 +2820,7 @@ export default function Chat({
           }
 
           failPendingMessageDelivery(
-            result.error ||
+            result.code === "camel_code_daily_limit" ? result : result.error ||
               (result.status === "busy"
                 ? "The agent is busy. I restored your message as a draft so you can try again."
                 : "Failed to send message"),
@@ -2818,7 +2853,7 @@ export default function Chat({
           }
         });
     },
-    [failPendingMessageDelivery, markPendingDeliveryDraftAccepted],
+    [failPendingMessageDelivery, markPendingDeliveryDraftAccepted, refreshCamelCodeAllowance],
   );
 
   // Version-skew check (src/lib/version-skew.ts): a stale bundle that just
@@ -3157,6 +3192,7 @@ export default function Chat({
     clearPendingDeliveryDraft();
     if (id) {
       billingRefreshSequenceRef.current += 1;
+      refreshCamelCodeAllowance();
       refreshBillingCreditStatusAfterTurn(
         `${id}:turn:${billingRefreshSequenceRef.current}`,
       );
@@ -3168,6 +3204,7 @@ export default function Chat({
     completeActiveManualCompaction,
     clearPendingDeliveryDraft,
     refreshBillingCreditStatusAfterTurn,
+    refreshCamelCodeAllowance,
     getUnacceptedPendingUserMessages,
   ]);
 
@@ -4743,6 +4780,10 @@ export default function Chat({
                     className="mb-2 shrink-0"
                   />
                 ) : null}
+                <CamelCodeAllowanceIndicator
+                  allowance={camelCodeAllowance}
+                  model={selectedThreadModel}
+                />
                 <PromptInput
                   className="shrink-0"
                   value={input}
@@ -4934,6 +4975,12 @@ export default function Chat({
                   onAttachmentRemove={handleAttachmentRemove}
                   isCreatingThread={isSubmittingNewThread}
                   model={selectedThreadModel}
+                  composerNotice={
+                    <CamelCodeAllowanceIndicator
+                      allowance={camelCodeAllowance}
+                      model={selectedThreadModel}
+                    />
+                  }
                   onModelChange={handleThreadModelChange}
                   modelOptions={availableThreadModels}
                   isOrgAdmin={isOrgAdmin}

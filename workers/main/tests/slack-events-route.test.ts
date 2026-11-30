@@ -83,6 +83,7 @@ function slackInstallationRegistry() {
 
 function createSlackOrgNamespace(encryptedCredentials: string) {
   const orgStub = {
+    claimCamelCodeLimitNotice: vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false),
     getWorkspaceRecord: vi.fn(async () => ({
       id: 'ws-1',
       org_id: 'org-1',
@@ -387,6 +388,37 @@ describe('handleSlackEvents', () => {
     expect(slackBusyRetryDelaySeconds(5)).toBe(150);
     expect(slackBusyRetryDelaySeconds(99)).toBe(300);
     expect(slackBusyRetryDelaySeconds(Number.NaN)).toBe(30);
+  });
+
+  it.each([false, true])('acks a daily-limit refusal once with a stable event id when ts is missing (reply fails: %s)', async (replyFails) => {
+    const kv = createMockKV();
+    await kv.put('channel_thread:slack:ws-1:slack-int:t123:c123:dm', 'thread-1');
+    const encrypted = await encryptCredentials({ access_token: 'xoxb-token', team_id: 'T123', bot_user_id: 'B123' }, 'secret');
+    const startInitialUserMessage = vi.fn(async () => ({ status: 'error', code: 'camel_code_daily_limit', error: "You've used today's 25 free camelCode messages." }));
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      if (replyFails) throw new Error('Slack unavailable');
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const env = {
+      APP_KV: kv,
+      SLACK_TEAM_REGISTRY: slackInstallationRegistry().namespace,
+      INTEGRATION_SECRET_KEY: 'secret',
+      WORKER_BASE_URL: 'https://staging.camelai.dev',
+      ORG: createSlackOrgNamespace(encrypted),
+      CHAT_THREAD: { idFromName: (id: string) => id, get: () => ({ startInitialUserMessage }) },
+    };
+    const message = {
+      body: { payload: { type: 'event_callback', team_id: 'T123', event_id: 'EvNoTs', event: { type: 'message', channel: 'C123', channel_type: 'im', user: 'U123', text: 'hello' } }, received_at: Date.now() },
+      attempts: 1, ack: vi.fn(), retry: vi.fn(),
+    };
+    await handleSlackEventsQueue({ messages: [message] } as never, env as never);
+    await handleSlackEventsQueue({ messages: [message] } as never, env as never);
+    expect(message.ack).toHaveBeenCalledTimes(2);
+    expect(message.retry).not.toHaveBeenCalled();
+    expect(startInitialUserMessage.mock.calls[0]?.[0]).toMatchObject({ clientMessageId: 'slack:T123:C123:event:EvNoTs' });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string).text).toContain('https://staging.camelai.dev/settings/organization/billing');
   });
 
   it('never acks a failing message in code: the platform dead-letters it after max_retries', async () => {

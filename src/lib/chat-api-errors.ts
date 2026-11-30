@@ -1,5 +1,11 @@
 import type { LlmModel, LlmProvider } from "@/types";
 import { isLlmModelCoveredByByokProvider } from "./llm-provider-config";
+import { isBillingPlan } from "./billing-plans";
+import {
+  camelCodeDailyLimitMessage,
+  type CamelCodeAllowanceRecovery,
+  type CamelCodeAllowanceSnapshot,
+} from "./camel-code-allowance";
 
 export const CREDIT_SEND_BLOCKED_MESSAGE =
   "Message not sent — top up credits or add an API key to continue.";
@@ -9,15 +15,24 @@ export interface ChatApiErrorDetails {
   status: number | null;
   providerErrorType: string | null;
   providerMessage: string | null;
+  camelCodeAllowance: CamelCodeAllowanceSnapshot | null;
 }
 
 export interface ChatApiErrorContext {
   billingSource?: "byok" | "hosted" | null;
   llmProvider?: LlmProvider | null;
   threadModel?: LlmModel | null;
+  isOrgAdmin?: boolean;
 }
 
 export type ChatApiErrorPresentation =
+  | {
+      kind: "camel_code_daily_limit";
+      title: string;
+      message: string;
+      allowance: CamelCodeAllowanceSnapshot;
+      actions: Array<{ href: string; label: string }>;
+    }
   | {
       kind: "billing_action";
       title: string;
@@ -168,6 +183,40 @@ function extractProviderMessage(parsed: unknown): string | null {
   return null;
 }
 
+function extractCamelCodeAllowance(parsed: unknown): CamelCodeAllowanceSnapshot | null {
+  const root = objectRecord(parsed);
+  const nestedError = objectRecord(root?.error);
+  const source = nestedError?.code === "camel_code_daily_limit" ? nestedError : root;
+  if (source?.code !== "camel_code_daily_limit") return null;
+  const details = objectRecord(source.details);
+  if (
+    !details ||
+    typeof details.plan !== "string" || !isBillingPlan(details.plan) ||
+    typeof details.limit !== "number" || !Number.isFinite(details.limit) || details.limit < 0 ||
+    typeof details.count !== "number" || !Number.isFinite(details.count) || details.count < 0 ||
+    typeof details.resetsAt !== "number" || !Number.isFinite(details.resetsAt)
+  ) return null;
+  const recovery = objectRecord(details.recovery);
+  const validRecovery = recovery &&
+    (recovery.kind === "free" || recovery.kind === "switch_model" ||
+      recovery.kind === "buy_credits" || recovery.kind === "payment_required") &&
+    typeof recovery.canManageBilling === "boolean" && typeof recovery.hasByok === "boolean"
+    ? {
+        kind: recovery.kind,
+        canManageBilling: recovery.canManageBilling,
+        hasByok: recovery.hasByok,
+      } satisfies CamelCodeAllowanceRecovery
+    : undefined;
+  return {
+    plan: details.plan,
+    limit: details.limit,
+    count: details.count,
+    remaining: Math.max(0, details.limit - details.count),
+    resetsAt: details.resetsAt,
+    recovery: validRecovery,
+  };
+}
+
 export function parseChatApiError(error: unknown): ChatApiErrorDetails {
   const rawMessage = valueToRawMessage(error);
   const parsed =
@@ -184,6 +233,7 @@ export function parseChatApiError(error: unknown): ChatApiErrorDetails {
     status,
     providerErrorType,
     providerMessage,
+    camelCodeAllowance: extractCamelCodeAllowance(parsed),
   };
 }
 
@@ -243,6 +293,43 @@ export function getChatApiErrorPresentation(
 ): ChatApiErrorPresentation {
   const details = parseChatApiError(error);
   const message = details.providerMessage || "An unknown error occurred";
+
+  if (details.camelCodeAllowance) {
+    const allowance = details.camelCodeAllowance;
+    const recovery: CamelCodeAllowanceRecovery = {
+      ...(allowance.recovery ?? {
+        kind: allowance.plan === "free" || allowance.plan === "payg" ? "free" : "buy_credits",
+        canManageBilling: context.isOrgAdmin === true,
+        hasByok: Boolean(context.llmProvider),
+      }),
+    };
+    // The current viewer's role also applies when replaying a saved refusal.
+    if (context.isOrgAdmin === false) recovery.canManageBilling = false;
+    const resolvedAllowance = { ...allowance, recovery };
+    const actions: Array<{ href: string; label: string }> = [];
+    if (recovery.canManageBilling) {
+      if (recovery.kind === "payment_required") {
+        actions.push({ href: "/settings/organization/billing", label: "Update payment method" });
+      } else {
+        if (recovery.kind === "buy_credits" || allowance.plan === "team") {
+          actions.push({ href: "/settings/organization/usage?action=topup", label: "Buy credits" });
+        }
+        if (allowance.plan !== "team") {
+          actions.push({ href: "/settings/organization/billing?view=plans", label: "Upgrade" });
+        }
+      }
+      if (!recovery.hasByok) {
+        actions.push({ href: "/settings/organization/ai-provider", label: "Use your own model key" });
+      }
+    }
+    return {
+      kind: "camel_code_daily_limit",
+      title: "Today's camelCode allowance is used up",
+      message: camelCodeDailyLimitMessage(resolvedAllowance),
+      allowance: resolvedAllowance,
+      actions,
+    };
+  }
 
   const lowerMessage = message.toLowerCase();
   if (isOpenAiSubscriptionReconnectRequired(lowerMessage)) {

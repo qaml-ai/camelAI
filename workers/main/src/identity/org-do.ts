@@ -29,6 +29,8 @@ import {
   generateDefaultAvatar,
   validateAvatarContent,
 } from "../../../../src/lib/avatar";
+import { getCamelCodeAllowancePlan } from "../../../../src/lib/camel-code-allowance";
+import { isSelfhostRuntime } from "../../../../src/lib/selfhost-runtime";
 import { DEFAULT_THREAD_TITLE } from "../../../../src/lib/thread-title";
 import {
   normalizeChannelIndicatorKind,
@@ -144,6 +146,15 @@ import {
   type UserLlmUsageReport,
   type UserLlmUsageReportQuery,
 } from "./org/usage-controls";
+import {
+  OrgCamelCodeAllowance,
+  ignoreMissingAllowanceTable,
+  type CamelCodeDailyAllowanceInput,
+  type CamelCodeAllowanceState,
+  type ClaimCamelCodeLimitNoticeInput,
+  type ReserveCamelCodeDailyMessageInput,
+  type SettleCamelCodeDailyMessageInput,
+} from "./org/camel-code-allowance";
 
 // Re-export for consumers that import from this module
 export type { OrgRole, BillingStatus } from "../../../../src/types";
@@ -896,6 +907,7 @@ export interface OrgBillingStateUpdate {
   billing_customer_id?: string | null;
   billing_subscription_id?: string | null;
   billing_subscription_status?: string | null;
+  billing_subscription_canceled?: boolean;
   billing_trial_started_at?: number | null;
   billing_trial_ends_at?: number | null;
   billing_credit_purchase_total_cents?: number;
@@ -1272,6 +1284,18 @@ export class OrgDO extends DurableObject<DOEnv> {
         this.sql.exec("SELECT 1 FROM members WHERE user_id = ?", userId).toArray().length > 0,
       transactionSync: (callback) => this.ctx.storage.transactionSync(callback),
     }));
+  }
+
+  private get camelCodeAllowance(): OrgCamelCodeAllowance {
+    return new OrgCamelCodeAllowance({
+      sql: this.sql,
+      org: () => {
+        const org = this.getInfoSync();
+        if (!org) throw new Error("Organization not found");
+        return org;
+      },
+      transactionSync: (callback) => this.ctx.storage.transactionSync(callback),
+    });
   }
 
   private getOrgIndexKey(orgId: string): string {
@@ -2569,6 +2593,25 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.ensureColumn("integrations", "refresh_failures", "INTEGER NOT NULL DEFAULT 0");
     }
 
+    let camelCodeSchemaReady = true;
+    if (version < 55) {
+      try {
+        OrgCamelCodeAllowance.ensureSchema(this.sql);
+      } catch {
+        // This optional counter must not prevent the org's other RPCs from
+        // starting. Leave V55 pending so the next instantiation retries it;
+        // allowance reads/writes also fail open at the admission boundary.
+        camelCodeSchemaReady = false;
+        recordErrorEvent(this.env, {
+          event: "camel_code_daily_limit_error",
+          component: "camel_code_allowance",
+          operation: "initialize",
+          status: "fail_open",
+          error: new Error("camelCode allowance initialization failed"),
+        });
+      }
+    }
+
     // usage_spend.chargeable_cost_usd is the O(1) running total the credit
     // gates read instead of scanning usage_log. Keyed on the column rather
     // than the schema version: adding it backfills it from the ledger once.
@@ -2605,9 +2648,10 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec("ALTER TABLE thread_runtime ADD COLUMN runtime_version TEXT NOT NULL DEFAULT 'v1'");
     }
 
-    const CURRENT_SCHEMA_VERSION = 54;
-    if (version < CURRENT_SCHEMA_VERSION) {
-      this.ctx.storage.kv.put("schemaVersion", CURRENT_SCHEMA_VERSION);
+    const CURRENT_SCHEMA_VERSION = 55;
+    const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
+    if (version < completedSchemaVersion) {
+      this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
     }
 
     this.workerScriptsHasPreviewColumns =
@@ -4202,6 +4246,11 @@ export class OrgDO extends DurableObject<DOEnv> {
         billing_credit_purchase_total_cents:
           (existingOrg.billing_credit_purchase_total_cents ?? 0) +
           normalizedAmountCents,
+        // Purchasing PAYG credits explicitly resumes credit-billed access
+        // after cancellation, just like choosing PAYG in billing settings.
+        ...(existingOrg.billing_plan === "payg"
+          ? { billing_subscription_canceled: false }
+          : {}),
       };
 
       this.sql.exec(
@@ -8379,6 +8428,10 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec("DELETE FROM audit_log");
     this.sql.exec("DELETE FROM worker_scripts");
     this.sql.exec("DELETE FROM threads");
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_message_attempts"));
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_message_receipts"));
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_daily_usage"));
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_limit_notices"));
     this.deleteRuntimeAgents(
       this.sql.exec<{ agent_id: string; runtime_version: "v1" | "v2" | null }>(
         "SELECT agent_id, runtime_version FROM thread_runtime WHERE agent_id IS NOT NULL",
@@ -9247,6 +9300,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!existing) return false;
     const runtime = this.getThreadRuntime(id);
     const agentId = runtime?.agentId;
+    this.camelCodeAllowance.deleteThread(id);
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     this.markMirrorDirty("thread", id);
     this.sql.exec("DELETE FROM thread_runtime WHERE thread_id = ?", id);
@@ -10679,6 +10733,77 @@ export class OrgDO extends DurableObject<DOEnv> {
     input: CheckUserLlmUsageAccessInput,
   ): UserLlmUsageAccessResult {
     return this.usageControls.checkAccess(input);
+  }
+
+  private camelCodeAllowanceState(input: CamelCodeDailyAllowanceInput): CamelCodeAllowanceState {
+    const org = input.orgInfo ?? this.getInfoSync();
+    if (!org) throw new Error("Organization not found");
+    // A caller supplies the snapshot already fetched by turn preparation. This
+    // method remains the sole RPC for allowance, recovery and exemption state.
+    // Read only org state and explicit operator configuration. Never infer a
+    // billing exemption from the creator's mutable UserDO privileges.
+    const explicitlyExempt = (this.env.CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS ?? "")
+      .split(",")
+      .some((value) => value.trim() !== "" && (value.trim() === org.id || value.trim() === org.slug));
+    const exempt = explicitlyExempt || isSelfhostRuntime(this.env) || org.billing_status === "enterprise";
+    const member = input.userId ? this.sql.exec<{ role: string }>(
+      "SELECT role FROM members WHERE user_id = ?", input.userId,
+    ).toArray()[0] : undefined;
+    const status = org.billing_status;
+    const plan = getCamelCodeAllowancePlan(org);
+    const spentCents = Math.round(this.getCreditChargeableSpendUsd() * 100);
+    const creditCents = (org.billing_credit_purchase_total_cents ?? 0) + (org.billing_credit_grant_total_cents ?? 0);
+    const kind = status === "past_due" || status === "canceled" || org.billing_subscription_canceled
+      ? "payment_required"
+      : plan === "payg" || plan === "free"
+        ? "free"
+        : creditCents > spentCents ? "switch_model" : "buy_credits";
+    return {
+      org,
+      exempt,
+      recovery: {
+        kind,
+        canManageBilling: member?.role === "owner" || member?.role === "admin",
+        hasByok: Boolean(this.getLlmProviderConfig() || this.getOpenAiSubscription()),
+      },
+    };
+  }
+
+  getCamelCodeDailyAllowance(input: number | CamelCodeDailyAllowanceInput = {}) {
+    const options = typeof input === "number" ? { nowMs: input } : input;
+    const state = this.camelCodeAllowanceState(options);
+    const snapshot = this.camelCodeAllowance.get(options.nowMs ?? Date.now(), state);
+    return options.observe ? { ...snapshot, limit: null, remaining: null } : snapshot;
+  }
+
+  reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
+    const state = this.camelCodeAllowanceState(input);
+    if (state.exempt) {
+      recordObservabilityEvent(this.env, {
+        event: "camel_code_daily_limit_exemption",
+        component: "camel_code_allowance",
+        operation: isSelfhostRuntime(this.env) ? "selfhost" : state.org.billing_status === "enterprise" ? "enterprise" : "configured_org",
+        status: "exempt",
+        orgId: state.org.id,
+        userId: input.userId,
+        workspaceId: input.workspaceId,
+        model: getCamelCodeAllowancePlan(state.org),
+        count: 1,
+      });
+    }
+    return this.camelCodeAllowance.reserve(input, state);
+  }
+
+  hasCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
+    return this.camelCodeAllowance.hasLimitNotice(input);
+  }
+
+  claimCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
+    return this.camelCodeAllowance.claimLimitNotice(input);
+  }
+
+  settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput): void {
+    this.camelCodeAllowance.settle(input);
   }
 
   getUserLlmUsageReport(query: UserLlmUsageReportQuery): UserLlmUsageReport {

@@ -44,7 +44,7 @@ import type { WorkspaceCronDO } from "../src/workspace-cron";
 import { createOrg, createUser, listUserWorkspaces, type TestEnv } from "./test-helpers";
 
 const ROW = { threadId: "t1", agentId: "agt_1", model: "m", keyScope: "hosted", configured: null, createdAt: 1, updatedAt: 1 };
-const request = { orgId: "org1", workspaceId: "ws1", threadId: "t1", userId: "creator-1", runId: "run-1", message: "Summarize the week." };
+const request = { orgId: "org1", workspaceId: "ws1", threadId: "t1", userId: "creator-1", runId: "run-1", trigger: "schedule" as const, message: "Summarize the week." };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -89,6 +89,7 @@ describe("startScheduledRuntimeTurn", () => {
       sender: { userId: "creator-1", userName: "Scheduler" },
       clientMessageId: "run-1",
       source: "scheduled prompt",
+      skipCamelCodeAllowance: true,
     });
     expect(input.text).toContain(RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION);
     // The outcome tool as the runtime names it, never the in-DO name.
@@ -101,6 +102,11 @@ describe("startScheduledRuntimeTurn", () => {
     runtimeApiMock.mockResolvedValue({ requests: [{ state: "running", method: "prompt" }] });
     expect(await startScheduledRuntimeTurn({} as ChatEnv, request)).toEqual({ status: "busy", error: "Thread is busy with another run" });
     expect(startRuntimeTurnMock).not.toHaveBeenCalled();
+  });
+
+  it("counts manual run-now turns with the run id as the retry key", async () => {
+    expect(await startScheduledRuntimeTurn({} as ChatEnv, { ...request, trigger: "manual" })).toEqual({ status: "accepted" });
+    expect(startRuntimeTurnMock.mock.calls[0][1]).toMatchObject({ clientMessageId: "run-1", skipCamelCodeAllowance: false });
   });
 
   it.each(["queued", "running", "input_required"])("leaves the schedule alone while the v2 agent is %s", async (status) => {
@@ -201,7 +207,7 @@ describe("WorkspaceCronDO scheduled run outcomes for direct threads", () => {
     });
     await cron.runScheduledPromptNow(workspaceId, prompt.id);
     expect(startRuntimeTurnMock).toHaveBeenCalledTimes(1);
-    expect(startRuntimeTurnMock.mock.calls[0][1]).toMatchObject({ sender: { userId, userName: "Scheduler" } });
+    expect(startRuntimeTurnMock.mock.calls[0][1]).toMatchObject({ sender: { userId, userName: "Scheduler" }, skipCamelCodeAllowance: false });
   });
 
   it("gives a prompt whose thread can never move a new thread, and runs it there with a note", async () => {

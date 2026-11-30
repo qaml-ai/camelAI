@@ -13,6 +13,7 @@
  */
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import { formatAttributedUserMessage } from "../chat-author-attribution.js";
+import { recordErrorEvent } from "../observability.js";
 import { RUNTIME_REQUEST_ID } from "../../../../src/lib/agent-runtime-shared.js";
 import { runtimeDirectThreadsEnabled, startRuntimeTurn } from "./thread-runtime.js";
 import { directRuntimeRow, moveThreadForSend, type UnmovableReason } from "./thread-migration.js";
@@ -34,7 +35,7 @@ export interface ChannelTurnRequest {
 
 /** "unmovable": the thread can never move to the runtime (`reason`); the caller re-homes the conversation. */
 export type ChannelTurnResult =
-  | { status: "accepted" | "busy" | "error"; error?: string }
+  | { status: "accepted" | "busy" | "error"; error?: string; code?: string }
   | { status: "unmovable"; reason: UnmovableReason };
 
 /** A relay thread's runtime agent, as ChatThreadDO hands it over. */
@@ -158,8 +159,21 @@ export async function startChannelRuntimeTurn(env: ChatEnv, request: ChannelTurn
   });
   await Promise.allSettled(pending);
   if (result.status !== "accepted") {
-    await restoreChannelHistoryNotes(env, request.threadId, notes);
-    return { status: result.status, error: result.error };
+    try {
+      await restoreChannelHistoryNotes(env, request.threadId, notes);
+    } catch (error) {
+      if (result.code !== "camel_code_daily_limit") throw error;
+      recordErrorEvent(env, {
+        event: "channel_history_notes_restore_failed",
+        component: "channel",
+        operation: request.channelKind,
+        orgId: request.orgId,
+        workspaceId: request.workspaceId,
+        threadId: request.threadId,
+        error,
+      });
+    }
+    return { status: result.status, error: result.error, code: result.code };
   }
   return { status: "accepted" };
 }

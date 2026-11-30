@@ -10,6 +10,15 @@ export function normalizeOrgBillingFields(info: Organization): boolean {
     info.billing_status = "inactive";
     changed = true;
   }
+  // Completed cancellations normalize to payg below. Keep enough state to
+  // present cancellation recovery without changing credit-billed model access.
+  if (info.billing_status === "canceled" && !info.billing_subscription_canceled) {
+    info.billing_subscription_canceled = true;
+    changed = true;
+  } else if (["active", "trialing", "enterprise"].includes(info.billing_status) && info.billing_subscription_canceled) {
+    info.billing_subscription_canceled = false;
+    changed = true;
+  }
   const subscriptionStatus = info.billing_subscription_status?.trim();
   const hasRecoverableSubscription =
     Boolean(info.billing_subscription_id?.trim()) &&

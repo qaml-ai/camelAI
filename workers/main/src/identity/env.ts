@@ -32,4 +32,6 @@ export interface DOEnv {
   SLACK_CLIENT_SECRET?: string;
   CF_ACCOUNT_ID?: string;
   CF_DISPATCH_NAMESPACE?: string;
+  /** Comma-separated org IDs or slugs exempt from camelCode daily limits. */
+  CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS?: string;
 }

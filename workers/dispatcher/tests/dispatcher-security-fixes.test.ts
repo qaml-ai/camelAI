@@ -12,6 +12,7 @@ import {
 } from '../src/dynamic/migration-protocol';
 import { OutboundGate, type OutboundGateProps } from '../src/dynamic/outbound-gate';
 import { DynamicAIVirtualBinding } from '../src/dynamic/service-proxies';
+import { generateDynamicWorkerWrapperSource } from '../src/dynamic/wrapper-generator';
 import {
   TenantObjectSupervisorDO,
   type SupervisorIdentity,
@@ -526,5 +527,94 @@ describe('Bug 6: OutboundGate strips chiridion migration signature and timestamp
     expect(seenHeaders[0]!.has(MIGRATION_TS_HEADER)).toBe(false);
     expect(seenHeaders[0]!.has('x-camelai-selfhost-do-bridge')).toBe(false);
     expect(seenHeaders[0]!.get('x-custom-keep')).toBe('yes');
+  });
+});
+
+describe('Bug 7: wrapper isolates __CHIRIDION_* env keys and snapshots __CHIRIDION_QUOTA_LIMITS immutably', () => {
+  it('hides __CHIRIDION_* from tenantEnv and ignores post-construction mutations to env.__CHIRIDION_QUOTA_LIMITS', () => {
+    const src = generateDynamicWorkerWrapperSource({
+      schemaVersion: 2,
+      appId: 'quota-test--org1',
+      scriptName: 'quota-test',
+      dispatchScriptName: 'quota-test--org1',
+      orgId: 'org-1',
+      orgSlug: 'org1',
+      workspaceId: 'ws-1',
+      bundleSha: 'v1',
+      createdAt: '2026-11-30T00:00:00Z',
+      compatibilityDate: '2026-06-09',
+      compatibilityFlags: ['nodejs_compat'],
+      mainModule: 'index.js',
+      modules: {},
+      bindings: [],
+      doBindings: { STORE: 'Store' },
+      doClasses: ['Store'],
+      hasAssets: false,
+      hasCodemodeLoader: false,
+    });
+    const executable = src
+      .replace(/^import\s+.*$/gm, '')
+      .replace(/^export\s+class\s+/gm, 'class ')
+      .replace(/^export\s+default\s+[\s\S]*$/m, '');
+    class FakeDurableObject {
+      constructor(public ctx: unknown, public env: unknown) {}
+    }
+    const { ChiridionMeteredDurableObject } = new Function(
+      'DurableObject',
+      `"use strict";\n${executable}\nreturn { ChiridionMeteredDurableObject };`,
+    )(FakeDurableObject) as {
+      ChiridionMeteredDurableObject: new (ctx: unknown, env: unknown) => {
+        __tenantEnv: Record<string, unknown>;
+      };
+    };
+
+    class FakeSqlStorage {
+      constructor(private _dbSize: number) {}
+      get databaseSize() {
+        return this._dbSize;
+      }
+      exec() {
+        return {
+          columnNames: ['ok'],
+          rowsRead: 1,
+          rowsWritten: 5,
+          next: () => ({ done: true, value: undefined }),
+          toArray: () => [],
+          one: () => ({ ok: 1 }),
+          raw: () => [][Symbol.iterator](),
+          [Symbol.iterator]: () => [][Symbol.iterator](),
+        };
+      }
+    }
+
+    const liveLimits = {
+      maxDbSizeBytes: 500,
+      maxRowsWrittenPerEvent: 8,
+      maxRowsReadPerEvent: 50,
+      maxRowsWrittenPerDay: 50,
+      maxRowsReadPerDay: 50,
+    };
+    const sql = new FakeSqlStorage(900);
+    const doInstance = new ChiridionMeteredDurableObject(
+      { storage: { sql } },
+      {
+        PUBLIC_VAR: 'hello',
+        __CHIRIDION_APP_ID: 'quota-test--org1',
+        __CHIRIDION_DO_BINDINGS: { STORE: 'Store' },
+        __CHIRIDION_DO_ROUTER: { fetchObject: vi.fn(), rpcObject: vi.fn() },
+        __CHIRIDION_QUOTA_LIMITS: liveLimits,
+      },
+    );
+
+    expect(Object.getPrototypeOf(doInstance.__tenantEnv)).toBeNull();
+    expect(doInstance.__tenantEnv.__CHIRIDION_QUOTA_LIMITS).toBeUndefined();
+    expect(doInstance.__tenantEnv.__CHIRIDION_DO_ROUTER).toBeUndefined();
+    expect(doInstance.__tenantEnv.PUBLIC_VAR).toBe('hello');
+    expect(doInstance.__tenantEnv.STORE).toBeDefined();
+
+    // Mutate live limits to zero after construction — quotas must remain enforced
+    liveLimits.maxDbSizeBytes = 0;
+    liveLimits.maxRowsWrittenPerEvent = 0;
+    expect(() => sql.exec()).toThrow(/db_size_bytes/);
   });
 });

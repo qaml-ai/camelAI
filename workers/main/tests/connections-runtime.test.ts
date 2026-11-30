@@ -4065,6 +4065,135 @@ describe('connections runtime', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('blocks mutating authenticated_fetch methods on read_only connections while permitting GET, HEAD, read-classified imported POST, and operation_policy all', async () => {
+    const definition = {
+      schemaVersion: 1,
+      slug: 'search-api',
+      displayName: 'Search API',
+      surface: 'rest',
+      source: 'discovered',
+      sourceUrl: 'https://integrations.sh/api/search.example.com/surface',
+      baseUrl: 'https://api.example.com/v2',
+      auth: [{ kind: 'bearer' }],
+      provenance: { kind: 'discovered' },
+      operations: [
+        {
+          id: 'items.search',
+          name: 'searchItems',
+          method: 'POST',
+          path: '/items/search',
+          access: 'read',
+          inputSchema: { type: 'object' },
+        },
+        {
+          id: 'items.delete',
+          name: 'deleteItem',
+          method: 'DELETE',
+          path: '/items/{itemId}',
+          access: 'write',
+          inputSchema: { type: 'object' },
+        },
+      ],
+    };
+
+    const readOnlyImportedRecords = [integration({
+      id: 'imported_ro',
+      integration_type: 'other',
+      name: 'example',
+      category: 'saas',
+      config: JSON.stringify({
+        base_url: 'https://api.example.com/v2',
+        auth_type: 'bearer',
+        operation_policy: 'read_only',
+        restrict_to_base_origin: true,
+      }),
+      credentials_encrypted: await encryptedCredentials({ api_key: 'secret-token' }),
+      definition_id: 'def_search',
+      definition: JSON.stringify(definition),
+    })];
+
+    const standaloneReadOnlyRecords = [integration({
+      id: 'standalone_ro',
+      integration_type: 'other',
+      name: 'readonly-api',
+      category: 'saas',
+      config: JSON.stringify({
+        base_url: 'https://api.example.com/v2',
+        auth_type: 'bearer',
+        operation_policy: 'read_only',
+        restrict_to_base_origin: true,
+      }),
+      credentials_encrypted: await encryptedCredentials({ api_key: 'secret-token' }),
+    })];
+
+    const allPolicyRecords = [integration({
+      id: 'imported_all',
+      integration_type: 'other',
+      name: 'writable',
+      category: 'saas',
+      config: JSON.stringify({
+        base_url: 'https://api.example.com/v2',
+        auth_type: 'bearer',
+        operation_policy: 'all',
+        restrict_to_base_origin: true,
+      }),
+      credentials_encrypted: await encryptedCredentials({ api_key: 'secret-token' }),
+      definition_id: 'def_search',
+      definition: JSON.stringify(definition),
+    })];
+
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      return Response.json({ ok: true, method: init?.method ?? 'GET' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Mutating HTTP methods via authenticated_fetch are blocked on read_only imported connection
+    for (const httpMethod of ['DELETE', 'POST', 'PUT', 'PATCH']) {
+      await expect(invokeConnectionMethod(envWith(readOnlyImportedRecords), context, {
+        connection: 'otherExample',
+        method: 'fetch',
+        input: { input: '/items/item-1', init: { method: httpMethod } },
+      })).rejects.toMatchObject({ status: 403, code: 'CONNECTION_POLICY_BLOCKED' });
+    }
+    // Also blocked on standalone (non-imported) connection with explicit operation_policy: "read_only"
+    for (const httpMethod of ['DELETE', 'POST', 'PUT', 'PATCH']) {
+      await expect(invokeConnectionMethod(envWith(standaloneReadOnlyRecords), context, {
+        connection: 'otherReadonlyApi',
+        method: 'fetch',
+        input: { input: '/items/item-1', init: { method: httpMethod } },
+      })).rejects.toMatchObject({ status: 403, code: 'CONNECTION_POLICY_BLOCKED' });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. GET and HEAD succeed on read_only connections
+    await expect(invokeConnectionMethod(envWith(readOnlyImportedRecords), context, {
+      connection: 'otherExample',
+      method: 'fetch',
+      input: { input: '/items/item-1', init: { method: 'GET' } },
+    })).resolves.toMatchObject({ status: 200 });
+    await expect(invokeConnectionMethod(envWith(readOnlyImportedRecords), context, {
+      connection: 'otherExample',
+      method: 'fetch',
+      input: { input: '/items/item-1', init: { method: 'HEAD' } },
+    })).resolves.toMatchObject({ status: 200 });
+
+    // 3. Imported read-classified POST operation still succeeds via callImportedIntegrationOperation
+    await expect(invokeConnectionMethod(envWith(readOnlyImportedRecords), context, {
+      connection: 'otherExample',
+      method: 'searchItems',
+      input: { body: { q: 'test' } },
+    })).resolves.toMatchObject({ status: 200 });
+
+    // 4. POST via authenticated_fetch succeeds when operation_policy is "all"
+    await expect(invokeConnectionMethod(envWith(allPolicyRecords), context, {
+      connection: 'otherWritable',
+      method: 'fetch',
+      input: { input: '/items', init: { method: 'POST', body: { name: 'new' } } },
+    })).resolves.toMatchObject({ status: 200 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
   it('executes a discovered GraphQL operation against the exact endpoint URL', async () => {
     const definition = {
       schemaVersion: 1,

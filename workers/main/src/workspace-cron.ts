@@ -1303,6 +1303,7 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
             "index.js": { js: normalized },
           },
           env: {},
+          globalOutbound: null,
         };
         const worker =
           typeof loader.load === "function"

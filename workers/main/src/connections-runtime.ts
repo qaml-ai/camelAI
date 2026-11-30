@@ -1728,7 +1728,8 @@ async function callAuthenticatedConnectionFetch(
   env: ConnectionsRuntimeEnv,
   context: ConnectionsContext,
   connection: string,
-  input: unknown
+  input: unknown,
+  options?: { policyVerified?: boolean },
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
   const resolved = resolveIntegration(records, connection);
@@ -1762,10 +1763,23 @@ async function callAuthenticatedConnectionFetch(
     );
   }
 
+  const method = otherFetchMethod(request.init.method);
+  const hasImportedDefinition = Boolean(parseWorkspaceIntegrationDefinition(record.definition));
+  const isReadOnlyPolicy =
+    config.operation_policy === 'read_only' ||
+    (hasImportedDefinition && config.operation_policy !== 'all');
+  if (!options?.policyVerified && isReadOnlyPolicy && method !== 'GET' && method !== 'HEAD') {
+    throw Object.assign(
+      new Error(
+        `HTTP ${method} is blocked because connection "${record.name}" is restricted to read-only operations. Enable write operations in the connection settings before invoking mutating requests.`,
+      ),
+      { status: 403, code: 'CONNECTION_POLICY_BLOCKED' },
+    );
+  }
+
   const credentials = record.credentials_encrypted
     ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
     : {};
-  const method = otherFetchMethod(request.init.method);
   const headers = otherFetchHeaders(request.init.headers);
   const sensitiveHeaders: string[] = [];
   if (nativeProvider) {
@@ -1921,13 +1935,19 @@ async function callImportedIntegrationOperation(
       }
     }
   }
-  return callAuthenticatedConnectionFetch(env, context, record.id, {
-    input: url.toString(),
-    init: {
-      method: operation.method,
-      ...(Object.prototype.hasOwnProperty.call(input, 'body') ? { body: input.body } : {}),
+  return callAuthenticatedConnectionFetch(
+    env,
+    context,
+    record.id,
+    {
+      input: url.toString(),
+      init: {
+        method: operation.method,
+        ...(Object.prototype.hasOwnProperty.call(input, 'body') ? { body: input.body } : {}),
+      },
     },
-  });
+    { policyVerified: true },
+  );
 }
 
 function renderOperationPath(operation: IntegrationOperationDefinition, rawPath: unknown): string {

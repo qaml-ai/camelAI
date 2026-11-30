@@ -158,11 +158,12 @@ export async function recordWorkflowRunStatus(
   }
 }
 
-function loadAutomationWorker(input: {
+export function loadAutomationWorker(input: {
   env: DeterministicAutomationWorkflowEnv;
   workflowEnv: Record<string, unknown>;
   cacheKey: string;
   source: string;
+  globalOutbound?: Fetcher | null;
 }): WorkerStub {
   const loader = input.env.CODE_MODE_LOADER as
     | (WorkerLoader & { load?: (code: WorkerLoaderWorkerCode) => WorkerStub })
@@ -171,6 +172,15 @@ function loadAutomationWorker(input: {
     throw new Error("CODE_MODE_LOADER binding is not configured");
   }
 
+  const secureFetch = input.workflowEnv.SECURE_FETCH;
+  const globalOutbound: Fetcher | null =
+    input.globalOutbound !== undefined
+      ? input.globalOutbound
+      : secureFetch &&
+          (typeof secureFetch === "object" || typeof secureFetch === "function")
+        ? (secureFetch as Fetcher)
+        : null;
+
   const workerCode: WorkerLoaderWorkerCode = {
     compatibilityDate: AUTOMATION_COMPATIBILITY_DATE,
     mainModule: "index.js",
@@ -178,6 +188,7 @@ function loadAutomationWorker(input: {
       "index.js": { js: input.source },
     },
     env: input.workflowEnv,
+    globalOutbound,
   };
 
   return typeof loader.load === "function"
@@ -191,6 +202,13 @@ interface JsToken {
   start: number;
   end: number;
   depth: number;
+  canFollowWithRegex?: boolean;
+  closedFnExpr?: boolean;
+}
+
+interface JsSpan {
+  start: number;
+  end: number;
 }
 
 const REGEX_PREFIX_KEYWORDS = new Set([
@@ -211,6 +229,24 @@ const REGEX_PREFIX_KEYWORDS = new Set([
   "void",
   "yield",
 ]);
+
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
+const EXPRESSION_BRACE_PREFIX_KEYWORDS = new Set([
+  "await",
+  "delete",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+const STATEMENT_START_PUNCTS = new Set([";", "{", "}", "=>"]);
 
 function readUnicodeEscape(source: string, backslashIdx: number): { char: string; nextIdx: number } | null {
   if (source[backslashIdx] !== "\\" || source[backslashIdx + 1] !== "u") return null;
@@ -278,10 +314,125 @@ function decodeJsStringContent(source: string, start: number, end: number): stri
   return out;
 }
 
-function scanAutomationJsTokens(source: string): JsToken[] {
+function isExpressionPrecedingToken(tokens: ReadonlyArray<JsToken>, index: number): boolean {
+  if (index < 0) return false;
+  const tok = tokens[index];
+  if (tok.kind === "punct") {
+    if (STATEMENT_START_PUNCTS.has(tok.value)) return false;
+    if (tok.value === ")") return false;
+    if (tok.value === ":") {
+      const beforeColon = index > 0 ? tokens[index - 1] : null;
+      if (beforeColon?.kind === "word" && beforeColon.value === "default") return false;
+    }
+    return true;
+  }
+  if (tok.kind === "word") {
+    const before = index > 0 ? tokens[index - 1] : null;
+    if (before?.value === ".") return false;
+    return EXPRESSION_BRACE_PREFIX_KEYWORDS.has(tok.value);
+  }
+  return false;
+}
+
+function classifyOpenParen(
+  tokens: ReadonlyArray<JsToken>,
+): { kind: "control" } | { kind: "fn"; isExpr: boolean } | { kind: "other" } {
+  const prevIdx = tokens.length - 1;
+  const prev = prevIdx >= 0 ? tokens[prevIdx] : null;
+  const prevPrev = prevIdx >= 1 ? tokens[prevIdx - 1] : null;
+  const prevPrevPrev = prevIdx >= 2 ? tokens[prevIdx - 2] : null;
+
+  if (
+    (prev?.kind === "word" &&
+      CONTROL_PAREN_KEYWORDS.has(prev.value) &&
+      prevPrev?.value !== ".") ||
+    (prev?.kind === "word" &&
+      prev.value === "await" &&
+      prevPrev?.kind === "word" &&
+      prevPrev.value === "for" &&
+      prevPrevPrev?.value !== ".")
+  ) {
+    return { kind: "control" };
+  }
+
+  // Detect `function [ * ] [ name ] (` and whether it started in expression position.
+  let fnIdx = prevIdx;
+  if (fnIdx >= 0 && tokens[fnIdx].kind === "word" && tokens[fnIdx].value !== "function") {
+    fnIdx -= 1;
+  }
+  if (fnIdx >= 0 && tokens[fnIdx].kind === "punct" && tokens[fnIdx].value === "*") {
+    fnIdx -= 1;
+  }
+  if (
+    fnIdx >= 0 &&
+    tokens[fnIdx].kind === "word" &&
+    tokens[fnIdx].value === "function" &&
+    (fnIdx === 0 || tokens[fnIdx - 1].value !== ".")
+  ) {
+    let beforeFnIdx = fnIdx - 1;
+    if (
+      beforeFnIdx >= 0 &&
+      tokens[beforeFnIdx].kind === "word" &&
+      tokens[beforeFnIdx].value === "async" &&
+      (beforeFnIdx === 0 || tokens[beforeFnIdx - 1].value !== ".")
+    ) {
+      beforeFnIdx -= 1;
+    }
+    return { kind: "fn", isExpr: isExpressionPrecedingToken(tokens, beforeFnIdx) };
+  }
+
+  return { kind: "other" };
+}
+
+function classifyOpenBraceIsExpression(tokens: ReadonlyArray<JsToken>): boolean {
+  const prevIdx = tokens.length - 1;
+  if (prevIdx < 0) return false;
+  const prev = tokens[prevIdx];
+  if (prev.kind === "punct") {
+    if (STATEMENT_START_PUNCTS.has(prev.value)) return false;
+    if (prev.value === ")") return prev.closedFnExpr === true;
+    if (prev.value === ":") {
+      const beforeColon = prevIdx > 0 ? tokens[prevIdx - 1] : null;
+      if (beforeColon?.kind === "word" && beforeColon.value === "default") return false;
+    }
+    return true;
+  }
+  if (prev.kind === "word") {
+    // Check for `class [Name] [extends Base] {` in expression position.
+    let scan = prevIdx;
+    const minScan = Math.max(0, prevIdx - 6);
+    while (scan >= minScan) {
+      const t = tokens[scan];
+      if (t.kind === "punct" && (t.value === ";" || t.value === "{" || t.value === "}")) {
+        break;
+      }
+      if (
+        t.kind === "word" &&
+        t.value === "class" &&
+        (scan === 0 || tokens[scan - 1].value !== ".")
+      ) {
+        return isExpressionPrecedingToken(tokens, scan - 1);
+      }
+      scan -= 1;
+    }
+    if (prevIdx > 0 && tokens[prevIdx - 1].value === ".") return false;
+    return EXPRESSION_BRACE_PREFIX_KEYWORDS.has(prev.value);
+  }
+  return false;
+}
+
+function scanAutomationJs(source: string): {
+  tokens: JsToken[];
+  commentSpans: JsSpan[];
+} {
   const tokens: JsToken[] = [];
+  const commentSpans: JsSpan[] = [];
   const len = source.length;
   const templateBraceDepths: number[] = [];
+  const parenStack: Array<
+    { kind: "control" } | { kind: "fn"; isExpr: boolean } | { kind: "other" }
+  > = [];
+  const braceIsExprStack: boolean[] = [];
   let depth = 0;
   let i = 0;
 
@@ -317,6 +468,7 @@ function scanAutomationJsTokens(source: string): JsToken[] {
 
     // Line comment
     if (ch === "/" && source[i + 1] === "/") {
+      const start = i;
       i += 2;
       while (
         i < len &&
@@ -327,16 +479,19 @@ function scanAutomationJsTokens(source: string): JsToken[] {
       ) {
         i += 1;
       }
+      commentSpans.push({ start, end: i });
       continue;
     }
 
     // Block comment
     if (ch === "/" && source[i + 1] === "*") {
+      const start = i;
       i += 2;
       while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
         i += 1;
       }
       if (i < len) i += 2;
+      commentSpans.push({ start, end: i });
       continue;
     }
 
@@ -347,8 +502,16 @@ function scanAutomationJsTokens(source: string): JsToken[] {
       i += 1;
       while (i < len) {
         if (source[i] === "\\") {
-          i += 2;
+          if (source[i + 1] === "\r" && source[i + 2] === "\n") {
+            i += 3;
+          } else {
+            i += 2;
+          }
           continue;
+        }
+        if (source[i] === "\n" || source[i] === "\r") {
+          // Single/double-quoted JS strings cannot span unescaped line terminators.
+          break;
         }
         if (source[i] === quote) {
           const value = decodeJsStringContent(source, start + 1, i);
@@ -371,14 +534,16 @@ function scanAutomationJsTokens(source: string): JsToken[] {
     // Regex literal vs division operator
     if (ch === "/") {
       const prev = tokens.at(-1) ?? null;
+      const prevPrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
       const canStartRegex =
         prev === null ||
         (prev.kind === "punct" &&
-          prev.value !== ")" &&
-          prev.value !== "]" &&
-          prev.value !== "++" &&
-          prev.value !== "--") ||
-        (prev.kind === "word" && REGEX_PREFIX_KEYWORDS.has(prev.value));
+          (prev.value === ")" || prev.value === "}"
+            ? prev.canFollowWithRegex === true
+            : prev.value !== "]" && prev.value !== "++" && prev.value !== "--")) ||
+        (prev.kind === "word" &&
+          prevPrev?.value !== "." &&
+          REGEX_PREFIX_KEYWORDS.has(prev.value));
       if (canStartRegex) {
         const start = i;
         i += 1;
@@ -412,6 +577,39 @@ function scanAutomationJsTokens(source: string): JsToken[] {
       }
     }
 
+    // Numeric literal (must not be tokenized as punct, or `1 / 2` would look like regex start)
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(source[i + 1] ?? ""))) {
+      const start = i;
+      if (ch === "0" && (source[i + 1] === "x" || source[i + 1] === "X")) {
+        i += 2;
+        while (i < len && /[0-9A-Fa-f_]/.test(source[i])) i += 1;
+      } else {
+        if (ch === ".") i += 1;
+        while (i < len) {
+          const nc = source[i];
+          if (/[0-9A-Za-z_]/.test(nc)) {
+            if (
+              (nc === "e" || nc === "E") &&
+              (source[i + 1] === "+" || source[i + 1] === "-")
+            ) {
+              i += 2;
+              continue;
+            }
+            i += 1;
+            continue;
+          }
+          if (nc === "." && /[0-9]/.test(source[i + 1] ?? "")) {
+            i += 1;
+            continue;
+          }
+          break;
+        }
+      }
+      if (i < len && source[i] === "n") i += 1;
+      tokens.push({ kind: "other", value: "number", start, end: i, depth });
+      continue;
+    }
+
     // Identifier / keyword (including \uXXXX / \u{X+} unicode escapes)
     if (/[A-Za-z_$]/.test(ch) || (ch === "\\" && source[i + 1] === "u")) {
       const start = i;
@@ -439,7 +637,30 @@ function scanAutomationJsTokens(source: string): JsToken[] {
       }
     }
 
+    if (ch === "(") {
+      parenStack.push(classifyOpenParen(tokens));
+      tokens.push({ kind: "punct", value: "(", start: i, end: i + 1, depth });
+      i += 1;
+      continue;
+    }
+
+    if (ch === ")") {
+      const popped = parenStack.pop();
+      tokens.push({
+        kind: "punct",
+        value: ")",
+        start: i,
+        end: i + 1,
+        depth,
+        canFollowWithRegex: popped?.kind === "control",
+        closedFnExpr: popped?.kind === "fn" ? popped.isExpr : undefined,
+      });
+      i += 1;
+      continue;
+    }
+
     if (ch === "{") {
+      braceIsExprStack.push(classifyOpenBraceIsExpression(tokens));
       tokens.push({ kind: "punct", value: "{", start: i, end: i + 1, depth });
       depth += 1;
       i += 1;
@@ -454,13 +675,25 @@ function scanAutomationJsTokens(source: string): JsToken[] {
         scanTemplateChunk();
         continue;
       }
+      const isExpr = braceIsExprStack.pop() ?? false;
       depth = Math.max(0, depth - 1);
-      tokens.push({ kind: "punct", value: "}", start: i, end: i + 1, depth });
+      tokens.push({
+        kind: "punct",
+        value: "}",
+        start: i,
+        end: i + 1,
+        depth,
+        canFollowWithRegex: !isExpr,
+      });
       i += 1;
       continue;
     }
 
-    if ((ch === "+" && source[i + 1] === "+") || (ch === "-" && source[i + 1] === "-")) {
+    if (
+      (ch === "+" && source[i + 1] === "+") ||
+      (ch === "-" && source[i + 1] === "-") ||
+      (ch === "=" && source[i + 1] === ">")
+    ) {
       tokens.push({ kind: "punct", value: source.slice(i, i + 2), start: i, end: i + 2, depth });
       i += 2;
       continue;
@@ -470,7 +703,49 @@ function scanAutomationJsTokens(source: string): JsToken[] {
     i += 1;
   }
 
-  return tokens;
+  return { tokens, commentSpans };
+}
+
+function scanAutomationJsTokens(source: string): JsToken[] {
+  return scanAutomationJs(source).tokens;
+}
+
+function hasUnvalidatedCloudflareWorkersReference(
+  source: string,
+  allowedSpecifierSpans: ReadonlyArray<JsSpan>,
+  commentSpans: ReadonlyArray<JsSpan>,
+): boolean {
+  const isAllowed = (start: number, end: number): boolean =>
+    allowedSpecifierSpans.some((span) => span.start === start && span.end === end) ||
+    commentSpans.some((span) => start >= span.start && end <= span.end);
+
+  const len = source.length;
+  for (let i = 0; i < len; i += 1) {
+    const quote = source[i];
+    if (quote !== "'" && quote !== '"' && quote !== "`") continue;
+    const start = i;
+    let j = i + 1;
+    while (j < len) {
+      const ch = source[j];
+      if (ch === "\\") {
+        j += source[j + 1] === "\r" && source[j + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (quote !== "`" && (ch === "\n" || ch === "\r")) {
+        break;
+      }
+      if (ch === quote) {
+        const end = j + 1;
+        const decoded = decodeJsStringContent(source, start + 1, j);
+        if (decoded === "cloudflare:workers" && !isAllowed(start, end)) {
+          return true;
+        }
+        break;
+      }
+      j += 1;
+    }
+  }
+  return false;
 }
 
 export function findAutomationWorkflowExportSpan(
@@ -499,9 +774,10 @@ export function findAutomationWorkflowExportSpan(
 }
 
 export function findForbiddenAutomationImports(source: string): string[] {
-  const tokens = scanAutomationJsTokens(source);
+  const { tokens, commentSpans } = scanAutomationJs(source);
   const errors: string[] = [];
   const seen = new Set<string>();
+  const allowedCloudflareWorkersSpecifierSpans: JsSpan[] = [];
   const addError = (message: string): void => {
     if (!seen.has(message)) {
       seen.add(message);
@@ -530,10 +806,12 @@ export function findForbiddenAutomationImports(source: string): string[] {
     let j = i + 1;
     let hasNamespaceOrDefault = false;
     let inBraces = false;
+    let sawClosingBrace = false;
     const namedImports: string[] = [];
     let expectingImportName = false;
     let afterAs = false;
     let fromSpecifier: string | null = null;
+    let fromSpecifierToken: JsToken | null = null;
 
     while (j < tokens.length) {
       const cur = tokens[j];
@@ -541,10 +819,26 @@ export function findForbiddenAutomationImports(source: string): string[] {
         if (cur.value === ";") break;
         if (cur.kind === "word" && cur.value === "from" && tokens[j + 1]?.kind === "string") {
           fromSpecifier = tokens[j + 1].value;
+          fromSpecifierToken = tokens[j + 1];
           break;
         }
-        if (cur.kind === "word" && (cur.value === "class" || cur.value === "function" || cur.value === "const" || cur.value === "let" || cur.value === "var" || cur.value === "async")) {
-          // Regular `export class/function/const/...` declaration, not a re-export.
+        if (sawClosingBrace) {
+          // Local `export { x }` without `from`; stop before bleeding into next statement.
+          break;
+        }
+        if (
+          tok.value === "export" &&
+          j === i + 1 &&
+          cur.kind === "word" &&
+          (cur.value === "class" ||
+            cur.value === "function" ||
+            cur.value === "const" ||
+            cur.value === "let" ||
+            cur.value === "var" ||
+            cur.value === "async" ||
+            cur.value === "default")
+        ) {
+          // Regular `export class/function/const/async/default ...` declaration, not a re-export.
           break;
         }
         if (cur.value === "{") {
@@ -568,6 +862,7 @@ export function findForbiddenAutomationImports(source: string): string[] {
 
       if (cur.value === "}") {
         inBraces = false;
+        sawClosingBrace = true;
         expectingImportName = false;
         afterAs = false;
         j += 1;
@@ -607,17 +902,44 @@ export function findForbiddenAutomationImports(source: string): string[] {
     }
 
     if (fromSpecifier === "cloudflare:workers") {
+      const importsEnv = namedImports.includes("env");
       if (hasNamespaceOrDefault) {
         addError(
           'only named imports (excluding "env") are allowed from "cloudflare:workers"',
         );
       }
-      if (namedImports.includes("env")) {
+      if (importsEnv) {
         addError(
           'importing "env" from "cloudflare:workers" is not allowed; use this.env instead',
         );
       }
+      if (
+        tok.value === "import" &&
+        !hasNamespaceOrDefault &&
+        !importsEnv &&
+        namedImports.length > 0 &&
+        fromSpecifierToken
+      ) {
+        allowedCloudflareWorkersSpecifierSpans.push({
+          start: fromSpecifierToken.start,
+          end: fromSpecifierToken.end,
+        });
+      }
     }
+  }
+
+  // Fail-closed secondary check: reject any reference to "cloudflare:workers"
+  // outside a validated static named import (or genuine comment).
+  if (
+    hasUnvalidatedCloudflareWorkersReference(
+      source,
+      allowedCloudflareWorkersSpecifierSpans,
+      commentSpans,
+    )
+  ) {
+    addError(
+      'only validated named imports (excluding "env") may reference "cloudflare:workers"',
+    );
   }
 
   return errors;
@@ -786,30 +1108,32 @@ const __camelAiCreateConnectionsFacade = (binding, tools) => {
 // (the loader caches by version), so the global fetch patch is installed
 // ONCE per isolate and never restored: a restore when instance A finished
 // would hand instance B, still running, the native fetch — and its requests
-// outside a step.do callback would leave the SECURE_FETCH gate. The patched
-// fetch reads the gate from a slot that each install refreshes.
-const __camelAiSecureFetchSlot = Symbol.for("camelai.automation.secureFetch");
-const __camelAiSecureFetchInstalled = Symbol.for("camelai.automation.secureFetchInstalled");
-
-const __camelAiPatchGlobalFetch = (secureFetch) => {
-  if (!secureFetch || typeof secureFetch.fetch !== "function") {
+// outside a step.do callback would leave the SECURE_FETCH gate. The gate and
+// installed flag live in a private closure (never on globalThis / Symbol.for)
+// so untrusted user module code cannot spoof or bypass them.
+const __camelAiPatchGlobalFetch = (() => {
+  let __camelAiSecureFetchGate = null;
+  let __camelAiSecureFetchInstalled = false;
+  return (secureFetch) => {
+    if (!secureFetch || typeof secureFetch.fetch !== "function") {
+      return () => {};
+    }
+    __camelAiSecureFetchGate = secureFetch;
+    if (__camelAiSecureFetchInstalled) {
+      return () => {};
+    }
+    __camelAiSecureFetchInstalled = true;
+    globalThis.fetch = async (input, init) => {
+      const gate = __camelAiSecureFetchGate;
+      const request = input instanceof __camelAiRequest && init === undefined ? input : new __camelAiRequest(input, init);
+      const headers = new __camelAiHeaders(request.headers);
+      headers.set(${JSON.stringify(SECURE_FETCH_REDIRECT_HEADER)}, request.redirect);
+      return gate.fetch(request, { headers, redirect: "manual" });
+    };
+    // Never restore (see above); callers keep the restore() shape.
     return () => {};
-  }
-  globalThis[__camelAiSecureFetchSlot] = secureFetch;
-  if (globalThis[__camelAiSecureFetchInstalled]) {
-    return () => {};
-  }
-  globalThis[__camelAiSecureFetchInstalled] = true;
-  globalThis.fetch = async (input, init) => {
-    const gate = globalThis[__camelAiSecureFetchSlot];
-    const request = input instanceof __camelAiRequest && init === undefined ? input : new __camelAiRequest(input, init);
-    const headers = new __camelAiHeaders(request.headers);
-    headers.set(${JSON.stringify(SECURE_FETCH_REDIRECT_HEADER)}, request.redirect);
-    return gate.fetch(request, { headers, redirect: "manual" });
   };
-  // Never restore (see above); callers keep the restore() shape.
-  return () => {};
-};
+})();
 
 const __camelAiInstallWorkflowSecureFetch = (instance) => {
   return __camelAiPatchGlobalFetch(instance.env?.SECURE_FETCH);

@@ -8261,6 +8261,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (currentOwner !== actorId) {
       throw new Error("Only the owner can transfer ownership");
     }
+    if (newOwnerId === currentOwner) {
+      throw new Error("Cannot transfer ownership to yourself");
+    }
 
     const newOwnerRows = this.sql
       .exec("SELECT joined_at FROM members WHERE user_id = ?", newOwnerId)

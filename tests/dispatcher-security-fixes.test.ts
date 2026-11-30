@@ -62,13 +62,15 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     }
     const factory = new Function(
       'DurableObject',
-      `"use strict";\n${executable}\nreturn { ChiridionMeteredDurableObject, QuotaExceededError };`,
+      `"use strict";\n${executable}\nreturn { ChiridionMeteredDurableObject, QuotaExceededError, buildTenantEnv };`,
     );
     return factory(FakeDurableObject) as {
       ChiridionMeteredDurableObject: new (ctx: unknown, env: unknown) => {
+        __tenantEnv: Record<string, unknown>;
         __chiridionFlushMetrics(): { rowsRead: number; rowsWritten: number };
       };
       QuotaExceededError: new (...args: unknown[]) => Error;
+      buildTenantEnv: (env: Record<string, unknown>) => Record<string, unknown>;
     };
   }
 
@@ -435,6 +437,120 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     expect(rowQuotaError).toBeInstanceOf(Error);
     expect((rowQuotaError as Error).message).toMatch(/event_rows_written/);
     expect(alarmCalledWith).toBe(123456);
+  });
+
+  it('snapshots __CHIRIDION_QUOTA_LIMITS immutably and strips all __CHIRIDION_* keys from null-prototype tenantEnv', () => {
+    const { ChiridionMeteredDurableObject, buildTenantEnv } = compileWrapperHelpers();
+
+    class FakeSqlStorage {
+      private _dbSize: number;
+      constructor(dbSize: number) {
+        this._dbSize = dbSize;
+      }
+      get databaseSize() {
+        return this._dbSize;
+      }
+      exec(_query: string) {
+        return {
+          columnNames: ['ok'],
+          rowsRead: 3,
+          rowsWritten: 5,
+          next: () => ({ done: true, value: undefined }),
+          toArray: () => [],
+          one: () => ({ ok: 1 }),
+          raw: () => [][Symbol.iterator](),
+          [Symbol.iterator]: () => [][Symbol.iterator](),
+        };
+      }
+    }
+
+    // Simulate workerd env with both inherited prototype getters (e.g. KV/R2/AI) and own bindings
+    class WorkerdEnvProto {
+      get KV() {
+        return { get: () => 'kv-ok' };
+      }
+      get __CHIRIDION_INTERNAL_PROTO() {
+        return 'secret-proto';
+      }
+    }
+
+    const mutableLimits = {
+      maxDbSizeBytes: 500,
+      maxRowsWrittenPerEvent: 8,
+      maxRowsReadPerEvent: 100,
+      maxRowsWrittenPerDay: 100,
+      maxRowsReadPerDay: 100,
+    };
+    const rawEnv = Object.assign(new WorkerdEnvProto(), {
+      API_KEY: 'tenant-secret',
+      __CHIRIDION_APP_ID: 'quota-test--org1',
+      __CHIRIDION_DO_BINDINGS: { STORE: 'Store' },
+      __CHIRIDION_DO_ROUTER: {
+        fetchObject: () => new Response('ok'),
+        rpcObject: async () => 'ok',
+      },
+      __CHIRIDION_QUOTA_LIMITS: mutableLimits,
+      __CHIRIDION_QUOTA_REPORTER: { reportQuotaTrip: () => {} },
+      __CHIRIDION_ALARM_MEDIATOR: { setAlarm: async () => {}, getAlarm: async () => null, deleteAlarm: async () => {} },
+      __CHIRIDION_DAILY_ROWS_READ: 0,
+      __CHIRIDION_DAILY_ROWS_WRITTEN: 0,
+    });
+
+    const sql = new FakeSqlStorage(900);
+    const doInstance = new ChiridionMeteredDurableObject({ storage: { sql } }, rawEnv);
+    const tenantEnv = doInstance.__tenantEnv;
+
+    // tenantEnv must have null prototype and expose ZERO __CHIRIDION_* properties
+    expect(Object.getPrototypeOf(tenantEnv)).toBeNull();
+    expect(tenantEnv.__CHIRIDION_QUOTA_LIMITS).toBeUndefined();
+    expect(tenantEnv.__CHIRIDION_DO_ROUTER).toBeUndefined();
+    expect(tenantEnv.__CHIRIDION_DO_BINDINGS).toBeUndefined();
+    expect(tenantEnv.__CHIRIDION_ALARM_MEDIATOR).toBeUndefined();
+    expect(tenantEnv.__CHIRIDION_QUOTA_REPORTER).toBeUndefined();
+    expect(tenantEnv.__CHIRIDION_APP_ID).toBeUndefined();
+    expect(tenantEnv.__CHIRIDION_INTERNAL_PROTO).toBeUndefined();
+    expect('__CHIRIDION_QUOTA_LIMITS' in tenantEnv).toBe(false);
+    expect(Object.keys(tenantEnv).some((k) => k.startsWith('__CHIRIDION_'))).toBe(false);
+
+    // Normal bindings (own, prototype getter, and DO namespace shim) remain accessible
+    expect(tenantEnv.API_KEY).toBe('tenant-secret');
+    expect((tenantEnv.KV as { get(): string }).get()).toBe('kv-ok');
+    expect(tenantEnv.STORE).toBeDefined();
+    expect(typeof (tenantEnv.STORE as { idFromName(n: string): unknown }).idFromName).toBe('function');
+
+    // Direct buildTenantEnv check matches
+    const built = buildTenantEnv(rawEnv as unknown as Record<string, unknown>);
+    expect(Object.getPrototypeOf(built)).toBeNull();
+    expect(built.__CHIRIDION_QUOTA_LIMITS).toBeUndefined();
+    expect(built.API_KEY).toBe('tenant-secret');
+    expect((built.KV as { get(): string }).get()).toBe('kv-ok');
+
+    // Mutating the live env.__CHIRIDION_QUOTA_LIMITS object after construction must NOT bypass quotas
+    mutableLimits.maxDbSizeBytes = 0;
+    mutableLimits.maxRowsWrittenPerEvent = 0;
+    mutableLimits.maxRowsReadPerEvent = 0;
+    mutableLimits.maxRowsWrittenPerDay = 0;
+    mutableLimits.maxRowsReadPerDay = 0;
+
+    expect(() => sql.exec('INSERT INTO t VALUES (1)')).toThrow(/db_size_bytes/);
+
+    // Also test row quota enforcement after mutating mutableLimits
+    const sql2 = new FakeSqlStorage(100);
+    const mutableLimits2 = {
+      maxDbSizeBytes: 500,
+      maxRowsWrittenPerEvent: 8,
+      maxRowsReadPerEvent: 100,
+      maxRowsWrittenPerDay: 100,
+      maxRowsReadPerDay: 100,
+    };
+    new ChiridionMeteredDurableObject(
+      { storage: { sql: sql2 } },
+      { __CHIRIDION_QUOTA_LIMITS: mutableLimits2 },
+    );
+    mutableLimits2.maxRowsWrittenPerEvent = 0;
+    mutableLimits2.maxRowsWrittenPerDay = 0;
+    sql2.exec('INSERT INTO t VALUES (1)'); // 5 rows written <= 8
+    expect(() => sql2.exec('INSERT INTO t VALUES (2)')).toThrow(/event_rows_written/); // 10 > 8
   });
 });
 

@@ -99,10 +99,16 @@ const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
 const _Number = Number;
 const _TypeError = TypeError;
 const _ObjectProto = Object.prototype;
+const _ObjectCreate = Object.create;
+const _ObjectFreeze = Object.freeze;
 const _hasOwnProperty = Object.prototype.hasOwnProperty;
 const _defineProperty = Object.defineProperty;
 const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _getPrototypeOf = Object.getPrototypeOf;
+const _ReflectOwnKeys = Reflect.ownKeys;
+const _Set = Set;
+const _SetHas = Set.prototype.has;
+const _SetAdd = Set.prototype.add;
 const _wmGet = WeakMap.prototype.get;
 const _wmSet = WeakMap.prototype.set;
 const _apply = Reflect.apply;
@@ -310,20 +316,140 @@ function createCodemodeLoaderShim(proxy) {
   };
 }
 
+function snapshotQuotaLimits(rawLimits) {
+  if (!rawLimits || typeof rawLimits !== "object") return null;
+  const snapshot = _ObjectCreate(null);
+  _defineProperty(snapshot, "maxDbSizeBytes", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxDbSizeBytes) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsWrittenPerEvent", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsWrittenPerEvent) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsReadPerEvent", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsReadPerEvent) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsWrittenPerDay", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsWrittenPerDay) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsReadPerDay", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsReadPerDay) || 0,
+  });
+  return _ObjectFreeze(snapshot);
+}
+
 function buildTenantEnv(env) {
-  const nextEnv = Object.create(env);
-  const doBindings = env.__CHIRIDION_DO_BINDINGS || {};
-  const router = env.__CHIRIDION_DO_ROUTER;
-  const appId = env.__CHIRIDION_APP_ID;
-  if (router && appId) {
-    for (const [bindingName, className] of Object.entries(doBindings)) {
-      nextEnv[bindingName] = new DynamicDurableObjectNamespace(router, appId, className);
+  const nextEnv = _ObjectCreate(null);
+  const doBindings = env?.__CHIRIDION_DO_BINDINGS || null;
+  const router = env?.__CHIRIDION_DO_ROUTER;
+  const appId = env?.__CHIRIDION_APP_ID;
+  const codemodeProxy = env?.__CHIRIDION_CODEMODE_PROXY;
+  const overriddenKeys = new _Set();
+  if (router && appId && doBindings && typeof doBindings === "object") {
+    const doKeys = _ReflectOwnKeys(doBindings);
+    for (let i = 0; i < doKeys.length; i += 1) {
+      const bindingName = doKeys[i];
+      if (typeof bindingName !== "string") continue;
+      const desc = _getOwnPropertyDescriptor(doBindings, bindingName);
+      if (!desc || !desc.enumerable) continue;
+      _apply(_SetAdd, overriddenKeys, [bindingName]);
     }
   }
-  if (env.__CHIRIDION_CODEMODE_PROXY && CODEMODE_BINDING_NAMES.length > 0) {
-    const loaderShim = createCodemodeLoaderShim(env.__CHIRIDION_CODEMODE_PROXY);
-    for (const bindingName of CODEMODE_BINDING_NAMES) {
-      nextEnv[bindingName] = loaderShim;
+  if (codemodeProxy && CODEMODE_BINDING_NAMES.length > 0) {
+    for (let i = 0; i < CODEMODE_BINDING_NAMES.length; i += 1) {
+      _apply(_SetAdd, overriddenKeys, [CODEMODE_BINDING_NAMES[i]]);
+    }
+  }
+
+  if (env && typeof env === "object") {
+    const copiedKeys = new _Set();
+    let current = env;
+    while (current && current !== _ObjectProto) {
+      const keys = _ReflectOwnKeys(current);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (
+          (typeof key === "string" && _apply(_strStartsWith, key, ["__CHIRIDION_"])) ||
+          (current !== env && key === "constructor") ||
+          _apply(_SetHas, overriddenKeys, [key]) ||
+          _apply(_SetHas, copiedKeys, [key])
+        ) {
+          continue;
+        }
+        _apply(_SetAdd, copiedKeys, [key]);
+        const desc = _getOwnPropertyDescriptor(current, key);
+        if (!desc) continue;
+        const hasGet = _apply(_hasOwnProperty, desc, ["get"]);
+        const hasSet = _apply(_hasOwnProperty, desc, ["set"]);
+        if (hasGet || hasSet) {
+          const getter = hasGet ? desc.get : undefined;
+          const setter = hasSet ? desc.set : undefined;
+          _defineProperty(nextEnv, key, {
+            __proto__: null,
+            enumerable: !!desc.enumerable,
+            configurable: !!desc.configurable,
+            get: typeof getter === "function" ? () => _apply(getter, env, []) : undefined,
+            set: typeof setter === "function" ? (value) => _apply(setter, env, [value]) : undefined,
+          });
+        } else {
+          _defineProperty(nextEnv, key, {
+            __proto__: null,
+            enumerable: !!desc.enumerable,
+            configurable: !!desc.configurable,
+            writable: !!desc.writable,
+            value: desc.value,
+          });
+        }
+      }
+      current = _getPrototypeOf(current);
+    }
+  }
+
+  if (router && appId && doBindings && typeof doBindings === "object") {
+    const doKeys = _ReflectOwnKeys(doBindings);
+    for (let i = 0; i < doKeys.length; i += 1) {
+      const bindingName = doKeys[i];
+      if (typeof bindingName !== "string") continue;
+      const desc = _getOwnPropertyDescriptor(doBindings, bindingName);
+      if (!desc || !desc.enumerable) continue;
+      _defineProperty(nextEnv, bindingName, {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: new DynamicDurableObjectNamespace(router, appId, doBindings[bindingName]),
+      });
+    }
+  }
+  if (codemodeProxy && CODEMODE_BINDING_NAMES.length > 0) {
+    const loaderShim = createCodemodeLoaderShim(codemodeProxy);
+    for (let i = 0; i < CODEMODE_BINDING_NAMES.length; i += 1) {
+      _defineProperty(nextEnv, CODEMODE_BINDING_NAMES[i], {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: loaderShim,
+      });
     }
   }
   return nextEnv;
@@ -603,9 +729,15 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__rawEnv = env;
     this.__tenantEnv = buildTenantEnv(env);
     this.__userInstancePromise = undefined;
-    this.__limits = env.__CHIRIDION_QUOTA_LIMITS || null;
-    this.__dailyRowsRead = _Number(env.__CHIRIDION_DAILY_ROWS_READ) || 0;
-    this.__dailyRowsWritten = _Number(env.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
+    const limits = snapshotQuotaLimits(env?.__CHIRIDION_QUOTA_LIMITS);
+    const maxDbSizeBytes = limits ? limits.maxDbSizeBytes : 0;
+    const maxRowsWrittenPerEvent = limits ? limits.maxRowsWrittenPerEvent : 0;
+    const maxRowsReadPerEvent = limits ? limits.maxRowsReadPerEvent : 0;
+    const maxRowsWrittenPerDay = limits ? limits.maxRowsWrittenPerDay : 0;
+    const maxRowsReadPerDay = limits ? limits.maxRowsReadPerDay : 0;
+    this.__limits = limits;
+    this.__dailyRowsRead = _Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0;
+    this.__dailyRowsWritten = _Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
     this.__eventRowsRead = 0;
     this.__eventRowsWritten = 0;
     this.__totalDeltaRead = 0;
@@ -616,11 +748,10 @@ class ChiridionMeteredDurableObject extends DurableObject {
     const self = this;
     this.__meter = {
       checkDbSize(sql, query) {
-        const limits = self.__limits;
-        if (!limits || !limits.maxDbSizeBytes) return;
+        if (!limits || !maxDbSizeBytes) return;
         const size = readNativeDbSize(sql);
-        if (size > limits.maxDbSizeBytes && !isDbReclaimSql(query)) {
-          self.__trip("db_size_bytes", limits.maxDbSizeBytes, size);
+        if (size > maxDbSizeBytes && !isDbReclaimSql(query)) {
+          self.__trip("db_size_bytes", maxDbSizeBytes, size);
         }
       },
       record(dRead, dWritten) {
@@ -628,21 +759,20 @@ class ChiridionMeteredDurableObject extends DurableObject {
         self.__eventRowsWritten += dWritten;
         self.__totalDeltaRead += dRead;
         self.__totalDeltaWritten += dWritten;
-        const limits = self.__limits;
         if (!limits) return;
-        if (limits.maxRowsWrittenPerEvent > 0 && self.__eventRowsWritten > limits.maxRowsWrittenPerEvent) {
-          self.__trip("event_rows_written", limits.maxRowsWrittenPerEvent, self.__eventRowsWritten);
+        if (maxRowsWrittenPerEvent > 0 && self.__eventRowsWritten > maxRowsWrittenPerEvent) {
+          self.__trip("event_rows_written", maxRowsWrittenPerEvent, self.__eventRowsWritten);
         }
-        if (limits.maxRowsReadPerEvent > 0 && self.__eventRowsRead > limits.maxRowsReadPerEvent) {
-          self.__trip("event_rows_read", limits.maxRowsReadPerEvent, self.__eventRowsRead);
+        if (maxRowsReadPerEvent > 0 && self.__eventRowsRead > maxRowsReadPerEvent) {
+          self.__trip("event_rows_read", maxRowsReadPerEvent, self.__eventRowsRead);
         }
         const projectedWritten = self.__dailyRowsWritten + self.__totalDeltaWritten;
-        if (limits.maxRowsWrittenPerDay > 0 && projectedWritten > limits.maxRowsWrittenPerDay) {
-          self.__trip("daily_rows_written", limits.maxRowsWrittenPerDay, projectedWritten);
+        if (maxRowsWrittenPerDay > 0 && projectedWritten > maxRowsWrittenPerDay) {
+          self.__trip("daily_rows_written", maxRowsWrittenPerDay, projectedWritten);
         }
         const projectedRead = self.__dailyRowsRead + self.__totalDeltaRead;
-        if (limits.maxRowsReadPerDay > 0 && projectedRead > limits.maxRowsReadPerDay) {
-          self.__trip("daily_rows_read", limits.maxRowsReadPerDay, projectedRead);
+        if (maxRowsReadPerDay > 0 && projectedRead > maxRowsReadPerDay) {
+          self.__trip("daily_rows_read", maxRowsReadPerDay, projectedRead);
         }
       },
     };

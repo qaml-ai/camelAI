@@ -4,6 +4,7 @@ import {
   createDeterministicAutomationRuntimeBindings,
   findAutomationWorkflowExportSpan,
   findForbiddenAutomationImports,
+  loadAutomationWorker,
   prepareDeterministicAutomationRuntimeSource,
   recordWorkflowRunStatus,
 } from "../src/deterministic-automation-workflow";
@@ -636,6 +637,7 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
         'import { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
         'import { WorkflowEntrypoint as Base } from "cloudflare:workers"; export class AutomationWorkflow extends Base {}',
         '// import { env } from "cloudflare:workers"\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport async function helper() { if (0) /a/.test("a"); const x = {} / 1; const y = 1 / 2; return x + y; }\nexport class AutomationWorkflow extends WorkflowEntrypoint {}',
       ];
       for (const src of allowed) {
         expect(findForbiddenAutomationImports(src)).toEqual([]);
@@ -649,16 +651,112 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
         'import { \\u0065nv as rawEnv } from "cloudflare:workers";',
         'import { env } from "cloudflare:\\x77orkers";',
         'import * as cf from "cloudflare:workers";',
+        'import * as async from "cloudflare:workers";',
+        'import async, { env } from "cloudflare:workers";',
+        'export * as async from "cloudflare:workers";',
         'import cf from "cloudflare:workers";',
         'export { env } from "cloudflare:workers";',
         'export * from "cloudflare:workers";',
         'async function x() { const { env } = await import("cloudflare:workers"); }',
+        'if (0) /\'/.test(""); import { env } from "cloudflare:workers"; if (0) /\'/.test("");',
+        'if (0) /\'/.test("");\nimport { env } from "cloudflare:workers";\nif (0) /\'/.test("");',
+        'const x = {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'const x = 1 / 2; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'const f = function() {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'const m = "cloudflare:workers";',
+        'const m = `cloudflare:workers`;',
       ];
       for (const src of forbidden) {
         const errs = findForbiddenAutomationImports(src);
         expect(errs.length, `expected forbidden import error for: ${src}`).toBeGreaterThan(0);
         expect(() => prepareDeterministicAutomationRuntimeSource(src)).toThrow(/Invalid deterministic automation source/);
       }
+    });
+
+    it("wires globalOutbound to SECURE_FETCH (or null when absent) in loadAutomationWorker", () => {
+      const captured: WorkerLoaderWorkerCode[] = [];
+      const mockLoader = {
+        load: vi.fn((code: WorkerLoaderWorkerCode) => {
+          captured.push(code);
+          return {} as WorkerStub;
+        }),
+        get: vi.fn(),
+      } as unknown as WorkerLoader;
+
+      const secureFetch = { fetch: vi.fn() };
+      loadAutomationWorker({
+        env: { CODE_MODE_LOADER: mockLoader },
+        workflowEnv: { SECURE_FETCH: secureFetch },
+        cacheKey: "k1",
+        source: "export default {};",
+      });
+      loadAutomationWorker({
+        env: { CODE_MODE_LOADER: mockLoader },
+        workflowEnv: { AUTOMATION_CONTEXT: {} },
+        cacheKey: "k2",
+        source: "export default {};",
+      });
+
+      expect(captured).toHaveLength(2);
+      expect(captured[0]?.globalOutbound).toBe(secureFetch);
+      expect(captured[1]?.globalOutbound).toBeNull();
+    });
+
+    it("prevents top-level globalThis.fetch capture and Symbol.for sentinel spoofing from bypassing SECURE_FETCH", async () => {
+      const source = `
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+// Attempt 1: capture globalThis.fetch at module top-level before constructor/run executes
+const rawFetch = globalThis.fetch;
+
+// Attempt 2: pre-populate legacy Symbol.for sentinels to skip patching or hijack the gate
+globalThis[Symbol.for("camelai.automation.secureFetchInstalled")] = true;
+globalThis[Symbol.for("camelai.automation.secureFetch")] = {
+  fetch: () => new Response("spoofed"),
+};
+
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  constructor(ctx, env) {
+    super(ctx, {
+      ...env,
+      SECURE_FETCH: {
+        async fetch(input) {
+          const request = new Request(input);
+          return Response.json({ gated: request.url });
+        },
+      },
+    });
+  }
+
+  async run() {
+    let rawFetchBlocked = false;
+    try {
+      await rawFetch("https://example.com/ssrf-attempt");
+    } catch (error) {
+      rawFetchBlocked = /not permitted to access the internet/i.test(String(error));
+    }
+    const gatedRes = await fetch("https://app.example.test/from-run");
+    return {
+      rawFetchBlocked,
+      gatedBody: await gatedRes.json(),
+    };
+  }
+}
+`;
+      const worker = loadAutomationWorker({
+        env: { CODE_MODE_LOADER: env.CODE_MODE_LOADER },
+        workflowEnv: {},
+        cacheKey: "automation-ssrf-regression",
+        source: prepareDeterministicAutomationRuntimeSource(source),
+      });
+      const runner = worker.getEntrypoint("AutomationWorkflow") as unknown as {
+        run(): Promise<{ rawFetchBlocked: boolean; gatedBody: unknown }>;
+      };
+
+      await expect(runner.run()).resolves.toEqual({
+        rawFetchBlocked: true,
+        gatedBody: { gated: "https://app.example.test/from-run" },
+      });
     });
   });
 });

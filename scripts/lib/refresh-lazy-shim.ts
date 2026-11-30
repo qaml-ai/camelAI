@@ -28,10 +28,102 @@ function installedDiscoveryUrl(source: string): string | undefined {
   try { return JSON.parse(match[1]!) as string; } catch { return undefined; }
 }
 
+function exportedClassNames(source: string): string[] {
+  return [...new Set([...source.matchAll(/\bexport\s+class\s+([$A-Z_a-z][$\w]*)\b/g)].map((match) => match[1]!))];
+}
+
+interface ExistingNamespace {
+  id: string;
+  script: string;
+  class: string;
+  dispatch_namespace?: string;
+}
+
+function isLocalBinding(binding: Record<string, unknown>, script?: string, namespace?: string): boolean {
+  return (!binding.script_name || binding.script_name === script) &&
+    (!namespace || !binding.dispatch_namespace || binding.dispatch_namespace === namespace);
+}
+
+/** Restore access to retained classes only after locating their existing namespace. */
+async function restoreUnboundClassBindings(
+  source: string,
+  bindings: Array<Record<string, unknown>>,
+  input: { accountId: string; namespace: string; script: string; fetcher: typeof fetch },
+  headers: Record<string, string>,
+): Promise<Array<Record<string, unknown>>> {
+  const boundClasses = new Set(bindings.filter((binding) =>
+    binding.type === 'durable_object_namespace' && isLocalBinding(binding, input.script, input.namespace),
+  ).map((binding) => binding.class_name));
+  const unbound = exportedClassNames(source).filter((className) => !boundClasses.has(className));
+  if (unbound.length === 0) return bindings;
+
+  const namespaces: ExistingNamespace[] = [];
+  const perPage = 100;
+  let pageSize: number | undefined;
+  let totalCount: number | undefined;
+  for (let page = 1; ; page += 1) {
+    const response = await input.fetcher(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(input.accountId)}/workers/durable_objects/namespaces?per_page=${perPage}&page=${page}`,
+      { headers },
+    );
+    if (!response.ok) throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Existing export shim namespaces could not be verified');
+    const payload = await response.json() as {
+      success?: boolean;
+      result?: ExistingNamespace[];
+      result_info?: { total_count?: number; per_page?: number; page?: number };
+    };
+    if (payload.success === false || !Array.isArray(payload.result)) {
+      throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Existing export shim namespace metadata is incomplete');
+    }
+    const info = payload.result_info;
+    const size = info?.per_page ?? perPage;
+    const total = info?.total_count;
+    const knownTotal = total ?? totalCount;
+    const invalidPage = !Number.isSafeInteger(size) || size < 1 ||
+      (info?.page !== undefined && info.page !== page) ||
+      (pageSize !== undefined && pageSize !== size) || payload.result.length > size;
+    const invalidTotal = knownTotal !== undefined && (!Number.isSafeInteger(knownTotal) || knownTotal < 0 ||
+      (total !== undefined && totalCount !== undefined && totalCount !== total) || (page - 1) * size + payload.result.length > knownTotal);
+    const invalidRow = payload.result.some((ns) => !ns || typeof ns.id !== 'string' ||
+      typeof ns.script !== 'string' || typeof ns.class !== 'string' ||
+      (ns.dispatch_namespace !== undefined && typeof ns.dispatch_namespace !== 'string'));
+    if (invalidPage || invalidTotal || invalidRow) {
+      throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Existing export shim namespace pagination is inconsistent');
+    }
+    pageSize = size;
+    totalCount = total ?? totalCount;
+    namespaces.push(...payload.result);
+    if (totalCount !== undefined) {
+      if ((page - 1) * size + payload.result.length === totalCount) break;
+      if (payload.result.length !== size) {
+        throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Existing export shim namespace enumeration is incomplete');
+      }
+    } else if (payload.result.length < size) break;
+  }
+
+  const occupiedNames = new Set(bindings.map((binding) => binding.name));
+  const restored = [...bindings];
+  for (const className of unbound) {
+    const matches = namespaces.filter((ns) => ns.script === input.script &&
+      ns.dispatch_namespace === input.namespace && ns.class === className);
+    if (matches.length !== 1 || !/^[0-9a-f]{32}$/i.test(matches[0]!.id)) {
+      // Never guess a namespace, mint one, or mark an inaccessible class empty.
+      throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Retained export shim class has no unique verified namespace');
+    }
+    const baseName = `__CHIRIDION_MIGRATION_${className}`;
+    let name = baseName;
+    for (let suffix = 1; occupiedNames.has(name); suffix += 1) name = `${baseName}_${suffix}`;
+    occupiedNames.add(name);
+    restored.push({ type: 'durable_object_namespace', name, class_name: className, namespace_id: matches[0]!.id });
+  }
+  return restored;
+}
+
 interface RegenerateShimOptions {
   hmacSecret: string;
   bindings: Array<Record<string, unknown>>;
   script?: string;
+  namespace?: string;
   discoveryWebhookUrl?: string;
 }
 
@@ -57,7 +149,7 @@ export function addLazyShimIdentityResolver(source: string, options: RegenerateS
     // External bindings cannot be exported as local classes, but still prove
     // that a stale class/namespace association may hold reachable source data.
     addressabilityBindings[binding.name] = typeof binding.namespace_id === 'string' ? binding.namespace_id : '';
-    if (binding.script_name && binding.script_name !== options.script) continue;
+    if (!isLocalBinding(binding, options.script, options.namespace)) continue;
     if (typeof binding.name !== 'string' || typeof binding.class_name !== 'string') {
       throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed export shim namespace metadata is incomplete');
     }
@@ -66,7 +158,7 @@ export function addLazyShimIdentityResolver(source: string, options: RegenerateS
 
   // CF can require historical unbound classes to remain exported. Keep them even
   // when their old static field/body has a different shape; no old code is run.
-  const classNames = [...source.matchAll(/\bexport\s+class\s+([$A-Z_a-z][$\w]*)\b/g)].map((match) => match[1]!);
+  const classNames = exportedClassNames(source);
   classNames.push(...Object.values(bindingMap));
   return buildWfpExportShimSource({
     classNames,
@@ -125,21 +217,22 @@ export async function refreshLazyShim(input: {
     throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed WfP shim settings are incomplete');
   }
   const settings = payload.result;
+  const bindings = await restoreUnboundClassBindings(original, settings.bindings!, input, headers);
   const updated = addLazyShimIdentityResolver(original, {
     hmacSecret: input.hmacSecret,
-    bindings: settings.bindings!,
+    bindings,
     script: input.script,
+    namespace: input.namespace,
     discoveryWebhookUrl: input.discoveryWebhookUrl,
   });
   if (updated === original) return 'already_current';
-  // Do not regenerate from the user bundle or change namespace bindings. Keep
-  // the installed class exports and application secret bindings, with no migrations
-  // or deletions. Only the inline migration key is aligned above when supplied.
+  // Keep every installed binding and retained class. Added bindings point only to
+  // verified existing namespaces; there are no namespace migrations or deletions.
   const metadata = {
     main_module: mainModule,
     compatibility_date: settings.compatibility_date || '2026-07-13',
     compatibility_flags: settings.compatibility_flags ?? ['nodejs_compat'],
-    bindings: settings.bindings!.filter((binding) => binding.type !== 'secret_text' && binding.type !== 'secret_key'),
+    bindings: bindings.filter((binding) => binding.type !== 'secret_text' && binding.type !== 'secret_key'),
     keep_bindings: ['secret_text', 'secret_key'],
     keep_assets: true,
   };

@@ -330,4 +330,58 @@ describe("SlackTeamRegistryDO cross-org conflict protection", () => {
     expect(records[0]?.org_id).toBe("org_a");
     expect(records[0]?.bot_user_id).toBe("B_A_UPDATED");
   });
+
+  it("removeInstallationsByIds prunes only matching stale IDs without overwriting concurrent live registrations", async () => {
+    const teamId = `T_${crypto.randomUUID()}`;
+    const registry = env.SLACK_TEAM_REGISTRY.get(
+      env.SLACK_TEAM_REGISTRY.idFromName(teamId),
+    );
+
+    await registry.upsertInstallation({
+      workspace_id: "ws_stale",
+      org_id: "org_stale",
+      integration_id: "int_stale",
+      team_id: teamId,
+      bot_user_id: "B_STALE",
+      updated_at: Date.now() - 10_000,
+    });
+
+    // Callback A prunes stale and registers its live installation.
+    await registry.removeInstallationsByIds(["int_stale"]);
+    await registry.upsertInstallation({
+      workspace_id: "ws_live",
+      org_id: "org_live",
+      integration_id: "int_live",
+      team_id: teamId,
+      bot_user_id: "B_LIVE",
+      updated_at: Date.now(),
+    });
+
+    // Concurrent Callback B finishes its stale check using an older snapshot
+    // and prunes the same stale ID — A's live registration must survive.
+    await registry.removeInstallationsByIds(["int_stale", "", "nonexistent"]);
+
+    const records = await registry.listInstallations();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      workspace_id: "ws_live",
+      org_id: "org_live",
+      integration_id: "int_live",
+      team_id: teamId,
+    });
+
+    // Callback B's attempt to register must now be rejected.
+    await runInDurableObject(registry, (instance) => {
+      expect(() =>
+        instance.upsertInstallation({
+          workspace_id: "ws_attacker",
+          org_id: "org_attacker",
+          integration_id: "int_attacker",
+          team_id: teamId,
+          bot_user_id: "B_ATTACKER",
+          updated_at: Date.now(),
+        }),
+      ).toThrow("already connected to another workspace");
+    });
+  });
 });

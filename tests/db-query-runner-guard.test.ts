@@ -483,6 +483,8 @@ describe('read-only SQL enforcement (Postgres & MSSQL)', () => {
       'SELECT /* unclosed /* nested */',
       "SELECT 'unterminated",
       'SELECT $$unterminated',
+      'SELECT 1--\rCOMMIT; DROP TABLE users; BEGIN TRANSACTION READ ONLY; SELECT 1',
+      'SELECT 1 -- comment\r\nCOMMIT; DELETE FROM users',
     ])('rejects Postgres read-only bypass %j', (sql) => {
       expect(() => assertReadOnlySql('postgres', sql)).toThrow();
     });
@@ -490,6 +492,8 @@ describe('read-only SQL enforcement (Postgres & MSSQL)', () => {
     it.each([
       'SELECT 1',
       'SELECT 1; -- trailing comment',
+      '-- leading comment\rSELECT 1',
+      '-- leading comment\r\nSELECT 1',
       'WITH cte AS (SELECT id FROM users) SELECT * FROM cte;',
       "SELECT 'COMMIT; DROP TABLE users;' AS txt, E'don\\'t; DELETE' AS esc",
       'SELECT $$COMMIT; DROP TABLE users;$$ AS dollar, $tag$; SELECT 2;$tag$ WHERE id = $1',
@@ -533,6 +537,9 @@ describe('read-only SQL enforcement (Postgres & MSSQL)', () => {
       'SELECT /* nested /* unclosed */',
       "SELECT N'unterminated",
       'SELECT [unterminated FROM users',
+      'SELECT 1--\rCOMMIT TRANSACTION; UPDATE users SET active = 0; BEGIN TRANSACTION; SELECT 1',
+      'SELECT 1 -- comment\r\nCOMMIT TRANSACTION; DROP TABLE users',
+      '-- comment\rCOMMIT TRANSACTION; DELETE FROM users',
     ])('rejects MSSQL read-only bypass %j', (sql) => {
       expect(() => assertReadOnlySql('mssql', sql)).toThrow();
     });
@@ -540,6 +547,9 @@ describe('read-only SQL enforcement (Postgres & MSSQL)', () => {
     it.each([
       'SELECT 1',
       'SELECT 1; -- trailing comment',
+      '-- leading comment\rSELECT 1',
+      '-- leading comment\r\nSELECT 1',
+      'SELECT 1 -- trailing comment\r\n',
       'WITH cte AS (SELECT id, name FROM dbo.users) SELECT * FROM cte;',
       ';WITH cte AS (SELECT id FROM dbo.users) SELECT id FROM cte',
       'SHOW PLAN_ALL',

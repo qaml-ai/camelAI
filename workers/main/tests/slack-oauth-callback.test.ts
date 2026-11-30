@@ -1,3 +1,4 @@
+import { env as cfEnv } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createIntegrationOAuthState } from "../src/integration-oauth-state.js";
 import { handleSlackOAuthCallback } from "../src/routes/integrations.js";
@@ -62,6 +63,7 @@ function createEnv() {
       updated_at: number;
     }>),
     replaceInstallations: vi.fn(async () => undefined),
+    removeInstallationsByIds: vi.fn(async () => undefined),
     upsertInstallation: vi.fn(async () => undefined),
   };
 
@@ -314,7 +316,180 @@ describe("handleSlackOAuthCallback", () => {
     expect(response.headers.get("Location")).toBe(
       "https://camelai.dev/connections?success=slack_connected",
     );
-    expect(slackTeamRegistryStub.replaceInstallations).toHaveBeenCalledWith([]);
+    expect(slackTeamRegistryStub.removeInstallationsByIds).toHaveBeenCalledWith([
+      "int_deleted",
+    ]);
+    expect(slackTeamRegistryStub.replaceInstallations).not.toHaveBeenCalled();
     expect(slackTeamRegistryStub.upsertInstallation).toHaveBeenCalledOnce();
+  });
+
+  it("prevents concurrent OAuth callbacks from overwriting each other while pruning a stale entry", async () => {
+    const teamId = `T_RACE_${crypto.randomUUID()}`;
+    const realRegistry = cfEnv.SLACK_TEAM_REGISTRY.get(
+      cfEnv.SLACK_TEAM_REGISTRY.idFromName(teamId),
+    );
+    await realRegistry.upsertInstallation({
+      workspace_id: "ws_stale",
+      org_id: "org_stale",
+      integration_id: "int_stale",
+      team_id: teamId,
+      bot_user_id: "B_STALE",
+      updated_at: Date.now() - 10_000,
+    });
+
+    const orgAStub = {
+      getWorkspaceRecord: vi.fn(async () => ({
+        id: "ws_a",
+        org_id: "org_a",
+        archived: false,
+      })),
+      getWorkspaceAccess: vi.fn(async () => "full"),
+      isMember: vi.fn(async () => true),
+      isAdmin: vi.fn(async () => true),
+      getWorkspaceIntegration: vi.fn(async () => null),
+      createWorkspaceIntegration: vi.fn(async () => undefined),
+      updateWorkspaceIntegration: vi.fn(async () => undefined),
+      deleteWorkspaceIntegration: vi.fn(async () => undefined),
+    };
+    const orgBStub = {
+      getWorkspaceRecord: vi.fn(async () => ({
+        id: "ws_b",
+        org_id: "org_b",
+        archived: false,
+      })),
+      getWorkspaceAccess: vi.fn(async () => "full"),
+      isMember: vi.fn(async () => true),
+      isAdmin: vi.fn(async () => true),
+      getWorkspaceIntegration: vi.fn(async () => null),
+      createWorkspaceIntegration: vi.fn(async () => undefined),
+      updateWorkspaceIntegration: vi.fn(async () => undefined),
+      deleteWorkspaceIntegration: vi.fn(async () => undefined),
+    };
+
+    // Coordinate the interleaving so BOTH Callback A and Callback B read the
+    // same stale registry snapshot before either prunes or registers.
+    const releases: Array<() => void> = [];
+    let notifyBothSnapshotsRead!: () => void;
+    const bothSnapshotsRead = new Promise<void>((resolve) => {
+      notifyBothSnapshotsRead = resolve;
+    });
+
+    const staleOrgStub = {
+      getWorkspaceRecord: vi.fn(async () => ({
+        id: "ws_stale",
+        org_id: "org_stale",
+        archived: false,
+      })),
+      getWorkspaceIntegration: vi.fn(
+        () =>
+          new Promise<null>((resolve) => {
+            releases.push(() => resolve(null));
+            if (releases.length === 2) {
+              notifyBothSnapshotsRead();
+            }
+          }),
+      ),
+    };
+
+    const sessions = createMockKV();
+    const sharedEnv = {
+      APP_KV: createMockKV({
+        "workspace_org:ws_a": "org_a",
+        "workspace_org:ws_b": "org_b",
+      }),
+      SESSIONS: sessions,
+      USER: {
+        idFromName: (id: string) => id,
+        get: () => ({ consumeOAuthNonce: async () => true }),
+      },
+      SLACK_CLIENT_ID: "slack-client-id",
+      SLACK_CLIENT_SECRET: "slack-client-secret",
+      INTEGRATION_SECRET_KEY: "integration-secret",
+      ORG: {
+        idFromName: vi.fn((id: string) => id),
+        get: vi.fn((id: string) => {
+          if (id === "org_a") return orgAStub;
+          if (id === "org_b") return orgBStub;
+          if (id === "org_stale") return staleOrgStub;
+          throw new Error(`Unexpected org id: ${id}`);
+        }),
+      },
+      SLACK_TEAM_REGISTRY: cfEnv.SLACK_TEAM_REGISTRY,
+    };
+
+    const stateA = await createIntegrationOAuthState(
+      sessions,
+      "slack",
+      "ws_a",
+      "user_1",
+      "/connections",
+    );
+    const stateB = await createIntegrationOAuthState(
+      sessions,
+      "slack",
+      "ws_b",
+      "user_1",
+      "/connections",
+    );
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = String(init?.body ?? "");
+        const isA = body.includes("code=code-a");
+        return Response.json({
+          ok: true,
+          access_token: isA ? "xoxb-a" : "xoxb-b",
+          token_type: "bot",
+          scope: "chat:write,team:read",
+          bot_user_id: isA ? "B_A" : "B_B",
+          app_id: "A123",
+          team: { id: teamId, name: "Acme" },
+        });
+      }),
+    );
+
+    const callbackAPromise = handleSlackOAuthCallback({
+      env: sharedEnv,
+      url: new URL(
+        `https://camelai.dev/api/integrations/slack/callback?code=code-a&state=${stateA}`,
+      ),
+    } as never);
+    const callbackBPromise = handleSlackOAuthCallback({
+      env: sharedEnv,
+      url: new URL(
+        `https://camelai.dev/api/integrations/slack/callback?code=code-b&state=${stateB}`,
+      ),
+    } as never);
+
+    // Wait until both A and B have read the stale snapshot [int_stale].
+    await bothSnapshotsRead;
+
+    // Let Callback A finish pruning int_stale and registering org_a/ws_a.
+    releases[0]!();
+    const responseA = await callbackAPromise;
+    expect(responseA.status).toBe(302);
+    expect(responseA.headers.get("Location")).toBe(
+      "https://camelai.dev/connections?success=slack_connected",
+    );
+
+    // Now let Callback B finish its stale check and prune int_stale.
+    // B must NOT wipe A's live registration, and B's upsert must fail conflict.
+    releases[1]!();
+    const responseB = await callbackBPromise;
+    expect(responseB.status).toBe(302);
+    expect(responseB.headers.get("Location")).toBe(
+      "https://camelai.dev/connections?error=slack_team_already_connected",
+    );
+    expect(orgBStub.deleteWorkspaceIntegration).toHaveBeenCalledOnce();
+
+    const finalRecords = await realRegistry.listInstallations();
+    expect(finalRecords).toHaveLength(1);
+    expect(finalRecords[0]).toMatchObject({
+      org_id: "org_a",
+      workspace_id: "ws_a",
+      team_id: teamId,
+      bot_user_id: "B_A",
+    });
   });
 });

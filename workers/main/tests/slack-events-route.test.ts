@@ -52,6 +52,11 @@ function createSlackTeamRegistry(
     replaceInstallations: vi.fn(async (nextRecords) => {
       records.splice(0, records.length, ...nextRecords);
     }),
+    removeInstallationsByIds: vi.fn(async (integrationIds: string[]) => {
+      const ids = new Set(integrationIds);
+      const next = records.filter((record) => !ids.has(record.integration_id));
+      records.splice(0, records.length, ...next);
+    }),
     upsertInstallation: vi.fn(async (record) => {
       records.unshift(record);
     }),

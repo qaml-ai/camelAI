@@ -397,6 +397,26 @@ describe('Bug 3: self-host DO bridge isolation, className validation, and Outbou
     }
   });
 
+  it('SelfhostDoRouter and SelfhostAppRunner prototypes expose no private helper methods over RPC', () => {
+    expect(Object.getOwnPropertyNames(SelfhostDoRouter.prototype).sort()).toEqual([
+      'constructor',
+      'fetchObject',
+      'rpcObject',
+    ]);
+    expect(Object.getOwnPropertyNames(SelfhostAppRunner.prototype).sort()).toEqual([
+      'constructor',
+      'fetch',
+      'fetchFacet',
+      'rpcFacet',
+    ]);
+    expect('getRunner' in SelfhostDoRouter.prototype).toBe(false);
+    expect('getAppId' in SelfhostDoRouter.prototype).toBe(false);
+    expect('assertAllowedClass' in SelfhostDoRouter.prototype).toBe(false);
+    expect('loadRecord' in SelfhostAppRunner.prototype).toBe(false);
+    expect('loadWorker' in SelfhostAppRunner.prototype).toBe(false);
+    expect('fetchStaticAsset' in SelfhostAppRunner.prototype).toBe(false);
+  });
+
   it('DispatcherEntrypoint always returns 404 for /__selfhost_do/fetch even with TOKEN_SIGNING_SECRET', async () => {
     const dispatcher: DispatcherEntrypoint = Object.create(DispatcherEntrypoint.prototype, {
       ctx: { value: { waitUntil: vi.fn() } },

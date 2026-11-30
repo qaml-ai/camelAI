@@ -716,10 +716,7 @@ async function ensureSlackTeamAvailableForWorkspace(
   }
 
   if (staleIntegrationIds.size > 0) {
-    const filtered = stored.filter(
-      (record) => !staleIntegrationIds.has(record.integration_id),
-    );
-    await registry.replaceInstallations(filtered);
+    await registry.removeInstallationsByIds([...staleIntegrationIds]);
   }
 
   if (hasActiveForeignInstallation) {
@@ -998,10 +995,7 @@ export async function resolveSlackInstallationForEvent(
   }
 
   if (staleIntegrationIds.size > 0) {
-    const filtered = stored.filter(
-      (record) => !staleIntegrationIds.has(record.integration_id),
-    );
-    await registry.replaceInstallations(filtered);
+    await registry.removeInstallationsByIds([...staleIntegrationIds]);
   }
 
   throw new Error(`No active Slack installation found for team ${teamId}`);

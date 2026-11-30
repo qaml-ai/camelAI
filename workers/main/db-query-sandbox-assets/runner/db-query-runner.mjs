@@ -336,10 +336,15 @@ export function tokenizeSql(sql, dialect = "mssql") {
       continue;
     }
 
-    // Line comment: -- ... \n
+    // Line comment: -- ... \r, \n, or \r\n (SQL Server & Postgres terminate -- on either CR or LF)
     if (ch === "-" && sql[i + 1] === "-") {
       i += 2;
-      while (i < len && sql[i] !== "\n") i += 1;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
+      if (sql[i] === "\r" && sql[i + 1] === "\n") {
+        i += 2;
+      } else if (i < len) {
+        i += 1;
+      }
       continue;
     }
 

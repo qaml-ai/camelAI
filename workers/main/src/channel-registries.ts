@@ -113,6 +113,23 @@ export class SlackTeamRegistryDO extends DurableObject {
     this.ctx.storage.kv.put(SLACK_INSTALLATIONS_KEY, valid);
   }
 
+  removeInstallationsByIds(integrationIds: string[]): void {
+    if (!Array.isArray(integrationIds) || integrationIds.length === 0) return;
+    const ids = new Set(
+      integrationIds.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      ),
+    );
+    if (ids.size === 0) return;
+    const current = this.listInstallations();
+    const filtered = current.filter(
+      (record) => !ids.has(record.integration_id),
+    );
+    if (filtered.length !== current.length) {
+      this.replaceInstallations(filtered);
+    }
+  }
+
   upsertInstallation(record: SlackTeamInstallationRecord): void {
     if (!isSlackTeamInstallationRecord(record)) {
       throw new Error("Invalid Slack team installation record");

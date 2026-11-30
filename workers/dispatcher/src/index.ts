@@ -658,48 +658,145 @@ const DISALLOWED_SELFHOST_RPC_METHODS = new Set([
   'callUserMethod',
 ]);
 
+function getSelfhostRouterAppId(props: SelfhostDoRouterProps | undefined): string {
+  const appId = props?.appId?.trim();
+  if (!appId) {
+    throw new Error('Self-host Durable Object dispatch is not configured');
+  }
+  return appId;
+}
+
+function assertSelfhostAllowedClass(
+  props: SelfhostDoRouterProps | undefined,
+  className: string,
+): void {
+  assertValidClassIdentifier(className);
+  const allowed = props?.classNames;
+  if (!Array.isArray(allowed) || !allowed.includes(className)) {
+    throw new Error(`Durable Object class not bound to app: ${className}`);
+  }
+}
+
+function getSelfhostAppRunner(env: Env, appId: string): DurableObjectStub<SelfhostAppRunner> {
+  if (!env.SELFHOST_APP_RUNNER) {
+    throw new Error('Self-host Durable Object dispatch is not configured');
+  }
+  return env.SELFHOST_APP_RUNNER.get(env.SELFHOST_APP_RUNNER.idFromName(appId));
+}
+
+async function fetchSelfhostStaticAsset(
+  rawExports: unknown,
+  request: Request,
+  url: URL,
+  record: SelfhostWorkerRecord,
+): Promise<Response | null> {
+  if (!shouldTrySelfhostAssets(request, url) || !hasAssetsBinding(record)) {
+    return null;
+  }
+  const exports = rawExports as SelfhostRuntimeExports;
+  const binding = exports.AssetsVirtualBinding?.({ props: { appId: record.appId } });
+  if (!isFetcherLike(binding)) {
+    throw new Error('AssetsVirtualBinding is not exported');
+  }
+  const response = await binding.fetch(request);
+  return response.status === 404 ? null : response;
+}
+
+async function loadSelfhostRecord(env: Env, appId: string): Promise<SelfhostWorkerRecord | null> {
+  const stored = await env.APP_KV.get(selfhostWorkerKey(appId));
+  if (!stored) return null;
+  return JSON.parse(stored) as SelfhostWorkerRecord;
+}
+
+function loadSelfhostWorker(
+  rawExports: unknown,
+  env: Env,
+  record: SelfhostWorkerRecord,
+): WorkerStub {
+  if (!env.SELFHOST_WORKER_LOADER) {
+    throw new Error('Missing SELFHOST_WORKER_LOADER binding');
+  }
+
+  const doBindings = getDoBindings(record);
+  const classNames = [...new Set(Object.values(doBindings))];
+  for (const className of classNames) {
+    assertValidClassIdentifier(className);
+  }
+
+  return env.SELFHOST_WORKER_LOADER.get(
+    `${record.appId}:${record.version}`,
+    () => {
+      const exports = rawExports as SelfhostRuntimeExports;
+      const doRouter = classNames.length > 0
+        ? exports.SelfhostDoRouter?.({
+            props: {
+              appId: record.appId,
+              classNames,
+            },
+          })
+        : undefined;
+      if (classNames.length > 0 && !doRouter) {
+        throw new Error('SelfhostDoRouter is not exported');
+      }
+      const globalOutbound = exports.OutboundGate
+        ? exports.OutboundGate({
+            props: {
+              dispatchScriptName: record.dispatchScriptName,
+              orgId: record.orgId,
+            },
+          })
+        : undefined;
+      const modules: Record<string, WorkerLoaderModule | string> = {
+        'selfhost-wrapper.js': dynamicWorkerWrapperSource(record),
+      };
+      for (const [moduleName, module] of Object.entries(record.modules)) {
+        modules[moduleName] = workerLoaderModule(module);
+      }
+
+      return {
+        compatibilityDate: record.compatibilityDate,
+        compatibilityFlags: record.compatibilityFlags,
+        mainModule: 'selfhost-wrapper.js',
+        modules,
+        env: {
+          ...getPlainEnv(record),
+          ...getVirtualBindingEnv(record, exports),
+          ...(doRouter
+            ? {
+                __SELFHOST_DO_BINDINGS: doBindings,
+                __SELFHOST_DO_ROUTER: doRouter,
+              }
+            : {}),
+        },
+        ...(globalOutbound ? { globalOutbound } : {}),
+      };
+    },
+  );
+}
+
 /**
  * Host-bound WorkerEntrypoint that routes self-host Durable Object fetch and
  * RPC calls to the tenant's own `SelfhostAppRunner` using immutable host
  * `props` (`appId`, `classNames`). User worker code can neither forge another
  * tenant's `appId` nor read any dispatcher secret.
+ *
+ * IMPORTANT: Keep all internal helpers module-scoped (never prototype methods,
+ * even TypeScript `private` ones) because Workers RPC exposes every method on
+ * a `WorkerEntrypoint` prototype.
  */
 export class SelfhostDoRouter extends WorkerEntrypoint<Env, SelfhostDoRouterProps> {
-  private getAppId(): string {
-    const appId = this.ctx.props?.appId?.trim();
-    if (!appId) {
-      throw new Error('Self-host Durable Object dispatch is not configured');
-    }
-    return appId;
-  }
-
-  private assertAllowedClass(className: string): void {
-    assertValidClassIdentifier(className);
-    const allowed = this.ctx.props?.classNames;
-    if (!Array.isArray(allowed) || !allowed.includes(className)) {
-      throw new Error(`Durable Object class not bound to app: ${className}`);
-    }
-  }
-
-  private getRunner(appId: string): DurableObjectStub<SelfhostAppRunner> {
-    if (!this.env.SELFHOST_APP_RUNNER) {
-      throw new Error('Self-host Durable Object dispatch is not configured');
-    }
-    return this.env.SELFHOST_APP_RUNNER.get(this.env.SELFHOST_APP_RUNNER.idFromName(appId));
-  }
-
   async fetchObject(className: string, objectId: string, request: Request): Promise<Response> {
-    const appId = this.getAppId();
+    const appId = getSelfhostRouterAppId(this.ctx.props);
     const id = typeof objectId === 'string' ? objectId.trim() : '';
     if (!id) {
       return new Response('Missing Durable Object facet target', { status: 400 });
     }
     try {
-      this.assertAllowedClass(className);
+      assertSelfhostAllowedClass(this.ctx.props, className);
     } catch {
       return new Response('Forbidden Durable Object class', { status: 403 });
     }
-    const runner = this.getRunner(appId);
+    const runner = getSelfhostAppRunner(this.env, appId);
     return runner.fetchFacet(appId, className, id, request);
   }
 
@@ -709,12 +806,12 @@ export class SelfhostDoRouter extends WorkerEntrypoint<Env, SelfhostDoRouterProp
     method: string,
     args: unknown[],
   ): Promise<unknown> {
-    const appId = this.getAppId();
+    const appId = getSelfhostRouterAppId(this.ctx.props);
     const id = typeof objectId === 'string' ? objectId.trim() : '';
     if (!id) {
       throw new Error('Missing Durable Object facet target');
     }
-    this.assertAllowedClass(className);
+    assertSelfhostAllowedClass(this.ctx.props, className);
     if (
       typeof method !== 'string' ||
       !method ||
@@ -726,7 +823,7 @@ export class SelfhostDoRouter extends WorkerEntrypoint<Env, SelfhostDoRouterProp
     if (!Array.isArray(args)) {
       throw new Error('Invalid Durable Object RPC arguments');
     }
-    const runner = this.getRunner(appId);
+    const runner = getSelfhostAppRunner(this.env, appId);
     const call = runner.rpcFacet(appId, className, id, method, args);
     return forwardRpcResult(this.ctx, call);
   }
@@ -740,7 +837,7 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       return new Response('Missing self-host app id', { status: 400 });
     }
 
-    const record = await this.loadRecord(appId);
+    const record = await loadSelfhostRecord(this.env, appId);
     if (!record) {
       return new Response('Worker not found', {
         status: 404,
@@ -748,10 +845,10 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       });
     }
 
-    const assetResponse = await this.fetchStaticAsset(request, url, record);
+    const assetResponse = await fetchSelfhostStaticAsset(this.ctx.exports, request, url, record);
     if (assetResponse) return assetResponse;
 
-    const worker = this.loadWorker(record);
+    const worker = loadSelfhostWorker(this.ctx.exports, this.env, record);
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-app-id');
     return worker.getEntrypoint().fetch(new Request(request, { headers }));
@@ -775,7 +872,7 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       return new Response('Invalid Durable Object class name', { status: 400 });
     }
 
-    const record = await this.loadRecord(trimmedAppId);
+    const record = await loadSelfhostRecord(this.env, trimmedAppId);
     if (!record) {
       return new Response('Worker not found', {
         status: 404,
@@ -787,7 +884,7 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       return new Response('Forbidden Durable Object class', { status: 403 });
     }
 
-    const worker = this.loadWorker(record);
+    const worker = loadSelfhostWorker(this.ctx.exports, this.env, record);
     const facetName = `${record.appId}:${trimmedClass}:${trimmedObjectId}`;
     const facet = this.ctx.facets.get(facetName, () => ({
       id: trimmedObjectId,
@@ -822,7 +919,7 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       throw new Error('Invalid Durable Object RPC arguments');
     }
 
-    const record = await this.loadRecord(trimmedAppId);
+    const record = await loadSelfhostRecord(this.env, trimmedAppId);
     if (!record) {
       throw new Error('Worker not found');
     }
@@ -831,7 +928,7 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       throw new Error(`Durable Object class not bound to app: ${trimmedClass}`);
     }
 
-    const worker = this.loadWorker(record);
+    const worker = loadSelfhostWorker(this.ctx.exports, this.env, record);
     const facetName = `${record.appId}:${trimmedClass}:${trimmedObjectId}`;
     const facet = this.ctx.facets.get(facetName, () => ({
       id: trimmedObjectId,
@@ -843,91 +940,6 @@ export class SelfhostAppRunner extends DurableObject<Env> {
       throw new Error(`Durable Object method not found: ${method}`);
     }
     return rpcFacet[method](...args);
-  }
-
-  private async fetchStaticAsset(
-    request: Request,
-    url: URL,
-    record: SelfhostWorkerRecord,
-  ): Promise<Response | null> {
-    if (!shouldTrySelfhostAssets(request, url) || !hasAssetsBinding(record)) {
-      return null;
-    }
-    const exports = this.ctx.exports as unknown as SelfhostRuntimeExports;
-    const binding = exports.AssetsVirtualBinding?.({ props: { appId: record.appId } });
-    if (!isFetcherLike(binding)) {
-      throw new Error('AssetsVirtualBinding is not exported');
-    }
-    const response = await binding.fetch(request);
-    return response.status === 404 ? null : response;
-  }
-
-  private async loadRecord(appId: string): Promise<SelfhostWorkerRecord | null> {
-    const stored = await this.env.APP_KV.get(selfhostWorkerKey(appId));
-    if (!stored) return null;
-    return JSON.parse(stored) as SelfhostWorkerRecord;
-  }
-
-  private loadWorker(record: SelfhostWorkerRecord): WorkerStub {
-    if (!this.env.SELFHOST_WORKER_LOADER) {
-      throw new Error('Missing SELFHOST_WORKER_LOADER binding');
-    }
-
-    const doBindings = getDoBindings(record);
-    const classNames = [...new Set(Object.values(doBindings))];
-    for (const className of classNames) {
-      assertValidClassIdentifier(className);
-    }
-
-    return this.env.SELFHOST_WORKER_LOADER.get(
-      `${record.appId}:${record.version}`,
-      () => {
-        const exports = this.ctx.exports as unknown as SelfhostRuntimeExports;
-        const doRouter = classNames.length > 0
-          ? exports.SelfhostDoRouter?.({
-              props: {
-                appId: record.appId,
-                classNames,
-              },
-            })
-          : undefined;
-        if (classNames.length > 0 && !doRouter) {
-          throw new Error('SelfhostDoRouter is not exported');
-        }
-        const globalOutbound = exports.OutboundGate
-          ? exports.OutboundGate({
-              props: {
-                dispatchScriptName: record.dispatchScriptName,
-                orgId: record.orgId,
-              },
-            })
-          : undefined;
-        const modules: Record<string, WorkerLoaderModule | string> = {
-          'selfhost-wrapper.js': dynamicWorkerWrapperSource(record),
-        };
-        for (const [moduleName, module] of Object.entries(record.modules)) {
-          modules[moduleName] = workerLoaderModule(module);
-        }
-
-        return {
-          compatibilityDate: record.compatibilityDate,
-          compatibilityFlags: record.compatibilityFlags,
-          mainModule: 'selfhost-wrapper.js',
-          modules,
-          env: {
-            ...getPlainEnv(record),
-            ...getVirtualBindingEnv(record, exports),
-            ...(doRouter
-              ? {
-                  __SELFHOST_DO_BINDINGS: doBindings,
-                  __SELFHOST_DO_ROUTER: doRouter,
-                }
-              : {}),
-          },
-          ...(globalOutbound ? { globalOutbound } : {}),
-        };
-      },
-    );
   }
 }
 

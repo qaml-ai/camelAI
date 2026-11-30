@@ -924,6 +924,7 @@ export interface SyncSubscriptionBillingStateResult {
   org: Organization;
   trialCreditGranted: boolean;
   capacityInvariantError?: string | null;
+  subscriptionChanged?: boolean;
 }
 
 export interface ApplyCreditCheckoutResult {
@@ -4120,6 +4121,12 @@ export class OrgDO extends DurableObject<DOEnv> {
   syncSubscriptionBillingState(
     updates: OrgBillingStateUpdate,
     trialCreditGrantCents: number,
+    expectedSubscription?: {
+      id: string | null;
+      status: string | null;
+      /** Original incoming id, including when a terminal update clears it. */
+      subscriptionId?: string;
+    },
   ): SyncSubscriptionBillingStateResult | null {
     const normalizedTrialCreditGrantCents = Math.max(
       0,
@@ -4130,6 +4137,29 @@ export class OrgDO extends DurableObject<DOEnv> {
     const result = this.ctx.storage.transactionSync(() => {
       const existingOrg = this.getInfoSync();
       if (!existingOrg) return null;
+      const actualId = existingOrg.billing_subscription_id?.trim() || null;
+      const expectedId = expectedSubscription?.id?.trim() || null;
+      const incomingId =
+        expectedSubscription?.subscriptionId?.trim() ||
+        updates.billing_subscription_id?.trim() ||
+        null;
+      // Another delivery may already have selected the same subscription.
+      // Only a third id invalidates that selection; status protects updates to
+      // the current subscription, not replacement of the expected old one.
+      if (
+        expectedSubscription &&
+        ((actualId !== expectedId && actualId !== incomingId) ||
+          (actualId === incomingId &&
+            (existingOrg.billing_subscription_status?.trim() || null) !==
+              (expectedSubscription.status?.trim() || null)))
+      ) {
+        return {
+          org: existingOrg,
+          trialCreditGranted: false,
+          capacityInvariantError: null,
+          subscriptionChanged: true,
+        };
+      }
       prevTier = orgBillingToQuotaTier(
         existingOrg.billing_plan,
         existingOrg.billing_status,

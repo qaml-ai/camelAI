@@ -12,7 +12,7 @@
 import type { ChannelTurnRequest, ChannelTurnResult } from "../../src/agent-runtime/channel-turns";
 
 type Recorder = {
-  startInitialUserMessage(request: Record<string, unknown>): Promise<{ status: string; error?: string }>;
+  startInitialUserMessage(request: Record<string, unknown>): Promise<{ status: string; error?: string; code?: string }>;
 };
 
 type RecorderEnv = { CHAT_THREAD: { idFromName(id: string): unknown; get(id: unknown): unknown } };
@@ -34,7 +34,7 @@ export function recordChannelTurns<T extends object>(actual: T): T {
         message: `${request.systemMessage}\n\n${request.message}`,
       });
       if (result.status === "moved") return null;
-      return { status: result.status, ...(result.error ? { error: result.error } : {}) } as ChannelTurnResult;
+      return { status: result.status, ...(result.error ? { error: result.error } : {}), ...(result.code ? { code: result.code } : {}) } as ChannelTurnResult;
     },
   };
 }

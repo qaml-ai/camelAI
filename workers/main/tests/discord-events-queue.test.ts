@@ -78,6 +78,7 @@ function baseEnv(args: {
     created_by: "user-1",
   };
   const orgStub = {
+    claimCamelCodeLimitNotice: vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false),
     getWorkspaceRecord: vi.fn(async () => ({
       id: "workspace-1",
       org_id: "org-1",
@@ -282,6 +283,36 @@ describe("Discord event queue", () => {
     expect(paths.at(-1)).toBe("/internal/v1/deliveries/event-1/retry");
     expect(message.retry).toHaveBeenCalledWith({ delaySeconds: 30 });
     expect(message.ack).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("acks a daily-limit refusal and never retries, including notice failure (%s)", async (replyFails) => {
+    const notices: Record<string, unknown>[] = [];
+    const paths: string[] = [];
+    const bridgeFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      paths.push(path);
+      if (path.endsWith('/claim')) return Response.json({ ok: true, status: 'claimed', leaseToken: 'lease-1', payload: delivery() });
+      if (path.endsWith('/complete')) {
+        if (replyFails) throw new Error('Bridge completion unavailable');
+        return Response.json({ ok: true });
+      }
+      if (path.endsWith('/messages')) {
+        notices.push(await request.json() as Record<string, unknown>);
+        if (replyFails) throw new Error('Discord unavailable');
+        return Response.json({ ok: true, messageIds: ['notice-1'] });
+      }
+      throw new Error(`Unexpected bridge path: ${path}`);
+    });
+    const env = baseEnv({ bridgeFetch });
+    env._startInitialUserMessage.mockResolvedValue({ status: 'error', code: 'camel_code_daily_limit', error: 'Daily limit reached.' } as never);
+    const message = queueMessage({ version: 1, eventId: 'event-limit' });
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    await handleDiscordEventsQueue({ messages: [message] } as never, env as never);
+    expect(message.ack).toHaveBeenCalledTimes(2);
+    expect(message.retry).not.toHaveBeenCalled();
+    expect(paths.some((path) => path.endsWith('/retry') || path.endsWith('/fail'))).toBe(false);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ idempotencyKey: 'discord-camel-code-limit:message-1', text: expect.stringContaining('/settings/organization/billing') });
   });
 
   it("posts one actionable notice and degrades verification when Discord cannot start a thread", async () => {

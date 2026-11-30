@@ -98,6 +98,8 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     text: `<camelai system message>${RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION}</camelai system message>\n\n${request.message}`,
     clientMessageId: request.runId,
     source: "scheduled prompt",
+    // Cron frequency and run counts already have their own plan limits.
+    skipCamelCodeAllowance: true,
     waitUntil: (promise) => { pending.push(promise); },
   });
   await Promise.allSettled(pending);

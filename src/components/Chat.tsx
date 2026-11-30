@@ -1265,6 +1265,7 @@ export default function Chat({
       ? getChatApiErrorPresentation(initialError, {
           llmProvider,
           threadModel,
+          isOrgAdmin,
         })
       : null,
   );
@@ -1550,10 +1551,11 @@ export default function Chat({
         ? getChatApiErrorPresentation(initialError, {
             llmProvider,
             threadModel,
+            isOrgAdmin,
           })
         : null,
     );
-  }, [initialError, llmProvider, threadModel]);
+  }, [initialError, isOrgAdmin, llmProvider, threadModel]);
 
   useLayoutEffect(() => {
     if (
@@ -2346,9 +2348,10 @@ export default function Chat({
       getChatApiErrorPresentation(value, {
         llmProvider,
         threadModel: selectedThreadModel,
+        isOrgAdmin,
         ...context,
       }),
-    [llmProvider, selectedThreadModel],
+    [isOrgAdmin, llmProvider, selectedThreadModel],
   );
 
   const showChatError = useCallback(

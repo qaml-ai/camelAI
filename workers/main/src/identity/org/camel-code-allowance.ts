@@ -2,6 +2,7 @@ import type { Organization } from "../../../../../src/types";
 import {
   camelCodeAllowanceSnapshot,
   type CamelCodeAllowanceSnapshot,
+  type CamelCodeAllowanceRecovery,
 } from "../../../../../src/lib/camel-code-allowance";
 import { utcDayKey } from "../../../../../src/lib/capability-allowances";
 
@@ -13,11 +14,24 @@ interface CamelCodeAllowanceContext {
   transactionSync<T>(callback: () => T): T;
 }
 
-export interface ReserveCamelCodeDailyMessageInput {
-  threadId: string;
-  clientMessageId: string;
+export interface CamelCodeDailyAllowanceInput {
+  /** Internal, already-read org snapshot from turn preparation. */
+  orgInfo?: Organization | null;
+  userId?: string;
+  workspaceId?: string;
   observe?: boolean;
   nowMs?: number;
+}
+
+export interface CamelCodeAllowanceState {
+  org: Organization;
+  exempt: boolean;
+  recovery: CamelCodeAllowanceRecovery;
+}
+
+export interface ReserveCamelCodeDailyMessageInput extends CamelCodeDailyAllowanceInput {
+  threadId: string;
+  clientMessageId: string;
 }
 
 export interface CamelCodeDailyMessageReservation extends CamelCodeAllowanceSnapshot {
@@ -33,6 +47,14 @@ export interface SettleCamelCodeDailyMessageInput {
   clientMessageId: string;
   reservationId: string | null;
   accepted: boolean;
+  nowMs?: number;
+}
+
+export interface ClaimCamelCodeLimitNoticeInput {
+  kind: string;
+  workspaceId: string;
+  messageId: string;
+  nowMs?: number;
 }
 
 interface ReceiptRow extends Record<string, SqlStorageValue> {
@@ -67,30 +89,42 @@ export class OrgCamelCodeAllowance {
     )`);
     sql.exec(`CREATE INDEX IF NOT EXISTS idx_camel_code_message_attempts_receipt
       ON camel_code_message_attempts(receipt_id)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS idx_camel_code_message_attempts_day
+      ON camel_code_message_attempts(day_key)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS camel_code_limit_notices (
+      channel_kind TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (channel_kind, workspace_id, message_id)
+    )`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS idx_camel_code_limit_notices_created
+      ON camel_code_limit_notices(created_at)`);
   }
 
-  get(nowMs = Date.now()): CamelCodeAllowanceSnapshot {
-    const org = this.context.org();
+  get(nowMs = Date.now(), state?: CamelCodeAllowanceState): CamelCodeAllowanceSnapshot {
+    const org = state?.org ?? this.context.org();
     const row = this.context.sql.exec<{ used: number }>(
       "SELECT used FROM camel_code_daily_usage WHERE day_key = ?",
       utcDayKey(nowMs),
     ).toArray()[0];
-    return camelCodeAllowanceSnapshot(org, row?.used ?? 0, nowMs);
+    const snapshot = camelCodeAllowanceSnapshot(org, row?.used ?? 0, nowMs);
+    return {
+      ...snapshot,
+      ...(state?.exempt ? { limit: null, remaining: null } : {}),
+      ...(state ? { recovery: state.recovery } : {}),
+    };
   }
 
-  reserve(input: ReserveCamelCodeDailyMessageInput): CamelCodeDailyMessageReservation {
+  reserve(input: ReserveCamelCodeDailyMessageInput, state?: CamelCodeAllowanceState): CamelCodeDailyMessageReservation {
     if (!input.threadId || !input.clientMessageId) {
       throw new Error("camelCode admission requires a thread and client message ID");
     }
     const nowMs = input.nowMs ?? Date.now();
     return this.context.transactionSync(() => {
       const dayKey = utcDayKey(nowMs);
-      const oldestDay = utcDayKey(nowMs - 7 * DAY_MS);
-      // Runtime idempotency outlives the display window. Keep message receipts
-      // until the thread is deleted, even after pruning its daily counter.
-      this.context.sql.exec("DELETE FROM camel_code_daily_usage WHERE day_key < ?", oldestDay);
-
-      const snapshot = this.get(nowMs);
+      this.prune(nowMs);
+      const snapshot = this.get(nowMs, state);
       if (snapshot.limit === null) {
         return { ...snapshot, allowed: true, alreadyCounted: false, wouldBlock: false, reservationId: null };
       }
@@ -99,8 +133,8 @@ export class OrgCamelCodeAllowance {
          WHERE thread_id = ? AND client_message_id = ?`,
         input.threadId, input.clientMessageId,
       ).toArray()[0];
-      if (receipt) {
-        // A retry remains accepted across midnight and plan/limit changes.
+      if (receipt?.day_key === dayKey) {
+        // Retries share their count only within the same UTC allowance day.
         const reservationId = receipt.accepted ? null : crypto.randomUUID();
         if (reservationId) {
           this.context.sql.exec(
@@ -113,6 +147,12 @@ export class OrgCamelCodeAllowance {
       const wouldBlock = snapshot.count >= snapshot.limit;
       if (wouldBlock && !input.observe) {
         return { ...snapshot, allowed: false, alreadyCounted: false, wouldBlock: true, reservationId: null };
+      }
+      // A client ID replayed on another day is a new admission. Invalidate
+      // its old attempt tokens so delayed settlement cannot change this day.
+      if (receipt) {
+        this.context.sql.exec("DELETE FROM camel_code_message_attempts WHERE receipt_id = ?", receipt.reservation_id);
+        this.context.sql.exec("DELETE FROM camel_code_message_receipts WHERE reservation_id = ?", receipt.reservation_id);
       }
       const reservationId = crypto.randomUUID();
       this.context.sql.exec(
@@ -130,62 +170,102 @@ export class OrgCamelCodeAllowance {
          ON CONFLICT(day_key) DO UPDATE SET used = used + 1`,
         dayKey,
       );
-      return { ...this.get(nowMs), allowed: true, alreadyCounted: false, wouldBlock, reservationId };
+      return { ...this.get(nowMs, state), allowed: true, alreadyCounted: false, wouldBlock, reservationId };
     });
   }
 
   settle(input: SettleCamelCodeDailyMessageInput): void {
-    if (!input.accepted) {
-      if (input.reservationId) this.release(input.reservationId);
-      return;
-    }
     this.context.transactionSync(() => {
-      // Any successful attempt commits the shared count. Earlier failed
-      // attempts cannot undo it, and stale settlement tokens become no-ops.
+      this.prune(input.nowMs ?? Date.now());
+      if (!input.reservationId) return;
+      if (!input.accepted) {
+        this.release(input);
+        return;
+      }
+      // Authenticate settlement with this attempt's receipt, not just the
+      // reusable client ID. Yesterday's delayed success cannot accept today's
+      // reservation, and accepted replays (which have no token) need no write.
+      const receipt = this.context.sql.exec<ReceiptRow>(
+        `SELECT receipts.reservation_id, receipts.day_key, receipts.accepted
+         FROM camel_code_message_receipts receipts
+         JOIN camel_code_message_attempts attempts ON attempts.receipt_id = receipts.reservation_id
+         WHERE attempts.reservation_id = ? AND receipts.thread_id = ? AND receipts.client_message_id = ?`,
+        input.reservationId, input.threadId, input.clientMessageId,
+      ).toArray()[0];
+      if (!receipt) return;
       this.context.sql.exec(
-        `DELETE FROM camel_code_message_attempts WHERE receipt_id IN (
-           SELECT reservation_id FROM camel_code_message_receipts
-           WHERE thread_id = ? AND client_message_id = ?
-         )`, input.threadId, input.clientMessageId,
+        "DELETE FROM camel_code_message_attempts WHERE receipt_id = ?", receipt.reservation_id,
       );
       this.context.sql.exec(
-        `UPDATE camel_code_message_receipts SET accepted = 1
-         WHERE thread_id = ? AND client_message_id = ?`,
-        input.threadId, input.clientMessageId,
+        "UPDATE camel_code_message_receipts SET accepted = 1 WHERE reservation_id = ?", receipt.reservation_id,
       );
     });
   }
 
   deleteThread(threadId: string): void {
     this.context.transactionSync(() => {
-      this.context.sql.exec(
+      ignoreMissingAllowanceTable(() => this.context.sql.exec(
         `DELETE FROM camel_code_message_attempts WHERE receipt_id IN (
            SELECT reservation_id FROM camel_code_message_receipts WHERE thread_id = ?
          )`, threadId,
-      );
-      this.context.sql.exec("DELETE FROM camel_code_message_receipts WHERE thread_id = ?", threadId);
+      ));
+      ignoreMissingAllowanceTable(() => this.context.sql.exec(
+        "DELETE FROM camel_code_message_receipts WHERE thread_id = ?", threadId,
+      ));
     });
   }
 
-  private release(reservationId: string): void {
-    this.context.transactionSync(() => {
-      const receipt = this.context.sql.exec<ReceiptRow>(
-        `SELECT receipts.reservation_id, receipts.day_key, receipts.accepted
-         FROM camel_code_message_receipts receipts
-         JOIN camel_code_message_attempts attempts ON attempts.receipt_id = receipts.reservation_id
-         WHERE attempts.reservation_id = ?`, reservationId,
-      ).toArray()[0];
-      if (!receipt || receipt.accepted) return;
-      this.context.sql.exec("DELETE FROM camel_code_message_attempts WHERE reservation_id = ?", reservationId);
-      const pending = this.context.sql.exec(
-        "SELECT 1 FROM camel_code_message_attempts WHERE receipt_id = ? LIMIT 1", receipt.reservation_id,
-      ).toArray();
-      if (pending.length) return;
-      this.context.sql.exec("DELETE FROM camel_code_message_receipts WHERE reservation_id = ?", receipt.reservation_id);
-      this.context.sql.exec(
-        "UPDATE camel_code_daily_usage SET used = MAX(used - 1, 0) WHERE day_key = ?",
-        receipt.day_key,
-      );
+  claimLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
+    if (!input.kind || !input.workspaceId || !input.messageId) {
+      throw new Error("camelCode limit notice requires a channel, workspace and message ID");
+    }
+    const nowMs = input.nowMs ?? Date.now();
+    return this.context.transactionSync(() => {
+      this.context.sql.exec("DELETE FROM camel_code_limit_notices WHERE created_at < ?", nowMs - 7 * DAY_MS);
+      return this.context.sql.exec(
+        `INSERT OR IGNORE INTO camel_code_limit_notices
+         (channel_kind, workspace_id, message_id, created_at) VALUES (?, ?, ?, ?)`,
+        input.kind, input.workspaceId, input.messageId, nowMs,
+      ).rowsWritten > 0;
     });
+  }
+
+  /** Receipts bound retries, not lifetime history; counters keep seven days. */
+  private prune(nowMs: number): void {
+    const oldestReceiptDay = utcDayKey(nowMs - 2 * DAY_MS);
+    this.context.sql.exec("DELETE FROM camel_code_message_attempts WHERE day_key < ?", oldestReceiptDay);
+    this.context.sql.exec("DELETE FROM camel_code_message_receipts WHERE day_key < ?", oldestReceiptDay);
+    this.context.sql.exec("DELETE FROM camel_code_daily_usage WHERE day_key < ?", utcDayKey(nowMs - 7 * DAY_MS));
+  }
+
+  /** Called inside settle's transaction. */
+  private release(input: SettleCamelCodeDailyMessageInput): void {
+    const receipt = this.context.sql.exec<ReceiptRow>(
+      `SELECT receipts.reservation_id, receipts.day_key, receipts.accepted
+       FROM camel_code_message_receipts receipts
+       JOIN camel_code_message_attempts attempts ON attempts.receipt_id = receipts.reservation_id
+       WHERE attempts.reservation_id = ? AND receipts.thread_id = ? AND receipts.client_message_id = ?`,
+      input.reservationId, input.threadId, input.clientMessageId,
+    ).toArray()[0];
+    if (!receipt || receipt.accepted) return;
+    this.context.sql.exec("DELETE FROM camel_code_message_attempts WHERE reservation_id = ?", input.reservationId);
+    const pending = this.context.sql.exec(
+      "SELECT 1 FROM camel_code_message_attempts WHERE receipt_id = ? LIMIT 1", receipt.reservation_id,
+    ).toArray();
+    if (pending.length) return;
+    this.context.sql.exec("DELETE FROM camel_code_message_receipts WHERE reservation_id = ?", receipt.reservation_id);
+    this.context.sql.exec(
+      "UPDATE camel_code_daily_usage SET used = MAX(used - 1, 0) WHERE day_key = ?",
+      receipt.day_key,
+    );
+  }
+}
+
+/** Optional V55 data must never prevent deleting an otherwise healthy org. */
+export function ignoreMissingAllowanceTable(action: () => unknown): void {
+  try {
+    action();
+  } catch (error) {
+    if (!(error instanceof Error) || !/no such table/i.test(error.message)) throw error;
   }
 }

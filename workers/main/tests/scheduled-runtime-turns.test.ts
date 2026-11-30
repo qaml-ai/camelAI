@@ -89,6 +89,7 @@ describe("startScheduledRuntimeTurn", () => {
       sender: { userId: "creator-1", userName: "Scheduler" },
       clientMessageId: "run-1",
       source: "scheduled prompt",
+      skipCamelCodeAllowance: true,
     });
     expect(input.text).toContain(RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION);
     // The outcome tool as the runtime names it, never the in-DO name.

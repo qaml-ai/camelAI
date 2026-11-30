@@ -178,7 +178,7 @@ describe("camelCode runtime allowance admission", () => {
     expect(JSON.stringify(telemetry.mock.calls)).not.toContain("Private test message");
   });
 
-  it("lets an exhausted paid org switch to a hosted credit-billed model", async () => {
+  it("lets a paid org with usable credits switch to a hosted credit-billed model", async () => {
     const setup = await fixture("starter");
     await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 });
     const calls = fakeRuntime();
@@ -193,6 +193,51 @@ describe("camelCode runtime allowance admission", () => {
     expect(calls.some((call) => call.path.endsWith("/prompt"))).toBe(true);
   });
 
+  it.each(["v1", "v2"] as const)("preserves the chosen model after a %s fallback is refused", async (version) => {
+    const setup = await fixture("starter", version);
+    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 });
+    await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
+    await exhaust(setup);
+    const calls = fakeRuntime();
+    expect(await send(setup, "no-credits", version === "v2" ? v2Env : runtimeEnv)).toMatchObject({
+      status: "error", code: "camel_code_daily_limit",
+      details: { plan: "starter", recovery: { kind: "buy_credits", canManageBilling: true, hasByok: false } },
+      error: expect.stringContaining("Buy credits"),
+    });
+    expect((await setup.orgStub.getThread(setup.context.threadId))?.model).toBe("sonnet");
+    expect(calls.some((call) => call.path.endsWith("/runs") || call.path.endsWith("/prompt"))).toBe(false);
+  });
+
+  it.each(["past_due", "canceled"] as const)("uses the Free allowance and payment recovery for %s billing", async (billingStatus) => {
+    const setup = await fixture("pro");
+    await setup.orgStub.updateBillingState({ billing_status: billingStatus, billing_credit_grant_total_cents: 1000 });
+    await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
+    await exhaust(setup);
+    fakeRuntime();
+    expect(await send(setup, "payment-required")).toMatchObject({
+      status: "error", code: "camel_code_daily_limit",
+      details: { plan: "payg", limit: 25, recovery: { kind: "payment_required" } },
+      error: expect.stringContaining("Update your payment method"),
+    });
+    expect((await setup.orgStub.getThread(setup.context.threadId))?.model).toBe("sonnet");
+  });
+
+  it("reports a member's existing own-key model without exposing billing actions", async () => {
+    const setup = await fixture("starter");
+    const { userId } = await createUser(testEnv, `allowance-member-${crypto.randomUUID()}@example.test`, "password123", "Member");
+    await setup.orgStub.addMember(userId, "member", setup.context.userId);
+    const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
+    await setup.orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), setup.context.userId);
+    setup.context.userId = userId;
+    await exhaust(setup);
+    fakeRuntime();
+    expect(await send(setup, "member-refused")).toMatchObject({
+      status: "error", code: "camel_code_daily_limit",
+      details: { recovery: { kind: "buy_credits", canManageBilling: false, hasByok: true } },
+      error: expect.stringContaining("Switch this thread to your own-key model"),
+    });
+  });
+
   it("never counts or blocks BYOK turns at the camelCode limit", async () => {
     const setup = await fixture();
     const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
@@ -204,20 +249,29 @@ describe("camelCode runtime allowance admission", () => {
     expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(25);
   });
 
-  it.each(["enterprise", "acting_superuser", "creator_superuser"] as const)("exempts %s", async (exemption) => {
+  it.each(["enterprise", "personal_superuser"] as const)("exempts %s", async (exemption) => {
     const setup = await fixture(exemption === "enterprise" ? "enterprise" : "team");
-    if (exemption !== "enterprise") {
-      const creatorId = setup.context.userId;
-      const { userId } = await createUser(testEnv, `staff-allowance-${crypto.randomUUID()}@example.test`, "password123", "Member");
-      await setup.orgStub.addMember(userId, "member", creatorId);
-      setup.context.userId = userId;
-      await updateUserProfile(testEnv, exemption === "acting_superuser" ? userId : creatorId, { is_superuser: true });
+    if (exemption === "personal_superuser") {
+      await updateUserProfile(testEnv, setup.context.userId, { is_superuser: true });
       await exhaust(setup);
     }
     fakeRuntime();
     expect(await send(setup, "exempt")).toMatchObject({ status: "accepted" });
     expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(exemption === "enterprise" ? 0 : 900);
     expect(await readCamelCodeDailyAllowance(runtimeEnv, setup.context)).toBeNull();
+  });
+
+  it.each(["acting_superuser", "creator_superuser"] as const)("does not exempt a customer org for %s", async (exemption) => {
+    const setup = await fixture("team");
+    const creatorId = setup.context.userId;
+    const { userId } = await createUser(testEnv, `customer-member-${crypto.randomUUID()}@example.test`, "password123", "Member");
+    await setup.orgStub.addMember(userId, "member", creatorId);
+    setup.context.userId = userId;
+    await updateUserProfile(testEnv, exemption === "acting_superuser" ? userId : creatorId, { is_superuser: true });
+    await exhaust(setup);
+    fakeRuntime();
+    expect(await send(setup, "not-exempt")).toMatchObject({ status: "error", code: "camel_code_daily_limit" });
+    expect(await readCamelCodeDailyAllowance(runtimeEnv, setup.context)).toMatchObject({ limit: 900 });
   });
 
   it("counts and emits would-block telemetry in observe mode", async () => {
@@ -233,6 +287,8 @@ describe("camelCode runtime allowance admission", () => {
     const event = telemetry.mock.calls.map(([point]) => point).find((point) => point.blobs[0] === "camel_code_daily_limit");
     expect(event.blobs[4]).toBe("would_block");
     expect(event.doubles.slice(3, 5)).toEqual([26, 25]);
+    expect(await readCamelCodeDailyAllowance({ ...runtimeEnv, CAMEL_CODE_DAILY_LIMITS_MODE: "observe" }, setup.context))
+      .toMatchObject({ count: 26, limit: null, remaining: null });
   });
 
   it.each(["reserveCamelCodeDailyMessage", "settleCamelCodeDailyMessage"] as const)("fails open and records an error when %s fails", async (method) => {
@@ -256,7 +312,7 @@ describe("camelCode runtime allowance admission", () => {
     expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(0);
   });
 
-  it("uses the same allowance for channel and scheduled turns", async () => {
+  it("counts channel turns but exempts scheduled turns even at the limit", async () => {
     const setup = await fixture();
     fakeRuntime();
     expect(await startChannelRuntimeTurn(runtimeEnv, {
@@ -265,13 +321,14 @@ describe("camelCode runtime allowance admission", () => {
     expect(await startScheduledRuntimeTurn(runtimeEnv, {
       ...setup.context, runId: "scheduled_run", message: "scheduled hello",
     })).toMatchObject({ status: "accepted" });
-    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(2);
+    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(1);
     await exhaust(setup);
     expect(await startChannelRuntimeTurn(runtimeEnv, {
       ...setup.context, channelKind: "email", systemMessage: "Email context", message: "blocked", clientMessageId: "email_message",
-    })).toMatchObject({ status: "error", error: expect.stringContaining("25 free camelCode messages") });
+    })).toMatchObject({ status: "error", code: "camel_code_daily_limit", error: expect.stringContaining("25 free camelCode messages") });
     expect(await startScheduledRuntimeTurn(runtimeEnv, {
       ...setup.context, runId: "scheduled_blocked", message: "blocked",
-    })).toMatchObject({ status: "error", error: expect.stringContaining("25 free camelCode messages") });
+    })).toMatchObject({ status: "accepted" });
+    expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(25);
   });
 });

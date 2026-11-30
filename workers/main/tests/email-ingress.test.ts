@@ -495,6 +495,42 @@ describe('handleWorkspaceEmailIngress', () => {
     );
   });
 
+  it.each([false, true])('consumes a daily-limit refusal without MTA retry (reply fails: %s)', async (replyFails) => {
+    const picker = { use_org_defaults: true, use_platform_defaults: true, models: [], default_model: null };
+    getWorkspaceStubMock.mockReturnValue({
+      getInfo: vi.fn().mockResolvedValue({ org_id: 'org-1', archived: false }),
+      getMemberAccess: vi.fn().mockResolvedValue({ access_level: 'full' }),
+      getModelPickerConfig: vi.fn().mockResolvedValue(picker),
+    });
+    getOrgStubMock.mockReturnValue({
+      getInfo: vi.fn().mockResolvedValue({ billing_plan: 'pro', billing_status: 'active' }),
+      isMember: vi.fn().mockResolvedValue(true),
+      getWorkspaceAccess: vi.fn().mockResolvedValue('full'),
+      getThread: vi.fn().mockResolvedValue(null),
+      getLlmProviderConfig: vi.fn().mockResolvedValue(null),
+      getModelPickerConfig: vi.fn().mockResolvedValue(picker),
+      createThread: vi.fn().mockResolvedValue({ id: 'thread-1', title: 'Need help' }),
+      getWorkspaceBySlug: vi.fn().mockResolvedValue({ id: 'workspace-1', name: 'My Workspace', created_at: 0, archived: 0 }),
+      claimCamelCodeLimitNotice: vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false),
+    });
+    getUserStubMock.mockReturnValue({ getProfile: vi.fn().mockResolvedValue({ name: 'Agent User' }) });
+    startInitialUserMessageMock.mockResolvedValue({ status: 'error', code: 'camel_code_daily_limit', error: 'Daily limit reached.' });
+    const send = vi.fn(async () => {
+      if (replyFails) throw new Error('Email unavailable');
+      return { messageId: 'notice@example.com' };
+    });
+    const env = createMockEnv({ EMAIL: { send }, WORKER_BASE_URL: 'https://staging.camelai.dev' });
+    env.EMAIL_TO_USER.get.mockResolvedValue('user-1');
+    const incoming = () => createMessage({ from: 'user@example.com', to: 'swift-falcon-ridge@mail.camelai.com', subject: 'Need help' });
+    await expect(handleWorkspaceEmailIngress(incoming(), env)).resolves.toBeUndefined();
+    await expect(handleWorkspaceEmailIngress(incoming(), env)).resolves.toBeUndefined();
+    expect(startInitialUserMessageMock).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      to: 'user@example.com',
+      text: 'Daily limit reached.\n\nhttps://staging.camelai.dev/settings/organization/billing',
+    }));
+  });
+
   it('keeps inbound email deduped when post-enqueue metadata persistence fails', async () => {
     const workspaceStub = {
       getInfo: vi.fn().mockResolvedValue({ org_id: 'org-1', archived: false }),

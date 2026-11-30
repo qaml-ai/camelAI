@@ -23,6 +23,7 @@ import type { SlackEventCallbackPayload } from "../slack-types.js";
 import { isOrgBanned } from "../ban-list.js";
 import {
   enqueueChannelMessage,
+  handleTerminalChannelRefusal,
   getChannelThreadMapKey,
   getChannelDedupeKey,
   getOrCreateChannelThread,
@@ -192,11 +193,12 @@ interface TelegramMessagePayload {
 function getSlackMappingRootTs(
   event: NonNullable<SlackEventCallbackPayload["event"]>,
   isDm: boolean,
+  eventId?: string,
 ): string {
   const explicitThreadTs = (event.thread_ts || "").trim();
   if (explicitThreadTs) return explicitThreadTs;
   if (isDm) return "dm";
-  return (event.ts || "").trim();
+  return (event.ts || eventId || "").trim();
 }
 
 function getSlackMessageDedupeKey(
@@ -1375,8 +1377,15 @@ export async function processSlackEventCallback(
 
   const rawText = typeof event.text === "string" ? event.text : "";
   const isDm = event.channel_type === "im";
-  const rootTs = getSlackMappingRootTs(event, isDm);
+  const rootTs = getSlackMappingRootTs(event, isDm, payload.event_id);
   if (!rootTs) return;
+  const remoteMessageId = event.ts?.trim()
+    ? `slack:${installation.teamId}:${channelId}:${event.ts.trim()}`
+    : payload.event_id?.trim()
+      ? `slack:${installation.teamId}:${channelId}:event:${payload.event_id.trim()}`
+      : null;
+  // A callback without either Slack identity cannot be safely retried.
+  if (!remoteMessageId) return;
 
   const mappedThreadId = await getMappedSlackThreadId(
     env,
@@ -1433,10 +1442,33 @@ export async function processSlackEventCallback(
     message: userMessage,
     // Stable across queue redeliveries: a retry after the runtime already
     // accepted this message must not start a second turn.
-    clientMessageId: event.ts
-      ? `slack:${installation.teamId}:${channelId}:${event.ts}`
-      : undefined,
+    clientMessageId: remoteMessageId,
   });
+
+  if (await handleTerminalChannelRefusal(env, {
+    result: enqueueResult,
+    kind: "slack",
+    orgId: installation.orgId,
+    workspaceId: installation.workspaceId,
+    messageId: remoteMessageId,
+    reply: async (notice) => {
+      const response = await fetch("https://slack.com/api/chat.postMessage", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${installation.accessToken}`,
+          "Content-Type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({
+          channel: channelId,
+          ...(!isDm && (event.thread_ts || event.ts) ? { thread_ts: event.thread_ts || event.ts } : {}),
+          text: notice,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = await response.json() as { ok?: boolean; error?: string };
+      if (!response.ok || !body.ok) throw new Error(`Slack limit notice failed: ${body.error || response.status}`);
+    },
+  })) return;
 
   if (enqueueResult.status === "busy") {
     throw new SlackChannelBusyError(enqueueResult.error);
@@ -1981,6 +2013,22 @@ async function processTelegramMessage(
       message: userMessage,
       clientMessageId: `telegram:${remoteMessageId}`,
     });
+
+    if (await handleTerminalChannelRefusal(env, {
+      result: enqueueResult,
+      kind: "telegram",
+      orgId: binding.orgId,
+      workspaceId: binding.workspaceId,
+      messageId: remoteMessageId,
+      reply: (notice) => sendTelegramText(botToken, chatId, notice),
+    })) {
+      dedupeFinalized = true;
+      // The refusal must still acknowledge the webhook when KV is unavailable.
+      await env.APP_KV.put(dedupeKey, "done", {
+        expirationTtl: TELEGRAM_EVENT_DEDUPE_TTL_SECONDS,
+      }).catch(() => undefined);
+      return;
+    }
 
     if (enqueueResult.status !== "accepted") {
       throw new Error(

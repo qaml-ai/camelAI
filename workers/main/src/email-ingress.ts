@@ -13,6 +13,8 @@ import { isOrgBanned } from "./ban-list.js";
 import {
   appendEmailThreadReferenceIds,
   enqueueChannelMessage,
+  handleTerminalChannelRefusal,
+  buildEmailReplyHeaders,
   EMAIL_REPLY_REFERENCE_TTL_SECONDS,
   getChannelDedupeKey,
   getEmailReplyReferenceKey,
@@ -635,6 +637,7 @@ export async function handleWorkspaceEmailIngress(
     : null;
   let dedupeProcessingValue: string | null = null;
   let dedupeHandled = false;
+  let terminalRefusal = false;
   if (dedupeKey) {
     const existing = parseEmailDedupeValue(await env.APP_KV.get(dedupeKey));
     if (existing?.state === "done") return;
@@ -708,6 +711,28 @@ export async function handleWorkspaceEmailIngress(
       clientMessageId: normalizedMessageId ? `email:${normalizedMessageId}` : undefined,
     });
 
+    if (await handleTerminalChannelRefusal(env, {
+      result: enqueueResult,
+      kind: "email",
+      orgId: authorizedSender.orgId,
+      workspaceId: authorizedSender.workspaceId,
+      messageId: normalizedMessageId || `${message.from}:${message.headers.get("date") || ""}:${message.headers.get("subject") || ""}`,
+      reply: async (notice) => {
+        if (!env.EMAIL) throw new Error("Email sending is not configured");
+        return env.EMAIL.send({
+          from: message.to,
+          to: message.from,
+          subject: `Re: ${sanitizeHeaderValue(message.headers.get("subject") || "camelCode daily allowance")}`,
+          text: notice,
+          headers: buildEmailReplyHeaders({ inReplyToMessageId: normalizedMessageId }),
+        });
+      },
+    })) {
+      terminalRefusal = true;
+      dedupeHandled = true;
+      return;
+    }
+
     if (enqueueResult.status !== "accepted") {
       throw new Error(
         enqueueResult.error ||
@@ -755,9 +780,11 @@ export async function handleWorkspaceEmailIngress(
   } finally {
     if (dedupeKey && dedupeProcessingValue) {
       if (dedupeHandled) {
-        await env.APP_KV.put(dedupeKey, EMAIL_EVENT_DEDUPE_DONE_VALUE, {
+        const finalize = env.APP_KV.put(dedupeKey, EMAIL_EVENT_DEDUPE_DONE_VALUE, {
           expirationTtl: EMAIL_EVENT_DEDUPE_TTL_SECONDS,
         });
+        if (terminalRefusal) await finalize.catch(() => undefined);
+        else await finalize;
       } else {
         const currentValue = await env.APP_KV.get(dedupeKey);
         if (currentValue === dedupeProcessingValue) {

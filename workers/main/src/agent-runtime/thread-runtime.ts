@@ -47,6 +47,7 @@ import { recordWorkspaceThreadStreaming } from "../thread-status";
 import { reserveCamelCodeRuntimeTurn, settleCamelCodeRuntimeTurn } from "./camel-code-allowance";
 import { CamelCodeDailyLimitError } from "../user-llm-usage-policy";
 import type { CamelCodeAllowanceSnapshot } from "../../../../src/lib/camel-code-allowance";
+import { normalizeLlmModel } from "../../../../src/lib/llm-provider-config";
 
 /** How long a browser token lives; the watcher renews it a minute before. */
 export const BROWSER_TOKEN_TTL_SECONDS = 900;
@@ -94,7 +95,7 @@ export async function pinNewThreadToRuntime(
   if (!runtimeDirectThreadsEnabled(env)) return null;
   let route: Awaited<ReturnType<typeof resolveThreadRuntimeRoute>>["route"];
   try {
-    ({ route } = await resolveThreadRuntimeRoute(env, context));
+    ({ route } = await resolveThreadRuntimeRoute(env, context, { persistFallback: false }));
   } catch (error) {
     console.warn("[runtime-thread] new thread not pinned: its model did not resolve", error);
     return null;
@@ -130,7 +131,7 @@ export async function ensureLegacyThreadPromotedToV2(
   let thinkingLevel = preparedRun?.thinkingLevel ?? (typeof row.configured?.thinkingLevel === "string" ? row.configured.thinkingLevel : null);
   if (!preparedRun) {
     try {
-      const resolved = await resolveThreadRuntimeRoute(env, context);
+      const resolved = await resolveThreadRuntimeRoute(env, context, { persistFallback: false });
       if (resolved.route) {
         model = resolved.route.model;
         keyScope = resolved.route.kind === "scope" ? resolved.route.keyScope : null;
@@ -580,6 +581,8 @@ type RuntimeTurnInput = {
   text: string;
   clientMessageId: string;
   source?: string;
+  /** Trusted scheduler only: scheduled runs have separate per-plan bounds. */
+  skipCamelCodeAllowance?: boolean;
   waitUntil(promise: Promise<unknown>): void;
 };
 
@@ -633,9 +636,9 @@ async function sendRuntimeTurn(
   if ("refused" in prepared) return { status: "error", error: prepared.refused.message, code: prepared.refused.code };
   const { run } = prepared;
   let allowance: Awaited<ReturnType<typeof reserveCamelCodeRuntimeTurn>> = null;
-  if (run.camelCodeHosted) {
+  if (run.camelCodeHosted && !input.skipCamelCodeAllowance) {
     try {
-      allowance = await reserveCamelCodeRuntimeTurn(env, context, input.clientMessageId);
+      allowance = await reserveCamelCodeRuntimeTurn(env, context, input.clientMessageId, run.orgInfo);
     } catch (error) {
       if (error instanceof CamelCodeDailyLimitError) {
         return { status: "error", error: error.message, code: error.code, details: error.details };
@@ -746,7 +749,25 @@ async function sendRuntimeTurn(
     }
     throw error;
   }
-  await settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true);
+  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true));
+  // Keep a user's model choice on every refused send, including a refusal
+  // from the runtime. CAS also preserves a model picked during this send.
+  let fallback = run.fallback;
+  if (fallback) {
+    try {
+      const org = env.ORG.get(env.ORG.idFromName(context.orgId));
+      const updated = await org.updateThreadModel(
+        context.threadId,
+        normalizeLlmModel(fallback.toModel),
+        context.userId ?? undefined,
+        normalizeLlmModel(fallback.fromModel),
+      );
+      if (!updated) fallback = null;
+    } catch (error) {
+      recordErrorEvent(env, { event: "runtime_thread_fallback_persist_failed", component: "runtime_thread", operation: "send", ...context, error });
+      fallback = null;
+    }
+  }
   // A retry of a request that already finished starts no run, whose events
   // would end the mark. A steer the running turn already read completes at
   // once while that turn goes on: its events end the mark.
@@ -772,7 +793,7 @@ async function sendRuntimeTurn(
     status: "accepted",
     requestId: typeof request?.id === "string" ? request.id : input.clientMessageId,
     agentId,
-    fallback: run.fallback,
+    fallback,
   };
 }
 

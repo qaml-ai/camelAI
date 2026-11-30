@@ -109,6 +109,42 @@ export function getChannelDedupeKey(
   return `channel_event:${safeKind}:${safeWorkspace}:${safeMessage}`;
 }
 
+/** A quota refusal is a terminal channel delivery, even if its notice fails. */
+export async function handleTerminalChannelRefusal(
+  env: Env,
+  input: {
+    result: InitialUserMessageResult;
+    kind: ChannelKind;
+    orgId: string;
+    workspaceId: string;
+    messageId: string;
+    reply: (text: string) => Promise<unknown>;
+  },
+): Promise<boolean> {
+  if (input.result.code !== "camel_code_daily_limit") return false;
+  try {
+    // A single OrgDO claim makes concurrent queue redeliveries one notice.
+    const claimed = await getOrgStub(env, input.orgId).claimCamelCodeLimitNotice({
+      kind: input.kind,
+      workspaceId: input.workspaceId,
+      messageId: input.messageId,
+    });
+    if (!claimed) return true;
+    const billingUrl = new URL("/settings/organization/billing", env.WORKER_BASE_URL || "https://camelai.dev").toString();
+    await input.reply(`${input.result.error || "You've used today's camelCode messages. They reset at midnight UTC."}\n\n${billingUrl}`);
+  } catch (error) {
+    recordErrorEvent(env, {
+      event: "channel_daily_limit_notice_failed",
+      component: "channel",
+      operation: input.kind,
+      orgId: input.orgId,
+      workspaceId: input.workspaceId,
+      error,
+    });
+  }
+  return true;
+}
+
 export function normalizeEmailReplyMessageId(messageId: string): string | null {
   const trimmed = messageId.replace(/[\r\n]+/g, " ").trim();
   if (!trimmed) return null;
@@ -493,7 +529,7 @@ export async function enqueueChannelMessage(
   const answer = (direct: Awaited<ReturnType<typeof start>>): InitialUserMessageResult => {
     if (!direct) return { status: "error", error: "This conversation could not move to the new chat engine; try again in a moment." };
     if (direct.status === "unmovable") return { status: "error", error: "This conversation could not move to the new chat engine." };
-    return direct.status === "accepted" ? { status: "accepted" } : { status: direct.status, error: direct.error };
+    return direct.status === "accepted" ? { status: "accepted" } : { status: direct.status, error: direct.error, code: direct.code };
   };
 
   try {

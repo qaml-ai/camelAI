@@ -5,12 +5,14 @@ import { ChatApiErrorNotice } from "@/components/chat-api-error-notice";
 import { getChatApiErrorPresentation } from "@/lib/chat-api-errors";
 import { CAMEL_CODE_LLM_MODEL } from "@/lib/llm-provider-config";
 import type { CamelCodeAllowanceSnapshot } from "@/lib/camel-code-allowance";
+import { camelCodeAllowanceSnapshot, getCamelCodeAllowancePlan } from "@/lib/camel-code-allowance";
 import { formatCamelCodePlanAllowance } from "@/components/billing/plan-picker-content";
 
 const now = Date.parse("2026-11-30T21:30:00Z");
 const allowance: CamelCodeAllowanceSnapshot = {
   plan: "payg", count: 25, limit: 25, remaining: 0,
   resetsAt: Date.parse("2026-12-01T00:00:00Z"),
+  recovery: { kind: "free", canManageBilling: true, hasByok: false },
 };
 
 afterEach(() => vi.useRealTimers());
@@ -30,7 +32,7 @@ describe("camelCode daily allowance UI", () => {
       "href", "/settings/organization/billing?view=plans",
     );
     expect(screen.getByRole("link", { name: "Use your own model key" })).toHaveAttribute(
-      "href", "/settings/organization/models",
+      "href", "/settings/organization/ai-provider",
     );
   });
 
@@ -39,12 +41,112 @@ describe("camelCode daily allowance UI", () => {
     vi.setSystemTime(now);
     const presentation = getChatApiErrorPresentation(JSON.stringify({
       code: "camel_code_daily_limit",
-      details: { ...allowance, plan: "pro", limit: 500, count: 500 },
+      details: {
+        ...allowance, plan: "pro", limit: 500, count: 500,
+        recovery: { kind: "switch_model", canManageBilling: true, hasByok: false },
+      },
     }));
     expect(presentation.kind).toBe("camel_code_daily_limit");
     expect(presentation.message).toBe(
-      "You've used today's 500 camelCode messages. They reset at midnight UTC (in 3h). Upgrade your plan, or pick a different model to keep going on your credits.",
+      "You've used today's 500 camelCode messages. They reset at midnight UTC (in 3h). Pick a different model to keep going on your credits.",
     );
+  });
+
+  it("offers the existing credit checkout when a paid org has exhausted its credits", () => {
+    const presentation = getChatApiErrorPresentation({
+      code: "camel_code_daily_limit",
+      details: {
+        ...allowance, plan: "pro", limit: 500, count: 500,
+        recovery: { kind: "buy_credits", canManageBilling: true, hasByok: false },
+      },
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(screen.getByRole("link", { name: "Buy credits" })).toHaveAttribute(
+      "href", "/settings/organization/usage?action=topup",
+    );
+    expect(screen.getByRole("link", { name: "Upgrade" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Use your own model key" })).toBeInTheDocument();
+    expect(presentation.message).not.toContain("on your credits");
+  });
+
+  it.each(["past_due", "canceled"] as const)("gives %s orgs the free allowance and payment recovery", (status) => {
+    const snapshot = camelCodeAllowanceSnapshot({
+      billing_plan: "team", billing_status: status, billing_seat_count: 10,
+    }, 25, now);
+    expect(snapshot).toMatchObject({ plan: "payg", limit: 25, remaining: 0 });
+    const presentation = getChatApiErrorPresentation({
+      code: "camel_code_daily_limit",
+      details: { ...snapshot, recovery: { kind: "payment_required", canManageBilling: true, hasByok: false } },
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(screen.getByRole("link", { name: "Update payment method" })).toHaveAttribute(
+      "href", "/settings/organization/billing",
+    );
+    expect(screen.queryByRole("link", { name: "Upgrade" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Buy credits" })).not.toBeInTheDocument();
+    expect(presentation.message).not.toContain("on your credits");
+  });
+
+  it.each(["switch_model", "buy_credits"] as const)("does not offer an upgrade to Team orgs (%s)", (kind) => {
+    const presentation = getChatApiErrorPresentation({
+      code: "camel_code_daily_limit",
+      details: {
+        ...allowance, plan: "team", limit: 900, count: 900,
+        recovery: { kind, canManageBilling: true, hasByok: false },
+      },
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(screen.getByRole("link", { name: "Buy credits" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Upgrade" })).not.toBeInTheDocument();
+    expect(presentation.message).not.toMatch(/upgrade/i);
+    expect(presentation.message).toContain("different model");
+  });
+
+  it("shows members an admin request without admin-only buttons", () => {
+    const presentation = getChatApiErrorPresentation({ code: "camel_code_daily_limit", details: allowance }, {
+      isOrgAdmin: false,
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(presentation.message).toContain("Ask an org admin to upgrade.");
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("tells orgs with BYOK configured to switch to their own-key model", () => {
+    const presentation = getChatApiErrorPresentation({
+      code: "camel_code_daily_limit",
+      details: { ...allowance, recovery: { kind: "free", canManageBilling: true, hasByok: true } },
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(presentation.message).toContain("Switch this thread to your own-key model to keep going.");
+    expect(screen.queryByRole("link", { name: "Use your own model key" })).not.toBeInTheDocument();
+  });
+
+  it("does not infer usable credits or admin permissions from a paid plan alone", () => {
+    const presentation = getChatApiErrorPresentation({
+      code: "camel_code_daily_limit",
+      details: { ...allowance, plan: "pro", recovery: undefined },
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(presentation.message).not.toContain("on your credits");
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("ignores malformed recovery metadata", () => {
+    const presentation = getChatApiErrorPresentation({
+      code: "camel_code_daily_limit",
+      details: { ...allowance, recovery: { kind: "switch_model", canManageBilling: "yes", hasByok: false } },
+    });
+    render(<ChatApiErrorNotice presentation={presentation} />);
+    expect(presentation.message).toContain("Ask an org admin to upgrade.");
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("keeps active/trialing paid allowances and enterprise exemptions", () => {
+    for (const billing_status of ["active", "trialing"] as const) {
+      expect(camelCodeAllowanceSnapshot({ billing_plan: "pro", billing_status }, 0, now).limit).toBe(500);
+    }
+    expect(getCamelCodeAllowancePlan({ billing_plan: "team", billing_status: "inactive" })).toBe("payg");
+    expect(camelCodeAllowanceSnapshot({ billing_plan: "enterprise", billing_status: "enterprise" }, 0, now).limit).toBeNull();
   });
 
   it("only shows the last five messages for the selected camelCode model", () => {

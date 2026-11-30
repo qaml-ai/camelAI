@@ -156,6 +156,15 @@ describe("startChannelRuntimeTurn", () => {
     await startChannelRuntimeTurn(env, request());
     expect(startRuntimeTurnMock.mock.calls[1][1].text).toContain("Report sent");
   });
+
+  it("preserves daily-limit refusal metadata even if history restoration fails", async () => {
+    const { env } = fakeEnv();
+    await queueChannelHistoryNote(env, "t1", { channelKind: "discord", sentAt: 0, text: "Report sent" });
+    env.APP_KV.put = vi.fn().mockRejectedValue(new Error("storage unavailable"));
+    const refusal = { status: "error", code: "camel_code_daily_limit", error: "Today's limit reached" };
+    startRuntimeTurnMock.mockResolvedValueOnce(refusal);
+    expect(await startChannelRuntimeTurn(env, request())).toEqual(refusal);
+  });
 });
 
 describe("channel request ids", () => {

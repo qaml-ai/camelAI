@@ -1,7 +1,11 @@
 import type { LlmModel, LlmProvider } from "@/types";
 import { isLlmModelCoveredByByokProvider } from "./llm-provider-config";
 import { isBillingPlan } from "./billing-plans";
-import { camelCodeDailyLimitMessage, type CamelCodeAllowanceSnapshot } from "./camel-code-allowance";
+import {
+  camelCodeDailyLimitMessage,
+  type CamelCodeAllowanceRecovery,
+  type CamelCodeAllowanceSnapshot,
+} from "./camel-code-allowance";
 
 export const CREDIT_SEND_BLOCKED_MESSAGE =
   "Message not sent — top up credits or add an API key to continue.";
@@ -18,6 +22,7 @@ export interface ChatApiErrorContext {
   billingSource?: "byok" | "hosted" | null;
   llmProvider?: LlmProvider | null;
   threadModel?: LlmModel | null;
+  isOrgAdmin?: boolean;
 }
 
 export type ChatApiErrorPresentation =
@@ -26,10 +31,7 @@ export type ChatApiErrorPresentation =
       title: string;
       message: string;
       allowance: CamelCodeAllowanceSnapshot;
-      actionHref: string;
-      actionLabel: string;
-      secondaryActionHref: string;
-      secondaryActionLabel: string;
+      actions: Array<{ href: string; label: string }>;
     }
   | {
       kind: "billing_action";
@@ -194,12 +196,24 @@ function extractCamelCodeAllowance(parsed: unknown): CamelCodeAllowanceSnapshot 
     typeof details.count !== "number" || !Number.isFinite(details.count) || details.count < 0 ||
     typeof details.resetsAt !== "number" || !Number.isFinite(details.resetsAt)
   ) return null;
+  const recovery = objectRecord(details.recovery);
+  const validRecovery = recovery &&
+    (recovery.kind === "free" || recovery.kind === "switch_model" ||
+      recovery.kind === "buy_credits" || recovery.kind === "payment_required") &&
+    typeof recovery.canManageBilling === "boolean" && typeof recovery.hasByok === "boolean"
+    ? {
+        kind: recovery.kind,
+        canManageBilling: recovery.canManageBilling,
+        hasByok: recovery.hasByok,
+      } satisfies CamelCodeAllowanceRecovery
+    : undefined;
   return {
     plan: details.plan,
     limit: details.limit,
     count: details.count,
     remaining: Math.max(0, details.limit - details.count),
     resetsAt: details.resetsAt,
+    recovery: validRecovery,
   };
 }
 
@@ -281,15 +295,39 @@ export function getChatApiErrorPresentation(
   const message = details.providerMessage || "An unknown error occurred";
 
   if (details.camelCodeAllowance) {
+    const allowance = details.camelCodeAllowance;
+    const recovery: CamelCodeAllowanceRecovery = {
+      ...(allowance.recovery ?? {
+        kind: allowance.plan === "free" || allowance.plan === "payg" ? "free" : "buy_credits",
+        canManageBilling: context.isOrgAdmin === true,
+        hasByok: Boolean(context.llmProvider),
+      }),
+    };
+    // The current viewer's role also applies when replaying a saved refusal.
+    if (context.isOrgAdmin === false) recovery.canManageBilling = false;
+    const resolvedAllowance = { ...allowance, recovery };
+    const actions: Array<{ href: string; label: string }> = [];
+    if (recovery.canManageBilling) {
+      if (recovery.kind === "payment_required") {
+        actions.push({ href: "/settings/organization/billing", label: "Update payment method" });
+      } else {
+        if (recovery.kind === "buy_credits" || allowance.plan === "team") {
+          actions.push({ href: "/settings/organization/usage?action=topup", label: "Buy credits" });
+        }
+        if (allowance.plan !== "team") {
+          actions.push({ href: "/settings/organization/billing?view=plans", label: "Upgrade" });
+        }
+      }
+      if (!recovery.hasByok) {
+        actions.push({ href: "/settings/organization/ai-provider", label: "Use your own model key" });
+      }
+    }
     return {
       kind: "camel_code_daily_limit",
       title: "Today's camelCode allowance is used up",
-      message: camelCodeDailyLimitMessage(details.camelCodeAllowance),
-      allowance: details.camelCodeAllowance,
-      actionHref: "/settings/organization/billing?view=plans",
-      actionLabel: "Upgrade",
-      secondaryActionHref: "/settings/organization/models",
-      secondaryActionLabel: "Use your own model key",
+      message: camelCodeDailyLimitMessage(resolvedAllowance),
+      allowance: resolvedAllowance,
+      actions,
     };
   }
 

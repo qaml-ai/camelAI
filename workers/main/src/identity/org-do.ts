@@ -29,6 +29,8 @@ import {
   generateDefaultAvatar,
   validateAvatarContent,
 } from "../../../../src/lib/avatar";
+import { getCamelCodeAllowancePlan } from "../../../../src/lib/camel-code-allowance";
+import { isSelfhostRuntime } from "../../../../src/lib/selfhost-runtime";
 import { DEFAULT_THREAD_TITLE } from "../../../../src/lib/thread-title";
 import {
   normalizeChannelIndicatorKind,
@@ -146,6 +148,10 @@ import {
 } from "./org/usage-controls";
 import {
   OrgCamelCodeAllowance,
+  ignoreMissingAllowanceTable,
+  type CamelCodeDailyAllowanceInput,
+  type CamelCodeAllowanceState,
+  type ClaimCamelCodeLimitNoticeInput,
   type ReserveCamelCodeDailyMessageInput,
   type SettleCamelCodeDailyMessageInput,
 } from "./org/camel-code-allowance";
@@ -8416,9 +8422,10 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec("DELETE FROM audit_log");
     this.sql.exec("DELETE FROM worker_scripts");
     this.sql.exec("DELETE FROM threads");
-    this.sql.exec("DELETE FROM camel_code_message_attempts");
-    this.sql.exec("DELETE FROM camel_code_message_receipts");
-    this.sql.exec("DELETE FROM camel_code_daily_usage");
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_message_attempts"));
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_message_receipts"));
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_daily_usage"));
+    ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_limit_notices"));
     this.deleteRuntimeAgents(
       this.sql.exec<{ agent_id: string; runtime_version: "v1" | "v2" | null }>(
         "SELECT agent_id, runtime_version FROM thread_runtime WHERE agent_id IS NOT NULL",
@@ -10722,12 +10729,80 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.usageControls.checkAccess(input);
   }
 
-  getCamelCodeDailyAllowance(nowMs = Date.now()) {
-    return this.camelCodeAllowance.get(nowMs);
+  private async camelCodeAllowanceState(input: CamelCodeDailyAllowanceInput): Promise<CamelCodeAllowanceState> {
+    const org = input.orgInfo ?? this.getInfoSync();
+    if (!org) throw new Error("Organization not found");
+    // A caller supplies the snapshot already fetched by turn preparation. This
+    // method remains the sole RPC for allowance, recovery and exemption state.
+    const members = this.sql.exec<{ user_id: string; role: string }>(
+      "SELECT user_id, role FROM members LIMIT 2",
+    ).toArray();
+    let reason = "customer_org";
+    let exempt = isSelfhostRuntime(this.env) || org.billing_status === "enterprise";
+    if (exempt) {
+      reason = isSelfhostRuntime(this.env) ? "selfhost" : "enterprise";
+    } else if (members.length === 1 && members[0].user_id === org.created_by) {
+      // There is no staff/operator org flag in the identity schema. Legacy
+      // superuser access applies only to the creator's own personal org: their
+      // first owned membership, still containing only the creator. Merely
+      // creating or visiting a customer's org never exempts that org.
+      const creator = this.env.USER.get(this.env.USER.idFromName(org.created_by));
+      const profile = await creator.getProfile();
+      if (profile?.is_superuser) {
+        const owned = (await creator.getOrgs()).filter((membership) => membership.role === "owner");
+        const firstOwned = owned.sort((a, b) => a.joined_at - b.joined_at)[0];
+        exempt = firstOwned?.org_id === org.id;
+        reason = exempt ? "creator_personal_org" : "superuser_other_org";
+      }
+    }
+    recordObservabilityEvent(this.env, {
+      event: "camel_code_daily_limit_exemption",
+      component: "camel_code_allowance",
+      operation: reason,
+      status: exempt ? "exempt" : "counted",
+      orgId: org.id,
+      userId: input.userId,
+      workspaceId: input.workspaceId,
+      model: getCamelCodeAllowancePlan(org),
+      count: exempt ? 1 : 0,
+    });
+    const member = input.userId ? this.sql.exec<{ role: string }>(
+      "SELECT role FROM members WHERE user_id = ?", input.userId,
+    ).toArray()[0] : undefined;
+    const status = org.billing_status;
+    const plan = getCamelCodeAllowancePlan(org);
+    const spentCents = Math.round(this.getCreditChargeableSpendUsd() * 100);
+    const creditCents = (org.billing_credit_purchase_total_cents ?? 0) + (org.billing_credit_grant_total_cents ?? 0);
+    const kind = status === "past_due" || status === "canceled"
+      ? "payment_required"
+      : plan === "payg" || plan === "free"
+        ? "free"
+        : creditCents > spentCents ? "switch_model" : "buy_credits";
+    return {
+      org,
+      exempt,
+      recovery: {
+        kind,
+        canManageBilling: member?.role === "owner" || member?.role === "admin",
+        hasByok: Boolean(this.getLlmProviderConfig() || this.getOpenAiSubscription()),
+      },
+    };
   }
 
-  reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
-    return this.camelCodeAllowance.reserve(input);
+  async getCamelCodeDailyAllowance(input: number | CamelCodeDailyAllowanceInput = {}) {
+    const options = typeof input === "number" ? { nowMs: input } : input;
+    const state = await this.camelCodeAllowanceState(options);
+    const snapshot = this.camelCodeAllowance.get(options.nowMs ?? Date.now(), state);
+    return options.observe ? { ...snapshot, limit: null, remaining: null } : snapshot;
+  }
+
+  async reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
+    const state = await this.camelCodeAllowanceState(input);
+    return this.camelCodeAllowance.reserve(input, state);
+  }
+
+  claimCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
+    return this.camelCodeAllowance.claimLimitNotice(input);
   }
 
   settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput): void {

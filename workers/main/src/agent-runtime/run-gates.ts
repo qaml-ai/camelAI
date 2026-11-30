@@ -18,7 +18,7 @@ import {
 } from "../../../../src/lib/llm-provider-config";
 import { getEffectiveLlmProviderConfig, isSelfhostRuntime } from "../../../../src/lib/selfhost-ai-provider";
 import { connectionsBindingEnabled } from "../../../../src/lib/connections-binding";
-import type { LlmModel } from "../../../../src/types";
+import type { LlmModel, Organization } from "../../../../src/types";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { ThreadRuntimeRecord } from "../identity/org-do";
 import {
@@ -41,11 +41,7 @@ import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_AZURE_SOL_CAMEL_CODE_RUNTIME_MODEL, 
 import { HOSTED_KEY_SCOPE, ensureHostedKeyScope, hostedModelHeaders, selfhostOperatorEndpointOrigin, syncOrgKeyScope, syncV2OrgKeyScope } from "./key-scopes";
 import { codexRoute } from "./codex-forwarder";
 
-type OrgInfoLike = {
-  billing_status?: string | null;
-  billing_credit_purchase_total_cents?: number | null;
-  billing_credit_grant_total_cents?: number | null;
-} | null;
+type OrgInfoLike = Partial<Organization> | null;
 
 /**
  * The model a thread runs now, from what OrgDO stores: its own model when it
@@ -112,12 +108,13 @@ export interface ThreadRuntimeRoute {
   route: RuntimeModelRoute | null;
   fallback: ThreadModelFallback | null;
   llmProviderRecord: LlmProviderConfigRecord;
+  orgInfo: Organization | null;
 }
 
 type OrgStub = {
   getThread(id: string): Promise<{ model?: unknown; workspace_id?: unknown } | null>;
   getLlmProviderConfig(): Promise<LlmProviderConfigRecord>;
-  getInfo(): Promise<OrgInfoLike & Record<string, unknown>>;
+  getInfo(): Promise<Organization | null>;
   updateThreadModel(id: string, model: LlmModel, actorId?: string, expectedModel?: LlmModel): Promise<{ model: string } | null>;
   getCreditChargeableSpendUsd(): Promise<number>;
   getUserLlmUsageLimits(userId: string): Promise<{ status: { limits?: Array<{ remaining_usd: number }> } }>;
@@ -173,7 +170,10 @@ export async function resolveThreadRuntimeRoute(
           throw new RuntimeRunRefused("The stored model is unavailable at its current credit level", "hosted_access");
         }
         ranOn = fallbackModel;
-        if (options.persistFallback === false) return;
+        if (options.persistFallback === false) {
+          fallback = { fromModel: requestedModel, toModel: fallbackModel, reason };
+          return;
+        }
         const updated = await org.updateThreadModel(
           context.threadId,
           fallbackModel as LlmModel,
@@ -197,7 +197,7 @@ export async function resolveThreadRuntimeRoute(
     freeTier: isCreditFreeHostedModel(threadModel),
     operatorEndpointOrigin: selfhostOperatorEndpointOrigin(env),
   });
-  return { threadModel, config, route, fallback, llmProviderRecord };
+  return { threadModel, config, route, fallback, llmProviderRecord, orgInfo };
 }
 
 export class RuntimeRunRefused extends Error {
@@ -213,6 +213,8 @@ export interface PreparedRuntimeRun extends RuntimeRunConfig {
   fallback: ThreadModelFallback | null;
   /** The effective route, including credit fallback, uses hosted camelCode. */
   camelCodeHosted: boolean;
+  /** Reuse the route's org snapshot for the single allowance admission RPC. */
+  orgInfo: Organization | null;
 }
 
 /** Milliseconds per step of one send, for its timing event (runtime-thread-telemetry). */
@@ -249,7 +251,9 @@ export async function prepareThreadRuntimeRun(
   let resolved: ThreadRuntimeRoute;
   try {
     resolved = await timed(timings, "route", () => resolveThreadRuntimeRoute(env, context, {
-      persistFallback: runtimeVersion === "v2" ? false : undefined,
+      // A rejected send must preserve the model the user selected. Persist
+      // a credit fallback only after the runtime accepts the turn.
+      persistFallback: false,
       configuredModel: placement.agentId && placement.keyScope === HOSTED_KEY_SCOPE ? placement.model : undefined,
     }));
   } catch (error) {
@@ -285,7 +289,7 @@ export async function prepareThreadRuntimeRun(
     ? syncV2RouteKeyScope(env, context, resolved)
     : syncRouteKeyScope(env, context, resolved);
   const credit = async () => config.billingSource === "hosted" && config.creditChargeable
-    ? await hostedCreditRemainingUsd(org)
+    ? await hostedCreditRemainingUsd(org, resolved.orgInfo)
     : null;
   const limits = async () => userId
     ? ((await org.getUserLlmUsageLimits(userId)).status.limits ?? []).map((limit) => limit.remaining_usd)
@@ -304,6 +308,7 @@ export async function prepareThreadRuntimeRun(
     threadModel,
     fallback,
     camelCodeHosted: config.billingSource === "hosted" && isCreditFreeHostedModel(threadModel),
+    orgInfo: resolved.orgInfo,
   };
 }
 
@@ -383,9 +388,9 @@ export async function syncRouteKeyScope(
  * arithmetic); null when unmetered. Spend is OrgDO's running all-time
  * credit-chargeable total, so this is O(1).
  */
-async function hostedCreditRemainingUsd(org: OrgStub): Promise<number | null> {
-  const [info, spentUsd] = await Promise.all([org.getInfo(), org.getCreditChargeableSpendUsd()]);
+async function hostedCreditRemainingUsd(org: OrgStub, info: Organization | null): Promise<number | null> {
   if (!info || info.billing_status === "enterprise") return null;
+  const spentUsd = await org.getCreditChargeableSpendUsd();
   const spentCents = Math.round(Number(spentUsd ?? 0) * 100);
   const totalCents = Number(info.billing_credit_purchase_total_cents ?? 0) + Number(info.billing_credit_grant_total_cents ?? 0);
   return Math.max(0, totalCents - spentCents) / 100;

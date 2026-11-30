@@ -185,12 +185,470 @@ function loadAutomationWorker(input: {
     : loader.get(input.cacheKey, () => workerCode);
 }
 
-const AUTOMATION_WORKFLOW_EXPORT_PATTERN =
-  /\bexport\s+class\s+AutomationWorkflow\s+extends\s+WorkflowEntrypoint\b/;
+interface JsToken {
+  kind: "word" | "string" | "punct" | "other";
+  value: string;
+  start: number;
+  end: number;
+  depth: number;
+}
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "await",
+  "case",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "export",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+function readUnicodeEscape(source: string, backslashIdx: number): { char: string; nextIdx: number } | null {
+  if (source[backslashIdx] !== "\\" || source[backslashIdx + 1] !== "u") return null;
+  if (source[backslashIdx + 2] === "{") {
+    const closeIdx = source.indexOf("}", backslashIdx + 3);
+    if (closeIdx === -1) return null;
+    const hex = source.slice(backslashIdx + 3, closeIdx);
+    if (!/^[0-9A-Fa-f]+$/.test(hex)) return null;
+    const codePoint = Number.parseInt(hex, 16);
+    if (!Number.isFinite(codePoint) || codePoint > 0x10ffff) return null;
+    return { char: String.fromCodePoint(codePoint), nextIdx: closeIdx + 1 };
+  }
+  const hex = source.slice(backslashIdx + 2, backslashIdx + 6);
+  if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return null;
+  return { char: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: backslashIdx + 6 };
+}
+
+function decodeJsStringContent(source: string, start: number, end: number): string {
+  let out = "";
+  let i = start;
+  while (i < end) {
+    const ch = source[i];
+    if (ch !== "\\" || i + 1 >= end) {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const next = source[i + 1];
+    if (next === "u") {
+      const decoded = readUnicodeEscape(source, i);
+      if (decoded && decoded.nextIdx <= end) {
+        out += decoded.char;
+        i = decoded.nextIdx;
+        continue;
+      }
+    } else if (next === "x" && i + 4 <= end) {
+      const hex = source.slice(i + 2, i + 4);
+      if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 4;
+        continue;
+      }
+    } else if (next === "\n" || next === "\u2028" || next === "\u2029") {
+      i += 2;
+      continue;
+    } else if (next === "\r") {
+      i += source[i + 2] === "\n" ? 3 : 2;
+      continue;
+    } else if (next === "n") {
+      out += "\n";
+      i += 2;
+      continue;
+    } else if (next === "r") {
+      out += "\r";
+      i += 2;
+      continue;
+    } else if (next === "t") {
+      out += "\t";
+      i += 2;
+      continue;
+    }
+    out += next;
+    i += 2;
+  }
+  return out;
+}
+
+function scanAutomationJsTokens(source: string): JsToken[] {
+  const tokens: JsToken[] = [];
+  const len = source.length;
+  const templateBraceDepths: number[] = [];
+  let depth = 0;
+  let i = 0;
+
+  const scanTemplateChunk = (): void => {
+    while (i < len) {
+      const ch = source[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        i += 1;
+        tokens.push({ kind: "other", value: "template", start: i - 1, end: i, depth });
+        return;
+      }
+      if (ch === "$" && source[i + 1] === "{") {
+        i += 2;
+        depth += 1;
+        templateBraceDepths.push(depth);
+        return;
+      }
+      i += 1;
+    }
+  };
+
+  while (i < len) {
+    const ch = source[i];
+
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && source[i + 1] === "/") {
+      i += 2;
+      while (
+        i < len &&
+        source[i] !== "\n" &&
+        source[i] !== "\r" &&
+        source[i] !== "\u2028" &&
+        source[i] !== "\u2029"
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && source[i + 1] === "*") {
+      i += 2;
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
+        i += 1;
+      }
+      if (i < len) i += 2;
+      continue;
+    }
+
+    // String literal
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      while (i < len) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          const value = decodeJsStringContent(source, start + 1, i);
+          i += 1;
+          tokens.push({ kind: "string", value, start, end: i, depth });
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Template literal
+    if (ch === "`") {
+      i += 1;
+      scanTemplateChunk();
+      continue;
+    }
+
+    // Regex literal vs division operator
+    if (ch === "/") {
+      const prev = tokens.at(-1) ?? null;
+      const canStartRegex =
+        prev === null ||
+        (prev.kind === "punct" &&
+          prev.value !== ")" &&
+          prev.value !== "]" &&
+          prev.value !== "++" &&
+          prev.value !== "--") ||
+        (prev.kind === "word" && REGEX_PREFIX_KEYWORDS.has(prev.value));
+      if (canStartRegex) {
+        const start = i;
+        i += 1;
+        let inCharClass = false;
+        while (i < len) {
+          const rc = source[i];
+          if (rc === "\\") {
+            i += 2;
+            continue;
+          }
+          if (rc === "[") {
+            inCharClass = true;
+            i += 1;
+            continue;
+          }
+          if (rc === "]" && inCharClass) {
+            inCharClass = false;
+            i += 1;
+            continue;
+          }
+          if (rc === "/" && !inCharClass) {
+            i += 1;
+            while (i < len && /[A-Za-z]/.test(source[i])) i += 1;
+            break;
+          }
+          if (rc === "\n" || rc === "\r") break;
+          i += 1;
+        }
+        tokens.push({ kind: "other", value: "regex", start, end: i, depth });
+        continue;
+      }
+    }
+
+    // Identifier / keyword (including \uXXXX / \u{X+} unicode escapes)
+    if (/[A-Za-z_$]/.test(ch) || (ch === "\\" && source[i + 1] === "u")) {
+      const start = i;
+      let value = "";
+      while (i < len) {
+        const c = source[i];
+        if (/[A-Za-z0-9_$]/.test(c)) {
+          value += c;
+          i += 1;
+          continue;
+        }
+        if (c === "\\" && source[i + 1] === "u") {
+          const decoded = readUnicodeEscape(source, i);
+          if (decoded) {
+            value += decoded.char;
+            i = decoded.nextIdx;
+            continue;
+          }
+        }
+        break;
+      }
+      if (value.length > 0) {
+        tokens.push({ kind: "word", value, start, end: i, depth });
+        continue;
+      }
+    }
+
+    if (ch === "{") {
+      tokens.push({ kind: "punct", value: "{", start: i, end: i + 1, depth });
+      depth += 1;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (templateBraceDepths.at(-1) === depth) {
+        templateBraceDepths.pop();
+        depth = Math.max(0, depth - 1);
+        i += 1;
+        scanTemplateChunk();
+        continue;
+      }
+      depth = Math.max(0, depth - 1);
+      tokens.push({ kind: "punct", value: "}", start: i, end: i + 1, depth });
+      i += 1;
+      continue;
+    }
+
+    if ((ch === "+" && source[i + 1] === "+") || (ch === "-" && source[i + 1] === "-")) {
+      tokens.push({ kind: "punct", value: source.slice(i, i + 2), start: i, end: i + 2, depth });
+      i += 2;
+      continue;
+    }
+
+    tokens.push({ kind: "punct", value: ch, start: i, end: i + 1, depth });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+export function findAutomationWorkflowExportSpan(
+  source: string,
+): { start: number; end: number } | null {
+  const tokens = scanAutomationJsTokens(source);
+  for (let i = 0; i + 4 < tokens.length; i += 1) {
+    const t0 = tokens[i];
+    if (t0.depth !== 0 || tokens[i - 1]?.value === ".") continue;
+    if (
+      t0.kind === "word" &&
+      t0.value === "export" &&
+      tokens[i + 1].kind === "word" &&
+      tokens[i + 1].value === "class" &&
+      tokens[i + 2].kind === "word" &&
+      tokens[i + 2].value === "AutomationWorkflow" &&
+      tokens[i + 3].kind === "word" &&
+      tokens[i + 3].value === "extends" &&
+      tokens[i + 4].kind === "word" &&
+      tokens[i + 4].value === "WorkflowEntrypoint"
+    ) {
+      return { start: t0.start, end: tokens[i + 4].end };
+    }
+  }
+  return null;
+}
+
+export function findForbiddenAutomationImports(source: string): string[] {
+  const tokens = scanAutomationJsTokens(source);
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  const addError = (message: string): void => {
+    if (!seen.has(message)) {
+      seen.add(message);
+      errors.push(message);
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+
+    // Disallow dynamic import(...) everywhere so `await import("cloudflare:workers")`
+    // cannot bypass static import inspection to reach raw `env`.
+    if (tok.kind === "word" && tok.value === "import" && prev?.value !== "." && tokens[i + 1]?.value === "(") {
+      addError("dynamic import() is not allowed in deterministic automations");
+      continue;
+    }
+
+    if (tok.depth !== 0 || tok.kind !== "word" || prev?.value === ".") continue;
+    if (tok.value !== "import" && tok.value !== "export") continue;
+
+    // Side-effect import (`import "mod"`) cannot bind `env`.
+    if (tok.value === "import" && tokens[i + 1]?.kind === "string") continue;
+
+    // Scan import/re-export clause up to `from <string>` at top level.
+    let j = i + 1;
+    let hasNamespaceOrDefault = false;
+    let inBraces = false;
+    const namedImports: string[] = [];
+    let expectingImportName = false;
+    let afterAs = false;
+    let fromSpecifier: string | null = null;
+
+    while (j < tokens.length) {
+      const cur = tokens[j];
+      if (!inBraces) {
+        if (cur.value === ";") break;
+        if (cur.kind === "word" && cur.value === "from" && tokens[j + 1]?.kind === "string") {
+          fromSpecifier = tokens[j + 1].value;
+          break;
+        }
+        if (cur.kind === "word" && (cur.value === "class" || cur.value === "function" || cur.value === "const" || cur.value === "let" || cur.value === "var" || cur.value === "async")) {
+          // Regular `export class/function/const/...` declaration, not a re-export.
+          break;
+        }
+        if (cur.value === "{") {
+          inBraces = true;
+          expectingImportName = true;
+          afterAs = false;
+          j += 1;
+          continue;
+        }
+        if (cur.value === "*") {
+          hasNamespaceOrDefault = true;
+          j += 1;
+          continue;
+        }
+        if (tok.value === "import" && cur.kind === "word" && cur.value !== "type" && cur.value !== "as") {
+          hasNamespaceOrDefault = true;
+        }
+        j += 1;
+        continue;
+      }
+
+      if (cur.value === "}") {
+        inBraces = false;
+        expectingImportName = false;
+        afterAs = false;
+        j += 1;
+        continue;
+      }
+      if (cur.value === ",") {
+        expectingImportName = true;
+        afterAs = false;
+        j += 1;
+        continue;
+      }
+      if (cur.kind === "word" && cur.value === "as" && !expectingImportName) {
+        afterAs = true;
+        j += 1;
+        continue;
+      }
+      if (expectingImportName && (cur.kind === "word" || cur.kind === "string")) {
+        if (
+          cur.kind === "word" &&
+          cur.value === "type" &&
+          tokens[j + 1] &&
+          (tokens[j + 1].kind === "word" || tokens[j + 1].kind === "string") &&
+          tokens[j + 1].value !== "as"
+        ) {
+          j += 1;
+          continue;
+        }
+        namedImports.push(cur.value);
+        expectingImportName = false;
+        j += 1;
+        continue;
+      }
+      if (afterAs) {
+        afterAs = false;
+      }
+      j += 1;
+    }
+
+    if (fromSpecifier === "cloudflare:workers") {
+      if (hasNamespaceOrDefault) {
+        addError(
+          'only named imports (excluding "env") are allowed from "cloudflare:workers"',
+        );
+      }
+      if (namedImports.includes("env")) {
+        addError(
+          'importing "env" from "cloudflare:workers" is not allowed; use this.env instead',
+        );
+      }
+    }
+  }
+
+  return errors;
+}
 
 const AUTOMATION_CONNECTIONS_FACADE_SOURCE = String.raw`
-function __camelAiCreateToolsFacade(binding) {
-  return new Proxy({}, {
+const __camelAiProxy = Proxy;
+const __camelAiWeakSetHas = WeakSet.prototype.has;
+const __camelAiWeakSetAdd = WeakSet.prototype.add;
+const __camelAiSet = Set;
+const __camelAiSetHas = Set.prototype.has;
+const __camelAiSetAdd = Set.prototype.add;
+const __camelAiReflectApply = Reflect.apply;
+const __camelAiReflectGet = Reflect.get;
+const __camelAiReflectOwnKeys = Reflect.ownKeys;
+const __camelAiDefineProperty = Object.defineProperty;
+const __camelAiGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const __camelAiGetPrototypeOf = Object.getPrototypeOf;
+const __camelAiObjectCreate = Object.create;
+const __camelAiObjectProto = Object.prototype;
+const __camelAiHasOwnProperty = Object.prototype.hasOwnProperty;
+const __camelAiFnBind = Function.prototype.bind;
+const __camelAiArrayIncludes = Array.prototype.includes;
+const __camelAiHeaders = Headers;
+const __camelAiRequest = Request;
+const __camelAiResponse = Response;
+const __camelAiObjectFromEntries = Object.fromEntries;
+
+const __camelAiCreateToolsFacade = (binding) => {
+  return new __camelAiProxy({}, {
+    __proto__: null,
     get(_target, toolName) {
       if (toolName === "then") return undefined;
       if (typeof toolName !== "string") return binding[toolName];
@@ -199,10 +657,21 @@ function __camelAiCreateToolsFacade(binding) {
       return (args = {}) => binding.callTool(toolName, args);
     },
   });
-}
+};
 
-function __camelAiCreateConnectionsFacade(binding, tools) {
+const __camelAiCreateConnectionsFacade = (binding, tools) => {
   const legacyInvokeMethod = ["_", "_", "invoke"].join("");
+  const reservedConnectionMethods = [
+    "list",
+    "get",
+    "tools",
+    "methods",
+    "find",
+    "test",
+    "verify",
+    "invoke",
+    legacyInvokeMethod,
+  ];
   const callConnectionTool = (name, args = {}) => {
     if (tools && typeof tools.callTool === "function") {
       return tools.callTool(name, args);
@@ -223,43 +692,44 @@ function __camelAiCreateConnectionsFacade(binding, tools) {
     throw new Error("CONNECTIONS method invocation is not configured");
   };
 
-  function responseFromFetchPayload(payload) {
+  const responseFromFetchPayload = (payload) => {
     if (!payload || typeof payload !== "object" || typeof payload.status !== "number") {
       return payload;
     }
-    const headers = new Headers(payload.headers || {});
+    const headers = new __camelAiHeaders(payload.headers || {});
     if (payload.truncated) headers.set("x-camelai-truncated", "true");
-    return new Response(payload.bodyText || "", {
+    return new __camelAiResponse(payload.bodyText || "", {
       status: payload.status,
       statusText: payload.statusText || "",
       headers,
     });
-  }
+  };
 
-  async function serializeFetchInput(input) {
-    if (input instanceof Request) {
+  const serializeFetchInput = async (input) => {
+    if (input instanceof __camelAiRequest) {
       return {
         input: input.url,
         init: {
           method: input.method,
-          headers: Object.fromEntries(input.headers.entries()),
+          headers: __camelAiObjectFromEntries(input.headers.entries()),
           body: input.method === "GET" || input.method === "HEAD" ? undefined : await input.text(),
         },
       };
     }
     return { input: String(input ?? ""), init: {} };
-  }
+  };
 
-  function serializeFetchInit(init) {
+  const serializeFetchInit = (init) => {
     if (!init || typeof init !== "object") return {};
     const output = { ...init };
     if (init.headers) {
-      output.headers = Object.fromEntries(new Headers(init.headers).entries());
+      output.headers = __camelAiObjectFromEntries(new __camelAiHeaders(init.headers).entries());
     }
     return output;
-  }
+  };
 
-  return new Proxy({}, {
+  return new __camelAiProxy({}, {
+    __proto__: null,
     get(_target, connectionName) {
       if (connectionName === "then") return undefined;
       if (connectionName === "$methods") return () => callConnectionTool("connections_methods") ?? binding.methods();
@@ -270,29 +740,20 @@ function __camelAiCreateConnectionsFacade(binding, tools) {
       if (connectionName === "$get") return (connection) => callConnectionTool("connections_get", { connection }) ?? binding.get(connection);
       if (connectionName === "$tools") return (connection) => callConnectionTool("connections_tools", { connection }) ?? binding.tools(connection);
       if (typeof connectionName !== "string") return binding[connectionName];
-      if ([
-        "list",
-        "get",
-        "tools",
-        "methods",
-        "find",
-        "test",
-        "verify",
-        "invoke",
-        legacyInvokeMethod,
-      ].includes(connectionName)) {
+      if (__camelAiReflectApply(__camelAiArrayIncludes, reservedConnectionMethods, [connectionName])) {
         const value = binding[connectionName];
-        if (connectionName === "list") return () => callConnectionTool("connections_list") ?? value.apply(binding);
-        if (connectionName === "get") return (connection) => callConnectionTool("connections_get", { connection }) ?? value.apply(binding, [connection]);
-        if (connectionName === "tools") return (connection) => callConnectionTool("connections_tools", { connection }) ?? value.apply(binding, [connection]);
-        if (connectionName === "methods") return () => callConnectionTool("connections_methods") ?? value.apply(binding);
-        if (connectionName === "find") return (query) => callConnectionTool("connections_find", { query }) ?? value.apply(binding, [query]);
-        if (connectionName === "test") return (query) => callConnectionTool("connections_test", { query }) ?? value.apply(binding, [query]);
-        if (connectionName === "verify") return (query) => callConnectionTool("connections_verify", { query }) ?? value.apply(binding, [query]);
-        return typeof value === "function" ? (...args) => value.apply(binding, args) : value;
+        if (connectionName === "list") return () => callConnectionTool("connections_list") ?? __camelAiReflectApply(value, binding, []);
+        if (connectionName === "get") return (connection) => callConnectionTool("connections_get", { connection }) ?? __camelAiReflectApply(value, binding, [connection]);
+        if (connectionName === "tools") return (connection) => callConnectionTool("connections_tools", { connection }) ?? __camelAiReflectApply(value, binding, [connection]);
+        if (connectionName === "methods") return () => callConnectionTool("connections_methods") ?? __camelAiReflectApply(value, binding, []);
+        if (connectionName === "find") return (query) => callConnectionTool("connections_find", { query }) ?? __camelAiReflectApply(value, binding, [query]);
+        if (connectionName === "test") return (query) => callConnectionTool("connections_test", { query }) ?? __camelAiReflectApply(value, binding, [query]);
+        if (connectionName === "verify") return (query) => callConnectionTool("connections_verify", { query }) ?? __camelAiReflectApply(value, binding, [query]);
+        return typeof value === "function" ? (...args) => __camelAiReflectApply(value, binding, args) : value;
       }
 
-      return new Proxy({}, {
+      return new __camelAiProxy({}, {
+        __proto__: null,
         get(_connectionTarget, methodName) {
           if (methodName === "then") return undefined;
           if (typeof methodName !== "string") return undefined;
@@ -319,7 +780,7 @@ function __camelAiCreateConnectionsFacade(binding, tools) {
       });
     },
   });
-}
+};
 
 // One isolate serves every concurrent instance of an automation version
 // (the loader caches by version), so the global fetch patch is installed
@@ -330,7 +791,7 @@ function __camelAiCreateConnectionsFacade(binding, tools) {
 const __camelAiSecureFetchSlot = Symbol.for("camelai.automation.secureFetch");
 const __camelAiSecureFetchInstalled = Symbol.for("camelai.automation.secureFetchInstalled");
 
-function __camelAiPatchGlobalFetch(secureFetch) {
+const __camelAiPatchGlobalFetch = (secureFetch) => {
   if (!secureFetch || typeof secureFetch.fetch !== "function") {
     return () => {};
   }
@@ -341,20 +802,20 @@ function __camelAiPatchGlobalFetch(secureFetch) {
   globalThis[__camelAiSecureFetchInstalled] = true;
   globalThis.fetch = async (input, init) => {
     const gate = globalThis[__camelAiSecureFetchSlot];
-    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    const headers = new Headers(request.headers);
+    const request = input instanceof __camelAiRequest && init === undefined ? input : new __camelAiRequest(input, init);
+    const headers = new __camelAiHeaders(request.headers);
     headers.set(${JSON.stringify(SECURE_FETCH_REDIRECT_HEADER)}, request.redirect);
     return gate.fetch(request, { headers, redirect: "manual" });
   };
   // Never restore (see above); callers keep the restore() shape.
   return () => {};
-}
+};
 
-function __camelAiInstallWorkflowSecureFetch(instance) {
+const __camelAiInstallWorkflowSecureFetch = (instance) => {
   return __camelAiPatchGlobalFetch(instance.env?.SECURE_FETCH);
-}
+};
 
-function __camelAiWrapWorkflowStepForSecureFetch(step, secureFetch) {
+const __camelAiWrapWorkflowStepForSecureFetch = (step, secureFetch) => {
   if (!step || typeof step.do !== "function" || !secureFetch || typeof secureFetch.fetch !== "function") {
     return step;
   }
@@ -369,7 +830,8 @@ function __camelAiWrapWorkflowStepForSecureFetch(step, secureFetch) {
       }
     };
   };
-  return new Proxy(step, {
+  return new __camelAiProxy(step, {
+    __proto__: null,
     get(target, prop, receiver) {
       if (prop === "do") {
         return (name, configOrCallback, maybeCallback) => {
@@ -382,66 +844,124 @@ function __camelAiWrapWorkflowStepForSecureFetch(step, secureFetch) {
           return target.do(name, configOrCallback, maybeCallback);
         };
       }
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
+      const value = __camelAiReflectGet(target, prop, receiver);
+      return typeof value === "function" ? __camelAiReflectApply(__camelAiFnBind, value, [target]) : value;
     },
   });
-}
+};
 
 const __camelAiWrappedWorkflowEnvs = new WeakSet();
 
-function __camelAiWrapWorkflowEnv(originalEnv) {
+const __camelAiWrapWorkflowEnv = (originalEnv) => {
   __camelAiPatchGlobalFetch(originalEnv?.SECURE_FETCH);
   if (
     !originalEnv ||
     typeof originalEnv !== "object" ||
-    __camelAiWrappedWorkflowEnvs.has(originalEnv) ||
+    __camelAiReflectApply(__camelAiWeakSetHas, __camelAiWrappedWorkflowEnvs, [originalEnv]) ||
     (!originalEnv.CONNECTIONS && !originalEnv.TOOLS)
   ) {
     return originalEnv;
   }
   const tools = originalEnv.TOOLS ? __camelAiCreateToolsFacade(originalEnv.TOOLS) : undefined;
   const connections = __camelAiCreateConnectionsFacade(originalEnv.CONNECTIONS || {}, tools);
-  const wrappedEnv = new Proxy(originalEnv, {
-    get(target, property, receiver) {
-      if (property === "CONNECTIONS") return connections;
-      if (property === "TOOLS" && tools) return tools;
-      return Reflect.get(target, property, receiver);
-    },
+  const wrappedEnv = __camelAiObjectCreate(null);
+  const copiedKeys = new __camelAiSet();
+  let current = originalEnv;
+  while (current && current !== __camelAiObjectProto) {
+    const keys = __camelAiReflectOwnKeys(current);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (
+        key === "TOOLS" ||
+        key === "CONNECTIONS" ||
+        (current !== originalEnv && key === "constructor") ||
+        __camelAiReflectApply(__camelAiSetHas, copiedKeys, [key])
+      ) {
+        continue;
+      }
+      __camelAiReflectApply(__camelAiSetAdd, copiedKeys, [key]);
+      const desc = __camelAiGetOwnPropertyDescriptor(current, key);
+      if (!desc) continue;
+      const hasGet = __camelAiReflectApply(__camelAiHasOwnProperty, desc, ["get"]);
+      const hasSet = __camelAiReflectApply(__camelAiHasOwnProperty, desc, ["set"]);
+      if (hasGet || hasSet) {
+        const getter = hasGet ? desc.get : undefined;
+        const setter = hasSet ? desc.set : undefined;
+        __camelAiDefineProperty(wrappedEnv, key, {
+          __proto__: null,
+          enumerable: !!desc.enumerable,
+          configurable: !!desc.configurable,
+          get: typeof getter === "function" ? () => __camelAiReflectApply(getter, originalEnv, []) : undefined,
+          set: typeof setter === "function" ? (value) => __camelAiReflectApply(setter, originalEnv, [value]) : undefined,
+        });
+      } else {
+        __camelAiDefineProperty(wrappedEnv, key, {
+          __proto__: null,
+          enumerable: !!desc.enumerable,
+          configurable: !!desc.configurable,
+          writable: !!desc.writable,
+          value: desc.value,
+        });
+      }
+    }
+    current = __camelAiGetPrototypeOf(current);
+  }
+  __camelAiDefineProperty(wrappedEnv, "CONNECTIONS", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: connections,
   });
-  __camelAiWrappedWorkflowEnvs.add(wrappedEnv);
+  if (tools) {
+    __camelAiDefineProperty(wrappedEnv, "TOOLS", {
+      __proto__: null,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+      value: tools,
+    });
+  }
+  __camelAiReflectApply(__camelAiWeakSetAdd, __camelAiWrappedWorkflowEnvs, [wrappedEnv]);
   return wrappedEnv;
-}
+};
 
-function __camelAiInstallWorkflowConnectionsFacade(instance) {
+const __camelAiInstallWorkflowConnectionsFacade = (instance) => {
   const restoreFetch = __camelAiInstallWorkflowSecureFetch(instance);
   const originalEnv = instance.env;
   if (
     !originalEnv ||
     typeof originalEnv !== "object" ||
-    __camelAiWrappedWorkflowEnvs.has(originalEnv) ||
+    __camelAiReflectApply(__camelAiWeakSetHas, __camelAiWrappedWorkflowEnvs, [originalEnv]) ||
     (!originalEnv.CONNECTIONS && !originalEnv.TOOLS)
   ) {
     return restoreFetch;
   }
   const wrappedEnv = __camelAiWrapWorkflowEnv(originalEnv);
-  Object.defineProperty(instance, "env", {
+  __camelAiDefineProperty(instance, "env", {
+    __proto__: null,
     configurable: true,
     enumerable: true,
     value: wrappedEnv,
   });
   return restoreFetch;
-}
+};
 `;
 
 export function prepareDeterministicAutomationRuntimeSource(source: string): string {
-  if (!AUTOMATION_WORKFLOW_EXPORT_PATTERN.test(source)) return source;
+  const forbiddenImportErrors = findForbiddenAutomationImports(source);
+  if (forbiddenImportErrors.length > 0) {
+    throw new Error(`Invalid deterministic automation source: ${forbiddenImportErrors.join("; ")}`);
+  }
+  const exportSpan = findAutomationWorkflowExportSpan(source);
+  if (!exportSpan) return source;
+  const rewrittenSource =
+    source.slice(0, exportSpan.start) +
+    "class __CamelAiUserAutomationWorkflow extends WorkflowEntrypoint" +
+    source.slice(exportSpan.end);
   return [
     AUTOMATION_CONNECTIONS_FACADE_SOURCE,
-    source.replace(
-      AUTOMATION_WORKFLOW_EXPORT_PATTERN,
-      "class __CamelAiUserAutomationWorkflow extends WorkflowEntrypoint",
-    ),
+    rewrittenSource,
     String.raw`
 export class AutomationWorkflow extends __CamelAiUserAutomationWorkflow {
   constructor(ctx, env) {

@@ -112,8 +112,7 @@ const _strStartsWith = String.prototype.startsWith;
 const _strIndexOf = String.prototype.indexOf;
 const _strSlice = String.prototype.slice;
 const _strIncludes = String.prototype.includes;
-const _reReplace = RegExp.prototype[Symbol.replace];
-const _reTest = RegExp.prototype.test;
+const _reExec = RegExp.prototype.exec;
 const _trailingSemiRe = /;+\\s*$/;
 const _isDbReclaimRe = /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i;
 
@@ -430,9 +429,10 @@ function isDbReclaimSql(query) {
     }
     break;
   }
-  const trimmed = _apply(_reReplace, _trailingSemiRe, [s, ""]);
+  const semiMatch = _apply(_reExec, _trailingSemiRe, [s]);
+  const trimmed = semiMatch ? _apply(_strSlice, s, [0, semiMatch.index]) : s;
   if (!trimmed || _apply(_strIncludes, trimmed, [";"])) return false;
-  return _apply(_reTest, _isDbReclaimRe, [trimmed]);
+  return _apply(_reExec, _isDbReclaimRe, [trimmed]) !== null;
 }
 
 const meteredSqlInstances = new WeakMap();
@@ -492,14 +492,22 @@ function installNativeStoragePatches(ctx, env, meter) {
           : undefined;
       if (sizeOwner && sizeOwner !== _ObjectProto && !nativeDbSizeGetter) {
         const sizeDesc = _getOwnPropertyDescriptor(sizeOwner, "databaseSize");
-        if (sizeDesc && typeof sizeDesc.get === "function") {
+        if (
+          sizeDesc &&
+          _apply(_hasOwnProperty, sizeDesc, ["get"]) &&
+          typeof sizeDesc.get === "function"
+        ) {
           nativeDbSizeGetter = sizeDesc.get;
           _apply(_wmSet, nativeDbSizeGetterByProto, [sizeOwner, nativeDbSizeGetter]);
         }
       }
       if (!nativeDbSizeGetter) {
         const ownSizeDesc = _getOwnPropertyDescriptor(sql, "databaseSize");
-        if (ownSizeDesc && typeof ownSizeDesc.get === "function") {
+        if (
+          ownSizeDesc &&
+          _apply(_hasOwnProperty, ownSizeDesc, ["get"]) &&
+          typeof ownSizeDesc.get === "function"
+        ) {
           nativeDbSizeGetter = ownSizeDesc.get;
         }
       }
@@ -507,14 +515,16 @@ function installNativeStoragePatches(ctx, env, meter) {
       let nativeExec = hasProtoExec ? _apply(_wmGet, nativeSqlExecByProto, [execOwner]) : undefined;
       if (!nativeExec) {
         const protoDesc = hasProtoExec ? _getOwnPropertyDescriptor(execOwner, "exec") : undefined;
-        nativeExec =
-          protoDesc && typeof protoDesc.value === "function"
-            ? protoDesc.value
-            : sql.exec;
-        if (hasProtoExec && protoDesc && typeof protoDesc.value === "function") {
+        const hasProtoExecValue =
+          !!protoDesc &&
+          _apply(_hasOwnProperty, protoDesc, ["value"]) &&
+          typeof protoDesc.value === "function";
+        nativeExec = hasProtoExecValue ? protoDesc.value : sql.exec;
+        if (hasProtoExec && hasProtoExecValue) {
           _apply(_wmSet, nativeSqlExecByProto, [execOwner, nativeExec]);
           try {
             _defineProperty(execOwner, "exec", {
+              __proto__: null,
               configurable: false,
               writable: false,
               value: function meteredProtoExec(query) {
@@ -533,8 +543,12 @@ function installNativeStoragePatches(ctx, env, meter) {
         }
       }
 
-      _apply(_wmSet, meteredSqlInstances, [sql, { meter, nativeExec, nativeDbSizeGetter }]);
+      _apply(_wmSet, meteredSqlInstances, [
+        sql,
+        { __proto__: null, meter, nativeExec, nativeDbSizeGetter },
+      ]);
       _defineProperty(sql, "exec", {
+        __proto__: null,
         configurable: false,
         writable: false,
         value: function meteredExec(query) {
@@ -553,6 +567,7 @@ function installNativeStoragePatches(ctx, env, meter) {
   const alarmMediator = env.__CHIRIDION_ALARM_MEDIATOR;
   if (alarmMediator) {
     _defineProperty(storage, "setAlarm", {
+      __proto__: null,
       configurable: true,
       writable: true,
       value: function bridgedSetAlarm(scheduledTime, options) {
@@ -561,6 +576,7 @@ function installNativeStoragePatches(ctx, env, meter) {
       },
     });
     _defineProperty(storage, "getAlarm", {
+      __proto__: null,
       configurable: true,
       writable: true,
       value: function bridgedGetAlarm(options) {
@@ -568,6 +584,7 @@ function installNativeStoragePatches(ctx, env, meter) {
       },
     });
     _defineProperty(storage, "deleteAlarm", {
+      __proto__: null,
       configurable: true,
       writable: true,
       value: function bridgedDeleteAlarm(options) {

@@ -217,6 +217,18 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     expect(invalid.valid).toBe(false);
     expect(invalid.errors.join('\n')).toContain('AutomationWorkflow');
 
+    const commentOnly = await cronStub.validateDeterministicAutomationSource(
+      '// export class AutomationWorkflow extends WorkflowEntrypoint\nexport default {};',
+    );
+    expect(commentOnly.valid).toBe(false);
+    expect(commentOnly.errors.join('\n')).toContain('AutomationWorkflow');
+
+    const rawEnvImport = await cronStub.validateDeterministicAutomationSource(
+      'import { WorkflowEntrypoint, env } from "cloudflare:workers";\nexport class AutomationWorkflow extends WorkflowEntrypoint { async run() { return env; } }',
+    );
+    expect(rawEnvImport.valid).toBe(false);
+    expect(rawEnvImport.errors.join('\n')).toContain('importing "env" from "cloudflare:workers"');
+
     const valid = await cronStub.validateDeterministicAutomationSource(automationSource());
     expect(valid).toEqual({ valid: true, errors: [] });
 

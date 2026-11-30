@@ -387,10 +387,14 @@ const MSSQL_NEVER_EXEMPT_KEYWORDS = new Set([
  *
  * @param {string} sql
  * @param {"postgres" | "mssql" | "mysql"} dialect
- * @param {{ backslashEscapes?: boolean }} [options]
+ * @param {{ backslashEscapes?: boolean; doubleQuoteBackslashEscapes?: boolean }} [options]
  */
 export function tokenizeSql(sql, dialect = "mssql", options = {}) {
   const mysqlBackslashEscapes = options.backslashEscapes !== false;
+  const mysqlDoubleQuoteBackslashEscapes =
+    options.doubleQuoteBackslashEscapes !== undefined
+      ? options.doubleQuoteBackslashEscapes
+      : mysqlBackslashEscapes;
   const tokens = [];
   const len = sql.length;
   let i = 0;
@@ -404,28 +408,38 @@ export function tokenizeSql(sql, dialect = "mssql", options = {}) {
       continue;
     }
 
-    // Line comment: -- ... \r, \n, or \r\n (and `# ...` in MySQL).
+    // Line comment: -- ... (and `# ...` in MySQL).
     // In MySQL, `--` starts a comment ONLY when followed by whitespace,
-    // a control character (<= 0x20), or end-of-input; otherwise `--` is
-    // subtraction + unary minus (e.g. `SELECT 1--2 INTO OUTFILE ...`).
+    // a control character (<= 0x20 or 0x7F DEL), or end-of-input; otherwise
+    // `--` is subtraction + unary minus (e.g. `SELECT 1--2 INTO OUTFILE ...`).
+    // MySQL line comments terminate ONLY at `\n` (0x0A) or EOF, NEVER bare `\r`.
+    const nextCode = i + 2 < len ? sql.charCodeAt(i + 2) : -1;
     const isDashLineComment =
       ch === "-" &&
       sql[i + 1] === "-" &&
-      (dialect !== "mysql" || i + 2 >= len || sql.charCodeAt(i + 2) <= 0x20);
+      (dialect !== "mysql" || i + 2 >= len || nextCode <= 0x20 || nextCode === 0x7f);
     if (isDashLineComment || (dialect === "mysql" && ch === "#")) {
       i += ch === "#" ? 1 : 2;
-      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
-      if (sql[i] === "\r" && sql[i + 1] === "\n") {
-        i += 2;
-      } else if (i < len) {
-        i += 1;
+      if (dialect === "mysql") {
+        while (i < len && sql[i] !== "\n") i += 1;
+        if (i < len) i += 1;
+      } else {
+        while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
+        if (sql[i] === "\r" && sql[i + 1] === "\n") {
+          i += 2;
+        } else if (i < len) {
+          i += 1;
+        }
       }
       continue;
     }
 
-    // Block comment (nested in Postgres and T-SQL; non-nested in MySQL; reject MySQL /*! ... */): /* ... */
+    // Block comment (nested in Postgres and T-SQL; non-nested in MySQL; reject MySQL/MariaDB /*! ... */ / /*M! ... */): /* ... */
     if (ch === "/" && sql[i + 1] === "*") {
-      if (dialect === "mysql" && sql[i + 2] === "!") {
+      if (
+        dialect === "mysql" &&
+        (sql[i + 2] === "!" || (sql[i + 2] === "M" && sql[i + 3] === "!"))
+      ) {
         return { ok: false, error: "MySQL conditional comments (/*! ... */) are not allowed in read-only mode." };
       }
       const allowNested = dialect === "postgres" || dialect === "mssql";
@@ -499,10 +513,10 @@ export function tokenizeSql(sql, dialect = "mssql", options = {}) {
       continue;
     }
 
-    // Double-quoted identifier (or string in MySQL): "..." (with "" escaping, and \" in MySQL)
+    // Double-quoted identifier (or string in MySQL): "..." (with "" escaping, and \" in MySQL non-ANSI_QUOTES mode)
     if (ch === '"') {
       const start = i;
-      const allowBackslashEscape = dialect === "mysql" && mysqlBackslashEscapes;
+      const allowBackslashEscape = dialect === "mysql" && mysqlDoubleQuoteBackslashEscapes;
       i += 1;
       let closed = false;
       while (i < len) {
@@ -666,12 +680,27 @@ export function tokenizeSql(sql, dialect = "mssql", options = {}) {
 export function assertReadOnlySql(engine, sql) {
   if (engine !== "postgres" && engine !== "mssql" && engine !== "mysql") return;
   if (engine === "mysql") {
-    // Validate under both standard MySQL backslash-escaping and
-    // NO_BACKSLASH_ESCAPES mode so a string breakout cannot occur regardless
-    // of the server's sql_mode without mutating pooled session state.
-    assertReadOnlySqlPass(engine, sql, { backslashEscapes: true });
+    // Validate under all MySQL quoting sql_modes without mutating pooled
+    // session state:
+    // 1. Default (backslash escapes in both '...' and "...")
+    // 2. NO_BACKSLASH_ESCAPES (no backslash escapes in '...' or "...")
+    // 3. ANSI_QUOTES without NO_BACKSLASH_ESCAPES (backslash escapes in '...',
+    //    while "..." is a quoted identifier where backslashes are literal).
+    assertReadOnlySqlPass(engine, sql, {
+      backslashEscapes: true,
+      doubleQuoteBackslashEscapes: true,
+    });
     if (sql.includes("\\")) {
-      assertReadOnlySqlPass(engine, sql, { backslashEscapes: false });
+      assertReadOnlySqlPass(engine, sql, {
+        backslashEscapes: false,
+        doubleQuoteBackslashEscapes: false,
+      });
+      if (sql.includes('"')) {
+        assertReadOnlySqlPass(engine, sql, {
+          backslashEscapes: true,
+          doubleQuoteBackslashEscapes: false,
+        });
+      }
     }
     return;
   }

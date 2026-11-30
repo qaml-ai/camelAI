@@ -330,7 +330,9 @@ describe("Bug 5: custom LLM provider SSRF validation and redirect safety", () =>
       }),
     });
 
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async () =>
       new Response(null, {
         status: 302,
         headers: { Location: "http://169.254.169.254/latest/meta-data/" },

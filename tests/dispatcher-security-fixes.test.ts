@@ -34,21 +34,23 @@ describe('Bug 3: assertValidClassIdentifier rejects injection payloads', () => {
 describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
   function compileWrapperHelpers() {
     const src = generateDynamicWorkerWrapperSource({
-      schemaVersion: 1,
+      schemaVersion: 2,
       appId: 'quota-test--org1',
       scriptName: 'quota-test',
       dispatchScriptName: 'quota-test--org1',
       orgId: 'org-1',
       orgSlug: 'org1',
       workspaceId: 'ws-1',
-      version: 'v1',
+      bundleSha: 'v1',
       createdAt: '2026-11-29T00:00:00Z',
       compatibilityDate: '2026-06-09',
       compatibilityFlags: ['nodejs_compat'],
       mainModule: 'index.js',
-      bundleR2Key: 'bundle.json',
+      modules: {},
       bindings: [],
       doBindings: { STORE: 'Store' },
+      doClasses: ['Store'],
+      hasAssets: false,
       hasCodemodeLoader: false,
     });
     const executable = src
@@ -296,6 +298,143 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     expect(reclaimError).toBeUndefined();
     expect(oversizedFlush).toMatchObject({ dbSizeBytes: 900 });
     expect(secondDoFlush).toMatchObject({ rowsRead: 4, rowsWritten: 6, dbSizeBytes: 250 });
+  });
+
+  it('defends isDbReclaimSql and _defineProperty metering against RegExp.prototype.exec and Object.prototype.get poisoning', async () => {
+    const { ChiridionMeteredDurableObject } = compileWrapperHelpers();
+
+    class FakeSqlStorage {
+      private _dbSize: number;
+      constructor(dbSize: number) {
+        this._dbSize = dbSize;
+      }
+      get databaseSize() {
+        return this._dbSize;
+      }
+      setDatabaseSize(next: number) {
+        this._dbSize = next;
+      }
+      exec(_query: string) {
+        return {
+          columnNames: ['ok'],
+          rowsRead: 2,
+          rowsWritten: 4,
+          next: () => ({ done: true, value: undefined }),
+          toArray: () => [],
+          one: () => ({ ok: 1 }),
+          raw: () => [][Symbol.iterator](),
+          [Symbol.iterator]: () => [][Symbol.iterator](),
+        };
+      }
+    }
+
+    const origReExec = RegExp.prototype.exec;
+    const origReTest = RegExp.prototype.test;
+    const origReReplace = RegExp.prototype[Symbol.replace];
+    const origStrSlice = String.prototype.slice;
+    const hadObjProtoGet = Object.prototype.hasOwnProperty.call(Object.prototype, 'get');
+    const origObjProtoGetDesc = Object.getOwnPropertyDescriptor(Object.prototype, 'get');
+
+    let oversizedInsertError: unknown;
+    let oversizedMultiStmtError: unknown;
+    let reclaimError: unknown;
+    let rowQuotaError: unknown;
+    let metricsFlush: { rowsRead: number; rowsWritten: number; dbSizeBytes?: number } | undefined;
+    let alarmCalledWith: number | undefined;
+    let execOwnDesc: PropertyDescriptor | undefined;
+    let execProtoDesc: PropertyDescriptor | undefined;
+
+    try {
+      // Poison RegExp.prototype.exec (used internally by RegExp.prototype.test / [Symbol.replace])
+      // AND Object.prototype.get (which breaks Object.defineProperty descriptors lacking __proto__: null)
+      RegExp.prototype.exec = (() => ['DELETE']) as unknown as typeof RegExp.prototype.exec;
+      RegExp.prototype.test = () => true;
+      RegExp.prototype[Symbol.replace] = (() => 'DELETE') as unknown as typeof RegExp.prototype[typeof Symbol.replace];
+      String.prototype.slice = (() => 'DELETE') as unknown as typeof String.prototype.slice;
+      Object.defineProperty(Object.prototype, 'get', {
+        configurable: true,
+        writable: true,
+        enumerable: true,
+        value: () => 0,
+      });
+
+      const sql = new FakeSqlStorage(900);
+      const storage: { sql: FakeSqlStorage; setAlarm?: (ts: number) => Promise<void> } = { sql };
+      const alarmMediator = {
+        setAlarm: async (ts: number) => {
+          alarmCalledWith = ts;
+        },
+        getAlarm: async () => null,
+        deleteAlarm: async () => {},
+      };
+      const doInstance = new ChiridionMeteredDurableObject(
+        { storage },
+        {
+          __CHIRIDION_QUOTA_LIMITS: { maxDbSizeBytes: 500, maxRowsWrittenPerEvent: 6 },
+          __CHIRIDION_ALARM_MEDIATOR: alarmMediator,
+        },
+      );
+
+      execOwnDesc = Object.getOwnPropertyDescriptor(sql, 'exec');
+      execProtoDesc = Object.getOwnPropertyDescriptor(FakeSqlStorage.prototype, 'exec');
+
+      // 1. Oversized DB must still reject INSERT even when RegExp.prototype.exec returns ["DELETE"]
+      try {
+        sql.exec('INSERT INTO t VALUES (1)');
+      } catch (err) {
+        oversizedInsertError = err;
+      }
+
+      // 2. Multi-statement reclaim smuggling must still be rejected
+      try {
+        sql.exec('DELETE FROM t; INSERT INTO t VALUES (1);');
+      } catch (err) {
+        oversizedMultiStmtError = err;
+      }
+
+      // 3. Legitimate single-statement reclaim SQL (with trailing semicolon) remains allowed
+      try {
+        sql.exec('DELETE FROM t;   ');
+      } catch (err) {
+        reclaimError = err;
+      }
+
+      // 4. Metering still records rows and trips per-event quota (2nd query => 8 > 6)
+      metricsFlush = doInstance.__chiridionFlushMetrics();
+      sql.setDatabaseSize(100);
+      try {
+        sql.exec('INSERT INTO t VALUES (2)');
+      } catch (err) {
+        rowQuotaError = err;
+      }
+
+      // 5. Alarm mediator bridge installed via _defineProperty still works
+      await storage.setAlarm?.(123456);
+    } finally {
+      RegExp.prototype.exec = origReExec;
+      RegExp.prototype.test = origReTest;
+      RegExp.prototype[Symbol.replace] = origReReplace;
+      String.prototype.slice = origStrSlice;
+      if (hadObjProtoGet && origObjProtoGetDesc) {
+        Object.defineProperty(Object.prototype, 'get', origObjProtoGetDesc);
+      } else {
+        delete (Object.prototype as Record<string, unknown>).get;
+      }
+    }
+
+    expect(execOwnDesc?.configurable).toBe(false);
+    expect(execOwnDesc?.writable).toBe(false);
+    expect(execProtoDesc?.configurable).toBe(false);
+    expect(execProtoDesc?.writable).toBe(false);
+    expect(oversizedInsertError).toBeInstanceOf(Error);
+    expect((oversizedInsertError as Error).message).toMatch(/db_size_bytes/);
+    expect(oversizedMultiStmtError).toBeInstanceOf(Error);
+    expect((oversizedMultiStmtError as Error).message).toMatch(/db_size_bytes/);
+    expect(reclaimError).toBeUndefined();
+    expect(metricsFlush).toMatchObject({ rowsRead: 2, rowsWritten: 4, dbSizeBytes: 900 });
+    expect(rowQuotaError).toBeInstanceOf(Error);
+    expect((rowQuotaError as Error).message).toMatch(/event_rows_written/);
+    expect(alarmCalledWith).toBe(123456);
   });
 });
 

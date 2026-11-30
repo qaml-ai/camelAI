@@ -642,6 +642,21 @@ describe('read-only SQL enforcement (Postgres, MySQL & MSSQL)', () => {
       "SELECT 'a\\' INTO OUTFILE '/tmp/probe' -- '",
       "SELECT 'a\\\\' INTO OUTFILE '/tmp/probe' -- '",
       'SELECT "a\\" INTO OUTFILE \'/tmp/probe\' -- "',
+      // Bare CR (\r) does NOT terminate MySQL -- or # comments (only \n or EOF does)
+      "SELECT 1 -- \r'\n INTO OUTFILE '/tmp/pwn' -- '",
+      "SELECT 1 -- comment\r'\n; DROP TABLE users -- '",
+      "SELECT 1 #\r'\n INTO OUTFILE '/tmp/pwn' -- '",
+      "SELECT 1 # comment\r'\n; DROP TABLE users -- '",
+      // ASCII DEL (0x7F) is my_iscntrl in MySQL, so --\x7f starts a line comment
+      "SELECT 1--\x7f'\n INTO OUTFILE '/tmp/pwn' -- '",
+      "SELECT 1--\x7f'\n; DROP TABLE users -- '",
+      // MariaDB conditional executable comments
+      '/*M!100301 DROP TABLE users */',
+      "SELECT 1 /*M! INTO OUTFILE '/tmp/pwn' */",
+      // MySQL ANSI_QUOTES (without NO_BACKSLASH_ESCAPES): '...' uses \ escapes while "..." is an identifier (literal \)
+      'SELECT \'a\\\'\' , "b\\" INTO OUTFILE \'/tmp/pwn\' -- \' -- "',
+      'SELECT \'a\\\'\' , "b\\" ; DROP TABLE users -- \' -- "',
+      'SELECT "a\\"b" FROM users',
     ])('rejects MySQL read-only bypass %j', (sql) => {
       expect(() => assertReadOnlySql('mysql', sql)).toThrow();
     });
@@ -652,6 +667,8 @@ describe('read-only SQL enforcement (Postgres, MySQL & MSSQL)', () => {
       'SELECT 1--2 AS three',
       'SELECT 1 -- trailing comment',
       'SELECT 1--',
+      '-- leading comment\r\nSELECT 1',
+      '# leading hash comment\r\nSELECT 1',
       'SHOW TABLES',
       'SHOW CREATE TABLE users',
       'EXPLAIN SELECT * FROM users',
@@ -662,10 +679,15 @@ describe('read-only SQL enforcement (Postgres, MySQL & MSSQL)', () => {
       "SELECT INSERT('Quadratic', 3, 4, 'What')",
       "WITH cte AS (SELECT REPLACE(name, 'a', 'b') AS clean FROM users) SELECT INSERT(clean, 1, 1, 'X') FROM cte",
       "SELECT 'don''t; DROP TABLE users' AS txt, \"COMMIT; DELETE\" AS q",
+      'SELECT "hello"',
+      'SELECT "col" FROM "users"',
+      'SELECT "C:\\\\Users\\\\Alice" AS path',
+      'SELECT \'a\\\\\', "col" FROM "users"',
       "SELECT 'C:\\\\Users\\\\Alice' AS path",
       'SELECT `drop`, `update`, `delete` FROM `users`',
       'SELECT 1 # trailing hash comment\n',
       '# leading hash comment\nSELECT 1',
+      '/* My normal comment */ SELECT 1',
     ])('allows legitimate MySQL read query %j', (sql) => {
       expect(() => assertReadOnlySql('mysql', sql)).not.toThrow();
     });

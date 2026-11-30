@@ -180,8 +180,8 @@ describe("scan login door", () => {
     const profile = await user.getProfile();
     if (!profile) throw new Error("Expected the provisioned profile");
     const privileged = { ...profile, is_superuser: true };
-    await expect(user.setProfile(privileged)).rejects.toThrow("Scan accounts cannot become superusers");
-    await runInDurableObject(user, (_, state) => {
+    await runInDurableObject(user, async (instance, state) => {
+      await expect(instance.setProfile(privileged)).rejects.toThrow("Scan accounts cannot become superusers");
       state.storage.sql.exec("UPDATE profile SET value = ? WHERE key = 'data'", JSON.stringify(privileged));
     });
     expect((await redeem(config, token)).status).toBe(403);

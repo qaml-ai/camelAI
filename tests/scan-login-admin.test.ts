@@ -81,7 +81,10 @@ describe('scan login admin MCP', () => {
       const stdout = vi.spyOn(console, 'log').mockImplementation(() => undefined);
       const stderr = vi.spyOn(console, 'error').mockImplementation(() => undefined);
       const transport: typeof fetch = async (input, init) => handleScanLoginAdmin(new Request(input, init), adminToken, ops);
-      const env = { SCAN_LOGIN_ADMIN_TOKEN: adminToken };
+      const env = {
+        NEXTJS_ENV: 'development',
+        SCAN_LOGIN_ADMIN_TOKEN: adminToken,
+      } satisfies NodeJS.ProcessEnv;
       expect(await runScanLogin([host, 'mint', output], env, transport)).toBe(0);
       expect(await readFile(output, 'utf8')).toBe(`${token}\n`);
       expect((await stat(output)).mode & 0o777).toBe(0o600);

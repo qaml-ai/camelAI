@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { acceptInvitation, createOrg } from "../../../src/lib/auth-do";
 import type { AuthEnv } from "../../../src/lib/auth-helpers";
@@ -48,12 +48,14 @@ describe("scan login account lifecycle", () => {
       { user_id: account.id, role: "member", workspace_access_default: "none" },
     ]);
     await expect(org.getWorkspaceAccess(account.workspaceId, account.id)).resolves.toBe("full");
-    await expect(org.updateMemberRole(account.id, "admin", "admin-api")).rejects.toThrow(
-      "Scan organizations only permit their designated member",
-    );
-    await expect(org.adminTransferOwnership("admin-api", account.id)).rejects.toThrow(
-      "Scan organizations only permit their designated member",
-    );
+    await runInDurableObject(org, async (instance) => {
+      await expect(instance.updateMemberRole(account.id, "admin", "admin-api")).rejects.toThrow(
+        "Scan organizations only permit their designated member",
+      );
+      await expect(instance.adminTransferOwnership("admin-api", account.id)).rejects.toThrow(
+        "Scan organizations only permit their designated member",
+      );
+    });
     await expect(createOrg(authEnv, "Outside scan scope", account.id)).rejects.toThrow(
       "Scan accounts cannot create organizations",
     );
@@ -61,13 +63,19 @@ describe("scan login account lifecycle", () => {
 
     const unrelated = await createOrg(authEnv, "Unrelated", crypto.randomUUID());
     const otherOrg = authEnv.ORG.get(authEnv.ORG.idFromName(unrelated.org.id));
-    await expect(otherOrg.addMember(account.id, "member", "admin-api")).rejects.toThrow(
-      "Scan organizations only permit their designated member",
-    );
-    await expect(
-      otherOrg.provisionScanLoginOrganization({ ...account, orgId: unrelated.org.id }),
-    ).rejects.toThrow("Scan organization provisioning conflict");
-    await otherOrg.updateBillingState({ billing_plan: "team", billing_seat_count: 2 });
+    await runInDurableObject(otherOrg, async (instance) => {
+      await expect(instance.addMember(account.id, "member", "admin-api")).rejects.toThrow(
+        "Scan organizations only permit their designated member",
+      );
+      await expect(
+        instance.provisionScanLoginOrganization({ ...account, orgId: unrelated.org.id }),
+      ).rejects.toThrow("Scan organization provisioning conflict");
+    });
+    await otherOrg.updateBillingState({
+      billing_status: "active",
+      billing_plan: "team",
+      billing_seat_count: 3,
+    });
     const invite = await otherOrg.createInvitation(email, "admin", unrelated.org.created_by);
     await expect(
       acceptInvitation(authEnv, unrelated.org.id, invite.id, account.id),

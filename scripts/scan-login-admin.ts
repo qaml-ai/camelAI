@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { open, unlink } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import { accessHeaders } from './lib/org-export.js';
 import { readBoundedResponseText } from '../workers/main/src/mcp-values.js';
 
@@ -102,6 +103,6 @@ export async function runScanLogin(
   }
 }
 
-if ('main' in import.meta && import.meta.main) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await runScanLogin(process.argv.slice(2), process.env);
 }

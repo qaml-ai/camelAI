@@ -94,6 +94,29 @@ const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
 const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
 
+// Snapshot primordials before dynamic user module import so isolate global or
+// prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.
+const _Number = Number;
+const _TypeError = TypeError;
+const _ObjectProto = Object.prototype;
+const _hasOwnProperty = Object.prototype.hasOwnProperty;
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _wmGet = WeakMap.prototype.get;
+const _wmSet = WeakMap.prototype.set;
+const _apply = Reflect.apply;
+const _MathMax = Math.max;
+const _strTrimStart = String.prototype.trimStart;
+const _strStartsWith = String.prototype.startsWith;
+const _strIndexOf = String.prototype.indexOf;
+const _strSlice = String.prototype.slice;
+const _strIncludes = String.prototype.includes;
+const _reReplace = RegExp.prototype[Symbol.replace];
+const _reTest = RegExp.prototype.test;
+const _trailingSemiRe = /;+\\s*$/;
+const _isDbReclaimRe = /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i;
+
 // No tenant object ids, method names, arguments, values, or error text leave here.
 function appDiagnostic(component, className) {
   if (!ROUTER_DIAGNOSTIC) return undefined;
@@ -318,13 +341,13 @@ function createMeteredSqlCursor(rawCursor, meter) {
   let lastWritten = 0;
 
   const syncDelta = () => {
-    const curRead = Number(rawCursor.rowsRead) || 0;
-    const curWritten = Number(rawCursor.rowsWritten) || 0;
-    const dRead = curRead - lastRead;
-    const dWritten = curWritten - lastWritten;
+    const curRead = _Number(rawCursor.rowsRead) || 0;
+    const curWritten = _Number(rawCursor.rowsWritten) || 0;
+    const dRead = _MathMax(0, curRead - lastRead);
+    const dWritten = _MathMax(0, curWritten - lastWritten);
     if (dRead > 0 || dWritten > 0) {
-      lastRead = curRead;
-      lastWritten = curWritten;
+      if (dRead > 0) lastRead = curRead;
+      if (dWritten > 0) lastWritten = curWritten;
       meter.record(dRead, dWritten);
     }
   };
@@ -393,40 +416,44 @@ function isDbReclaimSql(query) {
   if (typeof query !== "string") return false;
   let s = query;
   while (true) {
-    s = s.trimStart();
-    if (s.startsWith("--")) {
-      const nl = s.indexOf("\\n");
-      s = nl === -1 ? "" : s.slice(nl + 1);
+    s = _apply(_strTrimStart, s, []);
+    if (_apply(_strStartsWith, s, ["--"])) {
+      const nl = _apply(_strIndexOf, s, ["\\n"]);
+      s = nl === -1 ? "" : _apply(_strSlice, s, [nl + 1]);
       continue;
     }
-    if (s.startsWith("/*")) {
-      const end = s.indexOf("*/");
+    if (_apply(_strStartsWith, s, ["/*"])) {
+      const end = _apply(_strIndexOf, s, ["*/"]);
       if (end === -1) return false;
-      s = s.slice(end + 2);
+      s = _apply(_strSlice, s, [end + 2]);
       continue;
     }
     break;
   }
-  const trimmed = s.replace(/;+\\s*$/, "");
-  if (!trimmed || trimmed.includes(";")) return false;
-  return /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i.test(trimmed);
+  const trimmed = _apply(_reReplace, _trailingSemiRe, [s, ""]);
+  if (!trimmed || _apply(_strIncludes, trimmed, [";"])) return false;
+  return _apply(_reTest, _isDbReclaimRe, [trimmed]);
 }
 
 const meteredSqlInstances = new WeakMap();
 const nativeSqlExecByProto = new WeakMap();
 const nativeDbSizeGetterByProto = new WeakMap();
+const doSqlInstances = new WeakMap();
 
 function readNativeDbSize(sql) {
-  const entry = meteredSqlInstances.get(sql);
+  if (!sql || (typeof sql !== "object" && typeof sql !== "function")) return 0;
+  const entry = _apply(_wmGet, meteredSqlInstances, [sql]);
   if (entry && typeof entry.nativeDbSizeGetter === "function") {
-    return Number(entry.nativeDbSizeGetter.call(sql)) || 0;
+    return _Number(_apply(entry.nativeDbSizeGetter, sql, [])) || 0;
   }
-  return Number(sql.databaseSize) || 0;
+  return _Number(sql.databaseSize) || 0;
 }
 
 function installNativeStoragePatches(ctx, env, meter) {
   const storage = ctx.storage;
-  if (!storage) return;
+  if (!storage) return undefined;
+
+  let capturedSql;
 
   // 1. Patch SqlStorage.prototype.exec and ctx.storage.sql.exec via Object.defineProperty
   //    (never Proxy(ctx)!), locking both down (configurable: false, writable: false) so
@@ -434,66 +461,69 @@ function installNativeStoragePatches(ctx, env, meter) {
   //    to bypass row metering, AppQuotaDO, or maxDbSizeBytes.
   try {
     const sql = storage.sql;
+    if (sql && (typeof sql === "object" || typeof sql === "function")) {
+      capturedSql = sql;
+    }
     if (sql && typeof sql.exec === "function") {
-      let execOwner = Object.getPrototypeOf(sql);
+      let execOwner = _getPrototypeOf(sql);
       while (
         execOwner &&
-        execOwner !== Object.prototype &&
-        !Object.prototype.hasOwnProperty.call(execOwner, "exec")
+        execOwner !== _ObjectProto &&
+        !_apply(_hasOwnProperty, execOwner, ["exec"])
       ) {
-        execOwner = Object.getPrototypeOf(execOwner);
+        execOwner = _getPrototypeOf(execOwner);
       }
-      const hasProtoExec = Boolean(execOwner && execOwner !== Object.prototype);
+      const hasProtoExec = !!(execOwner && execOwner !== _ObjectProto);
 
       // Capture native databaseSize getter on prototype before user code runs so
       // own-property shadowing or Object.setPrototypeOf(sql, ...) cannot bypass
       // maxDbSizeBytes.
-      let sizeOwner = Object.getPrototypeOf(sql);
+      let sizeOwner = _getPrototypeOf(sql);
       while (
         sizeOwner &&
-        sizeOwner !== Object.prototype &&
-        !Object.prototype.hasOwnProperty.call(sizeOwner, "databaseSize")
+        sizeOwner !== _ObjectProto &&
+        !_apply(_hasOwnProperty, sizeOwner, ["databaseSize"])
       ) {
-        sizeOwner = Object.getPrototypeOf(sizeOwner);
+        sizeOwner = _getPrototypeOf(sizeOwner);
       }
       let nativeDbSizeGetter =
-        sizeOwner && sizeOwner !== Object.prototype
-          ? nativeDbSizeGetterByProto.get(sizeOwner)
+        sizeOwner && sizeOwner !== _ObjectProto
+          ? _apply(_wmGet, nativeDbSizeGetterByProto, [sizeOwner])
           : undefined;
-      if (sizeOwner && sizeOwner !== Object.prototype && !nativeDbSizeGetter) {
-        const sizeDesc = Object.getOwnPropertyDescriptor(sizeOwner, "databaseSize");
+      if (sizeOwner && sizeOwner !== _ObjectProto && !nativeDbSizeGetter) {
+        const sizeDesc = _getOwnPropertyDescriptor(sizeOwner, "databaseSize");
         if (sizeDesc && typeof sizeDesc.get === "function") {
           nativeDbSizeGetter = sizeDesc.get;
-          nativeDbSizeGetterByProto.set(sizeOwner, nativeDbSizeGetter);
+          _apply(_wmSet, nativeDbSizeGetterByProto, [sizeOwner, nativeDbSizeGetter]);
         }
       }
       if (!nativeDbSizeGetter) {
-        const ownSizeDesc = Object.getOwnPropertyDescriptor(sql, "databaseSize");
+        const ownSizeDesc = _getOwnPropertyDescriptor(sql, "databaseSize");
         if (ownSizeDesc && typeof ownSizeDesc.get === "function") {
           nativeDbSizeGetter = ownSizeDesc.get;
         }
       }
 
-      let nativeExec = hasProtoExec ? nativeSqlExecByProto.get(execOwner) : undefined;
+      let nativeExec = hasProtoExec ? _apply(_wmGet, nativeSqlExecByProto, [execOwner]) : undefined;
       if (!nativeExec) {
-        const protoDesc = hasProtoExec ? Object.getOwnPropertyDescriptor(execOwner, "exec") : undefined;
+        const protoDesc = hasProtoExec ? _getOwnPropertyDescriptor(execOwner, "exec") : undefined;
         nativeExec =
           protoDesc && typeof protoDesc.value === "function"
             ? protoDesc.value
             : sql.exec;
         if (hasProtoExec && protoDesc && typeof protoDesc.value === "function") {
-          nativeSqlExecByProto.set(execOwner, nativeExec);
+          _apply(_wmSet, nativeSqlExecByProto, [execOwner, nativeExec]);
           try {
-            Object.defineProperty(execOwner, "exec", {
+            _defineProperty(execOwner, "exec", {
               configurable: false,
               writable: false,
-              value: function meteredProtoExec(query, ...bindings) {
-                const entry = meteredSqlInstances.get(this);
+              value: function meteredProtoExec(query) {
+                const entry = _apply(_wmGet, meteredSqlInstances, [this]);
                 if (!entry) {
-                  throw new TypeError("Illegal invocation");
+                  throw new _TypeError("Illegal invocation");
                 }
                 entry.meter.checkDbSize(this, query);
-                const rawCursor = entry.nativeExec.call(this, query, ...bindings);
+                const rawCursor = _apply(entry.nativeExec, this, arguments);
                 return createMeteredSqlCursor(rawCursor, entry.meter);
               },
             });
@@ -503,14 +533,13 @@ function installNativeStoragePatches(ctx, env, meter) {
         }
       }
 
-      meteredSqlInstances.set(sql, { meter, nativeExec, nativeDbSizeGetter });
-      const origExec = nativeExec.bind(sql);
-      Object.defineProperty(sql, "exec", {
+      _apply(_wmSet, meteredSqlInstances, [sql, { meter, nativeExec, nativeDbSizeGetter }]);
+      _defineProperty(sql, "exec", {
         configurable: false,
         writable: false,
-        value: function meteredExec(query, ...bindings) {
+        value: function meteredExec(query) {
           meter.checkDbSize(sql, query);
-          const rawCursor = origExec(query, ...bindings);
+          const rawCursor = _apply(nativeExec, sql, arguments);
           return createMeteredSqlCursor(rawCursor, meter);
         },
       });
@@ -523,22 +552,22 @@ function installNativeStoragePatches(ctx, env, meter) {
   //    to work around workerd #6810 ("Facets currently cannot set alarms.").
   const alarmMediator = env.__CHIRIDION_ALARM_MEDIATOR;
   if (alarmMediator) {
-    Object.defineProperty(storage, "setAlarm", {
+    _defineProperty(storage, "setAlarm", {
       configurable: true,
       writable: true,
       value: function bridgedSetAlarm(scheduledTime, options) {
-        const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : Number(scheduledTime);
+        const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : _Number(scheduledTime);
         return alarmMediator.setAlarm(ts, options);
       },
     });
-    Object.defineProperty(storage, "getAlarm", {
+    _defineProperty(storage, "getAlarm", {
       configurable: true,
       writable: true,
       value: function bridgedGetAlarm(options) {
         return alarmMediator.getAlarm(options);
       },
     });
-    Object.defineProperty(storage, "deleteAlarm", {
+    _defineProperty(storage, "deleteAlarm", {
       configurable: true,
       writable: true,
       value: function bridgedDeleteAlarm(options) {
@@ -546,6 +575,8 @@ function installNativeStoragePatches(ctx, env, meter) {
       },
     });
   }
+
+  return capturedSql;
 }
 
 class ChiridionMeteredDurableObject extends DurableObject {
@@ -556,8 +587,8 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__tenantEnv = buildTenantEnv(env);
     this.__userInstancePromise = undefined;
     this.__limits = env.__CHIRIDION_QUOTA_LIMITS || null;
-    this.__dailyRowsRead = Number(env.__CHIRIDION_DAILY_ROWS_READ) || 0;
-    this.__dailyRowsWritten = Number(env.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
+    this.__dailyRowsRead = _Number(env.__CHIRIDION_DAILY_ROWS_READ) || 0;
+    this.__dailyRowsWritten = _Number(env.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
     this.__eventRowsRead = 0;
     this.__eventRowsWritten = 0;
     this.__totalDeltaRead = 0;
@@ -599,7 +630,10 @@ class ChiridionMeteredDurableObject extends DurableObject {
       },
     };
 
-    installNativeStoragePatches(ctx, env, this.__meter);
+    const capturedSql = installNativeStoragePatches(ctx, env, this.__meter);
+    if (capturedSql) {
+      _apply(_wmSet, doSqlInstances, [this, capturedSql]);
+    }
   }
 
   __trip(reason, limit, observed) {
@@ -629,7 +663,8 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__totalDeltaWritten = 0;
     let dbSizeBytes = 0;
     try {
-      dbSizeBytes = readNativeDbSize(this.__rawCtx.storage.sql);
+      const capturedSql = _apply(_wmGet, doSqlInstances, [this]);
+      dbSizeBytes = readNativeDbSize(capturedSql ?? this.__rawCtx?.storage?.sql);
     } catch {}
     const trips = this.__quotaTrips;
     const lastTripReason = this.__lastTripReason;

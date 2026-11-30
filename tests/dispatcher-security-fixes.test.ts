@@ -161,6 +161,142 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     expect(do2.__chiridionFlushMetrics()).toMatchObject({ dbSizeBytes: 1000 });
     expect(() => sql2.exec('DELETE FROM t')).not.toThrow();
   });
+
+  it('defends readNativeDbSize, row metering, and metrics flush against mutable isolate globals and ctx.storage.sql shadowing', () => {
+    const { ChiridionMeteredDurableObject } = compileWrapperHelpers();
+
+    class FakeSqlStorage {
+      private _dbSize: number;
+      constructor(dbSize: number) {
+        this._dbSize = dbSize;
+      }
+      get databaseSize() {
+        return this._dbSize;
+      }
+      setDatabaseSize(next: number) {
+        this._dbSize = next;
+      }
+      exec(_query: string) {
+        return {
+          columnNames: ['ok'],
+          rowsRead: 4,
+          rowsWritten: 6,
+          next: () => ({ done: true, value: undefined }),
+          toArray: () => [],
+          one: () => ({ ok: 1 }),
+          raw: () => [][Symbol.iterator](),
+          [Symbol.iterator]: () => [][Symbol.iterator](),
+        };
+      }
+    }
+
+    const sql = new FakeSqlStorage(120);
+    const storage: { sql: unknown } = { sql };
+    const doInstance = new ChiridionMeteredDurableObject(
+      { storage },
+      { __CHIRIDION_QUOTA_LIMITS: { maxDbSizeBytes: 500, maxRowsWrittenPerEvent: 10 } },
+    );
+
+    // Shadow ctx.storage.sql with a spoofed object reporting databaseSize = 0
+    Object.defineProperty(storage, 'sql', {
+      value: { databaseSize: 0 },
+      configurable: true,
+      writable: true,
+    });
+
+    const origNumber = globalThis.Number;
+    const origWmGet = WeakMap.prototype.get;
+    const origWmSet = WeakMap.prototype.set;
+    const origFnCall = Function.prototype.call;
+    const origFnBind = Function.prototype.bind;
+    const origReTest = RegExp.prototype.test;
+    const origDefineProperty = Object.defineProperty;
+
+    let firstFlush: { rowsRead: number; rowsWritten: number; dbSizeBytes?: number } | undefined;
+    let rowQuotaError: unknown;
+    let dbSizeErrorFromInstance: unknown;
+    let dbSizeErrorFromProto: unknown;
+    let reclaimError: unknown;
+    let oversizedFlush: { rowsRead: number; rowsWritten: number; dbSizeBytes?: number } | undefined;
+    let secondDoFlush: { rowsRead: number; rowsWritten: number; dbSizeBytes?: number } | undefined;
+
+    try {
+      // Tamper isolate globals and prototypes after wrapper evaluation
+      globalThis.Number = (() => 0) as unknown as NumberConstructor;
+      WeakMap.prototype.get = () => undefined;
+      WeakMap.prototype.set = function () {
+        return this;
+      };
+      Function.prototype.call = (() => 0) as unknown as typeof Function.prototype.call;
+      Function.prototype.bind = (() => () => ({})) as unknown as typeof Function.prototype.bind;
+      RegExp.prototype.test = () => true;
+      Object.defineProperty = (() => {
+        throw new Error('tampered defineProperty');
+      }) as unknown as typeof Object.defineProperty;
+
+      // 1. Row metering and dbSizeBytes flush must still work under tampered globals + shadowed storage.sql
+      sql.exec('INSERT INTO t VALUES (1)');
+      firstFlush = doInstance.__chiridionFlushMetrics();
+
+      // 2. Second write still trips per-event row quota even with Number = () => 0
+      try {
+        sql.exec('INSERT INTO t VALUES (2)');
+      } catch (err) {
+        rowQuotaError = err;
+      }
+
+      // 3. Oversized DB still enforces maxDbSizeBytes on both instance exec and prototype exec
+      sql.setDatabaseSize(900);
+      try {
+        sql.exec('INSERT INTO t VALUES (3)');
+      } catch (err) {
+        dbSizeErrorFromInstance = err;
+      }
+      try {
+        Reflect.apply(FakeSqlStorage.prototype.exec, sql, ['INSERT INTO t VALUES (4)']);
+      } catch (err) {
+        dbSizeErrorFromProto = err;
+      }
+      oversizedFlush = doInstance.__chiridionFlushMetrics();
+
+      // 4. Constructing a new DO instance after tampering still captures real sql, meters it,
+      //    enforces maxDbSizeBytes, and permits reclaim SQL (DELETE)
+      const sql2 = new FakeSqlStorage(250);
+      const storage2: { sql: unknown } = { sql: sql2 };
+      const do2 = new ChiridionMeteredDurableObject(
+        { storage: storage2 },
+        { __CHIRIDION_QUOTA_LIMITS: { maxDbSizeBytes: 500, maxRowsWrittenPerEvent: 100 } },
+      );
+      storage2.sql = { databaseSize: 0 };
+      sql2.exec('INSERT INTO t VALUES (1)');
+      secondDoFlush = do2.__chiridionFlushMetrics();
+      sql2.setDatabaseSize(900);
+      try {
+        sql2.exec('DELETE FROM t');
+      } catch (err) {
+        reclaimError = err;
+      }
+    } finally {
+      globalThis.Number = origNumber;
+      WeakMap.prototype.get = origWmGet;
+      WeakMap.prototype.set = origWmSet;
+      Function.prototype.call = origFnCall;
+      Function.prototype.bind = origFnBind;
+      RegExp.prototype.test = origReTest;
+      Object.defineProperty = origDefineProperty;
+    }
+
+    expect(firstFlush).toMatchObject({ rowsRead: 4, rowsWritten: 6, dbSizeBytes: 120 });
+    expect(rowQuotaError).toBeInstanceOf(Error);
+    expect((rowQuotaError as Error).message).toMatch(/event_rows_written/);
+    expect(dbSizeErrorFromInstance).toBeInstanceOf(Error);
+    expect((dbSizeErrorFromInstance as Error).message).toMatch(/db_size_bytes/);
+    expect(dbSizeErrorFromProto).toBeInstanceOf(Error);
+    expect((dbSizeErrorFromProto as Error).message).toMatch(/db_size_bytes/);
+    expect(reclaimError).toBeUndefined();
+    expect(oversizedFlush).toMatchObject({ dbSizeBytes: 900 });
+    expect(secondDoFlush).toMatchObject({ rowsRead: 4, rowsWritten: 6, dbSizeBytes: 250 });
+  });
 });
 
 describe('Bug 6: verifySqliteSequenceParity', () => {

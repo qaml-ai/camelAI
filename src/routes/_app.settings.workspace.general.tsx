@@ -20,15 +20,18 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  if (
+    !authContext.currentWorkspace ||
+    authContext.currentWorkspace.access_level !== 'full'
+  ) {
+    return Response.json({ error: 'Forbidden' }, { status: 403 });
+  }
+
   const formData = await request.formData();
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
-  const workspaceId = authContext.currentWorkspace?.id;
+  const workspaceId = authContext.currentWorkspace.id;
   const actorId = authContext.user!.id;
-
-  if (!workspaceId) {
-    return { error: 'No workspace selected' };
-  }
 
   if (formData.get('intent') === 'updateAvatar') {
     const avatarColor = normalizeAvatarColor(formData.get('avatarColor'));
@@ -112,7 +115,7 @@ export default function WorkspaceGeneralPage() {
       <WorkspaceGeneralForm
         workspace={workspace}
         workspaceEmailAddress={workspaceEmailAddress}
-        canEdit={true}
+        canEdit={workspace.access_level === 'full'}
       />
     </div>
   );

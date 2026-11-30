@@ -4,6 +4,7 @@ import { getUserOrgs } from "@/lib/auth-do";
 import { getAuthEnv } from "@/lib/auth-helpers";
 import { getEnv } from "@/lib/cloudflare.server";
 import { ENTERPRISE_OIDC_AUTH_SOURCE } from "../../../workers/main/src/signed-session";
+import { isProxyAuthSource } from "../../../workers/main/src/helpers/proxy-auth-providers";
 
 /**
  * The user's full org list with names + archived filtering — i.e. the per-org
@@ -17,10 +18,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const orgs = await getUserOrgs(authEnv, authContext.user.id, { d1Read: true });
+  const isOrgScopedSession =
+    authContext.session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE ||
+    isProxyAuthSource(authContext.session.auth_source);
   return {
-    orgs:
-      authContext.session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE
-        ? orgs.filter((org) => org.org_id === authContext.session.org_id)
-        : orgs,
+    orgs: isOrgScopedSession
+      ? orgs.filter((org) => org.org_id === authContext.session.org_id)
+      : orgs,
   };
 }

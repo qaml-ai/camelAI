@@ -42,6 +42,9 @@ const ERROR_DEFINITIONS = {
   WFP_IDENTITY_INVALID: ['The legacy export object identity is invalid.', false, 'routing'],
   WFP_DO_NOT_READY: ['The legacy object has not activated the export shim.', true, 'freeze'],
   WFP_DO_UNVERSIONED_RESPONSE: ['The legacy object returned an unversioned migration response.', true, 'freeze'],
+  WFP_DO_INITIALIZATION_FAILED: ['The legacy object could not initialize.', true, 'freeze'],
+  WFP_DO_HTTP_ERROR: ['The legacy object returned an HTTP failure without a diagnostic code.', true, 'freeze'],
+  WFP_SHIM_FETCH_FAILED: ['The legacy export request failed before a response was received.', true, 'transport'],
   WFP_FREEZE_IDENTITY_MISMATCH: ['The legacy freeze response belongs to a different object.', false, 'routing'],
   WFP_DO_MEMORY_LIMIT: ['The legacy object exceeded its memory limit.', true, 'freeze'],
   WFP_DO_RUNTIME_RESET: ['The legacy object runtime was interrupted.', true, 'freeze'],
@@ -76,6 +79,51 @@ export interface ImportErrorEnvelope {
   retryable: boolean;
   phase: ImportErrorPhase;
   retryAfterSeconds?: number;
+  errorName?: string;
+  sourceHttpStatus?: number;
+  shimVersion?: number;
+  responseKind?: string;
+  /** A sanitized copy of the source JSON, never its arbitrary text or fields. */
+  sourceBody?: SafeShimFailureBody;
+}
+
+interface SafeShimFailureBody {
+  ok: false;
+  errorCode: ImportErrorCode;
+  reason: string;
+  errorName: string;
+  phase: ImportErrorPhase;
+  retryable: boolean;
+  shimVersion?: number;
+  sourceHttpStatus?: number;
+}
+
+export function safeImportErrorName(value: unknown): string {
+  return typeof value === 'string' && ['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+    'URIError', 'EvalError', 'AggregateError', 'DOMException', 'AbortError', 'TimeoutError', 'DataCloneError',
+    'QuotaExceededError', 'UnknownError'].includes(value) ? value : 'UnknownError';
+}
+
+const RESPONSE_KINDS = ['coded_json', 'empty', 'non_json', 'unrecognized_json', 'too_large', 'timeout', 'read_error', 'transport_error'] as const;
+
+function safeVersion(value: unknown): number | undefined {
+  const version = typeof value === 'string' && /^\d{1,3}$/.test(value) ? Number(value) : value;
+  return typeof version === 'number' && Number.isInteger(version) && version > 0 && version <= 999 ? version : undefined;
+}
+
+function safeShimBody(value: unknown): SafeShimFailureBody | undefined {
+  const code = dataProperty(value, 'errorCode');
+  if (dataProperty(value, 'ok') !== false || !validCode(code) || !code.startsWith('WFP_')) return undefined;
+  const [reason, retryable, defaultPhase] = ERROR_DEFINITIONS[code];
+  const phase = dataProperty(value, 'phase');
+  const shimVersion = safeVersion(dataProperty(value, 'shimVersion'));
+  const sourceHttpStatus = statusCode(dataProperty(value, 'sourceHttpStatus'));
+  return { ok: false, errorCode: code, reason, retryable,
+    errorName: safeImportErrorName(dataProperty(value, 'errorName')),
+    phase: validPhase(phase) ? phase : defaultPhase,
+    ...(shimVersion === undefined ? {} : { shimVersion }),
+    ...(sourceHttpStatus === undefined ? {} : { sourceHttpStatus }),
+  };
 }
 
 /** Error names may be inherited in another realm; never evaluate accessors. */
@@ -216,6 +264,16 @@ export function normalizeImportError(
     envelope.retryAfterSeconds = typeof suppliedRetry === 'number' && Number.isFinite(suppliedRetry) && suppliedRetry > 0
       ? Math.max(1, Math.min(3600, Math.ceil(suppliedRetry))) : 2;
   }
+  const errorName = dataProperty(value, 'errorName');
+  if (errorName !== undefined) envelope.errorName = safeImportErrorName(errorName);
+  const sourceHttpStatus = statusCode(dataProperty(value, 'sourceHttpStatus'));
+  if (sourceHttpStatus !== undefined) envelope.sourceHttpStatus = sourceHttpStatus;
+  const shimVersion = safeVersion(dataProperty(value, 'shimVersion'));
+  if (shimVersion !== undefined) envelope.shimVersion = shimVersion;
+  const responseKind = dataProperty(value, 'responseKind');
+  if (RESPONSE_KINDS.some((kind) => kind === responseKind)) envelope.responseKind = responseKind as string;
+  const sourceBody = safeShimBody(dataProperty(value, 'sourceBody'));
+  if (sourceBody) envelope.sourceBody = sourceBody;
   return envelope;
 }
 
@@ -224,25 +282,86 @@ const WFP_RESPONSE_ERROR_CODES = [
   'WFP_AUTH_MISSING', 'WFP_AUTH_TIMESTAMP_INVALID', 'WFP_AUTH_TIMESTAMP_EXPIRED',
   'WFP_AUTH_SIGNATURE_MISMATCH', 'WFP_BINDING_NOT_FOUND', 'WFP_IDENTITY_INVALID',
   'WFP_DO_NOT_READY', 'WFP_DO_UNVERSIONED_RESPONSE', 'WFP_FREEZE_IDENTITY_MISMATCH', 'WFP_DO_MEMORY_LIMIT', 'WFP_DO_RUNTIME_RESET',
+  'WFP_DO_INITIALIZATION_FAILED', 'WFP_DO_HTTP_ERROR', 'WFP_SHIM_FETCH_FAILED',
   'WFP_FREEZE_STORAGE_FAILED', 'WFP_FREEZE_SCHEMA_FAILED', 'WFP_FREEZE_KV_FAILED',
   'WFP_FREEZE_ALARM_FAILED', 'WFP_FREEZE_PAYLOAD_INVALID', 'WFP_SHIM_INTERNAL', 'WFP_MAINTENANCE',
 ] as const;
 export type WfpResponseErrorCode = typeof WFP_RESPONSE_ERROR_CODES[number];
 
 /** Snapshot only our bounded, allowlisted scalars before crossing another RPC hop. */
-export function wfpShimError(code: WfpResponseErrorCode, phase?: string, httpStatus?: number): Error {
-  const failure = normalizeImportError({ errorCode: code, phase });
+export function wfpShimError(code: WfpResponseErrorCode, phase?: string, httpStatus?: number, details?: {
+  errorName?: unknown; shimVersion?: unknown; responseKind?: unknown; sourceBody?: unknown;
+}): Error {
+  const failure = normalizeImportError({ errorCode: code, phase, ...details });
   return Object.assign(new Error(failure.error), {
-    code, errorCode: code, phase: failure.phase, retryable: failure.retryable,
+    code, ...failure,
+    errorName: safeImportErrorName(details?.errorName),
     ...(httpStatus === undefined ? {} : { sourceHttpStatus: httpStatus }),
   });
 }
 
+export function isWfpShimVersion(value: string | null): boolean {
+  return value === '2' || value === '3';
+}
+
 /** Never read a tenant error page to extract metadata. Older shims have no headers. */
 export function wfpShimErrorFromHeaders(headers: Headers, httpStatus: number): Error | undefined {
-  if (headers.get('x-chiridion-shim-version') !== '2') return undefined;
+  if (!isWfpShimVersion(headers.get('x-chiridion-shim-version'))) return undefined;
   const code = headers.get('x-chiridion-shim-error-code');
   if (!WFP_RESPONSE_ERROR_CODES.some((candidate) => candidate === code)) return undefined;
   const phase = headers.get('x-chiridion-shim-phase');
-  return wfpShimError(code as WfpResponseErrorCode, validPhase(phase) ? phase : undefined, httpStatus);
+  return wfpShimError(code as WfpResponseErrorCode, validPhase(phase) ? phase : undefined, httpStatus, {
+    errorName: headers.get('x-chiridion-shim-error-name'), shimVersion: headers.get('x-chiridion-shim-version'),
+  });
+}
+
+/** Read at most 4 KiB / one second; a tenant's error stream cannot hold an import open. */
+export async function readWfpShimFailure(response: Response): Promise<Error> {
+  const headerError = wfpShimErrorFromHeaders(response.headers, response.status);
+  let responseKind: typeof RESPONSE_KINDS[number] = 'empty';
+  let sourceBody: SafeShimFailureBody | undefined;
+  const reader = response.body?.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (reader) {
+    try {
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      const read = async () => {
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          bytes += chunk.value.byteLength;
+          if (bytes > 4096) return 'too_large' as const;
+          chunks.push(chunk.value);
+        }
+        if (bytes === 0) return 'empty' as const;
+        const joined = new Uint8Array(bytes);
+        let offset = 0;
+        for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+        try {
+          sourceBody = safeShimBody(JSON.parse(new TextDecoder().decode(joined)));
+          return sourceBody ? 'coded_json' as const : 'unrecognized_json' as const;
+        } catch { return 'non_json' as const; }
+      };
+      responseKind = await Promise.race([read(), new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), 1000);
+      })]);
+    } catch { responseKind = 'read_error'; }
+    finally {
+      clearTimeout(timer);
+      // Never await cancellation of a remote/erroring producer.
+      void reader.cancel().catch(() => {});
+    }
+  }
+  if (sourceBody && WFP_RESPONSE_ERROR_CODES.some((code) => code === sourceBody!.errorCode)) {
+    return wfpShimError(sourceBody.errorCode as WfpResponseErrorCode, sourceBody.phase, response.status, {
+      errorName: sourceBody.errorName, shimVersion: sourceBody.shimVersion, responseKind, sourceBody,
+    });
+  }
+  if (headerError) return Object.assign(headerError, { responseKind });
+  const code = response.status === 404 || response.status === 405 ? 'WFP_DO_NOT_READY'
+    : response.status === 503 ? 'WFP_DO_HTTP_ERROR' : 'WFP_DO_UNVERSIONED_RESPONSE';
+  return wfpShimError(code, 'freeze', response.status, {
+    responseKind, shimVersion: response.headers.get('x-chiridion-shim-version'),
+  });
 }

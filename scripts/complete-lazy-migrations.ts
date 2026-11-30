@@ -488,7 +488,11 @@ export async function postImport(
       ? parsed.value as Record<string, unknown> : null;
     if (!resp.ok || json?.ok !== true) {
       // The shared classifier only emits allowlisted codes and fixed safe messages.
-      return importFailure(json, 'import', resp.status);
+      const failure = importFailure(json, 'import', resp.status);
+      ctx.log({ event: 'import_error_body', script: body.dispatchScriptName,
+        className: body.className, objectId: body.objectId, httpStatus: resp.status,
+        body: failure });
+      return failure;
     }
     if (json.status === 'in_progress') {
       resume = true;

@@ -1332,6 +1332,9 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
           console.error('tenant_import_failure', {
             component: 'dispatcher.import', phase: result.phase,
             errorCode: result.errorCode, retryable: result.retryable,
+            errorName: result.errorName, sourceHttpStatus: result.sourceHttpStatus,
+            shimVersion: result.shimVersion, responseKind: result.responseKind,
+            sourceBody: result.sourceBody,
             elapsedMs: Math.max(0, Date.now() - startedAt),
             ...(identity ? {
               appHash: diagnosticId(identity.dispatchScriptName),
@@ -1390,7 +1393,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
         });
         stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
         diagnostic?.phase('supervisor_call.start');
-        const result = await forwardRpcResult(ctx, stub.migrateFromWfpShim(
+        const outcome = await forwardRpcResult<Awaited<ReturnType<TenantObjectSupervisorDO['migrateFromWfpShimResult']>>>(ctx, stub.migrateFromWfpShimResult(
           { supervisorKey, dispatchScriptName: identity.dispatchScriptName, className: identity.className, objectId: identity.objectId },
           {
             force: body.force,
@@ -1402,6 +1405,8 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
             ...(diagnostic ? { diagnostic: diagnostic.context } : {}),
           },
         ));
+        if (!outcome.ok) return failure(outcome);
+        const result = outcome.value;
         diagnostic?.phase('supervisor_call.ok', { status: result.status });
         return Response.json({ ok: true, supervisorKey, ...result });
       } catch (error) {

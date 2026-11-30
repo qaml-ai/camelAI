@@ -217,6 +217,40 @@ describe('postImport', () => {
     expect(JSON.stringify(result)).not.toContain('secret-marker');
     expect(fetcher).toHaveBeenCalledOnce();
   });
+  it.each([
+    ['TypeError', 'TypeError'],
+    ['private-error-class', 'UnknownError'],
+  ])('logs the sanitized freeze body and preserves safe metadata for %s', async (upstreamName, expectedName) => {
+    const fetcher = vi.fn(async () => Response.json({
+      ok: false, error: 'private-upstream-error', errorCode: 'WFP_FREEZE_STORAGE_FAILED',
+      errorName: upstreamName, phase: 'storage', sourceHttpStatus: 503,
+      responseKind: 'coded_json', shimVersion: 3, privateField: 'private-top-level-field',
+      sourceBody: {
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', reason: 'private-upstream-reason',
+        errorName: upstreamName, phase: 'storage', retryable: false, shimVersion: 3,
+        privateField: 'private-nested-field', stack: 'private-stack',
+      },
+    }, { status: 503 }));
+    const ctx = context(fetcher as typeof fetch);
+    const result = await postImport(ctx, shard);
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', retryable: true,
+      errorName: expectedName, phase: 'storage', httpStatus: 503, sourceHttpStatus: 503,
+      responseKind: 'coded_json', shimVersion: 3,
+      sourceBody: {
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', retryable: true,
+        reason: 'The legacy freeze marker could not be saved.',
+        errorName: expectedName, phase: 'storage', shimVersion: 3,
+      },
+    });
+    expect(ctx.log).toHaveBeenCalledWith({
+      event: 'import_error_body', script: shard.dispatchScriptName,
+      className: shard.className, objectId: shard.objectId, httpStatus: 503, body: result,
+    });
+    expect(JSON.stringify(result)).not.toContain('private-');
+    expect(JSON.stringify(vi.mocked(ctx.log).mock.calls)).not.toContain('private-');
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
   it('classifies legacy conflict messages without retaining raw response data', async () => {
     const fetcher = vi.fn(async () => Response.json({
       ok: false, error: 'Cannot replace an active hex destination with existing named state',

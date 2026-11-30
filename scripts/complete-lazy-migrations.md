@@ -176,3 +176,29 @@ unsupported backend or absent SQL is accepted as KV-only; operational errors
 stop the import with a schema failure instead of hiding SQL state. A hard isolate
 kill may still prevent its own failure envelope; its caller's rejection and last
 phase marker are the remaining evidence.
+
+Version 3 adds a fixed allowlist of `errorName` values to every shim failure and
+rebuilds every failed source response, including an empty versioned 503. Bare
+source 503s become `WFP_DO_HTTP_ERROR`; caught constructor or
+`blockConcurrencyWhile` initialization failures become
+`WFP_DO_INITIALIZATION_FAILED`. An outer fetch rejection without a more specific
+runtime diagnosis becomes `WFP_SHIM_FETCH_FAILED`.
+
+The current code has no deliberate bare freeze-503 branch. A broad
+`IMPORT_SHIM_HTTP_ERROR` did not prove an empty source body: older supervisor
+code discarded error bodies and native RPC rejection could discard Error
+properties. The supervisor now reads at most 4 KiB for at most one second,
+preserves only allowlisted JSON fields, and returns import failures as plain
+data across RPC. The completer writes `import_error_body` with that sanitized
+body, `errorName`, `sourceHttpStatus`, `shimVersion`, and `responseKind`.
+Original arbitrary error text is never logged. `responseKind` distinguishes
+coded JSON, empty/non-JSON/unrecognized JSON, oversize, timeout, read failure,
+and transport failure.
+
+The legacy `IMPORT_SHIM_NOT_READY` bucket means a missing fetch handler, 404/405,
+non-shim payload, malformed JSON at freeze, or exhaustion of the old readiness
+loop. A successful script upload (`shim_ready`) proves installed source only,
+not that every resident DO has adopted that code. Current responses distinguish
+`WFP_DO_NOT_READY`, `WFP_DO_UNVERSIONED_RESPONSE`, and
+`WFP_FREEZE_PAYLOAD_INVALID`; a pending alarm or KV-only storage is not itself
+a not-ready condition.

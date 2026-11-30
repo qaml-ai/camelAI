@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeImportError, wfpShimErrorFromHeaders, type ImportErrorCode } from '../workers/dispatcher/src/dynamic/import-errors';
+import { normalizeImportError, readWfpShimFailure, wfpShimErrorFromHeaders, type ImportErrorCode } from '../workers/dispatcher/src/dynamic/import-errors';
 
 describe('import failure envelopes', () => {
   it.each<[string, ImportErrorCode, boolean]>([
@@ -247,4 +247,144 @@ describe('import failure envelopes', () => {
     expect(JSON.stringify(error)).not.toContain('private-tenant');
   });
 
+});
+
+describe('bounded WfP failure response diagnostics', () => {
+  it('reads a coded JSON failure without relying on response headers', async () => {
+    const error = await readWfpShimFailure(Response.json({
+      ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', errorName: 'TypeError',
+      phase: 'storage', retryable: false, shimVersion: 3,
+      reason: 'private-source-reason', stack: 'private-stack', tenantValue: 'private-value',
+    }, { status: 503 }));
+    const failure = normalizeImportError(error, { httpStatus: 500 });
+    expect(failure).toMatchObject({
+      errorCode: 'WFP_FREEZE_STORAGE_FAILED', errorName: 'TypeError', phase: 'storage',
+      sourceHttpStatus: 503, shimVersion: 3, responseKind: 'coded_json', retryable: true,
+      sourceBody: {
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', errorName: 'TypeError',
+        reason: 'The legacy freeze marker could not be saved.', phase: 'storage',
+        retryable: true, shimVersion: 3,
+      },
+    });
+    expect(JSON.stringify(failure)).not.toContain('private-');
+    expect(normalizeImportError(failure)).toEqual(failure);
+    expect(structuredClone(failure)).toEqual(failure);
+  });
+
+  it('retains version-3 header metadata with an empty body', async () => {
+    const error = await readWfpShimFailure(new Response(null, { status: 503, headers: {
+      'x-chiridion-shim-version': '3',
+      'x-chiridion-shim-error-code': 'WFP_DO_INITIALIZATION_FAILED',
+      'x-chiridion-shim-phase': 'transport',
+      'x-chiridion-shim-error-name': 'RangeError',
+    } }));
+    expect(normalizeImportError(error)).toMatchObject({
+      errorCode: 'WFP_DO_INITIALIZATION_FAILED', errorName: 'RangeError',
+      sourceHttpStatus: 503, shimVersion: 3, responseKind: 'empty',
+    });
+  });
+
+  it('classifies a bare 503 without retaining the source text', async () => {
+    const error = await readWfpShimFailure(new Response('private-tenant-maintenance', { status: 503 }));
+    const failure = normalizeImportError(error);
+    expect(failure).toMatchObject({
+      errorCode: 'WFP_DO_HTTP_ERROR', errorName: 'UnknownError',
+      sourceHttpStatus: 503, responseKind: 'non_json', retryable: true,
+    });
+    expect(failure.sourceBody).toBeUndefined();
+    expect(JSON.stringify(failure)).not.toContain('private-');
+  });
+
+  it.each([404, 405])('distinguishes an unready legacy handler returning HTTP %i', async (status) => {
+    const failure = normalizeImportError(await readWfpShimFailure(new Response('old-handler-private-body', { status })));
+    expect(failure).toMatchObject({ errorCode: 'WFP_DO_NOT_READY', sourceHttpStatus: status, responseKind: 'non_json' });
+    expect(JSON.stringify(failure)).not.toContain('private-body');
+  });
+
+  it('replaces custom error names and removes unrecognized JSON fields', async () => {
+    const failure = normalizeImportError(await readWfpShimFailure(Response.json({
+      ok: false, errorCode: 'WFP_SHIM_INTERNAL', errorName: 'PrivateTenantErrorName',
+      reason: 'private-tenant-text', phase: 'private-phase', shimVersion: 3,
+      credential: 'private-credential', cause: { nested: 'private-cause' },
+    }, { status: 500 })));
+    expect(failure).toMatchObject({
+      errorCode: 'WFP_SHIM_INTERNAL', errorName: 'UnknownError', responseKind: 'coded_json',
+      sourceBody: { errorName: 'UnknownError', phase: 'freeze', reason: 'The legacy export shim encountered an internal failure.' },
+    });
+    expect(JSON.stringify(failure)).not.toMatch(/private-|PrivateTenant/);
+    expect(normalizeImportError(failure)).toEqual(failure);
+  });
+
+  it('keeps trusted header diagnostics when a JSON body has an unknown code', async () => {
+    const error = await readWfpShimFailure(Response.json({
+      ok: false, errorCode: 'private-code', reason: 'private-body',
+    }, { status: 503, headers: {
+      'x-chiridion-shim-version': '3',
+      'x-chiridion-shim-error-code': 'WFP_DO_MEMORY_LIMIT',
+      'x-chiridion-shim-error-name': 'Error',
+    } }));
+    const failure = normalizeImportError(error);
+    expect(failure).toMatchObject({ errorCode: 'WFP_DO_MEMORY_LIMIT', responseKind: 'unrecognized_json', shimVersion: 3 });
+    expect(failure.sourceBody).toBeUndefined();
+    expect(JSON.stringify(failure)).not.toContain('private-');
+  });
+
+  it('cancels oversized failure bodies without waiting for the producer cancellation', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(4097)); },
+      cancel,
+    });
+    const failure = normalizeImportError(await readWfpShimFailure(new Response(body, { status: 503 })));
+    expect(failure).toMatchObject({ errorCode: 'WFP_DO_HTTP_ERROR', responseKind: 'too_large' });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('stops reading an endless error stream at the byte limit', async () => {
+    let pulls = 0;
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) { pulls += 1; controller.enqueue(new Uint8Array(1024)); },
+      cancel,
+    });
+    const failure = normalizeImportError(await readWfpShimFailure(new Response(body, { status: 503 })));
+    expect(failure.responseKind).toBe('too_large');
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(pulls).toBeLessThan(10);
+  });
+
+  it('times out a stalled error stream and never waits for its cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      const body = new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}), cancel });
+      const result = readWfpShimFailure(new Response(body, { status: 503 }));
+      await vi.advanceTimersByTimeAsync(1001);
+      expect(normalizeImportError(await result)).toMatchObject({ errorCode: 'WFP_DO_HTTP_ERROR', responseKind: 'timeout' });
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('classifies read errors without exposing the stream error', async () => {
+    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('private-reader-error')); } });
+    const failure = normalizeImportError(await readWfpShimFailure(new Response(body, { status: 503 })));
+    expect(failure).toMatchObject({ errorCode: 'WFP_DO_HTTP_ERROR', responseKind: 'read_error' });
+    expect(JSON.stringify(failure)).not.toContain('private-reader-error');
+  });
+
+  it('does not invoke getters on source diagnostics when normalizing repeatedly', () => {
+    const getter = vi.fn(() => { throw new Error('private-getter'); });
+    const sourceBody = { ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED' };
+    for (const key of ['reason', 'phase', 'errorName', 'shimVersion', 'stack', 'cause']) {
+      Object.defineProperty(sourceBody, key, { get: getter });
+    }
+    const input = { errorCode: 'WFP_FREEZE_STORAGE_FAILED', sourceBody };
+    for (const key of ['errorName', 'sourceHttpStatus', 'shimVersion', 'responseKind']) {
+      Object.defineProperty(input, key, { get: getter });
+    }
+    const failure = normalizeImportError(input);
+    expect(normalizeImportError(failure)).toEqual(failure);
+    expect(getter).not.toHaveBeenCalled();
+    expect(JSON.stringify(failure)).not.toContain('private-getter');
+  });
 });

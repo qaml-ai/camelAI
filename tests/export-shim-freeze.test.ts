@@ -1,7 +1,7 @@
 import { createHmac, webcrypto } from 'node:crypto';
 import { TextEncoder } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
-import { buildWfpExportShimSource } from '../workers/dispatcher/src/dynamic/export-shim';
+import { buildWfpExportShimSource, WFP_EXPORT_SHIM_VERSION } from '../workers/dispatcher/src/dynamic/export-shim';
 
 const secret = 'synthetic-freeze-secret';
 const hex = 'a'.repeat(64);
@@ -20,6 +20,7 @@ function fixture(options: {
   fail?: 'put' | 'list' | 'alarm';
   stub?: SourceStub;
   rejectId?: boolean;
+  getError?: unknown;
 } = {}) {
   const entries = new Map(options.entries ?? []);
   const storage = {
@@ -66,7 +67,10 @@ function fixture(options: {
       if (options.rejectId) throw new Error(privateMarker);
       return id;
     }),
-    get: vi.fn(() => options.stub ?? shim),
+    get: vi.fn(() => {
+      if (options.getError) throw options.getError;
+      return options.stub ?? shim;
+    }),
   };
   return { worker, shim, storage, entries, ns };
 }
@@ -85,17 +89,20 @@ function request(options: { auth?: 'missing' | 'expired' | 'invalid' | 'timestam
   });
 }
 
-async function expectFailure(response: Response, code: string, phase?: string) {
+async function expectFailure(response: Response, code: string, phase?: string, errorName?: string) {
   expect(response.ok).toBe(false);
   const text = await response.text();
   expect(text.length).toBeLessThan(1024);
   expect(text).not.toContain(privateMarker);
   expect(text).not.toContain(secret);
   const body = JSON.parse(text) as Record<string, unknown>;
-  expect(body).toMatchObject({ ok: false, errorCode: code, shimVersion: 2, retryable: expect.any(Boolean) });
+  expect(body).toMatchObject({ ok: false, errorCode: code, shimVersion: WFP_EXPORT_SHIM_VERSION, retryable: expect.any(Boolean) });
   expect(typeof body.reason).toBe('string');
   expect(String(body.reason).length).toBeLessThanOrEqual(256);
   expect(response.headers.get('x-chiridion-shim-error-code')).toBe(code);
+  expect(response.headers.get('x-chiridion-shim-error-name')).toBe(body.errorName);
+  expect(body.errorName).toMatch(/^[A-Za-z]{1,32}$/);
+  if (errorName) expect(body.errorName).toBe(errorName);
   expect(typeof body.phase).toBe('string');
   expect(response.headers.get('x-chiridion-shim-phase')).toBe(body.phase);
   if (phase) expect(body.phase).toBe(phase);
@@ -201,6 +208,8 @@ describe('generated WfP shim freeze failures', () => {
     ['Handler does not export a fetch method', 'WFP_DO_NOT_READY'],
     ['Worker exceeded memory limit', 'WFP_DO_MEMORY_LIMIT'],
     ['Durable Object reset', 'WFP_DO_RUNTIME_RESET'],
+    ['Durable Object constructor threw an exception', 'WFP_DO_INITIALIZATION_FAILED'],
+    ['blockConcurrencyWhile failed', 'WFP_DO_INITIALIZATION_FAILED'],
   ])('classifies source transport failure %s', async (message, code) => {
     const { worker, ns } = fixture({ stub: { async fetch() { throw new Error(`${message}: ${privateMarker}`); } } });
     await expectFailure(await worker.fetch(request(), { STORE: ns }), code, 'transport');
@@ -208,6 +217,45 @@ describe('generated WfP shim freeze failures', () => {
 
   it('distinguishes an old unversioned source response without returning its body', async () => {
     const { worker, ns } = fixture({ stub: { async fetch() { return new Response(privateMarker, { status: 503 }); } } });
-    await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_DO_UNVERSIONED_RESPONSE', 'transport');
+    const body = await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_DO_HTTP_ERROR', 'transport', 'UnknownError');
+    expect(body.sourceHttpStatus).toBe(503);
+  });
+
+  it('returns a structured initialization failure when constructing the source stub throws', async () => {
+    const { worker, ns } = fixture({ getError: new TypeError(`DO constructor failed: ${privateMarker}`) });
+    await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_DO_INITIALIZATION_FAILED', 'transport', 'TypeError');
+  });
+
+  it('keeps a built-in storage error name without returning its private message', async () => {
+    const { shim, storage } = fixture();
+    storage.put.mockRejectedValueOnce(new RangeError(privateMarker));
+    await expectFailure(await shim.fetch(request()), 'WFP_FREEZE_STORAGE_FAILED', 'storage', 'RangeError');
+  });
+
+  it.each(['custom', 'accessor'] as const)('does not expose a tenant %s error name', async (kind) => {
+    const failure = new Error(privateMarker);
+    if (kind === 'custom') Object.defineProperty(failure, 'name', { value: privateMarker });
+    else Object.defineProperty(failure, 'name', { get() { throw new Error('must not invoke name getter'); } });
+    const { worker, ns } = fixture({ stub: { async fetch() { throw failure; } } });
+    await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_SHIM_INTERNAL', 'transport', 'UnknownError');
+  });
+
+  it('rebuilds an empty 503 that has current shim headers but no failure body', async () => {
+    const { worker, ns } = fixture({ stub: { async fetch() {
+      return new Response(null, { status: 503, headers: {
+        'x-chiridion-shim-version': String(WFP_EXPORT_SHIM_VERSION),
+        'x-chiridion-shim-error-code': 'WFP_FREEZE_STORAGE_FAILED',
+        'x-chiridion-shim-error-name': 'TypeError',
+        'x-chiridion-shim-phase': 'storage',
+      } });
+    } } });
+    const body = await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_FREEZE_STORAGE_FAILED', 'storage', 'TypeError');
+    expect(body.sourceHttpStatus).toBe(503);
+  });
+
+  it('wraps an unversioned 404 handler response as not ready', async () => {
+    const { worker, ns } = fixture({ stub: { async fetch() { return new Response(privateMarker, { status: 404 }); } } });
+    const body = await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_DO_NOT_READY', 'transport');
+    expect(body.sourceHttpStatus).toBe(404);
   });
 });

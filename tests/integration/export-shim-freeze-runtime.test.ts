@@ -2,7 +2,7 @@
 import { createHmac } from 'node:crypto';
 import { Log, LogLevel, Miniflare } from 'miniflare';
 import { describe, expect, it } from 'vitest';
-import { buildWfpExportShimSource } from '../../workers/dispatcher/src/dynamic/export-shim';
+import { buildWfpExportShimSource, WFP_EXPORT_SHIM_VERSION } from '../../workers/dispatcher/src/dynamic/export-shim';
 
 const secret = 'synthetic-shim-runtime-secret';
 const freezePath = '/__migrate/freeze';
@@ -38,7 +38,7 @@ describe('generated WfP shim on real Durable Object storage', () => {
         const response = await mf.dispatchFetch(url, init);
         const body = await response.text();
         expect(response.status, body).toBe(200);
-        expect(response.headers.get('x-chiridion-shim-version')).toBe('2');
+        expect(response.headers.get('x-chiridion-shim-version')).toBe(String(WFP_EXPORT_SHIM_VERSION));
         const payload = JSON.parse(body) as Record<string, unknown>;
         expect(payload).toMatchObject({
           ok: true, alarmMs: null, kvCount: 0, schema: [], tables: [], sqliteSequence: [],

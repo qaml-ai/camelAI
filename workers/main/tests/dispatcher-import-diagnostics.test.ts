@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint from '../../dispatcher/src/index';
+import { normalizeImportError } from '../../dispatcher/src/dynamic/import-errors';
 import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
@@ -17,11 +18,11 @@ function fixture(error?: unknown, missingBinding = false) {
   const stubDispose = vi.fn();
   const migrate = vi.fn((_identity: unknown, _options?: unknown) => {
     const call = error === undefined
-      ? Promise.resolve({ status: 'already_migrated' as const, hexId: 'a'.repeat(64) })
-      : Promise.reject(error);
+      ? Promise.resolve({ ok: true, value: { status: 'already_migrated' as const, hexId: 'a'.repeat(64) } })
+      : Promise.resolve(normalizeImportError(error, { httpStatus: 500 }));
     return Object.assign(call, { [Symbol.dispose]: callDispose });
   });
-  const get = vi.fn(() => ({ migrateFromWfpShim: migrate, [Symbol.dispose]: stubDispose }));
+  const get = vi.fn(() => ({ migrateFromWfpShimResult: migrate, [Symbol.dispose]: stubDispose }));
   const dispatcher = new DispatcherEntrypoint(
     { waitUntil: vi.fn() } as unknown as ExecutionContext,
     {
@@ -61,6 +62,34 @@ function expectSafeLogs(logs: ReturnType<typeof captureLogs>, forbidden: string[
 afterEach(() => vi.restoreAllMocks());
 
 describe('dispatcher import diagnostic logging', () => {
+  it('preserves source failure metadata returned as data across the operator RPC boundary', async () => {
+    const logs = captureLogs();
+    const sourceError = Object.assign(new TypeError('private-source-marker'), {
+      errorCode: 'WFP_FREEZE_STORAGE_FAILED',
+      phase: 'storage',
+      errorName: 'TypeError',
+      sourceHttpStatus: 503,
+    });
+    const { dispatcher, callDispose, stubDispose } = fixture(sourceError);
+
+    const response = await dispatcher.fetch(await request('unrelated--fixture'));
+    const body = await response.json();
+
+    expect(response.status).toBe(503);
+    expect(body).toMatchObject({
+      ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', retryable: true,
+      phase: 'storage', errorName: 'TypeError', sourceHttpStatus: 503,
+    });
+    expect(JSON.stringify(body)).not.toContain('private-source-marker');
+    expect(logs.errors).toHaveBeenCalledWith('tenant_import_failure', expect.objectContaining({
+      errorCode: 'WFP_FREEZE_STORAGE_FAILED', phase: 'storage',
+      errorName: 'TypeError', sourceHttpStatus: 503,
+    }));
+    expectSafeLogs(logs, ['private-source-marker']);
+    expect(callDispose).toHaveBeenCalledOnce();
+    expect(stubDispose).toHaveBeenCalledOnce();
+  });
+
   it('returns a coded retryable shim error, redacts its body, and disposes call and stub', async () => {
     const supervisorKey = `${appId}:${className}:${objectId}`;
     const error = new Error(`WfP export shim /__migrate/freeze failed (HTTP 503, script=${appId}): tenant-source-marker ${supervisorKey}`);
@@ -72,7 +101,7 @@ describe('dispatcher import diagnostic logging', () => {
 
     expect(response.status).toBe(503);
     expect(response.headers.get('Retry-After')).toBe('2');
-    expect(await response.json()).toEqual({
+    expect(await response.json()).toMatchObject({
       ok: false, error: 'The legacy export service returned an error.',
       errorCode: 'IMPORT_SHIM_HTTP_ERROR', retryable: true, phase: 'freeze', retryAfterSeconds: 2,
     });
@@ -103,7 +132,7 @@ describe('dispatcher import diagnostic logging', () => {
 
     expect(response.status).toBe(503);
     expect(response.headers.get('Retry-After')).toBe('2');
-    expect(await response.json()).toEqual({
+    expect(await response.json()).toMatchObject({
       ok: false, error: 'The import failed for an unclassified reason.',
       errorCode: 'IMPORT_UNKNOWN', retryable: true, phase: 'unknown', retryAfterSeconds: 2,
     });
@@ -126,7 +155,7 @@ describe('dispatcher import diagnostic logging', () => {
 
     expect(response.status).toBe(500);
     expect(response.headers.has('Retry-After')).toBe(false);
-    expect(await response.json()).toEqual({
+    expect(await response.json()).toMatchObject({
       ok: false, error: 'Import verification failed.', errorCode: 'IMPORT_INTEGRITY_ERROR',
       retryable: false, phase: 'verify',
     });
@@ -177,7 +206,7 @@ describe('dispatcher import diagnostic logging', () => {
     const response = await dispatcher.fetch(await request());
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
+    expect(await response.json()).toMatchObject({
       ok: true, supervisorKey: `${appId}:${className}:${objectId}`,
       status: 'already_migrated', hexId: 'a'.repeat(64),
     });
@@ -211,7 +240,7 @@ describe('dispatcher import diagnostic logging', () => {
     const response = await dispatcher.fetch(await request());
 
     expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({
+    expect(await response.json()).toMatchObject({
       ok: false, error: 'The import service configuration is incomplete.',
       errorCode: 'IMPORT_CONFIGURATION_ERROR', retryable: false, phase: 'import',
     });
@@ -228,7 +257,7 @@ describe('dispatcher import diagnostic logging', () => {
     const response = await dispatcher.fetch(await request());
 
     expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({
+    expect(await response.json()).toMatchObject({
       ok: false, error: 'The import failed for an unclassified reason.',
       errorCode: 'IMPORT_UNKNOWN', retryable: true, phase: 'unknown', retryAfterSeconds: 2,
     });

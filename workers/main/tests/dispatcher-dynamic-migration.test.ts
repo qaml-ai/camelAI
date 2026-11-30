@@ -863,7 +863,7 @@ describe('Dynamic Workers DO migration gate', () => {
   it.each([
     { status: 404, code: 'WFP_DO_NOT_READY' },
     { status: 405, code: 'WFP_DO_NOT_READY' },
-    { status: 503, code: 'WFP_DO_UNVERSIONED_RESPONSE' },
+    { status: 503, code: 'WFP_DO_HTTP_ERROR' },
   ])('distinguishes old object HTTP $status at freeze', async ({ status, code }) => {
     const { supervisor, sourceFetch } = completedImportFixture();
     sourceFetch.mockResolvedValue(new Response('private-tenant-data', { status }));
@@ -876,7 +876,9 @@ describe('Dynamic Workers DO migration gate', () => {
       'x-chiridion-shim-version': '2', 'x-chiridion-shim-error-code': 'private-tenant-code',
       'x-chiridion-shim-phase': 'private-tenant-phase',
     } }));
-    await expect(fetchFreeze(supervisor)).rejects.toThrow('WfP export shim /__migrate/freeze failed (HTTP 503)');
+    await expect(fetchFreeze(supervisor)).rejects.toMatchObject({
+      code: 'WFP_DO_HTTP_ERROR', sourceHttpStatus: 503, responseKind: 'non_json', shimVersion: 2,
+    });
   });
 
   it('rejects a freeze response belonging to a different source hex before import', async () => {
@@ -2385,7 +2387,7 @@ describe('hex-keyed lazy migration adoption', () => {
     expect(f.get(hexId).ctx.storage.kv.get(HEX_ROUTE_KEY)).toMatchObject({ objectId: nameId, claimedName: nameId, served: true });
     const copied = f.importedRows();
     await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true, resume: true }))
-      .rejects.toThrow('already admitted Dynamic tenant work');
+      .rejects.toMatchObject({ errorCode: 'IMPORT_DESTINATION_ACTIVE' });
     expect(f.importedRows()).toBe(copied);
     expect(f.readValue(nameId)).toBe(99);
     await f.supervisor(hexId).alarm();
@@ -2525,7 +2527,7 @@ describe('hex-keyed lazy migration adoption', () => {
     await expect(f.supervisor(nameId).getMigrationStatus())
       .rejects.toThrow('Legacy routing cycle detected');
     await expect(f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true }))
-      .rejects.toThrow('Legacy routing cycle detected');
+      .rejects.toMatchObject({ errorCode: 'LEGACY_ROUTING_CYCLE' });
     expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
     expect(f.get(hexId).facet.fetch).not.toHaveBeenCalled();
     expect(f.get(nameId).facet.__chiridionCallMethod).not.toHaveBeenCalled();

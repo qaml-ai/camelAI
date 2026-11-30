@@ -38,7 +38,7 @@ import {
   type DynamicRuntimeExports,
 } from './bundle-store';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from './importer-facet';
-import { normalizeImportError, wfpShimError, wfpShimErrorFromHeaders } from './import-errors';
+import { isWfpShimVersion, normalizeImportError, readWfpShimFailure, wfpShimError, wfpShimErrorFromHeaders, type ImportErrorEnvelope } from './import-errors';
 import {
   MIGRATION_RETRY_AFTER_SECONDS,
   MIGRATION_SIG_HEADER,
@@ -1804,6 +1804,18 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return secret;
   }
 
+  /** Return diagnostic scalars as data before native DO RPC can strip Error fields. */
+  async migrateFromWfpShimResult(
+    identity: SupervisorIdentity,
+    options?: Parameters<TenantObjectSupervisorDO['migrateFromWfpShim']>[1],
+  ): Promise<{ ok: true; value: MigrationRunResult } | ImportErrorEnvelope> {
+    try {
+      return { ok: true, value: await this.migrateFromWfpShim(identity, options) };
+    } catch (error) {
+      return normalizeImportError(error);
+    }
+  }
+
   private async fetchWfpShim<T>(
     dispatchScriptName: string,
     className: string,
@@ -1848,32 +1860,38 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           const value = Object.getOwnPropertyDescriptor(error, 'message')?.value;
           if (typeof value === 'string') message = value.slice(0, 2048);
         } catch { /* Never invoke a getter on a remote failure. */ }
-        if (/handler does not export a fetch|does not implement.*fetch/i.test(message)) {
-          throw wfpShimError('WFP_DO_NOT_READY');
-        }
-        if (/memory limit|out of memory|exceeded.*memory/i.test(message)) {
-          throw wfpShimError('WFP_DO_MEMORY_LIMIT');
-        }
-        if (/isolate.*(?:reset|evict)|(?:durable object|runtime).*reset|code had hung/i.test(message)) {
-          throw wfpShimError('WFP_DO_RUNTIME_RESET');
-        }
+        const code = /handler does not export a fetch|does not implement.*fetch/i.test(message)
+          ? 'WFP_DO_NOT_READY'
+          : /memory limit|out of memory|exceeded.*memory/i.test(message)
+            ? 'WFP_DO_MEMORY_LIMIT'
+            : /constructor|blockConcurrencyWhile|initiali[sz](?:ation|e).*fail/i.test(message)
+              ? 'WFP_DO_INITIALIZATION_FAILED'
+              : /isolate.*(?:reset|evict)|(?:durable object|runtime).*reset|code had hung/i.test(message)
+                ? 'WFP_DO_RUNTIME_RESET'
+                : 'WFP_SHIM_FETCH_FAILED';
+        const failure = wfpShimError(code, 'freeze', undefined, {
+          errorName: rpcErrorMetadata(error).errorName, responseKind: 'transport_error',
+        });
+        diag?.error('shim.failure', failure);
+        throw failure;
       }
       throw error;
     }
     diag?.phase('shim.fetch.after', { operation: path, status: resp.status });
     if (!resp.ok) {
+      if (path === '/__migrate/freeze') {
+        // Keep only bounded, allowlisted diagnostics from the body. The reader
+        // cancels oversized/stalled responses without waiting on tenant code.
+        const failure = await readWfpShimFailure(resp);
+        diag?.error('shim.failure', failure);
+        throw failure;
+      }
       // Error bodies may be a tenant response (and arbitrarily large). The
       // status and endpoint are sufficient for retry classification; release
       // the body without materializing it or waiting for a remote producer.
       void resp.body?.cancel().catch(() => {});
       const reported = wfpShimErrorFromHeaders(resp.headers, resp.status);
       if (reported) throw reported;
-      if (path === '/__migrate/freeze' && (resp.status === 404 || resp.status === 405)) {
-        throw wfpShimError('WFP_DO_NOT_READY');
-      }
-      if (path === '/__migrate/freeze' && resp.status === 503 && !resp.headers.has('x-chiridion-shim-version')) {
-        throw wfpShimError('WFP_DO_UNVERSIONED_RESPONSE', 'freeze', resp.status);
-      }
       throw new Error(`WfP export shim ${path} failed (HTTP ${resp.status})`);
     }
     diag?.phase('shim.json.before', { operation: path });
@@ -1882,16 +1900,25 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       result = (await resp.json()) as T;
     } catch (error) {
       if (path === '/__migrate/freeze') {
-        throw wfpShimError(resp.headers.get('x-chiridion-shim-version') === '2'
-          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE');
+        const failure = wfpShimError(isWfpShimVersion(resp.headers.get('x-chiridion-shim-version'))
+          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE', 'freeze', resp.status, {
+          errorName: rpcErrorMetadata(error).errorName,
+          shimVersion: resp.headers.get('x-chiridion-shim-version'),
+        });
+        diag?.error('shim.failure', failure);
+        throw failure;
       }
       throw error;
     }
     if (path === '/__migrate/freeze') {
       const freeze = result as FreezeResponsePayload | null;
       if (!freeze || !Array.isArray(freeze.tables) || !Array.isArray(freeze.schema)) {
-        throw wfpShimError(resp.headers.get('x-chiridion-shim-version') === '2'
-          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE');
+        const failure = wfpShimError(isWfpShimVersion(resp.headers.get('x-chiridion-shim-version'))
+          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE', 'freeze', resp.status, {
+          errorName: 'TypeError', shimVersion: resp.headers.get('x-chiridion-shim-version'),
+        });
+        diag?.error('shim.failure', failure);
+        throw failure;
       }
       if (HEX_ID_RE.test(objectId) && (typeof freeze.hexId !== 'string' || freeze.hexId.toLowerCase() !== objectId.toLowerCase())) {
         throw wfpShimError('WFP_FREEZE_IDENTITY_MISMATCH');
@@ -1927,9 +1954,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         // Import chunks use their own existing budget (up to 25 seconds), not
         // the shorter coordination deadline. Always release the reply pipeline.
         diag?.phase('import.forward.before', { destinationHash: diagnosticId(route.objectId), destinationKind: diagnosticObjectKind(route.objectId) });
-        return forwardRpcResult(this.ctx, this.peer(identityInput, route.objectId).migrateFromWfpShim(
+        const outcome = await forwardRpcResult<Awaited<ReturnType<TenantObjectSupervisorDO['migrateFromWfpShimResult']>>>(this.ctx, this.peer(identityInput, route.objectId).migrateFromWfpShimResult(
           this.routedIdentity(identityInput, route.objectId), { ...options, forwarded: true, ...(diag ? { diagnostic: diag.context } : {}) },
         ), undefined, diag?.phase);
+        if (!outcome.ok) throw Object.assign(new Error(outcome.error), outcome);
+        return outcome.value;
       }
     }
     if (this.migrationInFlight) {

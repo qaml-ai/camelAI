@@ -111,8 +111,10 @@ export function createRouterDiagnostic(
           const normalized = normalizeImportError(error);
           emit('error', phase, {
             exception: true, valueType: typeof error,
-            errorName: rpcErrorMetadata(error).errorName,
+            errorName: normalized.errorName ?? rpcErrorMetadata(error).errorName,
             errorCode: normalized.errorCode, retryable: normalized.retryable,
+            sourceHttpStatus: normalized.sourceHttpStatus,
+            shimVersion: normalized.shimVersion, responseKind: normalized.responseKind,
             errorMessage: normalized.error, errorPhase: normalized.phase,
             errorStack: importStackLocations(error),
           });

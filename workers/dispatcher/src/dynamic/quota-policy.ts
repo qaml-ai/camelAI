@@ -76,13 +76,7 @@ export function resolveQuotaTier(tier: string | undefined): AppQuotaTier {
   return 'free';
 }
 
-/**
- * Runaway-only app limits (Miguel's direction, 2026-11-29). Customer apps were burnt by tight tier limits, so the
- * ONLY enforced limits are these two per-APP (all shards summed) UTC-day totals, set so high that only a runaway
- * loop reaches them. Everything else in QUOTA_LIMITS_BY_TIER (per-shard daily, per-event, DB size, alarm budget and
- * interval, subrequest and DO-hop caps) is reference data and blocks nothing.
- * Enterprise ("protected", e.g. SECLOCK) and `exempt` apps are never limited, whatever they use.
- */
+/** Runaway thresholds observed across all shards; protected tiers are never blocked. */
 export const RUNAWAY_DAILY_ROWS_WRITTEN = 25_000_000;
 export const RUNAWAY_DAILY_ROWS_READ = 25_000_000_000;
 
@@ -95,23 +89,55 @@ export function estimateAppUsageCostUsd(rowsRead: number, rowsWritten: number): 
   return (rowsWritten / 1_000_000) * USD_PER_MILLION_ROWS_WRITTEN + (rowsRead / 1_000_000) * USD_PER_MILLION_ROWS_READ;
 }
 
-/**
- * Master switch: true means the runaway caps are enforced (fetch 429, RPC throw, alarms deferred to the next UTC day).
- * While false, a runaway app is only observed (observed quota_trip metric + log). Flip after reviewing the would-block list.
- */
-export const APP_QUOTA_ENFORCEMENT = true;
+export interface AppTierQuotaEnv {
+  APP_TIER_QUOTA_MODE?: string;
+}
+
+/** Read the binding on each call: a bindings-only update can reuse the isolate. */
+export function tierQuotasEnforced(env: AppTierQuotaEnv = {}): boolean {
+  return env.APP_TIER_QUOTA_MODE === 'enforce';
+}
 
 /** Enterprise (the SECLOCK protection tier) and exempt apps are never limited. */
 export function isQuotaExemptTier(tier: AppQuotaTier): boolean {
   return tier === 'enterprise' || tier === 'exempt';
 }
 
-/**
- * Per-shard and per-request limits no longer block anything: they live in QUOTA_LIMITS_BY_TIER as reference data.
- * Every legacy enforcement point reads through this function, so null keeps them all dormant.
- */
-export function quotaLimitsForTier(_tier: AppQuotaTier): ShardQuotaLimits | null {
-  return null;
+export function quotaLimitsForTier(tier: AppQuotaTier, env: AppTierQuotaEnv = {}): ShardQuotaLimits | null {
+  if (!tierQuotasEnforced(env) || isQuotaExemptTier(tier)) return null;
+  return QUOTA_LIMITS_BY_TIER[resolveQuotaTier(tier) as Exclude<AppQuotaTier, 'exempt'>];
+}
+
+/** Kept self-contained because the generated tenant wrapper embeds this function. */
+export function quotaExceededMessage(tier: string, reason: string = ''): string {
+  const prefix = `This app reached its ${tier} plan's `;
+  if (reason.includes('daily') || reason === 'daily_alarms') {
+    const resource = reason === 'daily_alarms' ? 'daily scheduled-task limit' : 'daily database limit';
+    return `${prefix}${resource}. It resets at midnight UTC; upgrade the plan for higher limits.`;
+  }
+  if (reason === 'db_size_bytes') {
+    return `${prefix}database storage limit. Free up database space or upgrade the plan for higher limits.`;
+  }
+  if (reason === 'alarm_interval') {
+    return `${prefix}scheduled-task frequency limit. Schedule tasks less often or upgrade the plan for higher limits.`;
+  }
+  const resource = reason.includes('subrequest') ? 'outbound request limit'
+    : reason.includes('hop') ? 'Durable Object call limit' : 'database limit';
+  return `${prefix}${resource} for one request. Reduce the work per request or upgrade the plan for higher limits.`;
+}
+
+export function isQuotaExceededError(error: unknown): error is Error {
+  return error instanceof Error && (error.name === 'QuotaExceededError' || error.message.startsWith('This app reached its '));
+}
+
+export function quotaExceededResponse(tier: string, reason: string = ''): Response {
+  return new Response(quotaExceededMessage(tier, reason), {
+    status: 429,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-CamelAI-Quota-Exceeded': reason || 'quota_exceeded',
+    },
+  });
 }
 
 export function currentUtcDayBucket(nowMs = Date.now()): number {
@@ -183,8 +209,8 @@ export function checkShardQuota(input: {
   eventRowsRead?: number;
   eventRowsWritten?: number;
   dbSizeBytes?: number;
-}): QuotaCheckResult {
-  const limits = quotaLimitsForTier(input.tier);
+}, env: AppTierQuotaEnv = {}): QuotaCheckResult {
+  const limits = quotaLimitsForTier(input.tier, env);
   if (!limits) return { allowed: true };
 
   if (input.daily.rowsWritten >= limits.maxRowsWrittenPerDay) {
@@ -245,20 +271,23 @@ export interface AppQuotaVerdict {
   alertNew?: boolean;
 }
 
-/** Per-app (all shards summed) daily runaway check. Exempt and enterprise apps are never over. */
+/** Per-app totals use tier daily limits in enforce mode, runaway observation otherwise. */
 export function checkAppQuota(input: {
   tier: AppQuotaTier;
   day: number;
   rowsRead: number;
   rowsWritten: number;
-}): AppQuotaVerdict {
+}, env: AppTierQuotaEnv = {}): AppQuotaVerdict {
   const costUsd = estimateAppUsageCostUsd(input.rowsRead, input.rowsWritten);
   if (isQuotaExemptTier(input.tier)) return { over: false, day: input.day, costUsd };
-  if (input.rowsWritten >= RUNAWAY_DAILY_ROWS_WRITTEN) {
-    return { over: true, reason: 'app_daily_rows_written', limit: RUNAWAY_DAILY_ROWS_WRITTEN, observed: input.rowsWritten, day: input.day, costUsd };
+  const limits = quotaLimitsForTier(input.tier, env);
+  const writtenLimit = limits?.maxRowsWrittenPerDay ?? RUNAWAY_DAILY_ROWS_WRITTEN;
+  const readLimit = limits?.maxRowsReadPerDay ?? RUNAWAY_DAILY_ROWS_READ;
+  if (input.rowsWritten >= writtenLimit) {
+    return { over: true, reason: 'app_daily_rows_written', limit: writtenLimit, observed: input.rowsWritten, day: input.day, costUsd };
   }
-  if (input.rowsRead >= RUNAWAY_DAILY_ROWS_READ) {
-    return { over: true, reason: 'app_daily_rows_read', limit: RUNAWAY_DAILY_ROWS_READ, observed: input.rowsRead, day: input.day, costUsd };
+  if (input.rowsRead >= readLimit) {
+    return { over: true, reason: 'app_daily_rows_read', limit: readLimit, observed: input.rowsRead, day: input.day, costUsd };
   }
   return { over: false, day: input.day, costUsd };
 }
@@ -292,9 +321,9 @@ export interface AppUsageMetricPoint {
   quotaTripped?: boolean;
   /** Which quota tripped; omitted means the per-shard quota. */
   scope?: 'shard' | 'app';
-  /** True when the quota is over but was not enforced (APP_QUOTA_ENFORCEMENT is off). */
+  /** True when the quota is over but was not enforced (APP_TIER_QUOTA_MODE is observe). */
   observed?: boolean;
-  /** Why an app-scope quota_trip fired ('runaway'). */
+  /** Why an app-scope quota_trip fired ('runaway' or 'tier'). */
   reason?: string;
 }
 
@@ -312,7 +341,7 @@ export function emitAppUsageMetric(
         point.eventKind,
         point.quotaTier,
         point.scope ?? 'shard',
-        point.observed ? 'observed' : '',
+        point.eventKind === 'quota_trip' ? (point.observed ? 'observed' : 'enforced') : '',
         point.reason ?? '',
       ],
       doubles: [

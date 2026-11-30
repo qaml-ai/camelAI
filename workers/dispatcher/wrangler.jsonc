@@ -20,6 +20,7 @@
 	],
 	// Local dev defaults - skip auth and use local namespace
 	"vars": {
+		"APP_TIER_QUOTA_MODE": "observe",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://local.camelai.dev",
 		"SKIP_AUTH": "true"

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OutboundGate, type OutboundGateProps } from '../../dispatcher/src/dynamic/outbound-gate';
+import { quotaExceededMessage } from '../../dispatcher/src/dynamic/quota-policy';
 
-function makeGate(props: Partial<OutboundGateProps> = {}) {
+function makeGate(props: Partial<OutboundGateProps> = {}, mode = 'observe') {
   const writeDataPoint = vi.fn();
   const gate: OutboundGate = Object.create(OutboundGate.prototype, {
     ctx: { value: { props: { dispatchScriptName: 'demo--acme85', orgId: 'org-1', quotaTier: 'free', ...props } } },
-    env: { value: { APP_USAGE_AE: { writeDataPoint } } },
+    env: { value: { APP_USAGE_AE: { writeDataPoint }, APP_TIER_QUOTA_MODE: mode } },
     requestCount: { value: 0, writable: true },
   });
   return { gate, writeDataPoint };
@@ -105,13 +106,15 @@ describe('OutboundGate redirect handling', () => {
   it('charges every followed hop against the subrequest budget', async () => {
     const network = vi.fn(async (request: Request) => redirect(302, `${request.url}/next`));
     vi.stubGlobal('fetch', network);
-    const { gate } = makeGate({ maxSubrequests: 2 });
+    const { gate, writeDataPoint } = makeGate({ maxSubrequests: 2 }, 'enforce');
 
     const response = await gate.fetch(new Request('https://api.example.com/a'));
 
     expect(response.status).toBe(429);
-    expect(await response.json()).toEqual({ error: 'Outbound subrequest budget exceeded', limit: 2 });
+    expect(await response.text()).toBe(quotaExceededMessage('free', 'subrequests'));
     expect(network).toHaveBeenCalledTimes(2);
+    const trip = writeDataPoint.mock.calls.find(([point]) => point.blobs[2] === 'quota_trip')?.[0];
+    expect(trip?.blobs[5]).toBe('enforced');
   });
 
   it('gives up after the standard redirect limit', async () => {

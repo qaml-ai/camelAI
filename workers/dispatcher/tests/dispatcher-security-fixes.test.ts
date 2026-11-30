@@ -615,6 +615,6 @@ describe('Bug 7: wrapper isolates __CHIRIDION_* env keys and snapshots __CHIRIDI
     // Mutate live limits to zero after construction — quotas must remain enforced
     liveLimits.maxDbSizeBytes = 0;
     liveLimits.maxRowsWrittenPerEvent = 0;
-    expect(() => sql.exec()).toThrow(/db_size_bytes/);
+    expect(() => sql.exec()).toThrow(/plan's database storage limit/);
   });
 });

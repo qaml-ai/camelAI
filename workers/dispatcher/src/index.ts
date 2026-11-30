@@ -112,6 +112,8 @@ export {
 } from './dynamic/service-proxies';
 
 interface Env {
+  /** Tier quotas are enforced only by an explicit production/runtime opt-in. */
+  APP_TIER_QUOTA_MODE?: string;
   DISPATCHER: {
     get(
       name: string,

@@ -11,6 +11,7 @@
 	"compatibility_date": "2026-07-13",
 	"compatibility_flags": ["nodejs_compat"],
 	"vars": {
+		"APP_TIER_QUOTA_MODE": "observe",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://staging.camelai.dev",
 		"CF_GATEWAY_NAME": "chiridion"

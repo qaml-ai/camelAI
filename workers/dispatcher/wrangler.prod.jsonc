@@ -25,6 +25,7 @@
 		}
 	},
 	"vars": {
+		"APP_TIER_QUOTA_MODE": "enforce",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://camelai.dev",
 		"CF_GATEWAY_NAME": "chiridion"

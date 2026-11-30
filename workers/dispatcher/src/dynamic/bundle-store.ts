@@ -704,9 +704,12 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   } = opts;
 
   const { bundleSha, dispatchScriptName } = 'record' in opts ? opts.record : opts.bundleIdentity;
+  // Quota mode changes must replace warm HTTP and DO isolates, whose native
+  // metering patches capture an immutable limits snapshot at construction.
+  const quotaIdentity = quotaLimits ? JSON.stringify(quotaLimits) : 'observe';
   const isolateIdBase = supervisorKey
-    ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${enableLogsTail ? 't1' : 't0'}`
-    : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${enableLogsTail ? 't1' : 't0'}`;
+    ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
+    : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
   const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + wrapperDiagnosticRevision(dispatchScriptName);
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
@@ -723,6 +726,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       ...buildVirtualBindingsEnv(record, exports, preferBroker),
       __CHIRIDION_APP_ID: record.dispatchScriptName,
       __CHIRIDION_DO_BINDINGS: record.doBindings,
+      __CHIRIDION_QUOTA_TIER: quotaTier,
     };
 
     if (exports.TenantDoRouter) {

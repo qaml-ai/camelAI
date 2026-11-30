@@ -9,7 +9,7 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
-import { APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, type AppQuotaVerdict } from './quota-policy';
+import { APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, type AppTierQuotaEnv, type AppQuotaVerdict } from './quota-policy';
 
 export const APP_QUOTA_STATE_KEY = 'app_quota:v1';
 export const APP_QUOTA_PERSIST_INTERVAL_MS = 300_000;
@@ -22,7 +22,7 @@ interface AppQuotaState {
   alertedDay?: number;
 }
 
-export class AppQuotaDO extends DurableObject {
+export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
   private state?: AppQuotaState;
   private lastPersistAt = 0;
   private wasOver = false;
@@ -47,7 +47,7 @@ export class AppQuotaDO extends DurableObject {
       this.state.rowsWritten += written;
       dirty = true;
     }
-    const verdict = checkAppQuota({ tier: input.tier, ...this.state });
+    const verdict = checkAppQuota({ tier: input.tier, ...this.state }, this.env);
     let alerted = false;
     if ((verdict.costUsd ?? 0) >= APP_USAGE_ALERT_USD_PER_DAY && this.state.alertedDay !== day) {
       this.state.alertedDay = day;

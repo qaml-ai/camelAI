@@ -2586,8 +2586,23 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.ensureColumn("integrations", "refresh_failures", "INTEGER NOT NULL DEFAULT 0");
     }
 
+    let camelCodeSchemaReady = true;
     if (version < 55) {
-      OrgCamelCodeAllowance.ensureSchema(this.sql);
+      try {
+        OrgCamelCodeAllowance.ensureSchema(this.sql);
+      } catch {
+        // This optional counter must not prevent the org's other RPCs from
+        // starting. Leave V55 pending so the next instantiation retries it;
+        // allowance reads/writes also fail open at the admission boundary.
+        camelCodeSchemaReady = false;
+        recordErrorEvent(this.env, {
+          event: "camel_code_daily_limit_error",
+          component: "camel_code_allowance",
+          operation: "initialize",
+          status: "fail_open",
+          error: new Error("camelCode allowance initialization failed"),
+        });
+      }
     }
 
     // usage_spend.chargeable_cost_usd is the O(1) running total the credit
@@ -2627,8 +2642,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     const CURRENT_SCHEMA_VERSION = 55;
-    if (version < CURRENT_SCHEMA_VERSION) {
-      this.ctx.storage.kv.put("schemaVersion", CURRENT_SCHEMA_VERSION);
+    const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
+    if (version < completedSchemaVersion) {
+      this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
     }
 
     this.workerScriptsHasPreviewColumns =

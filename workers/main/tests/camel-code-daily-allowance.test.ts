@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import type { BillingPlan } from "../../../src/types";
 import { getCamelCodeDailyLimit } from "../../../src/lib/camel-code-allowance";
+import { OrgCamelCodeAllowance } from "../src/identity/org/camel-code-allowance";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
 const testEnv = env as unknown as TestEnv;
@@ -181,6 +182,38 @@ describe("OrgDO camelCode daily allowance", () => {
     await org.reserveCamelCodeDailyMessage(request("persisted"));
     await evictDurableObject(org);
     await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ count: 1 });
+    await runInDurableObject(org, (_instance, state) => {
+      expect(state.storage.kv.get("schemaVersion")).toBe(55);
+    });
+  });
+
+  it("keeps the org available when counter initialization fails and retries the migration later", async () => {
+    const org = await fixture();
+    await runInDurableObject(org, (_instance, state) => {
+      state.storage.sql.exec("DROP TABLE camel_code_message_receipts");
+      state.storage.sql.exec("DROP TABLE camel_code_daily_usage");
+      state.storage.sql.exec("DROP TABLE camel_code_message_attempts");
+      state.storage.kv.put("schemaVersion", 54);
+    });
+    const initialize = vi.spyOn(OrgCamelCodeAllowance, "ensureSchema").mockImplementation(() => {
+      throw new Error("sensitive internal storage failure");
+    });
+    try {
+      await evictDurableObject(org);
+      const info = await org.getInfo();
+      expect(info?.name).toBe("Daily allowance");
+      expect(initialize).toHaveBeenCalled();
+      await runInDurableObject(org, (_instance, state) => {
+        expect(state.storage.kv.get("schemaVersion")).toBe(54);
+      });
+      // Other org reads work; the optional counter remains unavailable and
+      // is handled by the run admission helper's fail-open branch.
+      await expect(org.getCamelCodeDailyAllowance(NOW)).rejects.toThrow();
+    } finally {
+      initialize.mockRestore();
+    }
+    await evictDurableObject(org);
+    await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ count: 0, limit: 25 });
     await runInDurableObject(org, (_instance, state) => {
       expect(state.storage.kv.get("schemaVersion")).toBe(55);
     });

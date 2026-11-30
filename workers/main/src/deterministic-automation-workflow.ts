@@ -10,6 +10,8 @@ import {
   type WorkflowStep,
 } from "cloudflare:workers";
 import type { AIVirtualBindingProps } from "./ai-virtual-binding";
+import type { AppBrowserBindingProps } from "./app-browser-binding";
+import type { AppScreenshotBindingProps } from "./app-screenshot-binding";
 import type { CodeModeToolsProps } from "./code-mode-tools";
 import { SECURE_FETCH_REDIRECT_HEADER } from "./secure-fetch";
 import type { WorkspaceCronDO } from "./workspace-cron";
@@ -47,6 +49,8 @@ interface WorkerEntrypointFactories {
   AIVirtualBinding?: (options: { props: AIVirtualBindingProps }) => unknown;
   CamelAiService?: (options: { props: AIVirtualBindingProps }) => unknown;
   SecureFetchBinding?: (options: { props: Pick<CodeModeToolsProps, "orgId" | "workspaceId"> }) => unknown;
+  AppScreenshotBinding?: (options: { props: AppScreenshotBindingProps }) => unknown;
+  AppBrowserBinding?: (options: { props: AppBrowserBindingProps }) => unknown;
 }
 
 function requireMetadataString(

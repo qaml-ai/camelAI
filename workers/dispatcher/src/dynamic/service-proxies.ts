@@ -45,7 +45,7 @@ async function callDynamicBroker(
       `MAIN_APP_BROKER service binding is not configured on chiridion-dispatcher (required for ${serviceName})`,
     );
   }
-  const props: Record<string, unknown> = {
+  const props = {
     orgId: ctx.props.orgId,
     workspaceId: ctx.props.workspaceId,
     ...(ctx.props.userId ? { userId: ctx.props.userId } : {}),

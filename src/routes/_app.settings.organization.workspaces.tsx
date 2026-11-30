@@ -90,7 +90,19 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (!workspaceId) {
       return { error: "Workspace ID is required" };
     }
-    await archiveWorkspace(authEnv, workspaceId, actorId);
+    try {
+      await archiveWorkspace(authEnv, workspaceId, actorId, {
+        expectedOrgId: orgId,
+      });
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.includes("does not belong to this organization")
+      ) {
+        return Response.json({ error: err.message }, { status: 403 });
+      }
+      throw err;
+    }
     return { success: true };
   }
 

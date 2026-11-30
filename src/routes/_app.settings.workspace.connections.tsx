@@ -90,9 +90,16 @@ export async function action({ request, context }: Route.ActionArgs) {
         workspaceId,
         integrationId,
         authContext.user.id,
+        { expectedOrgId: authContext.currentOrg.id },
       );
       return { success: true };
     } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.includes('does not belong to this organization')
+      ) {
+        return Response.json({ error: err.message }, { status: 403 });
+      }
       return { error: err instanceof Error ? err.message : 'Failed to delete connection' };
     }
   }

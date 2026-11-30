@@ -397,23 +397,86 @@ export async function action({ request, context }: Route.ActionArgs) {
   if (intent === 'updateWorkspaceAccess') {
     const userId = formData.get('userId') as string;
     const workspaceId = formData.get('workspaceId') as string;
-    const access = formData.get('access') as WorkspaceAccessLevel;
+    const access = formData.get('access') as string;
     if (!userId || !workspaceId || !access) {
-      return { error: 'User ID, workspace ID, and access level are required' };
+      return Response.json(
+        { error: 'User ID, workspace ID, and access level are required' },
+        { status: 400 },
+      );
     }
-    await setWorkspaceAccess(authEnv, workspaceId, userId, access, actorId);
-    return { success: true };
+    if (access !== 'full' && access !== 'none') {
+      return Response.json(
+        { error: 'Valid access level is required' },
+        { status: 400 },
+      );
+    }
+    try {
+      await setWorkspaceAccess(
+        authEnv,
+        workspaceId,
+        userId,
+        access as WorkspaceAccessLevel,
+        actorId,
+        {
+          expectedOrgId: orgId,
+          requireAdminActor: true,
+        },
+      );
+      return { success: true };
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Failed to update workspace access';
+      if (
+        message.includes('does not belong to this organization') ||
+        message.includes('Only organization admins')
+      ) {
+        return Response.json({ error: message }, { status: 403 });
+      }
+      if (
+        message.includes('not a member') ||
+        message.includes('Workspace not found')
+      ) {
+        return Response.json({ error: message }, { status: 400 });
+      }
+      throw error;
+    }
   }
 
   if (intent === 'updateInvitationWorkspaceAccess') {
     const invitationId = formData.get('invitationId') as string;
     const workspaceId = formData.get('workspaceId') as string;
-    const access = formData.get('access') as WorkspaceAccessLevel;
+    const access = formData.get('access') as string;
     if (!invitationId || !workspaceId || !access) {
-      return { error: 'Invitation ID, workspace ID, and access level are required' };
+      return Response.json(
+        { error: 'Invitation ID, workspace ID, and access level are required' },
+        { status: 400 },
+      );
     }
-    await updateInvitationWorkspaceAccess(authEnv, orgId, invitationId, workspaceId, access);
-    return { success: true };
+    if (access !== 'full' && access !== 'none') {
+      return Response.json(
+        { error: 'Valid access level is required' },
+        { status: 400 },
+      );
+    }
+    try {
+      await updateInvitationWorkspaceAccess(
+        authEnv,
+        orgId,
+        invitationId,
+        workspaceId,
+        access as WorkspaceAccessLevel,
+      );
+      return { success: true };
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Failed to update invitation workspace access';
+      if (message.includes('does not belong to this organization')) {
+        return Response.json({ error: message }, { status: 403 });
+      }
+      throw error;
+    }
   }
 
   return { error: 'Unknown action' };

@@ -118,6 +118,17 @@ export class SlackTeamRegistryDO extends DurableObject {
       throw new Error("Invalid Slack team installation record");
     }
     const records = this.listInstallations();
+    const conflicting = records.find(
+      (candidate) =>
+        candidate.integration_id !== record.integration_id &&
+        (candidate.org_id !== record.org_id ||
+          candidate.workspace_id !== record.workspace_id),
+    );
+    if (conflicting) {
+      throw new Error(
+        `Slack team ${record.team_id} is already connected to another workspace`,
+      );
+    }
     const deduped = records.filter(
       (candidate) => candidate.integration_id !== record.integration_id,
     );

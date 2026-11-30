@@ -655,6 +655,79 @@ export async function handleSlackOAuthStart({
   return redirect(authUrl.toString());
 }
 
+function parseSlackConfigTeamId(configJson: string | null | undefined): string | null {
+  if (!configJson) return null;
+  try {
+    const parsed = JSON.parse(configJson) as { team_id?: unknown };
+    return typeof parsed.team_id === "string" && parsed.team_id.trim().length > 0
+      ? parsed.team_id.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureSlackTeamAvailableForWorkspace(
+  env: RouteContext["env"],
+  args: {
+    teamId: string;
+    orgId: string;
+    workspaceId: string;
+  },
+): Promise<{ ok: true } | { ok: false; error: "slack_team_already_connected" }> {
+  const registry = getSlackTeamRegistryStub(env, args.teamId);
+  const stored = await registry.listInstallations();
+  if (stored.length === 0) {
+    return { ok: true };
+  }
+
+  const staleIntegrationIds = new Set<string>();
+  let hasActiveForeignInstallation = false;
+
+  for (const candidate of stored) {
+    if (
+      candidate.org_id === args.orgId &&
+      candidate.workspace_id === args.workspaceId
+    ) {
+      continue;
+    }
+
+    const candidateOrgStub = getOrgStub(env, candidate.org_id) as unknown as OrgDO;
+    const [wsInfo, integration] = await Promise.all([
+      candidateOrgStub.getWorkspaceRecord(candidate.workspace_id),
+      candidateOrgStub.getWorkspaceIntegration(
+        candidate.workspace_id,
+        candidate.integration_id,
+      ),
+    ]);
+
+    if (!wsInfo || wsInfo.archived || !integration || integration.integration_type !== "slack") {
+      staleIntegrationIds.add(candidate.integration_id);
+      continue;
+    }
+
+    const configTeamId = parseSlackConfigTeamId(integration.config);
+    if (configTeamId && configTeamId !== args.teamId) {
+      staleIntegrationIds.add(candidate.integration_id);
+      continue;
+    }
+
+    hasActiveForeignInstallation = true;
+  }
+
+  if (staleIntegrationIds.size > 0) {
+    const filtered = stored.filter(
+      (record) => !staleIntegrationIds.has(record.integration_id),
+    );
+    await registry.replaceInstallations(filtered);
+  }
+
+  if (hasActiveForeignInstallation) {
+    return { ok: false, error: "slack_team_already_connected" };
+  }
+  return { ok: true };
+}
+
 export async function handleSlackOAuthCallback({
   req,
   env,
@@ -767,6 +840,17 @@ export async function handleSlackOAuthCallback({
     }
     const integrationId = requestedReauthId ?? crypto.randomUUID();
 
+    if (teamId) {
+      const availability = await ensureSlackTeamAvailableForWorkspace(env, {
+        teamId,
+        orgId: access.orgId,
+        workspaceId: stateData.workspace_id,
+      });
+      if (!availability.ok) {
+        return redirect(`${url.origin}/connections?error=${availability.error}`);
+      }
+    }
+
     if (requestedReauthId) {
       await owner.orgStub.updateWorkspaceIntegration(
         stateData.workspace_id,
@@ -790,14 +874,33 @@ export async function handleSlackOAuthCallback({
 
     if (teamId) {
       const registry = getSlackTeamRegistryStub(env, teamId);
-      await registry.upsertInstallation({
-        workspace_id: stateData.workspace_id,
-        org_id: access.orgId,
-        integration_id: integrationId,
-        team_id: teamId,
-        bot_user_id: botUserId,
-        updated_at: Date.now(),
-      });
+      try {
+        await registry.upsertInstallation({
+          workspace_id: stateData.workspace_id,
+          org_id: access.orgId,
+          integration_id: integrationId,
+          team_id: teamId,
+          bot_user_id: botUserId,
+          updated_at: Date.now(),
+        });
+      } catch (upsertErr) {
+        if (
+          upsertErr instanceof Error &&
+          upsertErr.message.includes("already connected to another workspace")
+        ) {
+          if (!requestedReauthId) {
+            await owner.orgStub
+              .deleteWorkspaceIntegration(
+                stateData.workspace_id,
+                integrationId,
+                stateData.user_id,
+              )
+              .catch(() => {});
+          }
+          return redirect(`${url.origin}/connections?error=slack_team_already_connected`);
+        }
+        throw upsertErr;
+      }
     }
 
     // Complete the waiting chat connection prompt if OAuth was started there.

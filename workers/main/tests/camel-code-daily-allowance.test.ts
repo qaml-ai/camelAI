@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import type { BillingPlan } from "../../../src/types";
 import { getCamelCodeDailyLimit } from "../../../src/lib/camel-code-allowance";
+import { readCamelCodeDailyAllowance } from "../src/agent-runtime/camel-code-allowance";
+import type { ChatEnv } from "../src/chat-thread/types";
 import { OrgCamelCodeAllowance } from "../src/identity/org/camel-code-allowance";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
@@ -208,7 +210,14 @@ describe("OrgDO camelCode daily allowance", () => {
       });
       // Other org reads work; the optional counter remains unavailable and
       // is handled by the run admission helper's fail-open branch.
-      await expect(org.getCamelCodeDailyAllowance(NOW)).rejects.toThrow();
+      await runInDurableObject(org, (instance) => {
+        expect(() => instance.getCamelCodeDailyAllowance(NOW)).toThrow();
+      });
+      await expect(readCamelCodeDailyAllowance(testEnv as unknown as ChatEnv, {
+        orgId: info!.id,
+        workspaceId: "test-workspace",
+        userId: info!.created_by,
+      })).resolves.toBeNull();
     } finally {
       initialize.mockRestore();
     }

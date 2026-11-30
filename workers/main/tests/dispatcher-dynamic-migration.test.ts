@@ -2166,14 +2166,15 @@ describe('hex-keyed lazy migration adoption', () => {
     const { f, bareName } = await seededLegacyConflict(false);
     expect((await f.fetch(bareName)).status).toBe(200);
     const candidate = f.supervisor(bareName);
-    const quotaReader = candidate as unknown as { loadQuotaState(): Promise<PersistedShardQuotaState> };
-    const originalLoad = quotaReader.loadQuotaState.bind(candidate);
+    const routeReader = candidate as unknown as { currentLegacyDestination(identity?: SupervisorIdentity): Promise<string | undefined> };
+    const originalRead = routeReader.currentLegacyDestination.bind(candidate);
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
-    const read = vi.spyOn(quotaReader, 'loadQuotaState').mockImplementationOnce(async () => {
+    // Exempt apps skip quota storage; pause the mandatory routing lookup instead.
+    const read = vi.spyOn(routeReader, 'currentLegacyDestination').mockImplementationOnce(async (identity) => {
       entered.resolve();
       await resume.promise;
-      return originalLoad();
+      return originalRead(identity);
     });
     const pendingAlarm = candidate.setFacetAlarm(333_333);
     // Observe rejection immediately so a deliberately blocked call cannot become
@@ -2584,7 +2585,7 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
     });
     const quotaNs = (verdict: () => unknown) => ({
       idFromName: (name: string) => name,
-      get: () => ({ report: async () => verdict() }),
+      get: () => ({ report: async () => verdict(), recordQuotaTrip: async () => {} }),
     });
 
     it('re-arms the alarm at the next UTC day while an app is over the runaway cap, then runs the handler after the rollover', async () => {

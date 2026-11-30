@@ -2546,23 +2546,7 @@ export async function syncOrgSubscriptionFromStripeEvent(
   if (!subscriptionId) {
     throw new Error(`Stripe ${event.type} event ${event.id} did not include a subscription id.`);
   }
-  let live: StripeSubscription | null;
-  try {
-    live = await fetchStripeSubscription(env, subscriptionId);
-  } catch (error) {
-    if (
-      error instanceof StripeRequestError &&
-      error.status === 404 &&
-      isTerminalStripeSubscriptionStatus(payload.status)
-    ) {
-      live = null;
-    } else {
-      throw error;
-    }
-  }
-  if (live && live.id !== subscriptionId) {
-    throw new Error(`Stripe subscription ${subscriptionId} read back as ${live.id}.`);
-  }
+  const live = await fetchLiveSubscriptionForSync(env, payload);
   const result = await syncOrgSubscriptionState(env, live ?? payload, {
     id: event.id,
     type: event.type,
@@ -2574,6 +2558,31 @@ export async function syncOrgSubscriptionFromStripeEvent(
     liveStatus: live?.status ?? null,
     source: live ? "live" : "event",
   };
+}
+
+async function fetchLiveSubscriptionForSync(
+  env: StripeBillingEnv,
+  subscription: StripeSubscription,
+): Promise<StripeSubscription | null> {
+  const subscriptionId = subscription.id.trim();
+  let live: StripeSubscription | null;
+  try {
+    live = await fetchStripeSubscription(env, subscriptionId);
+  } catch (error) {
+    if (
+      error instanceof StripeRequestError &&
+      error.status === 404 &&
+      isTerminalStripeSubscriptionStatus(subscription.status)
+    ) {
+      live = null;
+    } else {
+      throw error;
+    }
+  }
+  if (live && live.id !== subscriptionId) {
+    throw new Error(`Stripe subscription ${subscriptionId} read back as ${live.id}.`);
+  }
+  return live;
 }
 
 export async function syncOrgSubscriptionFromStripe(
@@ -2615,7 +2624,15 @@ async function subscriptionReplacementIgnoredReason(
   }
   // Cached past_due/unpaid can already have recovered. Only Stripe's current
   // status or a provably later creation time can authorize a replacement.
-  const current = await fetchStripeSubscription(env, currentId);
+  let current: StripeSubscription;
+  try {
+    current = await fetchStripeSubscription(env, currentId);
+  } catch (error) {
+    // A removed subscription can no longer be current. Other read failures
+    // remain retryable rather than authorizing a replacement.
+    if (error instanceof StripeRequestError && error.status === 404) return null;
+    throw error;
+  }
   if (current.id !== currentId) {
     throw new Error(`Stripe subscription ${currentId} read back as ${current.id}.`);
   }
@@ -2633,6 +2650,7 @@ async function syncOrgSubscriptionState(
   env: StripeBillingEnv,
   subscription: StripeSubscription,
   event?: { id: string; type: string; status: string },
+  attempt = 1,
 ): Promise<Pick<StripeSubscriptionEventSync, "org" | "ignoredReason">> {
   const directOrgId = subscription.metadata?.org_id?.trim();
   let customerId = getStripeCustomerId(subscription.customer);
@@ -2668,6 +2686,7 @@ async function syncOrgSubscriptionState(
   const expectedSubscription = {
     id: existing.billing_subscription_id?.trim() || null,
     status: existing.billing_subscription_status ?? null,
+    subscriptionId: subscription.id,
   };
   const ignoredReason = await subscriptionReplacementIgnoredReason(
     env, existing, subscription, event,
@@ -2767,6 +2786,12 @@ async function syncOrgSubscriptionState(
     throw new Error(result.capacityInvariantError);
   }
   if (result?.subscriptionChanged) {
+    // Concurrent checkout/invoice events often converge on the same
+    // subscription. Re-read and re-check before asking Stripe to redeliver.
+    if (attempt < 3) {
+      const live = await fetchLiveSubscriptionForSync(env, subscription);
+      return syncOrgSubscriptionState(env, live ?? subscription, event, attempt + 1);
+    }
     throw new Error(
       "Stripe subscription changed while billing state was being synchronized; retry the event.",
     );

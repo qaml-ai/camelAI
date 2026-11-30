@@ -4077,7 +4077,12 @@ export class OrgDO extends DurableObject<DOEnv> {
   syncSubscriptionBillingState(
     updates: OrgBillingStateUpdate,
     trialCreditGrantCents: number,
-    expectedSubscription?: { id: string | null; status: string | null },
+    expectedSubscription?: {
+      id: string | null;
+      status: string | null;
+      /** Original incoming id, including when a terminal update clears it. */
+      subscriptionId?: string;
+    },
   ): SyncSubscriptionBillingStateResult | null {
     const normalizedTrialCreditGrantCents = Math.max(
       0,
@@ -4088,14 +4093,21 @@ export class OrgDO extends DurableObject<DOEnv> {
     const result = this.ctx.storage.transactionSync(() => {
       const existingOrg = this.getInfoSync();
       if (!existingOrg) return null;
-      // Stripe reads happen outside this transaction. Refuse a projection if
-      // another delivery changed the current subscription in the meantime.
+      const actualId = existingOrg.billing_subscription_id?.trim() || null;
+      const expectedId = expectedSubscription?.id?.trim() || null;
+      const incomingId =
+        expectedSubscription?.subscriptionId?.trim() ||
+        updates.billing_subscription_id?.trim() ||
+        null;
+      // Another delivery may already have selected the same subscription.
+      // Only a third id invalidates that selection; status protects updates to
+      // the current subscription, not replacement of the expected old one.
       if (
         expectedSubscription &&
-        ((existingOrg.billing_subscription_id?.trim() || null) !==
-          (expectedSubscription.id?.trim() || null) ||
-          (existingOrg.billing_subscription_status?.trim() || null) !==
-            (expectedSubscription.status?.trim() || null))
+        ((actualId !== expectedId && actualId !== incomingId) ||
+          (actualId === incomingId &&
+            (existingOrg.billing_subscription_status?.trim() || null) !==
+              (expectedSubscription.status?.trim() || null)))
       ) {
         return {
           org: existingOrg,

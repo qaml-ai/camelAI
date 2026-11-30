@@ -42,6 +42,32 @@ function fixture() {
   return { env, org, stub, subscription, fetchMock };
 }
 
+function starterFixture() {
+  const result = fixture();
+  result.org.billing_plan = "starter";
+  result.org.billing_seat_count = 1;
+  result.env.STRIPE_STARTER_PRICE_ID = "price_starter";
+  result.stub.syncSubscriptionBillingState.mockImplementation(
+    async (updates: Partial<Organization>) => {
+      Object.assign(result.org, updates);
+      return { org: result.org, trialCreditGranted: false };
+    },
+  );
+  return {
+    ...result,
+    subscription: {
+      ...result.subscription,
+      id: "sub_current",
+      metadata: {
+        org_id: result.org.id,
+        billing_plan: "starter",
+        seat_count: "1",
+        subscription_included_credit_cents: "1000",
+      },
+    },
+  };
+}
+
 describe("Stripe subscription selection guard", () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -81,12 +107,24 @@ describe("Stripe subscription selection guard", () => {
     expect(stub.syncSubscriptionBillingState).not.toHaveBeenCalled();
   });
 
-  it.each([404, 503])("retries a failed current-subscription read (%s) without applying the candidate", async (status) => {
+  it("propagates a failed current-subscription read without applying the candidate", async () => {
     const { env, stub, subscription, fetchMock } = fixture();
-    fetchMock.mockResolvedValue(Response.json({ error: { message: "Unavailable" } }, { status }));
+    fetchMock.mockResolvedValue(Response.json({ error: { message: "Unavailable" } }, { status: 503 }));
 
     await expect(syncOrgSubscriptionFromStripe(env, subscription)).rejects.toThrow();
     expect(stub.syncSubscriptionBillingState).not.toHaveBeenCalled();
+  });
+
+  it("replaces a current subscription that no longer exists", async () => {
+    const { env, org, subscription, fetchMock } = starterFixture();
+    fetchMock.mockResolvedValue(Response.json({ error: { code: "resource_missing" } }, { status: 404 }));
+
+    await expect(syncOrgSubscriptionFromStripe(env, {
+      ...subscription, id: "sub_new",
+    })).resolves.toMatchObject({
+      billing_subscription_id: "sub_new", billing_status: "active",
+    });
+    expect(org.billing_subscription_id).toBe("sub_new");
   });
 
   it.each(["past_due", "unpaid"])("checks whether a cached %s subscription has recovered before replacing it", async (status) => {
@@ -101,28 +139,63 @@ describe("Stripe subscription selection guard", () => {
     expect(stub.syncSubscriptionBillingState).not.toHaveBeenCalled();
   });
 
-  it("retries when another delivery changes the subscription before the atomic write", async () => {
-    const { env, org, stub, subscription } = fixture();
-    org.billing_plan = "starter";
+  it("stops after three atomic conflicts instead of retrying indefinitely", async () => {
+    const { env, org, stub, subscription, fetchMock } = starterFixture();
     stub.syncSubscriptionBillingState.mockResolvedValue({
       org, trialCreditGranted: false, subscriptionChanged: true,
     });
+    fetchMock.mockImplementation(async () => Response.json(subscription));
 
-    await expect(syncOrgSubscriptionFromStripe(env, {
-      ...subscription,
-      id: "sub_current",
-      metadata: {
-        org_id: org.id,
-        billing_plan: "starter",
-        seat_count: "1",
-        subscription_included_credit_cents: "1000",
-      },
-    })).rejects.toThrow("Stripe subscription changed while billing state was being synchronized");
+    await expect(syncOrgSubscriptionFromStripe(env, subscription))
+      .rejects.toThrow("Stripe subscription changed while billing state was being synchronized");
+    expect(stub.getInfo).toHaveBeenCalledTimes(3);
+    expect(stub.syncSubscriptionBillingState).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(stub.syncSubscriptionBillingState).toHaveBeenCalledWith(
       expect.objectContaining({ billing_subscription_id: "sub_current" }),
       expect.any(Number),
-      { id: "sub_current", status: "active" },
+      { id: "sub_current", status: "active", subscriptionId: "sub_current" },
     );
+  });
+
+  it("refreshes a stale trialing snapshot before retrying a status conflict", async () => {
+    const { env, org, stub, subscription, fetchMock } = starterFixture();
+    org.billing_status = "trialing";
+    org.billing_subscription_status = "trialing";
+    stub.syncSubscriptionBillingState.mockImplementationOnce(async () => {
+      org.billing_status = "active";
+      org.billing_subscription_status = "active";
+      return { org, trialCreditGranted: false, subscriptionChanged: true };
+    });
+    fetchMock.mockResolvedValue(Response.json(subscription));
+
+    await expect(syncOrgSubscriptionFromStripe(env, {
+      ...subscription, status: "trialing",
+    })).resolves.toMatchObject({ billing_status: "active" });
+    expect(stub.getInfo).toHaveBeenCalledTimes(2);
+    expect(stub.syncSubscriptionBillingState).toHaveBeenLastCalledWith(
+      expect.objectContaining({ billing_status: "active" }),
+      expect.any(Number),
+      { id: "sub_current", status: "active", subscriptionId: "sub_current" },
+    );
+  });
+
+  it("reruns selection after a conflict and ignores a now older subscription", async () => {
+    const { env, org, stub, subscription, fetchMock } = starterFixture();
+    stub.syncSubscriptionBillingState.mockImplementationOnce(async () => {
+      org.billing_subscription_id = "sub_newer";
+      return { org, trialCreditGranted: false, subscriptionChanged: true };
+    });
+    fetchMock.mockImplementation(async (url: string) => Response.json(
+      url.endsWith("/sub_newer")
+        ? { ...subscription, id: "sub_newer", created: 300 }
+        : subscription,
+    ));
+
+    await expect(syncOrgSubscriptionFromStripe(env, subscription))
+      .resolves.toMatchObject({ billing_subscription_id: "sub_newer" });
+    expect(stub.getInfo).toHaveBeenCalledTimes(2);
+    expect(stub.syncSubscriptionBillingState).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a current-subscription response for the wrong id", async () => {

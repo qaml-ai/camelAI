@@ -657,6 +657,128 @@ describe("Stripe subscription webhook ordering", () => {
     ]));
   }
 
+  it.each(["first subscription", "trial to active", "missing current subscription"])(
+    "settles concurrent subscription and paid-invoice events once for %s",
+    async (scenario) => {
+      const testEnv = env as unknown as TestEnv;
+      const { userId } = await createUser(testEnv, `billing-race-${crypto.randomUUID()}@example.com`, "password", "Billing Owner");
+      const { org } = await createOrg(testEnv, `Billing Race ${crypto.randomUUID()}`, userId, { billingPlan: "payg" });
+      const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+      const subscriptionId = `sub_race_${crypto.randomUUID()}`;
+      const missingId = `sub_missing_${crypto.randomUUID()}`;
+      const invoiceId = `in_race_${crypto.randomUUID()}`;
+      if (scenario !== "first subscription") {
+        await orgStub.updateBillingState({
+          billing_status: scenario === "trial to active" ? "trialing" : "active",
+          billing_plan: "starter",
+          billing_subscription_id: scenario === "trial to active" ? subscriptionId : missingId,
+          billing_subscription_status: scenario === "trial to active" ? "trialing" : "active",
+        });
+      }
+      const initial = await orgStub.getInfo();
+      const incoming = {
+        ...subscription(org.id, subscriptionId, "active"),
+        metadata: {
+          org_id: org.id,
+          billing_plan: "starter",
+          seat_count: "1",
+          subscription_included_credit_cents: "1000",
+        },
+      };
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith(`/subscriptions/${missingId}`)) {
+          return Response.json({ error: { code: "resource_missing" } }, { status: 404 });
+        }
+        if (url.endsWith(`/subscriptions/${subscriptionId}`) && init?.method === "GET") {
+          return Response.json(incoming);
+        }
+        if (url.endsWith(`/invoices/${invoiceId}`)) {
+          return Response.json({
+            id: invoiceId,
+            status: "paid",
+            customer: incoming.customer,
+            billing_reason: "subscription_create",
+            subscription: subscriptionId,
+          });
+        }
+        if (url.includes(`/invoices/${invoiceId}/lines?`)) {
+          return Response.json({
+            data: [{ id: "line_race", amount: 1000, quantity: 1, price: "price_starter_test", type: "subscription" }],
+            has_more: false,
+          });
+        }
+        if (url.includes("/prices/")) {
+          const priceId = url.split("/prices/")[1];
+          return Response.json({
+            id: priceId,
+            active: true,
+            product: `prod_${priceId}`,
+            unit_amount: priceId === "price_starter_test" ? 1000 : priceId === "price_pro_test" ? 4000 : 5000,
+            currency: "usd",
+            recurring: { interval: "month", interval_count: 1 },
+          });
+        }
+        throw new Error(`Unexpected Stripe request: ${init?.method ?? "GET"} ${url}`);
+      }));
+
+      // Hold all first attempts until every handler has read the same state.
+      // The real OrgDO then serializes writes and its real ledger deduplicates.
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      let arrivals = 0;
+      let conflicts = 0;
+      const firstExpectations: unknown[] = [];
+      const guardedStub = {
+        getInfo: () => orgStub.getInfo(),
+        getSubscriptionInvoiceGrant: (id: string) => orgStub.getSubscriptionInvoiceGrant(id),
+        applySubscriptionInvoiceGrant: (...args: Parameters<typeof orgStub.applySubscriptionInvoiceGrant>) => orgStub.applySubscriptionInvoiceGrant(...args),
+        syncSubscriptionBillingState: async (...args: Parameters<typeof orgStub.syncSubscriptionBillingState>) => {
+          if (arrivals < 3) {
+            firstExpectations.push(args[2]);
+            arrivals += 1;
+            if (arrivals === 3) release();
+            await barrier;
+          }
+          const result = await orgStub.syncSubscriptionBillingState(...args);
+          if (result?.subscriptionChanged) conflicts += 1;
+          return result;
+        },
+      };
+      const envOverrides = {
+        ORG: {
+          idFromName: (name: string) => testEnv.ORG.idFromName(name),
+          get: () => guardedStub,
+        } as unknown as Env["ORG"],
+        STRIPE_STARTER_PRICE_ID: "price_starter_test",
+        STRIPE_PRO_PRICE_ID: "price_pro_test",
+        STRIPE_TEAM_PRICE_ID: "price_team_test",
+      };
+      const responses = await Promise.all([
+        sendSubscriptionEvent({ type: "customer.subscription.created", object: incoming, envOverrides }),
+        sendWebhook({ eventType: "invoice.paid", secret: "whsec_current", invoiceId, envOverrides }),
+        sendWebhook({ eventType: "invoice.payment_succeeded", secret: "whsec_current", invoiceId, envOverrides }),
+      ]);
+
+      expect(responses.map((response) => response.status)).toEqual([200, 200, 200]);
+      expect(firstExpectations).toEqual(Array.from({ length: 3 }, () => ({
+        id: initial?.billing_subscription_id ?? null,
+        status: initial?.billing_subscription_status ?? null,
+        subscriptionId,
+      })));
+      expect(conflicts).toBe(scenario === "missing current subscription" ? 0 : 2);
+      await expect(orgStub.getInfo()).resolves.toMatchObject({
+        billing_status: "active",
+        billing_subscription_id: subscriptionId,
+        billing_credit_grant_total_cents: 1000,
+        billing_last_included_credit_invoice_id: invoiceId,
+      });
+      await expect(orgStub.getSubscriptionInvoiceGrant(invoiceId)).resolves.toMatchObject({
+        amount_cents: 1000,
+        source: "initial",
+      });
+    },
+  );
+
   it("ignores an old subscription deletion and its replay after an upgrade", async () => {
     const { org, orgStub, subscriptionId } = await activeStarterOrg();
     await orgStub.updateBillingState({

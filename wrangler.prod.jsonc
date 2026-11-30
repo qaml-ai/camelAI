@@ -37,6 +37,8 @@
     // S3 with the R2_S3_ACCESS_KEY_ID / R2_S3_SECRET_ACCESS_KEY secrets.
     "WAREHOUSE_EXPORT_BUCKET_NAME": "chiridion-warehouse-exports",
     "AI_VIRTUAL_MODEL": "google/gemini-3.8-flash",
+    // camelAI's own team workspaces: never capped by the daily camelCode allowance.
+    "CAMEL_CODE_LIMIT_EXEMPT_ORG_IDS": "camelai-team-d9e,ms-workspace-b3c,illianas-workspace-9bf,isabellas-workspace-613",
     // Static-IP database egress relay (docs/db-egress-relay.md). SOCKS + Access
     // service-token credentials are secrets (DB_EGRESS_RELAY_SOCKS_* /
     // DB_EGRESS_RELAY_ACCESS_*); this hostname is the tunnel public host gost

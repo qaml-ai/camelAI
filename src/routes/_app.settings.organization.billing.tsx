@@ -470,6 +470,7 @@ export async function action({ request, context }: Route.ActionArgs) {
           await orgStub.updateBillingState({
             billing_status: "inactive",
             billing_plan: "payg",
+            billing_subscription_canceled: false,
             billing_seat_count: 1,
             billing_subscription_id: null,
             billing_subscription_status: null,

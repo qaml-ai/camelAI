@@ -907,6 +907,7 @@ export interface OrgBillingStateUpdate {
   billing_customer_id?: string | null;
   billing_subscription_id?: string | null;
   billing_subscription_status?: string | null;
+  billing_subscription_canceled?: boolean;
   billing_trial_started_at?: number | null;
   billing_trial_ends_at?: number | null;
   billing_credit_purchase_total_cents?: number;
@@ -10773,7 +10774,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const plan = getCamelCodeAllowancePlan(org);
     const spentCents = Math.round(this.getCreditChargeableSpendUsd() * 100);
     const creditCents = (org.billing_credit_purchase_total_cents ?? 0) + (org.billing_credit_grant_total_cents ?? 0);
-    const kind = status === "past_due" || status === "canceled"
+    const kind = status === "past_due" || status === "canceled" || org.billing_subscription_canceled
       ? "payment_required"
       : plan === "payg" || plan === "free"
         ? "free"
@@ -10799,6 +10800,10 @@ export class OrgDO extends DurableObject<DOEnv> {
   async reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
     const state = await this.camelCodeAllowanceState(input);
     return this.camelCodeAllowance.reserve(input, state);
+  }
+
+  hasCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
+    return this.camelCodeAllowance.hasLimitNotice(input);
   }
 
   claimCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {

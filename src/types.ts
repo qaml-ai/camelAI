@@ -370,6 +370,8 @@ export interface Organization {
   billing_customer_id: string | null;
   billing_subscription_id: string | null;
   billing_subscription_status: string | null;
+  /** Retain cancellation recovery after subscription fields normalize to payg. */
+  billing_subscription_canceled?: boolean;
   billing_trial_started_at: number | null;
   billing_trial_ends_at: number | null;
   billing_credit_purchase_total_cents: number;

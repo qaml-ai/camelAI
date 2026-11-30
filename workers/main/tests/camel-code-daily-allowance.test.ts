@@ -4,6 +4,7 @@ import type { BillingPlan } from "../../../src/types";
 import { getCamelCodeDailyLimit } from "../../../src/lib/camel-code-allowance";
 import { readCamelCodeDailyAllowance } from "../src/agent-runtime/camel-code-allowance";
 import type { ChatEnv } from "../src/chat-thread/types";
+import { awaitRpc } from "../src/rpc-result";
 import { OrgCamelCodeAllowance, ignoreMissingAllowanceTable } from "../src/identity/org/camel-code-allowance";
 import { createOrg, createUser, updateUserProfile, type TestEnv } from "./test-helpers";
 
@@ -194,7 +195,7 @@ describe("OrgDO camelCode daily allowance", () => {
   });
 
   it("returns credit recovery, BYOK configuration and member permissions in the allowance RPC", async () => {
-    const org = await fixture("pro");
+    const org = await fixture("team");
     const info = (await org.getInfo())!;
     await expect(org.reserveCamelCodeDailyMessage({ ...request("empty"), userId: info.created_by })).resolves.toMatchObject({
       recovery: { kind: "buy_credits", canManageBilling: true, hasByok: false },
@@ -209,7 +210,7 @@ describe("OrgDO camelCode daily allowance", () => {
   });
 
   it("limits legacy superuser exemption to their first owned, sole-member personal org and logs each decision", async () => {
-    const personal = await fixture();
+    const personal = await fixture("team");
     const info = (await personal.getInfo())!;
     await updateUserProfile(testEnv, info.created_by, { is_superuser: true });
     const events: Array<{ blobs?: string[] }> = [];
@@ -223,15 +224,19 @@ describe("OrgDO camelCode daily allowance", () => {
     await expect(otherOrg.reserveCamelCodeDailyMessage(request("customer"))).resolves.toMatchObject({ limit: 25, count: 1 });
     const { userId } = await createUser(testEnv, `ordinary-${crypto.randomUUID()}@example.test`, "password123", "Member");
     await personal.addMember(userId, "member", info.created_by);
-    await expect(personal.reserveCamelCodeDailyMessage(request("shared"))).resolves.toMatchObject({ limit: 25, count: 1 });
+    await expect(personal.reserveCamelCodeDailyMessage(request("shared"))).resolves.toMatchObject({ limit: 900, count: 1 });
     expect(events.filter((event) => event.blobs?.[0] === "camel_code_daily_limit_exemption").map((event) => event.blobs?.[4])).toEqual(["exempt", "counted"]);
   });
 
   it("claims each channel refusal notice atomically and expires old claims", async () => {
     const org = await fixture();
     const notice = { kind: "slack", workspaceId: "workspace", messageId: "event", nowMs: NOW };
+    await expect(org.hasCamelCodeLimitNotice(notice)).resolves.toBe(false);
     const concurrent = await Promise.all(Array.from({ length: 4 }, () => org.claimCamelCodeLimitNotice(notice)));
     expect(concurrent.filter(Boolean)).toHaveLength(1);
+    await expect(org.hasCamelCodeLimitNotice(notice)).resolves.toBe(true);
+    await expect(org.hasCamelCodeLimitNotice({ ...notice, nowMs: NOW + DAY })).resolves.toBe(true);
+    await expect(org.hasCamelCodeLimitNotice({ ...notice, nowMs: NOW + 8 * DAY })).resolves.toBe(false);
     await expect(org.claimCamelCodeLimitNotice({ ...notice, nowMs: NOW + 8 * DAY })).resolves.toBe(true);
     await runInDurableObject(org, (_instance, state) => {
       expect(state.storage.sql.exec("SELECT * FROM camel_code_limit_notices").toArray()).toHaveLength(1);
@@ -313,7 +318,7 @@ describe("OrgDO camelCode daily allowance", () => {
       });
       // Other org reads work; the optional counter remains unavailable and
       // is handled by the run admission helper's fail-open branch.
-      await expect(org.getCamelCodeDailyAllowance(NOW)).rejects.toThrow();
+      await expect(awaitRpc(org.getCamelCodeDailyAllowance(NOW))).rejects.toThrow();
       await expect(readCamelCodeDailyAllowance(testEnv as unknown as ChatEnv, {
         orgId: info!.id,
         workspaceId: "test-workspace",

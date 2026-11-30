@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 import {
+  activatePayAsYouGoPlan,
   createSubscriptionCheckoutSession,
   deleteStripeTestCustomerForOrg,
   getBillingAccessSnapshotForOrg,
@@ -121,7 +122,27 @@ describe("OrgDO billing grant idempotency", () => {
       billing_plan: "payg",
       billing_subscription_id: null,
       billing_subscription_status: null,
+      billing_subscription_canceled: true,
     });
+    const canceled = (await orgStub.getInfo())!;
+    expect(await activatePayAsYouGoPlan({ env: stripeBillingEnv(), org: canceled }))
+      .toMatchObject({ billing_status: "inactive", billing_plan: "payg", billing_subscription_canceled: false });
+  });
+
+  it("retains cancellation recovery through Stripe sync without undoing explicit PAYG on replay", async () => {
+    const { userId } = await createUser(testEnv, testEmail(), "password", "Owner");
+    const { org } = await createOrg(testEnv, "Canceled subscription replay", userId, { billingPlan: "starter" });
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const subscription = { ...trialingStarterSubscription(org.id, false), status: "canceled" };
+    await orgStub.updateBillingState({
+      billing_subscription_id: subscription.id,
+      billing_subscription_status: "active",
+    });
+    const canceled = await syncOrgSubscriptionFromStripe(stripeBillingEnv(), subscription);
+    expect(canceled).toMatchObject({ billing_plan: "payg", billing_subscription_canceled: true });
+    await activatePayAsYouGoPlan({ env: stripeBillingEnv(), org: canceled! });
+    expect(await syncOrgSubscriptionFromStripe(stripeBillingEnv(), subscription))
+      .toMatchObject({ billing_plan: "payg", billing_subscription_canceled: false });
   });
 
   it("uses paid Team capacity locally without mutating billing", async () => {

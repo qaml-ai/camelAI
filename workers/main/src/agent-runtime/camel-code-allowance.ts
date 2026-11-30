@@ -27,7 +27,7 @@ export async function readCamelCodeDailyAllowance(
 ): Promise<CamelCodeAllowanceSnapshot | null> {
   try {
     const allowance = materializeRpcResult(await awaitRpc(env.ORG.get(env.ORG.idFromName(context.orgId)).getCamelCodeDailyAllowance({
-      userId: context.userId,
+      userId: context.userId ?? undefined,
       workspaceId: context.workspaceId,
       observe: env.CAMEL_CODE_DAILY_LIMITS_MODE === "observe",
     })));
@@ -52,7 +52,7 @@ export async function reserveCamelCodeRuntimeTurn(
       threadId: context.threadId,
       clientMessageId,
       observe: env.CAMEL_CODE_DAILY_LIMITS_MODE === "observe",
-      userId: context.userId,
+      userId: context.userId ?? undefined,
       workspaceId: context.workspaceId,
       orgInfo,
     })));

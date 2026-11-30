@@ -423,7 +423,14 @@ async function processClaimedDelivery(
     payload.workspaceId,
     payload.discordMessageId,
   );
-  const dedupe = await env.APP_KV.get(dedupeKey);
+  // The bridge can republish after both its completion and the KV write fail.
+  // Check the durable refusal before enqueue, including after the UTC reset.
+  const wasRefused = await validated.orgStub.hasCamelCodeLimitNotice({
+    kind: "discord",
+    workspaceId: payload.workspaceId,
+    messageId: payload.discordMessageId,
+  });
+  const dedupe = wasRefused ? DISCORD_DAILY_LIMIT_DEDUPE_VALUE : await env.APP_KV.get(dedupeKey);
   if (dedupe === DISCORD_DAILY_LIMIT_DEDUPE_VALUE) {
     await finishDelivery(env, eventId, leaseToken, "complete").catch((error) => {
       recordErrorEvent(env, {

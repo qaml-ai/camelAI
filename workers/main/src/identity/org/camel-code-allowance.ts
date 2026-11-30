@@ -215,6 +215,14 @@ export class OrgCamelCodeAllowance {
     });
   }
 
+  hasLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
+    return this.context.sql.exec(
+      `SELECT 1 FROM camel_code_limit_notices
+       WHERE channel_kind = ? AND workspace_id = ? AND message_id = ? AND created_at >= ?`,
+      input.kind, input.workspaceId, input.messageId, (input.nowMs ?? Date.now()) - 7 * DAY_MS,
+    ).toArray().length > 0;
+  }
+
   claimLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
     if (!input.kind || !input.workspaceId || !input.messageId) {
       throw new Error("camelCode limit notice requires a channel, workspace and message ID");

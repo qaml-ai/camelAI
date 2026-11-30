@@ -7,7 +7,7 @@ import type { ChatEnv } from "../src/chat-thread/types";
 import { startRuntimeTurn, prewarmThreadAgent } from "../src/agent-runtime/thread-runtime";
 import { startChannelRuntimeTurn } from "../src/agent-runtime/channel-turns";
 import { startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns";
-import { readCamelCodeDailyAllowance } from "../src/agent-runtime/camel-code-allowance";
+import { readCamelCodeDailyAllowance, reserveCamelCodeRuntimeTurn } from "../src/agent-runtime/camel-code-allowance";
 import { v2RuntimeUrl } from "../src/agent-runtime/runtime-api";
 import { createOrg, createUser, updateUserProfile, type TestEnv } from "./test-helpers";
 
@@ -126,6 +126,36 @@ function failingCounter(method: "getCamelCodeDailyAllowance" | "reserveCamelCode
 afterEach(() => vi.restoreAllMocks());
 
 describe("camelCode runtime allowance admission", () => {
+  it("uses one OrgDO call for each allowance read or prepared admission", async () => {
+    const setup = await fixture();
+    const orgInfo = await setup.orgStub.getInfo();
+    const calls: string[] = [];
+    const settings = {
+      ...runtimeEnv,
+      ORG: {
+        idFromName: runtimeEnv.ORG.idFromName.bind(runtimeEnv.ORG),
+        get: (id: DurableObjectId) => {
+          const stub = runtimeEnv.ORG.get(id);
+          return new Proxy(stub, {
+            get(target, key) {
+              const value = Reflect.get(target, key);
+              if (typeof value !== "function") return value;
+              return (...args: unknown[]) => {
+                calls.push(String(key));
+                return Reflect.apply(value, target, args);
+              };
+            },
+          });
+        },
+      } as ChatEnv["ORG"],
+    };
+    await readCamelCodeDailyAllowance(settings, setup.context);
+    expect(calls).toEqual(["getCamelCodeDailyAllowance"]);
+    calls.length = 0;
+    await reserveCamelCodeRuntimeTurn(settings, setup.context, "single-rpc", orgInfo);
+    expect(calls).toEqual(["reserveCamelCodeDailyMessage"]);
+  });
+
   it("enforces actual hosted v2 run admission with idempotent last-message retries", async () => {
     const setup = await fixture("payg", "v2");
     await runInDurableObject(setup.orgStub, (_instance, state) => {
@@ -185,7 +215,7 @@ describe("camelCode runtime allowance admission", () => {
     await exhaust(setup);
     expect(await send(setup, "refused")).toMatchObject({
       status: "error", code: "camel_code_daily_limit",
-      error: expect.stringContaining("pick a different model to keep going on your credits"),
+      error: expect.stringContaining("Pick a different model to keep going on your credits"),
     });
     await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
     expect(await send(setup, "paid-model")).toMatchObject({ status: "accepted" });
@@ -211,7 +241,8 @@ describe("camelCode runtime allowance admission", () => {
   it.each(["past_due", "canceled"] as const)("uses the Free allowance and payment recovery for %s billing", async (billingStatus) => {
     const setup = await fixture("pro");
     await setup.orgStub.updateBillingState({ billing_status: billingStatus, billing_credit_grant_total_cents: 1000 });
-    await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
+    const model = billingStatus === "canceled" ? CAMEL_CODE_LLM_MODEL : "sonnet";
+    await setup.orgStub.updateThreadModel(setup.context.threadId, model);
     await exhaust(setup);
     fakeRuntime();
     expect(await send(setup, "payment-required")).toMatchObject({
@@ -219,11 +250,14 @@ describe("camelCode runtime allowance admission", () => {
       details: { plan: "payg", limit: 25, recovery: { kind: "payment_required" } },
       error: expect.stringContaining("Update your payment method"),
     });
-    expect((await setup.orgStub.getThread(setup.context.threadId))?.model).toBe("sonnet");
+    expect((await setup.orgStub.getThread(setup.context.threadId))?.model).toBe(model);
+    await setup.orgStub.updateBillingState({ billing_status: "active", billing_plan: "pro" });
+    await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
+    expect(await send(setup, "payment-recovered")).toMatchObject({ status: "accepted" });
   });
 
   it("reports a member's existing own-key model without exposing billing actions", async () => {
-    const setup = await fixture("starter");
+    const setup = await fixture("team");
     const { userId } = await createUser(testEnv, `allowance-member-${crypto.randomUUID()}@example.test`, "password123", "Member");
     await setup.orgStub.addMember(userId, "member", setup.context.userId);
     const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
@@ -252,8 +286,8 @@ describe("camelCode runtime allowance admission", () => {
   it.each(["enterprise", "personal_superuser"] as const)("exempts %s", async (exemption) => {
     const setup = await fixture(exemption === "enterprise" ? "enterprise" : "team");
     if (exemption === "personal_superuser") {
-      await updateUserProfile(testEnv, setup.context.userId, { is_superuser: true });
       await exhaust(setup);
+      await updateUserProfile(testEnv, setup.context.userId, { is_superuser: true });
     }
     fakeRuntime();
     expect(await send(setup, "exempt")).toMatchObject({ status: "accepted" });

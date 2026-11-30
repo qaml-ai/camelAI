@@ -18,6 +18,7 @@
 		"types": [
 			"./cloudflare-env.d.ts",
 			"./cloudflare-container-native.d.ts",
+			"./cloudflare-dispatcher.d.ts",
 			"node",
 			"vite/client"
 		],

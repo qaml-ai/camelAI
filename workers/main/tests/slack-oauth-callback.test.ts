@@ -642,4 +642,162 @@ describe("handleSlackOAuthCallback", () => {
     expect(orgStub.updateWorkspaceIntegration).not.toHaveBeenCalled();
     expect(slackTeamRegistryStub.upsertInstallation).not.toHaveBeenCalled();
   });
+
+  it("does not let a paused reauth (T1->T2) delete a newer concurrent reauth's (T2->T1) fresh T1 record", async () => {
+    const team1 = `T_RACE1_${crypto.randomUUID()}`;
+    const team2 = `T_RACE2_${crypto.randomUUID()}`;
+    const realRegistry1 = cfEnv.SLACK_TEAM_REGISTRY.get(
+      cfEnv.SLACK_TEAM_REGISTRY.idFromName(team1),
+    );
+    const realRegistry2 = cfEnv.SLACK_TEAM_REGISTRY.get(
+      cfEnv.SLACK_TEAM_REGISTRY.idFromName(team2),
+    );
+    await realRegistry1.upsertInstallation({
+      workspace_id: "ws_1",
+      org_id: "org_1",
+      integration_id: "int_existing",
+      team_id: team1,
+      bot_user_id: "B_INIT",
+      updated_at: Date.now() - 5_000,
+    });
+
+    let currentIntegration = {
+      id: "int_existing",
+      integration_type: "slack",
+      name: "Team One",
+      config: JSON.stringify({ team_id: team1, team_name: "Team One", bot_user_id: "B_INIT" }),
+      credentials_encrypted: "init-encrypted",
+    };
+
+    const { env, orgStub } = createEnv();
+    orgStub.getWorkspaceIntegration.mockImplementation(async () => ({ ...currentIntegration }) as never);
+    orgStub.updateWorkspaceIntegration.mockImplementation(
+      async (_wsId: string, _intId: string, patch: { name: string; config: string; credentialsEncrypted: string }) => {
+        currentIntegration = {
+          ...currentIntegration,
+          name: patch.name,
+          config: patch.config,
+          credentials_encrypted: patch.credentialsEncrypted,
+        };
+      },
+    );
+
+    let notifyAReachedCleanup!: () => void;
+    const aReachedCleanup = new Promise<void>((resolve) => {
+      notifyAReachedCleanup = resolve;
+    });
+    let releaseACleanup!: () => void;
+    const allowACleanup = new Promise<void>((resolve) => {
+      releaseACleanup = resolve;
+    });
+    let pausedOnce = false;
+
+    const team1Id = cfEnv.SLACK_TEAM_REGISTRY.idFromName(team1);
+    const team2Id = cfEnv.SLACK_TEAM_REGISTRY.idFromName(team2);
+    env.SLACK_TEAM_REGISTRY = {
+      idFromName: (name: string) => cfEnv.SLACK_TEAM_REGISTRY.idFromName(name),
+      get: (id: DurableObjectId) => {
+        if (id.equals(team1Id)) {
+          return {
+            listInstallations: () => realRegistry1.listInstallations(),
+            replaceInstallations: (records: never) => realRegistry1.replaceInstallations(records),
+            upsertInstallation: (record: never) => realRegistry1.upsertInstallation(record),
+            removeInstallationsByIds: async (
+              ids: string[],
+              options?: { maxUpdatedAt?: number },
+            ) => {
+              if (!pausedOnce) {
+                pausedOnce = true;
+                notifyAReachedCleanup();
+                await allowACleanup;
+              }
+              return realRegistry1.removeInstallationsByIds(ids, options);
+            },
+          };
+        }
+        if (id.equals(team2Id)) {
+          return realRegistry2;
+        }
+        return cfEnv.SLACK_TEAM_REGISTRY.get(id);
+      },
+    } as never;
+
+    const stateA = await createIntegrationOAuthState(
+      env.SESSIONS,
+      "slack",
+      "ws_1",
+      "user_1",
+      "/connections",
+      { reauth_integration_id: "int_existing" },
+    );
+    const stateB = await createIntegrationOAuthState(
+      env.SESSIONS,
+      "slack",
+      "ws_1",
+      "user_1",
+      "/connections",
+      { reauth_integration_id: "int_existing" },
+    );
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = String(init?.body ?? "");
+        const isReauthA = body.includes("code=code-a");
+        return Response.json({
+          ok: true,
+          access_token: isReauthA ? "xoxb-t2" : "xoxb-t1-fresh",
+          token_type: "bot",
+          scope: "chat:write,team:read",
+          bot_user_id: isReauthA ? "B_T2" : "B_T1_FRESH",
+          app_id: "A123",
+          team: isReauthA
+            ? { id: team2, name: "Team Two" }
+            : { id: team1, name: "Team One" },
+        });
+      }),
+    );
+
+    // Start Reauth A (T1 -> T2); it pauses right before cleaning up T1.
+    const callbackAPromise = handleSlackOAuthCallback({
+      env,
+      url: new URL(
+        `https://camelai.dev/api/integrations/slack/callback?code=code-a&state=${stateA}`,
+      ),
+    } as never);
+    await aReachedCleanup;
+
+    // While A is paused, Reauth B switches back (T2 -> T1) and completes.
+    const responseB = await handleSlackOAuthCallback({
+      env,
+      url: new URL(
+        `https://camelai.dev/api/integrations/slack/callback?code=code-b&state=${stateB}`,
+      ),
+    } as never);
+    expect(responseB.status).toBe(302);
+    expect(responseB.headers.get("Location")).toBe(
+      "https://camelai.dev/connections?success=slack_connected",
+    );
+
+    // Resume A's stale T1 cleanup; it must NOT delete B's fresh T1 record.
+    releaseACleanup();
+    const responseA = await callbackAPromise;
+    expect(responseA.status).toBe(302);
+    expect(responseA.headers.get("Location")).toBe(
+      "https://camelai.dev/connections?success=slack_connected",
+    );
+
+    const team1Records = await realRegistry1.listInstallations();
+    expect(team1Records).toHaveLength(1);
+    expect(team1Records[0]).toMatchObject({
+      workspace_id: "ws_1",
+      org_id: "org_1",
+      integration_id: "int_existing",
+      team_id: team1,
+      bot_user_id: "B_T1_FRESH",
+    });
+
+    const team2Records = await realRegistry2.listInstallations();
+    expect(team2Records).toHaveLength(0);
+  });
 });

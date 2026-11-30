@@ -83,8 +83,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   const registeredClient = await oauth.getClient(params.clientId);
+  const rawClientName =
+    typeof registeredClient?.client_name === "string"
+      ? registeredClient.client_name.trim()
+      : "";
   const clientName =
-    registeredClient?.client_name?.trim() ||
+    rawClientName ||
     (oauth.isStaticClient(params.clientId) ? "Configured Admin MCP Client" : null);
   const redirectDestination = formatAdminOAuthRedirectDestination(params.redirectUri);
 

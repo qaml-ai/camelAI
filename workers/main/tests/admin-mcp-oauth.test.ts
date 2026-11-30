@@ -299,6 +299,19 @@ describe("admin MCP OAuth resource", () => {
     ).resolves.toBe(false);
   });
 
+  it("rejects malformed non-string client_name during dynamic registration", async () => {
+    const oauth = new AdminMcpOAuthProvider(testEnv.APP_KV, testEnv.USER);
+
+    for (const malformedName of [42, null, { nested: "name" }, ["array"]]) {
+      await expect(
+        oauth.registerClient({
+          client_name: malformedName as never,
+          redirect_uris: ["http://localhost:8787/callback"],
+        }),
+      ).rejects.toMatchObject({ error: "invalid_client_metadata" });
+    }
+  });
+
   it("validates ADMIN_API_KEY with constant-time comparison", async () => {
     const adminEnv = { ...testEnv, ADMIN_API_KEY: "super-secret-admin-key" };
 

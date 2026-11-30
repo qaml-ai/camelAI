@@ -173,6 +173,29 @@ export class AdminMcpOAuthProvider {
       );
     }
     if (
+      metadata.client_name !== undefined &&
+      typeof metadata.client_name !== "string"
+    ) {
+      throw new OAuthError("invalid_client_metadata", "client_name must be a string");
+    }
+    if (metadata.scope !== undefined && typeof metadata.scope !== "string") {
+      throw new OAuthError("invalid_client_metadata", "scope must be a string");
+    }
+    if (
+      metadata.grant_types !== undefined &&
+      (!Array.isArray(metadata.grant_types) ||
+        !metadata.grant_types.every((grantType) => typeof grantType === "string"))
+    ) {
+      throw new OAuthError("invalid_client_metadata", "grant_types must be an array of strings");
+    }
+    if (
+      metadata.response_types !== undefined &&
+      (!Array.isArray(metadata.response_types) ||
+        !metadata.response_types.every((responseType) => typeof responseType === "string"))
+    ) {
+      throw new OAuthError("invalid_client_metadata", "response_types must be an array of strings");
+    }
+    if (
       metadata.token_endpoint_auth_method &&
       metadata.token_endpoint_auth_method !== "none"
     ) {

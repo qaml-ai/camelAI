@@ -28,6 +28,7 @@ import {
   getOrCreateChannelThread,
 } from "../channels.js";
 import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-paths.js";
+import { validateOutboundHttpUrl } from "../../../../src/lib/remote-mcp.js";
 import type { TelegramChatBinding } from "../../../../src/lib/telegram-channel.js";
 import { transcribeAudioBytes } from "../audio-transcription.js";
 import {
@@ -68,6 +69,8 @@ const SLACK_EVENT_DEDUPE_PREFIX = "slack_event:";
 const SLACK_MESSAGE_DEDUPE_PREFIX = "slack_message:";
 const SLACK_EVENT_DEDUPE_TTL_SECONDS = 10 * 60;
 const SLACK_EVENT_FILE_MAX_BYTES = 25 * 1024 * 1024;
+const MAX_SLACK_FILE_REDIRECTS = 3;
+const SLACK_FILE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const ALLOWED_SLACK_FILE_HOSTS = new Set([
   "files.slack.com",
   "files-origin.slack.com",
@@ -243,6 +246,8 @@ function isCrossTeamSlackEvent(payload: SlackEventCallbackPayload): boolean {
   const teamId = payload.team_id?.trim();
   const event = payload.event;
   if (!teamId || !event) return false;
+  const eventTeam = event.team?.trim();
+  if (eventTeam && eventTeam !== teamId) return true;
   const userTeam = event.user_team?.trim();
   if (userTeam && userTeam !== teamId) return true;
   const sourceTeam = event.source_team?.trim();
@@ -900,6 +905,20 @@ export async function handleSlackOAuthCallback({
       }
     }
 
+    let previousTeamRecordUpdatedAt: number | null = null;
+    if (requestedReauthId && previousTeamId && previousTeamId !== teamId) {
+      const previousRegistry = getSlackTeamRegistryStub(env, previousTeamId);
+      const previousRecords = await previousRegistry
+        .listInstallations()
+        .catch(() => [] as SlackTeamInstallationRecord[]);
+      const matchingPrevious = previousRecords.find(
+        (record) => record.integration_id === requestedReauthId,
+      );
+      if (matchingPrevious) {
+        previousTeamRecordUpdatedAt = matchingPrevious.updated_at;
+      }
+    }
+
     if (requestedReauthId) {
       await owner.orgStub.updateWorkspaceIntegration(
         stateData.workspace_id,
@@ -964,10 +983,17 @@ export async function handleSlackOAuthCallback({
         throw upsertErr;
       }
 
-      if (requestedReauthId && previousTeamId && previousTeamId !== teamId) {
+      if (
+        requestedReauthId &&
+        previousTeamId &&
+        previousTeamId !== teamId &&
+        previousTeamRecordUpdatedAt !== null
+      ) {
         const previousRegistry = getSlackTeamRegistryStub(env, previousTeamId);
         await previousRegistry
-          .removeInstallationsByIds([requestedReauthId])
+          .removeInstallationsByIds([requestedReauthId], {
+            maxUpdatedAt: previousTeamRecordUpdatedAt,
+          })
           .catch(() => {});
       }
     }
@@ -1172,6 +1198,60 @@ function parseContentLength(value: string | null): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+async function fetchSlackEventFile(
+  initialUrl: string,
+  accessToken: string,
+  fileId: string | null,
+): Promise<Response | null> {
+  let currentUrl = initialUrl;
+
+  for (let redirects = 0; redirects <= MAX_SLACK_FILE_REDIRECTS; redirects += 1) {
+    const headers: Record<string, string> = isAllowedSlackFileDownloadUrl(currentUrl)
+      ? { Authorization: `Bearer ${accessToken}` }
+      : {};
+    const response = await fetch(currentUrl, {
+      headers,
+      redirect: "manual",
+    });
+
+    if (!SLACK_FILE_REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
+
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => undefined);
+    if (!location) {
+      console.warn("[slack-events] Slack file redirect missing location header", {
+        fileId,
+        status: response.status,
+      });
+      return null;
+    }
+    if (redirects === MAX_SLACK_FILE_REDIRECTS) {
+      console.warn("[slack-events] Slack file download exceeded redirect limit", {
+        fileId,
+      });
+      return null;
+    }
+
+    let nextUrl: URL;
+    try {
+      nextUrl = validateOutboundHttpUrl(new URL(location, currentUrl), {
+        requireHttps: true,
+        label: "Slack file redirect URL",
+      });
+    } catch {
+      console.warn("[slack-events] blocked unsafe Slack file redirect", {
+        fileId,
+      });
+      return null;
+    }
+    currentUrl = nextUrl.toString();
+  }
+
+  return null;
+}
+
 async function uploadSlackEventFiles(
   env: RouteContext["env"],
   installation: SlackResolvedInstallation,
@@ -1204,11 +1284,16 @@ async function uploadSlackEventFiles(
         continue;
       }
 
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${installation.accessToken}` },
-        redirect: "manual",
-      });
+      const response = await fetchSlackEventFile(
+        url,
+        installation.accessToken,
+        file.id || null,
+      );
+      if (!response) {
+        continue;
+      }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         console.warn("[slack-events] failed to download Slack file", {
           fileId: file.id || null,
           status: response.status,
@@ -1219,6 +1304,7 @@ async function uploadSlackEventFiles(
         response.headers.get("content-length"),
       );
       if (contentLength !== null && contentLength > SLACK_EVENT_FILE_MAX_BYTES) {
+        await response.body?.cancel().catch(() => undefined);
         console.warn("[slack-events] skipping oversized Slack file response", {
           fileId: file.id || null,
           size: contentLength,

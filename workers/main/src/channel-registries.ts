@@ -113,7 +113,10 @@ export class SlackTeamRegistryDO extends DurableObject {
     this.ctx.storage.kv.put(SLACK_INSTALLATIONS_KEY, valid);
   }
 
-  removeInstallationsByIds(integrationIds: string[]): void {
+  removeInstallationsByIds(
+    integrationIds: string[],
+    options?: { maxUpdatedAt?: number },
+  ): void {
     if (!Array.isArray(integrationIds) || integrationIds.length === 0) return;
     const ids = new Set(
       integrationIds.filter(
@@ -121,10 +124,19 @@ export class SlackTeamRegistryDO extends DurableObject {
       ),
     );
     if (ids.size === 0) return;
+    const maxUpdatedAt =
+      typeof options?.maxUpdatedAt === "number" &&
+      Number.isFinite(options.maxUpdatedAt)
+        ? options.maxUpdatedAt
+        : null;
     const current = this.listInstallations();
-    const filtered = current.filter(
-      (record) => !ids.has(record.integration_id),
-    );
+    const filtered = current.filter((record) => {
+      if (!ids.has(record.integration_id)) return true;
+      if (maxUpdatedAt !== null && record.updated_at > maxUpdatedAt) {
+        return true;
+      }
+      return false;
+    });
     if (filtered.length !== current.length) {
       this.replaceInstallations(filtered);
     }
@@ -146,10 +158,17 @@ export class SlackTeamRegistryDO extends DurableObject {
         `Slack team ${record.team_id} is already connected to another workspace`,
       );
     }
+    const existing = records.find(
+      (candidate) => candidate.integration_id === record.integration_id,
+    );
+    const nextUpdatedAt =
+      existing && record.updated_at <= existing.updated_at
+        ? existing.updated_at + 1
+        : record.updated_at;
     const deduped = records.filter(
       (candidate) => candidate.integration_id !== record.integration_id,
     );
-    deduped.unshift(record);
+    deduped.unshift({ ...record, updated_at: nextUpdatedAt });
     this.replaceInstallations(deduped);
   }
 }

@@ -387,8 +387,10 @@ const MSSQL_NEVER_EXEMPT_KEYWORDS = new Set([
  *
  * @param {string} sql
  * @param {"postgres" | "mssql" | "mysql"} dialect
+ * @param {{ backslashEscapes?: boolean }} [options]
  */
-export function tokenizeSql(sql, dialect = "mssql") {
+export function tokenizeSql(sql, dialect = "mssql", options = {}) {
+  const mysqlBackslashEscapes = options.backslashEscapes !== false;
   const tokens = [];
   const len = sql.length;
   let i = 0;
@@ -402,8 +404,15 @@ export function tokenizeSql(sql, dialect = "mssql") {
       continue;
     }
 
-    // Line comment: -- ... \r, \n, or \r\n (and `# ...` in MySQL)
-    if ((ch === "-" && sql[i + 1] === "-") || (dialect === "mysql" && ch === "#")) {
+    // Line comment: -- ... \r, \n, or \r\n (and `# ...` in MySQL).
+    // In MySQL, `--` starts a comment ONLY when followed by whitespace,
+    // a control character (<= 0x20), or end-of-input; otherwise `--` is
+    // subtraction + unary minus (e.g. `SELECT 1--2 INTO OUTFILE ...`).
+    const isDashLineComment =
+      ch === "-" &&
+      sql[i + 1] === "-" &&
+      (dialect !== "mysql" || i + 2 >= len || sql.charCodeAt(i + 2) <= 0x20);
+    if (isDashLineComment || (dialect === "mysql" && ch === "#")) {
       i += ch === "#" ? 1 : 2;
       while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
       if (sql[i] === "\r" && sql[i + 1] === "\n") {
@@ -463,7 +472,7 @@ export function tokenizeSql(sql, dialect = "mssql") {
     if (ch === "'" || isPrefixedString) {
       const start = i;
       const allowBackslashEscape =
-        dialect === "mysql" ||
+        (dialect === "mysql" && mysqlBackslashEscapes) ||
         (dialect === "postgres" && (ch === "E" || ch === "e") && sql[i + 1] === "'");
       i += isPrefixedString ? 2 : 1;
       let closed = false;
@@ -493,7 +502,7 @@ export function tokenizeSql(sql, dialect = "mssql") {
     // Double-quoted identifier (or string in MySQL): "..." (with "" escaping, and \" in MySQL)
     if (ch === '"') {
       const start = i;
-      const allowBackslashEscape = dialect === "mysql";
+      const allowBackslashEscape = dialect === "mysql" && mysqlBackslashEscapes;
       i += 1;
       let closed = false;
       while (i < len) {
@@ -656,7 +665,21 @@ export function tokenizeSql(sql, dialect = "mssql") {
  */
 export function assertReadOnlySql(engine, sql) {
   if (engine !== "postgres" && engine !== "mssql" && engine !== "mysql") return;
-  const lexed = tokenizeSql(sql, engine);
+  if (engine === "mysql") {
+    // Validate under both standard MySQL backslash-escaping and
+    // NO_BACKSLASH_ESCAPES mode so a string breakout cannot occur regardless
+    // of the server's sql_mode without mutating pooled session state.
+    assertReadOnlySqlPass(engine, sql, { backslashEscapes: true });
+    if (sql.includes("\\")) {
+      assertReadOnlySqlPass(engine, sql, { backslashEscapes: false });
+    }
+    return;
+  }
+  assertReadOnlySqlPass(engine, sql);
+}
+
+function assertReadOnlySqlPass(engine, sql, tokenizeOptions) {
+  const lexed = tokenizeSql(sql, engine, tokenizeOptions);
   if (!lexed.ok) fail(lexed.error);
 
   const tokens = lexed.tokens;
@@ -721,6 +744,15 @@ export function assertReadOnlySql(engine, sql) {
 
       // Allow `SHOW CREATE TABLE/VIEW/...` read-only metadata queries.
       if (token.upper === "CREATE" && lead.upper === "SHOW" && idx === leadIndex + 1) {
+        continue;
+      }
+
+      // Allow MySQL's `REPLACE(...)` and `INSERT(...)` string functions inside
+      // already-validated read statements (DML INSERT/REPLACE never take `(` immediately).
+      if (
+        (token.upper === "REPLACE" || token.upper === "INSERT") &&
+        body[idx + 1]?.type === "lparen"
+      ) {
         continue;
       }
 

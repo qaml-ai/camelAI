@@ -105,4 +105,65 @@ describe("admin.oauth.authorize consent screen", () => {
     expect(html).toContain("https://www.cursor.com");
     expect(html).toContain(redirectUri);
   });
+
+  it("handles malformed non-string client_name in stored KV record without crashing", async () => {
+    mockRequireUserContext.mockResolvedValue({
+      user: { id: "user_admin", name: "Ada Admin", email: "ada@camelai.com", is_superuser: true },
+    });
+    mockCanUseSuperuserAccess.mockReturnValue(true);
+
+    const clientId = "admin_mcp_client_malformed";
+    const redirectUri = "http://localhost:8787/callback";
+    const kv = createMockKV({
+      [`admin_mcp_client:${clientId}`]: JSON.stringify({
+        client_id: clientId,
+        client_name: 42,
+        redirect_uris: [redirectUri],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        created_at: Math.floor(Date.now() / 1000),
+      }),
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      code_challenge: "a".repeat(43),
+      code_challenge_method: "S256",
+      state: "state-456",
+      scope: "admin:mcp",
+      resource: "https://camelai.com/api/admin/mcp",
+    });
+    const request = new Request(
+      `https://camelai.com/api/admin/oauth/authorize?${params.toString()}`,
+    );
+
+    const loaderData = await loader({
+      request,
+      context: {
+        cloudflare: {
+          env: {
+            APP_KV: kv,
+            USER: {} as never,
+          },
+        },
+      },
+      params: {},
+    } as never);
+
+    expect(loaderData).toMatchObject({
+      clientId,
+      clientName: null,
+      redirectUri,
+      redirectDestination: "http://localhost:8787",
+    });
+
+    const html = renderToStaticMarkup(
+      <AdminMcpAuthorizePage loaderData={loaderData as never} params={{}} matches={[] as never} />,
+    );
+    expect(html).toContain("Unnamed MCP client");
+    expect(html).toContain(clientId);
+  });
 });

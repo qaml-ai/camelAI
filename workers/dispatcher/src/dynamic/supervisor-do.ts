@@ -87,6 +87,7 @@ export const APP_QUOTA_FLUSH_ROWS_READ = 500_000;
 const APP_QUOTA_FAIL_OPEN_TTL_MS = 10_000;
 
 interface AppQuotaLocal {
+  day: number;
   unflushedRead: number;
   unflushedWritten: number;
   lastFlushAt: number;
@@ -805,7 +806,13 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   private appQuotaState(): AppQuotaLocal {
-    return (this.appQuotaLocal ??= { unflushedRead: 0, unflushedWritten: 0, lastFlushAt: 0, expiresAt: 0, failOpenCount: 0 });
+    const day = currentUtcDayBucket();
+    if (!this.appQuotaLocal || this.appQuotaLocal.day !== day) {
+      // Prior-day buffered quota counters cannot consume today's allowance.
+      // Usage telemetry was emitted separately when each facet was flushed.
+      this.appQuotaLocal = { day, unflushedRead: 0, unflushedWritten: 0, lastFlushAt: 0, expiresAt: 0, failOpenCount: 0 };
+    }
+    return this.appQuotaLocal;
   }
 
   /** Report the unflushed delta to the per-app counter and cache the verdict. */
@@ -815,6 +822,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!ns) return Promise.resolve();
     if (local.inFlight) return local.inFlight;
     const policyKey = `${tier}:${tierQuotasEnforced(this.env)}`;
+    const reportedAt = Date.now();
     const rowsRead = local.unflushedRead;
     const rowsWritten = local.unflushedWritten;
     local.unflushedRead = 0;
@@ -822,7 +830,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const run = (async () => {
       try {
         const stub = ns.get(ns.idFromName(identity.dispatchScriptName));
-        const verdict = await stub.report({ tier, rowsRead, rowsWritten });
+        const verdict = await stub.report({ tier, rowsRead, rowsWritten, now: reportedAt });
         const now = Date.now();
         local.verdict = verdict;
         local.policyKey = policyKey;
@@ -1583,7 +1591,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const epoch = this.conflictEpoch;
     const now = Date.now();
     const identity = await this.ensureIdentity();
-    const accessInfo = identity ? await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName) : null;
+    const accessInfo = identity && tierQuotasEnforced(this.env)
+      ? await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName) : null;
     const quotaTier = resolveQuotaTier(accessInfo?.quota_tier ?? identity?.quotaTier ?? quotaTierInput);
     const limits = quotaLimitsForTier(quotaTier, this.env);
     const quotaState = await this.loadQuotaState();

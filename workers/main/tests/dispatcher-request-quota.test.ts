@@ -27,7 +27,7 @@ function gateFixture(tier: AppQuotaTier, mode: string) {
 function routerFixture(tier: AppQuotaTier, mode: string) {
   const writeDataPoint = vi.fn();
   const fetch = vi.fn(async () => new Response(null, { status: 204 }));
-  const rpcCall = vi.fn(async () => 42);
+  const rpcCall = vi.fn(async () => ({ ok: true, value: 42 }));
   const env = {
     APP_TIER_QUOTA_MODE: mode,
     APP_USAGE_AE: { writeDataPoint },
@@ -101,7 +101,7 @@ describe('request tier quotas', () => {
   });
 });
 
-function wrapperFixture(tier: AppQuotaTier, mode: string, usage: { read?: number; written?: number; size?: number; dailyRead?: number; dailyWritten?: number }) {
+function wrapperFixture(tier: AppQuotaTier, mode: string, usage: { read?: number; written?: number; size?: number; dailyRead?: number; dailyWritten?: number }, constructorWrites = false) {
   const record: DynamicWorkerBundleRecord = {
     schemaVersion: 2, appId: 'world-market-pulse--gdkwju', scriptName: 'world-market-pulse',
     dispatchScriptName: 'world-market-pulse--gdkwju', orgId: 'org-test', orgSlug: 'gdkwju', workspaceId: 'ws-test',
@@ -112,10 +112,20 @@ function wrapperFixture(tier: AppQuotaTier, mode: string, usage: { read?: number
   const executable = generateDynamicWorkerWrapperSource(record)
     .replace(/^import\s+.*$/gm, '')
     .replace(/^export\s+class\s+/gm, 'class ')
-    .replace(/^export\s+default\s+[\s\S]*$/m, '');
+    .replace(/^export\s+default\s+[\s\S]*$/m, '')
+    .replace('import(USER_MAIN_MODULE)', 'Promise.resolve(__testUserModule)');
   class FakeDurableObject { constructor(public ctx: unknown, public env: unknown) {} }
-  const Wrapper = new Function('DurableObject', `"use strict";\n${executable}\nreturn ChiridionMeteredDurableObject;`)(FakeDurableObject) as new(ctx: unknown, env: unknown) => {
-    __userInstancePromise: Promise<unknown>;
+  const constructorCall = vi.fn();
+  const Wrapper = new Function('DurableObject', '__testUserModule', `"use strict";\n${executable}\nreturn Store;`)(FakeDurableObject, {
+    Store: class {
+      constructor(ctx: { storage: { sql: { exec(): unknown } } }) {
+        constructorCall();
+        ctx.storage.sql.exec();
+      }
+      async fetch() { return new Response('ok'); }
+    },
+  }) as new(ctx: unknown, env: unknown) => {
+    __userInstancePromise?: Promise<unknown>;
     fetch(request: Request): Promise<Response>;
     __chiridionCallMethod(method: string, args: unknown[]): Promise<unknown>;
     __chiridionFlushMetrics(): { rowsWritten: number; rowsRead: number };
@@ -139,11 +149,13 @@ function wrapperFixture(tier: AppQuotaTier, mode: string, usage: { read?: number
     __CHIRIDION_DAILY_ROWS_WRITTEN: usage.dailyWritten ?? 0,
     __CHIRIDION_QUOTA_REPORTER: { reportQuotaTrip },
   });
-  wrapper.__userInstancePromise = Promise.resolve({
-    fetch: async () => { sql.exec(); return new Response('ok'); },
-    write: async () => { sql.exec(); return 'ok'; },
-  });
-  return { wrapper, reportQuotaTrip, waitUntil };
+  if (!constructorWrites) {
+    wrapper.__userInstancePromise = Promise.resolve({
+      fetch: async () => { sql.exec(); return new Response('ok'); },
+      write: async () => { sql.exec(); return 'ok'; },
+    });
+  }
+  return { wrapper, reportQuotaTrip, waitUntil, constructorCall };
 }
 
 describe('generated wrapper tier quota delivery', () => {
@@ -197,5 +209,21 @@ describe('generated wrapper tier quota delivery', () => {
     expect((await wrapper.fetch(new Request('https://app.example'))).status).toBe(200);
     expect(wrapper.__chiridionFlushMetrics().rowsWritten).toBe(2);
     expect((await wrapper.fetch(new Request('https://app.example'))).status).toBe(200);
+  });
+
+  it('retries a quota-limited constructor after midnight instead of caching its rejection', async () => {
+    let now = Date.UTC(2026, 10, 30, 23, 59, 59);
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const { wrapper, constructorCall } = wrapperFixture('free', 'enforce', { dailyWritten: 100_000, written: 1 }, true);
+    const blocked = await wrapper.fetch(new Request('https://app.example'));
+    expect(blocked.status).toBe(429);
+    expect(await blocked.text()).toBe(quotaExceededMessage('free', 'daily_rows_written'));
+    expect(wrapper.__userInstancePromise).toBeUndefined();
+    now += 2_000;
+    const recovered = await wrapper.fetch(new Request('https://app.example'));
+    expect(recovered.status).toBe(200);
+    expect(await recovered.text()).toBe('ok');
+    expect(constructorCall).toHaveBeenCalledTimes(2);
+    expect(wrapper.__chiridionFlushMetrics().rowsWritten).toBe(2);
   });
 });

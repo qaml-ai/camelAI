@@ -850,6 +850,11 @@ class ChiridionMeteredDurableObject extends DurableObject {
           throw new Error("Durable Object class not found in user bundle: " + className);
         }
         return new UserClass(this.__rawCtx, this.__tenantEnv);
+      }).catch((error) => {
+        // A quota-limited constructor can succeed after midnight or a limit
+        // change. Keep unrelated constructor failures cached as before.
+        if (error?.code === "CHIRIDION_QUOTA_EXCEEDED") this.__userInstancePromise = undefined;
+        throw error;
       });
     }
     return this.__userInstancePromise;

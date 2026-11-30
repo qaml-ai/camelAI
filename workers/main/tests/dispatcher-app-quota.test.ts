@@ -243,6 +243,41 @@ describe('per-app daily quota', () => {
     expect(observed(ae)).toHaveLength(1);
   });
 
+  it('does not charge buffered previous-day writes to the next UTC day', async () => {
+    const yesterday = Date.UTC(2026, 10, 29, 23, 59, 59);
+    const today = yesterday + 1_000;
+    vi.setSystemTime(yesterday);
+    const { ns, report, env } = makeAppQuotaNamespace({ mode: 'enforce' });
+    const shard = makeShard(ns, [], undefined, env);
+    await expect(shard.check(1, 'free')).resolves.toBeNull();
+    shard.note(1, 'free', 0, 900); // Below the flush threshold; still buffered at midnight.
+    await shard.drain();
+    expect(report).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(today);
+    await ns.get(appId).report({ tier: 'free', rowsRead: 0, rowsWritten: 99_500, now: today });
+    await expect(shard.check(1, 'free')).resolves.toBeNull();
+    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ rowsWritten: 0, now: today }));
+
+    shard.note(1, 'free', 0, 500);
+    vi.advanceTimersByTime(31_000);
+    await expect(shard.check(1, 'free')).resolves.toMatchObject({ over: true, reason: 'app_daily_rows_written', observed: 100_000 });
+  });
+
+  it('ignores a late previous-day report after the aggregate has advanced to today', async () => {
+    const yesterday = Date.UTC(2026, 10, 29, 23, 59, 59);
+    const today = yesterday + 1_000;
+    const { ns } = makeAppQuotaNamespace({ mode: 'enforce' });
+    const stub = ns.get(appId);
+    await stub.report({ tier: 'free', rowsRead: 0, rowsWritten: 100, now: yesterday });
+    await stub.report({ tier: 'free', rowsRead: 0, rowsWritten: 99_999, now: today });
+
+    const late = await stub.report({ tier: 'free', rowsRead: 0, rowsWritten: 500_000, now: yesterday });
+    expect(late).toMatchObject({ over: false, day: currentUtcDayBucket(today) });
+    const current = await stub.report({ tier: 'free', rowsRead: 0, rowsWritten: 1, now: today });
+    expect(current).toMatchObject({ over: true, observed: 100_000, day: currentUtcDayBucket(today) });
+  });
+
   it('caches the verdict without a per-request round trip', async () => {
     const { ns, report } = makeAppQuotaNamespace();
     const s = makeShard(ns);

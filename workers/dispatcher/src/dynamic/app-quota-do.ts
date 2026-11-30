@@ -34,6 +34,9 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
       const stored = await this.ctx.storage.get<AppQuotaState>(APP_QUOTA_STATE_KEY);
       this.state = stored ?? { day, rowsRead: 0, rowsWritten: 0 };
     }
+    // A prior-day report may arrive after a newer shard already advanced the day.
+    // Never roll the aggregate back or count old usage against the new allowance.
+    if (this.state.day > day) return checkAppQuota({ tier: input.tier, ...this.state }, this.env);
     let dirty = false;
     if (this.state.day !== day) {
       this.state = { day, rowsRead: 0, rowsWritten: 0 };

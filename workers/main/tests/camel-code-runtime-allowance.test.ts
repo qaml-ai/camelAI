@@ -111,7 +111,11 @@ function failingCounter(method: "getCamelCodeDailyAllowance" | "reserveCamelCode
           get(target, key) {
             if (key === method) return () => { throw new Error("private storage failure"); };
             const value = Reflect.get(target, key);
-            return typeof value === "function" ? value.bind(target) : value;
+            // RPC methods proxy property access too: `.bind` would call a
+            // remote method named "bind" rather than bind a local function.
+            return typeof value === "function"
+              ? (...args: unknown[]) => Reflect.apply(value, target, args)
+              : value;
           },
         });
       },

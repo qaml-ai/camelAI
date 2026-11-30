@@ -388,11 +388,17 @@ function __camelAiWrapWorkflowStepForSecureFetch(step, secureFetch) {
   });
 }
 
-function __camelAiInstallWorkflowConnectionsFacade(instance) {
-  const restoreFetch = __camelAiInstallWorkflowSecureFetch(instance);
-  const originalEnv = instance.env;
-  if (!originalEnv || typeof originalEnv !== "object" || (!originalEnv.CONNECTIONS && !originalEnv.TOOLS)) {
-    return restoreFetch;
+const __camelAiWrappedWorkflowEnvs = new WeakSet();
+
+function __camelAiWrapWorkflowEnv(originalEnv) {
+  __camelAiPatchGlobalFetch(originalEnv?.SECURE_FETCH);
+  if (
+    !originalEnv ||
+    typeof originalEnv !== "object" ||
+    __camelAiWrappedWorkflowEnvs.has(originalEnv) ||
+    (!originalEnv.CONNECTIONS && !originalEnv.TOOLS)
+  ) {
+    return originalEnv;
   }
   const tools = originalEnv.TOOLS ? __camelAiCreateToolsFacade(originalEnv.TOOLS) : undefined;
   const connections = __camelAiCreateConnectionsFacade(originalEnv.CONNECTIONS || {}, tools);
@@ -403,6 +409,22 @@ function __camelAiInstallWorkflowConnectionsFacade(instance) {
       return Reflect.get(target, property, receiver);
     },
   });
+  __camelAiWrappedWorkflowEnvs.add(wrappedEnv);
+  return wrappedEnv;
+}
+
+function __camelAiInstallWorkflowConnectionsFacade(instance) {
+  const restoreFetch = __camelAiInstallWorkflowSecureFetch(instance);
+  const originalEnv = instance.env;
+  if (
+    !originalEnv ||
+    typeof originalEnv !== "object" ||
+    __camelAiWrappedWorkflowEnvs.has(originalEnv) ||
+    (!originalEnv.CONNECTIONS && !originalEnv.TOOLS)
+  ) {
+    return restoreFetch;
+  }
+  const wrappedEnv = __camelAiWrapWorkflowEnv(originalEnv);
   Object.defineProperty(instance, "env", {
     configurable: true,
     enumerable: true,
@@ -422,6 +444,10 @@ export function prepareDeterministicAutomationRuntimeSource(source: string): str
     ),
     String.raw`
 export class AutomationWorkflow extends __CamelAiUserAutomationWorkflow {
+  constructor(ctx, env) {
+    super(ctx, __camelAiWrapWorkflowEnv(env));
+  }
+
   async run(event, step) {
     const restoreFetch = __camelAiInstallWorkflowConnectionsFacade(this);
     const secureStep = __camelAiWrapWorkflowStepForSecureFetch(step, this.env?.SECURE_FETCH);

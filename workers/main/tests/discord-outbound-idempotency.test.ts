@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { ChannelTools } from "../src/chat-channels.js";
-import { CodeModeToolsBinding } from "../src/code-mode-tools.js";
+import { __testing } from "../src/code-mode-tools.js";
+
+const { CodeModeToolsExecutor } = __testing;
 
 describe("Discord proactive outbound idempotency", () => {
   it("derives the same first send operation from a persisted parent tool id after restart", async () => {
     const operations: string[] = [];
     const makeBinding = () => {
-      const fake = Object.create(CodeModeToolsBinding.prototype) as {
+      const fake = Object.create(CodeModeToolsExecutor.prototype) as {
         ctx: { props: Record<string, unknown> };
         discordSendInvocationCount: number;
       };
@@ -34,7 +36,7 @@ describe("Discord proactive outbound idempotency", () => {
       });
       return fake;
     };
-    const send = (CodeModeToolsBinding.prototype as unknown as {
+    const send = (CodeModeToolsExecutor.prototype as unknown as {
       sendDiscordMessage(args: Record<string, unknown>): Promise<unknown>;
     }).sendDiscordMessage;
 

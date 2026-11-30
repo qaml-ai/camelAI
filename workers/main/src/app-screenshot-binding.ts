@@ -35,16 +35,17 @@ export interface AppScreenshotCaptureResult {
 /**
  * Virtual binding for capturing deployed workspace app screenshots via Browser
  * Rendering. Private apps route through the dispatcher service binding.
+ *
+ * IMPORTANT: Keep all internal helpers module-scoped (never prototype methods
+ * or getters, even TypeScript `private` ones) because Workers RPC exposes
+ * every method and getter on a `WorkerEntrypoint` prototype.
  */
 export class AppScreenshotBinding extends WorkerEntrypoint<
   AppScreenshotBindingEnv,
   AppScreenshotBindingProps
 > {
-  private get context(): AppScreenshotBindingProps {
-    return this.ctx.props;
-  }
-
   async capture(input: AppScreenshotCaptureInput): Promise<AppScreenshotCaptureResult> {
+    const context = this.ctx.props;
     const scriptName = input.scriptName?.trim();
     if (!scriptName) {
       throw new Error('scriptName is required');
@@ -56,19 +57,19 @@ export class AppScreenshotBinding extends WorkerEntrypoint<
       throw new Error('Screenshot capture requires the DISPATCHER binding');
     }
 
-    const orgStub = this.env.ORG.get(this.env.ORG.idFromName(this.context.orgId));
+    const orgStub = this.env.ORG.get(this.env.ORG.idFromName(context.orgId));
     const script = await orgStub.getWorkerScript(scriptName);
     if (!script) {
       throw new Error(`App not found: ${scriptName}`);
     }
-    if (script.workspace_id !== this.context.workspaceId) {
+    if (script.workspace_id !== context.workspaceId) {
       throw new Error(`App ${scriptName} is not in this workspace`);
     }
 
     const path = input.path?.trim() || '/';
     const targetUrl = await buildWorkspaceAppUrl(
       this.env,
-      this.context,
+      context,
       scriptName,
       path,
     );
@@ -80,13 +81,13 @@ export class AppScreenshotBinding extends WorkerEntrypoint<
     const image = await captureAppScreenshotBuffer(
       this.env.BROWSER,
       this.env as WorkspaceAppFetcherEnv & { DISPATCHER: NonNullable<WorkspaceAppFetcherEnv['DISPATCHER']> },
-      this.context,
+      context,
       {
         targetUrl,
         logContext: {
           scriptName,
-          orgId: this.context.orgId,
-          workspaceId: this.context.workspaceId,
+          orgId: context.orgId,
+          workspaceId: context.workspaceId,
           width,
           height,
         },

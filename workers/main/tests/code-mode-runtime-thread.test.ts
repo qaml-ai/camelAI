@@ -5,14 +5,16 @@
  * CHAT_THREAD.
  */
 import { describe, expect, it, vi } from "vitest";
-import { CodeModeToolsBinding } from "../src/code-mode-tools";
+import { __testing } from "../src/code-mode-tools";
+
+const { CodeModeToolsExecutor } = __testing;
 
 const PROPS = { orgId: "org1", workspaceId: "ws1", threadId: "thread1", userId: "user1" };
 type Method = (this: unknown, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
-const methods = CodeModeToolsBinding.prototype as unknown as Record<string, Method>;
+const methods = CodeModeToolsExecutor.prototype as unknown as Record<string, Method>;
 
 function binding(org: Record<string, unknown>) {
-  const instance = Object.create(CodeModeToolsBinding.prototype) as Record<string, unknown>;
+  const instance = Object.create(CodeModeToolsExecutor.prototype) as Record<string, unknown>;
   const chatThread = vi.fn(() => { throw new Error("CHAT_THREAD must not be used"); });
   Object.assign(instance, { ctx: { props: PROPS }, env: { CHAT_THREAD: { idFromName: chatThread, get: chatThread } } });
   Object.defineProperty(instance, "orgStub", { value: org });

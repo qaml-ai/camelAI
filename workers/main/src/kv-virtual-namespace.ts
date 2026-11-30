@@ -30,28 +30,29 @@ async function normalizePutValue(
   return new Response(value).arrayBuffer();
 }
 
+function kvScopedKey(props: KVVirtualNamespaceProps, key: string): string {
+  if (!key) throw new Error("KV key must not be empty");
+  return `${USER_KV_PREFIX}/${props.workspaceId}/${props.appId}/${props.namespaceId}/${key}`;
+}
+
+function kvScopedPrefix(props: KVVirtualNamespaceProps, prefix = ""): string {
+  return `${USER_KV_PREFIX}/${props.workspaceId}/${props.appId}/${props.namespaceId}/${prefix}`;
+}
+
+function kvUnscopedKey(props: KVVirtualNamespaceProps, key: string): string {
+  const prefix = `${USER_KV_PREFIX}/${props.workspaceId}/${props.appId}/${props.namespaceId}/`;
+  return key.startsWith(prefix) ? key.slice(prefix.length) : key;
+}
+
+/**
+ * IMPORTANT: Keep all internal helpers module-scoped (never prototype methods
+ * or getters, even TypeScript `private` ones) because Workers RPC exposes
+ * every method and getter on a `WorkerEntrypoint` prototype.
+ */
 export class KVVirtualNamespace extends WorkerEntrypoint<KVVirtualNamespaceEnv, KVVirtualNamespaceProps> {
-  private get namespaceId(): string {
-    return this.ctx.props.namespaceId;
-  }
-
-  private scopedKey(key: string): string {
-    if (!key) throw new Error("KV key must not be empty");
-    return `${USER_KV_PREFIX}/${this.ctx.props.workspaceId}/${this.ctx.props.appId}/${this.namespaceId}/${key}`;
-  }
-
-  private scopedPrefix(prefix = ""): string {
-    return `${USER_KV_PREFIX}/${this.ctx.props.workspaceId}/${this.ctx.props.appId}/${this.namespaceId}/${prefix}`;
-  }
-
-  private unscopedKey(key: string): string {
-    const prefix = `${USER_KV_PREFIX}/${this.ctx.props.workspaceId}/${this.ctx.props.appId}/${this.namespaceId}/`;
-    return key.startsWith(prefix) ? key.slice(prefix.length) : key;
-  }
-
   async get(key: string, options?: KVGetOptions): Promise<unknown> {
     const type = getType(options);
-    return (this.env.APP_KV as any).get(this.scopedKey(key), type);
+    return (this.env.APP_KV as any).get(kvScopedKey(this.ctx.props, key), type);
   }
 
   async getWithMetadata<Metadata = unknown>(
@@ -59,7 +60,7 @@ export class KVVirtualNamespace extends WorkerEntrypoint<KVVirtualNamespaceEnv, 
     options?: KVGetOptions,
   ): Promise<KVNamespaceGetWithMetadataResult<unknown, Metadata>> {
     const type = getType(options);
-    return (this.env.APP_KV as any).getWithMetadata(this.scopedKey(key), type);
+    return (this.env.APP_KV as any).getWithMetadata(kvScopedKey(this.ctx.props, key), type);
   }
 
   async put(
@@ -68,7 +69,7 @@ export class KVVirtualNamespace extends WorkerEntrypoint<KVVirtualNamespaceEnv, 
     options?: KVNamespacePutOptions,
   ): Promise<void> {
     await this.env.APP_KV.put(
-      this.scopedKey(key),
+      kvScopedKey(this.ctx.props, key),
       await normalizePutValue(value),
       options,
     );
@@ -76,16 +77,16 @@ export class KVVirtualNamespace extends WorkerEntrypoint<KVVirtualNamespaceEnv, 
 
   async delete(keys: string | string[]): Promise<void> {
     if (Array.isArray(keys)) {
-      await Promise.all(keys.map((key) => this.env.APP_KV.delete(this.scopedKey(key))));
+      await Promise.all(keys.map((key) => this.env.APP_KV.delete(kvScopedKey(this.ctx.props, key))));
       return;
     }
-    await this.env.APP_KV.delete(this.scopedKey(keys));
+    await this.env.APP_KV.delete(kvScopedKey(this.ctx.props, keys));
   }
 
   async list<Metadata = unknown>(
     options?: KVNamespaceListOptions,
   ): Promise<KVNamespaceListResult<Metadata>> {
-    const prefix = this.scopedPrefix(options?.prefix);
+    const prefix = kvScopedPrefix(this.ctx.props, options?.prefix);
     const result = await this.env.APP_KV.list<Metadata>({
       ...options,
       prefix,
@@ -94,7 +95,7 @@ export class KVVirtualNamespace extends WorkerEntrypoint<KVVirtualNamespaceEnv, 
       ...result,
       keys: result.keys.map((key) => ({
         ...key,
-        name: this.unscopedKey(key.name),
+        name: kvUnscopedKey(this.ctx.props, key.name),
       })),
     };
   }

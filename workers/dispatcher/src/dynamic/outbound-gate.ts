@@ -172,53 +172,65 @@ function discardBody(response: Response): void {
   } catch {}
 }
 
-export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGateProps> {
-  private requestCount = 0;
+const outboundGateRequestCounts = new WeakMap<OutboundGate, number>();
 
-  private blockedResponse(
-    quotaTier: AppQuotaTier,
-    maxSubrequests: number,
-    detail: { reason: string; redirectedFrom?: string } | 'budget',
-  ): Response {
-    emitAppUsageMetric(this.env.APP_USAGE_AE, {
-      dispatchScriptName: this.ctx.props?.dispatchScriptName ?? 'unknown',
-      orgId: this.ctx.props?.orgId ?? '',
-      eventKind: 'outbound_blocked',
-      quotaTier,
-      subrequests: detail === 'budget' ? this.requestCount : 1,
-      quotaTripped: true,
-    });
-    if (detail === 'budget') {
-      return new Response(
-        JSON.stringify({ error: 'Outbound subrequest budget exceeded', limit: maxSubrequests }),
-        { status: 429, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
+function outboundBlockedResponse(
+  env: OutboundGateEnv,
+  props: OutboundGateProps | undefined,
+  requestCount: number,
+  quotaTier: AppQuotaTier,
+  maxSubrequests: number,
+  detail: { reason: string; redirectedFrom?: string } | 'budget',
+): Response {
+  emitAppUsageMetric(env.APP_USAGE_AE, {
+    dispatchScriptName: props?.dispatchScriptName ?? 'unknown',
+    orgId: props?.orgId ?? '',
+    eventKind: 'outbound_blocked',
+    quotaTier,
+    subrequests: detail === 'budget' ? requestCount : 1,
+    quotaTripped: true,
+  });
+  if (detail === 'budget') {
     return new Response(
-      JSON.stringify({
-        error: 'Outbound request blocked by platform egress policy',
-        reason: detail.reason,
-        ...(detail.redirectedFrom ? { redirected_from: detail.redirectedFrom } : {}),
-      }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } },
+      JSON.stringify({ error: 'Outbound subrequest budget exceeded', limit: maxSubrequests }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } },
     );
   }
+  return new Response(
+    JSON.stringify({
+      error: 'Outbound request blocked by platform egress policy',
+      reason: detail.reason,
+      ...(detail.redirectedFrom ? { redirected_from: detail.redirectedFrom } : {}),
+    }),
+    { status: 403, headers: { 'Content-Type': 'application/json' } },
+  );
+}
 
+/**
+ * IMPORTANT: Keep all internal helpers module-scoped (never prototype methods,
+ * even TypeScript `private` ones) because Workers RPC exposes every method and
+ * getter on a `WorkerEntrypoint` prototype.
+ */
+export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGateProps> {
   async fetch(request: Request): Promise<Response> {
     const quotaTier = resolveQuotaTier(this.ctx.props?.quotaTier);
     const limits = quotaLimitsForTier(quotaTier);
     const maxSubrequests = this.ctx.props?.maxSubrequests ?? limits?.maxSubrequestsPerRequest ?? 0;
 
-    if (maxSubrequests > 0 && this.requestCount >= maxSubrequests) {
-      return this.blockedResponse(quotaTier, maxSubrequests, 'budget');
+    let requestCount = outboundGateRequestCounts.get(this) ?? 0;
+    if (maxSubrequests > 0 && requestCount >= maxSubrequests) {
+      return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, 'budget');
     }
 
     const check = classifyOutboundUrl(request.url);
     if (!check.allowed) {
-      return this.blockedResponse(quotaTier, maxSubrequests, { reason: check.reason });
+      return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, {
+        reason: check.reason,
+      });
     }
 
-    this.requestCount += 1;
+    requestCount += 1;
+    outboundGateRequestCounts.set(this, requestCount);
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-do-bridge');
     headers.delete(MIGRATION_SIG_HEADER);
@@ -247,7 +259,7 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
       const nextCheck = classifyOutboundUrl(next.toString());
       if (!nextCheck.allowed) {
         discardBody(response);
-        return this.blockedResponse(quotaTier, maxSubrequests, {
+        return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, {
           reason: nextCheck.reason,
           redirectedFrom: url.toString(),
         });
@@ -257,9 +269,9 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
         throw new TypeError(`Too many redirects following ${request.url}`);
       }
       // Each followed hop is a subrequest of its own.
-      if (maxSubrequests > 0 && this.requestCount >= maxSubrequests) {
+      if (maxSubrequests > 0 && requestCount >= maxSubrequests) {
         discardBody(response);
-        return this.blockedResponse(quotaTier, maxSubrequests, 'budget');
+        return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, 'budget');
       }
 
       const switchToGet =
@@ -281,7 +293,8 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
         headers.delete('cookie');
       }
       discardBody(response);
-      this.requestCount += 1;
+      requestCount += 1;
+      outboundGateRequestCounts.set(this, requestCount);
       url = nextCheck.url;
     }
   }

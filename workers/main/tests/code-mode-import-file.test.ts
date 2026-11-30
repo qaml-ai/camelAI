@@ -4,16 +4,18 @@
  * argument with a signed link to that file; the tool reads only such links.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CODE_MODE_TOOL_DEFINITIONS, CodeModeToolsBinding } from "../src/code-mode-tools";
+import { CODE_MODE_TOOL_DEFINITIONS, __testing } from "../src/code-mode-tools";
 import { agentMcpTools } from "../src/routes/agent-mcp";
+
+const { CodeModeToolsExecutor } = __testing;
 
 const RUNTIME = "https://agents.test";
 const PROPS = { orgId: "org1", workspaceId: "ws1", threadId: "thread1", userId: "user1" };
 type Method = (this: unknown, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
-const methods = CodeModeToolsBinding.prototype as unknown as Record<string, Method>;
+const methods = CodeModeToolsExecutor.prototype as unknown as Record<string, Method>;
 
 function binding(props: Record<string, unknown> = PROPS) {
-  const instance = Object.create(CodeModeToolsBinding.prototype) as Record<string, unknown>;
+  const instance = Object.create(CodeModeToolsExecutor.prototype) as Record<string, unknown>;
   const writes: Array<{ destination: unknown; path: string; bytes: string; contentType?: string }> = [];
   Object.assign(instance, { ctx: { props }, env: { AGENT_RUNTIME_URL: RUNTIME } });
   Object.defineProperty(instance, "writeMoveDestinationFile", {

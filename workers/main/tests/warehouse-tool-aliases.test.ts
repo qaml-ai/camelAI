@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { CodeModeToolsBinding } from "../src/code-mode-tools.js";
+import { CodeModeToolsBinding, __testing } from "../src/code-mode-tools.js";
+
+const { CodeModeToolsExecutor } = __testing;
 
 describe("hidden warehouse tool aliases", () => {
   it("keeps the aliases callable but hidden from discovery", async () => {
@@ -28,13 +30,13 @@ describe("hidden warehouse tool aliases", () => {
       ),
     };
 
-    await CodeModeToolsBinding.prototype.callTool.call(
-      binding,
+    await CodeModeToolsExecutor.prototype.callTool.call(
+      binding as never,
       "warehouse_run_code",
       { code: "print(1)" },
     );
-    await CodeModeToolsBinding.prototype.callTool.call(
-      binding,
+    await CodeModeToolsExecutor.prototype.callTool.call(
+      binding as never,
       "warehouse_list_connections",
       {},
     );

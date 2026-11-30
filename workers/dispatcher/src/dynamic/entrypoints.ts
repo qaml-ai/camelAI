@@ -18,6 +18,7 @@ import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutc
 import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic, type RouterDiagnosticContext } from './router-diagnostics';
+import { assertValidClassIdentifier } from './wrapper-generator';
 
 export interface EntrypointsEnv {
   APP_KV: KVNamespace;
@@ -32,6 +33,7 @@ export interface TenantDoRouterProps {
   quotaTier?: AppQuotaTier;
   bundleR2Key?: string;
   runtimeMode?: AppRuntimeMode;
+  classNames?: string[];
 }
 
 const HEX_DO_ID_RE = /^[0-9a-f]{64}$/i;
@@ -144,71 +146,85 @@ function cancelRequestBody(request: Request): void {
   } catch {}
 }
 
+const tenantDoRouterHopCounts = new WeakMap<TenantDoRouter, number>();
+
+function enforceTenantDoHopBudget(router: TenantDoRouter, props?: TenantDoRouterProps): void {
+  const tier = resolveQuotaTier(props?.quotaTier);
+  const limits = quotaLimitsForTier(tier);
+  const maxHops = limits?.maxDoHopsPerRequest ?? 0;
+  const hopCount = tenantDoRouterHopCounts.get(router) ?? 0;
+  if (maxHops > 0 && hopCount >= maxHops) {
+    throw new Error(`Durable Object fan-out budget exceeded (${maxHops} hops per request)`);
+  }
+  tenantDoRouterHopCounts.set(router, hopCount + 1);
+}
+
+async function resolveCanonicalObjectId(
+  env: EntrypointsEnv,
+  appId: string,
+  className: string,
+  rawObjectId: string,
+  diagnostic?: RouterDiagnostic,
+): Promise<string> {
+  diagnostic?.phase('alias.lookup.before', { rawKind: diagnosticObjectKind(rawObjectId) });
+  if (HEX_DO_ID_RE.test(rawObjectId)) {
+    const aliased = await env.APP_KV.get(dynamicDoAliasKey(appId, className, rawObjectId));
+    diagnostic?.phase('alias.lookup.after', {
+      found: Boolean(aliased), aliasKind: aliased ? diagnosticObjectKind(aliased) : undefined,
+      aliasHash: aliased ? diagnosticId(aliased) : undefined,
+    });
+    if (aliased) return aliased;
+  }
+  diagnostic?.phase('alias.identity', { canonicalHash: diagnosticId(rawObjectId) });
+  return rawObjectId;
+}
+
+async function getTenantDoSupervisor(
+  env: EntrypointsEnv,
+  props: TenantDoRouterProps | undefined,
+  appId: string,
+  className: string,
+  rawObjectId: string,
+  diagnostic?: RouterDiagnostic,
+): Promise<{
+  stub: DurableObjectStub<TenantObjectSupervisorDO>;
+  identity: SupervisorIdentity;
+}> {
+  if (!env.TENANT_DO_SUPERVISOR) {
+    throw new Error('TENANT_DO_SUPERVISOR binding is not configured on dispatcher');
+  }
+  const canonicalId = await resolveCanonicalObjectId(env, appId, className, rawObjectId, diagnostic);
+  const supervisorKey = `${appId}:${className}:${canonicalId}`;
+  diagnostic?.phase('supervisor.stub.before', { canonicalHash: diagnosticId(canonicalId), canonicalKind: diagnosticObjectKind(canonicalId) });
+  const stub = env.TENANT_DO_SUPERVISOR.get(
+    env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey),
+  );
+  diagnostic?.phase('supervisor.stub.created');
+  return {
+    stub,
+    identity: {
+      supervisorKey,
+      dispatchScriptName: appId,
+      className,
+      objectId: canonicalId,
+      ...(props?.bundleR2Key ? { bundleR2Key: props.bundleR2Key } : {}),
+      ...(props?.quotaTier ? { quotaTier: props.quotaTier } : {}),
+      ...(props?.runtimeMode ? { runtimeMode: props.runtimeMode } : {}),
+    },
+  };
+}
+
+function isAllowedTenantDoClass(props: TenantDoRouterProps | undefined, className: string): boolean {
+  if (!Array.isArray(props?.classNames)) return true;
+  return props.classNames.includes(className);
+}
+
+/**
+ * IMPORTANT: Keep all internal helpers module-scoped (never prototype methods,
+ * even TypeScript `private` ones) because Workers RPC exposes every method and
+ * getter on a `WorkerEntrypoint` prototype.
+ */
 export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRouterProps> {
-  private hopCount = 0;
-
-  private enforceHopBudget(): void {
-    const tier = resolveQuotaTier(this.ctx.props?.quotaTier);
-    const limits = quotaLimitsForTier(tier);
-    const maxHops = limits?.maxDoHopsPerRequest ?? 0;
-    if (maxHops > 0 && this.hopCount >= maxHops) {
-      throw new Error(`Durable Object fan-out budget exceeded (${maxHops} hops per request)`);
-    }
-    this.hopCount += 1;
-  }
-
-  private async resolveCanonicalObjectId(
-    appId: string,
-    className: string,
-    rawObjectId: string,
-    diagnostic?: RouterDiagnostic,
-  ): Promise<string> {
-    diagnostic?.phase('alias.lookup.before', { rawKind: diagnosticObjectKind(rawObjectId) });
-    if (HEX_DO_ID_RE.test(rawObjectId)) {
-      const aliased = await this.env.APP_KV.get(dynamicDoAliasKey(appId, className, rawObjectId));
-      diagnostic?.phase('alias.lookup.after', {
-        found: Boolean(aliased), aliasKind: aliased ? diagnosticObjectKind(aliased) : undefined,
-        aliasHash: aliased ? diagnosticId(aliased) : undefined,
-      });
-      if (aliased) return aliased;
-    }
-    diagnostic?.phase('alias.identity', { canonicalHash: diagnosticId(rawObjectId) });
-    return rawObjectId;
-  }
-
-  private async getSupervisor(
-    appId: string,
-    className: string,
-    rawObjectId: string,
-    diagnostic?: RouterDiagnostic,
-  ): Promise<{
-    stub: DurableObjectStub<TenantObjectSupervisorDO>;
-    identity: SupervisorIdentity;
-  }> {
-    if (!this.env.TENANT_DO_SUPERVISOR) {
-      throw new Error('TENANT_DO_SUPERVISOR binding is not configured on dispatcher');
-    }
-    const canonicalId = await this.resolveCanonicalObjectId(appId, className, rawObjectId, diagnostic);
-    const supervisorKey = `${appId}:${className}:${canonicalId}`;
-    diagnostic?.phase('supervisor.stub.before', { canonicalHash: diagnosticId(canonicalId), canonicalKind: diagnosticObjectKind(canonicalId) });
-    const stub = this.env.TENANT_DO_SUPERVISOR.get(
-      this.env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey),
-    );
-    diagnostic?.phase('supervisor.stub.created');
-    return {
-      stub,
-      identity: {
-        supervisorKey,
-        dispatchScriptName: appId,
-        className,
-        objectId: canonicalId,
-        ...(this.ctx.props?.bundleR2Key ? { bundleR2Key: this.ctx.props.bundleR2Key } : {}),
-        ...(this.ctx.props?.quotaTier ? { quotaTier: this.ctx.props.quotaTier } : {}),
-        ...(this.ctx.props?.runtimeMode ? { runtimeMode: this.ctx.props.runtimeMode } : {}),
-      },
-    };
-  }
-
   async fetchObject(
     appId: string,
     className: string,
@@ -217,13 +233,23 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
   ): Promise<Response> {
     let uploadAbort: AbortController | undefined;
     try {
-      this.enforceHopBudget();
-      const expectedApp = this.ctx.props?.dispatchScriptName;
-      if (expectedApp && appId !== expectedApp) {
+      enforceTenantDoHopBudget(this, this.ctx.props);
+      const expectedApp = this.ctx.props?.dispatchScriptName?.trim();
+      if (!expectedApp || appId !== expectedApp) {
         cancelRequestBody(request);
         return new Response('Cross-app Durable Object access denied', { status: 403 });
       }
-      const { stub, identity } = await this.getSupervisor(appId, className, objectId);
+      try {
+        assertValidClassIdentifier(className);
+      } catch {
+        cancelRequestBody(request);
+        return new Response('Invalid Durable Object class name', { status: 400 });
+      }
+      if (!isAllowedTenantDoClass(this.ctx.props, className)) {
+        cancelRequestBody(request);
+        return new Response('Forbidden Durable Object class', { status: 403 });
+      }
+      const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId);
       const headers = new Headers(request.headers);
       headers.set('x-chiridion-app-id', identity.dispatchScriptName);
       headers.set('x-chiridion-do-class', identity.className);
@@ -264,16 +290,20 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
   ): Promise<unknown> {
     const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject', diagnosticContext);
     diagnostic?.phase('enter', { methodHash: diagnosticId(method), runtimeMode: this.ctx.props?.runtimeMode });
-    this.enforceHopBudget();
-    const expectedApp = this.ctx.props?.dispatchScriptName;
-    if (expectedApp && appId !== expectedApp) {
+    enforceTenantDoHopBudget(this, this.ctx.props);
+    const expectedApp = this.ctx.props?.dispatchScriptName?.trim();
+    if (!expectedApp || appId !== expectedApp) {
       throw new Error('Cross-app Durable Object RPC access denied');
+    }
+    assertValidClassIdentifier(className);
+    if (!isAllowedTenantDoClass(this.ctx.props, className)) {
+      throw new Error('Forbidden Durable Object class');
     }
     if (!method || method === 'fetch' || method.startsWith('__chiridion')) {
       throw new Error(`Disallowed Durable Object RPC method: ${method}`);
     }
     diagnostic?.phase('guards.passed');
-    const { stub, identity } = await this.getSupervisor(appId, className, objectId, diagnostic);
+    const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId, diagnostic);
     // Rejections across an RPC hop can pin its invocation in workerd. Receive
     // failures as data, release that pipeline, and throw in this invocation.
     diagnostic?.phase('supervisor.call.before');
@@ -293,21 +323,28 @@ export interface AlarmMediatorProps {
   quotaTier?: AppQuotaTier;
 }
 
-export class AlarmMediator extends WorkerEntrypoint<EntrypointsEnv, AlarmMediatorProps> {
-  private supervisorStub(): DurableObjectStub<TenantObjectSupervisorDO> {
-    if (!this.env.TENANT_DO_SUPERVISOR) {
-      throw new Error('TENANT_DO_SUPERVISOR binding is not configured');
-    }
-    return this.env.TENANT_DO_SUPERVISOR.get(
-      this.env.TENANT_DO_SUPERVISOR.idFromName(this.ctx.props.supervisorKey),
-    );
+function getAlarmSupervisorStub(
+  env: EntrypointsEnv,
+  props: AlarmMediatorProps | undefined,
+): DurableObjectStub<TenantObjectSupervisorDO> {
+  if (!env.TENANT_DO_SUPERVISOR) {
+    throw new Error('TENANT_DO_SUPERVISOR binding is not configured');
   }
+  const supervisorKey = props?.supervisorKey?.trim();
+  if (!supervisorKey) {
+    throw new Error('AlarmMediator is missing supervisorKey scope');
+  }
+  return env.TENANT_DO_SUPERVISOR.get(
+    env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey),
+  );
+}
 
+export class AlarmMediator extends WorkerEntrypoint<EntrypointsEnv, AlarmMediatorProps> {
   async setAlarm(
     scheduledTimeMs: number,
     options?: DurableObjectSetAlarmOptions,
   ): Promise<void> {
-    await this.supervisorStub().setFacetAlarm(
+    await getAlarmSupervisorStub(this.env, this.ctx.props).setFacetAlarm(
       scheduledTimeMs,
       options,
       this.ctx.props.quotaTier,
@@ -315,11 +352,11 @@ export class AlarmMediator extends WorkerEntrypoint<EntrypointsEnv, AlarmMediato
   }
 
   async getAlarm(options?: DurableObjectGetAlarmOptions): Promise<number | null> {
-    return this.supervisorStub().getFacetAlarm(options);
+    return getAlarmSupervisorStub(this.env, this.ctx.props).getFacetAlarm(options);
   }
 
   async deleteAlarm(options?: DurableObjectSetAlarmOptions): Promise<void> {
-    await this.supervisorStub().deleteFacetAlarm(options);
+    await getAlarmSupervisorStub(this.env, this.ctx.props).deleteFacetAlarm(options);
   }
 }
 
@@ -382,38 +419,47 @@ function forwardNestedResponse(
   return { response: new Response(forwardRpcStream(scope, body, release), response), deferred: true };
 }
 
-export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, CodemodeLoaderProxyProps> {
-  private spawn(id: string | null, spec: CodemodeWorkerSpec): WorkerStub {
-    if (!this.env.USER_APP_LOADER) {
-      throw new Error('USER_APP_LOADER binding is not configured for codemode proxy');
-    }
-    const normalizedModules: Record<string, string | WorkerLoaderModule> = {};
-    for (const [modName, modVal] of Object.entries(spec.modules)) {
-      if (typeof modVal === 'string' && !modName.endsWith('.js') && !modName.endsWith('.py')) {
-        normalizedModules[modName] = { js: modVal };
-      } else {
-        normalizedModules[modName] = modVal;
-      }
-    }
-    const code: WorkerLoaderWorkerCode = {
-      compatibilityDate: spec.compatibilityDate || '2026-07-13',
-      compatibilityFlags: spec.compatibilityFlags ?? ['nodejs_compat'],
-      mainModule: spec.mainModule,
-      modules: normalizedModules,
-      ...(spec.env ? { env: spec.env } : {}),
-      // Always enforce zero raw network egress inside nested codemode sandboxes.
-      globalOutbound: null,
-    };
-    const loader = this.env.USER_APP_LOADER as WorkerLoader & {
-      load?: (c: WorkerLoaderWorkerCode) => WorkerStub;
-    };
-    if (!id && typeof loader.load === 'function') {
-      return loader.load(code);
-    }
-    const scopedId = `cm:${this.ctx.props.dispatchScriptName}:${id ?? crypto.randomUUID()}`;
-    return loader.get(scopedId, () => code);
+function spawnCodemodeWorker(
+  env: EntrypointsEnv,
+  props: CodemodeLoaderProxyProps | undefined,
+  id: string | null,
+  spec: CodemodeWorkerSpec,
+): WorkerStub {
+  if (!env.USER_APP_LOADER) {
+    throw new Error('USER_APP_LOADER binding is not configured for codemode proxy');
   }
+  const dispatchScriptName = props?.dispatchScriptName?.trim();
+  if (!dispatchScriptName) {
+    throw new Error('CodemodeLoaderProxy is missing dispatchScriptName scope');
+  }
+  const normalizedModules: Record<string, string | WorkerLoaderModule> = {};
+  for (const [modName, modVal] of Object.entries(spec.modules)) {
+    if (typeof modVal === 'string' && !modName.endsWith('.js') && !modName.endsWith('.py')) {
+      normalizedModules[modName] = { js: modVal };
+    } else {
+      normalizedModules[modName] = modVal;
+    }
+  }
+  const code: WorkerLoaderWorkerCode = {
+    compatibilityDate: spec.compatibilityDate || '2026-07-13',
+    compatibilityFlags: spec.compatibilityFlags ?? ['nodejs_compat'],
+    mainModule: spec.mainModule,
+    modules: normalizedModules,
+    ...(spec.env ? { env: spec.env } : {}),
+    // Always enforce zero raw network egress inside nested codemode sandboxes.
+    globalOutbound: null,
+  };
+  const loader = env.USER_APP_LOADER as WorkerLoader & {
+    load?: (c: WorkerLoaderWorkerCode) => WorkerStub;
+  };
+  if (!id && typeof loader.load === 'function') {
+    return loader.load(code);
+  }
+  const scopedId = `cm:${dispatchScriptName}:${id ?? crypto.randomUUID()}`;
+  return loader.get(scopedId, () => code);
+}
 
+export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, CodemodeLoaderProxyProps> {
   /**
    * 2-hop RPC execution matching `@cloudflare/codemode`'s DynamicWorkerExecutor:
    * forwards `dispatchers` / `connectors` containing UserApp `RpcTarget`s directly
@@ -426,7 +472,7 @@ export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, Codemo
     method: string,
     args: unknown[],
   ): Promise<unknown> {
-    const worker = this.spawn(id, spec);
+    const worker = spawnCodemodeWorker(this.env, this.ctx.props, id, spec);
     let ep: Record<string, (...a: unknown[]) => Promise<unknown>> | undefined;
     const release = () => {
       disposeQuietly(ep);
@@ -461,7 +507,7 @@ export class CodemodeLoaderProxy extends WorkerEntrypoint<EntrypointsEnv, Codemo
     entrypointName: string | undefined,
     request: Request,
   ): Promise<Response> {
-    const worker = this.spawn(id, spec);
+    const worker = spawnCodemodeWorker(this.env, this.ctx.props, id, spec);
     let ep: Fetcher | undefined;
     const release = () => {
       disposeQuietly(ep);

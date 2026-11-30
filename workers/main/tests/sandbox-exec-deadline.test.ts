@@ -13,7 +13,7 @@ import {
 } from '../src/analysis-service';
 import {
   ANALYSIS_PROJECT_IO_OVERHEAD_MS,
-  CodeModeToolsBinding,
+  __testing as codeModeToolsTesting,
   PROJECT_BUILD_IO_OVERHEAD_MS,
   PROJECT_BUILD_MAX_TIMEOUT_MS,
   ANALYSIS_PROJECT_IO_MAX_OVERHEAD_MS,
@@ -301,10 +301,10 @@ describe('createSandboxExecDeadline', () => {
   });
 });
 
-/** Minimal CodeModeToolsBinding fake: only the analysis binding seam is stubbed. */
+/** Minimal CodeModeToolsExecutor fake: only the analysis binding seam is stubbed. */
 function analysisToolFake(binding: Record<string, unknown>) {
   const events: Array<Record<string, unknown>> = [];
-  const fake = Object.create(CodeModeToolsBinding.prototype) as any;
+  const fake = Object.create(codeModeToolsTesting.CodeModeToolsExecutor.prototype) as any;
   fake.ctx = {
     props: { orgId: 'org1', workspaceId: 'workspace1', threadId: 'thread1', userId: 'user1' },
   };
@@ -325,7 +325,7 @@ describe('analysis tools under a client-side deadline', () => {
       exec: () => new Promise<never>(() => {}),
     });
 
-    const promise = CodeModeToolsBinding.prototype.callTool.call(fake, 'analysis_exec', {
+    const promise = codeModeToolsTesting.CodeModeToolsExecutor.prototype.callTool.call(fake, 'analysis_exec', {
       command: 'python long_job.py',
       timeoutMs: 120_000,
     });
@@ -360,7 +360,7 @@ describe('analysis tools under a client-side deadline', () => {
       }),
     });
 
-    const result = await CodeModeToolsBinding.prototype.callTool.call(fake, 'analysis_exec', {
+    const result = await codeModeToolsTesting.CodeModeToolsExecutor.prototype.callTool.call(fake, 'analysis_exec', {
       command: 'python long_job.py',
       timeoutMs: 120_000,
     }) as Record<string, unknown>;

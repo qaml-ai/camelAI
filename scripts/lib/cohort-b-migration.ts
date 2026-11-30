@@ -2,7 +2,7 @@ import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
   signMigrationRequest,
-} from '../../workers/dispatcher/src/dynamic/migration-protocol.ts';
+} from '../../workers/dispatcher/src/dynamic/migration-protocol';
 
 export interface MigrationShard {
   dispatchScriptName: string;

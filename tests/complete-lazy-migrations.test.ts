@@ -34,6 +34,10 @@ beforeEach(() => vi.clearAllMocks());
 
 const HEX = 'a'.repeat(64);
 const noName = scanBundleSource('env.DO.get(env.DO.newUniqueId())');
+const CHECKED_BINDINGS = { FIRST: 'ns-a', SECOND: 'ns-b' };
+const BINDING_FINGERPRINT = createHash('sha256')
+  .update(JSON.stringify(Object.entries(CHECKED_BINDINGS).sort(([left], [right]) => left.localeCompare(right))))
+  .digest('hex');
 
 function unaddressableOutcome(hexId = HEX): ImportOutcome {
   return {
@@ -43,7 +47,7 @@ function unaddressableOutcome(hexId = HEX): ImportOutcome {
       kind: 'namespace_id_rejected',
       hexHash: createHash('sha256').update(hexId.toLowerCase()).digest('hex'),
       bindingsChecked: 2,
-      bindingFingerprint: 'c'.repeat(64),
+      bindingFingerprint: BINDING_FINGERPRINT,
     },
   };
 }
@@ -191,6 +195,7 @@ function appPlan(instances: PendingInstance[]): AppPlan {
 function unaddressableExecution(options: {
   probeResponse?: (call: number, hexId: string) => Response;
   reviewStatus?: number;
+  settingsMismatch?: boolean;
 } = {}) {
   const rejectedHex = 'b'.repeat(64);
   const plan = appPlan([
@@ -217,6 +222,13 @@ function unaddressableExecution(options: {
       expect(url.searchParams.get('op')).toBe('resolve-id');
       expect(url.searchParams.get('objectId')).toBe(rejectedHex);
       return options.probeResponse?.(++probes, rejectedHex) ?? unaddressableResponse(rejectedHex);
+    }
+    if (url.pathname.endsWith(`/scripts/${script}/settings`)) {
+      events.push('settings');
+      return Response.json({ result: { bindings: [
+        { type: 'durable_object_namespace', name: 'FIRST', namespace_id: options.settingsMismatch ? 'ns-changed' : CHECKED_BINDINGS.FIRST },
+        { type: 'durable_object_namespace', name: 'SECOND', namespace_id: CHECKED_BINDINGS.SECOND },
+      ] } });
     }
     if (url.pathname.includes('/storage/kv/')) {
       if (init?.method === 'PUT') {
@@ -512,6 +524,8 @@ describe('planning and execution', () => {
     });
     expect(events.filter((event) => event === 'probe')).toHaveLength(2);
     expect(events.lastIndexOf('probe')).toBeLessThan(events.indexOf('review'));
+    expect(events.lastIndexOf('probe')).toBeLessThan(events.indexOf('settings'));
+    expect(events.indexOf('settings')).toBeLessThan(events.indexOf('review'));
     expect(events.indexOf('review')).toBeLessThan(events.indexOf('registry_flip'));
     expect(reviews).toHaveLength(1);
     expect(reviews[0]).toMatchObject({
@@ -520,6 +534,7 @@ describe('planning and execution', () => {
         status: 'unaddressable', reviewRequired: true, script, className: 'Counter',
         namespaceId: 'ns-test', hexId: rejectedHex, recordedAt: expect.any(String),
         evidence: expect.objectContaining({ errorCode: 'WFP_HEX_UNADDRESSABLE', status: 'unaddressable' }),
+        checkedBindings: CHECKED_BINDINGS,
       },
     });
     expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
@@ -568,6 +583,14 @@ describe('planning and execution', () => {
     await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/KV PUT|review/i);
     expect(events.filter((event) => event === 'probe')).toHaveLength(2);
     expect(reviews).toHaveLength(1);
+    expect(events).not.toContain('registry_flip');
+    expect(plan.result?.flipped).not.toBe(true);
+  });
+  it('does not retain a review or flip when current WfP bindings differ from the shim proof', async () => {
+    const { plan, ctx, events, reviews } = unaddressableExecution({ settingsMismatch: true });
+    await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/binding|fingerprint/i);
+    expect(events).toContain('settings');
+    expect(reviews).toHaveLength(0);
     expect(events).not.toContain('registry_flip');
     expect(plan.result?.flipped).not.toBe(true);
   });

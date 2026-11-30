@@ -397,13 +397,35 @@ async function probeUnaddressable(ctx: Ctx, script: string, inst: PendingInstanc
   } catch { return null; }
 }
 
-async function recordUnaddressable(ctx: Ctx, script: string, inst: PendingInstance): Promise<void> {
+/** Corroborate the shim's candidate set against current control-plane metadata. */
+async function verifyAddressabilityBindings(ctx: Ctx, script: string, outcome: ImportOutcome): Promise<Record<string, string>> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/dispatch/namespaces/${encodeURIComponent(ENV_CONFIG[ctx.env].dispatchNamespace)}/scripts/${encodeURIComponent(script)}/settings`;
+  const response = await ctx.fetcher(url, { headers: { Authorization: `Bearer ${ctx.apiToken}` }, signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) throw new Error('Current namespace bindings could not be verified before cutover');
+  const payload = await response.json() as { success?: boolean; result?: { bindings?: Array<Record<string, unknown>> } };
+  if (payload.success === false || !Array.isArray(payload.result?.bindings)) throw new Error('Current namespace binding metadata is incomplete');
+  const bindings: Record<string, string> = Object.create(null);
+  for (const binding of payload.result.bindings) {
+    if (binding.type !== 'durable_object_namespace') continue;
+    if (typeof binding.name !== 'string') throw new Error('Current namespace binding metadata is incomplete');
+    bindings[binding.name] = typeof binding.namespace_id === 'string' ? binding.namespace_id : '';
+  }
+  const fingerprint = createHash('sha256').update(JSON.stringify(Object.entries(bindings)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))).digest('hex');
+  if (fingerprint !== outcome.unaddressableEvidence?.bindingFingerprint ||
+      Object.keys(bindings).length !== outcome.unaddressableEvidence?.bindingsChecked) {
+    throw new Error('Unaddressable proof does not cover the current namespace bindings');
+  }
+  return bindings;
+}
+
+async function recordUnaddressable(ctx: Ctx, script: string, inst: PendingInstance, checkedBindings: Record<string, string>): Promise<void> {
   // Append a separate record per observation. A rerun never overwrites prior evidence.
   const recordedAt = new Date().toISOString();
   const key = `dynamic-do-unaddressable:${script}:${inst.className}:${inst.namespaceId}:${inst.hexId}:${recordedAt}:${crypto.randomUUID()}`;
   await kvPutText(ctx, key, JSON.stringify({
     status: 'unaddressable', reviewRequired: true, script, className: inst.className,
-    namespaceId: inst.namespaceId, hexId: inst.hexId, evidence: inst.outcome, recordedAt,
+    namespaceId: inst.namespaceId, hexId: inst.hexId, evidence: inst.outcome, checkedBindings, recordedAt,
   }));
   ctx.log({ event: 'unaddressable_review', script, className: inst.className, hex: inst.hexId, namespaceId: inst.namespaceId, reviewKey: key });
 }
@@ -784,7 +806,8 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
           throw new Error('Unaddressable source proof changed before cutover');
         }
         inst.outcome = rechecked;
-        await recordUnaddressable(ctx, plan.script, inst);
+        const checkedBindings = await verifyAddressabilityBindings(ctx, plan.script, rechecked);
+        await recordUnaddressable(ctx, plan.script, inst, checkedBindings);
         continue;
       }
       const status = await readShard<CompletionStatus>(ctx, {

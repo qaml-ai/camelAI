@@ -12,7 +12,8 @@
  *  - Only `dynamic_migrating` entries are ever touched; `dynamic` apps are skipped untouched.
  *  - Unknown names import through the dispatcher's coordinated pending-by-hex path. The hex
  *    supervisor owns the data; later name resolution adopts that destination without copying rows.
- *  - An app flips only when EVERY listed instance has a terminal import and a durable status.
+ *  - An app flips only when EVERY addressable instance has a terminal import and durable status.
+ *    A v4 namespace rejection proof is rechecked and durably recorded before excluding an ID.
  *    Missing receipts on pre-existing terminal imports are reported, never force-reimported.
  *  - Idempotent and resumable: `/import` returns `already_migrated` for finished shards.
  *
@@ -27,6 +28,7 @@
  * Keep both (and the source namespaces) after the flip so as-yet-unseen names can still adopt.
  */
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 
 import path from 'node:path';
 import { dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../workers/main/src/dynamic-worker-registry';
@@ -34,9 +36,11 @@ import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
   signMigrationRequest,
+  verifySqliteSequenceParity,
 } from '../workers/dispatcher/src/dynamic/migration-protocol';
 import type { MigrationVerification } from '../workers/dispatcher/src/dynamic/supervisor-do';
-import { refreshLazyShim } from './lib/refresh-lazy-shim';
+import { normalizeImportError, safeUnaddressableEvidence, type UnaddressableEvidence, type ImportErrorEnvelope } from '../workers/dispatcher/src/dynamic/import-errors';
+import { refreshLazyShim, ShimRefreshError } from './lib/refresh-lazy-shim';
 
 const ACCOUNT_ID = '85bbd288051330fb51ee1c86031a299b';
 export const ENV_CONFIG = {
@@ -57,6 +61,8 @@ export const ENV_CONFIG = {
 const HEX_ID_RE = /^[0-9a-f]{64}$/i;
 const IMPORT_BUDGET_MS = 20_000;
 const MAX_IMPORT_ROUNDS = 40;
+const MAX_IMPORT_RESPONSE_BYTES = 512 * 1024;
+const MAX_IMPORT_ERROR_RESPONSE_BYTES = 8 * 1024;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested)
@@ -120,26 +126,45 @@ export interface ImportOutcome {
   status?: string;
   hexId?: string;
   error?: string;
+  errorCode?: ImportErrorEnvelope['errorCode'];
+  retryable?: boolean;
+  phase?: ImportErrorEnvelope['phase'];
+  retryAfterSeconds?: number;
+  httpStatus?: number;
   verification?: 'verified' | 'legacy_terminal';
+  shimVersion?: number;
+  sourceHttpStatus?: number;
+  unaddressableEvidence?: UnaddressableEvidence;
 }
 
 export function isImportDone(o: ImportOutcome): boolean {
   return o.ok && (o.status === 'migrated' || o.status === 'empty' || o.status === 'already_migrated');
 }
 
+/** Never treat an omitted source as a successful import or trust a generic routing error. */
+export function isUnaddressable(outcome: ImportOutcome, hexId: string): boolean {
+  const proof = safeUnaddressableEvidence(outcome.unaddressableEvidence);
+  return HEX_ID_RE.test(hexId) && !outcome.ok && outcome.status === 'unaddressable' &&
+    outcome.errorCode === 'WFP_HEX_UNADDRESSABLE' && outcome.retryable === false &&
+    outcome.phase === 'routing' && outcome.sourceHttpStatus === 400 && outcome.shimVersion === 4 &&
+    proof?.hexHash === createHash('sha256').update(hexId.toLowerCase()).digest('hex');
+}
+
 /** Decide whether an app can be flipped to `dynamic`. */
 export function canFlip(input: {
   runtimeMode: string | undefined;
-  instances: Array<{ resolution: InstanceResolution; outcome?: ImportOutcome }>;
+  instances: Array<{ resolution: InstanceResolution; outcome?: ImportOutcome; hexId?: string }>;
 }): { flip: boolean; reason: string } {
   if (input.runtimeMode !== 'dynamic_migrating') return { flip: false, reason: 'not_dynamic_migrating' };
   for (const i of input.instances) {
+    if (i.outcome && i.hexId && isUnaddressable(i.outcome, i.hexId)) continue;
     if (i.resolution.kind === 'unresolved') return { flip: false, reason: `unresolved: ${i.resolution.reason}` };
     if (!i.outcome || !isImportDone(i.outcome)) {
       return { flip: false, reason: `import_incomplete: ${i.outcome?.error ?? i.outcome?.status ?? 'not run'}` };
     }
   }
-  return { flip: true, reason: 'all_instances_migrated' };
+  return { flip: true, reason: input.instances.some((i) => i.outcome?.status === 'unaddressable')
+    ? 'all_addressable_instances_migrated' : 'all_instances_migrated' };
 }
 
 /** Run `fn` over `items` with at most `limit` in flight. */
@@ -220,13 +245,23 @@ const isProtectedEnterpriseScript = (script: string) => {
   return i >= 0 && PROTECTED_ORG_SLUGS.has(script.slice(i + 2));
 };
 
+// camelAI's own team workspaces. They sit on the enterprise tier but hold no customer data, so
+// an operator may opt them in with COMPLETE_INTERNAL_TEAM_ORGS=1. Protected customer orgs and
+// held apps stay excluded regardless.
+export const INTERNAL_TEAM_ORG_SLUGS = new Set([
+  'camelai-team-d9e', 'ms-workspace-b3c', 'illianas-workspace-9bf', 'isabellas-workspace-613',
+]);
+const orgSlugOf = (script: string) => {
+  const i = script.indexOf('--');
+  return i >= 0 ? script.slice(i + 2) : '';
+};
+
 /** Enterprise apps (and explicitly held ones) are never touched by this tool. */
 export function isExcludedApp(script: string, registry: Record<string, any>): boolean {
-  return (
-    script === 'freight-analyzer--gmie6a' ||
-    isProtectedEnterpriseScript(script) ||
-    String(registry.quota_tier ?? '').toLowerCase() === 'enterprise'
-  );
+  if (script === 'freight-analyzer--gmie6a' || isProtectedEnterpriseScript(script)) return true;
+  if (String(registry.quota_tier ?? '').toLowerCase() !== 'enterprise') return false;
+  const internalOptIn = process.env.COMPLETE_INTERNAL_TEAM_ORGS === '1';
+  return !(internalOptIn && INTERNAL_TEAM_ORG_SLUGS.has(orgSlugOf(script)));
 }
 
 async function listMigratingScripts(ctx: Ctx): Promise<Array<{ script: string; registry: Record<string, any> }>> {
@@ -349,6 +384,62 @@ async function readShard<T>(ctx: Ctx, shard: ShardIdentity, op: 'status' | 'veri
   return json;
 }
 
+/** Probe the raw enumerated ID, not an alias. resolve-id never constructs a DO stub. */
+async function probeUnaddressable(ctx: Ctx, script: string, inst: PendingInstance): Promise<ImportOutcome | null> {
+  const url = new URL('/__chiridion_migrate/shim-read', ENV_CONFIG[ctx.env].dispatcherOrigin);
+  url.searchParams.set('dispatchScriptName', script);
+  url.searchParams.set('className', inst.className);
+  url.searchParams.set('objectId', inst.hexId);
+  url.searchParams.set('op', 'resolve-id');
+  try {
+    const ts = Date.now();
+    const sig = await signMigrationRequest(ctx.hmacSecret, `resolve-id:${script}:${inst.className}:${inst.hexId}`, ts);
+    const response = await ctx.fetcher(url.toString(), {
+      headers: { [MIGRATION_TS_HEADER]: String(ts), [MIGRATION_SIG_HEADER]: sig },
+      signal: AbortSignal.timeout(30_000), redirect: 'error',
+    });
+    const parsed = await readImportResponse(response);
+    if (response.ok || 'errorCode' in parsed) return null;
+    const sourceStatus = Number(response.headers.get('x-chiridion-shim-source-status') || response.status);
+    const failure = normalizeImportError(parsed.value, { httpStatus: sourceStatus });
+    const outcome: ImportOutcome = { ...failure, status: 'unaddressable', sourceHttpStatus: sourceStatus };
+    return isUnaddressable(outcome, inst.hexId) ? outcome : null;
+  } catch { return null; }
+}
+
+/** Corroborate the shim's candidate set against current control-plane metadata. */
+async function verifyAddressabilityBindings(ctx: Ctx, script: string, outcome: ImportOutcome): Promise<Record<string, string>> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/dispatch/namespaces/${encodeURIComponent(ENV_CONFIG[ctx.env].dispatchNamespace)}/scripts/${encodeURIComponent(script)}/settings`;
+  const response = await ctx.fetcher(url, { headers: { Authorization: `Bearer ${ctx.apiToken}` }, signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) throw new Error('Current namespace bindings could not be verified before cutover');
+  const payload = await response.json() as { success?: boolean; result?: { bindings?: Array<Record<string, unknown>> } };
+  if (payload.success === false || !Array.isArray(payload.result?.bindings)) throw new Error('Current namespace binding metadata is incomplete');
+  const bindings: Record<string, string> = Object.create(null);
+  for (const binding of payload.result.bindings) {
+    if (binding.type !== 'durable_object_namespace') continue;
+    if (typeof binding.name !== 'string') throw new Error('Current namespace binding metadata is incomplete');
+    bindings[binding.name] = typeof binding.namespace_id === 'string' ? binding.namespace_id : '';
+  }
+  const fingerprint = createHash('sha256').update(JSON.stringify(Object.entries(bindings)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))).digest('hex');
+  if (fingerprint !== outcome.unaddressableEvidence?.bindingFingerprint ||
+      Object.keys(bindings).length !== outcome.unaddressableEvidence?.bindingsChecked) {
+    throw new Error('Unaddressable proof does not cover the current namespace bindings');
+  }
+  return bindings;
+}
+
+async function recordUnaddressable(ctx: Ctx, script: string, inst: PendingInstance, checkedBindings: Record<string, string>): Promise<void> {
+  // Append a separate record per observation. A rerun never overwrites prior evidence.
+  const recordedAt = new Date().toISOString();
+  const key = `dynamic-do-unaddressable:${script}:${inst.className}:${inst.namespaceId}:${inst.hexId}:${recordedAt}:${crypto.randomUUID()}`;
+  await kvPutText(ctx, key, JSON.stringify({
+    status: 'unaddressable', reviewRequired: true, script, className: inst.className,
+    namespaceId: inst.namespaceId, hexId: inst.hexId, evidence: inst.outcome, checkedBindings, recordedAt,
+  }));
+  ctx.log({ event: 'unaddressable_review', script, className: inst.className, hex: inst.hexId, namespaceId: inst.namespaceId, reviewKey: key });
+}
+
 /** Check the durable import receipt, not live user state: an adopted app may already be writing. */
 export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean): 'verified' | 'legacy_terminal' {
   if (!['migrated', 'empty'].includes(status.state?.status ?? '') || status.checkpoint !== null) {
@@ -375,16 +466,17 @@ export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean)
   if (!Number.isSafeInteger(source.kvCount) || source.kvCount < 0 || source.kvCount !== target.kvCount) {
     throw new Error('Import KV count mismatch');
   }
-  const sourceSequence = new Map(source.sqliteSequence.map(({ name, seq }) => [name, seq]));
-  const targetSequence = new Map(target.sqliteSequence.map(({ name, seq }) => [name, seq]));
-  if (sourceSequence.size !== source.sqliteSequence.length || targetSequence.size !== target.sqliteSequence.length) {
-    throw new Error('Duplicate import sqlite_sequence entry');
-  }
-  for (const table of new Set([...source.autoIncrementTables, ...sourceSequence.keys(), ...targetSequence.keys()])) {
-    const seq = sourceSequence.get(table);
-    if (!Number.isSafeInteger(seq) || seq! < 0 || seq !== targetSequence.get(table)) {
-      throw new Error('Import sqlite_sequence mismatch');
-    }
+  const sequenceCheck = verifySqliteSequenceParity(
+    source.autoIncrementTables,
+    source.sqliteSequence,
+    target.sqliteSequence,
+  );
+  if (!sequenceCheck.ok) {
+    throw new Error(
+      sequenceCheck.reason === 'duplicate'
+        ? 'Duplicate import sqlite_sequence entry'
+        : 'Import sqlite_sequence mismatch',
+    );
   }
   if (source.alarmMs === null ? target.alarmMs !== null :
     !Number.isFinite(source.alarmMs) || !Number.isFinite(target.alarmMs) || target.alarmMs! < source.alarmMs) {
@@ -393,14 +485,64 @@ export function verifyCompletion(status: CompletionStatus, allowLegacy: boolean)
   return 'verified';
 }
 
+function importFailure(value: unknown, phase: ImportErrorEnvelope['phase'], httpStatus?: number): ImportOutcome {
+  return {
+    ...normalizeImportError(value, { phase, httpStatus }),
+    ...(httpStatus === undefined ? {} : { httpStatus }),
+  };
+}
+
+/** Do not retain or print arbitrary upstream bodies, including oversized error pages. */
+async function readImportResponse(response: Response): Promise<
+  { value: unknown } | { errorCode: 'IMPORT_RESPONSE_TOO_LARGE' | 'IMPORT_MALFORMED_RESPONSE' | 'IMPORT_NETWORK_ERROR' }
+> {
+  const maxBytes = response.status === 200 ? MAX_IMPORT_RESPONSE_BYTES : MAX_IMPORT_ERROR_RESPONSE_BYTES;
+  const reader = response.body?.getReader();
+  if (!reader) return { errorCode: 'IMPORT_MALFORMED_RESPONSE' };
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > maxBytes) {
+        // Cancellation may itself wait on an untrusted producer; do not await it.
+        void reader.cancel().catch(() => {});
+        return { errorCode: 'IMPORT_RESPONSE_TOO_LARGE' };
+      }
+      chunks.push(chunk.value);
+    }
+  } catch {
+    return { errorCode: 'IMPORT_NETWORK_ERROR' };
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = new Uint8Array(bytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { value: JSON.parse(new TextDecoder().decode(joined)) };
+  } catch {
+    return { errorCode: 'IMPORT_MALFORMED_RESPONSE' };
+  }
+}
+
 export async function postImport(
   ctx: Ctx,
   body: ShardIdentity & { orgId: string; pendingByHex?: boolean },
 ): Promise<ImportOutcome> {
   // Fail before sending a mutation to a dispatcher which predates coordinated hex imports.
   if (body.pendingByHex) {
-    const status = await readShard<CompletionStatus>(ctx, body, 'status');
-    if (status.hexRoutingVersion !== 1) return { ok: false, error: 'Dispatcher lacks hex routing support' };
+    try {
+      const status = await readShard<CompletionStatus>(ctx, body, 'status');
+      if (status.hexRoutingVersion !== 1) return importFailure({ errorCode: 'IMPORT_CONFIGURATION_ERROR' }, 'status');
+    } catch (error) {
+      return importFailure(error, 'status');
+    }
   }
   let resume = false;
   for (let round = 0; round < MAX_IMPORT_ROUNDS; round += 1) {
@@ -420,36 +562,39 @@ export async function postImport(
         redirect: 'error',
       });
     } catch {
-      return { ok: false, error: 'Import network failure or timeout; retry safely to resume' };
+      return importFailure({ errorCode: 'IMPORT_NETWORK_ERROR' }, 'transport');
     }
-    const text = await resp.text();
-    let json: any = null;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      /* non-JSON */
-    }
-    if (!resp.ok || !json?.ok) {
-      // Upstream bodies can contain credentials or tenant data. Log status only.
-      return { ok: false, error: `Import HTTP ${resp.status}${json?.ok === false ? ' non-success' : ''}` };
+    const parsed = await readImportResponse(resp);
+    if ('errorCode' in parsed) return importFailure(parsed, 'response', resp.status);
+    const json = parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)
+      ? parsed.value as Record<string, unknown> : null;
+    if (!resp.ok || json?.ok !== true) {
+      // The shared classifier only emits allowlisted codes and fixed safe messages.
+      const failure = importFailure(json, 'import', resp.status);
+      ctx.log({ event: 'import_error_body', script: body.dispatchScriptName,
+        className: body.className, objectId: body.objectId, httpStatus: resp.status,
+        body: failure });
+      return failure;
     }
     if (json.status === 'in_progress') {
       resume = true;
       continue;
     }
-    if (!isImportDone({ ok: true, status: json.status })) return { ok: false, error: 'Unexpected import status' };
+    if (typeof json.status !== 'string' || !isImportDone({ ok: true, status: json.status })) {
+      return importFailure({ errorCode: 'IMPORT_MALFORMED_RESPONSE' }, 'response', resp.status);
+    }
     try {
       const status = await readShard<CompletionStatus>(ctx, body, 'status');
       if (body.pendingByHex && status.state?.legacyHexId !== body.objectId) {
-        return { ok: false, error: 'Completed import does not match the requested WfP hex ID' };
+        return importFailure({ errorCode: 'IMPORT_ROUTING_GUARD' }, 'verify', resp.status);
       }
       const verification = verifyCompletion(status, json.status === 'already_migrated');
-      return { ok: true, status: json.status, hexId: json.hexId ?? status.state?.legacyHexId, verification };
+      return { ok: true, status: json.status, hexId: typeof json.hexId === 'string' ? json.hexId : status.state?.legacyHexId, verification };
     } catch {
-      return { ok: false, error: 'Import completion verification failed' };
+      return importFailure({ errorCode: 'IMPORT_INTEGRITY_ERROR' }, 'verify', resp.status);
     }
   }
-  return { ok: false, error: 'import still in_progress after max rounds' };
+  return importFailure({ errorCode: 'IMPORT_TIMEOUT' }, 'import');
 }
 
 async function flipToDynamic(ctx: Ctx, script: string): Promise<boolean> {
@@ -514,6 +659,7 @@ export function summarizeInstances(instances: PendingInstance[]) {
     resolvable: instances.filter((i) => i.resolution.kind === 'aliased' || i.resolution.kind === 'hex').length,
     hexImportable: instances.filter((i) => i.resolution.kind === 'hex_pending').length,
     unresolved: instances.filter((i) => i.resolution.kind === 'unresolved').length,
+    unaddressable: instances.filter((i) => i.outcome && isUnaddressable(i.outcome, i.hexId)).length,
     bytes: knownBytes.length === instances.length ? knownBytes.reduce((n, i) => n + i.bytes!, 0) : null,
     knownBytes: knownBytes.reduce((n, i) => n + i.bytes!, 0),
     instancesWithBytes: knownBytes.length,
@@ -620,10 +766,11 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
   // The source shim must resolve names without enumerating rows. Upgrade it in place before
   // publishing the durable marker; this also handles apps with no currently listed instances.
   const shim = await refreshLazyShim({
-    apiToken: ctx.apiToken, accountId: ACCOUNT_ID, namespace: ENV_CONFIG[ctx.env].dispatchNamespace,
+    apiToken: ctx.apiToken, hmacSecret: ctx.hmacSecret, accountId: ACCOUNT_ID, namespace: ENV_CONFIG[ctx.env].dispatchNamespace,
     script: plan.script, fetcher: ctx.fetcher,
+    discoveryWebhookUrl: `${ENV_CONFIG[ctx.env].dispatcherOrigin}/__chiridion_migrate/alarm-discovered?appId=${encodeURIComponent(plan.script)}`,
   });
-  ctx.log({ event: 'shim_ready', script: plan.script, status: shim });
+  ctx.log({ event: 'shim_ready', script: plan.script, status: shim, verified: 'installed_source_only' });
   const markerKey = dynamicDoHexRoutingKey(plan.script);
   const markerResponse = await ctx.fetcher(
     `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${ENV_CONFIG[ctx.env].r2Bucket}/objects/${markerKey.split('/').map(encodeURIComponent).join('/')}`,
@@ -649,7 +796,11 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
       });
       // A stale KV alias must never let a different, already-migrated source satisfy this ID.
       if (inst.outcome.ok && inst.outcome.hexId?.toLowerCase() !== inst.hexId.toLowerCase()) {
-        inst.outcome = { ok: false, error: 'Migration result belongs to a different WfP hex ID' };
+        inst.outcome = importFailure({ errorCode: 'IMPORT_ROUTING_GUARD' }, 'verify');
+      }
+      if (!isImportDone(inst.outcome)) {
+        const unaddressable = await probeUnaddressable(ctx, plan.script, inst);
+        if (unaddressable) inst.outcome = unaddressable;
       }
       ctx.log({ event: 'import', script: plan.script, className: inst.className, objectId, hex: inst.hexId, ...inst.outcome });
     },
@@ -659,6 +810,16 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
     // Recheck durable destinations immediately before the registry write. Completion receipts
     // describe the import; tenant writes/alarms after adoption legitimately change live data.
     for (const inst of plan.instances) {
+      if (inst.outcome && isUnaddressable(inst.outcome, inst.hexId)) {
+        const rechecked = await probeUnaddressable(ctx, plan.script, inst);
+        if (!rechecked || rechecked.unaddressableEvidence?.bindingFingerprint !== inst.outcome.unaddressableEvidence?.bindingFingerprint) {
+          throw new Error('Unaddressable source proof changed before cutover');
+        }
+        inst.outcome = rechecked;
+        const checkedBindings = await verifyAddressabilityBindings(ctx, plan.script, rechecked);
+        await recordUnaddressable(ctx, plan.script, inst, checkedBindings);
+        continue;
+      }
       const status = await readShard<CompletionStatus>(ctx, {
         dispatchScriptName: plan.script, className: inst.className,
         objectId: (inst.resolution as { objectId: string }).objectId,
@@ -752,7 +913,8 @@ export async function main() {
     } catch (error) {
       // Leave the app dynamic_migrating (still serving) and move on.
       appErrors += 1;
-      ctx.log({ event: 'app_error', script, error: error instanceof Error ? error.message : String(error) });
+      ctx.log({ event: 'app_error', script, error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof ShimRefreshError ? { errorCode: error.errorCode } : {}) });
     }
     if (opts.dryRun || plans.length % 10 === 0) fs.writeFileSync(opts.out, JSON.stringify(plans, null, 2));
   }
@@ -766,6 +928,7 @@ export async function main() {
     resolvable: instances.filter((i) => i.resolution.kind === 'aliased' || i.resolution.kind === 'hex').length,
     hexImportable: instances.filter((i) => i.resolution.kind === 'hex_pending').length,
     unresolved: instances.filter((i) => i.resolution.kind === 'unresolved').length,
+    unaddressable: instances.filter((i) => i.outcome && isUnaddressable(i.outcome, i.hexId)).length,
     flipped: plans.filter((p) => p.result?.flipped).length,
     errors: appErrors,
   });

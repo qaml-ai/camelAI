@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CODE_MODE_PI_PASSTHROUGH_TOOL_DEFINITIONS,
   CODE_MODE_TOOL_DEFINITIONS,
-  CodeModeToolsBinding,
+  __testing,
 } from "../src/code-mode-tools";
 import { createPiSystemPrompt } from "../src/pi-system-prompt";
+
+const { CodeModeToolsExecutor } = __testing;
 
 describe("archive tool discovery", () => {
   it("advertises inspect and extract as top-level analysis tools", () => {
@@ -29,10 +31,10 @@ describe("archive tool discovery", () => {
       removedFiles: [],
       skippedOversize: [],
     }));
-    const binding = Object.create(CodeModeToolsBinding.prototype) as Record<string, unknown>;
+    const binding = Object.create(CodeModeToolsExecutor.prototype) as Record<string, unknown>;
     binding.ctx = { props: { orgId: "org-1", workspaceId: "workspace-1" } };
     binding.analysisService = () => ({ exec });
-    const methods = CodeModeToolsBinding.prototype as unknown as {
+    const methods = CodeModeToolsExecutor.prototype as unknown as {
       inspectArchive(this: unknown, args: Record<string, unknown>): Promise<Record<string, unknown>>;
     };
 
@@ -66,11 +68,11 @@ describe("archive tool discovery", () => {
       removedFiles: [],
       skippedOversize: [],
     }));
-    const binding = Object.create(CodeModeToolsBinding.prototype) as Record<string, unknown>;
+    const binding = Object.create(CodeModeToolsExecutor.prototype) as Record<string, unknown>;
     binding.ctx = { props: { orgId: "org-1", workspaceId: "workspace-1" } };
     binding.analysisService = () => ({ exec });
     binding.resolveDoBackedProjectForAction = async () => ({ id: "project-id", name: "website" });
-    const methods = CodeModeToolsBinding.prototype as unknown as {
+    const methods = CodeModeToolsExecutor.prototype as unknown as {
       extractArchive(this: unknown, args: Record<string, unknown>): Promise<Record<string, unknown>>;
     };
 

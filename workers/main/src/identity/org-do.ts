@@ -4725,11 +4725,12 @@ export class OrgDO extends DurableObject<DOEnv> {
           throw new Error("Initial workspace is unavailable");
         }
       }
+      const effectiveRole: OrgRole = existing?.role === "owner" ? "owner" : role;
       this.sql.exec(
         "INSERT OR REPLACE INTO members (user_id, role, joined_at, workspace_access_default) VALUES (?, ?, ?, ?)",
         userId,
-        role,
-        now,
+        effectiveRole,
+        existing?.joined_at ?? now,
         existing?.workspace_access_default ?? workspaceAccessDefault,
       );
       if (options.initialWorkspaceId) {
@@ -5193,11 +5194,26 @@ export class OrgDO extends DurableObject<DOEnv> {
         );
       }
 
+      const roleRank: Record<OrgRole, number> = {
+        viewer: 0,
+        member: 1,
+        admin: 2,
+        owner: 3,
+      };
+      const effectiveRole: OrgRole =
+        existingMember && roleRank[existingMember.role] >= roleRank[row.role]
+          ? existingMember.role
+          : row.role;
+      invitation = {
+        ...invitation,
+        role: effectiveRole,
+      };
+
       this.sql.exec(
         "INSERT OR REPLACE INTO members (user_id, role, joined_at, workspace_access_default) VALUES (?, ?, ?, ?)",
         userId,
-        row.role,
-        now,
+        effectiveRole,
+        existingMember?.joined_at ?? now,
         existingMember?.workspace_access_default ?? "full",
       );
       this.sql.exec(
@@ -7752,7 +7768,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           WHERE id = ?`,
         workspaceId,
       )
-      .one();
+      .toArray()[0];
     return row ? this.hydrateWorkspaceRow(row) : null;
   }
 
@@ -7921,16 +7937,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  async getWorkspaceAccess(
+  private async resolveMemberWorkspaceAccess(
     workspaceId: string,
     userId: string,
+    member: Pick<OrgMember, "workspace_access_default">,
   ): Promise<WorkspaceAccessLevel> {
-    const [member, workspace] = await Promise.all([
-      this.getMember(userId),
-      this.getWorkspaceInfo(workspaceId),
-    ]);
-    if (!member || !workspace || workspace.archived) return "none";
-
     const storedAccess = this.getStoredWorkspaceAccess(workspaceId, userId);
     if (storedAccess) return storedAccess;
 
@@ -7941,26 +7952,54 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
+  async getWorkspaceAccess(
+    workspaceId: string,
+    userId: string,
+  ): Promise<WorkspaceAccessLevel> {
+    const [member, workspace] = await Promise.all([
+      this.getMember(userId),
+      this.getWorkspaceInfo(workspaceId),
+    ]);
+    if (!member || !workspace || workspace.archived) return "none";
+
+    return this.resolveMemberWorkspaceAccess(workspaceId, userId, member);
+  }
+
   async setWorkspaceAccess(
     workspaceId: string,
     userId: string,
     accessLevel: WorkspaceAccessLevel,
     actorId: string,
+    options?: {
+      expectedOrgId?: string;
+      requireAdminActor?: boolean;
+    },
   ): Promise<void> {
     const workspace = await this.getWorkspaceInfo(workspaceId);
     if (!workspace) {
       throw new Error("Workspace not found");
+    }
+    if (options?.expectedOrgId && workspace.org_id !== options.expectedOrgId) {
+      throw new Error("Workspace does not belong to this organization");
+    }
+    if (options?.requireAdminActor) {
+      const actorIsAdmin = await this.isAdmin(actorId);
+      if (!actorIsAdmin) {
+        throw new Error("Only organization admins can update workspace access");
+      }
+    }
+    const member = await this.getMember(userId);
+    if (!member) {
+      throw new Error("User is not a member of this organization");
     }
 
     const normalizedAccess = this.normalizeWorkspaceAccess(accessLevel);
     if (normalizedAccess === "full") {
       await this.ensureWorkspaceAccessMigrated(workspaceId);
       const storedAccess = this.getStoredWorkspaceAccess(workspaceId, userId);
-      const member = await this.getMember(userId);
       const shouldStoreFullOverride =
         storedAccess !== null ||
-        (member !== null &&
-          this.getMemberWorkspaceAccessDefault(member) === "none");
+        this.getMemberWorkspaceAccessDefault(member) === "none";
       if (!shouldStoreFullOverride) {
         this.sql.exec(
           "DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?",
@@ -8328,6 +8367,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
     if (currentOwner !== actorId) {
       throw new Error("Only the owner can transfer ownership");
+    }
+    if (newOwnerId === currentOwner) {
+      throw new Error("Cannot transfer ownership to yourself");
     }
 
     const newOwnerRows = this.sql
@@ -9890,8 +9932,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     const member = this.sql
-      .exec<{ found: number }>(
-        "SELECT 1 AS found FROM members WHERE user_id = ?",
+      .exec<{ workspace_access_default: string | null }>(
+        "SELECT workspace_access_default FROM members WHERE user_id = ?",
         userId,
       )
       .toArray()[0];
@@ -9899,8 +9941,14 @@ export class OrgDO extends DurableObject<DOEnv> {
       return { ok: false, reason: "forbidden" };
     }
 
-    const workspaceAccess =
-      this.getStoredWorkspaceAccess(workspaceId, userId) ?? "full";
+    const workspaceAccess = await this.resolveMemberWorkspaceAccess(
+      workspaceId,
+      userId,
+      {
+        workspace_access_default:
+          member.workspace_access_default === "none" ? "none" : "full",
+      },
+    );
     if (workspaceAccess !== "full") {
       return { ok: false, reason: "forbidden" };
     }

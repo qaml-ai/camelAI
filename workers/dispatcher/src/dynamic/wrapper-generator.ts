@@ -26,7 +26,7 @@ function quotedModuleSpecifier(moduleName: string): string {
   return JSON.stringify(moduleName.startsWith('.') ? moduleName : `./${moduleName}`);
 }
 
-function assertValidClassIdentifier(className: string): void {
+export function assertValidClassIdentifier(className: string): void {
   if (!/^[$A-Z_a-z][$\w]*$/.test(className) || className === 'default') {
     throw new Error(`Invalid Durable Object class name: ${className}`);
   }
@@ -93,6 +93,34 @@ import { DurableObject } from "cloudflare:workers";
 const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
 const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
+
+// Snapshot primordials before dynamic user module import so isolate global or
+// prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.
+const _Number = Number;
+const _TypeError = TypeError;
+const _ObjectProto = Object.prototype;
+const _ObjectCreate = Object.create;
+const _ObjectFreeze = Object.freeze;
+const _hasOwnProperty = Object.prototype.hasOwnProperty;
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _ReflectOwnKeys = Reflect.ownKeys;
+const _Set = Set;
+const _SetHas = Set.prototype.has;
+const _SetAdd = Set.prototype.add;
+const _wmGet = WeakMap.prototype.get;
+const _wmSet = WeakMap.prototype.set;
+const _apply = Reflect.apply;
+const _MathMax = Math.max;
+const _strTrimStart = String.prototype.trimStart;
+const _strStartsWith = String.prototype.startsWith;
+const _strIndexOf = String.prototype.indexOf;
+const _strSlice = String.prototype.slice;
+const _strIncludes = String.prototype.includes;
+const _reExec = RegExp.prototype.exec;
+const _trailingSemiRe = /;+\\s*$/;
+const _isDbReclaimRe = /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i;
 
 // No tenant object ids, method names, arguments, values, or error text leave here.
 function appDiagnostic(component, className) {
@@ -288,20 +316,140 @@ function createCodemodeLoaderShim(proxy) {
   };
 }
 
+function snapshotQuotaLimits(rawLimits) {
+  if (!rawLimits || typeof rawLimits !== "object") return null;
+  const snapshot = _ObjectCreate(null);
+  _defineProperty(snapshot, "maxDbSizeBytes", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxDbSizeBytes) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsWrittenPerEvent", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsWrittenPerEvent) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsReadPerEvent", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsReadPerEvent) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsWrittenPerDay", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsWrittenPerDay) || 0,
+  });
+  _defineProperty(snapshot, "maxRowsReadPerDay", {
+    __proto__: null,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+    value: _Number(rawLimits.maxRowsReadPerDay) || 0,
+  });
+  return _ObjectFreeze(snapshot);
+}
+
 function buildTenantEnv(env) {
-  const nextEnv = Object.create(env);
-  const doBindings = env.__CHIRIDION_DO_BINDINGS || {};
-  const router = env.__CHIRIDION_DO_ROUTER;
-  const appId = env.__CHIRIDION_APP_ID;
-  if (router && appId) {
-    for (const [bindingName, className] of Object.entries(doBindings)) {
-      nextEnv[bindingName] = new DynamicDurableObjectNamespace(router, appId, className);
+  const nextEnv = _ObjectCreate(null);
+  const doBindings = env?.__CHIRIDION_DO_BINDINGS || null;
+  const router = env?.__CHIRIDION_DO_ROUTER;
+  const appId = env?.__CHIRIDION_APP_ID;
+  const codemodeProxy = env?.__CHIRIDION_CODEMODE_PROXY;
+  const overriddenKeys = new _Set();
+  if (router && appId && doBindings && typeof doBindings === "object") {
+    const doKeys = _ReflectOwnKeys(doBindings);
+    for (let i = 0; i < doKeys.length; i += 1) {
+      const bindingName = doKeys[i];
+      if (typeof bindingName !== "string") continue;
+      const desc = _getOwnPropertyDescriptor(doBindings, bindingName);
+      if (!desc || !desc.enumerable) continue;
+      _apply(_SetAdd, overriddenKeys, [bindingName]);
     }
   }
-  if (env.__CHIRIDION_CODEMODE_PROXY && CODEMODE_BINDING_NAMES.length > 0) {
-    const loaderShim = createCodemodeLoaderShim(env.__CHIRIDION_CODEMODE_PROXY);
-    for (const bindingName of CODEMODE_BINDING_NAMES) {
-      nextEnv[bindingName] = loaderShim;
+  if (codemodeProxy && CODEMODE_BINDING_NAMES.length > 0) {
+    for (let i = 0; i < CODEMODE_BINDING_NAMES.length; i += 1) {
+      _apply(_SetAdd, overriddenKeys, [CODEMODE_BINDING_NAMES[i]]);
+    }
+  }
+
+  if (env && typeof env === "object") {
+    const copiedKeys = new _Set();
+    let current = env;
+    while (current && current !== _ObjectProto) {
+      const keys = _ReflectOwnKeys(current);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (
+          (typeof key === "string" && _apply(_strStartsWith, key, ["__CHIRIDION_"])) ||
+          (current !== env && key === "constructor") ||
+          _apply(_SetHas, overriddenKeys, [key]) ||
+          _apply(_SetHas, copiedKeys, [key])
+        ) {
+          continue;
+        }
+        _apply(_SetAdd, copiedKeys, [key]);
+        const desc = _getOwnPropertyDescriptor(current, key);
+        if (!desc) continue;
+        const hasGet = _apply(_hasOwnProperty, desc, ["get"]);
+        const hasSet = _apply(_hasOwnProperty, desc, ["set"]);
+        if (hasGet || hasSet) {
+          const getter = hasGet ? desc.get : undefined;
+          const setter = hasSet ? desc.set : undefined;
+          _defineProperty(nextEnv, key, {
+            __proto__: null,
+            enumerable: !!desc.enumerable,
+            configurable: !!desc.configurable,
+            get: typeof getter === "function" ? () => _apply(getter, env, []) : undefined,
+            set: typeof setter === "function" ? (value) => _apply(setter, env, [value]) : undefined,
+          });
+        } else {
+          _defineProperty(nextEnv, key, {
+            __proto__: null,
+            enumerable: !!desc.enumerable,
+            configurable: !!desc.configurable,
+            writable: !!desc.writable,
+            value: desc.value,
+          });
+        }
+      }
+      current = _getPrototypeOf(current);
+    }
+  }
+
+  if (router && appId && doBindings && typeof doBindings === "object") {
+    const doKeys = _ReflectOwnKeys(doBindings);
+    for (let i = 0; i < doKeys.length; i += 1) {
+      const bindingName = doKeys[i];
+      if (typeof bindingName !== "string") continue;
+      const desc = _getOwnPropertyDescriptor(doBindings, bindingName);
+      if (!desc || !desc.enumerable) continue;
+      _defineProperty(nextEnv, bindingName, {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: new DynamicDurableObjectNamespace(router, appId, doBindings[bindingName]),
+      });
+    }
+  }
+  if (codemodeProxy && CODEMODE_BINDING_NAMES.length > 0) {
+    const loaderShim = createCodemodeLoaderShim(codemodeProxy);
+    for (let i = 0; i < CODEMODE_BINDING_NAMES.length; i += 1) {
+      _defineProperty(nextEnv, CODEMODE_BINDING_NAMES[i], {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: loaderShim,
+      });
     }
   }
   return nextEnv;
@@ -318,13 +466,13 @@ function createMeteredSqlCursor(rawCursor, meter) {
   let lastWritten = 0;
 
   const syncDelta = () => {
-    const curRead = Number(rawCursor.rowsRead) || 0;
-    const curWritten = Number(rawCursor.rowsWritten) || 0;
-    const dRead = curRead - lastRead;
-    const dWritten = curWritten - lastWritten;
+    const curRead = _Number(rawCursor.rowsRead) || 0;
+    const curWritten = _Number(rawCursor.rowsWritten) || 0;
+    const dRead = _MathMax(0, curRead - lastRead);
+    const dWritten = _MathMax(0, curWritten - lastWritten);
     if (dRead > 0 || dWritten > 0) {
-      lastRead = curRead;
-      lastWritten = curWritten;
+      if (dRead > 0) lastRead = curRead;
+      if (dWritten > 0) lastWritten = curWritten;
       meter.record(dRead, dWritten);
     }
   };
@@ -393,40 +541,145 @@ function isDbReclaimSql(query) {
   if (typeof query !== "string") return false;
   let s = query;
   while (true) {
-    s = s.trimStart();
-    if (s.startsWith("--")) {
-      const nl = s.indexOf("\\n");
-      s = nl === -1 ? "" : s.slice(nl + 1);
+    s = _apply(_strTrimStart, s, []);
+    if (_apply(_strStartsWith, s, ["--"])) {
+      const nl = _apply(_strIndexOf, s, ["\\n"]);
+      s = nl === -1 ? "" : _apply(_strSlice, s, [nl + 1]);
       continue;
     }
-    if (s.startsWith("/*")) {
-      const end = s.indexOf("*/");
+    if (_apply(_strStartsWith, s, ["/*"])) {
+      const end = _apply(_strIndexOf, s, ["*/"]);
       if (end === -1) return false;
-      s = s.slice(end + 2);
+      s = _apply(_strSlice, s, [end + 2]);
       continue;
     }
     break;
   }
-  const trimmed = s.replace(/;+\\s*$/, "");
-  if (!trimmed || trimmed.includes(";")) return false;
-  return /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i.test(trimmed);
+  const semiMatch = _apply(_reExec, _trailingSemiRe, [s]);
+  const trimmed = semiMatch ? _apply(_strSlice, s, [0, semiMatch.index]) : s;
+  if (!trimmed || _apply(_strIncludes, trimmed, [";"])) return false;
+  return _apply(_reExec, _isDbReclaimRe, [trimmed]) !== null;
+}
+
+const meteredSqlInstances = new WeakMap();
+const nativeSqlExecByProto = new WeakMap();
+const nativeDbSizeGetterByProto = new WeakMap();
+const doSqlInstances = new WeakMap();
+
+function readNativeDbSize(sql) {
+  if (!sql || (typeof sql !== "object" && typeof sql !== "function")) return 0;
+  const entry = _apply(_wmGet, meteredSqlInstances, [sql]);
+  if (entry && typeof entry.nativeDbSizeGetter === "function") {
+    return _Number(_apply(entry.nativeDbSizeGetter, sql, [])) || 0;
+  }
+  return _Number(sql.databaseSize) || 0;
 }
 
 function installNativeStoragePatches(ctx, env, meter) {
   const storage = ctx.storage;
-  if (!storage) return;
+  if (!storage) return undefined;
 
-  // 1. Patch ctx.storage.sql.exec via Object.defineProperty (never Proxy(ctx)!).
+  let capturedSql;
+
+  // 1. Patch SqlStorage.prototype.exec and ctx.storage.sql.exec via Object.defineProperty
+  //    (never Proxy(ctx)!), locking both down (configurable: false, writable: false) so
+  //    user code cannot delete the own property or call SqlStorage.prototype.exec directly
+  //    to bypass row metering, AppQuotaDO, or maxDbSizeBytes.
   try {
     const sql = storage.sql;
+    if (sql && (typeof sql === "object" || typeof sql === "function")) {
+      capturedSql = sql;
+    }
     if (sql && typeof sql.exec === "function") {
-      const origExec = sql.exec.bind(sql);
-      Object.defineProperty(sql, "exec", {
-        configurable: true,
-        writable: true,
-        value: function meteredExec(query, ...bindings) {
+      let execOwner = _getPrototypeOf(sql);
+      while (
+        execOwner &&
+        execOwner !== _ObjectProto &&
+        !_apply(_hasOwnProperty, execOwner, ["exec"])
+      ) {
+        execOwner = _getPrototypeOf(execOwner);
+      }
+      const hasProtoExec = !!(execOwner && execOwner !== _ObjectProto);
+
+      // Capture native databaseSize getter on prototype before user code runs so
+      // own-property shadowing or Object.setPrototypeOf(sql, ...) cannot bypass
+      // maxDbSizeBytes.
+      let sizeOwner = _getPrototypeOf(sql);
+      while (
+        sizeOwner &&
+        sizeOwner !== _ObjectProto &&
+        !_apply(_hasOwnProperty, sizeOwner, ["databaseSize"])
+      ) {
+        sizeOwner = _getPrototypeOf(sizeOwner);
+      }
+      let nativeDbSizeGetter =
+        sizeOwner && sizeOwner !== _ObjectProto
+          ? _apply(_wmGet, nativeDbSizeGetterByProto, [sizeOwner])
+          : undefined;
+      if (sizeOwner && sizeOwner !== _ObjectProto && !nativeDbSizeGetter) {
+        const sizeDesc = _getOwnPropertyDescriptor(sizeOwner, "databaseSize");
+        if (
+          sizeDesc &&
+          _apply(_hasOwnProperty, sizeDesc, ["get"]) &&
+          typeof sizeDesc.get === "function"
+        ) {
+          nativeDbSizeGetter = sizeDesc.get;
+          _apply(_wmSet, nativeDbSizeGetterByProto, [sizeOwner, nativeDbSizeGetter]);
+        }
+      }
+      if (!nativeDbSizeGetter) {
+        const ownSizeDesc = _getOwnPropertyDescriptor(sql, "databaseSize");
+        if (
+          ownSizeDesc &&
+          _apply(_hasOwnProperty, ownSizeDesc, ["get"]) &&
+          typeof ownSizeDesc.get === "function"
+        ) {
+          nativeDbSizeGetter = ownSizeDesc.get;
+        }
+      }
+
+      let nativeExec = hasProtoExec ? _apply(_wmGet, nativeSqlExecByProto, [execOwner]) : undefined;
+      if (!nativeExec) {
+        const protoDesc = hasProtoExec ? _getOwnPropertyDescriptor(execOwner, "exec") : undefined;
+        const hasProtoExecValue =
+          !!protoDesc &&
+          _apply(_hasOwnProperty, protoDesc, ["value"]) &&
+          typeof protoDesc.value === "function";
+        nativeExec = hasProtoExecValue ? protoDesc.value : sql.exec;
+        if (hasProtoExec && hasProtoExecValue) {
+          _apply(_wmSet, nativeSqlExecByProto, [execOwner, nativeExec]);
+          try {
+            _defineProperty(execOwner, "exec", {
+              __proto__: null,
+              configurable: false,
+              writable: false,
+              value: function meteredProtoExec(query) {
+                const entry = _apply(_wmGet, meteredSqlInstances, [this]);
+                if (!entry) {
+                  throw new _TypeError("Illegal invocation");
+                }
+                entry.meter.checkDbSize(this, query);
+                const rawCursor = _apply(entry.nativeExec, this, arguments);
+                return createMeteredSqlCursor(rawCursor, entry.meter);
+              },
+            });
+          } catch {
+            // Prototype property may already be non-configurable in some runtimes.
+          }
+        }
+      }
+
+      _apply(_wmSet, meteredSqlInstances, [
+        sql,
+        { __proto__: null, meter, nativeExec, nativeDbSizeGetter },
+      ]);
+      _defineProperty(sql, "exec", {
+        __proto__: null,
+        configurable: false,
+        writable: false,
+        value: function meteredExec(query) {
           meter.checkDbSize(sql, query);
-          const rawCursor = origExec(query, ...bindings);
+          const rawCursor = _apply(nativeExec, sql, arguments);
           return createMeteredSqlCursor(rawCursor, meter);
         },
       });
@@ -439,22 +692,25 @@ function installNativeStoragePatches(ctx, env, meter) {
   //    to work around workerd #6810 ("Facets currently cannot set alarms.").
   const alarmMediator = env.__CHIRIDION_ALARM_MEDIATOR;
   if (alarmMediator) {
-    Object.defineProperty(storage, "setAlarm", {
+    _defineProperty(storage, "setAlarm", {
+      __proto__: null,
       configurable: true,
       writable: true,
       value: function bridgedSetAlarm(scheduledTime, options) {
-        const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : Number(scheduledTime);
+        const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : _Number(scheduledTime);
         return alarmMediator.setAlarm(ts, options);
       },
     });
-    Object.defineProperty(storage, "getAlarm", {
+    _defineProperty(storage, "getAlarm", {
+      __proto__: null,
       configurable: true,
       writable: true,
       value: function bridgedGetAlarm(options) {
         return alarmMediator.getAlarm(options);
       },
     });
-    Object.defineProperty(storage, "deleteAlarm", {
+    _defineProperty(storage, "deleteAlarm", {
+      __proto__: null,
       configurable: true,
       writable: true,
       value: function bridgedDeleteAlarm(options) {
@@ -462,6 +718,8 @@ function installNativeStoragePatches(ctx, env, meter) {
       },
     });
   }
+
+  return capturedSql;
 }
 
 class ChiridionMeteredDurableObject extends DurableObject {
@@ -471,9 +729,15 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__rawEnv = env;
     this.__tenantEnv = buildTenantEnv(env);
     this.__userInstancePromise = undefined;
-    this.__limits = env.__CHIRIDION_QUOTA_LIMITS || null;
-    this.__dailyRowsRead = Number(env.__CHIRIDION_DAILY_ROWS_READ) || 0;
-    this.__dailyRowsWritten = Number(env.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
+    const limits = snapshotQuotaLimits(env?.__CHIRIDION_QUOTA_LIMITS);
+    const maxDbSizeBytes = limits ? limits.maxDbSizeBytes : 0;
+    const maxRowsWrittenPerEvent = limits ? limits.maxRowsWrittenPerEvent : 0;
+    const maxRowsReadPerEvent = limits ? limits.maxRowsReadPerEvent : 0;
+    const maxRowsWrittenPerDay = limits ? limits.maxRowsWrittenPerDay : 0;
+    const maxRowsReadPerDay = limits ? limits.maxRowsReadPerDay : 0;
+    this.__limits = limits;
+    this.__dailyRowsRead = _Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0;
+    this.__dailyRowsWritten = _Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
     this.__eventRowsRead = 0;
     this.__eventRowsWritten = 0;
     this.__totalDeltaRead = 0;
@@ -484,11 +748,10 @@ class ChiridionMeteredDurableObject extends DurableObject {
     const self = this;
     this.__meter = {
       checkDbSize(sql, query) {
-        const limits = self.__limits;
-        if (!limits || !limits.maxDbSizeBytes) return;
-        const size = Number(sql.databaseSize) || 0;
-        if (size > limits.maxDbSizeBytes && !isDbReclaimSql(query)) {
-          self.__trip("db_size_bytes", limits.maxDbSizeBytes, size);
+        if (!limits || !maxDbSizeBytes) return;
+        const size = readNativeDbSize(sql);
+        if (size > maxDbSizeBytes && !isDbReclaimSql(query)) {
+          self.__trip("db_size_bytes", maxDbSizeBytes, size);
         }
       },
       record(dRead, dWritten) {
@@ -496,26 +759,28 @@ class ChiridionMeteredDurableObject extends DurableObject {
         self.__eventRowsWritten += dWritten;
         self.__totalDeltaRead += dRead;
         self.__totalDeltaWritten += dWritten;
-        const limits = self.__limits;
         if (!limits) return;
-        if (limits.maxRowsWrittenPerEvent > 0 && self.__eventRowsWritten > limits.maxRowsWrittenPerEvent) {
-          self.__trip("event_rows_written", limits.maxRowsWrittenPerEvent, self.__eventRowsWritten);
+        if (maxRowsWrittenPerEvent > 0 && self.__eventRowsWritten > maxRowsWrittenPerEvent) {
+          self.__trip("event_rows_written", maxRowsWrittenPerEvent, self.__eventRowsWritten);
         }
-        if (limits.maxRowsReadPerEvent > 0 && self.__eventRowsRead > limits.maxRowsReadPerEvent) {
-          self.__trip("event_rows_read", limits.maxRowsReadPerEvent, self.__eventRowsRead);
+        if (maxRowsReadPerEvent > 0 && self.__eventRowsRead > maxRowsReadPerEvent) {
+          self.__trip("event_rows_read", maxRowsReadPerEvent, self.__eventRowsRead);
         }
         const projectedWritten = self.__dailyRowsWritten + self.__totalDeltaWritten;
-        if (limits.maxRowsWrittenPerDay > 0 && projectedWritten > limits.maxRowsWrittenPerDay) {
-          self.__trip("daily_rows_written", limits.maxRowsWrittenPerDay, projectedWritten);
+        if (maxRowsWrittenPerDay > 0 && projectedWritten > maxRowsWrittenPerDay) {
+          self.__trip("daily_rows_written", maxRowsWrittenPerDay, projectedWritten);
         }
         const projectedRead = self.__dailyRowsRead + self.__totalDeltaRead;
-        if (limits.maxRowsReadPerDay > 0 && projectedRead > limits.maxRowsReadPerDay) {
-          self.__trip("daily_rows_read", limits.maxRowsReadPerDay, projectedRead);
+        if (maxRowsReadPerDay > 0 && projectedRead > maxRowsReadPerDay) {
+          self.__trip("daily_rows_read", maxRowsReadPerDay, projectedRead);
         }
       },
     };
 
-    installNativeStoragePatches(ctx, env, this.__meter);
+    const capturedSql = installNativeStoragePatches(ctx, env, this.__meter);
+    if (capturedSql) {
+      _apply(_wmSet, doSqlInstances, [this, capturedSql]);
+    }
   }
 
   __trip(reason, limit, observed) {
@@ -545,7 +810,8 @@ class ChiridionMeteredDurableObject extends DurableObject {
     this.__totalDeltaWritten = 0;
     let dbSizeBytes = 0;
     try {
-      dbSizeBytes = Number(this.__rawCtx.storage.sql.databaseSize) || 0;
+      const capturedSql = _apply(_wmGet, doSqlInstances, [this]);
+      dbSizeBytes = readNativeDbSize(capturedSql ?? this.__rawCtx?.storage?.sql);
     } catch {}
     const trips = this.__quotaTrips;
     const lastTripReason = this.__lastTripReason;

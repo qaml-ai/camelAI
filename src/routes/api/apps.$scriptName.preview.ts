@@ -42,9 +42,20 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return Response.json({ error: 'Forbidden' }, { status: 403 });
     }
 
-    const script = await env.ORG.get(env.ORG.idFromName(session.org_id)).getWorkerScript(normalized);
+    const orgStub = env.ORG.get(env.ORG.idFromName(session.org_id));
+    const script = await orgStub.getWorkerScript(normalized);
     if (!script || script.preview_status !== 'ready' || !script.preview_key) {
       return Response.json({ error: 'Preview not available' }, { status: 404 });
+    }
+
+    if (script.workspace_id && !script.is_public) {
+      const workspaceAccess = await orgStub.getWorkspaceAccess(
+        script.workspace_id,
+        session.user_id,
+      );
+      if (workspaceAccess === 'none') {
+        return Response.json({ error: 'Preview not available' }, { status: 404 });
+      }
     }
 
     const object = await env.R2_BUCKET.get(script.preview_key);

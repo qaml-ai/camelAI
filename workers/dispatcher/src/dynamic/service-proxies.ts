@@ -33,152 +33,154 @@ export interface TenantServiceProps {
   allowedR2Buckets?: readonly string[];
 }
 
-abstract class BrokeredServiceProxy extends WorkerEntrypoint<
-  ServiceProxyEnv,
-  TenantServiceProps
-> {
-  protected abstract readonly serviceName: BrokeredVirtualServiceName;
-
-  protected async callBroker(method: string, ...args: unknown[]): Promise<unknown> {
-    if (!this.env.MAIN_APP_BROKER) {
-      throw new Error(
-        `MAIN_APP_BROKER service binding is not configured on chiridion-dispatcher (required for ${this.serviceName})`,
-      );
-    }
-    const props: Record<string, unknown> = {
-      orgId: this.ctx.props.orgId,
-      workspaceId: this.ctx.props.workspaceId,
-      ...(this.ctx.props.userId ? { userId: this.ctx.props.userId } : {}),
-      ...(typeof this.ctx.props.appId === 'string' && this.ctx.props.appId
-        ? { appId: this.ctx.props.appId }
-        : {}),
-      ...(Array.isArray(this.ctx.props.allowedR2Buckets)
-        ? { allowedR2Buckets: this.ctx.props.allowedR2Buckets }
-        : {}),
-    };
-    const call = this.env.MAIN_APP_BROKER.invoke(this.serviceName, props, method, args, {
-      errorsAsValues: true,
-    });
-    let raw: unknown;
-    try {
-      raw = await call;
-    } catch (error) {
-      // This call owns a pipeline separately from MAIN_APP_BROKER. Leaving a
-      // rejected pipeline open pins DynamicServiceBroker.jsrpc in the callee.
-      disposeRpcResource(call);
-      throw error;
-    }
+async function callDynamicBroker(
+  env: ServiceProxyEnv,
+  ctx: ExecutionContext<TenantServiceProps>,
+  serviceName: BrokeredVirtualServiceName,
+  method: string,
+  ...args: unknown[]
+): Promise<unknown> {
+  if (!env.MAIN_APP_BROKER) {
+    throw new Error(
+      `MAIN_APP_BROKER service binding is not configured on chiridion-dispatcher (required for ${serviceName})`,
+    );
+  }
+  const props = {
+    orgId: ctx.props.orgId,
+    workspaceId: ctx.props.workspaceId,
+    ...(ctx.props.userId ? { userId: ctx.props.userId } : {}),
+    ...(typeof ctx.props.appId === 'string' && ctx.props.appId
+      ? { appId: ctx.props.appId }
+      : {}),
+    ...(Array.isArray(ctx.props.allowedR2Buckets)
+      ? { allowedR2Buckets: ctx.props.allowedR2Buckets }
+      : {}),
+  };
+  const call = env.MAIN_APP_BROKER.invoke(serviceName, props, method, args, {
+    errorsAsValues: true,
+  });
+  let releaseCall = true;
+  try {
+    const raw = await call;
     if (raw instanceof ReadableStream) {
       // MAIN_APP_BROKER returns this stream over RPC. Forwarding it over RPC
       // again leaves this invocation with no tracked work, so keep a local
-      // pump running for as long as it flows.
-      return forwardRpcStream(this.ctx, raw);
+      // pump running for as long as it flows, then release the call pipeline
+      // once the pump finishes.
+      releaseCall = false;
+      return forwardRpcStream(ctx, raw, () => disposeRpcResource(call));
     }
     const result = materializeRpcResult(raw);
     // The broker hands failures back as values (a rejected invoke leaves its
     // invocation reported as hung); surface them as a local throw.
     if (isBrokeredFailure(result)) throw brokeredFailureToError(result);
+    // A non-cloneable result owns live capabilities (e.g. Response or nested
+    // stream). Keep the call pipeline alive until the caller finishes with it.
+    if (
+      result === raw &&
+      raw !== null &&
+      (typeof raw === 'object' || typeof raw === 'function') &&
+      (typeof (raw as Partial<Disposable>)[Symbol.dispose] === 'function' ||
+        raw instanceof Request ||
+        raw instanceof Response ||
+        raw instanceof WritableStream)
+    ) {
+      releaseCall = false;
+    }
     return result;
+  } finally {
+    // This call owns a pipeline separately from MAIN_APP_BROKER. Leaving a
+    // settled DTO, brokered failure, or rejected pipeline open pins
+    // DynamicServiceBroker.jsrpc in the callee.
+    if (releaseCall) disposeRpcResource(call);
   }
 }
 
-export class DynamicAIVirtualBinding extends BrokeredServiceProxy {
-  protected readonly serviceName = 'AIVirtualBinding';
-
+export class DynamicAIVirtualBinding extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   run(model: string, input: unknown, options?: unknown): Promise<unknown> {
-    return this.callBroker('run', model, input, options);
+    return callDynamicBroker(this.env, this.ctx, 'AIVirtualBinding', 'run', model, input, options);
   }
 }
 
-export class DynamicCamelAiService extends BrokeredServiceProxy {
-  protected readonly serviceName = 'CamelAiService';
-
+export class DynamicCamelAiService extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   generateImage(input: unknown): Promise<unknown> {
-    return this.callBroker('generateImage', input);
+    return callDynamicBroker(this.env, this.ctx, 'CamelAiService', 'generateImage', input);
   }
 
   transcribeAudio(input: unknown): Promise<unknown> {
-    return this.callBroker('transcribeAudio', input);
+    return callDynamicBroker(this.env, this.ctx, 'CamelAiService', 'transcribeAudio', input);
   }
 }
 
-export class DynamicConnectionsService extends BrokeredServiceProxy {
-  protected readonly serviceName = 'ConnectionsService';
-
+export class DynamicConnectionsService extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   list(): Promise<unknown> {
-    return this.callBroker('list');
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'list');
   }
 
   get(connection: string): Promise<unknown> {
-    return this.callBroker('get', connection);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'get', connection);
   }
 
   tools(connection: string): Promise<unknown> {
-    return this.callBroker('tools', connection);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'tools', connection);
   }
 
   methods(): Promise<unknown> {
-    return this.callBroker('methods');
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'methods');
   }
 
   find(query: unknown): Promise<unknown> {
-    return this.callBroker('find', query);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'find', query);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- WorkerEntrypoint reserves optional `test(controller)` in @cloudflare/workers-types
   test(query: any): Promise<any> {
-    return this.callBroker('test', query);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'test', query);
   }
 
   verify(query: unknown): Promise<unknown> {
-    return this.callBroker('verify', query);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'verify', query);
   }
 
   invoke(request: unknown): Promise<unknown> {
-    return this.callBroker('invoke', request);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', 'invoke', request);
   }
 
   __invoke(request: unknown): Promise<unknown> {
-    return this.callBroker('__invoke', request);
+    return callDynamicBroker(this.env, this.ctx, 'ConnectionsService', '__invoke', request);
   }
 }
 
-export class DynamicDataProxyService extends BrokeredServiceProxy {
-  protected readonly serviceName = 'DataProxyService';
-
+export class DynamicDataProxyService extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   mssqlQuery(request: unknown): Promise<unknown> {
-    return this.callBroker('mssqlQuery', request);
+    return callDynamicBroker(this.env, this.ctx, 'DataProxyService', 'mssqlQuery', request);
   }
 
   postgresQuery(request: unknown): Promise<unknown> {
-    return this.callBroker('postgresQuery', request);
+    return callDynamicBroker(this.env, this.ctx, 'DataProxyService', 'postgresQuery', request);
   }
 
   mysqlQuery(request: unknown): Promise<unknown> {
-    return this.callBroker('mysqlQuery', request);
+    return callDynamicBroker(this.env, this.ctx, 'DataProxyService', 'mysqlQuery', request);
   }
 }
 
-export class DynamicAnalysisAppService extends BrokeredServiceProxy {
-  protected readonly serviceName = 'AnalysisAppService';
-
+export class DynamicAnalysisAppService extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   runCode(request: unknown): Promise<unknown> {
-    return this.callBroker('runCode', request);
+    return callDynamicBroker(this.env, this.ctx, 'AnalysisAppService', 'runCode', request);
   }
 
   listConnections(): Promise<unknown> {
-    return this.callBroker('listConnections');
+    return callDynamicBroker(this.env, this.ctx, 'AnalysisAppService', 'listConnections');
   }
 }
 
-export class DynamicWarehouseService extends BrokeredServiceProxy {
-  protected readonly serviceName = 'WarehouseService';
-
+export class DynamicWarehouseService extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   runCode(request: unknown): Promise<unknown> {
-    return this.callBroker('runCode', request);
+    return callDynamicBroker(this.env, this.ctx, 'WarehouseService', 'runCode', request);
   }
 
   listConnections(): Promise<unknown> {
-    return this.callBroker('listConnections');
+    return callDynamicBroker(this.env, this.ctx, 'WarehouseService', 'listConnections');
   }
 }

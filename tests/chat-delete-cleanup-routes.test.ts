@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const requireAuthContextMock = vi.fn();
 const requireOrgAdminMock = vi.fn();
+const updateThreadMock = vi.fn();
 const deleteThreadMock = vi.fn();
 const removeDeletedThreadFromOrgGroupsMock = vi.fn();
 
@@ -16,6 +17,7 @@ vi.mock("@/lib/cloudflare.server", () => ({
 }));
 
 vi.mock("@/lib/chat-do.server", () => ({
+  updateThread: updateThreadMock,
   deleteThread: deleteThreadMock,
 }));
 
@@ -68,8 +70,13 @@ describe("chat delete cleanup routes", () => {
     vi.clearAllMocks();
     requireAuthContextMock.mockResolvedValue({
       currentOrg: { id: "org_1" },
+      workspaces: [
+        { id: "ws_1", access_level: "full" },
+        { id: "ws_viewer", access_level: "viewer" },
+      ],
     });
     requireOrgAdminMock.mockResolvedValue(undefined);
+    updateThreadMock.mockResolvedValue(undefined);
     deleteThreadMock.mockResolvedValue(true);
     removeDeletedThreadFromOrgGroupsMock.mockResolvedValue(undefined);
   });
@@ -101,5 +108,42 @@ describe("chat delete cleanup routes", () => {
       error: "Thread not found",
     });
     expect(removeDeletedThreadFromOrgGroupsMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks cross-workspace or non-full-access renameThread and deleteThread in history route", async () => {
+    for (const workspaceId of ["ws_other", "ws_viewer"]) {
+      const renameForm = new FormData();
+      renameForm.set("intent", "renameThread");
+      renameForm.set("threadId", "thread_1");
+      renameForm.set("workspaceId", workspaceId);
+      renameForm.set("title", "Hijacked");
+      const renameRes = (await historyRoute.action({
+        request: new Request("https://camelai.test/chat-history", {
+          method: "POST",
+          body: renameForm,
+        }),
+        context: {},
+        params: {},
+      } as never)) as Response;
+      expect(renameRes).toBeInstanceOf(Response);
+      expect(renameRes.status).toBe(403);
+
+      const deleteForm = new FormData();
+      deleteForm.set("intent", "deleteThread");
+      deleteForm.set("threadId", "thread_1");
+      deleteForm.set("workspaceId", workspaceId);
+      const deleteRes = (await historyRoute.action({
+        request: new Request("https://camelai.test/chat-history", {
+          method: "POST",
+          body: deleteForm,
+        }),
+        context: {},
+        params: {},
+      } as never)) as Response;
+      expect(deleteRes).toBeInstanceOf(Response);
+      expect(deleteRes.status).toBe(403);
+    }
+    expect(updateThreadMock).not.toHaveBeenCalled();
+    expect(deleteThreadMock).not.toHaveBeenCalled();
   });
 });

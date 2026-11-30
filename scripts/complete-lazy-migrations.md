@@ -8,7 +8,7 @@ The hex supervisor durably chooses one destination. A background import chooses
 its own hex facet; a first named request can choose its existing name facet.
 Later names attach through a persistent forwarding record, with no row copying.
 The hex coordinator permits only one name and fences tenant admission. Existing
-named or hex state stays authoritative; conflicts fail closed. Finished imports
+named or hex state stays authoritative; ambiguous historical copies retain the current owner for serving and are flagged for review. Finished imports
 ignore `resume`, and destinations that admitted tenant work refuse reimport.
 Apps without the routing marker or an existing durable route retain the original
 bounded lazy-import path, including support for older shims. After the routing
@@ -17,9 +17,10 @@ Legacy bare-name aliases retain their original physical facet IDs. Routing
 failures return promptly; they never trigger a fallback copy over an adopted
 destination. Keep the marker for partially imported apps as well as flipped apps.
 
-Each real run first upgrades the installed export shim with a signed,
-namespace-only `resolve-id` endpoint, preserving its modules, bindings, secrets
-and all current import optimizations. It then writes the persistent
+Each real run refreshes the complete generated export shim, including the signed,
+namespace-only `resolve-id` endpoint and freeze diagnostics. It preserves its
+modules, namespace bindings, application secrets and import optimizations, and
+aligns the embedded migration HMAC key with the authenticated completer key. It then writes the persistent
 `dynamic-bundles/<app>/hex-routing.json` marker. The import uses the normal bounded
 pages, checkpointing, counts, digests, integrity check, `sqlite_sequence` and alarm
 restoration. Calls have a 20-second work budget, a 30-second client timeout, and
@@ -60,15 +61,144 @@ after flipping to `dynamic`. Cold names still resolve through that shim, even
 after future app redeploys. Cleanup requires a separate plan which eliminates
 that dependency for all future name lookups; this tool performs no cleanup.
 
-Local incident regressions, run one file at a time:
+## Import failures and safe retries
+
+Every failed import reports `errorCode`, a fixed safe `error` message, `phase`,
+`retryable`, and (when retryable) `retryAfterSeconds`. The script records these
+plus `httpStatus` on the instance and in its JSONL import event. It reads at most
+8 KiB of a reply and never records the raw body. Retryable failures return HTTP
+503 and `Retry-After`; a rerun uses the existing checkpoint and never forces an
+already served destination to reimport. Unknown HTTP 5xx failures are retryable
+but retain `IMPORT_UNKNOWN`, rather than being mislabeled as a shim failure.
+
+The dispatcher emits `tenant_import_failure` and the existing
+`tenant_router_diagnostic` spans for all imports, with hashed identities,
+component, phase, code and elapsed time. Hard isolate termination (for example
+`exceededMemory`) cannot execute a catch block or return a structured envelope;
+its last phase markers and the client's HTTP/transport failure remain evidence.
+
+These were the paths through the import route's old generic HTTP 500 catch:
+
+| Failure path | Code family / retry | Instance-specific explanation |
+| --- | --- | --- |
+| Missing supervisor/loader/dispatch/HMAC binding | `IMPORT_CONFIGURATION_ERROR`, no | Usually affects an environment, not selected instances. |
+| Identity mismatch, stale ownership, cycle, conflicting state, destination already served | `IMPORT_ROUTING_GUARD`, `LEGACY_*`, `IMPORT_DESTINATION_ACTIVE`; no, except control timeout | Depends on each instance's durable metadata. Existing copies are preserved. |
+| Supervisor state/checkpoint/storage or alarm operation | `IMPORT_CHECKPOINT_ERROR`, `IMPORT_STORAGE_ERROR`, or `IMPORT_UNKNOWN` | May differ by instance; known transient storage errors and unknown 5xx can resume. |
+| WfP freeze/export/verification HTTP, transport, unavailable old shim, or malformed reply | `IMPORT_SHIM_*`, `IMPORT_NETWORK_ERROR`, `IMPORT_TIMEOUT`, `IMPORT_MALFORMED_RESPONSE` | Old isolates and instance-specific export failures can explain a mixed app. HTTP 401/403 is nonretryable `IMPORT_ACCESS_DENIED`. |
+| Schema replay or row insertion | `IMPORT_SCHEMA_ERROR`, `IMPORT_SQL_ERROR`; no | Different schemas/rows may fail; the source and checkpoint remain intact. |
+| KV import, finalize, page digest, counts, sequence, integrity check | `IMPORT_STORAGE_ERROR` or `IMPORT_INTEGRITY_ERROR` | Different instance state can fail verification. Integrity failures do not permit cutover. |
+| Conflict hold/cancel before commit | `LEGACY_*` or `IMPORT_CANCELED` | Depends on the target's coordination state; cancellation is retryable. |
+| Runtime reset/OOM or unclassified exception | `IMPORT_RUNTIME_RESET` or `IMPORT_UNKNOWN`, retry | A single oversized row/KV value can still exceed memory despite byte-bounded pages. A hard kill may only produce a platform response. |
+
+Two confirmed source defects are fixed: verification now permits a missing
+`sqlite_sequence` row on both sides for an AUTOINCREMENT table that has never
+received an insert; a one-sided row or different value still fails. Also,
+`/verify-counts` falls back to the legacy, whole-database `/verify` only after
+explicit HTTP 404/405, never after a transient 5xx/network failure. The former
+can explain many small/unused instances failing while populated instances pass;
+the latter could amplify a transient failure into memory pressure. The supplied
+production counts alone do not prove either caused a particular failed import.
+
+A `pendingByHex` import streams directly from the WfP shim into the importer
+facet. It does not read a migration dump or the app bundle from R2, and it
+short-circuits the legacy-routing-marker R2 check. Concurrent `r2_get` failures
+can come from request-time bundle/secret/marker loads and are not proof of a
+missing dump in this background path. Non-hex imports can still read the routing
+marker; known R2 read failures receive `IMPORT_R2_READ_FAILED`.
+
+Run these on a throwaway Sprite from the committed tree, sequentially (never
+copy `.dev.vars` or secrets):
 
 ```bash
-bun run test:run --config vitest.dispatcher-rpc.config.ts
+bun run test:run -- tests/import-errors.test.ts
+bun run test:run -- tests/complete-lazy-migrations.test.ts
+bun run test:run -- tests/router-diagnostics.test.ts
+bun run test:workers -- workers/main/tests/dispatcher-import-diagnostics.test.ts
 bun run test:workers -- workers/main/tests/dispatcher-dynamic-migration.test.ts
-bun run test:run -- tests/hex-routing.test.ts
+bun run test:run --config vitest.dispatcher-rpc.config.ts
 ```
 
-The standalone RPC suite uses real local workerd boundaries with synthetic
-storage and both shim versions. `HEX_ROUTING_BASELINE=1` replays `c42a174d4` and
-reproduces the bare-alias import failures. The local workerd version has not
-reproduced production's hung-invocation cancellation.
+The standalone RPC suite uses real workerd boundaries with synthetic storage
+and both shim versions. It has not reproduced production's former
+hung-invocation cancellation.
+
+## Persistent freeze failures
+
+`shim_ready` / `already_current` used to check only that the installed source had
+an identity resolver. It did not probe a DO or compare HMAC keys. Current runs
+regenerate the whole recognized generated shim from the installed API binding
+metadata and the completer's current key, and label that event
+`installed_source_only`. No old HMAC, binding-map, or secret-list constant needs
+to be parsed. In particular, the first six generator revisions predate
+`SECRET_NAMES`. Every historical exported class stays exported, including
+unbound classes; namespace bindings, other bindings, application secrets, extra
+modules, and assets are preserved without storage migrations. The old discovery
+callback literal is preserved where readable, with the current environment's
+callback as a fallback. Non-shim/rolled-back scripts are refused with
+`errorCode: SHIM_NOT_GENERATED` before any upload.
+No source check can prove that an already-resident DO has switched implementations.
+
+Before version 2 the only explicit 503 reachable at `/__migrate/freeze` was failed
+HMAC verification in the source DO: missing headers, invalid/expired timestamp,
+or mismatched signature/key. The other explicit 503 was public maintenance
+traffic outside `/__migrate/*`, unreachable through the dispatcher's fixed freeze
+URL. A stale baked-in key (including historical whitespace) is therefore a strong
+code-level explanation for specific apps failing every retry. This is not a
+production diagnosis without their new error codes.
+
+Version 2 returns only fixed, bounded `reason` strings, `errorCode`, `phase`,
+`retryable`, and `shimVersion`. Matching headers let the dispatcher retain the
+specific failure without consuming any source/tenant error body. Source and
+supervisor logs record the phase and code without tenant content.
+
+| Condition | Error code |
+| --- | --- |
+| Missing auth headers | `WFP_AUTH_MISSING` |
+| Invalid or stale timestamp | `WFP_AUTH_TIMESTAMP_INVALID`, `WFP_AUTH_TIMESTAMP_EXPIRED` |
+| Wrong HMAC key/signature | `WFP_AUTH_SIGNATURE_MISMATCH` |
+| Missing binding or invalid namespace ID | `WFP_BINDING_NOT_FOUND`, `WFP_IDENTITY_INVALID` |
+| Missing fetch handler / HTTP 404 or 405 | `WFP_DO_NOT_READY` |
+| Error or non-shim reply from an old/unversioned handler | `WFP_DO_UNVERSIONED_RESPONSE` |
+| Source memory failure / runtime interruption | `WFP_DO_MEMORY_LIMIT`, `WFP_DO_RUNTIME_RESET` |
+| Freeze marker, schema/counts, KV count, alarm read | `WFP_FREEZE_STORAGE_FAILED`, `WFP_FREEZE_SCHEMA_FAILED`, `WFP_FREEZE_KV_FAILED`, `WFP_FREEZE_ALARM_FAILED` |
+| Malformed version-2 freeze or wrong returned hex | `WFP_FREEZE_PAYLOAD_INVALID`, `WFP_FREEZE_IDENTITY_MISMATCH` |
+| Other caught shim exception | `WFP_SHIM_INTERNAL` |
+
+The current shim never constructs or calls the original tenant class. Original
+DO code can run only in a resident old implementation. A pending alarm is read,
+not rejected, and KV-only storage is supported. Name/hex disagreement normally
+selects another object rather than producing 503; the dispatcher now rejects a
+returned hex that differs from the explicitly requested hex before importing.
+
+A separate correctness bug is fixed: `getSql()` no longer treats arbitrary SQL
+access/database-size exceptions as proof of KV-only storage. Only a known
+unsupported backend or absent SQL is accepted as KV-only; operational errors
+stop the import with a schema failure instead of hiding SQL state. A hard isolate
+kill may still prevent its own failure envelope; its caller's rejection and last
+phase marker are the remaining evidence.
+
+Version 3 adds a fixed allowlist of `errorName` values to every shim failure and
+rebuilds every failed source response, including an empty versioned 503. Bare
+source 503s become `WFP_DO_HTTP_ERROR`; caught constructor or
+`blockConcurrencyWhile` initialization failures become
+`WFP_DO_INITIALIZATION_FAILED`. An outer fetch rejection without a more specific
+runtime diagnosis becomes `WFP_SHIM_FETCH_FAILED`.
+
+The current code has no deliberate bare freeze-503 branch. A broad
+`IMPORT_SHIM_HTTP_ERROR` did not prove an empty source body: older supervisor
+code discarded error bodies and native RPC rejection could discard Error
+properties. The supervisor now reads at most 4 KiB for at most one second,
+preserves only allowlisted JSON fields, and returns import failures as plain
+data across RPC. The completer writes `import_error_body` with that sanitized
+body, `errorName`, `sourceHttpStatus`, `shimVersion`, and `responseKind`.
+Original arbitrary error text is never logged. `responseKind` distinguishes
+coded JSON, empty/non-JSON/unrecognized JSON, oversize, timeout, read failure,
+and transport failure.
+
+The legacy `IMPORT_SHIM_NOT_READY` bucket means a missing fetch handler, 404/405,
+non-shim payload, malformed JSON at freeze, or exhaustion of the old readiness
+loop. A successful script upload (`shim_ready`) proves installed source only,
+not that every resident DO has adopted that code. Current responses distinguish
+`WFP_DO_NOT_READY`, `WFP_DO_UNVERSIONED_RESPONSE`, and
+`WFP_FREEZE_PAYLOAD_INVALID`; a pending alarm or KV-only storage is not itself
+a not-ready condition.

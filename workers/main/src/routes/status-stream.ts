@@ -6,7 +6,7 @@ import type { RouteContext } from '../types.js';
 import { requireSession } from '../helpers/auth.js';
 import { getOrgStub, getWorkspaceStub } from '../helpers/stubs.js';
 import { text } from '../helpers/response.js';
-import { ENTERPRISE_OIDC_AUTH_SOURCE } from '../signed-session.js';
+import { validateSessionIdentityMapsToOrg } from '../helpers/proxy-auth-providers.js';
 import { bridgeWorkspaceStatusStream } from '../workspace-status-stream.js';
 
 export async function handleWorkspaceStatusStream({
@@ -32,11 +32,19 @@ export async function handleWorkspaceStatusStream({
     const wsInfo = await wsStub.getInfo();
     if (!wsInfo || wsInfo.archived) return text('Workspace not found', 404);
 
-    if (
-      session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE &&
-      wsInfo.org_id !== session.org_id
-    ) {
-      return text('Forbidden', 403);
+    if (wsInfo.org_id !== session.org_id) {
+      const proxyValidation = await validateSessionIdentityMapsToOrg(
+        req,
+        env,
+        session,
+        wsInfo.org_id,
+      );
+      if (proxyValidation === 'unavailable') {
+        return text('Identity proxy validation is temporarily unavailable', 503);
+      }
+      if (proxyValidation !== 'valid') {
+        return text('Forbidden', 403);
+      }
     }
 
     const orgStub = getOrgStub(env, wsInfo.org_id);

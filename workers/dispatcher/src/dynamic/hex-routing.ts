@@ -46,6 +46,20 @@ export function canonicalLegacyName(name: string): string {
   return `name:${name}`;
 }
 
+/**
+ * Derive the legacy bare-name supervisor objectId for a canonical `name:<bare>`
+ * identity, rejecting empty names and identities that would collide with hex,
+ * named, or unique-id supervisors.
+ */
+export function legacyBareCandidate(canonical: string): string | undefined {
+  if (!canonical.startsWith('name:')) return undefined;
+  const bare = canonical.slice(5);
+  if (!bare || HEX_ID_ANY_CASE.test(bare) || bare.startsWith('name:') || bare.startsWith('unique:')) {
+    return undefined;
+  }
+  return bare;
+}
+
 export function getHexRoute(storage: HexRouteStorage): HexRoute | undefined {
   const route = storage.get<HexRoute>(HEX_ROUTE_KEY);
   if (route === undefined) return undefined;

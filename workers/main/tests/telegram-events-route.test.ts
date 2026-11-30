@@ -205,7 +205,6 @@ describe('handleTelegramWebhook', () => {
         TELEGRAM_BOT_TOKEN: 'bot-token',
         TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
         TELEGRAM_REGISTRY: registry.namespace,
-        ORG: createTelegramOrgNamespace(),
         WORKSPACE: {
           idFromName: vi.fn((id: string) => id),
           get: vi.fn(() => ({
@@ -691,5 +690,41 @@ describe('handleTelegramWebhook', () => {
     const enqueued = startInitialUserMessage.mock.calls[0][0];
     expect(enqueued.message).toContain('demo clip');
     expect(enqueued.message).toContain('(user uploaded file to uploads/demo-');
+  });
+
+  it('rejects missing, truncated, or mismatched Telegram webhook secrets with 401', async () => {
+    const baseEnv = {
+      APP_KV: createMockKV(),
+      TELEGRAM_BOT_TOKEN: 'bot-token',
+      TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
+    } as never;
+
+    for (const secretHeader of [null, '', 'telegram-secre', 'telegram-secret-extra', 'telegram-secrat']) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (secretHeader !== null) {
+        headers['X-Telegram-Bot-Api-Secret-Token'] = secretHeader;
+      }
+      const response = await handleTelegramWebhook({
+        req: new Request('https://camelai.dev/api/integrations/telegram/webhook', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ update_id: 99 }),
+        }),
+        env: baseEnv,
+        ctx: {} as never,
+        url: new URL('https://camelai.dev/api/integrations/telegram/webhook'),
+        match: [] as unknown as RegExpMatchArray,
+      });
+      expect(response.status).toBe(401);
+    }
+
+    const validResponse = await handleTelegramWebhook({
+      req: telegramRequest({ update_id: 100 }, 'telegram-secret'),
+      env: baseEnv,
+      ctx: {} as never,
+      url: new URL('https://camelai.dev/api/integrations/telegram/webhook'),
+      match: [] as unknown as RegExpMatchArray,
+    });
+    expect(validResponse.status).toBe(200);
   });
 });

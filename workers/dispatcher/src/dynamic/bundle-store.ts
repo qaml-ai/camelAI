@@ -733,6 +733,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
           quotaTier,
           bundleR2Key: `dynamic-bundles/${encodeURIComponent(record.dispatchScriptName)}/${record.bundleSha}.json`,
           runtimeMode,
+          classNames: [...new Set(Object.values(record.doBindings))],
         },
       });
     }

@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const requireAuthContextMock = vi.fn();
+const requireOrgAdminMock = vi.fn();
 const getEnvMock = vi.fn();
 const createSubscriptionCheckoutSessionMock = vi.fn();
 const getBillableTeamSeatCountForOrgMock = vi.fn();
 
 vi.mock("@/lib/auth.server", () => ({
   requireAuthContext: requireAuthContextMock,
+  requireOrgAdmin: requireOrgAdminMock,
 }));
 
 vi.mock("@/lib/cloudflare.server", () => ({
@@ -38,6 +40,7 @@ describe("billing start-subscription route", () => {
         billing_plan: "free",
       },
     });
+    requireOrgAdminMock.mockResolvedValue(undefined);
     createSubscriptionCheckoutSessionMock.mockResolvedValue(
       "https://billing.stripe.test/checkout",
     );
@@ -97,6 +100,30 @@ describe("billing start-subscription route", () => {
     await expect(response.json()).resolves.toEqual({
       error: "Choose Starter, Pro, or Team to start a subscription.",
     });
+    expect(createSubscriptionCheckoutSessionMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces requireOrgAdmin before creating a subscription checkout", async () => {
+    const redirectResponse = new Response(null, {
+      status: 302,
+      headers: { Location: "/" },
+    });
+    requireOrgAdminMock.mockRejectedValueOnce(redirectResponse);
+
+    const formData = new FormData();
+    formData.set("plan", "team");
+    const request = new Request(
+      "https://camelai.test/api/billing/start-subscription",
+      {
+        method: "POST",
+        body: formData,
+      },
+    );
+
+    await expect(
+      action({ request, context: {} } as never),
+    ).rejects.toBe(redirectResponse);
+    expect(requireOrgAdminMock).toHaveBeenCalledWith(request, {}, "org_123");
     expect(createSubscriptionCheckoutSessionMock).not.toHaveBeenCalled();
   });
 });

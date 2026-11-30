@@ -239,4 +239,23 @@ describe('R2VirtualBucket', () => {
     await expect(service.get('../secret')).rejects.toThrow('path traversal');
     expect(get).not.toHaveBeenCalled();
   });
+
+  it.each(['../other-ws/uploads', 'foo/bar', '.', '..', ''])(
+    'rejects invalid bucketName prop %j before reaching the backing bucket',
+    async (badBucketName) => {
+      const get = vi.fn();
+      const list = vi.fn();
+      const service = new R2VirtualBucket(
+        {
+          props: { workspaceId: 'ws_123', bucketName: badBucketName },
+        } as unknown as ExecutionContext,
+        { R2_BUCKET: { get, list } as unknown as R2Bucket },
+      );
+
+      await expect(service.get('file.txt')).rejects.toThrow(/Invalid app R2 bucket name/);
+      await expect(service.list()).rejects.toThrow(/Invalid app R2 bucket name/);
+      expect(get).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+    },
+  );
 });

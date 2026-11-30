@@ -2,8 +2,8 @@
 // DbQueryContainer against the db-query image under workerd's localDocker
 // engine, through the calls db-query-service.ts makes.
 
-import { DbQueryContainer } from "../workers/main/src/db-query-container.ts";
-import { getDbQueryContainer, runDbQuery } from "../workers/main/src/db-query-service.ts";
+import { DbQueryContainer } from "../workers/main/src/db-query-container";
+import { getDbQueryContainer, runDbQuery } from "../workers/main/src/db-query-service";
 
 export { DbQueryContainer };
 

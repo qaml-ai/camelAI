@@ -11,6 +11,9 @@ export interface SlackEventCallbackPayload {
     channel_type?: string;
     text?: string;
     user?: string;
+    team?: string;
+    user_team?: string;
+    source_team?: string;
     bot_id?: string;
     ts?: string;
     thread_ts?: string;

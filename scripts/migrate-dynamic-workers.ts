@@ -35,15 +35,15 @@ import {
   type AppQuotaTier,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
-} from '../workers/main/src/dynamic-worker-registry.ts';
-import { hydrateMigratedBindings } from '../workers/main/src/dynamic-migration-bindings.ts';
-import { buildWfpExportShimSource } from '../workers/dispatcher/src/dynamic/export-shim.ts';
-import { importAndVerifyShards, pollMigratedApp, checkMigrationVerificationSupport, finishMigrationAlarmHolds } from './lib/cohort-b-migration.ts';
+} from '../workers/main/src/dynamic-worker-registry';
+import { hydrateMigratedBindings } from '../workers/main/src/dynamic-migration-bindings';
+import { buildWfpExportShimSource } from '../workers/dispatcher/src/dynamic/export-shim';
+import { importAndVerifyShards, pollMigratedApp, checkMigrationVerificationSupport, finishMigrationAlarmHolds } from './lib/cohort-b-migration';
 import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
   signMigrationRequest,
-} from '../workers/dispatcher/src/dynamic/migration-protocol.ts';
+} from '../workers/dispatcher/src/dynamic/migration-protocol';
 
 /**
  * Protected Enterprise org slugs.
@@ -589,7 +589,7 @@ async function restoreWfpScriptFromBundle(input: {
   form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
   for (const [name, mod] of Object.entries(input.bundle.modules)) {
     let mime = 'application/javascript+module';
-    let body: string | Uint8Array = mod.content;
+    let body: string | Uint8Array<ArrayBuffer> = mod.content;
     if (mod.type === 'wasm') {
       mime = 'application/wasm';
       body = Buffer.from(mod.content, 'base64');

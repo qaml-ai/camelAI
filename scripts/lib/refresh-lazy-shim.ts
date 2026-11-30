@@ -1,25 +1,81 @@
-import { SHIM_RESOLVE_ID_HANDLER } from '../../workers/dispatcher/src/dynamic/export-shim';
+import { buildWfpExportShimSource } from '../../workers/dispatcher/src/dynamic/export-shim';
 
-const SHIM_TAIL = '    const stub = ns.get(doId);\n    return stub.fetch(request);';
+export class ShimRefreshError extends Error {
+  constructor(readonly errorCode: 'SHIM_NOT_GENERATED' | 'SHIM_SETTINGS_INVALID' | 'SHIM_KEY_MISSING', message: string) {
+    super(message);
+    this.name = 'ShimRefreshError';
+  }
+}
 
-/** Upgrade only our installed shim, preserving its secret, namespaces and class exports. */
-export function addLazyShimIdentityResolver(source: string): string {
+function assertGeneratedShim(source: string): void {
+  // These markers predate every installed shim. Constant/class body formatting
+  // is not a version check: early generators had no SECRET_NAMES at all.
   if (
-    !source.includes('class ChiridionExportShimDO extends DurableObject') ||
-    !source.includes('const FROZEN_KEY = "__chiridion_migration_frozen";') ||
-    !source.includes('const BINDING_MAP = ') ||
-    !source.includes('export default {')
+    !/\bclass\s+ChiridionExportShimDO\s+extends\s+DurableObject\b/.test(source) ||
+    !/["']__chiridion_migration_frozen["']/.test(source) ||
+    !source.includes('/__migrate/freeze') || !source.includes('/__migrate/export-sql') ||
+    !/\bexport\s+default\b/.test(source)
   ) {
-    throw new Error('Refusing to update a WfP script that is not the installed export shim');
+    throw new ShimRefreshError('SHIM_NOT_GENERATED', 'Refusing to replace a script that is not a Chiridion-generated export shim');
   }
-  if (source.includes(SHIM_RESOLVE_ID_HANDLER)) return source;
-  if (source.includes('/__migrate/resolve-id')) {
-    throw new Error('Installed shim has an unrecognized identity resolver; review it before updating');
+}
+
+function installedDiscoveryUrl(source: string): string | undefined {
+  // Optional configuration only. Never evaluate installed code or require its
+  // layout to match a generator revision; callers supply a trusted fallback.
+  const match = /\bconst\s+DISCOVERY_WEBHOOK_URL\s*=\s*("(?:[^"\\]|\\.)*")\s*;/.exec(source);
+  if (!match) return undefined;
+  try { return JSON.parse(match[1]!) as string; } catch { return undefined; }
+}
+
+interface RegenerateShimOptions {
+  hmacSecret: string;
+  bindings: Array<Record<string, unknown>>;
+  script?: string;
+  discoveryWebhookUrl?: string;
+}
+
+/** Historical name retained: always generate fresh code from installed metadata. */
+export function addLazyShimIdentityResolver(source: string, options: RegenerateShimOptions): string {
+  assertGeneratedShim(source);
+  const hmacSecret = options.hmacSecret.trim();
+  if (!hmacSecret) throw new ShimRefreshError('SHIM_KEY_MISSING', 'Current migration HMAC secret is required');
+
+  // The API metadata is authoritative. Do not recover bindings, secret names or
+  // the signing key from constants in the older generated source.
+  const bindingMap: Record<string, string> = Object.create(null);
+  const addressabilityBindings: Record<string, string> = Object.create(null);
+  const secretNames: string[] = [];
+  for (const binding of options.bindings) {
+    if (binding.type === 'secret_text' || binding.type === 'secret_key') {
+      if (typeof binding.name === 'string') secretNames.push(binding.name);
+    }
+    if (binding.type !== 'durable_object_namespace') continue;
+    if (typeof binding.name !== 'string') {
+      throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed export shim namespace metadata is incomplete');
+    }
+    // External bindings cannot be exported as local classes, but still prove
+    // that a stale class/namespace association may hold reachable source data.
+    addressabilityBindings[binding.name] = typeof binding.namespace_id === 'string' ? binding.namespace_id : '';
+    if (binding.script_name && binding.script_name !== options.script) continue;
+    if (typeof binding.name !== 'string' || typeof binding.class_name !== 'string') {
+      throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed export shim namespace metadata is incomplete');
+    }
+    bindingMap[binding.name] = binding.class_name;
   }
-  if (source.split(SHIM_TAIL).length !== 2) {
-    throw new Error('Installed export shim has an unrecognized namespace dispatch path');
-  }
-  return source.replace(SHIM_TAIL, SHIM_RESOLVE_ID_HANDLER + SHIM_TAIL);
+
+  // CF can require historical unbound classes to remain exported. Keep them even
+  // when their old static field/body has a different shape; no old code is run.
+  const classNames = [...source.matchAll(/\bexport\s+class\s+([$A-Z_a-z][$\w]*)\b/g)].map((match) => match[1]!);
+  classNames.push(...Object.values(bindingMap));
+  return buildWfpExportShimSource({
+    classNames,
+    bindingMap,
+    addressabilityBindings,
+    hmacSecret,
+    secretNames: [...new Set(secretNames)],
+    discoveryWebhookUrl: installedDiscoveryUrl(source) ?? options.discoveryWebhookUrl ?? '',
+  });
 }
 
 interface ShimSettings {
@@ -31,6 +87,10 @@ interface ShimSettings {
 /** No calls occur until invoked by the real-run operator; dry runs never use this. */
 export async function refreshLazyShim(input: {
   apiToken: string;
+  /** The current dispatcher key; refresh old inline keys without printing them. */
+  hmacSecret: string;
+  /** Trusted environment/script URL if an older source cannot supply its literal. */
+  discoveryWebhookUrl?: string;
   accountId: string;
   namespace: string;
   script: string;
@@ -41,9 +101,6 @@ export async function refreshLazyShim(input: {
   const content = await input.fetcher(`${root}/content`, { headers });
   if (!content.ok) throw new Error(`Read installed WfP shim failed (${content.status})`);
   const mainModule = (content.headers.get('cf-entrypoint') || 'index.js').replace(/^\.\//, '');
-  if (mainModule !== 'export-shim.js') {
-    throw new Error('Refusing to refresh WfP script: its entrypoint is not export-shim.js (possible rollback)');
-  }
   const modules = new FormData();
   let original: string | undefined;
   if ((content.headers.get('Content-Type') ?? '').includes('multipart/form-data')) {
@@ -51,7 +108,7 @@ export async function refreshLazyShim(input: {
     for (const [name, value] of form.entries()) {
       if (name.replace(/^\.\//, '') === mainModule) {
         original = typeof value === 'string' ? value : await value.text();
-      } else {
+      } else if (name !== 'metadata') {
         modules.append(name, value);
       }
     }
@@ -59,18 +116,25 @@ export async function refreshLazyShim(input: {
     original = await content.text();
   }
   if (original === undefined) throw new Error('Installed WfP export shim module is missing');
-  const updated = addLazyShimIdentityResolver(original);
-  if (updated === original) return 'already_current';
+  assertGeneratedShim(original);
 
   const response = await input.fetcher(`${root}/settings`, { headers });
   if (!response.ok) throw new Error(`Read installed WfP shim settings failed (${response.status})`);
   const payload = await response.json() as { success?: boolean; result?: ShimSettings };
   if (payload.success === false || !payload.result || !Array.isArray(payload.result.bindings)) {
-    throw new Error('Installed WfP shim settings are incomplete');
+    throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed WfP shim settings are incomplete');
   }
   const settings = payload.result;
+  const updated = addLazyShimIdentityResolver(original, {
+    hmacSecret: input.hmacSecret,
+    bindings: settings.bindings!,
+    script: input.script,
+    discoveryWebhookUrl: input.discoveryWebhookUrl,
+  });
+  if (updated === original) return 'already_current';
   // Do not regenerate from the user bundle or change namespace bindings. Keep
-  // the installed shim's exports and secrets, with no migrations or deletions.
+  // the installed class exports and application secret bindings, with no migrations
+  // or deletions. Only the inline migration key is aligned above when supplied.
   const metadata = {
     main_module: mainModule,
     compatibility_date: settings.compatibility_date || '2026-07-13',

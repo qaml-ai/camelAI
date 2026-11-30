@@ -88,6 +88,22 @@ function isCursorOAuthRedirectUri(url: URL): boolean {
     && !url.hash;
 }
 
+const TRUSTED_DYNAMIC_MCP_HTTPS_CALLBACKS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["claude.ai", ["/api/mcp/auth_callback"]],
+  ["claude.com", ["/api/mcp/auth_callback"]],
+  ["cursor.com", ["/agents/mcp/oauth/callback"]],
+  ["www.cursor.com", ["/agents/mcp/oauth/callback"]],
+  ["chatgpt.com", ["/connector_platform_oauth_redirect"]],
+  ["vscode.dev", ["/redirect"]],
+  ["insiders.vscode.dev", ["/redirect"]],
+]);
+
+function isTrustedDynamicMcpHttpsRedirectUri(url: URL): boolean {
+  if (url.protocol !== "https:" || url.port || url.search) return false;
+  const allowedPaths = TRUSTED_DYNAMIC_MCP_HTTPS_CALLBACKS.get(url.hostname.toLowerCase());
+  return allowedPaths ? allowedPaths.includes(url.pathname) : false;
+}
+
 export function isAllowedOAuthRedirectUri(value: string): boolean {
   try {
     const url = new URL(value);
@@ -95,6 +111,22 @@ export function isAllowedOAuthRedirectUri(value: string): boolean {
     return url.protocol === "https:"
       || (url.protocol === "http:" && isLoopbackHostname(url.hostname))
       || isCursorOAuthRedirectUri(url);
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedDynamicRegistrationRedirectUri(
+  value: string,
+  extraAllowedUris: readonly string[] = [],
+): boolean {
+  if (!isAllowedOAuthRedirectUri(value)) return false;
+  if (extraAllowedUris.includes(value)) return true;
+  try {
+    const url = new URL(value);
+    return ((url.protocol === "http:" || url.protocol === "https:") && isLoopbackHostname(url.hostname))
+      || isCursorOAuthRedirectUri(url)
+      || isTrustedDynamicMcpHttpsRedirectUri(url);
   } catch {
     return false;
   }
@@ -128,11 +160,40 @@ export class AdminMcpOAuthProvider {
     if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
       throw new OAuthError("invalid_client_metadata", "redirect_uris is required");
     }
-    if (!redirectUris.every((uri) => typeof uri === "string" && isAllowedOAuthRedirectUri(uri))) {
+    if (
+      !redirectUris.every(
+        (uri) =>
+          typeof uri === "string" &&
+          isAllowedDynamicRegistrationRedirectUri(uri, this.staticRedirectUris),
+      )
+    ) {
       throw new OAuthError(
         "invalid_client_metadata",
-        "redirect_uris must be HTTPS, loopback HTTP, or a supported native-app callback URL",
+        "redirect_uris must be a loopback callback, a supported MCP client callback, or an allowlisted redirect URL",
       );
+    }
+    if (
+      metadata.client_name !== undefined &&
+      typeof metadata.client_name !== "string"
+    ) {
+      throw new OAuthError("invalid_client_metadata", "client_name must be a string");
+    }
+    if (metadata.scope !== undefined && typeof metadata.scope !== "string") {
+      throw new OAuthError("invalid_client_metadata", "scope must be a string");
+    }
+    if (
+      metadata.grant_types !== undefined &&
+      (!Array.isArray(metadata.grant_types) ||
+        !metadata.grant_types.every((grantType) => typeof grantType === "string"))
+    ) {
+      throw new OAuthError("invalid_client_metadata", "grant_types must be an array of strings");
+    }
+    if (
+      metadata.response_types !== undefined &&
+      (!Array.isArray(metadata.response_types) ||
+        !metadata.response_types.every((responseType) => typeof responseType === "string"))
+    ) {
+      throw new OAuthError("invalid_client_metadata", "response_types must be an array of strings");
     }
     if (
       metadata.token_endpoint_auth_method &&
@@ -159,15 +220,23 @@ export class AdminMcpOAuthProvider {
     return client;
   }
 
+  isStaticClient(clientId: string): boolean {
+    return Boolean(this.staticClientId && clientId === this.staticClientId);
+  }
+
   async validateClient(clientId: string, redirectUri?: string): Promise<boolean> {
-    if (this.staticClientId && clientId === this.staticClientId) {
+    if (this.isStaticClient(clientId)) {
       if (this.staticRedirectUris.length === 0) return false;
       return !redirectUri || this.staticRedirectUris.includes(redirectUri);
     }
 
     const client = await this.getClient(clientId);
     if (!client) return false;
-    return !redirectUri || client.redirect_uris.includes(redirectUri);
+    if (!redirectUri) return true;
+    return (
+      client.redirect_uris.includes(redirectUri) &&
+      isAllowedDynamicRegistrationRedirectUri(redirectUri, this.staticRedirectUris)
+    );
   }
 
   async getClient(clientId: string): Promise<AdminMcpOAuthClientRecord | null> {

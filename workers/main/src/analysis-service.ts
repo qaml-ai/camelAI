@@ -903,16 +903,23 @@ class InProcessAnalysisService {
 
   async runNotebook(request: { projectId: string; path: string; timeoutMs?: number }): Promise<AnalysisNotebookResult> {
     const files = await this.projectFiles(request.projectId);
+    const leaseTimeoutMs =
+      clampTimeout(request.timeoutMs, DEFAULT_NOTEBOOK_TIMEOUT_MS, MAX_NOTEBOOK_TIMEOUT_MS) +
+      ANALYSIS_NOTEBOOK_VALIDATE_TIMEOUT_MS +
+      ANALYSIS_HOUSEKEEPING_TIMEOUT_MS;
     return this.runOperation("run_notebook", (sandbox) =>
       runAnalysisNotebook(
         { path: request.path, timeoutMs: request.timeoutMs },
         { sandbox, files, projectId: request.projectId, newRunId: () => crypto.randomUUID() },
-      ));
+      ), "agent", leaseTimeoutMs);
   }
 
   async exec(request: { projectId?: string; command: string; cwd?: string; env?: Record<string, string>; timeoutMs?: number }): Promise<AnalysisExecResult> {
     const hasProject = Boolean(request.projectId);
     const files = hasProject ? await this.projectFiles(request.projectId as string) : ({} as WorkspaceFileStoreLike);
+    const leaseTimeoutMs =
+      clampTimeout(request.timeoutMs, DEFAULT_EXEC_TIMEOUT_MS, MAX_NOTEBOOK_TIMEOUT_MS) +
+      ANALYSIS_HOUSEKEEPING_TIMEOUT_MS;
     return this.runOperation("exec", (sandbox) =>
       runAnalysisExec(
         { command: request.command, cwd: request.cwd, env: request.env, timeoutMs: request.timeoutMs },
@@ -924,7 +931,7 @@ class InProcessAnalysisService {
           hasProject,
           scratchId: crypto.randomUUID(),
         },
-      ));
+      ), "agent", leaseTimeoutMs);
   }
 
   async addDependency(request: { projectId: string; packages: string[]; dev?: boolean }): Promise<AnalysisDependencyResult> {
@@ -933,12 +940,14 @@ class InProcessAnalysisService {
       runAnalysisAddDependency(
         { packages: request.packages, dev: request.dev },
         { sandbox, files, projectId: request.projectId, newRunId: () => crypto.randomUUID() },
-      ));
+      ), "agent", DEFAULT_DEP_TIMEOUT_MS + ANALYSIS_HOUSEKEEPING_TIMEOUT_MS);
   }
 
   async runCode(request: { code: string; params?: Record<string, unknown> }): Promise<AnalysisRunCodeResult> {
     return this.runOperation("run_code", (sandbox) =>
-      runAnalysisCode(request, { sandbox, scratchId: crypto.randomUUID() }));
+      runAnalysisCode(request, { sandbox, scratchId: crypto.randomUUID() }),
+      "agent",
+      DEFAULT_EXEC_TIMEOUT_MS + ANALYSIS_HOUSEKEEPING_TIMEOUT_MS);
   }
 
   /**
@@ -971,7 +980,9 @@ class InProcessAnalysisService {
     });
     return deadline.run(() =>
       this.runOperation("run_code_for_apps", (sandbox) =>
-        runAnalysisCode(request, { sandbox, scratchId: crypto.randomUUID(), connections: false }), "app"));
+        runAnalysisCode(request, { sandbox, scratchId: crypto.randomUUID(), connections: false }),
+        "app",
+        DEFAULT_EXEC_TIMEOUT_MS + ANALYSIS_HOUSEKEEPING_TIMEOUT_MS));
   }
 
   private recordDeadlineExceeded(event: SandboxDeadlineExceededEvent): void {
@@ -1022,17 +1033,23 @@ class InProcessAnalysisService {
     operation: string,
     run: (sandbox: AnalysisContainerStub) => Promise<T>,
     scope: AnalysisScope = "agent",
+    leaseTimeoutMs: number = DEFAULT_EXEC_TIMEOUT_MS + ANALYSIS_HOUSEKEEPING_TIMEOUT_MS,
   ): Promise<T> {
     const sandbox = this.resolveSandbox(scope);
-    await sandbox.prepare(this.access(scope));
+    const operationId = crypto.randomUUID();
+    await sandbox.prepare(this.access(scope), { operationId, leaseTimeoutMs });
     let value: T;
     try {
       value = await run(sandbox);
     } finally {
-      if (scope === "agent") {
-        await sandbox.flushMounts().catch((error: unknown) => {
-          console.error("[AnalysisService] copying writable mounts back to R2 failed", error);
-        });
+      try {
+        if (scope === "agent") {
+          await sandbox.flushMounts().catch((error: unknown) => {
+            console.error("[AnalysisService] copying writable mounts back to R2 failed", error);
+          });
+        }
+      } finally {
+        await sandbox.releaseOperation?.(operationId).catch(() => {});
       }
     }
     if ((value as { timedOut?: unknown } | null)?.timedOut === true) {

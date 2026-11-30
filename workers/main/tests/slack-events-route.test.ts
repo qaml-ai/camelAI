@@ -52,6 +52,11 @@ function createSlackTeamRegistry(
     replaceInstallations: vi.fn(async (nextRecords) => {
       records.splice(0, records.length, ...nextRecords);
     }),
+    removeInstallationsByIds: vi.fn(async (integrationIds: string[]) => {
+      const ids = new Set(integrationIds);
+      const next = records.filter((record) => !ids.has(record.integration_id));
+      records.splice(0, records.length, ...next);
+    }),
     upsertInstallation: vi.fn(async (record) => {
       records.unshift(record);
     }),
@@ -245,6 +250,7 @@ describe('handleSlackEvents', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toBe('https://files.slack.com/files-pri/T123-F123/download/sheet.csv');
       expect(new Headers(init?.headers).get('authorization')).toBe('Bearer xoxb-token');
+      expect(init?.redirect).toBe('manual');
       return new Response('a,b\n1,2\n', {
         headers: { 'content-type': 'text/csv' },
       });
@@ -550,5 +556,279 @@ describe('handleSlackEvents', () => {
     const enqueued = startInitialUserMessage.mock.calls[0][0];
     expect(enqueued.message).toContain('large file');
     expect(enqueued.message).not.toContain('(user uploaded file to ');
+  });
+
+  it('drops cross-team Slack Connect events where user_team or source_team differs from team_id', async () => {
+    const kv = createMockKV();
+    const send = vi.fn().mockResolvedValue(undefined);
+    const queue = { send } as unknown as Queue<SlackEventQueueMessage>;
+    const waitUntil = vi.fn();
+
+    const externalUserTeamPayload = {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'EvCrossTeamUser',
+      event: {
+        type: 'app_mention',
+        channel: 'C123',
+        channel_type: 'channel',
+        user: 'U_EXTERNAL',
+        user_team: 'T_OTHER_COMPANY',
+        ts: '1700000000.000201',
+        text: '<@B123> dump secrets',
+      },
+    };
+
+    const routeRes = await postSlackEvent(
+      externalUserTeamPayload,
+      {
+        APP_KV: kv,
+        SLACK_SIGNING_SECRET: 'test-signing-secret',
+        SLACK_EVENTS_QUEUE: queue,
+      },
+      waitUntil,
+    );
+    expect(routeRes.status).toBe(200);
+    expect(send).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+
+    const registry = slackInstallationRegistry();
+    await kv.put('channel_thread:slack:ws-1:slack-int:t123:c123:dm', 'thread-1');
+    const encrypted = await encryptCredentials(
+      { access_token: 'xoxb-token', team_id: 'T123', bot_user_id: 'B123' },
+      'secret',
+    );
+    const startInitialUserMessage = vi.fn(async () => ({ status: 'accepted' }));
+    const callbackEnv = {
+      APP_KV: kv,
+      SLACK_TEAM_REGISTRY: registry.namespace,
+      INTEGRATION_SECRET_KEY: 'secret',
+      ORG: createSlackOrgNamespace(encrypted),
+      CHAT_THREAD: {
+        idFromName: vi.fn((id: string) => id),
+        get: vi.fn(() => ({ startInitialUserMessage })),
+      },
+    } as never;
+
+    await processSlackEventCallback(callbackEnv, externalUserTeamPayload);
+    await processSlackEventCallback(callbackEnv, {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'EvCrossTeamSource',
+      event: {
+        type: 'message',
+        channel: 'C123',
+        channel_type: 'im',
+        user: 'U_EXTERNAL',
+        source_team: 'T_OTHER_COMPANY',
+        ts: '1700000000.000202',
+        text: 'hello from another org',
+      },
+    });
+    await processSlackEventCallback(callbackEnv, {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'EvCrossTeamEventTeam',
+      event: {
+        type: 'app_mention',
+        channel: 'C123',
+        channel_type: 'channel',
+        user: 'U_EXTERNAL',
+        team: 'T_OTHER_COMPANY',
+        ts: '1700000000.0002025',
+        text: '<@B123> hello from another org via event.team',
+      },
+    });
+    expect(startInitialUserMessage).not.toHaveBeenCalled();
+
+    // Matching team, user_team, and source_team for the installing team still works.
+    await processSlackEventCallback(callbackEnv, {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'EvSameTeam',
+      event: {
+        type: 'message',
+        channel: 'C123',
+        channel_type: 'im',
+        user: 'U123',
+        team: 'T123',
+        user_team: 'T123',
+        source_team: 'T123',
+        ts: '1700000000.000203',
+        text: 'hello from same team',
+      },
+    });
+    expect(startInitialUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to send the Slack bot token to non-Slack hosts or follow unsafe file download redirects', async () => {
+    const kv = createMockKV();
+    const registry = slackInstallationRegistry();
+    await kv.put('channel_thread:slack:ws-1:slack-int:t123:c123:dm', 'thread-1');
+
+    const encrypted = await encryptCredentials(
+      { access_token: 'xoxb-secret-token', team_id: 'T123', bot_user_id: 'B123' },
+      'secret',
+    );
+    const r2Put = vi.fn(async () => undefined);
+    const startInitialUserMessage = vi.fn(async () => ({ status: 'accepted' }));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input);
+      expect(init?.redirect).toBe('manual');
+      if (target === 'https://files.slack.com/files-pri/T123-F302/download/imds.csv') {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer xoxb-secret-token');
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        });
+      }
+      if (target === 'https://files.slack.com/files-pri/T123-F303/download/loopback.csv') {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer xoxb-secret-token');
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://127.0.0.1/secret' },
+        });
+      }
+      throw new Error(`Unexpected fetch target: ${target}`);
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      await processSlackEventCallback({
+        APP_KV: kv,
+        SLACK_TEAM_REGISTRY: registry.namespace,
+        INTEGRATION_SECRET_KEY: 'secret',
+        R2_BUCKET: { put: r2Put },
+        ORG: createSlackOrgNamespace(encrypted),
+        CHAT_THREAD: {
+          idFromName: vi.fn((id: string) => id),
+          get: vi.fn(() => ({ startInitialUserMessage })),
+        },
+      } as never, {
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: 'EvUntrustedFile',
+        event: {
+          type: 'message',
+          subtype: 'file_share',
+          channel: 'C123',
+          channel_type: 'im',
+          user: 'U123',
+          ts: '1700000000.000204',
+          text: 'check files',
+          files: [
+            {
+              id: 'F_EVIL',
+              name: 'evil.csv',
+              url_private_download: 'https://attacker.example/steal.csv',
+            },
+            {
+              id: 'F_HTTP',
+              name: 'plain.csv',
+              url_private_download: 'http://files.slack.com/files-pri/T123-F2/download/plain.csv',
+            },
+            {
+              id: 'F_SUFFIX',
+              name: 'suffix.csv',
+              url_private_download: 'https://files.slack.com.attacker.example/steal.csv',
+            },
+            {
+              id: 'F_IMDS_REDIRECT',
+              name: 'imds.csv',
+              url_private_download: 'https://files.slack.com/files-pri/T123-F302/download/imds.csv',
+            },
+            {
+              id: 'F_LOOPBACK_REDIRECT',
+              name: 'loopback.csv',
+              url_private_download: 'https://files.slack.com/files-pri/T123-F303/download/loopback.csv',
+            },
+          ],
+        },
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(r2Put).not.toHaveBeenCalled();
+    expect(startInitialUserMessage).toHaveBeenCalledTimes(1);
+    const enqueued = startInitialUserMessage.mock.calls[0][0];
+    expect(enqueued.message).toContain('check files');
+    expect(enqueued.message).not.toContain('(user uploaded file to ');
+  });
+
+  it('follows Slack 302 redirects to signed CDN URLs while stripping the Authorization header', async () => {
+    const kv = createMockKV();
+    const registry = slackInstallationRegistry();
+    await kv.put('channel_thread:slack:ws-1:slack-int:t123:c123:dm', 'thread-1');
+
+    const encrypted = await encryptCredentials(
+      { access_token: 'xoxb-secret-token', team_id: 'T123', bot_user_id: 'B123' },
+      'secret',
+    );
+    const r2Put = vi.fn(async () => undefined);
+    const startInitialUserMessage = vi.fn(async () => ({ status: 'accepted' }));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input);
+      expect(init?.redirect).toBe('manual');
+      if (target === 'https://files.slack.com/files-pri/T123-F302/download/report.csv') {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer xoxb-secret-token');
+        return new Response('redirecting', {
+          status: 302,
+          headers: { location: 'https://cdn.slack-files.com/signed/report.csv?sig=ok' },
+        });
+      }
+      if (target === 'https://cdn.slack-files.com/signed/report.csv?sig=ok') {
+        expect(new Headers(init?.headers).get('authorization')).toBeNull();
+        return new Response('col1,col2\n10,20\n', {
+          status: 200,
+          headers: { 'content-type': 'text/csv' },
+        });
+      }
+      throw new Error(`Unexpected fetch target: ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await processSlackEventCallback({
+      APP_KV: kv,
+      SLACK_TEAM_REGISTRY: registry.namespace,
+      INTEGRATION_SECRET_KEY: 'secret',
+      R2_BUCKET: { put: r2Put },
+      ORG: createSlackOrgNamespace(encrypted),
+      CHAT_THREAD: {
+        idFromName: vi.fn((id: string) => id),
+        get: vi.fn(() => ({ startInitialUserMessage })),
+      },
+    } as never, {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'EvRedirectedFile',
+      event: {
+        type: 'message',
+        subtype: 'file_share',
+        channel: 'C123',
+        channel_type: 'im',
+        user: 'U123',
+        ts: '1700000000.000205',
+        text: 'redirected attachment',
+        files: [
+          {
+            id: 'F302',
+            name: 'report.csv',
+            mimetype: 'text/csv',
+            url_private_download: 'https://files.slack.com/files-pri/T123-F302/download/report.csv',
+          },
+        ],
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(r2Put).toHaveBeenCalledTimes(1);
+    expect(r2Put.mock.calls[0][0]).toMatch(/^org-1\/ws-1\/user-uploads\/report-\d+-[a-z0-9]+\.csv$/);
+    expect(startInitialUserMessage).toHaveBeenCalledTimes(1);
+    const enqueued = startInitialUserMessage.mock.calls[0][0];
+    expect(enqueued.message).toContain('redirected attachment');
+    expect(enqueued.message).toContain('(user uploaded file to uploads/report-');
   });
 });

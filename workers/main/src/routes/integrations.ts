@@ -28,6 +28,7 @@ import {
   getOrCreateChannelThread,
 } from "../channels.js";
 import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-paths.js";
+import { validateOutboundHttpUrl } from "../../../../src/lib/remote-mcp.js";
 import type { TelegramChatBinding } from "../../../../src/lib/telegram-channel.js";
 import { transcribeAudioBytes } from "../audio-transcription.js";
 import {
@@ -68,6 +69,12 @@ const SLACK_EVENT_DEDUPE_PREFIX = "slack_event:";
 const SLACK_MESSAGE_DEDUPE_PREFIX = "slack_message:";
 const SLACK_EVENT_DEDUPE_TTL_SECONDS = 10 * 60;
 const SLACK_EVENT_FILE_MAX_BYTES = 25 * 1024 * 1024;
+const MAX_SLACK_FILE_REDIRECTS = 3;
+const SLACK_FILE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ALLOWED_SLACK_FILE_HOSTS = new Set([
+  "files.slack.com",
+  "files-origin.slack.com",
+]);
 const TELEGRAM_EVENT_DEDUPE_TTL_SECONDS = 10 * 60;
 const TELEGRAM_FILE_MAX_BYTES = 25 * 1024 * 1024;
 const WORKSPACE_ORG_INDEX_PREFIX = "workspace_org:";
@@ -218,6 +225,45 @@ function timingSafeEqual(a: string, b: string): boolean {
     mismatch |= a.charCodeAt(index) ^ b.charCodeAt(index);
   }
   return mismatch === 0;
+}
+
+async function timingSafeSecretEqual(a: string, b: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let mismatch = 0;
+  for (let index = 0; index < bytesA.length; index += 1) {
+    mismatch |= bytesA[index]! ^ bytesB[index]!;
+  }
+  return mismatch === 0;
+}
+
+function isCrossTeamSlackEvent(payload: SlackEventCallbackPayload): boolean {
+  const teamId = payload.team_id?.trim();
+  const event = payload.event;
+  if (!teamId || !event) return false;
+  const eventTeam = event.team?.trim();
+  if (eventTeam && eventTeam !== teamId) return true;
+  const userTeam = event.user_team?.trim();
+  if (userTeam && userTeam !== teamId) return true;
+  const sourceTeam = event.source_team?.trim();
+  if (sourceTeam && sourceTeam !== teamId) return true;
+  return false;
+}
+
+function isAllowedSlackFileDownloadUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    return ALLOWED_SLACK_FILE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 async function verifySlackSignature(
@@ -655,6 +701,83 @@ export async function handleSlackOAuthStart({
   return redirect(authUrl.toString());
 }
 
+function parseSlackConfigTeamId(configJson: string | null | undefined): string | null {
+  if (!configJson) return null;
+  try {
+    const parsed = JSON.parse(configJson) as { team_id?: unknown };
+    return typeof parsed.team_id === "string" && parsed.team_id.trim().length > 0
+      ? parsed.team_id.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureSlackTeamAvailableForWorkspace(
+  env: RouteContext["env"],
+  args: {
+    teamId: string;
+    orgId: string;
+    workspaceId: string;
+    reauthIntegrationId?: string | null;
+  },
+): Promise<{ ok: true } | { ok: false; error: "slack_team_already_connected" }> {
+  const registry = getSlackTeamRegistryStub(env, args.teamId);
+  const stored = await registry.listInstallations();
+  if (stored.length === 0) {
+    return { ok: true };
+  }
+
+  const staleIntegrationIds = new Set<string>();
+  let hasActiveForeignInstallation = false;
+
+  for (const candidate of stored) {
+    if (
+      candidate.org_id === args.orgId &&
+      candidate.workspace_id === args.workspaceId
+    ) {
+      if (
+        args.reauthIntegrationId &&
+        candidate.integration_id === args.reauthIntegrationId
+      ) {
+        continue;
+      }
+      continue;
+    }
+
+    const candidateOrgStub = getOrgStub(env, candidate.org_id) as unknown as OrgDO;
+    const [wsInfo, integration] = await Promise.all([
+      candidateOrgStub.getWorkspaceRecord(candidate.workspace_id),
+      candidateOrgStub.getWorkspaceIntegration(
+        candidate.workspace_id,
+        candidate.integration_id,
+      ),
+    ]);
+
+    if (!wsInfo || wsInfo.archived || !integration || integration.integration_type !== "slack") {
+      staleIntegrationIds.add(candidate.integration_id);
+      continue;
+    }
+
+    const configTeamId = parseSlackConfigTeamId(integration.config);
+    if (configTeamId && configTeamId !== args.teamId) {
+      staleIntegrationIds.add(candidate.integration_id);
+      continue;
+    }
+
+    hasActiveForeignInstallation = true;
+  }
+
+  if (staleIntegrationIds.size > 0) {
+    await registry.removeInstallationsByIds([...staleIntegrationIds]);
+  }
+
+  if (hasActiveForeignInstallation) {
+    return { ok: false, error: "slack_team_already_connected" };
+  }
+  return { ok: true };
+}
+
 export async function handleSlackOAuthCallback({
   req,
   env,
@@ -766,6 +889,35 @@ export async function handleSlackOAuthCallback({
       return redirect(`${url.origin}/connections?error=reauth_integration_not_found`);
     }
     const integrationId = requestedReauthId ?? crypto.randomUUID();
+    const previousTeamId = existingIntegration
+      ? parseSlackConfigTeamId(existingIntegration.config)
+      : null;
+
+    if (teamId) {
+      const availability = await ensureSlackTeamAvailableForWorkspace(env, {
+        teamId,
+        orgId: access.orgId,
+        workspaceId: stateData.workspace_id,
+        reauthIntegrationId: requestedReauthId,
+      });
+      if (!availability.ok) {
+        return redirect(`${url.origin}/connections?error=${availability.error}`);
+      }
+    }
+
+    let previousTeamRecordUpdatedAt: number | null = null;
+    if (requestedReauthId && previousTeamId && previousTeamId !== teamId) {
+      const previousRegistry = getSlackTeamRegistryStub(env, previousTeamId);
+      const previousRecords = await previousRegistry
+        .listInstallations()
+        .catch(() => [] as SlackTeamInstallationRecord[]);
+      const matchingPrevious = previousRecords.find(
+        (record) => record.integration_id === requestedReauthId,
+      );
+      if (matchingPrevious) {
+        previousTeamRecordUpdatedAt = matchingPrevious.updated_at;
+      }
+    }
 
     if (requestedReauthId) {
       await owner.orgStub.updateWorkspaceIntegration(
@@ -790,14 +942,60 @@ export async function handleSlackOAuthCallback({
 
     if (teamId) {
       const registry = getSlackTeamRegistryStub(env, teamId);
-      await registry.upsertInstallation({
-        workspace_id: stateData.workspace_id,
-        org_id: access.orgId,
-        integration_id: integrationId,
-        team_id: teamId,
-        bot_user_id: botUserId,
-        updated_at: Date.now(),
-      });
+      try {
+        await registry.upsertInstallation({
+          workspace_id: stateData.workspace_id,
+          org_id: access.orgId,
+          integration_id: integrationId,
+          team_id: teamId,
+          bot_user_id: botUserId,
+          updated_at: Date.now(),
+        });
+      } catch (upsertErr) {
+        if (
+          upsertErr instanceof Error &&
+          upsertErr.message.includes("already connected to another workspace")
+        ) {
+          if (requestedReauthId && existingIntegration) {
+            await owner.orgStub
+              .updateWorkspaceIntegration(
+                stateData.workspace_id,
+                requestedReauthId,
+                {
+                  name: existingIntegration.name,
+                  config: existingIntegration.config,
+                  credentialsEncrypted: existingIntegration.credentials_encrypted,
+                },
+                stateData.user_id,
+              )
+              .catch(() => {});
+          } else if (!requestedReauthId) {
+            await owner.orgStub
+              .deleteWorkspaceIntegration(
+                stateData.workspace_id,
+                integrationId,
+                stateData.user_id,
+              )
+              .catch(() => {});
+          }
+          return redirect(`${url.origin}/connections?error=slack_team_already_connected`);
+        }
+        throw upsertErr;
+      }
+
+      if (
+        requestedReauthId &&
+        previousTeamId &&
+        previousTeamId !== teamId &&
+        previousTeamRecordUpdatedAt !== null
+      ) {
+        const previousRegistry = getSlackTeamRegistryStub(env, previousTeamId);
+        await previousRegistry
+          .removeInstallationsByIds([requestedReauthId], {
+            maxUpdatedAt: previousTeamRecordUpdatedAt,
+          })
+          .catch(() => {});
+      }
     }
 
     // Complete the waiting chat connection prompt if OAuth was started there.
@@ -895,10 +1093,7 @@ export async function resolveSlackInstallationForEvent(
   }
 
   if (staleIntegrationIds.size > 0) {
-    const filtered = stored.filter(
-      (record) => !staleIntegrationIds.has(record.integration_id),
-    );
-    await registry.replaceInstallations(filtered);
+    await registry.removeInstallationsByIds([...staleIntegrationIds]);
   }
 
   throw new Error(`No active Slack installation found for team ${teamId}`);
@@ -1003,6 +1198,60 @@ function parseContentLength(value: string | null): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+async function fetchSlackEventFile(
+  initialUrl: string,
+  accessToken: string,
+  fileId: string | null,
+): Promise<Response | null> {
+  let currentUrl = initialUrl;
+
+  for (let redirects = 0; redirects <= MAX_SLACK_FILE_REDIRECTS; redirects += 1) {
+    const headers: Record<string, string> = isAllowedSlackFileDownloadUrl(currentUrl)
+      ? { Authorization: `Bearer ${accessToken}` }
+      : {};
+    const response = await fetch(currentUrl, {
+      headers,
+      redirect: "manual",
+    });
+
+    if (!SLACK_FILE_REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
+
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => undefined);
+    if (!location) {
+      console.warn("[slack-events] Slack file redirect missing location header", {
+        fileId,
+        status: response.status,
+      });
+      return null;
+    }
+    if (redirects === MAX_SLACK_FILE_REDIRECTS) {
+      console.warn("[slack-events] Slack file download exceeded redirect limit", {
+        fileId,
+      });
+      return null;
+    }
+
+    let nextUrl: URL;
+    try {
+      nextUrl = validateOutboundHttpUrl(new URL(location, currentUrl), {
+        requireHttps: true,
+        label: "Slack file redirect URL",
+      });
+    } catch {
+      console.warn("[slack-events] blocked unsafe Slack file redirect", {
+        fileId,
+      });
+      return null;
+    }
+    currentUrl = nextUrl.toString();
+  }
+
+  return null;
+}
+
 async function uploadSlackEventFiles(
   env: RouteContext["env"],
   installation: SlackResolvedInstallation,
@@ -1020,6 +1269,12 @@ async function uploadSlackEventFiles(
     if (!url) continue;
 
     try {
+      if (!isAllowedSlackFileDownloadUrl(url)) {
+        console.warn("[slack-events] skipping disallowed Slack file URL", {
+          fileId: file.id || null,
+        });
+        continue;
+      }
       if (isOverFileSizeLimit(file.size, SLACK_EVENT_FILE_MAX_BYTES)) {
         console.warn("[slack-events] skipping oversized Slack file", {
           fileId: file.id || null,
@@ -1029,10 +1284,16 @@ async function uploadSlackEventFiles(
         continue;
       }
 
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${installation.accessToken}` },
-      });
+      const response = await fetchSlackEventFile(
+        url,
+        installation.accessToken,
+        file.id || null,
+      );
+      if (!response) {
+        continue;
+      }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         console.warn("[slack-events] failed to download Slack file", {
           fileId: file.id || null,
           status: response.status,
@@ -1043,6 +1304,7 @@ async function uploadSlackEventFiles(
         response.headers.get("content-length"),
       );
       if (contentLength !== null && contentLength > SLACK_EVENT_FILE_MAX_BYTES) {
+        await response.body?.cancel().catch(() => undefined);
         console.warn("[slack-events] skipping oversized Slack file response", {
           fileId: file.id || null,
           size: contentLength,
@@ -1100,6 +1362,7 @@ export async function processSlackEventCallback(
   if (!event) return;
   if (event.type !== "message" && event.type !== "app_mention") return;
   if (event.subtype && event.subtype !== "file_share") return;
+  if (isCrossTeamSlackEvent(payload)) return;
 
   const installation = await resolveSlackInstallationForEvent(env, payload);
   const orgBan = await isOrgBanned(env.APP_KV, { orgId: installation.orgId });
@@ -1750,7 +2013,8 @@ export async function handleTelegramWebhook({
   if (!webhookSecret) {
     return text("Telegram webhook secret is not configured", 500);
   }
-  if (req.headers.get("x-telegram-bot-api-secret-token") !== webhookSecret) {
+  const providedSecret = req.headers.get("x-telegram-bot-api-secret-token");
+  if (!providedSecret || !(await timingSafeSecretEqual(providedSecret, webhookSecret))) {
     return text("Invalid Telegram webhook secret", 401);
   }
   const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
@@ -1807,6 +2071,10 @@ export async function handleSlackEvents({
   }
 
   if (payload.type !== "event_callback") {
+    return text("ok", 200);
+  }
+
+  if (isCrossTeamSlackEvent(payload)) {
     return text("ok", 200);
   }
 

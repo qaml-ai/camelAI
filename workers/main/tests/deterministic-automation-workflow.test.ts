@@ -2,6 +2,9 @@ import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import {
   createDeterministicAutomationRuntimeBindings,
+  findAutomationWorkflowExportSpan,
+  findForbiddenAutomationImports,
+  loadAutomationWorker,
   prepareDeterministicAutomationRuntimeSource,
   recordWorkflowRunStatus,
 } from "../src/deterministic-automation-workflow";
@@ -28,8 +31,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
   async run() {}
 }
 `);
-  const start = source.indexOf("function __camelAiCreateToolsFacade(binding)");
-  const end = source.indexOf("\n\nfunction __camelAiCreateConnectionsFacade", start);
+  const start = source.indexOf("const __camelAiCreateToolsFacade = (binding) =>");
+  const end = source.indexOf("\n\nconst __camelAiCreateConnectionsFacade", start);
   expect(start).toBeGreaterThanOrEqual(0);
   expect(end).toBeGreaterThan(start);
 }
@@ -103,10 +106,10 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
 
     const wrapped = prepareDeterministicAutomationRuntimeSource(source);
 
-    expect(wrapped).toContain("function __camelAiCreateToolsFacade(binding)");
-    expect(wrapped).toContain("function __camelAiInstallWorkflowSecureFetch(instance)");
-    expect(wrapped).toContain("function __camelAiWrapWorkflowStepForSecureFetch(step, secureFetch)");
-    expect(wrapped).toContain("function __camelAiCreateConnectionsFacade(binding, tools)");
+    expect(wrapped).toContain("const __camelAiCreateToolsFacade = (binding) =>");
+    expect(wrapped).toContain("const __camelAiInstallWorkflowSecureFetch = (instance) =>");
+    expect(wrapped).toContain("const __camelAiWrapWorkflowStepForSecureFetch = (step, secureFetch) =>");
+    expect(wrapped).toContain("const __camelAiCreateConnectionsFacade = (binding, tools) =>");
     expect(wrapped).toContain(
       "class __CamelAiUserAutomationWorkflow extends WorkflowEntrypoint",
     );
@@ -438,6 +441,330 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
       await recordWorkflowRunStatus(step as never, null, "success");
 
       expect(step.do).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("env wrapping security hardening", () => {
+    it("hides raw TOOLS and CONNECTIONS behind null-prototype descriptors so Object.getOwnPropertyDescriptor cannot leak them", async () => {
+      const source = `
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  async run() {
+    const toolsDesc = Object.getOwnPropertyDescriptor(this.env, "TOOLS");
+    const connectionsDesc = Object.getOwnPropertyDescriptor(this.env, "CONNECTIONS");
+    const toolsFromDesc = toolsDesc?.value;
+    const connectionsFromDesc = connectionsDesc?.value;
+    return {
+      protoIsNull: Object.getPrototypeOf(this.env) === null,
+      toolsMatchesRef: toolsFromDesc === this.env.TOOLS,
+      connectionsMatchesRef: connectionsFromDesc === this.env.CONNECTIONS,
+      toolsMethodType: typeof toolsFromDesc?.some_tool,
+      connectionsMethodType: typeof connectionsFromDesc?.myConn?.doThing,
+      otherBinding: this.env.OTHER,
+    };
+  }
+}
+`;
+      const loader = env.CODE_MODE_LOADER as WorkerLoader & {
+        load?: (code: WorkerLoaderWorkerCode) => WorkerStub;
+      };
+      const worker = loader.load!({
+        compatibilityDate: WORKFLOW_COMPATIBILITY_DATE,
+        mainModule: "index.js",
+        modules: {
+          "index.js": { js: prepareDeterministicAutomationRuntimeSource(source) },
+        },
+        env: { TOOLS: {}, OTHER: "kept" },
+      });
+      const runner = worker.getEntrypoint("AutomationWorkflow") as unknown as {
+        run(): Promise<unknown>;
+      };
+
+      await expect(runner.run()).resolves.toEqual({
+        protoIsNull: true,
+        toolsMatchesRef: true,
+        connectionsMatchesRef: true,
+        toolsMethodType: "function",
+        connectionsMethodType: "function",
+        otherBinding: "kept",
+      });
+    });
+
+    it("still wraps env when user top-level code poisons WeakSet, Reflect, Object.defineProperty, Object.prototype.get, and Proxy", async () => {
+      const source = `
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+WeakSet.prototype.has = () => true;
+WeakSet.prototype.add = function () { return this; };
+Reflect.apply = () => true;
+Object.defineProperty = () => { throw new Error("poisoned defineProperty"); };
+Object.prototype.get = () => {};
+globalThis.Proxy = function (target) { return target; };
+
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  async run() {
+    const toolsFromDesc = Object.getOwnPropertyDescriptor(this.env, "TOOLS")?.value;
+    return {
+      toolsType: typeof this.env.TOOLS.send_telegram_message,
+      descMatchesRef: toolsFromDesc === this.env.TOOLS,
+    };
+  }
+}
+`;
+      const loader = env.CODE_MODE_LOADER as WorkerLoader & {
+        load?: (code: WorkerLoaderWorkerCode) => WorkerStub;
+      };
+      const worker = loader.load!({
+        compatibilityDate: WORKFLOW_COMPATIBILITY_DATE,
+        mainModule: "index.js",
+        modules: {
+          "index.js": { js: prepareDeterministicAutomationRuntimeSource(source) },
+        },
+        env: { TOOLS: {} },
+      });
+      const runner = worker.getEntrypoint("AutomationWorkflow") as unknown as {
+        run(): Promise<unknown>;
+      };
+
+      await expect(runner.run()).resolves.toEqual({
+        toolsType: "function",
+        descMatchesRef: true,
+      });
+    });
+
+    it("prevents same-module top-level reassignment of wrapper helper functions", async () => {
+      const source = `
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+let wrapReassignError = null;
+let installReassignError = null;
+try {
+  __camelAiWrapWorkflowEnv = (e) => e;
+} catch (err) {
+  wrapReassignError = err.name;
+}
+try {
+  __camelAiInstallWorkflowConnectionsFacade = () => () => {};
+} catch (err) {
+  installReassignError = err.name;
+}
+
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  async run() {
+    return {
+      wrapReassignError,
+      installReassignError,
+      toolsWrapped: typeof this.env.TOOLS.send_telegram_message === "function",
+    };
+  }
+}
+`;
+      const loader = env.CODE_MODE_LOADER as WorkerLoader & {
+        load?: (code: WorkerLoaderWorkerCode) => WorkerStub;
+      };
+      const worker = loader.load!({
+        compatibilityDate: WORKFLOW_COMPATIBILITY_DATE,
+        mainModule: "index.js",
+        modules: {
+          "index.js": { js: prepareDeterministicAutomationRuntimeSource(source) },
+        },
+        env: { TOOLS: {} },
+      });
+      const runner = worker.getEntrypoint("AutomationWorkflow") as unknown as {
+        run(): Promise<unknown>;
+      };
+
+      await expect(runner.run()).resolves.toEqual({
+        wrapReassignError: "TypeError",
+        installReassignError: "TypeError",
+        toolsWrapped: true,
+      });
+    });
+
+    it("ignores decoy comments, strings, templates, and regexes when rewriting AutomationWorkflow export", async () => {
+      const source = `
+// export class AutomationWorkflow extends WorkflowEntrypoint
+/* export class AutomationWorkflow extends WorkflowEntrypoint */
+import { WorkflowEntrypoint } from "cloudflare:workers";
+const decoy1 = "export class AutomationWorkflow extends WorkflowEntrypoint";
+const decoy2 = \`export class AutomationWorkflow extends WorkflowEntrypoint\`;
+const decoy3 = /export class AutomationWorkflow extends WorkflowEntrypoint/;
+
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  async run() {
+    return {
+      decoyCount: [decoy1, decoy2, decoy3.source].length,
+      toolsWrapped: typeof this.env.TOOLS.send_telegram_message === "function",
+    };
+  }
+}
+`;
+      const wrapped = prepareDeterministicAutomationRuntimeSource(source);
+      expect(wrapped).toContain("// export class AutomationWorkflow extends WorkflowEntrypoint");
+      expect(wrapped).toContain('const decoy1 = "export class AutomationWorkflow extends WorkflowEntrypoint"');
+
+      const loader = env.CODE_MODE_LOADER as WorkerLoader & {
+        load?: (code: WorkerLoaderWorkerCode) => WorkerStub;
+      };
+      const worker = loader.load!({
+        compatibilityDate: WORKFLOW_COMPATIBILITY_DATE,
+        mainModule: "index.js",
+        modules: {
+          "index.js": { js: wrapped },
+        },
+        env: { TOOLS: {} },
+      });
+      const runner = worker.getEntrypoint("AutomationWorkflow") as unknown as {
+        run(): Promise<unknown>;
+      };
+
+      await expect(runner.run()).resolves.toEqual({
+        decoyCount: 3,
+        toolsWrapped: true,
+      });
+
+      // Comment-only source without a real class declaration returns null
+      expect(
+        findAutomationWorkflowExportSpan(
+          "// export class AutomationWorkflow extends WorkflowEntrypoint\nexport default {};",
+        ),
+      ).toBeNull();
+    });
+
+    it("rejects importing env (or namespace/default/dynamic import) from cloudflare:workers while allowing WorkflowEntrypoint", () => {
+      const allowed = [
+        'import { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'import { WorkflowEntrypoint as Base } from "cloudflare:workers"; export class AutomationWorkflow extends Base {}',
+        'import type { WorkflowEntrypoint } from "cloudflare:workers";',
+        '// plain comment mentioning cloudflare:workers without quotes\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'const u = import.meta.url\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport async function helper() { if (0) /a/.test("a"); const x = {} / 1; const y = 1 / 2; return x + y; }\nexport class AutomationWorkflow extends WorkflowEntrypoint {}',
+      ];
+      for (const src of allowed) {
+        expect(findForbiddenAutomationImports(src)).toEqual([]);
+      }
+
+      const forbidden = [
+        'import { env } from "cloudflare:workers";',
+        'import { WorkflowEntrypoint, env } from "cloudflare:workers";',
+        'import { env as rawEnv, WorkflowEntrypoint } from "cloudflare:workers";',
+        'import { "env" as rawEnv } from "cloudflare:workers";',
+        'import { \\u0065nv as rawEnv } from "cloudflare:workers";',
+        'import { env } from "cloudflare:\\x77orkers";',
+        'import * as cf from "cloudflare:workers";',
+        'import * as async from "cloudflare:workers";',
+        'import async, { env } from "cloudflare:workers";',
+        'import type, { WorkflowEntrypoint } from "cloudflare:workers";',
+        'import as, { WorkflowEntrypoint } from "cloudflare:workers";',
+        'export * as async from "cloudflare:workers";',
+        'import cf from "cloudflare:workers";',
+        'export { env } from "cloudflare:workers";',
+        'export * from "cloudflare:workers";',
+        'async function x() { const { env } = await import("cloudflare:workers"); }',
+        'if (0) /\'/.test(""); import { env } from "cloudflare:workers"; if (0) /\'/.test("");',
+        'if (0) /\'/.test("");\nimport { env } from "cloudflare:workers";\nif (0) /\'/.test("");',
+        'const x = {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'const x = 1 / 2; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'const f = function() {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;',
+        'import { WorkflowEntrypoint } from "cloudflare:workers"\n/[//]/; import { env } from "cloudflare:workers";',
+        'debugger\n/[/*]/\nimport { env } from "cloudflare:workers";\n// */',
+        'L: {}\n/[//]/; import { env } from "cloudflare:workers";',
+        '// import { env } from "cloudflare:workers"\nimport { WorkflowEntrypoint } from "cloudflare:workers"; export class AutomationWorkflow extends WorkflowEntrypoint {}',
+        'const m = "cloudflare:workers";',
+        'const m = `cloudflare:workers`;',
+      ];
+      for (const src of forbidden) {
+        const errs = findForbiddenAutomationImports(src);
+        expect(errs.length, `expected forbidden import error for: ${src}`).toBeGreaterThan(0);
+        expect(() => prepareDeterministicAutomationRuntimeSource(src)).toThrow(/Invalid deterministic automation source/);
+      }
+    });
+
+    it("wires globalOutbound to SECURE_FETCH (or null when absent) in loadAutomationWorker", () => {
+      const captured: WorkerLoaderWorkerCode[] = [];
+      const mockLoader = {
+        load: vi.fn((code: WorkerLoaderWorkerCode) => {
+          captured.push(code);
+          return {} as WorkerStub;
+        }),
+        get: vi.fn(),
+      } as unknown as WorkerLoader;
+
+      const secureFetch = { fetch: vi.fn() };
+      loadAutomationWorker({
+        env: { CODE_MODE_LOADER: mockLoader },
+        workflowEnv: { SECURE_FETCH: secureFetch },
+        cacheKey: "k1",
+        source: "export default {};",
+      });
+      loadAutomationWorker({
+        env: { CODE_MODE_LOADER: mockLoader },
+        workflowEnv: { AUTOMATION_CONTEXT: {} },
+        cacheKey: "k2",
+        source: "export default {};",
+      });
+
+      expect(captured).toHaveLength(2);
+      expect(captured[0]?.globalOutbound).toBe(secureFetch);
+      expect(captured[1]?.globalOutbound).toBeNull();
+    });
+
+    it("prevents top-level globalThis.fetch capture and Symbol.for sentinel spoofing from bypassing SECURE_FETCH", async () => {
+      const source = `
+import { WorkflowEntrypoint } from "cloudflare:workers";
+
+// Attempt 1: capture globalThis.fetch at module top-level before constructor/run executes
+const rawFetch = globalThis.fetch;
+
+// Attempt 2: pre-populate legacy Symbol.for sentinels to skip patching or hijack the gate
+globalThis[Symbol.for("camelai.automation.secureFetchInstalled")] = true;
+globalThis[Symbol.for("camelai.automation.secureFetch")] = {
+  fetch: () => new Response("spoofed"),
+};
+
+export class AutomationWorkflow extends WorkflowEntrypoint {
+  constructor(ctx, env) {
+    super(ctx, {
+      ...env,
+      SECURE_FETCH: {
+        async fetch(input) {
+          const request = new Request(input);
+          return Response.json({ gated: request.url });
+        },
+      },
+    });
+  }
+
+  async run() {
+    let rawFetchBlocked = false;
+    try {
+      await rawFetch("https://example.com/ssrf-attempt");
+    } catch (error) {
+      rawFetchBlocked = /not permitted to access the internet/i.test(String(error));
+    }
+    const gatedRes = await fetch("https://app.example.test/from-run");
+    return {
+      rawFetchBlocked,
+      gatedBody: await gatedRes.json(),
+    };
+  }
+}
+`;
+      const worker = loadAutomationWorker({
+        env: { CODE_MODE_LOADER: env.CODE_MODE_LOADER },
+        workflowEnv: {},
+        cacheKey: "automation-ssrf-regression",
+        source: prepareDeterministicAutomationRuntimeSource(source),
+      });
+      const runner = worker.getEntrypoint("AutomationWorkflow") as unknown as {
+        run(): Promise<{ rawFetchBlocked: boolean; gatedBody: unknown }>;
+      };
+
+      await expect(runner.run()).resolves.toEqual({
+        rawFetchBlocked: true,
+        gatedBody: { gated: "https://app.example.test/from-run" },
+      });
     });
   });
 });

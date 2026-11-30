@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 import { rpcErrorMetadata, type RpcPhaseObserver } from '../../../main/src/rpc-result';
+import { normalizeImportError } from './import-errors';
+
+// Node/V8 exposes Error.stack through an intrinsic accessor, including after an
+// assignment. Only that captured getter may run; tenant-defined accessors may not.
+const nativeErrorStackGetter = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get;
 
 interface DiagnosticIdentity {
   dispatchScriptName: string;
@@ -47,32 +52,23 @@ export function diagnosticResultKind(value: unknown): string {
   return typeof value === 'function' ? 'callable_capability' : typeof value;
 }
 
-function redactErrorText(text: string, identity: DiagnosticIdentity): string {
-  const ids = [
-    `${identity.dispatchScriptName}:${identity.className}:${identity.objectId}`,
-    identity.dispatchScriptName, identity.className, identity.objectId,
-    ...(identity.objectId.startsWith('name:') ? [identity.objectId.slice(5)] : []),
-  ].filter(Boolean).sort((a, b) => b.length - a.length);
-  let redacted = text;
-  for (const id of ids) {
-    for (const spelling of new Set([id, encodeURIComponent(id)])) {
-      redacted = redacted.split(spelling).join(`[id:${diagnosticId(id)}]`);
+/** Only known source basenames and numeric locations survive; never stack text. */
+function importStackLocations(error: unknown): string | undefined {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(error, 'stack');
+    const stack = descriptor && 'value' in descriptor ? descriptor.value :
+      nativeErrorStackGetter && descriptor?.get === nativeErrorStackGetter ? nativeErrorStackGetter.call(error) : undefined;
+    if (typeof stack !== 'string') return undefined;
+    const locations: string[] = [];
+    for (const line of stack.slice(0, 8192).split('\n').slice(0, 32)) {
+      if (!/^\s*at\s/.test(line)) continue;
+      const match = /(?:^|[/ (])((?:supervisor-do|export-shim|importer-facet|router-diagnostics|import-errors|entrypoints|bundle-store|hex-routing|migration-protocol|rpc-result|index)\.(?:ts|js)|TenantObjectSupervisorDO\.js):(\d{1,9}):(\d{1,9})(?:\)?\s*)$/.exec(line);
+      if (!match) continue;
+      locations.push(`${match[1]}:${match[2]}:${match[3]}`);
+      if (locations.length === 8) break;
     }
-  }
-  return redacted
-    // Shim/import failures can append a source response body. Keep the failure
-    // and stack frame, but never copy that body into diagnostic logs.
-    .replace(/(failed \([^\n]*?\):)[\s\S]*/g, '$1 [source body omitted]')
-    .replace(/Importer rows failed for [^:\n]+:[\s\S]*/gi, 'Importer rows failed for [table omitted]: [source body omitted]')
-    .replace(/(Importer (?:schema replay|KV page|finalize\/integrity_check) failed:)[\s\S]*/gi, '$1 [source body omitted]')
-    .replace(/(Migration verification failed[^:\n]*:)[\s\S]*/gi, '$1 [details omitted]')
-    .replace(/(Migration parity mismatch[^\n]*?): sourceCounts=[\s\S]*/gi, '$1: [counts omitted]')
-    .replace(/\btable=[\s\S]*?(?= cursor=-?\d+:)/g, 'table=[omitted]')
-    .replace(/\btable=[^\s,;]+/g, 'table=[omitted]')
-    .replace(/\b[0-9a-f]{64}\b|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, (id) => `[id:${diagnosticId(id)}]`)
-    .replace(/https?:\/\/[^\s)]+/g, '[url omitted]')
-    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/\b(token|secret|password|authorization|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]');
+    return locations.length > 0 ? locations.join('\n') : undefined;
+  } catch { return undefined; }
 }
 
 export function createRouterDiagnostic(
@@ -80,7 +76,8 @@ export function createRouterDiagnostic(
   component: string,
   parent?: RouterDiagnosticContext,
 ): RouterDiagnostic | undefined {
-  if (!isDiagnosticApp(identity.dispatchScriptName)) return undefined;
+  const importDiagnostic = component === 'dispatcher.import' || component === 'supervisor.import';
+  if (!importDiagnostic && !isDiagnosticApp(identity.dispatchScriptName)) return undefined;
   try {
     const startedAt = Date.now();
     const context = parent && /^[0-9a-f-]{36}$/i.test(parent.traceId) && Number.isFinite(parent.startedAt)
@@ -107,23 +104,20 @@ export function createRouterDiagnostic(
       phase: (phase, fields) => emit('log', phase, fields),
       error: (phase, error) => {
         try {
-          if (component !== 'dispatcher.import') {
+          if (!importDiagnostic) {
             emit('error', phase, { exception: true, valueType: typeof error, ...rpcErrorMetadata(error) });
             return;
           }
-          const message = error instanceof Error ? error.message : String(error);
-          const errorMessage = error instanceof SyntaxError || (error instanceof Error && error.name === 'SyntaxError')
-            ? 'SyntaxError: response JSON parse failed [source body omitted]'
-            : redactErrorText(message, identity);
-          const stack = error instanceof Error ? error.stack : undefined;
-          // Sanitize the entire (possibly multiline) message separately from
-          // actual frames, so a response body cannot escape onto a second line.
-          const messageAt = message && stack ? stack.indexOf(message) : -1;
-          const errorStack = stack && messageAt >= 0
-            ? redactErrorText(stack.slice(0, messageAt), identity) + errorMessage +
-              redactErrorText(stack.slice(messageAt + message.length), identity)
-            : stack ? redactErrorText(stack, identity) : undefined;
-          emit('error', phase, { errorMessage, errorStack });
+          const normalized = normalizeImportError(error);
+          emit('error', phase, {
+            exception: true, valueType: typeof error,
+            errorName: normalized.errorName ?? rpcErrorMetadata(error).errorName,
+            errorCode: normalized.errorCode, retryable: normalized.retryable,
+            sourceHttpStatus: normalized.sourceHttpStatus,
+            shimVersion: normalized.shimVersion, responseKind: normalized.responseKind,
+            errorMessage: normalized.error, errorPhase: normalized.phase,
+            errorStack: importStackLocations(error),
+          });
         } catch { /* Do not inspect an uncooperative thrown value further. */ }
       },
     };

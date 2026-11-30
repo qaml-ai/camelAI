@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../../workers/main/src/dynamic-worker-registry';
 import { MIGRATION_PENDING_MESSAGE, MIGRATION_RETRY_AFTER_SECONDS } from '../../workers/dispatcher/src/dynamic/migration-protocol';
+import { WFP_EXPORT_SHIM_VERSION } from '../../workers/dispatcher/src/dynamic/export-shim';
 
 const app = 'rpc-routing-repro--fixture';
 const className = 'Store';
@@ -77,7 +78,19 @@ export default {
       return env.REFRESHED ? Response.json({ ok: true, hexId: env.HEX }) : new Response('Unknown migration path', { status: 404 });
     }
     if (path === '/__migrate/verify-counts') return Response.json({ ok: true, hexId: env.HEX, tableCounts: {}, kvCount: 0, alarmMs: null, frozen: true });
-    if (path === '/__migrate/freeze') return Response.json({ ok: true, hexId: env.HEX, databaseSize: 0, alarmMs: null, kvCount: 0, tables: [], schema: [], sqliteSequence: [] });
+    if (path === '/__migrate/freeze') {
+      if (env.FREEZE_FAILURE) return Response.json({
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', errorName: 'TypeError',
+        reason: 'The source freeze marker could not be stored.',
+        phase: 'storage', retryable: true, shimVersion: env.SHIM_VERSION,
+      }, { status: 503, headers: {
+        'x-chiridion-shim-version': String(env.SHIM_VERSION),
+        'x-chiridion-shim-error-code': 'WFP_FREEZE_STORAGE_FAILED',
+        'x-chiridion-shim-phase': 'storage',
+        'x-chiridion-shim-error-name': 'TypeError',
+      } });
+      return Response.json({ ok: true, hexId: env.HEX, databaseSize: 0, alarmMs: null, kvCount: 0, tables: [], schema: [], sqliteSequence: [] });
+    }
     return new Response('Unexpected shim request', { status: 500 });
   }
 };
@@ -109,6 +122,7 @@ export default {
       call = q.get('surface') === 'route' ? stub.readLegacyRoute()
         : q.get('surface') === 'metadata' ? stub.readLegacyConflictMetadata(identity)
         : q.get('surface') === 'import' ? stub.migrateFromWfpShim(identity, { pendingByHex: true })
+        : q.get('surface') === 'import-envelope' ? stub.migrateFromWfpShimResult(identity, { pendingByHex: true })
         : q.get('surface') === 'direct'
         ? stub.rpcCall(identity, method, args)
         : env.ROUTER.rpcObject(env.APP, env.CLASS, id, method, args);
@@ -160,7 +174,7 @@ async function bundledApp(): Promise<string> {
   return appSource;
 }
 
-async function fixture(refreshed: boolean, marker: boolean, alias?: string, testApp = app) {
+async function fixture(refreshed: boolean, marker: boolean, alias?: string, testApp = app, freezeFailure = false) {
   const log = new CapturedLog();
   const runtimeOutput: string[] = [];
   const mf = new Miniflare({
@@ -178,7 +192,9 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string, test
         bindings: { MIGRATION_HMAC_SECRET: 'synthetic-secret' }, kvNamespaces: ['APP_KV'], r2Buckets: ['R2_BUCKET'],
         serviceBindings: { SHIM: 'shim', TENANT: { name: 'app', entrypoint: 'Tenant' } },
         durableObjects: { TENANT_DO_SUPERVISOR: { className: 'Supervisor', useSQLite: true } } },
-      { name: 'shim', modules: true, script: shimSource, compatibilityDate: '2026-07-13', bindings: { REFRESHED: refreshed, HEX: hex } },
+      { name: 'shim', modules: true, script: shimSource, compatibilityDate: '2026-07-13', bindings: {
+        REFRESHED: refreshed, HEX: hex, FREEZE_FAILURE: freezeFailure, SHIM_VERSION: WFP_EXPORT_SHIM_VERSION,
+      } },
     ],
   });
   instances.push(mf);
@@ -216,6 +232,18 @@ async function fixture(refreshed: boolean, marker: boolean, alias?: string, test
 afterEach(async () => { await Promise.all(instances.splice(0).map((mf) => mf.dispose())); });
 
 describe('real RPC migration routing lifetime', () => {
+  it('returns typed source failures as data over real DO RPC without losing source metadata', async () => {
+    const f = await fixture(true, true, undefined, app, true);
+    expect(await f.request('import-envelope', hex)).toMatchObject({
+      status: 200, ok: true, value: {
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', errorName: 'TypeError',
+        phase: 'storage', retryable: true, sourceHttpStatus: 503,
+      },
+    });
+    expect(f.runtimeOutput.join('')).not.toMatch(/code had hung/i);
+    expect(f.log.messages.join('\n')).not.toMatch(/code had hung/i);
+  });
+
   it('elects a retained alias through a reentrant RPC claim without hanging the waiting name', async () => {
     const bareName = 'global-reset-20261123';
     const namedId = 'name:' + bareName;

@@ -132,6 +132,11 @@ export interface StripeCheckoutSession {
   payment_status?: string | null;
   amount_subtotal?: number | null;
   amount_total?: number | null;
+  total_details?: {
+    amount_discount?: number | null;
+    amount_shipping?: number | null;
+    amount_tax?: number | null;
+  } | null;
   client_reference_id?: string | null;
   metadata?: Record<string, string>;
   url?: string | null;
@@ -3480,6 +3485,22 @@ async function hasProcessedCreditCheckout(
   return Boolean(existing);
 }
 
+function resolveCreditedCheckoutAmountCents(
+  session: StripeCheckoutSession,
+): number {
+  if (typeof session.amount_subtotal === "number") {
+    const discount = session.total_details?.amount_discount;
+    if (typeof discount === "number") {
+      return Math.max(0, session.amount_subtotal - Math.max(0, discount));
+    }
+    if (typeof session.amount_total === "number") {
+      return Math.max(0, Math.min(session.amount_subtotal, session.amount_total));
+    }
+    return Math.max(0, session.amount_subtotal);
+  }
+  return Math.max(0, session.amount_total ?? 0);
+}
+
 export async function applyCreditsCheckoutCompleted(
   env: StripeBillingEnv,
   session: StripeCheckoutSession,
@@ -3495,7 +3516,7 @@ export async function applyCreditsCheckoutCompleted(
     return null;
   }
 
-  const amountCents = session.amount_subtotal ?? session.amount_total ?? 0;
+  const amountCents = resolveCreditedCheckoutAmountCents(session);
   if (amountCents <= 0) {
     return null;
   }

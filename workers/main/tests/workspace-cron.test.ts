@@ -217,6 +217,30 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     expect(invalid.valid).toBe(false);
     expect(invalid.errors.join('\n')).toContain('AutomationWorkflow');
 
+    const commentOnly = await cronStub.validateDeterministicAutomationSource(
+      '// export class AutomationWorkflow extends WorkflowEntrypoint\nexport default {};',
+    );
+    expect(commentOnly.valid).toBe(false);
+    expect(commentOnly.errors.join('\n')).toContain('AutomationWorkflow');
+
+    const rawEnvImport = await cronStub.validateDeterministicAutomationSource(
+      'import { WorkflowEntrypoint, env } from "cloudflare:workers";\nexport class AutomationWorkflow extends WorkflowEntrypoint { async run() { return env; } }',
+    );
+    expect(rawEnvImport.valid).toBe(false);
+    expect(rawEnvImport.errors.join('\n')).toContain('importing "env" from "cloudflare:workers"');
+
+    const asyncAliasImport = await cronStub.validateDeterministicAutomationSource(
+      'import * as async from "cloudflare:workers";\nexport class AutomationWorkflow extends async.WorkflowEntrypoint { async run() { return async.env; } }',
+    );
+    expect(asyncAliasImport.valid).toBe(false);
+    expect(asyncAliasImport.errors.join('\n')).toContain('cloudflare:workers');
+
+    const regexDesyncImport = await cronStub.validateDeterministicAutomationSource(
+      'const x = {} / 1; import { env } from "cloudflare:workers"; const y = 1 / 2;\nimport { WorkflowEntrypoint } from "cloudflare:workers";\nexport class AutomationWorkflow extends WorkflowEntrypoint { async run() { return env; } }',
+    );
+    expect(regexDesyncImport.valid).toBe(false);
+    expect(regexDesyncImport.errors.join('\n')).toContain('cloudflare:workers');
+
     const valid = await cronStub.validateDeterministicAutomationSource(automationSource());
     expect(valid).toEqual({ valid: true, errors: [] });
 

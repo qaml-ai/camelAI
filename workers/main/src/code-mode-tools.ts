@@ -226,7 +226,7 @@ interface CodeModeToolOptions {
 }
 
 type CodeModeToolCallHandler = (
-  binding: CodeModeToolsBinding,
+  binding: CodeModeToolsExecutor,
   args: Record<string, unknown>,
   name: string,
 ) => Promise<unknown> | unknown;
@@ -2231,7 +2231,12 @@ export async function serializeHttpToolResponse(
   };
 }
 
-export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeToolsProps> {
+class CodeModeToolsExecutor {
+  constructor(
+    readonly env: ChatEnv,
+    readonly ctx: ExecutionContext<CodeModeToolsProps>,
+  ) {}
+
   private static readonly TOOL_CALL_HANDLERS: Record<string, CodeModeToolCallHandler> = {
     TodoWrite: (binding, args) => binding.updateTodos(args),
     set_preview: (binding, args) => binding.setPreview(args),
@@ -3451,6 +3456,7 @@ export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeTool
   async callToolEnvelope(
     name: string,
     rawArgs: unknown = {},
+    invokeCallTool?: (toolName: string, toolArgs: unknown) => Promise<unknown>,
   ): Promise<
     | { ok: true; data: unknown }
     | { ok: false; error: { tool: string; message: string; origin: "tool" } }
@@ -3461,7 +3467,9 @@ export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeTool
     // it. Timing them here is the only place those durations are observable.
     const startedAtMs = Date.now();
     try {
-      const result = await this.callTool(name, rawArgs);
+      const result = invokeCallTool
+        ? await invokeCallTool(name, rawArgs)
+        : await this.callTool(name, rawArgs);
       const data = result;
       this.recordCodeModeToolCall(name, startedAtMs, true, "", data);
       // A tool that reports its own operational failure as a VALUE
@@ -3576,7 +3584,7 @@ export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeTool
       throw new Error("tool arguments must be an object");
     }
     const args = rawArgs == null ? {} : rawArgs as Record<string, unknown>;
-    const handler = CodeModeToolsBinding.TOOL_CALL_HANDLERS[name];
+    const handler = CodeModeToolsExecutor.TOOL_CALL_HANDLERS[name];
     if (handler) {
       return await handler(this, args, name);
     }
@@ -5592,3 +5600,59 @@ export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeTool
     });
   }
 }
+
+const codeModeToolsExecutors = new WeakMap<CodeModeToolsBinding, CodeModeToolsExecutor>();
+
+function getCodeModeToolsExecutor(binding: CodeModeToolsBinding): CodeModeToolsExecutor {
+  let executor = codeModeToolsExecutors.get(binding);
+  if (!executor) {
+    const scope = binding as unknown as {
+      env: ChatEnv;
+      ctx: ExecutionContext<CodeModeToolsProps>;
+    };
+    executor = new CodeModeToolsExecutor(scope.env, scope.ctx);
+    codeModeToolsExecutors.set(binding, executor);
+  }
+  return executor;
+}
+
+/**
+ * IMPORTANT: Keep all internal state and helpers off this prototype (never
+ * prototype methods or getters, even TypeScript `private` ones) because
+ * Workers RPC exposes every method and getter on a `WorkerEntrypoint`
+ * prototype. All implementation lives in `CodeModeToolsExecutor`.
+ */
+export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeToolsProps> {
+  async listTools(): Promise<CodeModeToolDefinition[]> {
+    return getCodeModeToolsExecutor(this).listTools();
+  }
+
+  async callToolEnvelope(
+    name: string,
+    rawArgs: unknown = {},
+  ): Promise<
+    | { ok: true; data: unknown }
+    | { ok: false; error: { tool: string; message: string; origin: "tool" } }
+  > {
+    return getCodeModeToolsExecutor(this).callToolEnvelope(
+      name,
+      rawArgs,
+      (toolName, toolArgs) => this.callTool(toolName, toolArgs),
+    );
+  }
+
+  async callTool(name: string, rawArgs: unknown = {}): Promise<unknown> {
+    return getCodeModeToolsExecutor(this).callTool(name, rawArgs);
+  }
+
+  async describeDestructiveConfirmation(
+    name: string,
+    rawArgs: unknown = {},
+  ): Promise<string | null> {
+    return getCodeModeToolsExecutor(this).describeDestructiveConfirmation(name, rawArgs);
+  }
+}
+
+export const __testing = {
+  CodeModeToolsExecutor,
+};

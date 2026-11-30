@@ -38,6 +38,7 @@ import {
   type DynamicRuntimeExports,
 } from './bundle-store';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from './importer-facet';
+import { isWfpShimVersion, normalizeImportError, readWfpShimFailure, wfpShimError, wfpShimErrorFromHeaders, type ImportErrorEnvelope } from './import-errors';
 import {
   MIGRATION_RETRY_AFTER_SECONDS,
   MIGRATION_SIG_HEADER,
@@ -45,6 +46,7 @@ import {
   migrationPendingError,
   migrationPendingResponse,
   signMigrationRequest,
+  verifySqliteSequenceParity,
   type FreezeResponsePayload,
   type KvPagePayload,
   type SqlPagePayload,
@@ -64,7 +66,7 @@ import {
   type AppQuotaVerdict,
 } from './quota-policy';
 import type { AppQuotaDO } from './app-quota-do';
-import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, markHexRouteServed, type HexRoute } from './hex-routing';
+import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, legacyBareCandidate, markHexRouteServed, type HexRoute } from './hex-routing';
 import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legacy-conflict';
 import { wrapperDiagnosticRevision } from './wrapper-generator';
 import {
@@ -429,7 +431,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   /** Operator discovery only: no identity initialization, freeze, claim, or facet load. */
   async resolveLegacyConflictName(identity: SupervisorIdentity, name: string) {
     const canonical = canonicalLegacyName(name);
-    const candidates = await Promise.all([canonical, canonical.slice(5)].map(async (objectId) => {
+    const bare = legacyBareCandidate(canonical);
+    const candidateIds = bare ? [canonical, bare] : [canonical];
+    const candidates = await Promise.all(candidateIds.map(async (objectId) => {
       const target = this.routedIdentity(identity, objectId);
       return objectId === identity.objectId ? this.readLegacyConflictMetadata(target) :
         this.awaitLegacyControl(this.peer(identity, objectId).readLegacyConflictMetadata(target));
@@ -449,7 +453,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private conflictCandidates(identity: SupervisorIdentity, name: string, route: HexRoute): string[] {
     const canonical = canonicalLegacyName(name);
     if (route.claimedName && canonicalLegacyName(route.claimedName) !== canonical) throw new Error('WfP hex id has already been adopted by another name');
-    return [...new Set([identity.objectId, route.objectId, name, canonical, canonical.slice(5), ...(route.conflict?.retainedIds ?? [])])].sort();
+    const bare = legacyBareCandidate(canonical);
+    return [...new Set([identity.objectId, route.objectId, name, canonical, ...(bare ? [bare] : []), ...(route.conflict?.retainedIds ?? [])])].sort();
   }
 
   private async collectLegacyConflict(identity: SupervisorIdentity, name: string, hold?: { token: string; expiresAt: number }) {
@@ -1593,10 +1598,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const now = Date.now();
     const quotaTier = resolveQuotaTier(quotaTierInput);
     const limits = quotaLimitsForTier(quotaTier);
+    const identity = await this.ensureIdentity();
     const quotaState = await this.loadQuotaState();
-    const destination = await this.currentLegacyDestination(this.identityCache ?? undefined);
+    const destination = await this.currentLegacyDestination(identity ?? undefined);
     this.assertNoConflictHold();
-    if (epoch !== this.conflictEpoch || (destination && destination !== this.identityCache?.objectId)) throw migrationPendingError();
+    if (epoch !== this.conflictEpoch || (destination && destination !== identity?.objectId)) throw migrationPendingError();
 
     let targetTime = Number.isFinite(scheduledTimeMs) ? scheduledTimeMs : now;
     if (limits) {
@@ -1634,9 +1640,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   async deleteFacetAlarm(options?: DurableObjectSetAlarmOptions): Promise<void> {
     this.assertNoConflictHold();
     const epoch = this.conflictEpoch;
-    const destination = await this.currentLegacyDestination(this.identityCache ?? undefined);
+    const identity = await this.ensureIdentity();
+    const destination = await this.currentLegacyDestination(identity ?? undefined);
     this.assertNoConflictHold();
-    if (epoch !== this.conflictEpoch || (destination && destination !== this.identityCache?.objectId)) throw migrationPendingError();
+    if (epoch !== this.conflictEpoch || (destination && destination !== identity?.objectId)) throw migrationPendingError();
     await this.ctx.storage.deleteAlarm(options);
   }
 
@@ -1797,6 +1804,18 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return secret;
   }
 
+  /** Return diagnostic scalars as data before native DO RPC can strip Error fields. */
+  async migrateFromWfpShimResult(
+    identity: SupervisorIdentity,
+    options?: Parameters<TenantObjectSupervisorDO['migrateFromWfpShim']>[1],
+  ): Promise<{ ok: true; value: MigrationRunResult } | ImportErrorEnvelope> {
+    try {
+      return { ok: true, value: await this.migrateFromWfpShim(identity, options) };
+    } catch (error) {
+      return normalizeImportError(error);
+    }
+  }
+
   private async fetchWfpShim<T>(
     dispatchScriptName: string,
     className: string,
@@ -1822,25 +1841,89 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     const wfpWorker = this.env.DISPATCHER.get(dispatchScriptName);
     diag?.phase('shim.fetch.before', { operation: path });
-    const resp = await wfpWorker.fetch(
-      new Request(url.toString(), {
-        method,
-        signal,
-        headers: {
-          [MIGRATION_TS_HEADER]: String(ts),
-          [MIGRATION_SIG_HEADER]: sig,
-        },
-      }),
-    );
+    let resp: Response;
+    try {
+      resp = await wfpWorker.fetch(
+        new Request(url.toString(), {
+          method,
+          signal,
+          headers: {
+            [MIGRATION_TS_HEADER]: String(ts),
+            [MIGRATION_SIG_HEADER]: sig,
+          },
+        }),
+      );
+    } catch (error) {
+      if (path === '/__migrate/freeze') {
+        let message = '';
+        try {
+          const value = Object.getOwnPropertyDescriptor(error, 'message')?.value;
+          if (typeof value === 'string') message = value.slice(0, 2048);
+        } catch { /* Never invoke a getter on a remote failure. */ }
+        const code = /handler does not export a fetch|does not implement.*fetch/i.test(message)
+          ? 'WFP_DO_NOT_READY'
+          : /memory limit|out of memory|exceeded.*memory/i.test(message)
+            ? 'WFP_DO_MEMORY_LIMIT'
+            : /constructor|blockConcurrencyWhile|initiali[sz](?:ation|e).*fail/i.test(message)
+              ? 'WFP_DO_INITIALIZATION_FAILED'
+              : /isolate.*(?:reset|evict)|(?:durable object|runtime).*reset|code had hung/i.test(message)
+                ? 'WFP_DO_RUNTIME_RESET'
+                : 'WFP_SHIM_FETCH_FAILED';
+        const failure = wfpShimError(code, 'freeze', undefined, {
+          errorName: rpcErrorMetadata(error).errorName, responseKind: 'transport_error',
+        });
+        diag?.error('shim.failure', failure);
+        throw failure;
+      }
+      throw error;
+    }
     diag?.phase('shim.fetch.after', { operation: path, status: resp.status });
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(
-        `WfP export shim ${path} failed (HTTP ${resp.status}, script=${dispatchScriptName}): ${body.slice(0, 256)}`,
-      );
+      if (path === '/__migrate/freeze') {
+        // Keep only bounded, allowlisted diagnostics from the body. The reader
+        // cancels oversized/stalled responses without waiting on tenant code.
+        const failure = await readWfpShimFailure(resp);
+        diag?.error('shim.failure', failure);
+        throw failure;
+      }
+      // Error bodies may be a tenant response (and arbitrarily large). The
+      // status and endpoint are sufficient for retry classification; release
+      // the body without materializing it or waiting for a remote producer.
+      void resp.body?.cancel().catch(() => {});
+      const reported = wfpShimErrorFromHeaders(resp.headers, resp.status);
+      if (reported) throw reported;
+      throw new Error(`WfP export shim ${path} failed (HTTP ${resp.status})`);
     }
     diag?.phase('shim.json.before', { operation: path });
-    const result = (await resp.json()) as T;
+    let result: T;
+    try {
+      result = (await resp.json()) as T;
+    } catch (error) {
+      if (path === '/__migrate/freeze') {
+        const failure = wfpShimError(isWfpShimVersion(resp.headers.get('x-chiridion-shim-version'))
+          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE', 'freeze', resp.status, {
+          errorName: rpcErrorMetadata(error).errorName,
+          shimVersion: resp.headers.get('x-chiridion-shim-version'),
+        });
+        diag?.error('shim.failure', failure);
+        throw failure;
+      }
+      throw error;
+    }
+    if (path === '/__migrate/freeze') {
+      const freeze = result as FreezeResponsePayload | null;
+      if (!freeze || !Array.isArray(freeze.tables) || !Array.isArray(freeze.schema)) {
+        const failure = wfpShimError(isWfpShimVersion(resp.headers.get('x-chiridion-shim-version'))
+          ? 'WFP_FREEZE_PAYLOAD_INVALID' : 'WFP_DO_UNVERSIONED_RESPONSE', 'freeze', resp.status, {
+          errorName: 'TypeError', shimVersion: resp.headers.get('x-chiridion-shim-version'),
+        });
+        diag?.error('shim.failure', failure);
+        throw failure;
+      }
+      if (HEX_ID_RE.test(objectId) && (typeof freeze.hexId !== 'string' || freeze.hexId.toLowerCase() !== objectId.toLowerCase())) {
+        throw wfpShimError('WFP_FREEZE_IDENTITY_MISMATCH');
+      }
+    }
     diag?.phase('shim.json.after', { operation: path });
     return result;
   }
@@ -1871,9 +1954,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         // Import chunks use their own existing budget (up to 25 seconds), not
         // the shorter coordination deadline. Always release the reply pipeline.
         diag?.phase('import.forward.before', { destinationHash: diagnosticId(route.objectId), destinationKind: diagnosticObjectKind(route.objectId) });
-        return forwardRpcResult(this.ctx, this.peer(identityInput, route.objectId).migrateFromWfpShim(
+        const outcome = await forwardRpcResult<Awaited<ReturnType<TenantObjectSupervisorDO['migrateFromWfpShimResult']>>>(this.ctx, this.peer(identityInput, route.objectId).migrateFromWfpShimResult(
           this.routedIdentity(identityInput, route.objectId), { ...options, forwarded: true, ...(diag ? { diagnostic: diag.context } : {}) },
         ), undefined, diag?.phase);
+        if (!outcome.ok) throw Object.assign(new Error(outcome.error), outcome);
+        return outcome.value;
       }
     }
     if (this.migrationInFlight) {
@@ -1976,14 +2061,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
             freeze = candidate;
             break;
           }
-          lastFreezeErr = new Error(
-            `WfP DO isolate for ${identity.dispatchScriptName}:${identity.className} returned non-shim response (likely active WebSocket/alarm still running pre-shim code)`,
-          );
+          lastFreezeErr = wfpShimError('WFP_DO_NOT_READY');
         } catch (err) {
           diag?.error('import.freeze.error', err);
           lastFreezeErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
+          const failure = normalizeImportError(err);
+          const msg = err instanceof Error ? err.message : '';
           const isPreRecycle =
+            failure.errorCode === 'WFP_DO_NOT_READY' || failure.errorCode === 'WFP_DO_UNVERSIONED_RESPONSE' ||
             msg.includes('Handler does not export a fetch') ||
             msg.includes('HTTP 405') ||
             msg.includes('HTTP 404') ||
@@ -2346,13 +2431,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const autoIncrementTables = cleanSchema
         .filter((item) => item.type === 'table' && /\bAUTOINCREMENT\b/i.test(item.sql))
         .map((item) => item.name);
-      const sourceSequences = new Map(freeze.sqliteSequence.map((entry) => [entry.name, entry.seq]));
-      const targetSequences = new Map((finalized.sqliteSequence ?? []).map((entry) => [entry.name, entry.seq]));
-      if (
-        !Array.isArray(finalized.sqliteSequence) ||
-        freeze.sqliteSequence.some((entry) => targetSequences.get(entry.name) !== entry.seq) ||
-        autoIncrementTables.some((name) => !sourceSequences.has(name) || !targetSequences.has(name))
-      ) {
+      const sequenceCheck = verifySqliteSequenceParity(
+        autoIncrementTables,
+        freeze.sqliteSequence,
+        finalized.sqliteSequence,
+      );
+      if (!sequenceCheck.ok) {
         throw new Error(`Migration sqlite_sequence mismatch for ${identity.supervisorKey}`);
       }
 
@@ -2379,7 +2463,17 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           '/__migrate/verify-counts',
           {}, 'GET', undefined, diag,
         );
-      } catch {
+      } catch (error) {
+        // The legacy verifier scans whole tables and materializes all KV values.
+        // Use it only for shims without verify-counts, never after a transient
+        // failure that should resume this bounded import on its next attempt.
+        let unsupported = false;
+        try {
+          const message = Object.getOwnPropertyDescriptor(error, 'message')?.value;
+          unsupported = typeof message === 'string' &&
+            /^WfP export shim \/__migrate\/verify-counts failed \(HTTP (?:404|405)(?:,|\))/.test(message);
+        } catch { /* An unreadable thrown value cannot prove the endpoint is unsupported. */ }
+        if (!unsupported) throw error;
         verifyCounts = await this.fetchWfpShim<VerifyResponsePayload>(
           identity.dispatchScriptName,
           identity.className,

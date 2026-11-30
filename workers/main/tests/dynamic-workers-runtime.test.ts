@@ -342,8 +342,9 @@ describe("wrapper-generator", () => {
 
     const source = generateDynamicWorkerWrapperSource(record);
     expect(source).toContain("export class ChatAgent extends ChiridionMeteredDurableObject");
-    expect(source).toContain('Object.defineProperty(sql, "exec"');
-    expect(source).toContain('Object.defineProperty(storage, "setAlarm"');
+    expect(source).toContain("const _defineProperty = Object.defineProperty;");
+    expect(source).toContain('_defineProperty(sql, "exec"');
+    expect(source).toContain('_defineProperty(storage, "setAlarm"');
     expect(source).toContain("this.__router.fetchObject(");
     expect(source).toContain("this.__router.rpcObject(");
     expect(source).toContain("proxy.invokeEntrypoint(");

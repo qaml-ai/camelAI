@@ -167,137 +167,214 @@ export interface AppBrowserSessionInit {
  * navigate, click, fill, wait for text/selectors, evaluate JS in the page,
  * capture screenshots, and read console/page errors accumulated so far.
  */
-export class AppBrowserSession extends RpcTarget {
-  private readonly browser: Browser;
-  private readonly page: Page;
-  private readonly baseUrl: URL;
-  private readonly hostIndex: WorkspaceAppHostIndex;
-  private readonly logContext: Record<string, unknown>;
-  private readonly remoteSessionId: string | null;
-  private readonly removeInterception?: () => void;
-  private readonly onClose?: () => void | Promise<void>;
-  private readonly lifetimeTimer: ReturnType<typeof setTimeout>;
-  private readonly consoleEntries: BrowserConsoleEntry[] = [];
-  private readonly pageErrors: string[] = [];
-  private readonly requestFailures: BrowserRequestFailure[] = [];
-  private logsTruncated = false;
-  private closed = false;
-  private closedReason: string | null = null;
+interface AppBrowserSessionState {
+  readonly browser: Browser;
+  readonly page: Page;
+  readonly baseUrl: URL;
+  readonly hostIndex: WorkspaceAppHostIndex;
+  readonly logContext: Record<string, unknown>;
+  readonly remoteSessionId: string | null;
+  readonly removeInterception?: () => void;
+  readonly onClose?: () => void | Promise<void>;
+  readonly lifetimeTimer: ReturnType<typeof setTimeout>;
+  readonly consoleEntries: BrowserConsoleEntry[];
+  readonly pageErrors: string[];
+  readonly requestFailures: BrowserRequestFailure[];
+  logsTruncated: boolean;
+  closed: boolean;
+  closedReason: string | null;
+}
 
+const appBrowserSessionStates = new WeakMap<AppBrowserSession, AppBrowserSessionState>();
+
+function getBrowserSessionState(session: AppBrowserSession): AppBrowserSessionState {
+  const state = appBrowserSessionStates.get(session);
+  if (!state) {
+    throw new Error('Browser session is not initialized');
+  }
+  return state;
+}
+
+function pushBrowserLog<T>(state: AppBrowserSessionState, list: T[], entry: T): void {
+  if (list.length >= BROWSER_SESSION_MAX_LOG_ENTRIES) {
+    state.logsTruncated = true;
+    list.shift();
+  }
+  list.push(entry);
+}
+
+function attachBrowserLogListeners(state: AppBrowserSessionState): void {
+  state.page.on('console', (message) => {
+    pushBrowserLog(state, state.consoleEntries, {
+      type: message.type(),
+      text: truncateText(message.text(), 500).text,
+    });
+  });
+  state.page.on('pageerror', (error) => {
+    pushBrowserLog(state, state.pageErrors, truncateError(error, 1000));
+  });
+  state.page.on('requestfailed', (request) => {
+    pushBrowserLog(state, state.requestFailures, {
+      url: truncateText(request.url(), 300).text,
+      method: request.method(),
+      error: request.failure()?.errorText ?? 'failed',
+    });
+  });
+  state.page.on('response', (response) => {
+    if (response.status() >= 400) {
+      pushBrowserLog(state, state.requestFailures, {
+        url: truncateText(response.url(), 300).text,
+        method: response.request().method(),
+        status: response.status(),
+      });
+    }
+  });
+}
+
+function ensureBrowserSessionOpen(state: AppBrowserSessionState): void {
+  if (state.closed) {
+    throw new Error(
+      `Browser session is closed${state.closedReason ? ` (${state.closedReason})` : ''}. Launch a new session with env.BROWSER.launch(...).`,
+    );
+  }
+}
+
+async function runBrowserSessionAction<T>(
+  state: AppBrowserSessionState,
+  action: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  ensureBrowserSessionOpen(state);
+  try {
+    return await fn();
+  } catch (error) {
+    throw new Error(`${action} failed: ${truncateError(error)}`);
+  }
+}
+
+async function waitForBrowserSelector(
+  state: AppBrowserSessionState,
+  selector: string,
+  timeoutMs: number | undefined,
+  visible: boolean,
+  hidden = false,
+): Promise<void> {
+  await state.page.waitForSelector(selector, {
+    timeout: clampActionTimeout(timeoutMs),
+    visible: hidden ? undefined : visible,
+    hidden: hidden || undefined,
+  });
+}
+
+function resolveBrowserTarget(state: AppBrowserSessionState, path: string | undefined): string {
+  const trimmed = (path ?? '/').trim() || '/';
+  let url: URL;
+  if (/^https?:\/\//i.test(trimmed)) {
+    url = new URL(trimmed);
+  } else if (trimmed.startsWith('/')) {
+    // Resolve relative to the app base. A protocol-relative path such as
+    // "//other-host" (or "/\\other-host", which the URL parser normalizes to
+    // "//") resolves to a *different* host, so the host allow-list check below
+    // runs on the resolved URL for both branches — not just the absolute one.
+    url = new URL(trimmed, state.baseUrl);
+  } else {
+    throw new Error('goto expects a path starting with "/" or a full workspace app URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`goto only supports http(s) targets; got ${url.protocol}`);
+  }
+  if (
+    url.host !== state.baseUrl.host
+    && !isWorkspaceAppHostname(state.hostIndex, url.hostname)
+  ) {
+    throw new Error(
+      `goto only accepts paths or URLs on this workspace's app hosts; got ${url.hostname}`,
+    );
+  }
+  return url.toString();
+}
+
+async function closeBrowserSessionInternal(
+  state: AppBrowserSessionState,
+  reason: string | null,
+): Promise<void> {
+  if (state.closed) return;
+  state.closed = true;
+  state.closedReason = reason;
+  clearTimeout(state.lifetimeTimer);
+  try {
+    state.removeInterception?.();
+  } catch {
+    // best-effort cleanup
+  }
+  try {
+    await state.page.close();
+  } catch (error) {
+    console.warn('[app-browser] page close failed', {
+      ...state.logContext,
+      error: truncateError(error),
+    });
+  }
+  try {
+    await state.browser.close();
+  } catch (error) {
+    console.warn('[app-browser] browser close failed', {
+      ...state.logContext,
+      error: truncateError(error),
+    });
+  }
+  try {
+    await state.onClose?.();
+  } catch (error) {
+    console.warn('[app-browser] onClose hook failed', {
+      ...state.logContext,
+      error: truncateError(error),
+    });
+  }
+}
+
+/**
+ * Interactive headless browser session locked to the workspace's deployed apps.
+ *
+ * IMPORTANT: Keep all internal state in the module-scoped WeakMap and all
+ * internal helpers module-scoped (never prototype methods or instance fields,
+ * even TypeScript `private` ones) because Workers RPC exposes every own
+ * property and prototype method on an `RpcTarget`.
+ */
+export class AppBrowserSession extends RpcTarget {
   constructor(init: AppBrowserSessionInit) {
     super();
-    this.browser = init.browser;
-    this.page = init.page;
-    this.baseUrl = init.baseUrl;
-    this.hostIndex = init.hostIndex;
-    this.logContext = init.logContext;
-    this.remoteSessionId = init.remoteSessionId ?? null;
-    this.removeInterception = init.removeInterception;
-    this.onClose = init.onClose;
     const maxLifetimeMs = init.maxLifetimeMs ?? BROWSER_SESSION_MAX_LIFETIME_MS;
-    this.lifetimeTimer = setTimeout(() => {
-      void this.closeInternal(`session exceeded the ${maxLifetimeMs}ms lifetime limit`);
-    }, maxLifetimeMs);
-    this.attachLogListeners();
-  }
-
-  private attachLogListeners(): void {
-    this.page.on('console', (message) => {
-      this.pushLog(this.consoleEntries, {
-        type: message.type(),
-        text: truncateText(message.text(), 500).text,
-      });
-    });
-    this.page.on('pageerror', (error) => {
-      this.pushLog(this.pageErrors, truncateError(error, 1000));
-    });
-    this.page.on('requestfailed', (request) => {
-      this.pushLog(this.requestFailures, {
-        url: truncateText(request.url(), 300).text,
-        method: request.method(),
-        error: request.failure()?.errorText ?? 'failed',
-      });
-    });
-    this.page.on('response', (response) => {
-      if (response.status() >= 400) {
-        this.pushLog(this.requestFailures, {
-          url: truncateText(response.url(), 300).text,
-          method: response.request().method(),
-          status: response.status(),
-        });
-      }
-    });
-  }
-
-  private pushLog<T>(list: T[], entry: T): void {
-    if (list.length >= BROWSER_SESSION_MAX_LOG_ENTRIES) {
-      this.logsTruncated = true;
-      list.shift();
-    }
-    list.push(entry);
-  }
-
-  private ensureOpen(): void {
-    if (this.closed) {
-      throw new Error(
-        `Browser session is closed${this.closedReason ? ` (${this.closedReason})` : ''}. Launch a new session with env.BROWSER.launch(...).`,
-      );
-    }
-  }
-
-  private async run<T>(action: string, fn: () => Promise<T>): Promise<T> {
-    this.ensureOpen();
-    try {
-      return await fn();
-    } catch (error) {
-      throw new Error(`${action} failed: ${truncateError(error)}`);
-    }
-  }
-
-  private async waitForSelectorInternal(
-    selector: string,
-    timeoutMs: number | undefined,
-    visible: boolean,
-    hidden = false,
-  ): Promise<void> {
-    await this.page.waitForSelector(selector, {
-      timeout: clampActionTimeout(timeoutMs),
-      visible: hidden ? undefined : visible,
-      hidden: hidden || undefined,
-    });
-  }
-
-  private resolveTarget(path: string | undefined): string {
-    const trimmed = (path ?? '/').trim() || '/';
-    let url: URL;
-    if (/^https?:\/\//i.test(trimmed)) {
-      url = new URL(trimmed);
-    } else if (trimmed.startsWith('/')) {
-      // Resolve relative to the app base. A protocol-relative path such as
-      // "//other-host" (or "/\\other-host", which the URL parser normalizes to
-      // "//") resolves to a *different* host, so the host allow-list check below
-      // runs on the resolved URL for both branches — not just the absolute one.
-      url = new URL(trimmed, this.baseUrl);
-    } else {
-      throw new Error('goto expects a path starting with "/" or a full workspace app URL');
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new Error(`goto only supports http(s) targets; got ${url.protocol}`);
-    }
-    if (
-      url.host !== this.baseUrl.host
-      && !isWorkspaceAppHostname(this.hostIndex, url.hostname)
-    ) {
-      throw new Error(
-        `goto only accepts paths or URLs on this workspace's app hosts; got ${url.hostname}`,
-      );
-    }
-    return url.toString();
+    const state: AppBrowserSessionState = {
+      browser: init.browser,
+      page: init.page,
+      baseUrl: init.baseUrl,
+      hostIndex: init.hostIndex,
+      logContext: init.logContext,
+      remoteSessionId: init.remoteSessionId ?? null,
+      removeInterception: init.removeInterception,
+      onClose: init.onClose,
+      lifetimeTimer: setTimeout(() => {
+        void closeBrowserSessionInternal(
+          state,
+          `session exceeded the ${maxLifetimeMs}ms lifetime limit`,
+        );
+      }, maxLifetimeMs),
+      consoleEntries: [],
+      pageErrors: [],
+      requestFailures: [],
+      logsTruncated: false,
+      closed: false,
+      closedReason: null,
+    };
+    appBrowserSessionStates.set(this, state);
+    attachBrowserLogListeners(state);
   }
 
   async goto(path?: string): Promise<{ url: string; status: number | null }> {
-    const targetUrl = this.resolveTarget(path);
-    return await this.run(`goto ${targetUrl}`, async () => {
+    const state = getBrowserSessionState(this);
+    const targetUrl = resolveBrowserTarget(state, path);
+    return await runBrowserSessionAction(state, `goto ${targetUrl}`, async () => {
       // Single committed navigation. Unlike the screenshot helper we do NOT wait
       // for networkidle: apps with SSE/long-polling/websockets never go idle, so
       // that would stall the full navigation timeout and then fire a *second*
@@ -305,19 +382,20 @@ export class AppBrowserSession extends RpcTarget {
       // Explicit waitForSelector/waitForText handle post-load dynamic content,
       // and HTTP error statuses are returned (not thrown) so tests can assert on
       // 404/500 pages.
-      const response = await this.page.goto(targetUrl, {
+      const response = await state.page.goto(targetUrl, {
         waitUntil: 'domcontentloaded',
         timeout: BROWSER_SESSION_NAVIGATION_TIMEOUT_MS,
       });
-      return { url: this.page.url(), status: response?.status() ?? null };
+      return { url: state.page.url(), status: response?.status() ?? null };
     });
   }
 
   async click(selector: string, options?: AppBrowserActionOptions): Promise<{ ok: true }> {
     requireSelector(selector);
-    return await this.run(`click ${selector}`, async () => {
-      await this.waitForSelectorInternal(selector, options?.timeoutMs, true);
-      await this.page.click(selector);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `click ${selector}`, async () => {
+      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
+      await state.page.click(selector);
       return { ok: true as const };
     });
   }
@@ -329,13 +407,14 @@ export class AppBrowserSession extends RpcTarget {
   ): Promise<{ ok: true }> {
     requireSelector(selector);
     const text = typeof value === 'string' ? value : String(value ?? '');
-    return await this.run(`fill ${selector}`, async () => {
-      await this.waitForSelectorInternal(selector, options?.timeoutMs, true);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `fill ${selector}`, async () => {
+      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
       // Select-all then delete clears controlled inputs (e.g. React) through
       // real key events, unlike assigning element.value directly.
-      await this.page.click(selector, { clickCount: 3 });
-      await this.page.keyboard.press('Backspace');
-      if (text) await this.page.type(selector, text);
+      await state.page.click(selector, { clickCount: 3 });
+      await state.page.keyboard.press('Backspace');
+      if (text) await state.page.type(selector, text);
       return { ok: true as const };
     });
   }
@@ -346,9 +425,10 @@ export class AppBrowserSession extends RpcTarget {
     options?: AppBrowserActionOptions,
   ): Promise<{ ok: true }> {
     requireSelector(selector);
-    return await this.run(`type into ${selector}`, async () => {
-      await this.waitForSelectorInternal(selector, options?.timeoutMs, true);
-      await this.page.type(selector, typeof text === 'string' ? text : String(text ?? ''));
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `type into ${selector}`, async () => {
+      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
+      await state.page.type(selector, typeof text === 'string' ? text : String(text ?? ''));
       return { ok: true as const };
     });
   }
@@ -357,12 +437,13 @@ export class AppBrowserSession extends RpcTarget {
     if (typeof key !== 'string' || !key.trim()) {
       throw new Error('key must be a non-empty string, e.g. "Enter"');
     }
-    return await this.run(`press ${key}`, async () => {
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `press ${key}`, async () => {
       if (options?.selector) {
-        await this.waitForSelectorInternal(options.selector, options?.timeoutMs, true);
-        await this.page.focus(options.selector);
+        await waitForBrowserSelector(state, options.selector, options?.timeoutMs, true);
+        await state.page.focus(options.selector);
       }
-      await this.page.keyboard.press(key as KeyInput);
+      await state.page.keyboard.press(key as KeyInput);
       return { ok: true as const };
     });
   }
@@ -374,18 +455,20 @@ export class AppBrowserSession extends RpcTarget {
   ): Promise<{ selected: string[] }> {
     requireSelector(selector);
     const list = (Array.isArray(values) ? values : [values]).map((value) => String(value));
-    return await this.run(`select ${selector}`, async () => {
-      await this.waitForSelectorInternal(selector, options?.timeoutMs, true);
-      const selected = await this.page.select(selector, ...list);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `select ${selector}`, async () => {
+      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
+      const selected = await state.page.select(selector, ...list);
       return { selected };
     });
   }
 
   async hover(selector: string, options?: AppBrowserActionOptions): Promise<{ ok: true }> {
     requireSelector(selector);
-    return await this.run(`hover ${selector}`, async () => {
-      await this.waitForSelectorInternal(selector, options?.timeoutMs, true);
-      await this.page.hover(selector);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `hover ${selector}`, async () => {
+      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
+      await state.page.hover(selector);
       return { ok: true as const };
     });
   }
@@ -396,8 +479,10 @@ export class AppBrowserSession extends RpcTarget {
   ): Promise<{ ok: true }> {
     requireSelector(selector);
     const action = options?.hidden ? `wait for ${selector} to disappear` : `wait for ${selector}`;
-    return await this.run(action, async () => {
-      await this.waitForSelectorInternal(
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, action, async () => {
+      await waitForBrowserSelector(
+        state,
         selector,
         options?.timeoutMs,
         true,
@@ -411,8 +496,9 @@ export class AppBrowserSession extends RpcTarget {
     if (typeof text !== 'string' || !text.trim()) {
       throw new Error('text must be a non-empty string');
     }
-    return await this.run(`wait for text ${JSON.stringify(text)}`, async () => {
-      await this.page.waitForFunction(
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `wait for text ${JSON.stringify(text)}`, async () => {
+      await state.page.waitForFunction(
         (expected: string) => (document.body?.innerText ?? '').includes(expected),
         { timeout: clampActionTimeout(options?.timeoutMs) },
         text,
@@ -425,8 +511,9 @@ export class AppBrowserSession extends RpcTarget {
     if (typeof expression !== 'string' || !expression.trim()) {
       throw new Error('expression must be a non-empty JavaScript string');
     }
-    return await this.run('waitForFunction', async () => {
-      await this.page.waitForFunction(expression, {
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, 'waitForFunction', async () => {
+      await state.page.waitForFunction(expression, {
         timeout: clampActionTimeout(options?.timeoutMs),
       });
       return { ok: true as const };
@@ -438,7 +525,8 @@ export class AppBrowserSession extends RpcTarget {
       throw new Error('ms must be a non-negative number of milliseconds, e.g. waitForTimeout(500)');
     }
     const waitedMs = Math.min(Math.floor(ms), BROWSER_SESSION_MAX_ACTION_TIMEOUT_MS);
-    return await this.run(`wait ${waitedMs}ms`, async () => {
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `wait ${waitedMs}ms`, async () => {
       await new Promise<void>((resolve) => setTimeout(resolve, waitedMs));
       return { ok: true as const, waitedMs };
     });
@@ -448,8 +536,9 @@ export class AppBrowserSession extends RpcTarget {
     if (typeof expression !== 'string' || !expression.trim()) {
       throw new Error('expression must be a non-empty JavaScript string');
     }
-    return await this.run('evaluate', async () => {
-      const value = await this.page.evaluate(expression);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, 'evaluate', async () => {
+      const value = await state.page.evaluate(expression);
       return toJsonSafe(value);
     });
   }
@@ -459,9 +548,10 @@ export class AppBrowserSession extends RpcTarget {
     options?: AppBrowserActionOptions,
   ): Promise<{ text: string; truncated: boolean }> {
     const target = selector === undefined ? 'body' : requireSelector(selector);
-    return await this.run(`read text of ${target}`, async () => {
-      await this.waitForSelectorInternal(target, options?.timeoutMs, false);
-      const raw = await this.page.$eval(
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `read text of ${target}`, async () => {
+      await waitForBrowserSelector(state, target, options?.timeoutMs, false);
+      const raw = await state.page.$eval(
         target,
         (element) => (element instanceof HTMLElement ? element.innerText : element.textContent) ?? '',
       );
@@ -479,9 +569,10 @@ export class AppBrowserSession extends RpcTarget {
     const target = options?.selector === undefined
       ? 'body'
       : requireSelector(options.selector);
-    return await this.run(`check text ${JSON.stringify(text)} in ${target}`, async () => {
-      if (!await this.page.$(target)) return false;
-      return await this.page.$eval(
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `check text ${JSON.stringify(text)} in ${target}`, async () => {
+      if (!await state.page.$(target)) return false;
+      return await state.page.$eval(
         target,
         (element, expected) => {
           const visibleText = element instanceof HTMLElement
@@ -503,23 +594,26 @@ export class AppBrowserSession extends RpcTarget {
     if (typeof attribute !== 'string' || !attribute.trim()) {
       throw new Error('attribute must be a non-empty string');
     }
-    return await this.run(`read ${attribute} of ${selector}`, async () => {
-      await this.waitForSelectorInternal(selector, options?.timeoutMs, false);
-      return this.page.$eval(selector, (element, name) => element.getAttribute(name), attribute);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `read ${attribute} of ${selector}`, async () => {
+      await waitForBrowserSelector(state, selector, options?.timeoutMs, false);
+      return state.page.$eval(selector, (element, name) => element.getAttribute(name), attribute);
     });
   }
 
   async count(selector: string): Promise<number> {
     requireSelector(selector);
-    return await this.run(`count ${selector}`, async () => {
-      return this.page.$$eval(selector, (elements) => elements.length);
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `count ${selector}`, async () => {
+      return state.page.$$eval(selector, (elements) => elements.length);
     });
   }
 
   async exists(selector: string): Promise<boolean> {
     requireSelector(selector);
-    return await this.run(`check ${selector}`, async () => {
-      return Boolean(await this.page.$(selector));
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, `check ${selector}`, async () => {
+      return Boolean(await state.page.$(selector));
     });
   }
 
@@ -533,32 +627,36 @@ export class AppBrowserSession extends RpcTarget {
         : BROWSER_SESSION_MAX_TEXT_CHARS,
       BROWSER_SESSION_MAX_TEXT_CHARS,
     );
-    return await this.run('read page content', async () => {
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, 'read page content', async () => {
       const html = options?.selector
-        ? await this.page.$eval(requireSelector(options.selector), (element) => element.outerHTML)
-        : await this.page.content();
+        ? await state.page.$eval(requireSelector(options.selector), (element) => element.outerHTML)
+        : await state.page.content();
       const { text, truncated } = truncateText(html, maxChars);
       return { html: text, truncated };
     });
   }
 
   async url(): Promise<string> {
-    this.ensureOpen();
-    return this.page.url();
+    const state = getBrowserSessionState(this);
+    ensureBrowserSessionOpen(state);
+    return state.page.url();
   }
 
   async title(): Promise<string> {
-    return await this.run('read page title', () => this.page.title());
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, 'read page title', () => state.page.title());
   }
 
   async screenshot(options?: {
     fullPage?: boolean;
   }): Promise<{ imageDataUrl: string; width: number; height: number }> {
-    return await this.run('screenshot', async () => {
-      const viewport = this.page.viewport();
+    const state = getBrowserSessionState(this);
+    return await runBrowserSessionAction(state, 'screenshot', async () => {
+      const viewport = state.page.viewport();
       const width = viewport?.width ?? 1280;
       const height = viewport?.height ?? 720;
-      const image = (await this.page.screenshot({
+      const image = (await state.page.screenshot({
         type: 'jpeg',
         quality: 80,
         ...(options?.fullPage ? { fullPage: true } : { clip: screenshotClip(width, height) }),
@@ -568,81 +666,50 @@ export class AppBrowserSession extends RpcTarget {
   }
 
   async logs(): Promise<AppBrowserSessionLogs> {
+    const state = getBrowserSessionState(this);
     return {
-      console: [...this.consoleEntries],
-      pageErrors: [...this.pageErrors],
-      requestFailures: [...this.requestFailures],
-      truncated: this.logsTruncated,
+      console: [...state.consoleEntries],
+      pageErrors: [...state.pageErrors],
+      requestFailures: [...state.requestFailures],
+      truncated: state.logsTruncated,
     };
   }
 
   async close(): Promise<{ closed: true }> {
-    await this.closeInternal(null);
+    await closeBrowserSessionInternal(getBrowserSessionState(this), null);
     return { closed: true as const };
   }
 
   sessionId(): string | null {
-    return this.remoteSessionId;
+    return getBrowserSessionState(this).remoteSessionId;
   }
 
   async disconnect(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.closedReason = 'session disconnected';
-    clearTimeout(this.lifetimeTimer);
+    const state = getBrowserSessionState(this);
+    if (state.closed) return;
+    state.closed = true;
+    state.closedReason = 'session disconnected';
+    clearTimeout(state.lifetimeTimer);
     try {
-      this.removeInterception?.();
+      state.removeInterception?.();
     } catch {
       // best-effort cleanup
     }
     try {
-      await this.browser.disconnect();
+      await state.browser.disconnect();
     } catch (error) {
       console.warn('[app-browser] browser disconnect failed', {
-        ...this.logContext,
-        error: truncateError(error),
-      });
-    }
-  }
-
-  private async closeInternal(reason: string | null): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.closedReason = reason;
-    clearTimeout(this.lifetimeTimer);
-    try {
-      this.removeInterception?.();
-    } catch {
-      // best-effort cleanup
-    }
-    try {
-      await this.page.close();
-    } catch (error) {
-      console.warn('[app-browser] page close failed', {
-        ...this.logContext,
-        error: truncateError(error),
-      });
-    }
-    try {
-      await this.browser.close();
-    } catch (error) {
-      console.warn('[app-browser] browser close failed', {
-        ...this.logContext,
-        error: truncateError(error),
-      });
-    }
-    try {
-      await this.onClose?.();
-    } catch (error) {
-      console.warn('[app-browser] onClose hook failed', {
-        ...this.logContext,
+        ...state.logContext,
         error: truncateError(error),
       });
     }
   }
 
   [Symbol.dispose](): void {
-    void this.closeInternal('session disposed').catch(() => {});
+    const state = appBrowserSessionStates.get(this);
+    if (state) {
+      void closeBrowserSessionInternal(state, 'session disposed').catch(() => {});
+    }
   }
 }
 
@@ -863,16 +930,16 @@ export async function connectAppBrowserSession(
  * deployed workspace apps, so js_exec code can run Playwright-style UI tests.
  * Private apps route through the dispatcher service binding, mirroring
  * AppScreenshotBinding.
+ *
+ * IMPORTANT: Keep all internal helpers module-scoped (never prototype methods
+ * or getters, even TypeScript `private` ones) because Workers RPC exposes
+ * every method and getter on a `WorkerEntrypoint` prototype.
  */
 export class AppBrowserBinding extends WorkerEntrypoint<
   AppBrowserBindingEnv,
   AppBrowserBindingProps
 > {
-  private get context(): AppBrowserBindingProps {
-    return this.ctx.props;
-  }
-
   async launch(input: AppBrowserLaunchInput): Promise<AppBrowserSession> {
-    return launchAppBrowserSession(this.env, this.context, input);
+    return launchAppBrowserSession(this.env, this.ctx.props, input);
   }
 }

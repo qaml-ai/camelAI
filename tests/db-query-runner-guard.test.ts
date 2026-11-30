@@ -8,6 +8,8 @@ import {
   blockedHostnameReason,
   isPublicIpAddress,
   assertPublicAddress,
+  assertReadOnlySql,
+  executePostgresReadQuery,
   validateQueryRequest,
   parquetKindForPostgres,
   parquetKindForMysql,
@@ -413,5 +415,303 @@ describe('runner result delivery', () => {
     expect(child.status).toBe(0);
     expect(child.stdout).toBe('{"ok":true}');
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});
+
+describe('read-only SQL enforcement (Postgres, MySQL & MSSQL)', () => {
+  describe('Postgres', () => {
+    it('runs inside READ ONLY tx with extended queryMode and rolls back without mutating session characteristics', async () => {
+      const queries: unknown[] = [];
+      const client = {
+        query: vi.fn(async (arg: unknown) => {
+          queries.push(arg);
+          if (typeof arg === 'object' && arg !== null) {
+            return { rows: [{ ok: 1 }], fields: [{ name: 'ok' }] };
+          }
+          return { rows: [], fields: [] };
+        }),
+      };
+
+      const result = await executePostgresReadQuery(client, {
+        sql: 'SELECT 1 AS ok',
+        params: [],
+        rowLimit: 100,
+      });
+
+      expect(result).toEqual({
+        rows: [{ ok: 1 }],
+        fields: [{ name: 'ok' }],
+        rowCount: 1,
+        truncated: false,
+      });
+      expect(queries).toEqual([
+        'BEGIN TRANSACTION READ ONLY',
+        { text: 'SELECT 1 AS ok', values: [], queryMode: 'extended' },
+        'ROLLBACK',
+      ]);
+    });
+
+    it('always rolls back when the Postgres read query throws', async () => {
+      const queries: unknown[] = [];
+      const client = {
+        query: vi.fn(async (arg: unknown) => {
+          queries.push(arg);
+          if (typeof arg === 'object' && arg !== null) {
+            throw new Error('permission denied');
+          }
+          return { rows: [], fields: [] };
+        }),
+      };
+
+      await expect(
+        executePostgresReadQuery(client, { sql: 'SELECT * FROM secret', params: [], rowLimit: 10 }),
+      ).rejects.toThrow('permission denied');
+      expect(queries.at(-1)).toBe('ROLLBACK');
+    });
+
+    it.each([
+      'COMMIT; DROP TABLE users; BEGIN TRANSACTION READ ONLY; SELECT 1',
+      'SELECT 1; DELETE FROM users',
+      'SELECT 1; SELECT 2',
+      '/* bypass */ COMMIT; CREATE TABLE evil(x int)',
+      'CALL write_proc()',
+      'DO $$ BEGIN INSERT INTO t VALUES (1); END $$',
+      'SET TRANSACTION READ WRITE',
+      'SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE',
+      'ROLLBACK',
+      "COPY users TO PROGRAM 'id'",
+      'LOCK TABLE users IN ACCESS EXCLUSIVE MODE',
+      'VACUUM FULL users',
+      'LISTEN secret_channel',
+      "NOTIFY secret_channel, 'payload'",
+      'SELECT /* unclosed /* nested */',
+      "SELECT 'unterminated",
+      'SELECT $$unterminated',
+      'SELECT 1--\rCOMMIT; DROP TABLE users; BEGIN TRANSACTION READ ONLY; SELECT 1',
+      'SELECT 1 -- comment\r\nCOMMIT; DELETE FROM users',
+    ])('rejects Postgres read-only bypass %j', (sql) => {
+      expect(() => assertReadOnlySql('postgres', sql)).toThrow();
+    });
+
+    it.each([
+      'SELECT 1',
+      'SELECT 1; -- trailing comment',
+      '-- leading comment\rSELECT 1',
+      '-- leading comment\r\nSELECT 1',
+      'WITH cte AS (SELECT id FROM users) SELECT * FROM cte;',
+      "SELECT 'COMMIT; DROP TABLE users;' AS txt, E'don\\'t; DELETE' AS esc",
+      'SELECT $$COMMIT; DROP TABLE users;$$ AS dollar, $tag$; SELECT 2;$tag$ WHERE id = $1',
+      'SELECT /* /* nested ; COMMIT; */ */ 1',
+      'SHOW server_version',
+      'EXPLAIN SELECT * FROM users',
+      'TABLE users',
+    ])('allows legitimate Postgres read query %j', (sql) => {
+      expect(() => assertReadOnlySql('postgres', sql)).not.toThrow();
+    });
+  });
+
+  describe('MSSQL', () => {
+    it.each([
+      'COMMIT TRANSACTION; DROP TABLE users; BEGIN TRANSACTION; SELECT 1',
+      'COMMIT TRAN; INSERT INTO users VALUES (1); BEGIN TRAN; SELECT 1',
+      '/* comment */ COMMIT TRANSACTION; DELETE FROM users; BEGIN TRANSACTION; SELECT 1',
+      'SELECT 1; DROP TABLE users',
+      'SELECT 1 COMMIT TRAN DROP TABLE users BEGIN TRAN SELECT 2',
+      'WITH cte AS (SELECT 1 AS a) DELETE FROM users WHERE id IN (SELECT a FROM cte)',
+      'WITH cte AS (SELECT 1 AS a) UPDATE users SET active = 0 WHERE id IN (SELECT a FROM cte)',
+      'WITH cte AS (SELECT 1 AS a) INSERT INTO users SELECT a FROM cte',
+      'WITH cte AS (SELECT 1 AS a) MERGE INTO users USING cte ON users.id = cte.a WHEN MATCHED THEN DELETE',
+      'SELECT * INTO dbo.exfil FROM dbo.users',
+      "EXEC sp_executesql N'DROP TABLE users'",
+      "EXECUTE ('DROP TABLE users')",
+      "SELECT 1 EXEC sys.sp_executesql N'SELECT 1'",
+      "SELECT dbo.xp_cmdshell('whoami')",
+      'SAVE TRANSACTION sp1',
+      'ROLLBACK TRANSACTION',
+      'BEGIN TRANSACTION',
+      'TRUNCATE TABLE users',
+      'ALTER TABLE users ADD pwn int',
+      'CREATE TABLE pwn (id int)',
+      'GRANT CONTROL TO public',
+      'REVOKE SELECT ON users FROM app',
+      'DENY SELECT ON users TO app',
+      "BULK INSERT users FROM '/tmp/x'",
+      'WRITETEXT users.bio 0x1 0',
+      'UPDATETEXT users.bio 0x1 0 0',
+      'SELECT /* nested /* unclosed */',
+      "SELECT N'unterminated",
+      'SELECT [unterminated FROM users',
+      'SELECT 1--\rCOMMIT TRANSACTION; UPDATE users SET active = 0; BEGIN TRANSACTION; SELECT 1',
+      'SELECT 1 -- comment\r\nCOMMIT TRANSACTION; DROP TABLE users',
+      '-- comment\rCOMMIT TRANSACTION; DELETE FROM users',
+      'SELECT 1. COMMIT',
+      'SELECT 1.COMMIT',
+      'SELECT 1COMMIT',
+      "SELECT 1EXEC('DROP TABLE users')",
+      "SELECT 1. EXEC('DROP TABLE users')",
+      'SELECT t. COMMIT',
+      'SELECT t.COMMIT',
+      'SELECT t./**/COMMIT',
+      'SELECT t.SAVE',
+      'SELECT t. backup FROM dbo.users t',
+      'SELECT t .backup FROM dbo.users t',
+    ])('rejects MSSQL read-only bypass %j', (sql) => {
+      expect(() => assertReadOnlySql('mssql', sql)).toThrow();
+    });
+
+    it.each([
+      'SELECT 1',
+      'SELECT 1.5 FROM t',
+      'SELECT .5 + 1.5e-2 AS total FROM t',
+      'SELECT 1; -- trailing comment',
+      '-- leading comment\rSELECT 1',
+      '-- leading comment\r\nSELECT 1',
+      'SELECT 1 -- trailing comment\r\n',
+      'WITH cte AS (SELECT id, name FROM dbo.users) SELECT * FROM cte;',
+      ';WITH cte AS (SELECT id FROM dbo.users) SELECT id FROM cte',
+      'SHOW PLAN_ALL',
+      "SELECT 'COMMIT; DROP TABLE users' AS msg, N'don''t; DELETE' AS nmsg",
+      'SELECT [commit], [delete], [into], "update", t.[save], t.[commit], t.backup FROM [dbo].[users] t',
+      'SELECT u.status FROM dbo.users u',
+      'SELECT /* /* nested ; COMMIT; DROP TABLE */ */ u.update_time, u.created_at FROM dbo.users u WHERE u.id = @id',
+    ])('allows legitimate MSSQL read query %j', (sql) => {
+      expect(() => assertReadOnlySql('mssql', sql)).not.toThrow();
+    });
+
+    it('still permits DML statements in modify mode via validateQueryRequest', () => {
+      const target = { host: 'db.example.com', port: 1433, user: 'u', password: 'p', database: 'd' };
+      expect(() =>
+        validateQueryRequest({
+          engine: 'mssql',
+          mode: 'modify',
+          sql: 'UPDATE dbo.users SET active = 1 WHERE id = @id',
+          params: { id: 1 },
+          target,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        validateQueryRequest({
+          engine: 'mssql',
+          mode: 'read',
+          sql: 'COMMIT TRAN; DROP TABLE users; BEGIN TRAN; SELECT 1',
+          params: {},
+          target,
+        }),
+      ).toThrow(/read-only|Multiple SQL statements/);
+    });
+  });
+
+  describe('MySQL', () => {
+    it.each([
+      'DROP TABLE users',
+      'TRUNCATE TABLE users',
+      'ALTER TABLE users ADD COLUMN pwn INT',
+      'RENAME TABLE users TO users_bak',
+      'CREATE TABLE evil (id INT)',
+      'INSERT INTO users VALUES (1)',
+      'UPDATE users SET active = 0',
+      'DELETE FROM users',
+      'REPLACE INTO users VALUES (1)',
+      'CALL write_proc()',
+      'COMMIT',
+      'ROLLBACK',
+      'SET SESSION TRANSACTION READ WRITE',
+      'LOCK TABLES users WRITE',
+      'UNLOCK TABLES',
+      'GRANT ALL ON *.* TO root',
+      'REVOKE SELECT ON *.* FROM app',
+      "LOAD DATA INFILE '/etc/passwd' INTO TABLE users",
+      'HANDLER users OPEN',
+      'DO SLEEP(5)',
+      "PREPARE stmt FROM 'DROP TABLE users'",
+      'EXECUTE stmt',
+      "SELECT * FROM users INTO OUTFILE '/tmp/pwn'",
+      "SELECT 1 INTO DUMPFILE '/tmp/pwn'",
+      'SELECT 1; DROP TABLE users',
+      '/*!50000 DROP TABLE users */',
+      'SELECT 1 /*! ; DROP TABLE users */',
+      'SELECT /* /* */ 1; DROP TABLE users; -- */',
+      'WITH cte AS (SELECT 1 AS a) DELETE FROM users WHERE id = 1',
+      'WITH cte AS (SELECT 1 AS a) INSERT INTO users SELECT a FROM cte',
+      'EXPLAIN DELETE FROM users',
+      'EXPLAIN INSERT INTO users VALUES (1)',
+      'EXPLAIN REPLACE INTO users VALUES (1)',
+      "SELECT 1--2 INTO OUTFILE '/tmp/probe'",
+      'SELECT 1--2; DROP TABLE users',
+      "SELECT 1---2 INTO OUTFILE '/tmp/probe'",
+      "SELECT 'a\\' INTO OUTFILE '/tmp/probe' -- '",
+      "SELECT 'a\\\\' INTO OUTFILE '/tmp/probe' -- '",
+      'SELECT "a\\" INTO OUTFILE \'/tmp/probe\' -- "',
+      // Bare CR (\r) does NOT terminate MySQL -- or # comments (only \n or EOF does)
+      "SELECT 1 -- \r'\n INTO OUTFILE '/tmp/pwn' -- '",
+      "SELECT 1 -- comment\r'\n; DROP TABLE users -- '",
+      "SELECT 1 #\r'\n INTO OUTFILE '/tmp/pwn' -- '",
+      "SELECT 1 # comment\r'\n; DROP TABLE users -- '",
+      // ASCII DEL (0x7F) is my_iscntrl in MySQL, so --\x7f starts a line comment
+      "SELECT 1--\x7f'\n INTO OUTFILE '/tmp/pwn' -- '",
+      "SELECT 1--\x7f'\n; DROP TABLE users -- '",
+      // MariaDB conditional executable comments
+      '/*M!100301 DROP TABLE users */',
+      "SELECT 1 /*M! INTO OUTFILE '/tmp/pwn' */",
+      // MySQL ANSI_QUOTES (without NO_BACKSLASH_ESCAPES): '...' uses \ escapes while "..." is an identifier (literal \)
+      'SELECT \'a\\\'\' , "b\\" INTO OUTFILE \'/tmp/pwn\' -- \' -- "',
+      'SELECT \'a\\\'\' , "b\\" ; DROP TABLE users -- \' -- "',
+      'SELECT "a\\"b" FROM users',
+    ])('rejects MySQL read-only bypass %j', (sql) => {
+      expect(() => assertReadOnlySql('mysql', sql)).toThrow();
+    });
+
+    it.each([
+      'SELECT 1',
+      'SELECT 1.5 FROM users',
+      'SELECT 1--2 AS three',
+      'SELECT 1 -- trailing comment',
+      'SELECT 1--',
+      '-- leading comment\r\nSELECT 1',
+      '# leading hash comment\r\nSELECT 1',
+      'SHOW TABLES',
+      'SHOW CREATE TABLE users',
+      'EXPLAIN SELECT * FROM users',
+      'DESCRIBE users',
+      'DESC users',
+      'WITH cte AS (SELECT id FROM users) SELECT * FROM cte',
+      "SELECT REPLACE(name, 'a', 'b') FROM users",
+      "SELECT INSERT('Quadratic', 3, 4, 'What')",
+      "WITH cte AS (SELECT REPLACE(name, 'a', 'b') AS clean FROM users) SELECT INSERT(clean, 1, 1, 'X') FROM cte",
+      "SELECT 'don''t; DROP TABLE users' AS txt, \"COMMIT; DELETE\" AS q",
+      'SELECT "hello"',
+      'SELECT "col" FROM "users"',
+      'SELECT "C:\\\\Users\\\\Alice" AS path',
+      'SELECT \'a\\\\\', "col" FROM "users"',
+      "SELECT 'C:\\\\Users\\\\Alice' AS path",
+      'SELECT `drop`, `update`, `delete` FROM `users`',
+      'SELECT 1 # trailing hash comment\n',
+      '# leading hash comment\nSELECT 1',
+      '/* My normal comment */ SELECT 1',
+    ])('allows legitimate MySQL read query %j', (sql) => {
+      expect(() => assertReadOnlySql('mysql', sql)).not.toThrow();
+    });
+
+    it('still permits DDL/DML in MySQL modify mode via validateQueryRequest', () => {
+      const target = { host: 'db.example.com', port: 3306, user: 'u', password: 'p', database: 'd' };
+      expect(() =>
+        validateQueryRequest({
+          engine: 'mysql',
+          mode: 'modify',
+          sql: 'DROP TABLE temp_scratch',
+          params: [],
+          target,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        validateQueryRequest({
+          engine: 'mysql',
+          mode: 'read',
+          sql: 'DROP TABLE temp_scratch',
+          params: [],
+          target,
+        }),
+      ).toThrow(/read-only/);
+    });
   });
 });

@@ -84,6 +84,8 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
   unauthorized: "Please log in to connect services.",
   access_denied: "You do not have access to manage this workspace's connections.",
   admin_required: "Only organization admins can manage connections.",
+  slack_team_already_connected:
+    "This Slack workspace is already connected to another camelAI workspace. Disconnect it there first before connecting it here.",
 };
 
 const REMOTE_MCP_OAUTH_REASON_MESSAGES: Record<string, string> = {

@@ -6,7 +6,11 @@ import {
   type ConnectionContract,
   type ConnectionVerificationStatus,
 } from '../../../src/lib/connection-contract';
-import { validateRemoteMcpUrl } from '../../../src/lib/remote-mcp';
+import {
+  getOutboundHostViolation,
+  validateOutboundHttpUrl,
+  validateRemoteMcpUrl,
+} from '../../../src/lib/remote-mcp';
 import {
   parseWorkspaceIntegrationDefinition,
   type IntegrationOperationDefinition,
@@ -1724,7 +1728,8 @@ async function callAuthenticatedConnectionFetch(
   env: ConnectionsRuntimeEnv,
   context: ConnectionsContext,
   connection: string,
-  input: unknown
+  input: unknown,
+  options?: { policyVerified?: boolean },
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
   const resolved = resolveIntegration(records, connection);
@@ -1746,26 +1751,52 @@ async function callAuthenticatedConnectionFetch(
     : requireConfiguredUrl(config.base_url, 'base_url');
   const request = normalizeOtherFetchInput(input);
   const requestUrl = resolveOtherFetchUrl(baseUrl, request.input, nativeProvider);
+  const restrictToBaseOrigin = nativeProvider ? true : config.restrict_to_base_origin !== false;
   if (
     !nativeProvider &&
-    config.restrict_to_base_origin === true &&
+    restrictToBaseOrigin &&
     requestUrl.origin !== baseUrl.origin
   ) {
     throw Object.assign(
-      new Error(`This imported API connection only allows requests to ${baseUrl.origin}.`),
+      new Error(`This API connection only allows requests to ${baseUrl.origin}.`),
       { status: 400 },
+    );
+  }
+
+  const method = otherFetchMethod(request.init.method);
+  const hasImportedDefinition = Boolean(parseWorkspaceIntegrationDefinition(record.definition));
+  const isReadOnlyPolicy =
+    config.operation_policy === 'read_only' ||
+    (hasImportedDefinition && config.operation_policy !== 'all');
+  if (!options?.policyVerified && isReadOnlyPolicy && method !== 'GET' && method !== 'HEAD') {
+    throw Object.assign(
+      new Error(
+        `HTTP ${method} is blocked because connection "${record.name}" is restricted to read-only operations. Enable write operations in the connection settings before invoking mutating requests.`,
+      ),
+      { status: 403, code: 'CONNECTION_POLICY_BLOCKED' },
     );
   }
 
   const credentials = record.credentials_encrypted
     ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
     : {};
-  const method = otherFetchMethod(request.init.method);
   const headers = otherFetchHeaders(request.init.headers);
+  const sensitiveHeaders: string[] = [];
   if (nativeProvider) {
     await applyNativeHttpAuth(env, context, record, nativeProvider, headers, credentials);
-  } else {
+  } else if (requestUrl.origin === baseUrl.origin) {
+    // Never attach stored credentials to a URL whose origin differs from base_url,
+    // even if `restrict_to_base_origin` was explicitly set to `false`.
     await applyOtherAuth(env, context, record, headers, config, credentials);
+    if (
+      typeof config.auth_type === 'string' &&
+      config.auth_type.trim().toLowerCase() === 'header'
+    ) {
+      const headerName = typeof config.auth_header === 'string' && config.auth_header.trim()
+        ? config.auth_header.trim()
+        : 'X-API-Key';
+      sensitiveHeaders.push(headerName);
+    }
   }
 
   const init: RequestInit = { method, headers };
@@ -1779,9 +1810,9 @@ async function callAuthenticatedConnectionFetch(
     }
   }
 
-  const response = config.restrict_to_base_origin === true
+  const response = restrictToBaseOrigin
     ? await fetchPinnedOrigin(requestUrl, init, baseUrl.origin)
-    : await fetchMcpHttp(requestUrl, init, DEFAULT_MCP_HTTP_TIMEOUT_MS);
+    : await fetchMcpHttp(requestUrl, init, DEFAULT_MCP_HTTP_TIMEOUT_MS, { sensitiveHeaders });
   // Self-heal stale auth status: a successful authenticated fetch proves the
   // connection is usable again, so clear a previously recorded setup/reauth
   // problem. This covers config-only fixes (e.g. switching an "other" connection
@@ -1808,7 +1839,7 @@ async function callAuthenticatedConnectionFetch(
 }
 
 async function fetchPinnedOrigin(url: URL, init: RequestInit, allowedOrigin: string): Promise<Response> {
-  let requestUrl = url;
+  let requestUrl = validateOutboundHttpUrl(url, { label: 'API request URL' });
   const deadline = AbortSignal.timeout(DEFAULT_MCP_HTTP_TIMEOUT_MS);
   const combinedSignal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
   let requestInit: RequestInit = { ...init, redirect: 'manual' as const, signal: combinedSignal };
@@ -1837,7 +1868,9 @@ async function fetchPinnedOrigin(url: URL, init: RequestInit, allowedOrigin: str
     if (redirects === 5) {
       throw Object.assign(new Error('Imported API request exceeded the redirect limit.'), { status: 502 });
     }
-    const nextUrl = new URL(location, requestUrl);
+    const nextUrl = validateOutboundHttpUrl(new URL(location, requestUrl), {
+      label: 'API redirect URL',
+    });
     if (nextUrl.origin !== allowedOrigin) {
       throw Object.assign(
         new Error(`Imported API redirect was blocked because it left ${allowedOrigin}.`),
@@ -1848,7 +1881,10 @@ async function fetchPinnedOrigin(url: URL, init: RequestInit, allowedOrigin: str
       response.status === 303 ||
       ((response.status === 301 || response.status === 302) && requestInit.method === 'POST')
     ) {
-      requestInit = { ...requestInit, method: 'GET', body: undefined };
+      const nextHeaders = new Headers(requestInit.headers);
+      nextHeaders.delete('content-length');
+      nextHeaders.delete('content-type');
+      requestInit = { ...requestInit, method: 'GET', body: undefined, headers: nextHeaders };
     }
     requestUrl = nextUrl;
   }
@@ -1899,13 +1935,19 @@ async function callImportedIntegrationOperation(
       }
     }
   }
-  return callAuthenticatedConnectionFetch(env, context, record.id, {
-    input: url.toString(),
-    init: {
-      method: operation.method,
-      ...(Object.prototype.hasOwnProperty.call(input, 'body') ? { body: input.body } : {}),
+  return callAuthenticatedConnectionFetch(
+    env,
+    context,
+    record.id,
+    {
+      input: url.toString(),
+      init: {
+        method: operation.method,
+        ...(Object.prototype.hasOwnProperty.call(input, 'body') ? { body: input.body } : {}),
+      },
     },
-  });
+    { policyVerified: true },
+  );
 }
 
 function renderOperationPath(operation: IntegrationOperationDefinition, rawPath: unknown): string {
@@ -2125,19 +2167,7 @@ function requireConfiguredUrl(value: unknown, field: string): URL {
   if (typeof value !== 'string' || !value.trim()) {
     throw Object.assign(new Error(`Custom API connection is missing ${field}.`), { status: 400 });
   }
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw Object.assign(new Error(`${field} must be a valid URL.`), { status: 400 });
-  }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    throw Object.assign(new Error(`${field} must use http or https.`), { status: 400 });
-  }
-  if (url.username || url.password) {
-    throw Object.assign(new Error(`${field} must not include embedded credentials.`), { status: 400 });
-  }
-  return url;
+  return validateOutboundHttpUrl(value, { label: field });
 }
 
 function requireNativeProviderUrl(provider: NativeHttpApiConnection): URL {
@@ -2193,10 +2223,12 @@ function resolveOtherFetchUrl(baseUrl: URL, input: unknown, nativeProvider?: Nat
     const label = nativeProvider ? nativeProvider.displayName : 'Custom API';
     throw Object.assign(new Error(`${label} fetch input must use http or https.`), { status: 400 });
   }
-  // TODO: Restrict custom API fetches to trusted domains from the connection
-  // configuration once existing plaintext-env usage has fully migrated.
   if (requestUrl.username || requestUrl.password) {
     throw Object.assign(new Error('fetch input must not include embedded credentials.'), { status: 400 });
+  }
+  const hostViolation = getOutboundHostViolation(requestUrl.hostname);
+  if (hostViolation) {
+    throw Object.assign(new Error(`fetch input ${hostViolation}.`), { status: 400 });
   }
   if (nativeProvider && requestUrl.origin !== baseUrl.origin) {
     throw Object.assign(
@@ -2544,17 +2576,25 @@ async function nativeMcpHttp(
   let response!: Response;
   let text = '';
   try {
-    response = await fetch(definition.url, {
-      method: 'POST',
-      headers,
-      signal: controller.signal,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: Date.now(),
-        method,
-        params,
-      }),
-    });
+    response = await fetchMcpHttp(
+      definition.url,
+      {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: Date.now(),
+          method,
+          params,
+        }),
+      },
+      null,
+      {
+        requireHttps: true,
+        sensitiveHeaders: Object.keys(authHeaders),
+      },
+    );
     // Error pages need only a diagnostic excerpt; keep the original HTTP status
     // even when the server sends an oversized body. Successful tool results
     // still use the strict response-size guard.

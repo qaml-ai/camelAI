@@ -22,9 +22,13 @@ function assertIdentifier(name: string): void {
   }
 }
 
+export const WFP_EXPORT_SHIM_VERSION = 4;
+
 export interface BuildExportShimOptions {
   classNames: string[];
   bindingMap: Record<string, string>; // bindingName -> className
+  /** All installed DO bindings, including external ones; values are namespace IDs. */
+  addressabilityBindings?: Record<string, string>;
   hmacSecret: string;
   discoveryWebhookUrl?: string;
   secretNames?: string[];
@@ -46,6 +50,10 @@ export function buildWfpExportShimSource(options: BuildExportShimOptions): strin
   for (const cls of uniqueClasses) {
     assertIdentifier(cls);
   }
+  const addressabilityBindings = {
+    ...Object.fromEntries(Object.keys(options.bindingMap).map((name) => [name, ''])),
+    ...options.addressabilityBindings,
+  };
 
   const classExports = uniqueClasses
     .map(
@@ -59,12 +67,96 @@ export function buildWfpExportShimSource(options: BuildExportShimOptions): strin
   return `
 import { DurableObject } from "cloudflare:workers";
 
-const HMAC_SECRET = ${JSON.stringify(options.hmacSecret)};
+const HMAC_SECRET = ${JSON.stringify(options.hmacSecret.trim())};
 const BINDING_MAP = ${JSON.stringify(options.bindingMap)};
+const ADDRESSABILITY_BINDINGS = ${JSON.stringify(addressabilityBindings)};
 const SECRET_NAMES = ${JSON.stringify(options.secretNames ?? [])};
 const DISCOVERY_WEBHOOK_URL = ${JSON.stringify(options.discoveryWebhookUrl ?? '')};
 const FROZEN_KEY = "__chiridion_migration_frozen";
 const MAX_SKEW_MS = 60_000;
+const SHIM_VERSION = ${WFP_EXPORT_SHIM_VERSION};
+
+const SHIM_FAILURES = {
+  WFP_AUTH_MISSING: ["Migration authentication headers are missing.", false, 503],
+  WFP_AUTH_TIMESTAMP_INVALID: ["Migration authentication timestamp is invalid.", false, 503],
+  WFP_AUTH_TIMESTAMP_EXPIRED: ["Migration authentication timestamp is outside the allowed window.", true, 503],
+  WFP_AUTH_SIGNATURE_MISMATCH: ["Migration authentication signature does not match the installed shim key.", false, 503],
+  WFP_BINDING_NOT_FOUND: ["The export shim namespace binding is unavailable.", false, 500],
+  WFP_IDENTITY_INVALID: ["The export shim object identity is invalid.", false, 400],
+  WFP_HEX_UNADDRESSABLE: ["No installed source namespace accepts this object identity.", false, 400],
+  WFP_HEX_CLASS_MISMATCH: ["Another installed source class accepts this object identity.", false, 400],
+  WFP_DO_NOT_READY: ["The source object does not expose the migration fetch handler.", true, 503],
+  WFP_DO_UNVERSIONED_RESPONSE: ["The source object returned an error without current shim metadata.", true, 503],
+  WFP_DO_HTTP_ERROR: ["The source object returned an HTTP error without shim failure metadata.", true, 503],
+  WFP_DO_INITIALIZATION_FAILED: ["The source object failed before its migration handler could run.", true, 503],
+  WFP_DO_MEMORY_LIMIT: ["The source object exceeded its memory limit.", true, 503],
+  WFP_DO_RUNTIME_RESET: ["The source object runtime was interrupted.", true, 503],
+  WFP_FREEZE_STORAGE_FAILED: ["The source freeze marker could not be stored.", true, 503],
+  WFP_FREEZE_SCHEMA_FAILED: ["The source SQLite schema or table counts could not be inspected.", false, 500],
+  WFP_FREEZE_KV_FAILED: ["The source KV keys could not be counted.", true, 503],
+  WFP_FREEZE_ALARM_FAILED: ["The source alarm could not be inspected.", true, 503],
+  WFP_SHIM_INTERNAL: ["The export shim operation failed.", true, 500],
+  WFP_MAINTENANCE: ["The source is serving migration maintenance responses.", true, 503],
+};
+
+function errorMessage(error) {
+  try {
+    const value = Object.getOwnPropertyDescriptor(error, "message")?.value;
+    return typeof value === "string" ? value.slice(0, 2048) : "";
+  } catch { return ""; }
+}
+
+function safeErrorName(error) {
+  if (error === undefined) return "Error";
+  const names = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError", "AggregateError", "AbortError", "TimeoutError", "DataCloneError", "QuotaExceededError", "UnknownError"];
+  try {
+    let current = error;
+    for (let depth = 0; current !== null && depth < 5; depth += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(current, "name");
+      if (descriptor) return "value" in descriptor && names.includes(descriptor.value) ? descriptor.value : "UnknownError";
+      current = Object.getPrototypeOf(current);
+    }
+  } catch {}
+  return "UnknownError";
+}
+
+function runtimeFailure(error, fallback) {
+  const message = errorMessage(error);
+  if (/memory limit|exceeded.*memory|out of memory/i.test(message)) return "WFP_DO_MEMORY_LIMIT";
+  if (/reset|code had hung|never generate a response|disconnected|canceled|cancelled/i.test(message)) return "WFP_DO_RUNTIME_RESET";
+  if (/handler does not export a fetch|does not implement.*fetch|no fetch handler/i.test(message)) return "WFP_DO_NOT_READY";
+  if (fallback === "WFP_SHIM_INTERNAL" && /blockConcurrencyWhile|constructor|initiali[sz](?:ation|e|ing).*fail|failed.*initiali[sz]/i.test(message)) return "WFP_DO_INITIALIZATION_FAILED";
+  return fallback;
+}
+
+function shimFailure(code, phase, status, error, sourceHttpStatus, unaddressableEvidence) {
+  const [reason, retryable, defaultStatus] = SHIM_FAILURES[code] || SHIM_FAILURES.WFP_SHIM_INTERNAL;
+  const errorName = safeErrorName(error);
+  const metadata = { errorCode: code, errorName, retryable, phase, shimVersion: SHIM_VERSION,
+    ...(Number.isInteger(sourceHttpStatus) && sourceHttpStatus >= 100 && sourceHttpStatus <= 599 ? { sourceHttpStatus } : {}),
+    ...(unaddressableEvidence ? { unaddressableEvidence } : {}) };
+  try { console.error("wfp_shim_failure", { component: "wfp.export_shim", ...metadata }); } catch {}
+  return Response.json({ ok: false, reason, ...metadata }, {
+    status: status || defaultStatus,
+    headers: {
+      "x-chiridion-shim-version": String(SHIM_VERSION),
+      "x-chiridion-shim-error-code": code,
+      "x-chiridion-shim-error-name": errorName,
+      "x-chiridion-shim-phase": phase,
+      ...((status || defaultStatus) === 503 ? { "X-Chiridion-Migrating": "1" } : {}),
+      ...(retryable ? { "Retry-After": "5" } : {}),
+    },
+  });
+}
+
+function freezePhase(phase, status) {
+  try { console.log("wfp_shim_phase", { component: "wfp.export_shim", phase, shimVersion: SHIM_VERSION,
+    ...(status === undefined ? {} : { status }) }); } catch {}
+}
+
+function shimJson(value) {
+  return Response.json(value, { headers: { "x-chiridion-shim-version": String(SHIM_VERSION) } });
+}
 
 function quoteIdent(name) {
   return '"' + String(name).replace(/"/g, '""') + '"';
@@ -96,6 +188,13 @@ async function sha256Hex(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function isNamespaceIdentityRejection(error) {
+  // Only the namespace API's native identity validation proves an ID cannot be
+  // addressed. Operational failures and arbitrary TypeErrors do not prove it.
+  return safeErrorName(error) === "TypeError"
+    && /^Durable Object ID is not valid for this namespace\\.?$/i.test(errorMessage(error));
+}
+
 async function signHmac(message) {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -108,28 +207,36 @@ async function signHmac(message) {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function verifyRequest(request, canonicalTarget) {
+async function authenticationFailure(request, canonicalTarget) {
   const sig = request.headers.get("x-chiridion-migration-sig");
   const tsRaw = request.headers.get("x-chiridion-migration-ts");
-  if (!sig || !tsRaw) return false;
+  if (!sig || !tsRaw) return "WFP_AUTH_MISSING";
   const ts = Number(tsRaw);
-  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > MAX_SKEW_MS) return false;
+  if (!Number.isFinite(ts)) return "WFP_AUTH_TIMESTAMP_INVALID";
+  if (Math.abs(Date.now() - ts) > MAX_SKEW_MS) return "WFP_AUTH_TIMESTAMP_EXPIRED";
   const expected = await signHmac(ts + ":" + canonicalTarget);
-  if (expected.length !== sig.length) return false;
+  if (expected.length !== sig.length) return "WFP_AUTH_SIGNATURE_MISMATCH";
   let diff = 0;
-  for (let i = 0; i < expected.length; i += 1) {
-    diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
-  }
-  return diff === 0;
+  for (let i = 0; i < expected.length; i += 1) diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
+  return diff === 0 ? null : "WFP_AUTH_SIGNATURE_MISMATCH";
+}
+
+async function verifyRequest(request, canonicalTarget) {
+  return (await authenticationFailure(request, canonicalTarget)) === null;
 }
 
 function getSql(storage) {
   try {
     const sql = storage.sql;
+    if (sql == null) return null;
+    // On legacy namespaces workerd may expose sql but reject databaseSize.
     void sql.databaseSize;
     return sql;
-  } catch {
-    return null;
+  } catch (error) {
+    // Only a known unsupported backend is KV-only. Operational SQL errors must
+    // never hide SQL state and let an incomplete import pass as an empty source.
+    if (/not backed by SQLite|SQL is not enabled|SQL(?:ite)? (?:storage|API).*(?:not (?:available|enabled|supported)|disabled)/i.test(errorMessage(error))) return null;
+    throw error;
   }
 }
 
@@ -271,33 +378,42 @@ class ChiridionExportShimDO extends DurableObject {
   }
 
   async fetch(request) {
+    try { return await this.fetchMigration(request); }
+    catch (error) { return shimFailure(runtimeFailure(error, "WFP_SHIM_INTERNAL"), "transport", undefined, error); }
+  }
+
+  async fetchMigration(request) {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (!(await verifyRequest(request, path))) {
-      return new Response("Service temporarily migrating", {
-        status: 503,
-        headers: { "Retry-After": "5", "X-Chiridion-Migrating": "1" },
-      });
+    const authFailure = await authenticationFailure(request, path);
+    if (authFailure) return shimFailure(authFailure, "auth");
+
+    if (path === "/__migrate/freeze") {
+      let phase = "storage";
+      try {
+        freezePhase("do.storage.before");
+        await this.ctx.storage.put(FROZEN_KEY, true);
+        phase = "schema";
+        freezePhase("do.schema.before");
+        const sql = getSql(this.ctx.storage);
+        const { schema, tables, sqliteSequence } = inspectTables(sql);
+        const databaseSize = sql ? Number(sql.databaseSize) || 0 : 0;
+        phase = "alarm";
+        freezePhase("do.alarm.before");
+        const alarmMs = await this.ctx.storage.getAlarm();
+        phase = "kv";
+        freezePhase("do.kv.before");
+        const kvCount = await countKvEntries(this.ctx.storage);
+        freezePhase("do.freeze.complete");
+        return shimJson({ ok: true, hexId: this.ctx.id.toString(), databaseSize,
+          alarmMs: alarmMs ?? null, kvCount, schema, tables, sqliteSequence });
+      } catch (error) {
+        const codes = { storage: "WFP_FREEZE_STORAGE_FAILED", schema: "WFP_FREEZE_SCHEMA_FAILED", alarm: "WFP_FREEZE_ALARM_FAILED", kv: "WFP_FREEZE_KV_FAILED" };
+        return shimFailure(runtimeFailure(error, codes[phase]), phase, undefined, error);
+      }
     }
 
     const sql = getSql(this.ctx.storage);
-
-    if (path === "/__migrate/freeze") {
-      await this.ctx.storage.put(FROZEN_KEY, true);
-      const { schema, tables, sqliteSequence } = inspectTables(sql);
-      const alarmMs = await this.ctx.storage.getAlarm();
-      const kvCount = await countKvEntries(this.ctx.storage);
-      return Response.json({
-        ok: true,
-        hexId: this.ctx.id.toString(),
-        databaseSize: sql ? Number(sql.databaseSize) || 0 : 0,
-        alarmMs: alarmMs ?? null,
-        kvCount,
-        schema,
-        tables,
-        sqliteSequence,
-      });
-    }
 
     if (path === "/__migrate/export-sql") {
       if (!sql) return Response.json({ ok: false, error: "No SQLite storage" }, { status: 400 });
@@ -492,47 +608,105 @@ class ChiridionExportShimDO extends DurableObject {
 
 ${classExports}
 
-export default {
-  async fetch(request, env) {
+async function dispatchShimRequest(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__migrate/export-secrets") {
-      if (!(await verifyRequest(request, "/__migrate/export-secrets"))) {
-        return new Response("Forbidden", { status: 403 });
-      }
+      const authFailure = await authenticationFailure(request, url.pathname);
+      if (authFailure) return shimFailure(authFailure, "auth", 403);
       const secrets = {};
       for (const name of SECRET_NAMES) {
-        if (typeof env[name] === "string") {
-          secrets[name] = env[name];
-        }
+        if (typeof env[name] === "string") secrets[name] = env[name];
       }
-      return Response.json({ ok: true, secrets });
+      return shimJson({ ok: true, secrets });
     }
-    if (!url.pathname.startsWith("/__migrate/")) {
-      return new Response("Service temporarily migrating", {
-        status: 503,
-        headers: { "Retry-After": "5", "X-Chiridion-Migrating": "1" },
-      });
-    }
+    if (!url.pathname.startsWith("/__migrate/")) return shimFailure("WFP_MAINTENANCE", "routing");
+    // Authenticate before waking a DO. This distinguishes a stale inline key
+    // from a current worker dispatching to an old resident DO implementation.
+    const authFailure = await authenticationFailure(request, url.pathname);
+    if (authFailure) return shimFailure(authFailure, "auth", url.pathname === "/__migrate/resolve-id" ? 403 : undefined);
     const className = url.searchParams.get("className") || "";
     const objectId = url.searchParams.get("objectId") || "";
-    const bindingEntry = Object.entries(BINDING_MAP).find(([, cls]) => cls === className);
-    if (!bindingEntry || !objectId) {
-      return Response.json({ ok: false, error: "Missing className or objectId" }, { status: 400 });
-    }
-    const ns = env[bindingEntry[0]];
-    if (!ns) {
-      return Response.json({ ok: false, error: "Binding not found: " + bindingEntry[0] }, { status: 500 });
-    }
+    const bindingEntries = Object.entries(BINDING_MAP);
+    const classBindings = bindingEntries.filter(([, cls]) => cls === className);
+    if (!classBindings.length || !objectId) return shimFailure("WFP_IDENTITY_INVALID", "routing");
+    let ns;
     let doId;
-    if (objectId.startsWith("name:")) {
-      doId = ns.idFromName(objectId.slice(5));
-    } else if (/^[0-9a-f]{64}$/i.test(objectId)) {
-      doId = ns.idFromString(objectId);
+    if (/^[0-9a-f]{64}$/i.test(objectId)) {
+      const hexId = objectId.toLowerCase();
+      let missingBinding = false;
+      let validationError;
+      let operationalError;
+      let hasOperationalError = false;
+      let bindingsChecked = 0;
+      for (const [binding] of classBindings) {
+        const candidate = env[binding];
+        if (!candidate) { missingBinding = true; continue; }
+        try {
+          doId = candidate.idFromString(hexId);
+          ns = candidate;
+          break;
+        } catch (error) {
+          bindingsChecked += 1;
+          if (isNamespaceIdentityRejection(error)) validationError = error;
+          else { operationalError = error; hasOperationalError = true; }
+        }
+      }
+      if (!ns) {
+        if (missingBinding) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+        if (hasOperationalError) return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, operationalError);
+        // A stale class association must not hide data reachable through another
+        // installed namespace. These checks never construct a stub or wake a DO.
+        for (const binding of Object.keys(ADDRESSABILITY_BINDINGS)) {
+          if (classBindings.some(([name]) => name === binding)) continue;
+          const candidate = env[binding];
+          if (!candidate) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+          try {
+            candidate.idFromString(hexId);
+            return shimFailure("WFP_HEX_CLASS_MISMATCH", "routing");
+          } catch (error) {
+            if (!isNamespaceIdentityRejection(error)) return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, error);
+            bindingsChecked += 1;
+          }
+        }
+        return shimFailure("WFP_HEX_UNADDRESSABLE", "routing", undefined, validationError, undefined, {
+          kind: "namespace_id_rejected", hexHash: await sha256Hex(hexId), bindingsChecked,
+          bindingFingerprint: await sha256Hex(JSON.stringify(Object.entries(ADDRESSABILITY_BINDINGS)
+            .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))),
+        });
+      }
     } else {
-      doId = ns.idFromName(objectId);
+      ns = env[classBindings[0][0]];
+      if (!ns) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+      try { doId = ns.idFromName(objectId.startsWith("name:") ? objectId.slice(5) : objectId); }
+      catch (error) { return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, error); }
     }
-${SHIM_RESOLVE_ID_HANDLER}    const stub = ns.get(doId);
-    return stub.fetch(request);
+${SHIM_RESOLVE_ID_HANDLER}    let response;
+    const isFreeze = url.pathname === "/__migrate/freeze";
+    if (isFreeze) freezePhase("worker.dispatch.before");
+    try { response = await ns.get(doId).fetch(request); }
+    catch (error) { return shimFailure(runtimeFailure(error, "WFP_SHIM_INTERNAL"), "transport", undefined, error); }
+    if (isFreeze) freezePhase("worker.dispatch.after", response.status);
+    if (!response.ok) {
+      // Do not consume a possibly huge tenant response from a resident old DO.
+      void response.body?.cancel().catch(() => {});
+      const sourceCode = response.headers.get("x-chiridion-shim-error-code");
+      const recognized = Object.hasOwn(SHIM_FAILURES, sourceCode);
+      const sourcePhase = response.headers.get("x-chiridion-shim-phase");
+      const phase = recognized && ["auth", "routing", "transport", "storage", "schema", "alarm", "kv"].includes(sourcePhase) ? sourcePhase : "transport";
+      const code = recognized ? sourceCode : response.status === 404 || response.status === 405 ? "WFP_DO_NOT_READY"
+        : response.status === 503 ? "WFP_DO_HTTP_ERROR" : "WFP_DO_UNVERSIONED_RESPONSE";
+      // Rebuild all failure responses, including ones bearing a version header
+      // but missing a body. No failed source response escapes as a bare 503.
+      return shimFailure(code, phase, recognized ? response.status : undefined,
+        { name: response.headers.get("x-chiridion-shim-error-name") || "UnknownError" }, response.status);
+    }
+    return response;
+}
+
+export default {
+  async fetch(request, env) {
+    try { return await dispatchShimRequest(request, env); }
+    catch (error) { return shimFailure(runtimeFailure(error, "WFP_SHIM_INTERNAL"), "transport", undefined, error); }
   },
 };
 `;

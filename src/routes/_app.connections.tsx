@@ -1040,6 +1040,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         workspaceId,
         integrationId,
         authContext.user.id,
+        { expectedOrgId: authContext.currentOrg.id },
       );
       return { success: true };
     } catch (err) {

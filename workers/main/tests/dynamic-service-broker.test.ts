@@ -519,7 +519,7 @@ describe('DynamicServiceBroker.resolveLegacyIntegrationEnvVars', () => {
 
   it('keeps secret hydration outside the virtual service invoke allowlist', async () => {
     const { broker, idFromName } = createBroker();
-    await expect(broker.invoke('ConnectionsService', {}, 'resolveLegacyIntegrationEnvVars', [
+    await expect(broker.invoke('ConnectionsService', { orgId, workspaceId }, 'resolveLegacyIntegrationEnvVars', [
       orgId, workspaceId, ['INT_STRIPE_TEST_API_KEY'],
     ])).rejects.toThrow('Unsupported method resolveLegacyIntegrationEnvVars on ConnectionsService');
     expect(idFromName).not.toHaveBeenCalled();

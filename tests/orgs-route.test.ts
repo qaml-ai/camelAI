@@ -73,6 +73,29 @@ describe("GET /api/orgs (lazy switcher org list)", () => {
     expect(result).toEqual({ orgs: [orgs[0]] });
   });
 
+  it.each(["cloudflare_access", "pomerium"] as const)(
+    "returns only the bound org for a %s proxy-authenticated session",
+    async (authSource) => {
+      const orgs = [
+        { org_id: "org_1", org_name: "Primary", role: "owner", joined_at: 10, last_workspace_id: null },
+        { org_id: "org_2", org_name: "Unmapped Org", role: "member", joined_at: 20, last_workspace_id: null },
+      ];
+      getUserOrgsMock.mockResolvedValue(orgs);
+      requireAuthContextMock.mockResolvedValue({
+        user: { id: "user_1" },
+        session: { auth_source: authSource, org_id: "org_1" },
+      });
+
+      const result = await loader({
+        request: new Request("https://camelai.test/api/orgs"),
+        context: {},
+        params: {},
+      } as never);
+
+      expect(result).toEqual({ orgs: [orgs[0]] });
+    },
+  );
+
   it("requires auth (propagates the redirect thrown by requireAuthContext)", async () => {
     requireAuthContextMock.mockRejectedValue(
       new Response(null, { status: 302, headers: { Location: "/login" } }),

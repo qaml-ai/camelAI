@@ -8,11 +8,13 @@ vi.mock("../src/connections-runtime", async (importOriginal) => ({
 import { invokeConnectionMethod } from "../src/connections-runtime";
 import {
   CODE_MODE_TOOL_DEFINITIONS,
-  CodeModeToolsBinding,
+  __testing,
   decodeImageDataUrl,
   generatedImagePath,
   serializeHttpToolResponse,
 } from "../src/code-mode-tools";
+
+const { CodeModeToolsExecutor } = __testing;
 
 /**
  * Tool forms of js_exec's binding-only capabilities (connections[alias],
@@ -23,10 +25,10 @@ const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk
 const PROPS = { orgId: "org1", workspaceId: "ws1", threadId: "thread1", userId: "user1" };
 
 type Methods = Record<string, (this: unknown, args: Record<string, unknown>) => Promise<Record<string, unknown>>>;
-const methods = CodeModeToolsBinding.prototype as unknown as Methods;
+const methods = CodeModeToolsExecutor.prototype as unknown as Methods;
 
 function binding(overrides: Record<string, unknown> = {}) {
-  const instance = Object.create(CodeModeToolsBinding.prototype) as Record<string, unknown>;
+  const instance = Object.create(CodeModeToolsExecutor.prototype) as Record<string, unknown>;
   Object.assign(instance, { ctx: { props: PROPS }, env: {} }, overrides);
   return instance;
 }
@@ -66,7 +68,7 @@ describe("capability tool registry", () => {
 
 describe("connections_query", () => {
   it("invokes the connection's query method with the remaining arguments as input", async () => {
-    const handlers = (CodeModeToolsBinding as unknown as {
+    const handlers = (CodeModeToolsExecutor as unknown as {
       TOOL_CALL_HANDLERS: Record<string, (binding: unknown, args: Record<string, unknown>, name: string) => Promise<unknown>>;
     }).TOOL_CALL_HANDLERS;
     const instance = binding();
@@ -273,7 +275,7 @@ describe("destructive confirmations for the agent runtime", () => {
     return { instance, deleteAppDeployment, askUserQuestion };
   }
   type Describe = (this: unknown, name: string, args: Record<string, unknown>) => Promise<string | null>;
-  const describeConfirmation = (CodeModeToolsBinding.prototype as unknown as { describeDestructiveConfirmation: Describe })
+  const describeConfirmation = (CodeModeToolsExecutor.prototype as unknown as { describeDestructiveConfirmation: Describe })
     .describeDestructiveConfirmation;
 
   it("describes the question without deleting or asking in chat", async () => {

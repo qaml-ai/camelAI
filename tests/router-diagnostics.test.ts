@@ -41,6 +41,20 @@ describe('temporary router diagnostics', () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain(identity.objectId);
   });
 
+  it.each(['dispatcher.import', 'supervisor.import'])('logs %s for every app while preserving hashed identities', (component) => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const other = { ...identity, dispatchScriptName: 'another-private-app' };
+    const diagnostic = createRouterDiagnostic(other, component);
+    expect(diagnostic).toBeDefined();
+    diagnostic!.phase('import.enter');
+    expect(log).toHaveBeenCalledWith('tenant_router_diagnostic', expect.objectContaining({
+      component, phase: 'import.enter', appHash: diagnosticId(other.dispatchScriptName),
+    }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain(other.dispatchScriptName);
+    expect(createRouterDiagnostic(other, 'supervisor.rpcCall')).toBeUndefined();
+    expect(createRouterDiagnostic(other, 'importer.fetch')).toBeUndefined();
+  });
+
   it('uses a deterministic SHA-256 prefix and distinct hashes for distinct inputs', () => {
     expect(diagnosticId('abc')).toBe('ba7816bf8f01cfea414140de');
     expect(diagnosticId('abc')).toBe(diagnosticId('abc'));
@@ -65,7 +79,7 @@ describe('temporary router diagnostics', () => {
     }));
   });
 
-  it('redacts identities, other hex/UUID identifiers, URLs and credentials in import errors', () => {
+  it('uses only canonical import error text and safe stack locations', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const otherHex = 'abcdef0123456789'.repeat(4);
     const otherUuid = 'aabbccdd-1122-3344-5566-77889900aabb';
@@ -81,8 +95,10 @@ describe('temporary router diagnostics', () => {
     diagnostic.error('supervisor_call.error', error);
 
     const record = log.mock.calls[0]![1] as Record<string, unknown>;
-    expect(record.errorMessage).toEqual(expect.any(String));
-    expect(record.errorStack).toEqual(expect.stringContaining('TenantObjectSupervisorDO.runMigration'));
+    expect(record).toMatchObject({
+      errorCode: 'IMPORT_UNKNOWN', retryable: false, errorName: 'Error',
+      errorMessage: 'The import failed for an unclassified reason.', errorStack: 'supervisor-do.ts:1:2',
+    });
     const serialized = JSON.stringify(record);
     for (const privateValue of [
       supervisorKey, encodeURIComponent(supervisorKey), identity.dispatchScriptName,
@@ -91,8 +107,7 @@ describe('temporary router diagnostics', () => {
     ]) {
       expect(serialized).not.toContain(privateValue);
     }
-    expect(serialized).toContain(`[id:${diagnosticId(otherHex)}]`);
-    expect(serialized).toContain(`[id:${diagnosticId(otherUuid)}]`);
+    expect(serialized).not.toContain('TenantObjectSupervisorDO.runMigration');
   });
 
   it.each([
@@ -116,7 +131,9 @@ describe('temporary router diagnostics', () => {
     expect(serialized).not.toContain('private_table');
     expect(serialized).not.toContain('private-row-value');
     expect(serialized).not.toContain('private-second-line');
-    expect(record.errorStack).toEqual(expect.stringContaining('TenantObjectSupervisorDO.runMigration'));
+    expect(record.errorStack).toBe('supervisor-do.ts:1:2');
+    expect(record.errorCode).toEqual(expect.stringMatching(/^(?:IMPORT_|LEGACY_|MIGRATION_)/));
+    expect(record.retryable).toEqual(expect.any(Boolean));
   });
 
   it('redacts the whole table name in a page-parity error', () => {
@@ -129,7 +146,10 @@ describe('temporary router diagnostics', () => {
     const serialized = JSON.stringify(log.mock.calls);
     expect(serialized).not.toContain('private');
     expect(serialized).not.toContain('with punctuation');
-    expect(serialized).toContain('cursor=7');
+    expect(serialized).not.toContain('cursor=7');
+    expect(log.mock.calls[0]![1]).toMatchObject({
+      errorCode: 'IMPORT_INTEGRITY_ERROR', errorMessage: 'Import verification failed.', retryable: false,
+    });
   });
 
   it('records only the category of generic RPC errors without inspecting them', () => {
@@ -156,9 +176,50 @@ describe('temporary router diagnostics', () => {
     error.stack = `${error.name}: ${error.message}\n    at JSON.parse (<anonymous>)`;
     createRouterDiagnostic(identity, 'dispatcher.import')!.error('supervisor_call.error', error);
     const record = log.mock.calls[0]![1] as Record<string, unknown>;
-    expect(record.errorMessage).toBe('SyntaxError: response JSON parse failed [source body omitted]');
-    expect(record.errorStack).toEqual(expect.stringContaining('at JSON.parse'));
+    expect(record.errorMessage).toBe('The import service returned an invalid response.');
+    expect(record.errorCode).toBe('IMPORT_MALFORMED_RESPONSE');
+    expect(record.errorName).toBe('SyntaxError');
+    expect(record.errorStack).toBeUndefined();
     expect(JSON.stringify(record)).not.toContain('private-response-body');
+  });
+
+  it.each(['dispatcher.import', 'supervisor.import'])('classifies retryable %s failures with the source phase', (component) => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    createRouterDiagnostic({ ...identity, dispatchScriptName: 'another-private-app' }, component)!.error('import.chunk.error',
+      new Error('WfP export shim /__migrate/export-sql failed (HTTP 503, script=private): private-row-value'));
+    expect(log.mock.calls[0]![1]).toMatchObject({
+      errorCode: 'IMPORT_SHIM_HTTP_ERROR', errorName: 'Error', retryable: true, errorPhase: 'rows',
+      errorMessage: 'The legacy export service returned an error.',
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private');
+  });
+
+  it('keeps at most eight allowlisted stack locations and no function names or paths', () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const error = new Error('private-response-body');
+    error.stack = [
+      error.message,
+      '    at privateFunction (/private/tenant-data.js:1:2)',
+      ...Array.from({ length: 12 }, (_, i) => `    at privateFunction (/private/supervisor-do.ts:${i + 1}:2)`),
+    ].join('\n');
+    createRouterDiagnostic(identity, 'supervisor.import')!.error('import.error', error);
+    const record = log.mock.calls[0]![1] as { errorStack: string };
+    expect(record.errorStack.split('\n')).toEqual(Array.from({ length: 8 }, (_, i) => `supervisor-do.ts:${i + 1}:2`));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private');
+  });
+
+  it('never invokes getters or string conversion while classifying import errors', () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const inspect = vi.fn(() => { throw new Error('must not inspect tenant error'); });
+    const error = Object.defineProperties({}, {
+      name: { get: inspect }, message: { get: inspect }, stack: { get: inspect }, toString: { value: inspect },
+    });
+    createRouterDiagnostic(identity, 'supervisor.import')!.error('import.error', error);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(log.mock.calls[0]![1]).toMatchObject({
+      errorCode: 'IMPORT_UNKNOWN', errorName: 'Error', retryable: false,
+      errorMessage: 'The import failed for an unclassified reason.',
+    });
   });
 
   it('never changes the caller outcome when either console method throws', () => {

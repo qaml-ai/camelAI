@@ -2,9 +2,11 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
   canFlip,
   isImportDone,
+  isUnaddressable,
   mapLimit,
   resolveInstance,
   scanBundleSource,
@@ -19,15 +21,44 @@ import {
   type PendingInstance,
   type CompletionStatus,
   type InstanceResolution,
+  type ImportOutcome,
 } from '../scripts/complete-lazy-migrations';
 import { refreshLazyShim } from '../scripts/lib/refresh-lazy-shim';
 import { verifyMigrationSignature, MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from '../workers/dispatcher/src/dynamic/migration-protocol';
 
-vi.mock('../scripts/lib/refresh-lazy-shim', () => ({ refreshLazyShim: vi.fn(async () => 'already_current') }));
+vi.mock('../scripts/lib/refresh-lazy-shim', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../scripts/lib/refresh-lazy-shim')>(),
+  refreshLazyShim: vi.fn(async () => 'already_current'),
+}));
 beforeEach(() => vi.clearAllMocks());
 
 const HEX = 'a'.repeat(64);
 const noName = scanBundleSource('env.DO.get(env.DO.newUniqueId())');
+const CHECKED_BINDINGS = { FIRST: 'ns-a', SECOND: 'ns-b' };
+const BINDING_FINGERPRINT = createHash('sha256')
+  .update(JSON.stringify(Object.entries(CHECKED_BINDINGS).sort(([left], [right]) => left.localeCompare(right))))
+  .digest('hex');
+
+function unaddressableOutcome(hexId = HEX): ImportOutcome {
+  return {
+    ok: false, status: 'unaddressable', errorCode: 'WFP_HEX_UNADDRESSABLE',
+    retryable: false, phase: 'routing', sourceHttpStatus: 400, shimVersion: 4,
+    unaddressableEvidence: {
+      kind: 'namespace_id_rejected',
+      hexHash: createHash('sha256').update(hexId.toLowerCase()).digest('hex'),
+      bindingsChecked: 2,
+      bindingFingerprint: BINDING_FINGERPRINT,
+    },
+  };
+}
+
+function unaddressableResponse(hexId = HEX): Response {
+  return Response.json({
+    ok: false, errorCode: 'WFP_HEX_UNADDRESSABLE', retryable: false, phase: 'routing',
+    shimVersion: 4, unaddressableEvidence: unaddressableOutcome(hexId).unaddressableEvidence,
+    errorName: 'TypeError', error: 'private-upstream-message',
+  }, { status: 502, headers: { 'X-Chiridion-Shim-Source-Status': '400' } });
+}
 
 describe('scanBundleSource', () => {
   it('detects static and dynamic idFromName', () => {
@@ -85,6 +116,34 @@ describe('canFlip', () => {
     expect(isImportDone({ ok: true, status: 'already_migrated' })).toBe(true);
     expect(isImportDone({ ok: true, status: 'empty' })).toBe(true);
   });
+  it('excludes only proven unaddressable listed hexes without calling them migrated', () => {
+    const outcome = unaddressableOutcome();
+    expect(isImportDone(outcome)).toBe(false);
+    expect(isUnaddressable(outcome, HEX)).toBe(true);
+    expect(canFlip({ runtimeMode: 'dynamic_migrating', instances: [
+      { resolution: hex, hexId: HEX, outcome },
+      { resolution: hex, hexId: 'b'.repeat(64), outcome: ok },
+    ] }).flip).toBe(true);
+    expect(canFlip({ runtimeMode: 'dynamic_migrating', instances: [{ resolution: hex, outcome }] }).flip).toBe(false);
+  });
+  it.each([
+    ['old identity error', { errorCode: 'WFP_IDENTITY_INVALID' }],
+    ['shim not ready', { errorCode: 'IMPORT_SHIM_NOT_READY' }],
+    ['class mismatch', { errorCode: 'WFP_HEX_CLASS_MISMATCH' }],
+    ['old shim', { shimVersion: 3 }],
+    ['wrong phase', { phase: 'freeze' }],
+    ['no source status', { sourceHttpStatus: undefined }],
+    ['server failure', { sourceHttpStatus: 503 }],
+    ['retryable rejection', { retryable: true }],
+    ['no evidence', { unaddressableEvidence: undefined }],
+    ['wrong hex proof', { unaddressableEvidence: unaddressableOutcome('b'.repeat(64)).unaddressableEvidence }],
+    ['no bindings checked', { unaddressableEvidence: { ...unaddressableOutcome().unaddressableEvidence!, bindingsChecked: 0 } }],
+    ['no binding fingerprint', { unaddressableEvidence: { ...unaddressableOutcome().unaddressableEvidence!, bindingFingerprint: '' } }],
+  ])('keeps %s blocking completion', (_label, override) => {
+    const outcome = { ...unaddressableOutcome(), ...override } as ImportOutcome;
+    expect(isUnaddressable(outcome, HEX)).toBe(false);
+    expect(canFlip({ runtimeMode: 'dynamic_migrating', instances: [{ resolution: hex, hexId: HEX, outcome }] }).flip).toBe(false);
+  });
 });
 
 describe('mapLimit', () => {
@@ -133,6 +192,67 @@ function appPlan(instances: PendingInstance[]): AppPlan {
   return { script, orgId: shard.orgId, classes: ['Counter'], instances, scan: scanBundleSource('ns.idFromName(id)'), summary: summarizeInstances(instances) };
 }
 
+function unaddressableExecution(options: {
+  probeResponse?: (call: number, hexId: string) => Response;
+  reviewStatus?: number;
+  settingsMismatch?: boolean;
+} = {}) {
+  const rejectedHex = 'b'.repeat(64);
+  const plan = appPlan([
+    pending(HEX, { kind: 'aliased', objectId: 'name:static' }),
+    pending(rejectedHex, { kind: 'hex_pending', objectId: rejectedHex, reason: 'unknown name' }),
+  ]);
+  const events: string[] = [];
+  const reviews: Array<{ key: string; body: Record<string, unknown> }> = [];
+  let probes = 0;
+  const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.pathname.endsWith('/status')) {
+      return Response.json(completedStatus(url.searchParams.get('objectId') === rejectedHex ? rejectedHex : HEX));
+    }
+    if (url.pathname.endsWith('/import')) {
+      const body = JSON.parse(init!.body as string);
+      if (body.objectId === rejectedHex) return Response.json({
+        ok: false, errorCode: 'WFP_IDENTITY_INVALID', phase: 'routing', retryable: false,
+      }, { status: 500 });
+      return Response.json({ ok: true, status: 'migrated', hexId: HEX });
+    }
+    if (url.pathname.endsWith('/shim-read')) {
+      events.push('probe');
+      expect(url.searchParams.get('op')).toBe('resolve-id');
+      expect(url.searchParams.get('objectId')).toBe(rejectedHex);
+      return options.probeResponse?.(++probes, rejectedHex) ?? unaddressableResponse(rejectedHex);
+    }
+    if (url.pathname.endsWith(`/scripts/${script}/settings`)) {
+      events.push('settings');
+      return Response.json({ result: { bindings: [
+        { type: 'durable_object_namespace', name: 'FIRST', namespace_id: options.settingsMismatch ? 'ns-changed' : CHECKED_BINDINGS.FIRST },
+        { type: 'durable_object_namespace', name: 'SECOND', namespace_id: CHECKED_BINDINGS.SECOND },
+      ] } });
+    }
+    if (url.pathname.includes('/storage/kv/')) {
+      if (init?.method === 'PUT') {
+        const key = decodeURIComponent(url.pathname.split('/values/')[1]!);
+        if (key.startsWith('dynamic-do-unaddressable:')) {
+          events.push('review');
+          reviews.push({ key, body: JSON.parse(init.body as string) });
+          return new Response(null, { status: options.reviewStatus ?? 200 });
+        }
+        events.push('registry_flip');
+        return new Response(null, { status: 200 });
+      }
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    }
+    if (url.pathname.includes('/r2/')) {
+      return init?.method === 'PUT'
+        ? new Response(null, { status: 200 })
+        : Response.json({ runtime_mode: 'dynamic_migrating' });
+    }
+    throw new Error(`Unexpected synthetic request ${url.pathname}`);
+  });
+  return { plan, rejectedHex, events, reviews, fetcher, ctx: context(fetcher as typeof fetch) };
+}
+
 describe('completion verification', () => {
   it('checks durable counts, integrity, sequences and restored alarm without inspecting later live state', () => {
     expect(verifyCompletion(completedStatus(), false)).toBe('verified');
@@ -155,6 +275,14 @@ describe('completion verification', () => {
     expect(verifyCompletion(legacy, false)).toBe('verified');
     legacy.state!.status = 'native';
     expect(() => verifyCompletion(legacy, true)).toThrow('not durably complete');
+  });
+  it('allows an untouched AUTOINCREMENT table with no sequence on either side and rejects target-only rows', () => {
+    const status = completedStatus();
+    status.verification!.source.sqliteSequence = [];
+    status.verification!.target.sqliteSequence = [];
+    expect(verifyCompletion(status, false)).toBe('verified');
+    status.verification!.target.sqliteSequence = [{ name: 'counter', seq: 1 }];
+    expect(() => verifyCompletion(status, false)).toThrow('sqlite_sequence');
   });
 });
 
@@ -190,6 +318,122 @@ describe('postImport', () => {
     const failed = vi.fn(async () => Response.json({ ok: false, error: 'secret-marker' }, { status: 500 }));
     const result = await postImport(context(failed as typeof fetch), shard);
     expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ errorCode: 'IMPORT_UNKNOWN', retryable: true, phase: 'import', httpStatus: 500 });
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('preserves canonical failure metadata while replacing an untrusted upstream message', async () => {
+    const fetcher = vi.fn(async () => Response.json({
+      ok: false, error: 'secret-marker', errorCode: 'IMPORT_SHIM_NOT_READY',
+      retryable: false, phase: 'freeze', retryAfterSeconds: 7,
+    }, { status: 503 }));
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'IMPORT_SHIM_NOT_READY', retryable: true,
+      phase: 'freeze', httpStatus: 503, retryAfterSeconds: 7,
+    });
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+  it.each([
+    ['TypeError', 'TypeError'],
+    ['private-error-class', 'UnknownError'],
+  ])('logs the sanitized freeze body and preserves safe metadata for %s', async (upstreamName, expectedName) => {
+    const fetcher = vi.fn(async () => Response.json({
+      ok: false, error: 'private-upstream-error', errorCode: 'WFP_FREEZE_STORAGE_FAILED',
+      errorName: upstreamName, phase: 'storage', sourceHttpStatus: 503,
+      responseKind: 'coded_json', shimVersion: 3, privateField: 'private-top-level-field',
+      sourceBody: {
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', reason: 'private-upstream-reason',
+        errorName: upstreamName, phase: 'storage', retryable: false, shimVersion: 3,
+        privateField: 'private-nested-field', stack: 'private-stack',
+      },
+    }, { status: 503 }));
+    const ctx = context(fetcher as typeof fetch);
+    const result = await postImport(ctx, shard);
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', retryable: true,
+      errorName: expectedName, phase: 'storage', httpStatus: 503, sourceHttpStatus: 503,
+      responseKind: 'coded_json', shimVersion: 3,
+      sourceBody: {
+        ok: false, errorCode: 'WFP_FREEZE_STORAGE_FAILED', retryable: true,
+        reason: 'The legacy freeze marker could not be saved.',
+        errorName: expectedName, phase: 'storage', shimVersion: 3,
+      },
+    });
+    expect(ctx.log).toHaveBeenCalledWith({
+      event: 'import_error_body', script: shard.dispatchScriptName,
+      className: shard.className, objectId: shard.objectId, httpStatus: 503, body: result,
+    });
+    expect(JSON.stringify(result)).not.toContain('private-');
+    expect(JSON.stringify(vi.mocked(ctx.log).mock.calls)).not.toContain('private-');
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+  it('classifies legacy conflict messages without retaining raw response data', async () => {
+    const fetcher = vi.fn(async () => Response.json({
+      ok: false, error: 'Cannot replace an active hex destination with existing named state',
+      supervisorKey: 'secret-marker',
+    }, { status: 500 }));
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: false, errorCode: 'LEGACY_ACTIVE_STATE_CONFLICT', httpStatus: 500 });
+    expect(result.error).not.toBe('Cannot replace an active hex destination with existing named state');
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('cancels oversized bodies without reading the remainder or waiting for producer cancellation', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      controller.enqueue(new TextEncoder().encode('secret-marker'.padEnd(8 * 1024 + 1, 'x')));
+    });
+    const response = new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }), { status: 500 });
+    const text = vi.spyOn(response, 'text');
+    const result = await postImport(context(vi.fn(async () => response) as typeof fetch), shard);
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'IMPORT_RESPONSE_TOO_LARGE', phase: 'response', httpStatus: 500,
+    });
+    expect(pull).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(text).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it.each([
+    { body: '<html>secret-marker</html>', code: 'IMPORT_MALFORMED_RESPONSE' },
+    { body: `"${'é'.repeat(5000)}"`, code: 'IMPORT_RESPONSE_TOO_LARGE' },
+  ])('safely reports malformed or byte-oversized import replies ($code)', async ({ body, code }) => {
+    const result = await postImport(context(vi.fn(async () => new Response(body, { status: 500 })) as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: false, errorCode: code, phase: 'response', httpStatus: 500 });
+    expect(JSON.stringify(result)).not.toContain('secret-marker');
+  });
+  it('accepts valid 200 OK JSON import replies larger than 8 KiB up to 512 KiB', async () => {
+    const largeOkBody = JSON.stringify({
+      ok: true,
+      status: 'migrated',
+      hexId: HEX,
+      padding: 'x'.repeat(24 * 1024),
+    });
+    const fetcher = vi.fn(async (_input: unknown, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? new Response(largeOkBody, { status: 200, headers: { 'Content-Type': 'application/json' } })
+        : Response.json(completedStatus()),
+    );
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: true, status: 'migrated', hexId: HEX, verification: 'verified' });
+  });
+  it('rejects 200 OK JSON import replies exceeding 512 KiB', async () => {
+    const oversizedOkBody = JSON.stringify({
+      ok: true,
+      status: 'migrated',
+      hexId: HEX,
+      padding: 'x'.repeat(512 * 1024 + 1024),
+    });
+    const result = await postImport(
+      context(vi.fn(async () => new Response(oversizedOkBody, { status: 200 })) as typeof fetch),
+      shard,
+    );
+    expect(result).toMatchObject({ ok: false, errorCode: 'IMPORT_RESPONSE_TOO_LARGE', phase: 'response', httpStatus: 200 });
+  });
+  it('reports transport failures with a safe resumable error', async () => {
+    const fetcher = vi.fn(async () => { throw new Error('secret-marker'); });
+    const result = await postImport(context(fetcher as typeof fetch), shard);
+    expect(result).toMatchObject({ ok: false, errorCode: 'IMPORT_NETWORK_ERROR', retryable: true, phase: 'transport' });
     expect(JSON.stringify(result)).not.toContain('secret-marker');
   });
   it('does not import again when an already-migrated legacy shard lacks a receipt', async () => {
@@ -268,6 +512,102 @@ describe('planning and execution', () => {
     expect(events.lastIndexOf('status')).toBeLessThan(events.indexOf('flip'));
     expect(refreshLazyShim).toHaveBeenCalledOnce();
   });
+  it('revalidates unaddressable evidence and saves operator review before flipping a mixed app', async () => {
+    const { plan, ctx, rejectedHex, fetcher, events, reviews } = unaddressableExecution();
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result).toEqual({ flipped: true, reason: 'all_addressable_instances_migrated' });
+    expect(plan.instances[0]!.outcome).toMatchObject({ ok: true, status: 'migrated' });
+    expect(plan.instances[1]!.outcome).toMatchObject({
+      ok: false, status: 'unaddressable', errorCode: 'WFP_HEX_UNADDRESSABLE',
+      retryable: false, sourceHttpStatus: 400, shimVersion: 4,
+      unaddressableEvidence: unaddressableOutcome(rejectedHex).unaddressableEvidence,
+    });
+    expect(events.filter((event) => event === 'probe')).toHaveLength(2);
+    expect(events.lastIndexOf('probe')).toBeLessThan(events.indexOf('review'));
+    expect(events.lastIndexOf('probe')).toBeLessThan(events.indexOf('settings'));
+    expect(events.indexOf('settings')).toBeLessThan(events.indexOf('review'));
+    expect(events.indexOf('review')).toBeLessThan(events.indexOf('registry_flip'));
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({
+      key: expect.stringMatching(new RegExp(`^dynamic-do-unaddressable:${script}:Counter:ns-test:${rejectedHex}:`)),
+      body: {
+        status: 'unaddressable', reviewRequired: true, script, className: 'Counter',
+        namespaceId: 'ns-test', hexId: rejectedHex, recordedAt: expect.any(String),
+        evidence: expect.objectContaining({ errorCode: 'WFP_HEX_UNADDRESSABLE', status: 'unaddressable' }),
+        checkedBindings: CHECKED_BINDINGS,
+      },
+    });
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+    expect(JSON.stringify(plan)).not.toContain('private-upstream-message');
+    expect(JSON.stringify(reviews)).not.toContain('private-upstream-message');
+    expect(JSON.stringify(vi.mocked(ctx.log).mock.calls)).not.toContain('private-upstream-message');
+    for (const [input, init] of fetcher.mock.calls) {
+      const url = new URL(String(input));
+      if (!url.pathname.endsWith('/shim-read')) continue;
+      const headers = new Headers(init?.headers);
+      expect(await verifyMigrationSignature(
+        'test-signing-secret', `resolve-id:${script}:Counter:${rejectedHex}`,
+        headers.get(MIGRATION_SIG_HEADER), headers.get(MIGRATION_TS_HEADER),
+      )).toBe(true);
+    }
+  });
+  it('retains prior review records when completion is retried', async () => {
+    const { plan, ctx, reviews } = unaddressableExecution();
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    const firstReview = JSON.stringify(reviews[0]);
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(reviews).toHaveLength(2);
+    expect(reviews[0]!.key).not.toBe(reviews[1]!.key);
+    expect(JSON.stringify(reviews[0])).toBe(firstReview);
+    expect(reviews.every(({ body }) => body.reviewRequired === true)).toBe(true);
+  });
+  it.each(['addressable', 'changed_binding'])(
+    'refuses the flip when final unaddressable revalidation becomes %s', async (change) => {
+      const { plan, ctx, events, reviews } = unaddressableExecution({
+        probeResponse: (call, hexId) => {
+          if (call === 1) return unaddressableResponse(hexId);
+          if (change === 'addressable') return Response.json({ ok: true, hexId });
+          const changed = unaddressableOutcome(hexId);
+          changed.unaddressableEvidence!.bindingFingerprint = 'd'.repeat(64);
+          return Response.json(changed, { status: 400 });
+        },
+      });
+      await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/unaddressable|evidence|binding/i);
+      expect(plan.result?.flipped).not.toBe(true);
+      expect(events).not.toContain('registry_flip');
+      expect(reviews).toHaveLength(0);
+    },
+  );
+  it('does not flip if the operator review record cannot be retained', async () => {
+    const { plan, ctx, events, reviews } = unaddressableExecution({ reviewStatus: 500 });
+    await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/KV PUT|review/i);
+    expect(events.filter((event) => event === 'probe')).toHaveLength(2);
+    expect(reviews).toHaveLength(1);
+    expect(events).not.toContain('registry_flip');
+    expect(plan.result?.flipped).not.toBe(true);
+  });
+  it('does not retain a review or flip when current WfP bindings differ from the shim proof', async () => {
+    const { plan, ctx, events, reviews } = unaddressableExecution({ settingsMismatch: true });
+    await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/binding|fingerprint/i);
+    expect(events).toContain('settings');
+    expect(reviews).toHaveLength(0);
+    expect(events).not.toContain('registry_flip');
+    expect(plan.result?.flipped).not.toBe(true);
+  });
+  it.each([
+    ['legacy invalid identity', { ok: false, errorCode: 'WFP_IDENTITY_INVALID', phase: 'routing', retryable: false }, 400],
+    ['shim not ready', { ok: false, errorCode: 'IMPORT_SHIM_NOT_READY', phase: 'freeze', retryable: true }, 503],
+    ['reachable other class', { ok: false, errorCode: 'WFP_HEX_CLASS_MISMATCH', phase: 'routing', retryable: false }, 400],
+  ])('keeps %s blocking even after a failed import', async (_label, body, status) => {
+    const { plan, ctx, events, reviews } = unaddressableExecution({
+      probeResponse: () => Response.json(body, { status }),
+    });
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result?.flipped).toBe(false);
+    expect(plan.instances[1]!.outcome?.status).not.toBe('unaddressable');
+    expect(events).not.toContain('registry_flip');
+    expect(reviews).toHaveLength(0);
+  });
   it('does not refresh source, write a marker or flip against an old dispatcher', async () => {
     const plan = appPlan([]);
     const fetcher = vi.fn(async (input: string | URL | Request) => Response.json(String(input).includes('/storage/kv/')
@@ -289,8 +629,33 @@ describe('planning and execution', () => {
     });
     await executeApp(context(fetcher as typeof fetch), plan, { runtime_mode: 'dynamic_migrating' }, 1);
     expect(plan.result?.flipped).toBe(false);
-    expect(plan.instances[0]!.outcome).toEqual({ ok: false, error: 'Migration result belongs to a different WfP hex ID' });
+    expect(plan.instances[0]!.outcome).toMatchObject({ ok: false, errorCode: 'IMPORT_ROUTING_GUARD', phase: 'verify' });
     expect(writes.some((url) => url.includes('/storage/kv/'))).toBe(false);
+  });
+  it('retains safe per-instance import errors in the app report and console event without flipping', async () => {
+    const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/status')) return Response.json(completedStatus());
+      if (url.pathname.endsWith('/import')) return Response.json({
+        ok: false, error: 'secret-marker', errorCode: 'IMPORT_SHIM_NOT_READY',
+        phase: 'freeze', retryAfterSeconds: 5,
+      }, { status: 503 });
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    });
+    const ctx = context(fetcher as typeof fetch);
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result?.flipped).toBe(false);
+    expect(plan.instances[0]!.outcome).toMatchObject({
+      ok: false, errorCode: 'IMPORT_SHIM_NOT_READY', retryable: true,
+      phase: 'freeze', httpStatus: 503, retryAfterSeconds: 5,
+    });
+    expect(ctx.log).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'import', errorCode: 'IMPORT_SHIM_NOT_READY', phase: 'freeze', httpStatus: 503,
+    }));
+    expect(JSON.stringify(plan)).not.toContain('secret-marker');
+    expect(JSON.stringify(vi.mocked(ctx.log).mock.calls)).not.toContain('secret-marker');
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT' && String(init.body).includes('"runtime_mode":"dynamic"'))).toBe(false);
   });
   it('rejects a changed source identity in the final status before writing the registry', async () => {
     const plan = appPlan([pending(HEX, { kind: 'aliased', objectId: 'name:static' })]);

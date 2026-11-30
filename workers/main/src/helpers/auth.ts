@@ -6,6 +6,7 @@ import type { Env } from "../types.js";
 import type { SessionData } from "../session-kv.js";
 import type { WorkspaceDO } from "../workspace.js";
 import type { OrgDO, UserDO } from "../auth.js";
+import type { Organization } from "../../../../src/types";
 import { getSignedSessionFromRequest } from "../cookies.js";
 import { text } from "./response.js";
 import { isOrgBanned, isUserBanned } from "../ban-list.js";
@@ -201,10 +202,11 @@ async function getLocalAuthBypassSession(
   }
 
   const orgStub = orgNs.get(orgNs.idFromName(LOCAL_AUTH_ORG_ID));
-  let orgInfo = await orgStub.getInfo();
+  const existingOrg = await orgStub.getInfo();
+  let orgInfo: Organization;
   let workspaceId: string | null = null;
 
-  if (!orgInfo) {
+  if (!existingOrg) {
     const created = await orgStub.createOrg(
       LOCAL_AUTH_ORG_ID,
       "Local Dev",
@@ -214,6 +216,7 @@ async function getLocalAuthBypassSession(
     workspaceId = created.defaultWorkspaceId;
     await userStub.addOrg(LOCAL_AUTH_ORG_ID, "owner", workspaceId);
   } else {
+    orgInfo = existingOrg;
     const workspaces = await orgStub.getWorkspaces();
     workspaceId =
       workspaces.find((workspace) => !workspace.archived)?.id ?? null;

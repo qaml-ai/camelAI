@@ -53,9 +53,20 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
 
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
   const scripts = await orgStub.listWorkerScripts();
+  const accessibleWorkspaceIds = new Set(
+    authContext.workspaces
+      .filter((ws) => ws.access_level !== 'none')
+      .map((ws) => ws.id),
+  );
   return Response.json({
     domains: scripts
-      .filter((script) => script.custom_domain_hostname)
+      .filter((script) =>
+        Boolean(
+          script.custom_domain_hostname &&
+            script.workspace_id &&
+            accessibleWorkspaceIds.has(script.workspace_id),
+        ),
+      )
       .map((script) => ({
         script_name: script.script_name,
         hostname: script.custom_domain_hostname,

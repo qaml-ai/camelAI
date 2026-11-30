@@ -8,6 +8,10 @@ import {
   getNextCronRunAt,
   parseCronExpression,
 } from "./cron-schedule";
+import {
+  findAutomationWorkflowExportSpan,
+  findForbiddenAutomationImports,
+} from "./deterministic-automation-workflow";
 import type { WorkspaceDO } from "./workspace";
 import type { WorkspaceFilesystemDO } from "./workspace-filesystem-do";
 import type { ProjectBuildContainer } from "./project-build-container";
@@ -1280,11 +1284,12 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
   ): Promise<ValidateDeterministicAutomationResult> {
     const errors: string[] = [];
     const normalized = this.parseAutomationSource(source);
-    if (!/\bexport\s+class\s+AutomationWorkflow\s+extends\s+WorkflowEntrypoint\b/.test(normalized)) {
+    if (!findAutomationWorkflowExportSpan(normalized)) {
       errors.push(
         "source must export `class AutomationWorkflow extends WorkflowEntrypoint`",
       );
     }
+    errors.push(...findForbiddenAutomationImports(normalized));
 
     const loader = this.env.CODE_MODE_LOADER as
       | (WorkerLoader & { load?: (code: WorkerLoaderWorkerCode) => WorkerStub })
@@ -1298,6 +1303,7 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
             "index.js": { js: normalized },
           },
           env: {},
+          globalOutbound: null,
         };
         const worker =
           typeof loader.load === "function"

@@ -209,6 +209,25 @@ describe('cross-DO consistency', () => {
     expect(memberOrgs.find((entry) => entry.org_id === org.id)?.role).toBe('member');
   });
 
+  it('OrgDO transferOwnership rejects self-transfer directly without demoting the owner', async () => {
+    const ownerEmail = testEmail();
+    const { userId: ownerId } = await createUser(testEnv, ownerEmail, 'password123', 'Owner');
+    const { org } = await createOrg(testEnv, 'Self Transfer Guard Org', ownerId);
+
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    let caughtError: unknown;
+    try {
+      await orgStub.transferOwnership(ownerId, ownerId);
+    } catch (error) {
+      caughtError = error;
+    }
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).toMatch(/Cannot transfer ownership to yourself/);
+
+    const members = await getOrgMembers(testEnv, org.id);
+    expect(members.find((entry) => entry.user.id === ownerId)?.role).toBe('owner');
+  });
+
   it('archiveOrg archives workspaces and removes memberships', async () => {
     const ownerEmail = testEmail();
     const memberEmail = testEmail();

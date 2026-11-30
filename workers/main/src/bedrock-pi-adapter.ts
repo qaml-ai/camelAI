@@ -1,5 +1,7 @@
 /** OpenAI chat/completions compatibility surface for Bedrock Mantle via pi-ai. */
-import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { stream } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { buildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 import type { PiBedrockCall } from "./bedrock-pi-contracts.js";
@@ -33,16 +35,20 @@ export async function runBedrockViaPi(args: {
   bearerToken: string;
   region?: string;
 }): Promise<unknown> {
-  const eventStream = streamSimple(
-    buildBedrockPiModel(args.modelId, args.region),
-    args.call.context,
-    {
-      apiKey: args.bearerToken,
-      toolChoice: args.call.toolChoice,
-      maxTokens: args.call.maxTokens,
-      temperature: args.call.temperature,
-    },
-  );
+  const model = buildBedrockPiModel(args.modelId, args.region);
+  if (!args.bearerToken) throw new Error(`No API key for provider: ${model.provider}`);
+  // Preserve the existing provider transcript, which is read from messages.
+  const transcript = normalizeContext({ messages: args.call.context.messages });
+  const options = buildBaseOptions(model, transcript, {
+    apiKey: args.bearerToken,
+    maxTokens: args.call.maxTokens,
+    temperature: args.call.temperature,
+  });
+  const eventStream = stream(model, transcript, {
+    ...options,
+    toolChoice: args.call.toolChoice,
+    thinkingEnabled: false,
+  });
   if (args.call.stream) return piEventStreamToSSE(eventStream, args.modelId);
   const completion = await eventStream.result();
   if (completion.stopReason === "error" || completion.stopReason === "aborted") {

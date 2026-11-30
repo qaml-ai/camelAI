@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { CodeModeToolsBinding } from "../src/code-mode-tools";
+import { __testing } from "../src/code-mode-tools";
+
+const { CodeModeToolsExecutor } = __testing;
 
 type Lister = (this: unknown, args: Record<string, unknown>) => Promise<any>;
-const listApps = (CodeModeToolsBinding.prototype as unknown as { listApps: Lister }).listApps;
-const listDeployVersions = (CodeModeToolsBinding.prototype as unknown as { listDeployVersions: Lister }).listDeployVersions;
+const listApps = (CodeModeToolsExecutor.prototype as unknown as { listApps: Lister }).listApps;
+const listDeployVersions = (CodeModeToolsExecutor.prototype as unknown as { listDeployVersions: Lister }).listDeployVersions;
 
 const scripts = Array.from({ length: 125 }, (_, index) => ({
   script_name: `app-${String(index).padStart(3, "0")}`,

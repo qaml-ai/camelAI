@@ -94,24 +94,48 @@ async function importKey(secret: string): Promise<CryptoKey> {
   );
 }
 
+function buildMacInput(prefix: string, payloadBytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const prefixBytes = new TextEncoder().encode(`${prefix}:`);
+  const combined = new Uint8Array(prefixBytes.length + payloadBytes.length);
+  combined.set(prefixBytes, 0);
+  combined.set(payloadBytes, prefixBytes.length);
+  return combined;
+}
+
 async function sign(secret: string, prefix: string, payload: object): Promise<string> {
   const encoder = new TextEncoder();
   const payloadBytes = encoder.encode(JSON.stringify(payload));
   const payloadB64 = base64urlEncode(payloadBytes);
 
   const key = await importKey(secret);
-  const signature = await crypto.subtle.sign('HMAC', key, payloadBytes);
+  const signature = await crypto.subtle.sign('HMAC', key, buildMacInput(prefix, payloadBytes));
   const signatureB64 = base64urlEncode(new Uint8Array(signature));
 
   return `${prefix}${payloadB64}.${signatureB64}`;
 }
 
-async function verify<T>(secret: string, prefix: string, token: string, maxAgeMs: number): Promise<T | null> {
+interface VerifyOptions {
+  /**
+   * Zero-downtime migration fallback for legacy unprefixed `ss_` session
+   * cookies issued before domain-separated HMAC signing. Legacy tokens are
+   * only accepted when `validateLegacyPayload` confirms the payload belongs to
+   * this token class (e.g. `Object.hasOwn(payload, 'workspace_id')`).
+   */
+  validateLegacyPayload?: (payload: Record<string, unknown>) => boolean;
+}
+
+async function verify<T>(
+  secret: string,
+  prefix: string,
+  token: string,
+  maxAgeMs: number,
+  options?: VerifyOptions,
+): Promise<T | null> {
   if (!token.startsWith(prefix)) return null;
 
   const body = token.slice(prefix.length);
   const dotIndex = body.indexOf('.');
-  if (dotIndex === -1) return null;
+  if (dotIndex === -1 || body.indexOf('.', dotIndex + 1) !== -1) return null;
 
   const payloadB64 = body.slice(0, dotIndex);
   const signatureB64 = body.slice(dotIndex + 1);
@@ -121,20 +145,38 @@ async function verify<T>(secret: string, prefix: string, token: string, maxAgeMs
     const signatureBytes = base64urlDecode(signatureB64);
 
     const key = await importKey(secret);
-    const valid = await crypto.subtle.verify(
+    let usedLegacyMac = false;
+    let valid = await crypto.subtle.verify(
       'HMAC',
       key,
       new Uint8Array(signatureBytes),
-      new Uint8Array(payloadBytes)
+      buildMacInput(prefix, payloadBytes),
     );
+    if (!valid && options?.validateLegacyPayload) {
+      valid = await crypto.subtle.verify(
+        'HMAC',
+        key,
+        new Uint8Array(signatureBytes),
+        new Uint8Array(payloadBytes),
+      );
+      usedLegacyMac = valid;
+    }
     if (!valid) return null;
 
     const decoder = new TextDecoder();
-    const payload = JSON.parse(decoder.decode(payloadBytes)) as T & {
+    const rawPayload: unknown = JSON.parse(decoder.decode(payloadBytes));
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      return null;
+    }
+    if (usedLegacyMac && !options?.validateLegacyPayload?.(rawPayload as Record<string, unknown>)) {
+      return null;
+    }
+    const payload = rawPayload as T & {
       created_at: number;
       expires_at?: number;
     };
 
+    if (typeof payload.created_at !== 'number' || !Number.isFinite(payload.created_at)) return null;
     if (Date.now() - payload.created_at > maxAgeMs) return null;
     if (typeof payload.expires_at === "number" && Date.now() >= payload.expires_at) return null;
 
@@ -157,7 +199,11 @@ export async function parseSignedSession(
   secret: string,
   token: string
 ): Promise<SignedSessionData | null> {
-  return verify<SignedSessionData>(secret, SESSION_PREFIX, token, SESSION_MAX_AGE_MS);
+  return verify<SignedSessionData>(secret, SESSION_PREFIX, token, SESSION_MAX_AGE_MS, {
+    // Only pre-migration session cookies carry `workspace_id` (`string | null`);
+    // `el_`, `es_`, and `os_` payloads never set it, blocking prefix substitution.
+    validateLegacyPayload: (payload) => Object.hasOwn(payload, 'workspace_id'),
+  });
 }
 
 // --- OAuth State ---

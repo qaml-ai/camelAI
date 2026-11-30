@@ -4,7 +4,11 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { getWorkspaceR2Prefix } from "../../../src/lib/workspace-r2-paths.js";
 import { createContainerFiles } from "./container-files.js";
 import { ANALYSIS_IDLE_TIMEOUT_MS, ANALYSIS_INSTANCE_TYPE } from "./container-sizing.js";
-import { ContainerIdleReaper } from "./container-idle.js";
+import {
+  CONTAINER_IDLE_DEFAULT_OPERATION_MS,
+  CONTAINER_IDLE_REAPER_GRACE_MS,
+  ContainerIdleReaper,
+} from "./container-idle.js";
 import {
   ANALYSIS_START_POLICY,
   ContainerStartFailedError,
@@ -218,12 +222,48 @@ export interface AnalysisContainerLike {
   removePaths(paths: string[]): Promise<void>;
 }
 
+export interface AnalysisPrepareOptions {
+  /**
+   * Caller-owned operation id that marks the container busy across a multi-RPC
+   * prepare → run → cleanup lifecycle until `releaseOperation(operationId)` is
+   * called (or `leaseTimeoutMs` + grace elapses). Defers cooldown-only optional
+   * mount restarts while healthy analysis work is in flight.
+   */
+  operationId?: string;
+  /** Upper bound for the operation lease in milliseconds. */
+  leaseTimeoutMs?: number;
+}
+
 export type AnalysisContainerStub = AnalysisContainerLike & {
   /** Starts (or checks) the container for `access`. Call before anything else. */
-  prepare(access: AnalysisAccess): Promise<void>;
+  prepare(access: AnalysisAccess, options?: AnalysisPrepareOptions): Promise<void>;
+  /** Releases an operation lease started via `prepare(access, { operationId })`. */
+  releaseOperation?(operationId: string): Promise<void>;
   /** Copies writable mounts back to R2 where they are not live (self-host); never starts a container. */
   flushMounts(): Promise<void>;
 };
+
+interface ActiveOperation {
+  epoch: number;
+  deadline: number;
+}
+
+interface PreparedEpoch {
+  started: boolean;
+  epoch: number;
+  signal: AbortSignal;
+}
+
+class StaleContainerEpochError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StaleContainerEpochError";
+  }
+}
+
+function isStaleContainerEpochError(error: unknown): boolean {
+  return error instanceof StaleContainerEpochError;
+}
 
 interface StoredSetup {
   access: AnalysisAccess;
@@ -288,21 +328,34 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
   private starting = false;
   /** What the running container was set up for, once known in this instance. */
   private current: StoredSetup | null = null;
+  /** Monotonic container incarnation; incremented whenever the container is invalidated or started. */
+  private containerEpoch = 0;
+  /** Aborted whenever `containerEpoch` advances, fencing stale mount refreshes and writes. */
+  private epochAbort = new AbortController();
+  /** In-flight mount refresh promises so replacement can cancel and drain them before recycling. */
+  private readonly activeRefreshes = new Set<Promise<void>>();
+  /** Active container RPCs (exec, files, cleanup, flush, refresh) keyed by sequence id. */
+  private activeRpcSequence = 0;
+  private readonly activeRpcs = new Map<number, ActiveOperation>();
+  /** Multi-RPC operation leases acquired via prepare({ operationId }) and released via releaseOperation(). */
+  private readonly activeOperationLeases = new Map<string, ActiveOperation>();
   /** Stops the container when its DO never goes idle (container-idle.ts). */
   private readonly idle: ContainerIdleReaper;
 
   constructor(ctx: DurableObjectState, env: Env, deps: AnalysisContainerDeps = {}) {
     super(ctx, env);
-    this.now = deps.now ?? Date.now;
+    this.now = deps.now ?? (() => Date.now());
     const container = ctx.container;
     this.idle = new ContainerIdleReaper({
       storage: ctx.storage,
       container: () => ctx.container,
       idleMs: () => ANALYSIS_IDLE_TIMEOUT_MS,
+      now: () => this.now(),
       stop: async () => {
         this.setup = null;
         this.starting = false;
-        this.current = null;
+        this.invalidateContainerState("idle stop");
+        await this.drainActiveRefreshes();
         await ctx.storage.delete(SETUP_KEY);
         if (ctx.container?.running) await ctx.container.destroy();
       },
@@ -354,28 +407,45 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
    * container set up for something else, or whose live mount cannot be
    * repaired, is replaced once.
    */
-  async prepare(access: AnalysisAccess): Promise<void> {
+  async prepare(access: AnalysisAccess, options?: AnalysisPrepareOptions): Promise<void> {
     this.assertAccess(access);
     // A retired generation does nothing: the caller re-sends to the current one.
     await this.placement.assertCurrent();
     await this.idle.touch();
-    const started = await this.ensureStarted(access);
-    if (started) return;
-    try {
-      await this.refreshMounts();
-    } catch (error) {
-      recordObservabilityEvent(this.env, {
-        event: "analysis_container_restart",
-        severity: "warn",
-        component: "AnalysisContainer",
-        operation: "prepare",
-        status: "mount_check_failed",
-        ...errorToObservabilityFields(error),
-        workspaceId: access.workspaceId,
-      });
-      await this.destroy();
-      await this.ensureStarted(access);
+    let prepared = await this.ensureStarted(access);
+    if (!prepared.started) {
+      try {
+        await this.refreshMounts(prepared.epoch, prepared.signal);
+      } catch (error) {
+        if (isStaleContainerEpochError(error) || this.containerEpoch !== prepared.epoch || prepared.signal.aborted) {
+          throw new Error(ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE, { cause: error });
+        }
+        recordObservabilityEvent(this.env, {
+          event: "analysis_container_restart",
+          severity: "warn",
+          component: "AnalysisContainer",
+          operation: "prepare",
+          status: "mount_check_failed",
+          ...errorToObservabilityFields(error),
+          workspaceId: access.workspaceId,
+        });
+        if (this.containerEpoch === prepared.epoch) {
+          await this.destroy();
+        }
+        prepared = await this.ensureStarted(access);
+      }
     }
+    if (this.containerEpoch !== prepared.epoch || prepared.signal.aborted) {
+      throw new Error(ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE);
+    }
+    if (options?.operationId) {
+      this.acquireOperationLease(options.operationId, prepared.epoch, options.leaseTimeoutMs);
+    }
+  }
+
+  /** Releases an operation lease started by `prepare(access, { operationId })`. */
+  async releaseOperation(operationId: string): Promise<void> {
+    this.activeOperationLeases.delete(operationId);
   }
 
   async exec(command: string, options: AnalysisExecOptions): Promise<AnalysisCommandResult> {
@@ -414,7 +484,9 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
         throw new Error(`Refusing to remove ${path}`);
       }
     }
-    await this.run(`rm -rf -- ${paths.map(shellQuote).join(" ")}`, { cwd: "/", timeoutMs: SETUP_TIMEOUT_MS });
+    await this.trackActiveRpc(this.containerEpoch, SETUP_TIMEOUT_MS, () =>
+      this.run(`rm -rf -- ${paths.map(shellQuote).join(" ")}`, { cwd: "/", timeoutMs: SETUP_TIMEOUT_MS }),
+    );
   }
 
   async flushMounts(): Promise<void> {
@@ -425,10 +497,15 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     if (!setup) return;
     const mounts = this.mounts();
     if (mounts.kind === "live") return;
-    for (const plan of this.mountPlan(setup.access)) {
-      if (plan.mount.access !== "read-write" || !setup.mounts.includes(plan.mount.mountPath)) continue;
-      await mounts.flush(plan.mount);
-    }
+    const epoch = this.containerEpoch;
+    const signal = this.epochAbort.signal;
+    await this.trackActiveRpc(epoch, SETUP_TIMEOUT_MS, async () => {
+      for (const plan of this.mountPlan(setup.access)) {
+        if (plan.mount.access !== "read-write" || !setup.mounts.includes(plan.mount.mountPath)) continue;
+        this.assertEpoch(epoch, signal);
+        await raceAbort(mounts.flush(plan.mount, { signal }), signal);
+      }
+    });
   }
 
   /** Stops the container; the next call starts a fresh one (admin reset, a failed setup). */
@@ -443,7 +520,8 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     }
     this.setup = null;
     this.starting = false;
-    this.current = null;
+    this.invalidateContainerState("destroy");
+    await this.drainActiveRefreshes();
     await this.ctx.storage.delete(SETUP_KEY);
     const container = this.ctx.container;
     if (container?.running) await container.destroy();
@@ -519,8 +597,9 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     if (!this.ctx.container?.running) {
       throw this.stopped(operation, new Error("The analysis container is not running; call prepare() first"));
     }
+    const epoch = this.containerEpoch;
     try {
-      return await this.idle.track(timeoutMs, run);
+      return await this.trackActiveRpc(epoch, timeoutMs, () => this.idle.track(timeoutMs, run));
     } catch (error) {
       if (this.ctx.container?.running || SandboxFileError.is(error)) throw error;
       throw this.stopped(operation, error);
@@ -529,7 +608,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
 
   private stopped(operation: string, cause: unknown): Error {
     this.setup = null;
-    this.current = null;
+    this.invalidateContainerState("container stopped");
     recordObservabilityEvent(this.env, {
       event: "analysis_container_stopped",
       severity: "error",
@@ -542,26 +621,104 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     return new Error(ANALYSIS_ENVIRONMENT_RESTARTED_MESSAGE, { cause });
   }
 
+  private advanceContainerEpoch(reason: string): number {
+    this.containerEpoch += 1;
+    const previous = this.epochAbort;
+    this.epochAbort = new AbortController();
+    previous.abort(new StaleContainerEpochError(reason));
+    return this.containerEpoch;
+  }
+
+  private invalidateContainerState(reason: string): void {
+    this.advanceContainerEpoch(reason);
+    this.current = null;
+    this.activeOperationLeases.clear();
+  }
+
+  private assertEpoch(epoch: number, signal?: AbortSignal): void {
+    if (this.containerEpoch !== epoch) {
+      throw new StaleContainerEpochError("container epoch changed");
+    }
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+  }
+
+  private async drainActiveRefreshes(): Promise<void> {
+    if (this.activeRefreshes.size === 0) return;
+    await Promise.allSettled(Array.from(this.activeRefreshes));
+  }
+
+  private operationDeadline(timeoutMs?: number): number {
+    const bound = Number.isFinite(timeoutMs) && (timeoutMs as number) > 0
+      ? (timeoutMs as number)
+      : CONTAINER_IDLE_DEFAULT_OPERATION_MS;
+    return this.now() + bound + CONTAINER_IDLE_REAPER_GRACE_MS;
+  }
+
+  private async trackActiveRpc<T>(epoch: number, timeoutMs: number | undefined, run: () => Promise<T>): Promise<T> {
+    const id = ++this.activeRpcSequence;
+    this.activeRpcs.set(id, { epoch, deadline: this.operationDeadline(timeoutMs) });
+    try {
+      return await run();
+    } finally {
+      this.activeRpcs.delete(id);
+    }
+  }
+
+  private acquireOperationLease(operationId: string, epoch: number, leaseTimeoutMs?: number): void {
+    this.activeOperationLeases.set(operationId, {
+      epoch,
+      deadline: this.operationDeadline(leaseTimeoutMs),
+    });
+  }
+
+  /**
+   * True while any in-flight container RPC or caller operation lease for the
+   * current container epoch is still within its execution deadline.
+   */
+  private hasActiveOperations(epoch = this.containerEpoch): boolean {
+    const now = this.now();
+    let active = false;
+    for (const [id, op] of this.activeRpcs) {
+      if (op.epoch !== epoch || op.deadline <= now) {
+        if (op.deadline <= now) this.activeRpcs.delete(id);
+        continue;
+      }
+      active = true;
+    }
+    for (const [id, op] of this.activeOperationLeases) {
+      if (op.epoch !== epoch || op.deadline <= now) {
+        this.activeOperationLeases.delete(id);
+        continue;
+      }
+      active = true;
+    }
+    return active;
+  }
+
   /**
    * Starts and sets up the container unless it already serves `access`. True
    * when this call started one. Concurrent callers share one setup, including
    * its retry: while a start is in flight (`starting`), callers join it even
    * when the container is momentarily stopped between attempts.
    */
-  private async ensureStarted(access: AnalysisAccess): Promise<boolean> {
+  private async ensureStarted(access: AnalysisAccess): Promise<PreparedEpoch> {
     while (this.setup !== null && (this.starting || this.container.running)) {
       const inFlight = this.setup;
       await inFlight;
       // Another caller already replaced the setup while we awaited: join it.
       if (this.setup !== inFlight) continue;
-      if (this.current && this.canReuseStoredSetup(this.current, access)) return false;
+      if (this.current && this.canReuseStoredSetup(this.current, access)) {
+        return { started: false, epoch: this.containerEpoch, signal: this.epochAbort.signal };
+      }
       break;
     }
-    let started = false;
+    let result: PreparedEpoch | null = null;
     this.starting = true;
     const setup: Promise<void> = this.startContainer(access).then(
-      (didStart) => {
-        started = didStart;
+      (prepared) => {
+        result = prepared;
         if (this.setup === setup) this.starting = false;
       },
       (error: unknown) => {
@@ -574,7 +731,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     );
     this.setup = setup;
     await setup;
-    return started;
+    return result ?? { started: false, epoch: this.containerEpoch, signal: this.epochAbort.signal };
   }
 
   /**
@@ -583,7 +740,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
    * recorded only once complete, so a container with an unknown or partial
    * setup is replaced.
    */
-  private async startContainer(access: AnalysisAccess): Promise<boolean> {
+  private async startContainer(access: AnalysisAccess): Promise<PreparedEpoch> {
     const container = this.container;
     const image = container.images[ANALYSIS_IMAGE];
     if (!image) {
@@ -605,11 +762,13 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
       const [info, stored] = await Promise.all([container.inspect(), this.readStoredSetup()]);
       const stale = info !== null && info.image !== "" && info.image !== image;
       if (!stale && stored && this.canReuseStoredSetup(stored, access)) {
+        const epoch = this.containerEpoch;
+        const signal = this.epochAbort.signal;
         this.current = stored;
         await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
-        return false;
+        return { started: false, epoch, signal };
       }
-      if (!stale && stored && sameAccess(stored.access, access) && this.optionalMountRetryDue(stored)) {
+      if (!stale && stored && this.matchesRequiredSetup(stored, access) && this.optionalMountRetryDue(stored)) {
         recordObservabilityEvent(this.env, {
           event: "analysis_container_restart",
           severity: "warn",
@@ -619,7 +778,8 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
           workspaceId: access.workspaceId,
         });
       }
-      this.current = null;
+      this.invalidateContainerState("container replaced");
+      await this.drainActiveRefreshes();
       await this.ctx.storage.delete(SETUP_KEY);
       await container.destroy();
     }
@@ -630,6 +790,8 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     // every step re-checks its signal and only the live attempt records setup.
     const freshImage = (await this.ctx.storage.get<string>(LAST_STARTED_IMAGE_KEY)) !== image;
     const startedAt = Date.now();
+    let startedEpoch = this.containerEpoch;
+    let startedSignal = this.epochAbort.signal;
     try {
       // Two whole failed starts in a row move the sandbox to a new DO.
       await this.placement.trackStart(() => startWithRetry({
@@ -637,31 +799,42 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
         label: ANALYSIS_ENVIRONMENT_LABEL,
         freshImage,
         attempt: async (signal) => {
-          container.start({
-            image,
-            instance: ANALYSIS_INSTANCE_TYPE,
-            enableInternet: false,
-          });
-          await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
-          signal.throwIfAborted();
-          const { mounts, failedOptionalMounts } = await this.mountAll(access);
-          signal.throwIfAborted();
-          await this.registerEgress(access);
-          signal.throwIfAborted();
-          await this.trustInterceptCa(signal);
-          signal.throwIfAborted();
-          const setup: StoredSetup = {
-            access: normalizeAccess(access),
-            mounts,
-            ...(failedOptionalMounts.length > 0
-              ? { failedOptionalMounts, failedOptionalMountsAt: this.now() }
-              : {}),
-          };
-          await this.ctx.storage.put(SETUP_KEY, setup);
-          this.current = setup;
+          const attemptEpoch = this.advanceContainerEpoch("starting container");
+          const attemptEpochSignal = this.epochAbort.signal;
+          const combined = combineSignals(signal, attemptEpochSignal);
+          try {
+            const attemptSignal = combined.signal;
+            container.start({
+              image,
+              instance: ANALYSIS_INSTANCE_TYPE,
+              enableInternet: false,
+            });
+            await container.setInactivityTimeout(ANALYSIS_IDLE_TIMEOUT_MS);
+            this.assertEpoch(attemptEpoch, attemptSignal);
+            const { mounts, failedOptionalMounts } = await this.mountAll(access, attemptEpoch, attemptSignal);
+            this.assertEpoch(attemptEpoch, attemptSignal);
+            await this.registerEgress(access);
+            this.assertEpoch(attemptEpoch, attemptSignal);
+            await this.trustInterceptCa(attemptSignal);
+            this.assertEpoch(attemptEpoch, attemptSignal);
+            const setup: StoredSetup = {
+              access: normalizeAccess(access),
+              mounts,
+              ...(failedOptionalMounts.length > 0
+                ? { failedOptionalMounts, failedOptionalMountsAt: this.now() }
+                : {}),
+            };
+            await this.ctx.storage.put(SETUP_KEY, setup);
+            this.assertEpoch(attemptEpoch, attemptSignal);
+            this.current = setup;
+            startedEpoch = attemptEpoch;
+            startedSignal = attemptEpochSignal;
+          } finally {
+            combined.dispose();
+          }
         },
         reset: async () => {
-          this.current = null;
+          this.invalidateContainerState("start attempt reset");
           await this.ctx.storage.delete(SETUP_KEY);
           if (container.running) await container.destroy();
         },
@@ -671,7 +844,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
             workspaceId: access.workspaceId,
           }),
       }), async () => {
-        this.current = null;
+        this.invalidateContainerState("start failed");
         await this.ctx.storage.delete(SETUP_KEY);
         if (container.running) await container.destroy();
       });
@@ -698,7 +871,7 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
       durationMs: Date.now() - startedAt,
       workspaceId: access.workspaceId,
     });
-    return true;
+    return { started: true, epoch: startedEpoch, signal: startedSignal };
   }
 
   /** The R2 prefixes `access` gets, in mount order. */
@@ -758,7 +931,11 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     return plan;
   }
 
-  private async mountAll(access: AnalysisAccess): Promise<{
+  private async mountAll(
+    access: AnalysisAccess,
+    epoch: number,
+    signal: AbortSignal,
+  ): Promise<{
     mounts: string[];
     failedOptionalMounts: string[];
   }> {
@@ -766,10 +943,15 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
     const mounted: string[] = [];
     const failedOptionalMounts: string[] = [];
     for (const { mount, required } of this.mountPlan(access)) {
+      this.assertEpoch(epoch, signal);
       try {
-        await mounts.mount(mount);
+        await raceAbort(mounts.mount(mount, { signal }), signal);
+        this.assertEpoch(epoch, signal);
         mounted.push(mount.mountPath);
       } catch (error) {
+        if (isStaleContainerEpochError(error) || this.containerEpoch !== epoch || signal.aborted) {
+          throw error;
+        }
         if (required) throw error;
         failedOptionalMounts.push(mount.mountPath);
         console.error(`[AnalysisContainer] ${mount.mountPath} mount failed`, error);
@@ -792,51 +974,82 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
    * repaired, and a repair after the catch-all intercept fails (the caller then
    * replaces the container); a sync mount copies what changed in R2 and retries
    * any previously failed optional mounts once their cooldown elapses.
+   *
+   * Every filesystem copy and setup-metadata write is fenced by `epoch` +
+   * `signal` so a stale refresh can never copy revoked files into a replacement
+   * container or overwrite its setup metadata.
    */
-  private async refreshMounts(): Promise<void> {
+  private async refreshMounts(epoch: number, signal: AbortSignal): Promise<void> {
+    this.assertEpoch(epoch, signal);
     const setup = this.current;
     if (!setup) return;
-    const mounts = this.mounts();
-    const plan = this.mountPlan(setup.access);
-    for (const { mount } of plan) {
-      if (setup.mounts.includes(mount.mountPath)) await mounts.mount(mount);
-    }
-    if (mounts.kind !== "sync" || !this.optionalMountRetryDue(setup)) return;
-
-    const failedSet = new Set(setup.failedOptionalMounts ?? []);
-    const nextMounts = [...setup.mounts];
-    const stillFailed: string[] = [];
-    for (const { mount, required } of plan) {
-      if (required || !failedSet.has(mount.mountPath)) continue;
-      try {
-        await mounts.mount(mount);
-        if (!nextMounts.includes(mount.mountPath)) nextMounts.push(mount.mountPath);
-      } catch (error) {
-        stillFailed.push(mount.mountPath);
-        console.error(`[AnalysisContainer] ${mount.mountPath} mount retry failed`, error);
-        recordObservabilityEvent(this.env, {
-          event: "analysis_mount_failed",
-          severity: "error",
-          component: "AnalysisContainer",
-          operation: "mount_retry",
-          path: mount.mountPath,
-          ...errorToObservabilityFields(error),
-          workspaceId: setup.access.workspaceId,
-        });
+    const run = this.trackActiveRpc(epoch, SETUP_TIMEOUT_MS, async () => {
+      const mounts = this.mounts();
+      const plan = this.mountPlan(setup.access);
+      for (const { mount } of plan) {
+        if (!setup.mounts.includes(mount.mountPath)) continue;
+        this.assertEpoch(epoch, signal);
+        await raceAbort(mounts.mount(mount, { signal }), signal);
+        this.assertEpoch(epoch, signal);
       }
+      if (mounts.kind !== "sync" || !this.optionalMountRetryDue(setup)) return;
+
+      const failedSet = new Set(setup.failedOptionalMounts ?? []);
+      const nextMounts = [...setup.mounts];
+      const stillFailed: string[] = [];
+      for (const { mount, required } of plan) {
+        if (required || !failedSet.has(mount.mountPath)) continue;
+        this.assertEpoch(epoch, signal);
+        try {
+          await raceAbort(mounts.mount(mount, { signal }), signal);
+          this.assertEpoch(epoch, signal);
+          if (!nextMounts.includes(mount.mountPath)) nextMounts.push(mount.mountPath);
+        } catch (error) {
+          if (isStaleContainerEpochError(error) || this.containerEpoch !== epoch || signal.aborted) {
+            throw error;
+          }
+          stillFailed.push(mount.mountPath);
+          console.error(`[AnalysisContainer] ${mount.mountPath} mount retry failed`, error);
+          recordObservabilityEvent(this.env, {
+            event: "analysis_mount_failed",
+            severity: "error",
+            component: "AnalysisContainer",
+            operation: "mount_retry",
+            path: mount.mountPath,
+            ...errorToObservabilityFields(error),
+            workspaceId: setup.access.workspaceId,
+          });
+        }
+      }
+      this.assertEpoch(epoch, signal);
+      const currentSetup = this.current;
+      if (!currentSetup) return;
+      const mergedMounts = Array.from(new Set([...currentSetup.mounts, ...nextMounts]));
+      const mergedStillFailed = stillFailed.filter((path) => !mergedMounts.includes(path));
+      const updated: StoredSetup = {
+        access: setup.access,
+        mounts: mergedMounts,
+        ...(mergedStillFailed.length > 0
+          ? { failedOptionalMounts: mergedStillFailed, failedOptionalMountsAt: this.now() }
+          : {}),
+      };
+      await this.ctx.storage.put(SETUP_KEY, updated);
+      this.assertEpoch(epoch, signal);
+      this.current = updated;
+    });
+    this.activeRefreshes.add(run);
+    try {
+      await run;
+    } finally {
+      this.activeRefreshes.delete(run);
     }
-    const updated: StoredSetup = {
-      access: setup.access,
-      mounts: nextMounts,
-      ...(stillFailed.length > 0
-        ? { failedOptionalMounts: stillFailed, failedOptionalMountsAt: this.now() }
-        : {}),
-    };
-    await this.ctx.storage.put(SETUP_KEY, updated);
-    this.current = updated;
   }
 
-  private canReuseStoredSetup(stored: StoredSetup, access: AnalysisAccess): boolean {
+  /**
+   * Security and required-mount invariants for reusing a running container.
+   * Never deferred by active operations.
+   */
+  private matchesRequiredSetup(stored: StoredSetup, access: AnalysisAccess): boolean {
     if (!sameAccess(stored.access, access)) return false;
 
     const plan = this.mountPlan(access);
@@ -864,11 +1077,19 @@ export class AnalysisContainer extends DurableObject<Env> implements SandboxPlac
       }
     }
 
+    return true;
+  }
+
+  private canReuseStoredSetup(stored: StoredSetup, access: AnalysisAccess): boolean {
+    if (!this.matchesRequiredSetup(stored, access)) return false;
+
     // Live S3 mounts register per-host intercepts before the catch-all egress
     // intercept, so retrying a failed optional mount after cooldown requires a
     // fresh container start. Sync mounts retry in-place during refreshMounts().
+    // Defer cooldown-only replacement while healthy analysis operations are in
+    // flight; security/access/required-mount mismatches above are never deferred.
     if (this.optionalMountRetryDue(stored) && this.mounts().kind === "live") {
-      return false;
+      return this.hasActiveOperations();
     }
 
     return true;
@@ -1024,6 +1245,63 @@ async function readTail(stream: ReadableStream<Uint8Array> | null | undefined, c
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+function combineSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const abortFrom = (source: AbortSignal) => {
+    if (!controller.signal.aborted) {
+      controller.abort(abortReason(source));
+    }
+  };
+  if (a.aborted) {
+    abortFrom(a);
+    return { signal: controller.signal, dispose: () => {} };
+  }
+  if (b.aborted) {
+    abortFrom(b);
+    return { signal: controller.signal, dispose: () => {} };
+  }
+  const onA = () => abortFrom(a);
+  const onB = () => abortFrom(b);
+  a.addEventListener("abort", onA, { once: true });
+  b.addEventListener("abort", onB, { once: true });
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      a.removeEventListener("abort", onA);
+      b.removeEventListener("abort", onB);
+    },
+  };
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
 // ---------------------------------------------------------------------------

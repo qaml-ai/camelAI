@@ -23,12 +23,14 @@ vi.mock("../src/direct-dispatch-deploy", async (importOriginal) => ({
   })),
 }));
 
-import { CodeModeToolsBinding, type CodeModeToolsProps } from "../src/code-mode-tools";
+import { __testing, type CodeModeToolsProps } from "../src/code-mode-tools";
 import { deployWorkerModulesDirect } from "../src/direct-dispatch-deploy";
 import { ProjectFilesystemClient } from "../src/workspace-filesystem-do";
 
+const { CodeModeToolsExecutor } = __testing;
+
 function binding(props: Partial<CodeModeToolsProps> = {}, overrides: Record<string, unknown> = {}) {
-  const instance = Object.create(CodeModeToolsBinding.prototype) as CodeModeToolsBinding;
+  const instance = Object.create(CodeModeToolsExecutor.prototype) as InstanceType<typeof CodeModeToolsExecutor>;
   for (const [key, value] of Object.entries({
     ctx: { props: { orgId: "org1", workspaceId: "ws1", ...props } }, env: {}, ...overrides,
   })) {

@@ -1133,9 +1133,13 @@ export async function archiveWorkspace(
   env: AuthEnv,
   workspaceId: string,
   actorId: string,
+  options?: { expectedOrgId?: string },
 ): Promise<void> {
   const info = await getWorkspaceRecord(env, workspaceId);
   if (!info) return;
+  if (options?.expectedOrgId && info.org_id !== options.expectedOrgId) {
+    throw new Error("Workspace does not belong to this organization");
+  }
 
   const orgStub = env.ORG.get(env.ORG.idFromName(info.org_id));
   await (
@@ -1237,16 +1241,25 @@ export async function getWorkspaceAccessContext(
   );
 }
 
+export interface SetWorkspaceAccessOptions {
+  expectedOrgId?: string;
+  requireAdminActor?: boolean;
+}
+
 export async function setWorkspaceAccess(
   env: AuthEnv,
   workspaceId: string,
   userId: string,
   accessLevel: WorkspaceAccessLevel,
   actorId: string,
+  options?: SetWorkspaceAccessOptions,
 ): Promise<void> {
   const info = await getWorkspace(env, workspaceId);
   if (!info) {
     throw new Error("Workspace not found");
+  }
+  if (options?.expectedOrgId && info.org_id !== options.expectedOrgId) {
+    throw new Error("Workspace does not belong to this organization");
   }
   const orgStub = env.ORG.get(env.ORG.idFromName(info.org_id));
   await retryTransientDurableObjectRead("OrgDO.setWorkspaceAccess", () =>
@@ -1257,9 +1270,10 @@ export async function setWorkspaceAccess(
           userId: string,
           accessLevel: WorkspaceAccessLevel,
           actorId: string,
+          options?: SetWorkspaceAccessOptions,
         ): Promise<void>;
       }
-    ).setWorkspaceAccess(workspaceId, userId, accessLevel, actorId),
+    ).setWorkspaceAccess(workspaceId, userId, accessLevel, actorId, options),
   );
 }
 
@@ -1470,9 +1484,14 @@ export async function deleteWorkspaceIntegrationRecord(
   workspaceId: string,
   integrationId: string,
   actorId: string,
+  options?: { expectedOrgId?: string },
 ): Promise<void> {
-  const stub = await getWorkspaceOrgStub(env, workspaceId);
-  if (!stub) throw new Error("Workspace not found");
+  const info = await getWorkspaceRecord(env, workspaceId);
+  if (!info) throw new Error("Workspace not found");
+  if (options?.expectedOrgId && info.org_id !== options.expectedOrgId) {
+    throw new Error("Workspace does not belong to this organization");
+  }
+  const stub = env.ORG.get(env.ORG.idFromName(info.org_id));
   await (
     stub as unknown as {
       deleteWorkspaceIntegration(
@@ -1673,6 +1692,7 @@ export async function acceptInvitation(
   if (!validatedInvitation) return false;
 
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
+  const existingMember = await orgStub.getMember(userId);
   const acceptedInvitation = await orgStub.acceptInvitation(
     invitationId,
     userId,
@@ -1682,28 +1702,39 @@ export async function acceptInvitation(
   const workspaces = await listOrgWorkspaces(env, orgId);
   const lastWorkspaceId = workspaces[0]?.id ?? null;
 
-  // Apply workspace access from invitation, or default to 'full' for all
-  const presetAccess = acceptedInvitation.workspace_access;
-  await Promise.all(
-    workspaces.map(async (ws) => {
-      const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(ws.id));
-      const access = presetAccess?.[ws.id] ?? "full";
-      await (
-        orgStub as unknown as {
-          setWorkspaceAccess(
-            workspaceId: string,
-            userId: string,
-            accessLevel: WorkspaceAccessLevel,
-            actorId: string,
-          ): Promise<void>;
-        }
-      ).setWorkspaceAccess(ws.id, userId, access, userId);
-      await wsStub.setMemberAccess(userId, access, userId);
-    }),
-  );
+  // Apply workspace access from invitation for new members; do not overwrite
+  // an existing member's (or owner's) workspace permissions on re-acceptance.
+  if (!existingMember) {
+    const presetAccess = acceptedInvitation.workspace_access;
+    await Promise.all(
+      workspaces.map(async (ws) => {
+        const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(ws.id));
+        const access = presetAccess?.[ws.id] ?? "full";
+        await (
+          orgStub as unknown as {
+            setWorkspaceAccess(
+              workspaceId: string,
+              userId: string,
+              accessLevel: WorkspaceAccessLevel,
+              actorId: string,
+            ): Promise<void>;
+          }
+        ).setWorkspaceAccess(ws.id, userId, access, userId);
+        await wsStub.setMemberAccess(userId, access, userId);
+      }),
+    );
+  }
 
   const userStub = env.USER.get(env.USER.idFromName(userId));
-  await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
+  if (existingMember) {
+    if (await userStub.hasOrg(orgId)) {
+      await userStub.updateOrgRole(orgId, acceptedInvitation.role);
+    } else {
+      await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
+    }
+  } else {
+    await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
+  }
   await userStub.setOrphaned(false);
 
   return true;
@@ -1747,6 +1778,14 @@ export async function updateInvitationWorkspaceAccess(
   access: "full" | "none",
 ): Promise<boolean> {
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
+  const workspace = await (
+    stub as unknown as {
+      getWorkspaceRecord(workspaceId: string): Promise<Workspace | null>;
+    }
+  ).getWorkspaceRecord(workspaceId);
+  if (!workspace || workspace.archived || workspace.org_id !== orgId) {
+    throw new Error("Workspace does not belong to this organization");
+  }
   const invitation = await stub.getInvitation(invitationId);
   if (!invitation) return false;
 

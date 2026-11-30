@@ -46,7 +46,7 @@ describe("settings avatar action intents", () => {
     requireAuthContextMock.mockResolvedValue({
       user: { id: "user_1", is_superuser: false },
       session: { auth_source: null, org_id: "org_1" },
-      currentWorkspace: { id: "workspace_1" },
+      currentWorkspace: { id: "workspace_1", access_level: "full" },
     });
     updateUserMock.mockResolvedValue({});
     updateWorkspaceMock.mockResolvedValue({});
@@ -184,5 +184,53 @@ describe("settings avatar action intents", () => {
       { avatar: { color: "#10B981", content: "🧠" } },
       "user_1",
     );
+  });
+
+  it("blocks workspace metadata and avatar updates for read-only or missing workspace access", async () => {
+    for (const currentWorkspace of [
+      { id: "workspace_1", access_level: "read" },
+      { id: "workspace_1", access_level: "none" },
+      null,
+    ]) {
+      requireAuthContextMock.mockResolvedValueOnce({
+        user: { id: "user_1", is_superuser: false },
+        session: { auth_source: null, org_id: "org_1" },
+        currentWorkspace,
+      });
+
+      const avatarRes = await workspaceRoute.action({
+        request: postForm({
+          intent: "updateAvatar",
+          avatarColor: "#10B981",
+          avatarContent: "🧠",
+        }),
+        context: {},
+        params: {},
+      } as never);
+
+      expect(avatarRes).toBeInstanceOf(Response);
+      expect((avatarRes as Response).status).toBe(403);
+
+      requireAuthContextMock.mockResolvedValueOnce({
+        user: { id: "user_1", is_superuser: false },
+        session: { auth_source: null, org_id: "org_1" },
+        currentWorkspace,
+      });
+
+      const metadataRes = await workspaceRoute.action({
+        request: postForm({
+          intent: "updateWorkspace",
+          name: "Renamed Workspace",
+          description: "Unauthorized edit",
+        }),
+        context: {},
+        params: {},
+      } as never);
+
+      expect(metadataRes).toBeInstanceOf(Response);
+      expect((metadataRes as Response).status).toBe(403);
+    }
+
+    expect(updateWorkspaceMock).not.toHaveBeenCalled();
   });
 });

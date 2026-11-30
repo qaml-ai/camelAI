@@ -40,6 +40,8 @@ const ERROR_DEFINITIONS = {
   WFP_AUTH_SIGNATURE_MISMATCH: ['The legacy export signing key does not match.', false, 'auth'],
   WFP_BINDING_NOT_FOUND: ['The legacy export namespace binding is unavailable.', false, 'routing'],
   WFP_IDENTITY_INVALID: ['The legacy export object identity is invalid.', false, 'routing'],
+  WFP_HEX_UNADDRESSABLE: ['Every current legacy namespace rejects the listed object ID.', false, 'routing'],
+  WFP_HEX_CLASS_MISMATCH: ['The listed object ID belongs to a different current legacy class.', false, 'routing'],
   WFP_DO_NOT_READY: ['The legacy object has not activated the export shim.', true, 'freeze'],
   WFP_DO_UNVERSIONED_RESPONSE: ['The legacy object returned an unversioned migration response.', true, 'freeze'],
   WFP_DO_INITIALIZATION_FAILED: ['The legacy object could not initialize.', true, 'freeze'],
@@ -85,6 +87,26 @@ export interface ImportErrorEnvelope {
   responseKind?: string;
   /** A sanitized copy of the source JSON, never its arbitrary text or fields. */
   sourceBody?: SafeShimFailureBody;
+  unaddressableEvidence?: UnaddressableEvidence;
+}
+
+export interface UnaddressableEvidence {
+  kind: 'namespace_id_rejected';
+  hexHash: string;
+  bindingsChecked: number;
+  bindingFingerprint: string;
+}
+
+/** Only fixed protocol fields survive; never evaluate remote getters. */
+export function safeUnaddressableEvidence(value: unknown): UnaddressableEvidence | undefined {
+  const hexHash = dataProperty(value, 'hexHash');
+  const bindingFingerprint = dataProperty(value, 'bindingFingerprint');
+  const bindingsChecked = dataProperty(value, 'bindingsChecked');
+  if (dataProperty(value, 'kind') !== 'namespace_id_rejected' ||
+      typeof hexHash !== 'string' || !/^[0-9a-f]{64}$/.test(hexHash) ||
+      typeof bindingFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(bindingFingerprint) ||
+      typeof bindingsChecked !== 'number' || !Number.isSafeInteger(bindingsChecked) || bindingsChecked < 1) return undefined;
+  return { kind: 'namespace_id_rejected', hexHash, bindingFingerprint, bindingsChecked };
 }
 
 interface SafeShimFailureBody {
@@ -96,6 +118,7 @@ interface SafeShimFailureBody {
   retryable: boolean;
   shimVersion?: number;
   sourceHttpStatus?: number;
+  unaddressableEvidence?: UnaddressableEvidence;
 }
 
 export function safeImportErrorName(value: unknown): string {
@@ -118,11 +141,14 @@ function safeShimBody(value: unknown): SafeShimFailureBody | undefined {
   const phase = dataProperty(value, 'phase');
   const shimVersion = safeVersion(dataProperty(value, 'shimVersion'));
   const sourceHttpStatus = statusCode(dataProperty(value, 'sourceHttpStatus'));
+  const unaddressableEvidence = code === 'WFP_HEX_UNADDRESSABLE'
+    ? safeUnaddressableEvidence(dataProperty(value, 'unaddressableEvidence')) : undefined;
   return { ok: false, errorCode: code, reason, retryable,
     errorName: safeImportErrorName(dataProperty(value, 'errorName')),
     phase: validPhase(phase) ? phase : defaultPhase,
     ...(shimVersion === undefined ? {} : { shimVersion }),
     ...(sourceHttpStatus === undefined ? {} : { sourceHttpStatus }),
+    ...(unaddressableEvidence ? { unaddressableEvidence } : {}),
   };
 }
 
@@ -274,6 +300,10 @@ export function normalizeImportError(
   if (RESPONSE_KINDS.some((kind) => kind === responseKind)) envelope.responseKind = responseKind as string;
   const sourceBody = safeShimBody(dataProperty(value, 'sourceBody'));
   if (sourceBody) envelope.sourceBody = sourceBody;
+  if (errorCode === 'WFP_HEX_UNADDRESSABLE') {
+    const proof = safeUnaddressableEvidence(dataProperty(value, 'unaddressableEvidence')) ?? sourceBody?.unaddressableEvidence;
+    if (proof) envelope.unaddressableEvidence = proof;
+  }
   return envelope;
 }
 
@@ -281,6 +311,7 @@ export function normalizeImportError(
 const WFP_RESPONSE_ERROR_CODES = [
   'WFP_AUTH_MISSING', 'WFP_AUTH_TIMESTAMP_INVALID', 'WFP_AUTH_TIMESTAMP_EXPIRED',
   'WFP_AUTH_SIGNATURE_MISMATCH', 'WFP_BINDING_NOT_FOUND', 'WFP_IDENTITY_INVALID',
+  'WFP_HEX_UNADDRESSABLE', 'WFP_HEX_CLASS_MISMATCH',
   'WFP_DO_NOT_READY', 'WFP_DO_UNVERSIONED_RESPONSE', 'WFP_FREEZE_IDENTITY_MISMATCH', 'WFP_DO_MEMORY_LIMIT', 'WFP_DO_RUNTIME_RESET',
   'WFP_DO_INITIALIZATION_FAILED', 'WFP_DO_HTTP_ERROR', 'WFP_SHIM_FETCH_FAILED',
   'WFP_FREEZE_STORAGE_FAILED', 'WFP_FREEZE_SCHEMA_FAILED', 'WFP_FREEZE_KV_FAILED',
@@ -301,7 +332,7 @@ export function wfpShimError(code: WfpResponseErrorCode, phase?: string, httpSta
 }
 
 export function isWfpShimVersion(value: string | null): boolean {
-  return value === '2' || value === '3';
+  return value === '2' || value === '3' || value === '4';
 }
 
 /** Never read a tenant error page to extract metadata. Older shims have no headers. */

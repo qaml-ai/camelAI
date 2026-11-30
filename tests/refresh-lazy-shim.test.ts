@@ -9,7 +9,7 @@ const secret = 'synthetic-shim-secret';
 const hex = 'a'.repeat(64);
 const bindings = [{ type: 'durable_object_namespace', name: 'STORE', class_name: 'Store', namespace_id: 'ns-id' }];
 const regeneration = { hmacSecret: secret, bindings, script: 'app' };
-const build = () => buildWfpExportShimSource({ classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: secret });
+const build = () => buildWfpExportShimSource({ classNames: ['Store'], bindingMap: { STORE: 'Store' }, addressabilityBindings: { STORE: 'ns-id' }, hmacSecret: secret });
 const formText = (entry: FormDataEntryValue | null): Promise<string> => {
   if (typeof entry === 'string') return Promise.resolve(entry);
   if (!entry) throw new Error('Missing form part');
@@ -73,7 +73,7 @@ describe('lazy shim identity resolution', () => {
   it.each(history.fixtures)('regenerates the complete historical shim from $revision', async ({ source }) => {
     const fixture = refreshFixture(source, [...bindings, { type: 'secret_text', name: 'KEEP_SECRET' }]);
     await expect(refreshLazyShim(fixture.input)).resolves.toBe('refreshed');
-    const expected = buildWfpExportShimSource({ ...history.options, hmacSecret: secret });
+    const expected = buildWfpExportShimSource({ ...history.options, addressabilityBindings: { STORE: 'ns-id' }, hmacSecret: secret });
     expect(await formText(fixture.upload().get('export-shim.js'))).toBe(expected);
     const metadata = JSON.parse(await formText(fixture.upload().get('metadata')));
     expect(metadata.bindings).toEqual(bindings);
@@ -119,6 +119,7 @@ describe('lazy shim identity resolution', () => {
     expect(generated).toContain('export class SelfStore');
     expect(generated).not.toContain('export class OtherAppStore');
     expect(generated).toContain('const BINDING_MAP = {"CURRENT":"Store","ADDED":"AddedStore","SELF":"SelfStore"};');
+    expect(generated).toContain('const ADDRESSABILITY_BINDINGS = {"CURRENT":"keep-ns","ADDED":"","SELF":"","EXTERNAL":""};');
     expect(generated).toContain('const SECRET_NAMES = ["CURRENT_SECRET","CURRENT_KEY"];');
     expect(generated).not.toContain('obsolete-inline-key');
     expect(generated).not.toContain('OBSOLETE_SECRET');
@@ -141,6 +142,7 @@ describe('lazy shim identity resolution', () => {
     expect(addLazyShimIdentityResolver(source, { ...regeneration, discoveryWebhookUrl: 'https://fallback.invalid/alarm' }))
       .toBe(buildWfpExportShimSource({
         classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: secret,
+        addressabilityBindings: { STORE: 'ns-id' },
         discoveryWebhookUrl: layout === 'pretty' ? '' : 'https://fallback.invalid/alarm',
       }));
     expect(Object.prototype.hasOwnProperty.call(globalThis, marker)).toBe(false);

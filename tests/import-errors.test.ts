@@ -77,6 +77,23 @@ describe('import failure envelopes', () => {
     expect(normalizeImportError({ error: 'private-body' }, { httpStatus })).toMatchObject({ errorCode, retryable });
   });
 
+  it('preserves only bounded namespace rejection evidence through error envelopes', async () => {
+    const evidence = { kind: 'namespace_id_rejected', hexHash: 'a'.repeat(64),
+      bindingsChecked: 2, bindingFingerprint: 'b'.repeat(64), privateData: 'private-body' };
+    const source = { ok: false, errorCode: 'WFP_HEX_UNADDRESSABLE', phase: 'routing',
+      shimVersion: 4, errorName: 'TypeError', unaddressableEvidence: evidence };
+    const error = await readWfpShimFailure(Response.json(source, { status: 400 }));
+    const normalized = normalizeImportError(error);
+    expect(normalized).toMatchObject({ errorCode: 'WFP_HEX_UNADDRESSABLE', retryable: false,
+      phase: 'routing', sourceHttpStatus: 400, shimVersion: 4,
+      unaddressableEvidence: { kind: 'namespace_id_rejected', hexHash: 'a'.repeat(64),
+        bindingsChecked: 2, bindingFingerprint: 'b'.repeat(64) } });
+    expect(JSON.stringify(normalized)).not.toContain('private-');
+    expect(normalizeImportError(normalized)).toEqual(normalized);
+    expect(normalizeImportError({ ...source, unaddressableEvidence: { ...evidence, bindingsChecked: 0 } })
+      .unaddressableEvidence).toBeUndefined();
+  });
+
   it('reads foreign-realm Error and inherited data names', () => {
     const foreignError = runInNewContext('new TypeError("fetch failed: private-host")');
     expect(foreignError).not.toBeInstanceOf(Error);

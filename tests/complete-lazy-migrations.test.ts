@@ -2,9 +2,11 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
   canFlip,
   isImportDone,
+  isUnaddressable,
   mapLimit,
   resolveInstance,
   scanBundleSource,
@@ -19,6 +21,7 @@ import {
   type PendingInstance,
   type CompletionStatus,
   type InstanceResolution,
+  type ImportOutcome,
 } from '../scripts/complete-lazy-migrations';
 import { refreshLazyShim } from '../scripts/lib/refresh-lazy-shim';
 import { verifyMigrationSignature, MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from '../workers/dispatcher/src/dynamic/migration-protocol';
@@ -31,6 +34,27 @@ beforeEach(() => vi.clearAllMocks());
 
 const HEX = 'a'.repeat(64);
 const noName = scanBundleSource('env.DO.get(env.DO.newUniqueId())');
+
+function unaddressableOutcome(hexId = HEX): ImportOutcome {
+  return {
+    ok: false, status: 'unaddressable', errorCode: 'WFP_HEX_UNADDRESSABLE',
+    retryable: false, phase: 'routing', sourceHttpStatus: 400, shimVersion: 4,
+    unaddressableEvidence: {
+      kind: 'namespace_id_rejected',
+      hexHash: createHash('sha256').update(hexId.toLowerCase()).digest('hex'),
+      bindingsChecked: 2,
+      bindingFingerprint: 'c'.repeat(64),
+    },
+  };
+}
+
+function unaddressableResponse(hexId = HEX): Response {
+  return Response.json({
+    ok: false, errorCode: 'WFP_HEX_UNADDRESSABLE', retryable: false, phase: 'routing',
+    shimVersion: 4, unaddressableEvidence: unaddressableOutcome(hexId).unaddressableEvidence,
+    errorName: 'TypeError', error: 'private-upstream-message',
+  }, { status: 400 });
+}
 
 describe('scanBundleSource', () => {
   it('detects static and dynamic idFromName', () => {
@@ -88,6 +112,34 @@ describe('canFlip', () => {
     expect(isImportDone({ ok: true, status: 'already_migrated' })).toBe(true);
     expect(isImportDone({ ok: true, status: 'empty' })).toBe(true);
   });
+  it('excludes only proven unaddressable listed hexes without calling them migrated', () => {
+    const outcome = unaddressableOutcome();
+    expect(isImportDone(outcome)).toBe(false);
+    expect(isUnaddressable(outcome, HEX)).toBe(true);
+    expect(canFlip({ runtimeMode: 'dynamic_migrating', instances: [
+      { resolution: hex, hexId: HEX, outcome },
+      { resolution: hex, hexId: 'b'.repeat(64), outcome: ok },
+    ] }).flip).toBe(true);
+    expect(canFlip({ runtimeMode: 'dynamic_migrating', instances: [{ resolution: hex, outcome }] }).flip).toBe(false);
+  });
+  it.each([
+    ['old identity error', { errorCode: 'WFP_IDENTITY_INVALID' }],
+    ['shim not ready', { errorCode: 'IMPORT_SHIM_NOT_READY' }],
+    ['class mismatch', { errorCode: 'WFP_HEX_CLASS_MISMATCH' }],
+    ['old shim', { shimVersion: 3 }],
+    ['wrong phase', { phase: 'freeze' }],
+    ['no source status', { sourceHttpStatus: undefined }],
+    ['server failure', { sourceHttpStatus: 503 }],
+    ['retryable rejection', { retryable: true }],
+    ['no evidence', { unaddressableEvidence: undefined }],
+    ['wrong hex proof', { unaddressableEvidence: unaddressableOutcome('b'.repeat(64)).unaddressableEvidence }],
+    ['no bindings checked', { unaddressableEvidence: { ...unaddressableOutcome().unaddressableEvidence!, bindingsChecked: 0 } }],
+    ['no binding fingerprint', { unaddressableEvidence: { ...unaddressableOutcome().unaddressableEvidence!, bindingFingerprint: '' } }],
+  ])('keeps %s blocking completion', (_label, override) => {
+    const outcome = { ...unaddressableOutcome(), ...override } as ImportOutcome;
+    expect(isUnaddressable(outcome, HEX)).toBe(false);
+    expect(canFlip({ runtimeMode: 'dynamic_migrating', instances: [{ resolution: hex, hexId: HEX, outcome }] }).flip).toBe(false);
+  });
 });
 
 describe('mapLimit', () => {
@@ -134,6 +186,59 @@ function pending(hexId: string, resolution: InstanceResolution): PendingInstance
 }
 function appPlan(instances: PendingInstance[]): AppPlan {
   return { script, orgId: shard.orgId, classes: ['Counter'], instances, scan: scanBundleSource('ns.idFromName(id)'), summary: summarizeInstances(instances) };
+}
+
+function unaddressableExecution(options: {
+  probeResponse?: (call: number, hexId: string) => Response;
+  reviewStatus?: number;
+} = {}) {
+  const rejectedHex = 'b'.repeat(64);
+  const plan = appPlan([
+    pending(HEX, { kind: 'aliased', objectId: 'name:static' }),
+    pending(rejectedHex, { kind: 'hex_pending', objectId: rejectedHex, reason: 'unknown name' }),
+  ]);
+  const events: string[] = [];
+  const reviews: Array<{ key: string; body: Record<string, unknown> }> = [];
+  let probes = 0;
+  const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.pathname.endsWith('/status')) {
+      return Response.json(completedStatus(url.searchParams.get('objectId') === rejectedHex ? rejectedHex : HEX));
+    }
+    if (url.pathname.endsWith('/import')) {
+      const body = JSON.parse(init!.body as string);
+      if (body.objectId === rejectedHex) return Response.json({
+        ok: false, errorCode: 'WFP_IDENTITY_INVALID', phase: 'routing', retryable: false,
+      }, { status: 500 });
+      return Response.json({ ok: true, status: 'migrated', hexId: HEX });
+    }
+    if (url.pathname.endsWith('/shim-read')) {
+      events.push('probe');
+      expect(url.searchParams.get('op')).toBe('resolve-id');
+      expect(url.searchParams.get('objectId')).toBe(rejectedHex);
+      return options.probeResponse?.(++probes, rejectedHex) ?? unaddressableResponse(rejectedHex);
+    }
+    if (url.pathname.includes('/storage/kv/')) {
+      if (init?.method === 'PUT') {
+        const key = decodeURIComponent(url.pathname.split('/values/')[1]!);
+        if (key.startsWith('dynamic-do-unaddressable:')) {
+          events.push('review');
+          reviews.push({ key, body: JSON.parse(init.body as string) });
+          return new Response(null, { status: options.reviewStatus ?? 200 });
+        }
+        events.push('registry_flip');
+        return new Response(null, { status: 200 });
+      }
+      return Response.json({ runtime_mode: 'dynamic_migrating' });
+    }
+    if (url.pathname.includes('/r2/')) {
+      return init?.method === 'PUT'
+        ? new Response(null, { status: 200 })
+        : Response.json({ runtime_mode: 'dynamic_migrating' });
+    }
+    throw new Error(`Unexpected synthetic request ${url.pathname}`);
+  });
+  return { plan, rejectedHex, events, reviews, fetcher, ctx: context(fetcher as typeof fetch) };
 }
 
 describe('completion verification', () => {
@@ -394,6 +499,91 @@ describe('planning and execution', () => {
     expect(events.indexOf('marker')).toBeLessThan(events.indexOf('import'));
     expect(events.lastIndexOf('status')).toBeLessThan(events.indexOf('flip'));
     expect(refreshLazyShim).toHaveBeenCalledOnce();
+  });
+  it('revalidates unaddressable evidence and saves operator review before flipping a mixed app', async () => {
+    const { plan, ctx, rejectedHex, fetcher, events, reviews } = unaddressableExecution();
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result).toEqual({ flipped: true, reason: 'all_addressable_instances_migrated' });
+    expect(plan.instances[0]!.outcome).toMatchObject({ ok: true, status: 'migrated' });
+    expect(plan.instances[1]!.outcome).toMatchObject({
+      ok: false, status: 'unaddressable', errorCode: 'WFP_HEX_UNADDRESSABLE',
+      retryable: false, sourceHttpStatus: 400, shimVersion: 4,
+      unaddressableEvidence: unaddressableOutcome(rejectedHex).unaddressableEvidence,
+    });
+    expect(events.filter((event) => event === 'probe')).toHaveLength(2);
+    expect(events.lastIndexOf('probe')).toBeLessThan(events.indexOf('review'));
+    expect(events.indexOf('review')).toBeLessThan(events.indexOf('registry_flip'));
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({
+      key: expect.stringMatching(new RegExp(`^dynamic-do-unaddressable:${script}:Counter:ns-test:${rejectedHex}:`)),
+      body: {
+        status: 'unaddressable', reviewRequired: true, script, className: 'Counter',
+        namespaceId: 'ns-test', hexId: rejectedHex, recordedAt: expect.any(String),
+        evidence: expect.objectContaining({ errorCode: 'WFP_HEX_UNADDRESSABLE', status: 'unaddressable' }),
+      },
+    });
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+    expect(JSON.stringify(plan)).not.toContain('private-upstream-message');
+    expect(JSON.stringify(reviews)).not.toContain('private-upstream-message');
+    expect(JSON.stringify(vi.mocked(ctx.log).mock.calls)).not.toContain('private-upstream-message');
+    for (const [input, init] of fetcher.mock.calls) {
+      const url = new URL(String(input));
+      if (!url.pathname.endsWith('/shim-read')) continue;
+      const headers = new Headers(init?.headers);
+      expect(await verifyMigrationSignature(
+        'test-signing-secret', `resolve-id:${script}:Counter:${rejectedHex}`,
+        headers.get(MIGRATION_SIG_HEADER), headers.get(MIGRATION_TS_HEADER),
+      )).toBe(true);
+    }
+  });
+  it('retains prior review records when completion is retried', async () => {
+    const { plan, ctx, reviews } = unaddressableExecution();
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    const firstReview = JSON.stringify(reviews[0]);
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(reviews).toHaveLength(2);
+    expect(reviews[0]!.key).not.toBe(reviews[1]!.key);
+    expect(JSON.stringify(reviews[0])).toBe(firstReview);
+    expect(reviews.every(({ body }) => body.reviewRequired === true)).toBe(true);
+  });
+  it.each(['addressable', 'changed_binding'])(
+    'refuses the flip when final unaddressable revalidation becomes %s', async (change) => {
+      const { plan, ctx, events, reviews } = unaddressableExecution({
+        probeResponse: (call, hexId) => {
+          if (call === 1) return unaddressableResponse(hexId);
+          if (change === 'addressable') return Response.json({ ok: true, hexId });
+          const changed = unaddressableOutcome(hexId);
+          changed.unaddressableEvidence!.bindingFingerprint = 'd'.repeat(64);
+          return Response.json(changed, { status: 400 });
+        },
+      });
+      await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/unaddressable|evidence|binding/i);
+      expect(plan.result?.flipped).not.toBe(true);
+      expect(events).not.toContain('registry_flip');
+      expect(reviews).toHaveLength(0);
+    },
+  );
+  it('does not flip if the operator review record cannot be retained', async () => {
+    const { plan, ctx, events, reviews } = unaddressableExecution({ reviewStatus: 500 });
+    await expect(executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1)).rejects.toThrow(/KV PUT|review/i);
+    expect(events.filter((event) => event === 'probe')).toHaveLength(2);
+    expect(reviews).toHaveLength(1);
+    expect(events).not.toContain('registry_flip');
+    expect(plan.result?.flipped).not.toBe(true);
+  });
+  it.each([
+    ['legacy invalid identity', { ok: false, errorCode: 'WFP_IDENTITY_INVALID', phase: 'routing', retryable: false }, 400],
+    ['shim not ready', { ok: false, errorCode: 'IMPORT_SHIM_NOT_READY', phase: 'freeze', retryable: true }, 503],
+    ['reachable other class', { ok: false, errorCode: 'WFP_HEX_CLASS_MISMATCH', phase: 'routing', retryable: false }, 400],
+  ])('keeps %s blocking even after a failed import', async (_label, body, status) => {
+    const { plan, ctx, events, reviews } = unaddressableExecution({
+      probeResponse: () => Response.json(body, { status }),
+    });
+    await executeApp(ctx, plan, { runtime_mode: 'dynamic_migrating' }, 1);
+    expect(plan.result?.flipped).toBe(false);
+    expect(plan.instances[1]!.outcome?.status).not.toBe('unaddressable');
+    expect(events).not.toContain('registry_flip');
+    expect(reviews).toHaveLength(0);
   });
   it('does not refresh source, write a marker or flip against an old dispatcher', async () => {
     const plan = appPlan([]);

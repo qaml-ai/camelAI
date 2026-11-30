@@ -22,11 +22,13 @@ function assertIdentifier(name: string): void {
   }
 }
 
-export const WFP_EXPORT_SHIM_VERSION = 3;
+export const WFP_EXPORT_SHIM_VERSION = 4;
 
 export interface BuildExportShimOptions {
   classNames: string[];
   bindingMap: Record<string, string>; // bindingName -> className
+  /** All installed DO bindings, including external ones; values are namespace IDs. */
+  addressabilityBindings?: Record<string, string>;
   hmacSecret: string;
   discoveryWebhookUrl?: string;
   secretNames?: string[];
@@ -48,6 +50,10 @@ export function buildWfpExportShimSource(options: BuildExportShimOptions): strin
   for (const cls of uniqueClasses) {
     assertIdentifier(cls);
   }
+  const addressabilityBindings = {
+    ...Object.fromEntries(Object.keys(options.bindingMap).map((name) => [name, ''])),
+    ...options.addressabilityBindings,
+  };
 
   const classExports = uniqueClasses
     .map(
@@ -63,6 +69,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const HMAC_SECRET = ${JSON.stringify(options.hmacSecret.trim())};
 const BINDING_MAP = ${JSON.stringify(options.bindingMap)};
+const ADDRESSABILITY_BINDINGS = ${JSON.stringify(addressabilityBindings)};
 const SECRET_NAMES = ${JSON.stringify(options.secretNames ?? [])};
 const DISCOVERY_WEBHOOK_URL = ${JSON.stringify(options.discoveryWebhookUrl ?? '')};
 const FROZEN_KEY = "__chiridion_migration_frozen";
@@ -76,6 +83,8 @@ const SHIM_FAILURES = {
   WFP_AUTH_SIGNATURE_MISMATCH: ["Migration authentication signature does not match the installed shim key.", false, 503],
   WFP_BINDING_NOT_FOUND: ["The export shim namespace binding is unavailable.", false, 500],
   WFP_IDENTITY_INVALID: ["The export shim object identity is invalid.", false, 400],
+  WFP_HEX_UNADDRESSABLE: ["No installed source namespace accepts this object identity.", false, 400],
+  WFP_HEX_CLASS_MISMATCH: ["Another installed source class accepts this object identity.", false, 400],
   WFP_DO_NOT_READY: ["The source object does not expose the migration fetch handler.", true, 503],
   WFP_DO_UNVERSIONED_RESPONSE: ["The source object returned an error without current shim metadata.", true, 503],
   WFP_DO_HTTP_ERROR: ["The source object returned an HTTP error without shim failure metadata.", true, 503],
@@ -120,11 +129,12 @@ function runtimeFailure(error, fallback) {
   return fallback;
 }
 
-function shimFailure(code, phase, status, error, sourceHttpStatus) {
+function shimFailure(code, phase, status, error, sourceHttpStatus, unaddressableEvidence) {
   const [reason, retryable, defaultStatus] = SHIM_FAILURES[code] || SHIM_FAILURES.WFP_SHIM_INTERNAL;
   const errorName = safeErrorName(error);
   const metadata = { errorCode: code, errorName, retryable, phase, shimVersion: SHIM_VERSION,
-    ...(Number.isInteger(sourceHttpStatus) && sourceHttpStatus >= 100 && sourceHttpStatus <= 599 ? { sourceHttpStatus } : {}) };
+    ...(Number.isInteger(sourceHttpStatus) && sourceHttpStatus >= 100 && sourceHttpStatus <= 599 ? { sourceHttpStatus } : {}),
+    ...(unaddressableEvidence ? { unaddressableEvidence } : {}) };
   try { console.error("wfp_shim_failure", { component: "wfp.export_shim", ...metadata }); } catch {}
   return Response.json({ ok: false, reason, ...metadata }, {
     status: status || defaultStatus,
@@ -176,6 +186,13 @@ function encodeTyped(value) {
 async function sha256Hex(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isNamespaceIdentityRejection(error) {
+  // Only the namespace API's native identity validation proves an ID cannot be
+  // addressed. Operational failures and arbitrary TypeErrors do not prove it.
+  return safeErrorName(error) === "TypeError"
+    && /^Durable Object ID is not valid for this namespace\\.?$/i.test(errorMessage(error));
 }
 
 async function signHmac(message) {
@@ -609,16 +626,60 @@ async function dispatchShimRequest(request, env) {
     if (authFailure) return shimFailure(authFailure, "auth", url.pathname === "/__migrate/resolve-id" ? 403 : undefined);
     const className = url.searchParams.get("className") || "";
     const objectId = url.searchParams.get("objectId") || "";
-    const bindingEntry = Object.entries(BINDING_MAP).find(([, cls]) => cls === className);
-    if (!bindingEntry || !objectId) return shimFailure("WFP_IDENTITY_INVALID", "routing");
-    const ns = env[bindingEntry[0]];
-    if (!ns) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+    const bindingEntries = Object.entries(BINDING_MAP);
+    const classBindings = bindingEntries.filter(([, cls]) => cls === className);
+    if (!classBindings.length || !objectId) return shimFailure("WFP_IDENTITY_INVALID", "routing");
+    let ns;
     let doId;
-    try {
-      if (objectId.startsWith("name:")) doId = ns.idFromName(objectId.slice(5));
-      else if (/^[0-9a-f]{64}$/i.test(objectId)) doId = ns.idFromString(objectId);
-      else doId = ns.idFromName(objectId);
-    } catch (error) { return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, error); }
+    if (/^[0-9a-f]{64}$/i.test(objectId)) {
+      const hexId = objectId.toLowerCase();
+      let missingBinding = false;
+      let validationError;
+      let operationalError;
+      let hasOperationalError = false;
+      let bindingsChecked = 0;
+      for (const [binding] of classBindings) {
+        const candidate = env[binding];
+        if (!candidate) { missingBinding = true; continue; }
+        try {
+          doId = candidate.idFromString(hexId);
+          ns = candidate;
+          break;
+        } catch (error) {
+          bindingsChecked += 1;
+          if (isNamespaceIdentityRejection(error)) validationError = error;
+          else { operationalError = error; hasOperationalError = true; }
+        }
+      }
+      if (!ns) {
+        if (missingBinding) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+        if (hasOperationalError) return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, operationalError);
+        // A stale class association must not hide data reachable through another
+        // installed namespace. These checks never construct a stub or wake a DO.
+        for (const binding of Object.keys(ADDRESSABILITY_BINDINGS)) {
+          if (classBindings.some(([name]) => name === binding)) continue;
+          const candidate = env[binding];
+          if (!candidate) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+          try {
+            candidate.idFromString(hexId);
+            return shimFailure("WFP_HEX_CLASS_MISMATCH", "routing");
+          } catch (error) {
+            if (!isNamespaceIdentityRejection(error)) return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, error);
+            bindingsChecked += 1;
+          }
+        }
+        return shimFailure("WFP_HEX_UNADDRESSABLE", "routing", undefined, validationError, undefined, {
+          kind: "namespace_id_rejected", hexHash: await sha256Hex(hexId), bindingsChecked,
+          bindingFingerprint: await sha256Hex(JSON.stringify(Object.entries(ADDRESSABILITY_BINDINGS)
+            .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))),
+        });
+      }
+    } else {
+      ns = env[classBindings[0][0]];
+      if (!ns) return shimFailure("WFP_BINDING_NOT_FOUND", "routing");
+      try { doId = ns.idFromName(objectId.startsWith("name:") ? objectId.slice(5) : objectId); }
+      catch (error) { return shimFailure("WFP_IDENTITY_INVALID", "routing", undefined, error); }
+    }
 ${SHIM_RESOLVE_ID_HANDLER}    let response;
     const isFreeze = url.pathname === "/__migrate/freeze";
     if (isFreeze) freezePhase("worker.dispatch.before");

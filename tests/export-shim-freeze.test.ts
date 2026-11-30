@@ -1,4 +1,4 @@
-import { createHmac, webcrypto } from 'node:crypto';
+import { createHash, createHmac, webcrypto } from 'node:crypto';
 import { TextEncoder } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { buildWfpExportShimSource, WFP_EXPORT_SHIM_VERSION } from '../workers/dispatcher/src/dynamic/export-shim';
@@ -20,7 +20,10 @@ function fixture(options: {
   fail?: 'put' | 'list' | 'alarm';
   stub?: SourceStub;
   rejectId?: boolean;
+  rejectError?: unknown;
   getError?: unknown;
+  bindingMap?: Record<string, string>;
+  addressabilityBindings?: Record<string, string>;
 } = {}) {
   const entries = new Map(options.entries ?? []);
   const storage = {
@@ -47,7 +50,7 @@ function fixture(options: {
   class TestDurableObject {
     constructor(public ctx: { storage: typeof storage; id: { toString(): string } }) {}
   }
-  const source = buildWfpExportShimSource({ classNames: ['Store'], bindingMap: { STORE: 'Store' }, hmacSecret: secret })
+  const source = buildWfpExportShimSource({ classNames: ['Store'], bindingMap: options.bindingMap ?? { STORE: 'Store' }, addressabilityBindings: options.addressabilityBindings, hmacSecret: secret })
     .replace('import { DurableObject } from "cloudflare:workers";', '')
     .replaceAll('export class ', 'class ').replace('export default {', 'const defaultExport = {');
   const factory = new Function('DurableObject', 'crypto', 'TextEncoder', `${source}\nreturn { worker: defaultExport, Store };`) as (
@@ -64,6 +67,7 @@ function fixture(options: {
   const ns = {
     idFromName: vi.fn(() => id),
     idFromString: vi.fn(() => {
+      if (Object.hasOwn(options, 'rejectError')) throw options.rejectError;
       if (options.rejectId) throw new Error(privateMarker);
       return id;
     }),
@@ -75,12 +79,12 @@ function fixture(options: {
   return { worker, shim, storage, entries, ns };
 }
 
-function request(options: { auth?: 'missing' | 'expired' | 'invalid' | 'timestamp'; objectId?: string; path?: string } = {}) {
+function request(options: { auth?: 'missing' | 'expired' | 'invalid' | 'timestamp'; objectId?: string; path?: string; className?: string } = {}) {
   const path = options.path ?? '/__migrate/freeze';
   const ts = Date.now() - (options.auth === 'expired' ? 120_000 : 0);
   const signature = options.auth === 'invalid' ? '0'.repeat(64)
     : createHmac('sha256', secret).update(`${ts}:${path}`).digest('hex');
-  return new Request(`https://shim.invalid${path}?${new URLSearchParams({ className: 'Store', objectId: options.objectId ?? hex })}`, {
+  return new Request(`https://shim.invalid${path}?${new URLSearchParams({ className: options.className ?? 'Store', objectId: options.objectId ?? hex })}`, {
     method: 'POST',
     ...(options.auth === 'missing' ? {} : { headers: {
       'x-chiridion-migration-ts': options.auth === 'timestamp' ? 'not-a-timestamp' : String(ts),
@@ -201,6 +205,125 @@ describe('generated WfP shim freeze failures', () => {
   it('classifies an invalid namespace hex without touching a DO', async () => {
     const { worker, ns } = fixture({ rejectId: true });
     await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_IDENTITY_INVALID', 'routing');
+    expect(ns.get).not.toHaveBeenCalled();
+  });
+
+  it('uses the matching class namespace that accepts a hex, even when the first rejects it', async () => {
+    const { worker, ns: first } = fixture({
+      bindingMap: { OLD_STORE: 'Store', STORE: 'Store' },
+      rejectError: new TypeError('Durable Object ID is not valid for this namespace.'),
+    });
+    const { ns: current } = fixture({ alarmMs: 123 });
+    const response = await worker.fetch(request(), { OLD_STORE: first, STORE: current });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, alarmMs: 123 });
+    expect(first.idFromString).toHaveBeenCalledWith(hex);
+    expect(current.idFromString).toHaveBeenCalledWith(hex);
+    expect(first.get).not.toHaveBeenCalled();
+    expect(current.get).toHaveBeenCalledOnce();
+  });
+
+  it('proves a hex unaddressable only after every local namespace rejects it without waking a DO', async () => {
+    const { worker, ns, storage } = fixture({
+      bindingMap: { OLD_STORE: 'Store', STORE: 'Store', OTHER: 'Other' },
+      rejectError: new TypeError('Durable Object ID is not valid for this namespace.'),
+    });
+    const response = await worker.fetch(request({ objectId: hex.toUpperCase() }), { OLD_STORE: ns, STORE: ns, OTHER: ns });
+    expect(response.status).toBe(400);
+    const body = await expectFailure(response, 'WFP_HEX_UNADDRESSABLE', 'routing', 'TypeError');
+    expect(body).toMatchObject({ retryable: false, unaddressableEvidence: {
+      kind: 'namespace_id_rejected', hexHash: createHash('sha256').update(hex).digest('hex'), bindingsChecked: 3,
+      bindingFingerprint: createHash('sha256').update(JSON.stringify([['OLD_STORE', ''], ['OTHER', ''], ['STORE', '']])).digest('hex'),
+    } });
+    expect(ns.idFromString).toHaveBeenCalledTimes(3);
+    expect(ns.get).not.toHaveBeenCalled();
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(storage.list).not.toHaveBeenCalled();
+  });
+
+  it('blocks exclusion when another installed class accepts the hex', async () => {
+    const { worker, ns: rejected } = fixture({
+      bindingMap: { STORE: 'Store', OTHER: 'Other' },
+      rejectError: new TypeError('Durable Object ID is not valid for this namespace.'),
+    });
+    const { ns: accepted } = fixture();
+    const body = await expectFailure(await worker.fetch(request(), { STORE: rejected, OTHER: accepted }), 'WFP_HEX_CLASS_MISMATCH', 'routing');
+    expect(body).not.toHaveProperty('unaddressableEvidence');
+    expect(rejected.get).not.toHaveBeenCalled();
+    expect(accepted.get).not.toHaveBeenCalled();
+  });
+
+  it('blocks exclusion when an external namespace accepts the hex', async () => {
+    const { worker, ns: rejected } = fixture({
+      addressabilityBindings: { STORE: 'local-namespace', EXTERNAL: 'external-namespace' },
+      rejectError: new TypeError('Durable Object ID is not valid for this namespace.'),
+    });
+    const { ns: accepted } = fixture();
+    const body = await expectFailure(await worker.fetch(request(), { STORE: rejected, EXTERNAL: accepted }), 'WFP_HEX_CLASS_MISMATCH', 'routing');
+    expect(body).not.toHaveProperty('unaddressableEvidence');
+    expect(rejected.get).not.toHaveBeenCalled();
+    expect(accepted.get).not.toHaveBeenCalled();
+  });
+
+  it('includes external namespaces and their identities in unaddressable evidence', async () => {
+    const { worker, ns } = fixture({
+      addressabilityBindings: { STORE: 'local-namespace', EXTERNAL: 'external-namespace' },
+      rejectError: new TypeError('Durable Object ID is not valid for this namespace.'),
+    });
+    const body = await expectFailure(await worker.fetch(request(), { STORE: ns, EXTERNAL: ns }), 'WFP_HEX_UNADDRESSABLE', 'routing');
+    expect(body.unaddressableEvidence).toMatchObject({
+      bindingsChecked: 2,
+      bindingFingerprint: createHash('sha256').update(JSON.stringify([['EXTERNAL', 'external-namespace'], ['STORE', 'local-namespace']])).digest('hex'),
+    });
+    expect(ns.idFromString).toHaveBeenCalledTimes(2);
+    expect(ns.get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { STORE: 'Store', MISSING: 'Store' },
+    { STORE: 'Store', MISSING: 'Other' },
+  ])('blocks exclusion if any candidate namespace is missing: %j', async (bindingMap) => {
+    const { worker, ns } = fixture({ bindingMap, rejectError: new TypeError('Durable Object ID is not valid for this namespace') });
+    const body = await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_BINDING_NOT_FOUND', 'routing');
+    expect(body).not.toHaveProperty('unaddressableEvidence');
+    expect(ns.get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    new TypeError(privateMarker),
+    new Error('Durable Object ID is not valid for this namespace'),
+    undefined,
+  ])('does not use non-validation namespace errors as exclusion evidence: %s', async (rejectError) => {
+    const { worker, ns } = fixture({ rejectError });
+    const body = await expectFailure(await worker.fetch(request(), { STORE: ns }), 'WFP_IDENTITY_INVALID', 'routing');
+    expect(body).not.toHaveProperty('unaddressableEvidence');
+    expect(ns.get).not.toHaveBeenCalled();
+  });
+
+  it.each([{ className: 'Missing' }, { objectId: '' }])('keeps invalid class or empty input separate from unaddressable: %j', async (identity) => {
+    const { worker, ns } = fixture();
+    const body = await expectFailure(await worker.fetch(request(identity), { STORE: ns }), 'WFP_IDENTITY_INVALID', 'routing');
+    expect(body).not.toHaveProperty('unaddressableEvidence');
+    expect(ns.idFromString).not.toHaveBeenCalled();
+    expect(ns.get).not.toHaveBeenCalled();
+  });
+
+  it('preserves name routing for non-hex input and the first matching class binding', async () => {
+    const { worker, ns } = fixture({ bindingMap: { STORE: 'Store', OTHER_STORE: 'Store' } });
+    const { ns: other } = fixture();
+    const response = await worker.fetch(request({ objectId: 'z'.repeat(64) }), { STORE: ns, OTHER_STORE: other });
+    expect(response.status).toBe(200);
+    expect(ns.idFromName).toHaveBeenCalledWith('z'.repeat(64));
+    expect(ns.idFromString).not.toHaveBeenCalled();
+    expect(other.idFromName).not.toHaveBeenCalled();
+    expect(other.get).not.toHaveBeenCalled();
+  });
+
+  it('does not inspect namespace identities before authenticating', async () => {
+    const { worker, ns } = fixture({ rejectError: new TypeError('Durable Object ID is not valid for this namespace') });
+    const body = await expectFailure(await worker.fetch(request({ auth: 'invalid' }), { STORE: ns }), 'WFP_AUTH_SIGNATURE_MISMATCH', 'auth');
+    expect(body).not.toHaveProperty('unaddressableEvidence');
+    expect(ns.idFromString).not.toHaveBeenCalled();
     expect(ns.get).not.toHaveBeenCalled();
   });
 

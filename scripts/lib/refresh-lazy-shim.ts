@@ -44,12 +44,19 @@ export function addLazyShimIdentityResolver(source: string, options: RegenerateS
   // The API metadata is authoritative. Do not recover bindings, secret names or
   // the signing key from constants in the older generated source.
   const bindingMap: Record<string, string> = Object.create(null);
+  const addressabilityBindings: Record<string, string> = Object.create(null);
   const secretNames: string[] = [];
   for (const binding of options.bindings) {
     if (binding.type === 'secret_text' || binding.type === 'secret_key') {
       if (typeof binding.name === 'string') secretNames.push(binding.name);
     }
     if (binding.type !== 'durable_object_namespace') continue;
+    if (typeof binding.name !== 'string') {
+      throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed export shim namespace metadata is incomplete');
+    }
+    // External bindings cannot be exported as local classes, but still prove
+    // that a stale class/namespace association may hold reachable source data.
+    addressabilityBindings[binding.name] = typeof binding.namespace_id === 'string' ? binding.namespace_id : '';
     if (binding.script_name && binding.script_name !== options.script) continue;
     if (typeof binding.name !== 'string' || typeof binding.class_name !== 'string') {
       throw new ShimRefreshError('SHIM_SETTINGS_INVALID', 'Installed export shim namespace metadata is incomplete');
@@ -64,6 +71,7 @@ export function addLazyShimIdentityResolver(source: string, options: RegenerateS
   return buildWfpExportShimSource({
     classNames,
     bindingMap,
+    addressabilityBindings,
     hmacSecret,
     secretNames: [...new Set(secretNames)],
     discoveryWebhookUrl: installedDiscoveryUrl(source) ?? options.discoveryWebhookUrl ?? '',

@@ -1799,7 +1799,10 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
       );
       return new Response(shimResp.body, {
         status: shimResp.ok ? 200 : 502,
-        headers: { 'Content-Type': shimResp.headers.get('Content-Type') || 'application/json' },
+        headers: {
+          'Content-Type': shimResp.headers.get('Content-Type') || 'application/json',
+          'X-Chiridion-Shim-Source-Status': String(shimResp.status),
+        },
       });
     }
 

@@ -2,7 +2,7 @@
  * Host WorkerEntrypoint RPC services injected into Dynamic Workers:
  * - TenantDoRouter: sharded DO fetch (preserving WebSockets) + structured-clone RPC
  * - AlarmMediator: stateless alarm bridge to TenantObjectSupervisorDO (workerd #6810)
- * - QuotaReporter: out-of-band trip reporter that triggers ctx.facets.abort() on loops
+ * - QuotaReporter: out-of-band reporter for candidate and enforced quota trips
  * - CodemodeLoaderProxy: nested sandboxed Dynamic Worker execution for legacy LOADER apps
  * - UserLogsTail: forwards Dynamic Worker console/exception tail events to WorkerLogsDO
  */
@@ -15,16 +15,17 @@ import {
   type AppRuntimeMode,
 } from '../../../main/src/dynamic-worker-registry';
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
-import { quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
+import { currentUtcDayBucket, observedQuotaLimitsForTier, quotaExceededMessage, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic, type RouterDiagnosticContext } from './router-diagnostics';
 import { assertValidClassIdentifier } from './wrapper-generator';
 
-export interface EntrypointsEnv {
+export interface EntrypointsEnv extends AppTierQuotaEnv {
   APP_KV: KVNamespace;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   USER_APP_LOADER?: WorkerLoader;
   WORKER_LOGS?: DurableObjectNamespace<WorkerLogsDO>;
+  APP_USAGE_AE?: AnalyticsEngineDataset;
 }
 
 export interface TenantDoRouterProps {
@@ -146,17 +147,39 @@ function cancelRequestBody(request: Request): void {
   } catch {}
 }
 
-const tenantDoRouterHopCounts = new WeakMap<TenantDoRouter, number>();
+const tenantDoRouterHopCounts = new WeakMap<TenantDoRouter, { count: number; observedDay?: number }>();
 
-function enforceTenantDoHopBudget(router: TenantDoRouter, props?: TenantDoRouterProps): void {
+async function tenantDoHopBudgetExceeded(router: TenantDoRouter, env: EntrypointsEnv, ctx: Pick<ExecutionContext, 'waitUntil'>, props?: TenantDoRouterProps): Promise<boolean> {
   const tier = resolveQuotaTier(props?.quotaTier);
-  const limits = quotaLimitsForTier(tier);
+  const app = props?.dispatchScriptName;
+  const limits = observedQuotaLimitsForTier(tier, env, app);
   const maxHops = limits?.maxDoHopsPerRequest ?? 0;
-  const hopCount = tenantDoRouterHopCounts.get(router) ?? 0;
-  if (maxHops > 0 && hopCount >= maxHops) {
-    throw new Error(`Durable Object fan-out budget exceeded (${maxHops} hops per request)`);
+  let state = tenantDoRouterHopCounts.get(router);
+  if (!state) {
+    state = { count: 0 };
+    tenantDoRouterHopCounts.set(router, state);
   }
-  tenantDoRouterHopCounts.set(router, hopCount + 1);
+  const hopCount = state.count;
+  if (maxHops > 0 && hopCount >= maxHops) {
+    const enforced = (quotaLimitsForTier(tier, env, app)?.maxDoHopsPerRequest ?? 0) > 0;
+    const day = currentUtcDayBucket();
+    if (enforced || state.observedDay !== day) {
+      if (!enforced) state.observedDay = day;
+      const reporting = reportTierQuotaTrip(env, {
+        dispatchScriptName: props?.dispatchScriptName ?? 'unknown',
+        orgId: props?.orgId ?? '',
+        quotaTier: tier,
+        reason: 'do_hops',
+        limit: maxHops,
+        observed: hopCount,
+      });
+      if (enforced) await reporting;
+      else ctx.waitUntil(reporting);
+    }
+    if (enforced) return true;
+  }
+  state.count += 1;
+  return false;
 }
 
 async function resolveCanonicalObjectId(
@@ -233,7 +256,10 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
   ): Promise<Response> {
     let uploadAbort: AbortController | undefined;
     try {
-      enforceTenantDoHopBudget(this, this.ctx.props);
+      if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx, this.ctx.props)) {
+        cancelRequestBody(request);
+        return quotaExceededResponse(resolveQuotaTier(this.ctx.props?.quotaTier), 'do_hops');
+      }
       const expectedApp = this.ctx.props?.dispatchScriptName?.trim();
       if (!expectedApp || appId !== expectedApp) {
         cancelRequestBody(request);
@@ -290,7 +316,9 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
   ): Promise<unknown> {
     const diagnostic = createRouterDiagnostic({ dispatchScriptName: appId, className, objectId }, 'router.rpcObject', diagnosticContext);
     diagnostic?.phase('enter', { methodHash: diagnosticId(method), runtimeMode: this.ctx.props?.runtimeMode });
-    enforceTenantDoHopBudget(this, this.ctx.props);
+    if (await tenantDoHopBudgetExceeded(this, this.env, this.ctx, this.ctx.props)) {
+      throw new Error(quotaExceededMessage(resolveQuotaTier(this.ctx.props?.quotaTier), 'do_hops'));
+    }
     const expectedApp = this.ctx.props?.dispatchScriptName?.trim();
     if (!expectedApp || appId !== expectedApp) {
       throw new Error('Cross-app Durable Object RPC access denied');

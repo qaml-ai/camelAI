@@ -11,6 +11,8 @@
 	"compatibility_date": "2026-07-13",
 	"compatibility_flags": ["nodejs_compat"],
 	"vars": {
+		"APP_TIER_QUOTA_MODE": "observe",
+		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://staging.camelai.dev",
 		// The testing-grounds namespace contains only eval apps and has no shared

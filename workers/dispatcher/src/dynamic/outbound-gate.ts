@@ -9,9 +9,9 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from './migration-protocol';
-import { emitAppUsageMetric, quotaLimitsForTier, resolveQuotaTier } from './quota-policy';
+import { currentUtcDayBucket, emitAppUsageMetric, observedQuotaLimitsForTier, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
-export interface OutboundGateEnv {
+export interface OutboundGateEnv extends AppTierQuotaEnv {
   APP_USAGE_AE?: AnalyticsEngineDataset;
 }
 
@@ -172,14 +172,13 @@ function discardBody(response: Response): void {
   } catch {}
 }
 
-const outboundGateRequestCounts = new WeakMap<OutboundGate, number>();
+const outboundGateRequestCounts = new WeakMap<OutboundGate, { count: number; observedDay?: number }>();
 
 function outboundBlockedResponse(
   env: OutboundGateEnv,
   props: OutboundGateProps | undefined,
   requestCount: number,
   quotaTier: AppQuotaTier,
-  maxSubrequests: number,
   detail: { reason: string; redirectedFrom?: string } | 'budget',
 ): Response {
   emitAppUsageMetric(env.APP_USAGE_AE, {
@@ -191,10 +190,7 @@ function outboundBlockedResponse(
     quotaTripped: true,
   });
   if (detail === 'budget') {
-    return new Response(
-      JSON.stringify({ error: 'Outbound subrequest budget exceeded', limit: maxSubrequests }),
-      { status: 429, headers: { 'Content-Type': 'application/json' } },
-    );
+    return quotaExceededResponse(quotaTier, 'subrequests');
   }
   return new Response(
     JSON.stringify({
@@ -214,23 +210,49 @@ function outboundBlockedResponse(
 export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGateProps> {
   async fetch(request: Request): Promise<Response> {
     const quotaTier = resolveQuotaTier(this.ctx.props?.quotaTier);
-    const limits = quotaLimitsForTier(quotaTier);
-    const maxSubrequests = this.ctx.props?.maxSubrequests ?? limits?.maxSubrequestsPerRequest ?? 0;
+    const app = this.ctx.props?.dispatchScriptName;
+    const candidates = observedQuotaLimitsForTier(quotaTier, this.env, app);
+    const maxSubrequests = candidates ? (this.ctx.props?.maxSubrequests ?? candidates.maxSubrequestsPerRequest) : 0;
+    let state = outboundGateRequestCounts.get(this);
+    if (!state) {
+      state = { count: 0 };
+      outboundGateRequestCounts.set(this, state);
+    }
+    const budgetState = state;
+    const budgetExceeded = async (count: number): Promise<boolean> => {
+      if (maxSubrequests <= 0 || count < maxSubrequests) return false;
+      const enforced = (quotaLimitsForTier(quotaTier, this.env, app)?.maxSubrequestsPerRequest ?? 0) > 0;
+      const day = currentUtcDayBucket();
+      if (enforced || budgetState.observedDay !== day) {
+        if (!enforced) budgetState.observedDay = day;
+        const reporting = reportTierQuotaTrip(this.env, {
+          dispatchScriptName: app ?? 'unknown',
+          orgId: this.ctx.props?.orgId ?? '',
+          quotaTier,
+          reason: 'subrequests',
+          limit: maxSubrequests,
+          observed: count,
+        });
+        if (enforced) await reporting;
+        else this.ctx.waitUntil(reporting);
+      }
+      return enforced;
+    };
 
-    let requestCount = outboundGateRequestCounts.get(this) ?? 0;
-    if (maxSubrequests > 0 && requestCount >= maxSubrequests) {
-      return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, 'budget');
+    let requestCount = budgetState.count;
+    if (await budgetExceeded(requestCount)) {
+      return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, 'budget');
     }
 
     const check = classifyOutboundUrl(request.url);
     if (!check.allowed) {
-      return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, {
+      return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, {
         reason: check.reason,
       });
     }
 
     requestCount += 1;
-    outboundGateRequestCounts.set(this, requestCount);
+    budgetState.count = requestCount;
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-do-bridge');
     headers.delete(MIGRATION_SIG_HEADER);
@@ -259,7 +281,7 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
       const nextCheck = classifyOutboundUrl(next.toString());
       if (!nextCheck.allowed) {
         discardBody(response);
-        return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, {
+        return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, {
           reason: nextCheck.reason,
           redirectedFrom: url.toString(),
         });
@@ -269,9 +291,9 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
         throw new TypeError(`Too many redirects following ${request.url}`);
       }
       // Each followed hop is a subrequest of its own.
-      if (maxSubrequests > 0 && requestCount >= maxSubrequests) {
+      if (await budgetExceeded(requestCount)) {
         discardBody(response);
-        return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, maxSubrequests, 'budget');
+        return outboundBlockedResponse(this.env, this.ctx.props, requestCount, quotaTier, 'budget');
       }
 
       const switchToGet =
@@ -294,7 +316,7 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
       }
       discardBody(response);
       requestCount += 1;
-      outboundGateRequestCounts.set(this, requestCount);
+      budgetState.count = requestCount;
       url = nextCheck.url;
     }
   }

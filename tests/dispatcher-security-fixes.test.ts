@@ -133,7 +133,7 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     expect(do1.__chiridionFlushMetrics()).toMatchObject({ rowsRead: 3, rowsWritten: 5, dbSizeBytes: 100 });
 
     expect(() => FakeSqlStorage.prototype.exec.call(sql1, 'INSERT INTO t VALUES (2)')).toThrow(
-      /event_rows_written/,
+      /plan's database limit for one request/,
     );
 
     // Second DO instance sharing the same SqlStorage.prototype meters independently
@@ -148,7 +148,7 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     sql2.setDatabaseSize(1000);
     Object.defineProperty(sql2, 'databaseSize', { value: 0, configurable: true });
     expect(() => FakeSqlStorage.prototype.exec.call(sql2, 'INSERT INTO t VALUES (3)')).toThrow(
-      /db_size_bytes/,
+      /plan's database storage limit/,
     );
     expect(do2.__chiridionFlushMetrics()).toMatchObject({ dbSizeBytes: 1000 });
     // Reclaim SQL remains allowed even when over cap
@@ -158,9 +158,9 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     // @ts-expect-error testing runtime prototype swap defense
     delete sql2.databaseSize;
     Object.setPrototypeOf(sql2, { databaseSize: 0 });
-    expect(() => sql2.exec('INSERT INTO t VALUES (4)')).toThrow(/db_size_bytes/);
+    expect(() => sql2.exec('INSERT INTO t VALUES (4)')).toThrow(/plan's database storage limit/);
     expect(() => FakeSqlStorage.prototype.exec.call(sql2, 'INSERT INTO t VALUES (4)')).toThrow(
-      /db_size_bytes/,
+      /plan's database storage limit/,
     );
     expect(do2.__chiridionFlushMetrics()).toMatchObject({ dbSizeBytes: 1000 });
     expect(() => sql2.exec('DELETE FROM t')).not.toThrow();
@@ -292,11 +292,11 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
 
     expect(firstFlush).toMatchObject({ rowsRead: 4, rowsWritten: 6, dbSizeBytes: 120 });
     expect(rowQuotaError).toBeInstanceOf(Error);
-    expect((rowQuotaError as Error).message).toMatch(/event_rows_written/);
+    expect((rowQuotaError as Error).message).toMatch(/plan's database limit for one request/);
     expect(dbSizeErrorFromInstance).toBeInstanceOf(Error);
-    expect((dbSizeErrorFromInstance as Error).message).toMatch(/db_size_bytes/);
+    expect((dbSizeErrorFromInstance as Error).message).toMatch(/plan's database storage limit/);
     expect(dbSizeErrorFromProto).toBeInstanceOf(Error);
-    expect((dbSizeErrorFromProto as Error).message).toMatch(/db_size_bytes/);
+    expect((dbSizeErrorFromProto as Error).message).toMatch(/plan's database storage limit/);
     expect(reclaimError).toBeUndefined();
     expect(oversizedFlush).toMatchObject({ dbSizeBytes: 900 });
     expect(secondDoFlush).toMatchObject({ rowsRead: 4, rowsWritten: 6, dbSizeBytes: 250 });
@@ -429,13 +429,13 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     expect(execProtoDesc?.configurable).toBe(false);
     expect(execProtoDesc?.writable).toBe(false);
     expect(oversizedInsertError).toBeInstanceOf(Error);
-    expect((oversizedInsertError as Error).message).toMatch(/db_size_bytes/);
+    expect((oversizedInsertError as Error).message).toMatch(/plan's database storage limit/);
     expect(oversizedMultiStmtError).toBeInstanceOf(Error);
-    expect((oversizedMultiStmtError as Error).message).toMatch(/db_size_bytes/);
+    expect((oversizedMultiStmtError as Error).message).toMatch(/plan's database storage limit/);
     expect(reclaimError).toBeUndefined();
     expect(metricsFlush).toMatchObject({ rowsRead: 2, rowsWritten: 4, dbSizeBytes: 900 });
     expect(rowQuotaError).toBeInstanceOf(Error);
-    expect((rowQuotaError as Error).message).toMatch(/event_rows_written/);
+    expect((rowQuotaError as Error).message).toMatch(/plan's database limit for one request/);
     expect(alarmCalledWith).toBe(123456);
   });
 
@@ -532,7 +532,7 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     mutableLimits.maxRowsWrittenPerDay = 0;
     mutableLimits.maxRowsReadPerDay = 0;
 
-    expect(() => sql.exec('INSERT INTO t VALUES (1)')).toThrow(/db_size_bytes/);
+    expect(() => sql.exec('INSERT INTO t VALUES (1)')).toThrow(/plan's database storage limit/);
 
     // Also test row quota enforcement after mutating mutableLimits
     const sql2 = new FakeSqlStorage(100);
@@ -550,7 +550,71 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     mutableLimits2.maxRowsWrittenPerEvent = 0;
     mutableLimits2.maxRowsWrittenPerDay = 0;
     sql2.exec('INSERT INTO t VALUES (1)'); // 5 rows written <= 8
-    expect(() => sql2.exec('INSERT INTO t VALUES (2)')).toThrow(/event_rows_written/); // 10 > 8
+    expect(() => sql2.exec('INSERT INTO t VALUES (2)')).toThrow(/plan's database limit for one request/); // 10 > 8
+  });
+
+  it('ignores Object.prototype quota injections while honoring inherited host snapshots immutably', () => {
+    const { ChiridionMeteredDurableObject } = compileWrapperHelpers();
+    class FakeSqlStorage {
+      get databaseSize() { return 900; }
+      exec(_query: string) {
+        return {
+          columnNames: [], rowsRead: 0, rowsWritten: 0,
+          next: () => ({ done: true, value: undefined }),
+          toArray: () => [], one: () => ({}),
+          raw: () => [][Symbol.iterator](),
+          [Symbol.iterator]: () => [][Symbol.iterator](),
+        };
+      }
+    }
+
+    for (const [key, value] of [
+      ['__CHIRIDION_ENFORCED_QUOTA_LIMITS', null],
+      ['__CHIRIDION_QUOTA_TIER', 'exempt'],
+    ] as const) {
+      const original = Object.getOwnPropertyDescriptor(Object.prototype, key);
+      let error: unknown;
+      try {
+        Object.defineProperty(Object.prototype, key, {
+          value, writable: true, configurable: true,
+        });
+        const sql = new FakeSqlStorage();
+        const limits = { maxDbSizeBytes: 500 };
+        new ChiridionMeteredDurableObject({ storage: { sql } }, { __CHIRIDION_QUOTA_LIMITS: limits });
+        limits.maxDbSizeBytes = 0;
+        try { sql.exec('INSERT INTO t VALUES (1)'); } catch (caught) { error = caught; }
+      } finally {
+        if (original) Object.defineProperty(Object.prototype, key, original);
+        else delete (Object.prototype as Record<string, unknown>)[key];
+      }
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ code: 'CHIRIDION_QUOTA_EXCEEDED', reason: 'db_size_bytes' });
+    }
+
+    // Workerd host bindings may be inherited getters rather than own values.
+    class ObserveHostBindings {
+      get __CHIRIDION_ENFORCED_QUOTA_LIMITS() { return null; }
+      get __CHIRIDION_QUOTA_TIER() { return 'free'; }
+    }
+    const observedSql = new FakeSqlStorage();
+    const observedEnv = Object.assign(new ObserveHostBindings(), { __CHIRIDION_QUOTA_LIMITS: { maxDbSizeBytes: 500 } });
+    const observed = new ChiridionMeteredDurableObject({ storage: { sql: observedSql } }, observedEnv);
+    expect(() => observedSql.exec('INSERT INTO t VALUES (1)')).not.toThrow();
+    expect(observed.__tenantEnv.__CHIRIDION_ENFORCED_QUOTA_LIMITS).toBeUndefined();
+    expect(observed.__tenantEnv.__CHIRIDION_QUOTA_TIER).toBeUndefined();
+
+    const mutableCandidate = { maxDbSizeBytes: 500 };
+    const mutableEnforced = { maxDbSizeBytes: 500 };
+    class EnforceHostBindings {
+      get __CHIRIDION_ENFORCED_QUOTA_LIMITS() { return mutableEnforced; }
+      get __CHIRIDION_QUOTA_TIER() { return 'free'; }
+    }
+    const enforcedSql = new FakeSqlStorage();
+    const enforcedEnv = Object.assign(new EnforceHostBindings(), { __CHIRIDION_QUOTA_LIMITS: mutableCandidate });
+    new ChiridionMeteredDurableObject({ storage: { sql: enforcedSql } }, enforcedEnv);
+    mutableCandidate.maxDbSizeBytes = 0;
+    mutableEnforced.maxDbSizeBytes = 0;
+    expect(() => enforcedSql.exec('INSERT INTO t VALUES (1)')).toThrow(/plan's database storage limit/);
   });
 });
 

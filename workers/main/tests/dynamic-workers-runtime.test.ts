@@ -228,7 +228,7 @@ describe("dynamic-worker-registry helpers", () => {
 
 describe("quota-policy", () => {
   it("keeps the per-shard tier caps as reference data that block nothing", () => {
-    expect(resolveQuotaTier(undefined)).toBe("free");
+    expect(resolveQuotaTier(undefined)).toBe("exempt");
     expect(resolveQuotaTier("pro")).toBe("pro");
     expect(resolveQuotaTier("exempt")).toBe("exempt");
     expect(QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay).toBe(100_000);
@@ -660,6 +660,14 @@ describe("enterprise tier & zero-data-loss migration protocol", () => {
     expect(sql).not.toContain("any(");
     expect(sql).toContain("INTERVAL '24' HOUR");
     expect(sql).toContain("blob1 = 'f9559d91-dabd-443f-a118-c92b5dc29fa2'");
+    // Historical trip records can repeat cumulative row counters. Keep them
+    // out of usage totals while counting only actual enforcement as a trip.
+    expect(sql).toContain("sum(if(blob3 != 'quota_trip', double1 * _sample_interval, 0)) AS rowsRead");
+    expect(sql).toContain("sum(if(blob3 != 'quota_trip', double2 * _sample_interval, 0)) AS rowsWritten");
+    expect(sql).toContain("sum(if(blob3 != 'quota_trip', double3 * _sample_interval, 0)) AS totalDurationMs");
+    expect(sql).toContain("max(if(blob3 != 'quota_trip', double4, 0)) AS maxDbSizeBytes");
+    expect(sql).toContain("sum(if(blob3 = 'quota_trip' AND blob6 = 'enforced', _sample_interval, 0)) AS quotaTrips");
+    expect(sql).not.toContain("sum(double6 * _sample_interval)");
 
     const fetcher = vi.fn(async () =>
       Response.json({

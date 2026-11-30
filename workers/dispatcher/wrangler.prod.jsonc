@@ -25,6 +25,9 @@
 		}
 	},
 	"vars": {
+		"APP_TIER_QUOTA_MODE": "observe",
+		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
+		"APP_QUOTA_PROTECTED_ORG_SLUGS": "gmie6a,seclock,qn5nuk,brandrankai-bc3,rubicon9-c7c,rubicon9-e75,r17qk2,sanjay-05a,6itpbw",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://camelai.dev",
 		"CF_GATEWAY_NAME": "chiridion"

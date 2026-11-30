@@ -1,16 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env as testEnv, runInDurableObject } from 'cloudflare:test';
 
-const enforcement = vi.hoisted(() => ({ on: false }));
-vi.mock('../../dispatcher/src/dynamic/quota-policy', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../dispatcher/src/dynamic/quota-policy')>();
-  return Object.defineProperty({ ...actual }, 'APP_QUOTA_ENFORCEMENT', { get: () => enforcement.on, enumerable: true });
-});
 import type { WorkerAccessInfo } from '../../dispatcher/src/access-control';
 import { clearBundleStoreCachesForTest, type ManagedAppEnvVar } from '../../dispatcher/src/dynamic/bundle-store';
 import { dispatchDynamicWorkerEdge } from '../../dispatcher/src/dynamic/edge-dispatch';
 import { TenantDoRouter, type TenantDoRouterProps } from '../../dispatcher/src/dynamic/entrypoints';
-import { currentUtcDayBucket, nextUtcDayStartMs, type PersistedShardQuotaState } from '../../dispatcher/src/dynamic/quota-policy';
+import { currentUtcDayBucket, nextUtcDayStartMs, quotaExceededMessage, QUOTA_LIMITS_BY_TIER, type PersistedShardQuotaState } from '../../dispatcher/src/dynamic/quota-policy';
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
 import { HEX_ROUTE_KEY } from '../../dispatcher/src/dynamic/hex-routing';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from '../../dispatcher/src/dynamic/importer-facet';
@@ -47,7 +42,9 @@ const bundle: DynamicWorkerBundleRecord = {
 
 function setup(
   kvMode?: AppRuntimeMode,
-  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota, storage }: {
+  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota, storage, quotaMode, quotaEnforceLimits }: {
+    quotaMode?: string;
+    quotaEnforceLimits?: string;
     storage?: DurableObjectStorage;
     appQuota?: unknown;
     record?: DynamicWorkerBundleRecord;
@@ -55,7 +52,8 @@ function setup(
     getAppEnvVarsForDeploy?: (name: string) => Promise<ManagedAppEnvVar[]>;
   } = {},
 ) {
-  const recordKey = dynamicBundleObjectKey(appId, record.bundleSha);
+  const fixtureAppId = record.dispatchScriptName;
+  const recordKey = dynamicBundleObjectKey(fixtureAppId, record.bundleSha);
   const bundleBodies = new Map([[recordKey, JSON.stringify(record)]]);
   const r2Get = vi.fn(async (key: string) => {
     const body = bundleBodies.get(key);
@@ -67,7 +65,7 @@ function setup(
     : null;
   const setAppAccessInfo = (next: WorkerAccessInfo) => { accessInfo = next; };
   const appKv = {
-    get: async (key: string) => key === `script:${appId}` && accessInfo ? JSON.stringify(accessInfo) : null,
+    get: async (key: string) => key === `script:${fixtureAppId}` && accessInfo ? JSON.stringify(accessInfo) : null,
     put: vi.fn(),
   };
   const facet = {
@@ -164,9 +162,9 @@ function setup(
         const { env } = await code;
         const router = (env as { __CHIRIDION_DO_ROUTER: TenantDoRouter }).__CHIRIDION_DO_ROUTER;
         if (new URL(request.url).pathname === '/rpc') {
-          return Response.json(await router.rpcObject(appId, className, objectId, 'read', []));
+          return Response.json(await router.rpcObject(fixtureAppId, className, objectId, 'read', []));
         }
-        return router.fetchObject(appId, className, objectId, request);
+        return router.fetchObject(fixtureAppId, className, objectId, request);
       } }),
     };
   };
@@ -177,6 +175,8 @@ function setup(
     ORG: getAppEnvVarsForDeploy && { idFromName: (name: string) => name, get: () => ({ getAppEnvVarsForDeploy }) },
     MAIN_APP_BROKER: broker,
     APP_QUOTA: appQuota,
+    APP_TIER_QUOTA_MODE: quotaMode,
+    APP_TIER_QUOTA_ENFORCE_LIMITS: quotaEnforceLimits ?? 'daily_rows_written,daily_rows_read,event_rows_written,event_rows_read,db_size_bytes,subrequests,do_hops,alarm_interval,daily_alarms',
     MIGRATION_HMAC_SECRET: 'test-migration-secret',
     DISPATCHER: { get: () => ({ fetch: sourceFetch }) },
   } as unknown as SupervisorEnv;
@@ -204,7 +204,7 @@ function setup(
     env,
     ctx: {} as ExecutionContext,
     exports: { TenantDoRouter: tenantDoRouter },
-    dispatchScriptName: appId,
+    dispatchScriptName: fixtureAppId,
     accessInfo: { runtime_mode: mode, is_public: true, org_id: bundle.orgId, bundle_r2_key: recordKey },
   });
   return {
@@ -538,8 +538,8 @@ describe('TenantObjectSupervisorDO warm facets', () => {
       .toEqual(['initial', 'initial', 'updated']);
   });
 
-  it('reinitializes a warm facet after repeated quota trips and after an explicit abort', async () => {
-    const { supervisor, abortFacet, startFacet, r2Get, loaderGet, setAppAccessInfo } = setup(undefined, { record: largeBundle() });
+  it('keeps a warm facet after repeated quota reports and only resets for an explicit operator abort', async () => {
+    const { supervisor, abortFacet, startFacet, r2Get, loaderGet, setAppAccessInfo } = setup(undefined, { record: largeBundle(), quotaMode: 'enforce' });
     setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
 
     expect((await supervisor.fetch(request())).status).toBe(200);
@@ -549,18 +549,18 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect(loaderGet).toHaveBeenCalledTimes(1);
 
     await supervisor.reportQuotaTrip('event_rows_written', 10_000, 10_002, 2);
-    expect(abortFacet).toHaveBeenCalledExactlyOnceWith('main', new Error('Aborted due to repeated quota breach: event_rows_written'));
+    expect(abortFacet).not.toHaveBeenCalled();
     expect((await supervisor.fetch(request())).status).toBe(200);
-    expect(startFacet).toHaveBeenCalledTimes(2);
-    expect(r2Get).toHaveBeenCalledTimes(2);
-    expect(loaderGet).toHaveBeenCalledTimes(2);
+    expect(startFacet).toHaveBeenCalledTimes(1);
+    expect(r2Get).toHaveBeenCalledTimes(1);
+    expect(loaderGet).toHaveBeenCalledTimes(1);
 
     await supervisor.abortFacet('operator restart');
     expect(abortFacet).toHaveBeenLastCalledWith('main', new Error('operator restart'));
     expect((await supervisor.fetch(request())).status).toBe(200);
-    expect(startFacet).toHaveBeenCalledTimes(3);
-    expect(r2Get).toHaveBeenCalledTimes(3);
-    expect(loaderGet).toHaveBeenCalledTimes(3);
+    expect(startFacet).toHaveBeenCalledTimes(2);
+    expect(r2Get).toHaveBeenCalledTimes(2);
+    expect(loaderGet).toHaveBeenCalledTimes(2);
   });
 
   it('runs the redeployed bundle from an alarm-only wakeup instead of the key pinned in its identity', async () => {
@@ -2166,14 +2166,15 @@ describe('hex-keyed lazy migration adoption', () => {
     const { f, bareName } = await seededLegacyConflict(false);
     expect((await f.fetch(bareName)).status).toBe(200);
     const candidate = f.supervisor(bareName);
-    const quotaReader = candidate as unknown as { loadQuotaState(): Promise<PersistedShardQuotaState> };
-    const originalLoad = quotaReader.loadQuotaState.bind(candidate);
+    const routeReader = candidate as unknown as { currentLegacyDestination(identity?: SupervisorIdentity): Promise<string | undefined> };
+    const originalRead = routeReader.currentLegacyDestination.bind(candidate);
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
-    const read = vi.spyOn(quotaReader, 'loadQuotaState').mockImplementationOnce(async () => {
+    // Exempt apps skip quota storage; pause the mandatory routing lookup instead.
+    const read = vi.spyOn(routeReader, 'currentLegacyDestination').mockImplementationOnce(async (identity) => {
       entered.resolve();
       await resume.promise;
-      return originalLoad();
+      return originalRead(identity);
     });
     const pendingAlarm = candidate.setFacetAlarm(333_333);
     // Observe rejection immediately so a deliberately blocked call cannot become
@@ -2563,7 +2564,7 @@ describe('hex-keyed lazy migration adoption', () => {
 });
 
 describe('TenantObjectSupervisorDO alarm budget', () => {
-  const dynamicAccess = { org_id: bundle.orgId, is_public: true, runtime_mode: 'dynamic', bundle_r2_key: bundleR2Key, bundle_sha: bundleSha } as const;
+  const dynamicAccess = { quota_tier: 'free', org_id: bundle.orgId, is_public: true, runtime_mode: 'dynamic', bundle_r2_key: bundleR2Key, bundle_sha: bundleSha } as const;
   const epoch = Date.UTC(2026, 10, 28, 12, 0, 0);
 
   function doRequest(): Request {
@@ -2581,18 +2582,16 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
   describe('runaway per-app cap', () => {
     const overVerdict = () => ({
       over: true, reason: 'app_daily_rows_written', limit: 25_000_000, observed: 25_000_001, day: currentUtcDayBucket(epoch),
+      runaway: { reason: 'app_daily_rows_written', limit: 25_000_000, observed: 25_000_001 },
     });
     const quotaNs = (verdict: () => unknown) => ({
       idFromName: (name: string) => name,
-      get: () => ({ report: async () => verdict() }),
+      get: () => ({ report: async () => verdict(), recordQuotaTrip: async () => {} }),
     });
 
-    afterEach(() => { enforcement.on = false; });
-
     it('re-arms the alarm at the next UTC day while an app is over the runaway cap, then runs the handler after the rollover', async () => {
-      enforcement.on = true;
       let verdict: unknown = overVerdict();
-      const { supervisor, createSupervisor, facet, setAlarm, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(() => verdict) });
+      const { supervisor, createSupervisor, facet, setAlarm, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(() => verdict), quotaMode: 'enforce' });
       setAppAccessInfo(dynamicAccess);
       const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
       await supervisor.fetch(doRequest()); // primes the stored identity
@@ -2612,27 +2611,298 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
       expect(setAlarm).toHaveBeenCalledTimes(1);
     });
 
-    it('answers fetch with the quota-exceeded 429 and throws on RPC while over the cap', async () => {
-      enforcement.on = true;
-      const { supervisor, setAppAccessInfo, facet } = setup(undefined, { appQuota: quotaNs(overVerdict) });
+    it.each(['enforce', 'observe'])('answers fetch with 429 and throws on RPC above the runaway cap in %s mode', async (quotaMode) => {
+      const { supervisor, setAppAccessInfo, facet } = setup(undefined, { appQuota: quotaNs(overVerdict), quotaMode, quotaEnforceLimits: '' });
       setAppAccessInfo(dynamicAccess);
       vi.spyOn(Date, 'now').mockReturnValue(epoch);
       const res = await supervisor.fetch(doRequest());
       expect(res.status).toBe(429);
+      expect(await res.text()).toBe(quotaExceededMessage('free', 'app_daily_rows_written'));
       expect(facet.fetch).not.toHaveBeenCalled();
       await expect(
         (supervisor as unknown as { rpcCall: (...a: unknown[]) => Promise<unknown> }).rpcCall(
           { supervisorKey: `${appId}:${className}:${objectId}`, dispatchScriptName: appId, className, objectId }, 'read', [],
         ),
-      ).rejects.toThrow('quota exceeded');
+      ).rejects.toThrow(quotaExceededMessage('free', 'app_daily_rows_written'));
     });
 
-    it('never blocks while the master switch is off', async () => {
-      const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(overVerdict) });
+    it('does not treat a tier-only observation as a runaway block', async () => {
+      const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota: quotaNs(() => ({ ...overVerdict(), runaway: undefined })) });
       setAppAccessInfo(dynamicAccess);
       vi.spyOn(Date, 'now').mockReturnValue(epoch);
       expect((await supervisor.fetch(doRequest())).status).toBe(200);
     });
+  });
+
+  it.each(['free', 'starter', 'pro'] as const)('blocks the %s daily shard limit for fetch and RPC, then immediately permits observe mode', async (tier) => {
+    const { supervisor, facet, values, env, setAppAccessInfo } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo({ ...dynamicAccess, quota_tier: tier });
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: QUOTA_LIMITS_BY_TIER[tier].maxRowsWrittenPerDay }));
+    const ae = vi.fn();
+    env.APP_USAGE_AE = { writeDataPoint: ae } as unknown as AnalyticsEngineDataset;
+    const response = await supervisor.fetch(doRequest());
+    expect(response.status).toBe(429);
+    expect(response.headers.get('content-type')).toContain('text/plain');
+    expect(await response.text()).toBe(quotaExceededMessage(tier, 'daily_rows_written'));
+    await expect(supervisor.rpcCall(identity, 'read', [])).rejects.toThrow(quotaExceededMessage(tier, 'daily_rows_written'));
+    expect(facet.fetch).not.toHaveBeenCalled();
+    expect(facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    expect(ae.mock.calls.filter(([point]) => point.blobs[2] === 'quota_trip').map(([point]) => point.blobs[5])).toEqual(['enforced', 'enforced']);
+
+    env.APP_TIER_QUOTA_MODE = 'observe';
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    await expect(supervisor.rpcCall(identity, 'read', [])).resolves.toBe('rpc');
+    env.APP_TIER_QUOTA_MODE = 'enforce';
+    expect((await supervisor.fetch(doRequest())).status).toBe(429);
+  });
+
+  it('applies the 100,000 Free daily writes to world-market-pulse--gdkwju and delivers the error to its caller', async () => {
+    const name = 'world-market-pulse--gdkwju';
+    const record = { ...bundle, appId: name, dispatchScriptName: name };
+    const { supervisor, facet, values, env, edgeFetch, setAppAccessInfo } = setup(undefined, { record, quotaMode: 'enforce' });
+    setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: dynamicBundleObjectKey(name, record.bundleSha), quota_tier: 'free' });
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: 100_000 }));
+    const ae = vi.fn();
+    env.APP_USAGE_AE = { writeDataPoint: ae } as unknown as AnalyticsEngineDataset;
+    const response = await supervisor.fetch(new Request('https://world-market-pulse--gdkwju.camelai.app/data', {
+      headers: {
+        'x-chiridion-app-id': name,
+        'x-chiridion-do-class': className,
+        'x-chiridion-do-id': objectId,
+        'x-chiridion-bundle-key': dynamicBundleObjectKey(name, record.bundleSha),
+        'x-chiridion-quota-tier': 'free',
+      },
+    }));
+    expect(response.status).toBe(429);
+    expect(await response.text()).toBe("This app reached its free plan's daily database limit. It resets at midnight UTC; upgrade the plan for higher limits.");
+    const rpcResponse = await edgeFetch('/rpc', 'dynamic');
+    expect(rpcResponse.status).toBe(429);
+    expect(await rpcResponse.text()).toBe(quotaExceededMessage('free', 'daily_rows_written'));
+    expect(facet.fetch).not.toHaveBeenCalled();
+    expect(facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    expect(ae).toHaveBeenCalledWith(expect.objectContaining({ indexes: [name], blobs: ['org-1', className, 'quota_trip', 'free', 'shard', 'enforced', expect.any(String)] }));
+  });
+
+  it.each(['enterprise', 'exempt'] as const)('keeps %s (SECLOCK) fetch, RPC and alarms unlimited', async (tier) => {
+    const { supervisor, facet, values, setAlarm, setAppAccessInfo } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo({ ...dynamicAccess, org_id: 'SECLOCK', quota_tier: tier });
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: Number.MAX_SAFE_INTEGER, rowsRead: Number.MAX_SAFE_INTEGER, alarmsFired: Number.MAX_SAFE_INTEGER }));
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    await expect(supervisor.rpcCall(identity, 'read', [])).resolves.toBe('rpc');
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+    await supervisor.setFacetAlarm(epoch + 1, undefined, tier);
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1, undefined);
+  });
+
+  it.each(['free', 'starter', 'pro'] as const)('defers %s alarms with an enforced metric once the daily budget is spent', async (tier) => {
+    const { supervisor, facet, values, setAlarm, setAppAccessInfo, env } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo({ ...dynamicAccess, quota_tier: tier });
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ alarmsFired: QUOTA_LIMITS_BY_TIER[tier].alarmDailyBudget }));
+    const ae = vi.fn();
+    env.APP_USAGE_AE = { writeDataPoint: ae } as unknown as AnalyticsEngineDataset;
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    expect(setAlarm.mock.calls.at(-1)?.[0]).toBeGreaterThanOrEqual(nextUtcDayStartMs(epoch));
+    expect(ae.mock.calls.some(([point]) => point.blobs[2] === 'quota_trip' && point.blobs[5] === 'enforced')).toBe(true);
+    env.APP_TIER_QUOTA_MODE = 'observe';
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+  });
+
+  it.each(['free', 'starter', 'pro'] as const)('clamps the %s alarm interval only when selected, without emitting quota trips', async (tier) => {
+    const { supervisor, setAlarm, setAppAccessInfo, env } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo({ ...dynamicAccess, quota_tier: tier });
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    await supervisor.fetch(doRequest());
+    const ae = vi.fn();
+    env.APP_USAGE_AE = { writeDataPoint: ae } as unknown as AnalyticsEngineDataset;
+    await supervisor.setFacetAlarm(epoch + 1, undefined, tier);
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + QUOTA_LIMITS_BY_TIER[tier].alarmMinIntervalMs, undefined);
+    expect(ae.mock.calls.some(([point]) => point.blobs[2] === 'quota_trip')).toBe(false);
+    env.APP_TIER_QUOTA_MODE = 'observe';
+    await supervisor.setFacetAlarm(epoch + 1, undefined, tier);
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1, undefined);
+  });
+
+  it('keeps operator migration status and alarm repair available while tenant work is blocked', async () => {
+    const { supervisor, facet, values, setAppAccessInfo } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: QUOTA_LIMITS_BY_TIER.free.maxRowsWrittenPerDay }));
+    expect((await supervisor.fetch(doRequest())).status).toBe(429);
+    await expect(supervisor.getMigrationStatus()).resolves.toMatchObject({ verificationVersion: 1, alarmHoldVersion: 1 });
+    await expect(supervisor.rearmAlarmOnce()).resolves.toEqual({ status: 'rearmed', at: epoch + 1_000 });
+    expect(facet.fetch).not.toHaveBeenCalled();
+  });
+
+  it('requires each limit to be selected before enforcing it', async () => {
+    const { supervisor, values, env, setAppAccessInfo } = setup(undefined, { quotaMode: 'enforce', quotaEnforceLimits: '' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: 100_000, rowsRead: 25_000_000 }));
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    env.APP_TIER_QUOTA_ENFORCE_LIMITS = 'daily_rows_read';
+    const response = await supervisor.fetch(doRequest());
+    expect(response.status).toBe(429);
+    expect(response.headers.get('X-CamelAI-Quota-Exceeded')).toBe('daily_rows_read');
+    env.APP_TIER_QUOTA_ENFORCE_LIMITS = 'subrequests';
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+  });
+
+  it('checks every aggregate trip when only a later limit is selected', async () => {
+    const report = vi.fn(async () => ({ over: true, day: currentUtcDayBucket(epoch), trips: [
+      { reason: 'app_daily_rows_written', limit: 100_000, observed: 100_001 },
+      { reason: 'app_daily_rows_read', limit: 25_000_000, observed: 25_000_001 },
+    ] }));
+    const recordQuotaTrip = vi.fn();
+    const appQuota = { idFromName: (name: string) => name, get: () => ({ report, recordQuotaTrip }) };
+    const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota, quotaMode: 'enforce', quotaEnforceLimits: 'daily_rows_read' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    const response = await supervisor.fetch(doRequest());
+    expect(response.status).toBe(429);
+    expect(response.headers.get('X-CamelAI-Quota-Exceeded')).toBe('app_daily_rows_read');
+    expect(recordQuotaTrip.mock.calls.map(([trip]) => trip.reason)).toEqual(['app_daily_rows_written', 'app_daily_rows_read']);
+  });
+
+  it.each([undefined, 'FREE', ' pro', 'future-plan'])('fails open for noncanonical quota metadata %s without restarting a warm facet on mode changes', async (tier) => {
+    const { supervisor, values, env, abortFacet, setAppAccessInfo } = setup(undefined, { quotaMode: 'observe' });
+    setAppAccessInfo({ ...dynamicAccess, quota_tier: tier } as WorkerAccessInfo);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: Number.MAX_SAFE_INTEGER, alarmsFired: Number.MAX_SAFE_INTEGER }));
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    env.APP_TIER_QUOTA_MODE = 'enforce';
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    expect(abortFacet).not.toHaveBeenCalled();
+    await expect(supervisor.rpcCall(identity, 'read', [])).resolves.toBe('rpc');
+  });
+
+  it('protects a stale Free SECLOCK app before tier resolution and mode cache keys', async () => {
+    const name = 'inventory--seclock';
+    const record = { ...bundle, appId: name, dispatchScriptName: name };
+    const { supervisor, values, env, abortFacet, edgeFetch, setAppAccessInfo } = setup(undefined, { record, quotaMode: 'observe' });
+    env.APP_QUOTA_PROTECTED_ORG_SLUGS = 'seclock';
+    setAppAccessInfo({ ...dynamicAccess, quota_tier: 'free', org_slug: 'seclock', bundle_r2_key: dynamicBundleObjectKey(name, bundleSha) });
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ rowsWritten: Number.MAX_SAFE_INTEGER, alarmsFired: Number.MAX_SAFE_INTEGER }));
+    expect((await edgeFetch('/', 'dynamic')).status).toBe(200);
+    env.APP_TIER_QUOTA_MODE = 'enforce';
+    expect((await edgeFetch('/', 'dynamic')).status).toBe(200);
+    await supervisor.reportQuotaTrip('event_rows_written', 10_000, 10_001, 100);
+    expect(abortFacet).not.toHaveBeenCalled();
+  });
+
+  it.each(['observe', 'enforce'])('never aborts a warm customer facet after repeated trips in %s mode', async (mode) => {
+    const { supervisor, abortFacet, setAppAccessInfo } = setup(undefined, { quotaMode: mode });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+    for (let i = 1; i <= 5; i++) await supervisor.reportQuotaTrip('event_rows_written', 10_000, 10_001, i);
+    expect(abortFacet).not.toHaveBeenCalled();
+    expect((await supervisor.fetch(doRequest())).status).toBe(200);
+  });
+
+  it.each(['shard', 'app'] as const)('does not await %s observations and reports once per reason per day', async (scope) => {
+    const pending = Promise.withResolvers<void>();
+    const recordQuotaTrip = vi.fn((_input: { scope?: string }) => pending.promise);
+    const report = vi.fn(async () => ({
+      over: scope === 'app', day: currentUtcDayBucket(),
+      trips: scope === 'app' ? [{ reason: 'app_daily_rows_written', limit: 100_000, observed: 100_001 }] : [],
+    }));
+    const appQuota = { idFromName: (name: string) => name, get: () => ({ report, recordQuotaTrip }) };
+    const { supervisor, values, facet, setAppAccessInfo, settled } = setup(undefined, { appQuota, quotaMode: 'observe' });
+    setAppAccessInfo(dynamicAccess);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    if (scope === 'shard') values.set(META_QUOTA_KEY, quotaState({ rowsWritten: 100_000 }));
+    let response: Response | undefined;
+    const fetch = supervisor.fetch(doRequest()).then(value => { response = value; });
+    try {
+      await vi.waitFor(() => expect(response?.status).toBe(200));
+      await fetch;
+      await supervisor.fetch(doRequest());
+      await expect(supervisor.rpcCall(identity, 'read', [])).resolves.toBe('rpc');
+      expect(recordQuotaTrip).toHaveBeenCalledTimes(1);
+      expect(recordQuotaTrip.mock.calls[0][0].scope ?? 'shard').toBe(scope);
+      expect(facet.fetch).toHaveBeenCalledTimes(2);
+
+      clock.mockReturnValue(epoch + 86_400_000);
+      if (scope === 'shard') {
+        // Model the new day's usage after the supervisor rolls over its cache.
+        await supervisor.fetch(doRequest());
+        const state = await (supervisor as unknown as { loadQuotaState(): Promise<PersistedShardQuotaState> }).loadQuotaState();
+        state.rowsWritten = 100_000;
+      }
+      await supervisor.fetch(doRequest());
+      expect(recordQuotaTrip).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve();
+      await fetch;
+      await settled();
+    }
+  });
+
+  it('keeps wrapper observation reporting off the RPC path and deduplicates before metadata reads', async () => {
+    const { supervisor, env, setAppAccessInfo, settled } = setup(undefined, { quotaMode: 'observe' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    await supervisor.fetch(doRequest());
+    const pending = Promise.withResolvers<string>();
+    const read = vi.fn(() => pending.promise);
+    env.APP_KV = { get: read } as unknown as KVNamespace;
+    try {
+      await supervisor.reportQuotaTrip('db_size_bytes', 100, 101, 1);
+      await supervisor.reportQuotaTrip('db_size_bytes', 100, 101, 2);
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      pending.resolve(JSON.stringify(dynamicAccess));
+      await settled();
+    }
+  });
+
+  it('does not read alarm quota KV in observe mode, even when the tier is limited', async () => {
+    const { supervisor, env, setAlarm, values, setAppAccessInfo, settled } = setup(undefined, { quotaMode: 'observe' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    values.set(META_QUOTA_KEY, quotaState({ alarmsFired: QUOTA_LIMITS_BY_TIER.free.alarmDailyBudget }));
+    await supervisor.fetch(doRequest());
+    const read = vi.fn(async () => { throw new Error('Observe must not read quota metadata'); });
+    env.APP_KV = { get: read } as unknown as KVNamespace;
+    await supervisor.setFacetAlarm(epoch + 1, undefined, 'free');
+    expect(read).not.toHaveBeenCalled();
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1, undefined);
+    await settled();
+  });
+
+  it.each(['throw', 'bad-json'])('fails open on an alarm quota registry %s without clamping the requested time', async (failure) => {
+    const { supervisor, env, setAlarm, setAppAccessInfo } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo(dynamicAccess);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    await supervisor.fetch(doRequest());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const read = vi.fn(async () => { if (failure === 'throw') throw new Error('KV unavailable'); return '{'; });
+    env.APP_KV = { get: read } as unknown as KVNamespace;
+    await supervisor.setFacetAlarm(epoch + 1, undefined, 'free');
+    expect(read).toHaveBeenCalledOnce();
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1, undefined);
+    expect(warn).toHaveBeenCalledWith('[app-quota] alarm quota metadata unavailable, failing open', expect.objectContaining({ dispatchScriptName: appId }));
+  });
+
+  it.each(['enterprise', 'exempt', undefined, 'FREE'])('does not read alarm quota KV for unlimited metadata %s', async (tier) => {
+    const { supervisor, env, setAlarm, setAppAccessInfo } = setup(undefined, { quotaMode: 'enforce' });
+    setAppAccessInfo({ ...dynamicAccess, quota_tier: tier } as WorkerAccessInfo);
+    vi.spyOn(Date, 'now').mockReturnValue(epoch);
+    await supervisor.fetch(doRequest());
+    const read = vi.fn(async () => { throw new Error('Must not access quota KV'); });
+    env.APP_KV = { get: read } as unknown as KVNamespace;
+    await supervisor.setFacetAlarm(epoch + 1, undefined, tier as 'free' | undefined);
+    expect(read).not.toHaveBeenCalled();
+    expect(setAlarm).toHaveBeenLastCalledWith(epoch + 1, undefined);
   });
 
   it('counts a handler run against the budget before the handler executes', async () => {

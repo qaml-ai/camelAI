@@ -9,7 +9,6 @@
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import type { WorkerAccessInfo } from '../access-control';
-import { createQuotaExceededResponse } from '../error-pages';
 import {
   isDynamicLogsTailEnabled,
   loadDynamicBundleRecord,
@@ -18,9 +17,9 @@ import {
   type DynamicRuntimeExports,
 } from './bundle-store';
 import { MIGRATION_PENDING_MESSAGE, migrationPendingResponse } from './migration-protocol';
-import { emitAppUsageMetric, resolveQuotaTier } from './quota-policy';
+import { emitAppUsageMetric, isQuotaExceededError, observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
-export interface EdgeDispatchEnv {
+export interface EdgeDispatchEnv extends AppTierQuotaEnv {
   APP_KV?: KVNamespace;
   R2_BUCKET?: R2Bucket;
   ORG?: DurableObjectNamespace<OrgDO>;
@@ -188,7 +187,7 @@ export async function dispatchDynamicWorkerEdge(input: {
   const { request, env, ctx, exports, dispatchScriptName, accessInfo } = input;
   const startedAt = Date.now();
   const url = new URL(request.url);
-  const quotaTier = resolveQuotaTier(accessInfo.quota_tier);
+  const quotaTier = resolveAppQuotaTier(accessInfo.quota_tier, env, dispatchScriptName, accessInfo.org_slug);
 
   // Fast path: serve static assets directly from edge Cache API -> R2
   // without booting the Dynamic Worker isolate or touching any DO.
@@ -238,6 +237,8 @@ export async function dispatchDynamicWorkerEdge(input: {
     managedOverlay: vars,
     envHash,
     quotaTier,
+    quotaLimits: quotaLimitsForTier(quotaTier, env),
+    observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, env, dispatchScriptName, accessInfo.org_slug),
     runtimeMode: accessInfo.runtime_mode,
     preferBroker: Boolean(env.MAIN_APP_BROKER),
     enableLogsTail,
@@ -251,17 +252,10 @@ export async function dispatchDynamicWorkerEdge(input: {
     if (error instanceof Error && error.message === MIGRATION_PENDING_MESSAGE) {
       return migrationPendingResponse();
     }
-    if (
-      error instanceof Error &&
-      (error.message.includes('Quota exceeded') ||
-        error.message.includes('Durable Object quota exceeded'))
-    ) {
-      return createQuotaExceededResponse({
-        request,
-        mainAppUrl: env.MAIN_APP_URL,
-        tier: quotaTier,
-        error: error.message,
-        headerReason: 'runtime_trip',
+    if (isQuotaExceededError(error)) {
+      return new Response(error.message, {
+        status: 429,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-CamelAI-Quota-Exceeded': 'runtime_trip' },
       });
     }
     throw error;

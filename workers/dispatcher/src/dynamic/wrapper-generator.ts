@@ -16,6 +16,7 @@ import {
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
 import { createHash } from 'node:crypto';
+import { quotaExceededMessage } from './quota-policy';
 
 /** Force regeneration of the temporary instrumented wrappers on dispatcher deploy. */
 export function wrapperDiagnosticRevision(app: string): string {
@@ -93,6 +94,7 @@ import { DurableObject } from "cloudflare:workers";
 const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
 const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
+const quotaExceededMessage = ${quotaExceededMessage.toString()};
 
 // Snapshot primordials before dynamic user module import so isolate global or
 // prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.
@@ -113,6 +115,8 @@ const _wmGet = WeakMap.prototype.get;
 const _wmSet = WeakMap.prototype.set;
 const _apply = Reflect.apply;
 const _MathMax = Math.max;
+const _MathFloor = Math.floor;
+const _DateNow = Date.now;
 const _strTrimStart = String.prototype.trimStart;
 const _strStartsWith = String.prototype.startsWith;
 const _strIndexOf = String.prototype.indexOf;
@@ -157,8 +161,8 @@ function appDiagnostic(component, className) {
 }
 
 class QuotaExceededError extends Error {
-  constructor(reason, limit, observed) {
-    super("Quota exceeded (" + reason + "): observed=" + observed + " limit=" + limit);
+  constructor(tier, reason, limit, observed) {
+    super(quotaExceededMessage(tier, reason));
     this.name = "QuotaExceededError";
     this.code = "CHIRIDION_QUOTA_EXCEEDED";
     this.reason = reason;
@@ -736,8 +740,30 @@ class ChiridionMeteredDurableObject extends DurableObject {
     const maxRowsWrittenPerDay = limits ? limits.maxRowsWrittenPerDay : 0;
     const maxRowsReadPerDay = limits ? limits.maxRowsReadPerDay : 0;
     this.__limits = limits;
-    this.__dailyRowsRead = _Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0;
-    this.__dailyRowsWritten = _Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0;
+    // Unversioned legacy hosts supplied one enforced snapshot and no quota tier.
+    // Current hosts supply tier metadata and an explicit enforcement snapshot;
+    // a missing snapshot on that path must still fail open. Honor Workerd's
+    // inherited bindings, but never an Object.prototype injection.
+    let enforcedOwner = env;
+    let hasEnforcedLimits = false;
+    let hasQuotaTier = false;
+    while (enforcedOwner && enforcedOwner !== _ObjectProto) {
+      if (_getOwnPropertyDescriptor(enforcedOwner, "__CHIRIDION_ENFORCED_QUOTA_LIMITS")) {
+        hasEnforcedLimits = true;
+        break;
+      }
+      if (_getOwnPropertyDescriptor(enforcedOwner, "__CHIRIDION_QUOTA_TIER")) hasQuotaTier = true;
+      enforcedOwner = _getPrototypeOf(enforcedOwner);
+    }
+    const enforcedLimits = hasEnforcedLimits ? env.__CHIRIDION_ENFORCED_QUOTA_LIMITS
+      : hasQuotaTier ? null : env?.__CHIRIDION_QUOTA_LIMITS;
+    this.__enforcedLimits = snapshotQuotaLimits(enforcedLimits);
+    this.__quotaDay = _MathFloor(_DateNow() / 86400000);
+    this.__observedQuotaDay = this.__quotaDay;
+    this.__observedQuotaReasons = _ObjectCreate(null);
+    const snapshotIsCurrent = _Number(env?.__CHIRIDION_DAILY_QUOTA_DAY) === this.__quotaDay;
+    this.__dailyRowsRead = snapshotIsCurrent ? (_Number(env?.__CHIRIDION_DAILY_ROWS_READ) || 0) : 0;
+    this.__dailyRowsWritten = snapshotIsCurrent ? (_Number(env?.__CHIRIDION_DAILY_ROWS_WRITTEN) || 0) : 0;
     this.__eventRowsRead = 0;
     this.__eventRowsWritten = 0;
     this.__totalDeltaRead = 0;
@@ -759,6 +785,8 @@ class ChiridionMeteredDurableObject extends DurableObject {
         self.__eventRowsWritten += dWritten;
         self.__totalDeltaRead += dRead;
         self.__totalDeltaWritten += dWritten;
+        self.__dailyRowsRead += dRead;
+        self.__dailyRowsWritten += dWritten;
         if (!limits) return;
         if (maxRowsWrittenPerEvent > 0 && self.__eventRowsWritten > maxRowsWrittenPerEvent) {
           self.__trip("event_rows_written", maxRowsWrittenPerEvent, self.__eventRowsWritten);
@@ -766,11 +794,11 @@ class ChiridionMeteredDurableObject extends DurableObject {
         if (maxRowsReadPerEvent > 0 && self.__eventRowsRead > maxRowsReadPerEvent) {
           self.__trip("event_rows_read", maxRowsReadPerEvent, self.__eventRowsRead);
         }
-        const projectedWritten = self.__dailyRowsWritten + self.__totalDeltaWritten;
+        const projectedWritten = self.__dailyRowsWritten;
         if (maxRowsWrittenPerDay > 0 && projectedWritten > maxRowsWrittenPerDay) {
           self.__trip("daily_rows_written", maxRowsWrittenPerDay, projectedWritten);
         }
-        const projectedRead = self.__dailyRowsRead + self.__totalDeltaRead;
+        const projectedRead = self.__dailyRowsRead;
         if (maxRowsReadPerDay > 0 && projectedRead > maxRowsReadPerDay) {
           self.__trip("daily_rows_read", maxRowsReadPerDay, projectedRead);
         }
@@ -784,19 +812,46 @@ class ChiridionMeteredDurableObject extends DurableObject {
   }
 
   __trip(reason, limit, observed) {
+    const key = reason === "daily_rows_written" ? "maxRowsWrittenPerDay"
+      : reason === "daily_rows_read" ? "maxRowsReadPerDay"
+      : reason === "event_rows_written" ? "maxRowsWrittenPerEvent"
+      : reason === "event_rows_read" ? "maxRowsReadPerEvent"
+      : reason === "db_size_bytes" ? "maxDbSizeBytes" : "";
+    const enforced = key && this.__enforcedLimits && this.__enforcedLimits[key] > 0;
+    const day = _MathFloor(_DateNow() / 86400000);
+    if (day !== this.__observedQuotaDay) {
+      this.__observedQuotaDay = day;
+      this.__observedQuotaReasons = _ObjectCreate(null);
+    }
+    // Avoid a reporter RPC for every SQL operation after an observed limit. The
+    // app counter owns cross-facet deduplication; this bounds the facet's traffic.
+    if (!enforced && this.__observedQuotaReasons[reason]) return;
+    if (!enforced) this.__observedQuotaReasons[reason] = true;
     this.__quotaTrips += 1;
     this.__lastTripReason = reason;
     const reporter = this.__rawEnv.__CHIRIDION_QUOTA_REPORTER;
     if (reporter && typeof reporter.reportQuotaTrip === "function") {
       try {
         const promise = reporter.reportQuotaTrip(reason, limit, observed, this.__quotaTrips);
-        if (promise && typeof promise.catch === "function") promise.catch(() => {});
+        if (promise && typeof promise.catch === "function") {
+          const reported = promise.catch((error) => console.warn("[app-quota] failed to report quota trip", { reason, error: String(error) }));
+          this.__rawCtx.waitUntil(reported);
+        }
       } catch {}
     }
-    throw new QuotaExceededError(reason, limit, observed);
+    if (enforced) {
+      throw new QuotaExceededError(this.__rawEnv.__CHIRIDION_QUOTA_TIER || "exempt", reason, limit, observed);
+    }
   }
 
   __beginEvent() {
+    const day = _MathFloor(_DateNow() / 86400000);
+    if (day !== this.__quotaDay) {
+      this.__quotaDay = day;
+      this.__dailyRowsRead = 0;
+      this.__dailyRowsWritten = 0;
+      // Keep unflushed usage deltas for accounting, independent of today's budget.
+    }
     this.__eventRowsRead = 0;
     this.__eventRowsWritten = 0;
   }
@@ -804,8 +859,6 @@ class ChiridionMeteredDurableObject extends DurableObject {
   __chiridionFlushMetrics() {
     const deltaRead = this.__totalDeltaRead;
     const deltaWritten = this.__totalDeltaWritten;
-    this.__dailyRowsRead += deltaRead;
-    this.__dailyRowsWritten += deltaWritten;
     this.__totalDeltaRead = 0;
     this.__totalDeltaWritten = 0;
     let dbSizeBytes = 0;
@@ -835,6 +888,11 @@ class ChiridionMeteredDurableObject extends DurableObject {
           throw new Error("Durable Object class not found in user bundle: " + className);
         }
         return new UserClass(this.__rawCtx, this.__tenantEnv);
+      }).catch((error) => {
+        // A quota-limited constructor can succeed after midnight or a limit
+        // change. Keep unrelated constructor failures cached as before.
+        if (error?.code === "CHIRIDION_QUOTA_EXCEEDED") this.__userInstancePromise = undefined;
+        throw error;
       });
     }
     return this.__userInstancePromise;
@@ -842,11 +900,21 @@ class ChiridionMeteredDurableObject extends DurableObject {
 
   async fetch(request) {
     this.__beginEvent();
-    const instance = await this.__getUserInstance();
-    if (typeof instance.fetch !== "function") {
-      return new Response("Durable Object fetch handler not found", { status: 404 });
+    try {
+      const instance = await this.__getUserInstance();
+      if (typeof instance.fetch !== "function") {
+        return new Response("Durable Object fetch handler not found", { status: 404 });
+      }
+      return await instance.fetch(request);
+    } catch (error) {
+      if (error?.code === "CHIRIDION_QUOTA_EXCEEDED") {
+        return new Response(error.message, { status: 429, headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-CamelAI-Quota-Exceeded": error.reason,
+        } });
+      }
+      throw error;
     }
-    return instance.fetch(request);
   }
 
   async __chiridionRunAlarm(alarmInfo) {

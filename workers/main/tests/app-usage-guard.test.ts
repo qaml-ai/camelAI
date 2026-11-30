@@ -2,6 +2,7 @@ import { env as testEnv } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveQuotaTiers, runUsageGuard } from "../../app-usage-guard/src/index";
+import { resolveUsageGuardQuotaTier } from "../../app-usage-guard/src/quota-tier";
 import { evaluateUsage, estimatedSqliteCostUsd, thresholdsFor, type UsageWindow } from "../../app-usage-guard/src/policy";
 import { quarantineDispatchScript, quarantineModule } from "../../app-usage-guard/src/quarantine";
 import {
@@ -56,6 +57,15 @@ describe("app usage guard policy", () => {
 });
 
 describe("app usage guard tier-aware policy", () => {
+  it("preserves its original Free fallback independently of dispatcher quota normalization", () => {
+    for (const tier of ["free", "starter", "pro", "enterprise", "exempt"] as const) {
+      expect(resolveUsageGuardQuotaTier(tier)).toBe(tier);
+    }
+    for (const tier of [undefined, "", "bogus", "FREE", "EXEMPT", " enterprise "]) {
+      expect(resolveUsageGuardQuotaTier(tier)).toBe("free");
+    }
+  });
+
   const day = (cost: number, overrides: Partial<UsageWindow> = {}) =>
     window({ windowMinutes: 1440, estimatedCostUsd: cost, ...overrides });
 

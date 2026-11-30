@@ -7,6 +7,7 @@ import {
   ORG_QUOTA_ALERT_KV_PREFIX,
   QUOTA_EMAIL_SENT_KV_PREFIX,
   readOrgQuotaAlertSummary,
+  resolveAppQuotaAlertTier,
 } from "../src/app-quota-alerts";
 import type { Env } from "../src/types";
 
@@ -15,6 +16,15 @@ const testEmail = () =>
 
 describe("hosted app quota alerts & email notifications", () => {
   const testEnv = env as unknown as TestEnv;
+
+  it("preserves alert metadata's Free fallback independently of dispatcher admission", () => {
+    for (const tier of [undefined, "", "free", "FREE", " pro", "future-plan"]) {
+      expect(resolveAppQuotaAlertTier(tier)).toBe("free");
+    }
+    for (const tier of ["starter", "pro", "enterprise", "exempt"] as const) {
+      expect(resolveAppQuotaAlertTier(tier)).toBe(tier);
+    }
+  });
 
   it("never evaluates an app as near or at a customer-facing limit (shard caps are reference data)", () => {
     for (const tier of ["free", "starter", "pro", "enterprise", "exempt"] as const) {
@@ -63,8 +73,13 @@ describe("hosted app quota alerts & email notifications", () => {
       }),
     };
 
-    const mockAeFetcher = vi.fn(async () =>
-      Response.json({
+    const mockAeFetcher = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      // Alert generation must consume enforcement-only trips, even with
+      // advisory trip and quota-abort records in the same source dataset.
+      expect(String(init?.body)).toContain("blob3 = 'quota_trip' AND blob6 = 'enforced'");
+      expect(String(init?.body)).not.toContain("sum(double6 * _sample_interval)");
+      expect(String(init?.body)).toContain("if(blob3 != 'quota_trip', double2 * _sample_interval, 0)");
+      return Response.json({
         data: [
           {
             dispatchScriptName: dispatchName,
@@ -81,8 +96,8 @@ describe("hosted app quota alerts & email notifications", () => {
             lazyMigrationHits: 0,
           },
         ],
-      }),
-    );
+      });
+    });
 
     const cronEnv = {
       ...testEnv,

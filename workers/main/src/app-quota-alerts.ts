@@ -17,9 +17,6 @@ import {
   type AppQuotaTier,
 } from "./dynamic-worker-registry";
 import {
-  resolveQuotaTier,
-} from "../../dispatcher/src/dynamic/quota-policy";
-import {
   evaluateAppQuotaHealth,
   extractShortScriptName,
   formatBytesShort,
@@ -27,6 +24,7 @@ import {
   ORG_QUOTA_ALERT_KV_PREFIX,
   QUOTA_EMAIL_SENT_KV_PREFIX,
   quotaTierDisplayLabel,
+  resolveAppQuotaAlertTier,
   resolveAppUsageDataset,
   type AppQuotaEvaluation,
   type OrgAppQuotaAlertApp,
@@ -44,6 +42,7 @@ export {
   ORG_QUOTA_ALERT_KV_PREFIX,
   QUOTA_EMAIL_SENT_KV_PREFIX,
   quotaTierDisplayLabel,
+  resolveAppQuotaAlertTier,
   resolveAppUsageDataset,
   type AppQuotaEvaluation,
   type OrgAppQuotaAlertApp,
@@ -109,6 +108,8 @@ export async function handleAppQuotaAlertsCron(
     return { orgsEvaluated: 0, alertsWritten: 0, emailsSent: 0 };
   }
 
+  // The shared rollup counts only quota_trip records marked blob6='enforced'.
+  // would_block observations must never become customer limit-hit alerts.
   const rows = await queryDynamicAppUsage(
     {
       accountId: env.CF_ACCOUNT_ID,
@@ -123,7 +124,7 @@ export async function handleAppQuotaAlertsCron(
   const byOrg = new Map<string, DynamicAppUsageSummary[]>();
   for (const row of rows) {
     if (!row.orgId || !row.dispatchScriptName) continue;
-    const observedTier = resolveQuotaTier(row.quotaTier);
+    const observedTier = resolveAppQuotaAlertTier(row.quotaTier);
     const preliminary = evaluateAppQuotaHealth(row, observedTier);
     if (preliminary.status === "ok") continue;
     const list = byOrg.get(row.orgId) ?? [];
@@ -165,7 +166,7 @@ export async function handleAppQuotaAlertsCron(
             const parsed = JSON.parse(kvRaw) as { quota_tier?: string };
             if (parsed.quota_tier === "exempt") continue;
             if (parsed.quota_tier) {
-              appTier = resolveQuotaTier(parsed.quota_tier);
+              appTier = resolveAppQuotaAlertTier(parsed.quota_tier);
             }
           } catch {
             // Fall back to org tier.
@@ -174,7 +175,7 @@ export async function handleAppQuotaAlertsCron(
 
         // If org/app was already upgraded above the tier that tripped earlier in the 24h window,
         // ignore stale lower-tier trips so upgraded customers don't get false alerts.
-        const observedTier = resolveQuotaTier(row.quotaTier);
+        const observedTier = resolveAppQuotaAlertTier(row.quotaTier);
         const tierRank: Record<AppQuotaTier, number> = {
           free: 0,
           starter: 1,

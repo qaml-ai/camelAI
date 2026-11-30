@@ -57,6 +57,14 @@ export function quotaTierDisplayLabel(tier: AppQuotaTier): string {
   return "Free";
 }
 
+/** Alert metadata keeps its existing Free fallback; dispatcher admission is stricter. */
+export function resolveAppQuotaAlertTier(tier: string | undefined): AppQuotaTier {
+  if (tier === "starter" || tier === "pro" || tier === "enterprise" || tier === "exempt") {
+    return tier;
+  }
+  return "free";
+}
+
 export function formatBytesShort(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 * 1024 ? 0 : 1)} GB`;

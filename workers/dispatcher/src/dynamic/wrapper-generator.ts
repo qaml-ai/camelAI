@@ -417,11 +417,9 @@ const nativeSqlExecByProto = new WeakMap();
 const nativeDbSizeGetterByProto = new WeakMap();
 
 function readNativeDbSize(sql) {
-  let proto = Object.getPrototypeOf(sql);
-  while (proto && proto !== Object.prototype) {
-    const getter = nativeDbSizeGetterByProto.get(proto);
-    if (getter) return Number(getter.call(sql)) || 0;
-    proto = Object.getPrototypeOf(proto);
+  const entry = meteredSqlInstances.get(sql);
+  if (entry && typeof entry.nativeDbSizeGetter === "function") {
+    return Number(entry.nativeDbSizeGetter.call(sql)) || 0;
   }
   return Number(sql.databaseSize) || 0;
 }
@@ -448,7 +446,8 @@ function installNativeStoragePatches(ctx, env, meter) {
       const hasProtoExec = Boolean(execOwner && execOwner !== Object.prototype);
 
       // Capture native databaseSize getter on prototype before user code runs so
-      // own-property shadowing on sql.databaseSize cannot bypass maxDbSizeBytes.
+      // own-property shadowing or Object.setPrototypeOf(sql, ...) cannot bypass
+      // maxDbSizeBytes.
       let sizeOwner = Object.getPrototypeOf(sql);
       while (
         sizeOwner &&
@@ -457,10 +456,21 @@ function installNativeStoragePatches(ctx, env, meter) {
       ) {
         sizeOwner = Object.getPrototypeOf(sizeOwner);
       }
-      if (sizeOwner && sizeOwner !== Object.prototype && !nativeDbSizeGetterByProto.has(sizeOwner)) {
+      let nativeDbSizeGetter =
+        sizeOwner && sizeOwner !== Object.prototype
+          ? nativeDbSizeGetterByProto.get(sizeOwner)
+          : undefined;
+      if (sizeOwner && sizeOwner !== Object.prototype && !nativeDbSizeGetter) {
         const sizeDesc = Object.getOwnPropertyDescriptor(sizeOwner, "databaseSize");
         if (sizeDesc && typeof sizeDesc.get === "function") {
-          nativeDbSizeGetterByProto.set(sizeOwner, sizeDesc.get);
+          nativeDbSizeGetter = sizeDesc.get;
+          nativeDbSizeGetterByProto.set(sizeOwner, nativeDbSizeGetter);
+        }
+      }
+      if (!nativeDbSizeGetter) {
+        const ownSizeDesc = Object.getOwnPropertyDescriptor(sql, "databaseSize");
+        if (ownSizeDesc && typeof ownSizeDesc.get === "function") {
+          nativeDbSizeGetter = ownSizeDesc.get;
         }
       }
 
@@ -493,7 +503,7 @@ function installNativeStoragePatches(ctx, env, meter) {
         }
       }
 
-      meteredSqlInstances.set(sql, { meter, nativeExec });
+      meteredSqlInstances.set(sql, { meter, nativeExec, nativeDbSizeGetter });
       const origExec = nativeExec.bind(sql);
       Object.defineProperty(sql, "exec", {
         configurable: false,

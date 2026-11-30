@@ -1,5 +1,5 @@
 import type { Route } from "./+types/billing.start-subscription";
-import { requireAuthContext } from "@/lib/auth.server";
+import { requireAuthContext, requireOrgAdmin } from "@/lib/auth.server";
 import {
   createSubscriptionCheckoutSession,
   getBillableTeamSeatCountForOrg,
@@ -22,6 +22,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const authContext = await requireAuthContext(request, context);
+  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
   const formData = await request.formData();
   const rawPlan = String(formData.get("plan") || "").trim();

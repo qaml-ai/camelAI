@@ -17,6 +17,11 @@ import {
   pollOpenAiDeviceAuthorization,
   startOpenAiDeviceAuthorization,
 } from '@/lib/openai-subscription.server';
+import { validateOutboundHttpUrl } from '@/lib/remote-mcp';
+import {
+  DEFAULT_MCP_HTTP_TIMEOUT_MS,
+  fetchMcpHttp,
+} from '../../../workers/main/src/mcp-values';
 import type { LlmProvider, LlmProviderConfigPublic } from '@/types';
 
 const VALID_PROVIDERS: LlmProvider[] = ['anthropic', 'bedrock', 'custom', 'openai', 'openrouter'];
@@ -315,14 +320,16 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       if (customModelId.length > 200) {
         return Response.json({ error: 'Model ID must be 200 characters or fewer' }, { status: 400 });
       }
-      let parsedBaseUrl: URL;
       try {
-        parsedBaseUrl = new URL(customBaseUrl);
-      } catch {
-        return Response.json({ error: 'Base URL must be a valid URL' }, { status: 400 });
-      }
-      if (parsedBaseUrl.protocol !== 'https:') {
-        return Response.json({ error: 'Base URL must use https' }, { status: 400 });
+        validateOutboundHttpUrl(customBaseUrl, {
+          requireHttps: true,
+          label: 'Base URL',
+        });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : 'Base URL must be a valid HTTPS URL.' },
+          { status: 400 },
+        );
       }
       if (!VALID_CUSTOM_AUTH_TYPES.includes(customAuthType as (typeof VALID_CUSTOM_AUTH_TYPES)[number])) {
         return Response.json({ error: 'Auth header must be bearer or x-api-key' }, { status: 400 });
@@ -537,26 +544,31 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           config.custom_api === 'anthropic-messages'
             ? `${baseUrl}/v1/messages/count_tokens`
             : `${baseUrl}/models`;
-        const resp = await fetch(testUrl, {
-          method: config.custom_api === 'anthropic-messages' ? 'POST' : 'GET',
-          headers: {
-            ...headers,
+        const resp = await fetchMcpHttp(
+          testUrl,
+          {
+            method: config.custom_api === 'anthropic-messages' ? 'POST' : 'GET',
+            headers: {
+              ...headers,
+              ...(config.custom_api === 'anthropic-messages'
+                ? {
+                    'Content-Type': 'application/json',
+                    'anthropic-version': '2023-06-01',
+                  }
+                : {}),
+            },
             ...(config.custom_api === 'anthropic-messages'
               ? {
-                  'Content-Type': 'application/json',
-                  'anthropic-version': '2023-06-01',
+                  body: JSON.stringify({
+                    model: config.custom_model_id || 'claude-sonnet-5-5',
+                    messages: [{ role: 'user', content: 'test' }],
+                  }),
                 }
               : {}),
           },
-          ...(config.custom_api === 'anthropic-messages'
-            ? {
-                body: JSON.stringify({
-                  model: config.custom_model_id || 'claude-sonnet-5-5',
-                  messages: [{ role: 'user', content: 'test' }],
-                }),
-              }
-            : {}),
-        });
+          DEFAULT_MCP_HTTP_TIMEOUT_MS,
+          { requireHttps: true },
+        );
 
         if (resp.ok) {
           return Response.json({

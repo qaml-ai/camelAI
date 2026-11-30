@@ -149,6 +149,17 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     expect(do2.__chiridionFlushMetrics()).toMatchObject({ dbSizeBytes: 1000 });
     // Reclaim SQL remains allowed even when over cap
     expect(() => FakeSqlStorage.prototype.exec.call(sql2, 'DELETE FROM t')).not.toThrow();
+
+    // Oversized DB cannot be bypassed via Object.setPrototypeOf(sql, { databaseSize: 0 })
+    // @ts-expect-error testing runtime prototype swap defense
+    delete sql2.databaseSize;
+    Object.setPrototypeOf(sql2, { databaseSize: 0 });
+    expect(() => sql2.exec('INSERT INTO t VALUES (4)')).toThrow(/db_size_bytes/);
+    expect(() => FakeSqlStorage.prototype.exec.call(sql2, 'INSERT INTO t VALUES (4)')).toThrow(
+      /db_size_bytes/,
+    );
+    expect(do2.__chiridionFlushMetrics()).toMatchObject({ dbSizeBytes: 1000 });
+    expect(() => sql2.exec('DELETE FROM t')).not.toThrow();
   });
 });
 

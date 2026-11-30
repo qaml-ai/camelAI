@@ -42,6 +42,11 @@ export async function action({ request, context }: Route.ActionArgs) {
       return { error: 'Missing required fields' };
     }
 
+    const ws = authContext.workspaces.find((w) => w.id === workspaceId);
+    if (!ws || ws.access_level !== 'full') {
+      return Response.json({ error: 'Forbidden' }, { status: 403 });
+    }
+
     try {
       await chatDO.updateThread(context, threadId, title, workspaceId, {
         orgId: authContext.currentOrg.id,
@@ -58,6 +63,11 @@ export async function action({ request, context }: Route.ActionArgs) {
 
     if (!threadId || !workspaceId) {
       return { error: 'Missing required fields' };
+    }
+
+    const ws = authContext.workspaces.find((w) => w.id === workspaceId);
+    if (!ws || ws.access_level !== 'full') {
+      return Response.json({ error: 'Forbidden' }, { status: 403 });
     }
 
     try {

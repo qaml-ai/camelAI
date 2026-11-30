@@ -26,6 +26,7 @@ import {
   type LlmProviderConfigRecord,
 } from "./llm-provider-config";
 import {
+  requireAccessMappedOrg,
   tryCloudflareAccessSilentLogin,
   type CloudflareAccessEnv,
 } from "./cloudflare-access-auth.server";
@@ -960,22 +961,35 @@ export async function requireOrgAdmin(
   orgId: string,
 ): Promise<AuthContext> {
   const authContext = await requireAuthContext(request, context);
-  if (
-    authContext.session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE &&
-    authContext.session.org_id !== orgId
-  ) {
-    throw redirect("/");
-  }
-
-  const userOrg = authContext.orgs.find((o) => o.org_id === orgId);
-  const cachedIsAdmin = userOrg?.role === "owner" || userOrg?.role === "admin";
-
-  if (cachedIsAdmin) {
-    return authContext;
-  }
-
-  // Fallback to OrgDO authority when UserDO org role data is stale.
   const env = getEnv(context);
+  const isCurrentSessionOrg = orgId === authContext.session.org_id;
+
+  if (!isCurrentSessionOrg) {
+    const mappedOrgError = await requireAccessMappedOrg(
+      request,
+      env,
+      authContext.session,
+      orgId,
+    );
+    if (mappedOrgError) {
+      throw mappedOrgError;
+    }
+  }
+
+  // Only trust UserDO's cached role for the active session org (which
+  // getAuthContext already reconciled against OrgDO). For any other org,
+  // always query OrgDO directly so stale cached roles cannot grant admin access.
+  if (isCurrentSessionOrg) {
+    const userOrg = authContext.orgs.find((o) => o.org_id === orgId);
+    const cachedIsAdmin = userOrg?.role === "owner" || userOrg?.role === "admin";
+
+    if (cachedIsAdmin) {
+      return authContext;
+    }
+  }
+
+  // Fallback to OrgDO authority when UserDO org role data is stale or when
+  // targeting a non-current org.
   const authEnv = getAuthEnv(env);
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
   const effectiveIsAdmin = await orgStub.isAdmin(authContext.user.id);

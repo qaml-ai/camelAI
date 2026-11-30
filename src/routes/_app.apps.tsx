@@ -116,6 +116,29 @@ export async function action({ request, context }: Route.ActionArgs) {
     }
 
     try {
+      const script = await getWorkerScript(
+        authEnv,
+        authContext.currentOrg.id,
+        scriptName
+      );
+
+      if (!script) {
+        return Response.json(
+          { error: 'App not found or you do not have permission to update it' },
+          { status: 404 },
+        );
+      }
+
+      const hasFullWorkspaceAccess = Boolean(
+        script.workspace_id &&
+        authContext.workspaces.some(
+          (ws) => ws.id === script.workspace_id && ws.access_level === 'full',
+        ),
+      );
+      if (!hasFullWorkspaceAccess) {
+        return Response.json({ error: 'Forbidden' }, { status: 403 });
+      }
+
       await setWorkerScriptPublic(
         authEnv,
         authContext.currentOrg.id,
@@ -166,7 +189,20 @@ export async function action({ request, context }: Route.ActionArgs) {
           scriptName,
           orgId: authContext.currentOrg.id,
         });
-        return { error: 'App not found or you do not have permission to delete it' };
+        return Response.json(
+          { error: 'App not found or you do not have permission to delete it' },
+          { status: 404 },
+        );
+      }
+
+      const hasFullWorkspaceAccess = Boolean(
+        script.workspace_id &&
+        authContext.workspaces.some(
+          (ws) => ws.id === script.workspace_id && ws.access_level === 'full',
+        ),
+      );
+      if (!hasFullWorkspaceAccess) {
+        return Response.json({ error: 'Forbidden' }, { status: 403 });
       }
 
       // Remove the served runtime first so a metadata failure can be retried
@@ -217,8 +253,15 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           null,
         );
 
+        const accessibleWorkspaceIds = new Set(
+          authContext.workspaces
+            .filter((ws) => ws.access_level !== 'none')
+            .map((ws) => ws.id),
+        );
         const filteredScripts = filter === 'all-workspaces'
-          ? refreshedScripts
+          ? refreshedScripts.filter((script) =>
+              Boolean(script.workspace_id && accessibleWorkspaceIds.has(script.workspace_id)),
+            )
           : refreshedScripts.filter((script) => script.workspace_id === workspaceId);
 
         const [creatorMap, usageMap] = await Promise.all([

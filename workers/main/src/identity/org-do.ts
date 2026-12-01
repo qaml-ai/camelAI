@@ -2658,6 +2658,9 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec("ALTER TABLE thread_runtime ADD COLUMN runtime_version TEXT NOT NULL DEFAULT 'v1'");
     }
 
+    // workspace_browser_sessions viewport/engine columns. Keyed on the columns.
+    this.ensureBrowserSessionsReconnectColumns();
+
     const CURRENT_SCHEMA_VERSION = 55;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
@@ -2743,13 +2746,21 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_workspace_browser_sessions_workspace ON workspace_browser_sessions(workspace_id)",
     );
-    // What a reconnect must restore: the viewport the session was launched
-    // with (a reconnect otherwise resets it) and the engine it runs on.
+  }
+
+  /**
+   * What a browser-session reconnect must restore: the viewport the session
+   * was launched with (a reconnect otherwise resets it) and the engine it runs
+   * on. Keyed on the columns, not the schema version, because the table was
+   * created at V39 and every existing org is past that.
+   */
+  private ensureBrowserSessionsReconnectColumns(): void {
     const columns = new Set(
       this.sql.exec<{ name: string }>("PRAGMA table_info(workspace_browser_sessions)")
         .toArray()
         .map((row) => row.name),
     );
+    if (columns.size === 0) return;
     for (const [name, type] of [
       ["viewport_width", "INTEGER"],
       ["viewport_height", "INTEGER"],

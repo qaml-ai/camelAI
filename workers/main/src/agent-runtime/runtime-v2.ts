@@ -4,6 +4,7 @@ import { getMimeType } from "../../../../src/lib/file-content-headers";
 import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-paths";
 import { RUNTIME_TOOL_SERVER } from "../../../../src/lib/agent-runtime-shared";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
+import { isRuntimeFundingError, reportRuntimeFundingBlocked, RUNTIME_FUNDING_UNAVAILABLE_CODE, RUNTIME_FUNDING_USER_MESSAGE } from "./runtime-funding";
 import { isUnsafeUploadPath } from "../file-safety";
 import {
   detectSupportedImageMimeType,
@@ -151,7 +152,13 @@ export async function v2Json<T>(
   }) });
   if (!response.ok) {
     const error = await response.json().catch(() => null) as { error?: { code?: string; message?: string } } | null;
-    throw new RuntimeApiError(error?.error?.message ?? `camelRun v2 returned HTTP ${response.status}`, response.status, error?.error?.code);
+    const message = error?.error?.message ?? `camelRun v2 returned HTTP ${response.status}`;
+    if (response.status === 402 && isRuntimeFundingError(error?.error?.code, message)) {
+      // camelRun refused camelAI's own tenant (its cap or balance): our problem, not the user's limit.
+      reportRuntimeFundingBlocked(env, { code: error?.error?.code, message }, { operation: `${method} ${path.split("?")[0]}` });
+      throw new RuntimeApiError(RUNTIME_FUNDING_USER_MESSAGE, 402, RUNTIME_FUNDING_UNAVAILABLE_CODE);
+    }
+    throw new RuntimeApiError(message, response.status, error?.error?.code);
   }
   return await response.json() as T;
 }

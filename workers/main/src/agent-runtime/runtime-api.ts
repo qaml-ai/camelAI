@@ -4,6 +4,9 @@
  * own model providers) and per-agent
  * configuration (model, key scope, spend limit).
  */
+import type { ObservabilityEnv } from "../observability";
+import { isRuntimeFundingError, reportRuntimeFundingBlocked, RUNTIME_FUNDING_UNAVAILABLE_CODE, RUNTIME_FUNDING_USER_MESSAGE } from "./runtime-funding";
+
 export interface RuntimeApiEnv {
   AGENT_RUNTIME_URL?: string;
   AGENT_RUNTIME_API_TOKEN?: string;
@@ -114,6 +117,10 @@ export async function runtimeApi(
     const code = parsed && typeof parsed === "object" && typeof (parsed as { code?: unknown }).code === "string"
       ? (parsed as { code: string }).code
       : null;
+    if (response.status === 402 && isRuntimeFundingError(code, message)) {
+      reportRuntimeFundingBlocked(env as ObservabilityEnv, { code, message }, { operation: `${method} ${path.split("?")[0]}` });
+      throw new RuntimeApiError(RUNTIME_FUNDING_USER_MESSAGE, 402, RUNTIME_FUNDING_UNAVAILABLE_CODE);
+    }
     throw new RuntimeApiError(
       `Agent runtime ${method} ${path.split("?")[0]}: HTTP ${response.status} ${message}`,
       response.status,

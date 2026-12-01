@@ -102,7 +102,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: ./.github/actions/setup-bun
       - run: bun run check:unbounded-pi-core
       - run: bun run lint
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: ./.github/actions/setup-bun
       - run: bun run selfhost:init
       - run: docker compose --env-file .env.selfhost -f docker-compose.selfhost.yml config --quiet
@@ -196,7 +196,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: ./.github/actions/setup-bun
       - uses: docker/setup-buildx-action@v3
       - name: Build self-host project sandbox
@@ -266,6 +266,6 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: ./.github/actions/setup-bun
       - run: bun run ${{ matrix.command }} -- --shard=${{ matrix.shard }}/${{ matrix.total }} --maxWorkers=2

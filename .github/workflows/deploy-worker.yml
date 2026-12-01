@@ -83,7 +83,7 @@ jobs:
       - if: steps.preflight.outputs.ready == 'true'
         uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
 
       - if: steps.preflight.outputs.ready == 'true'
         uses: ./.github/actions/setup-bun

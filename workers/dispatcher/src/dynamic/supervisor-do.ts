@@ -14,6 +14,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
+import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
 import {
   dynamicCutoverPointerKey,
   dynamicDoAliasKey,
@@ -80,6 +81,7 @@ import type { AppQuotaDO } from './app-quota-do';
 import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, legacyBareCandidate, markHexRouteServed, type HexRoute } from './hex-routing';
 import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legacy-conflict';
 import { wrapperDiagnosticRevision } from './wrapper-generator';
+import { dynamicWorkerCpuMs } from './cpu-policy';
 import {
   createRouterDiagnostic, diagnosticId, diagnosticObjectKind, diagnosticResultKind,
   type RouterDiagnostic, type RouterDiagnosticContext,
@@ -160,7 +162,7 @@ export interface MigrationVerification {
   };
 }
 
-export interface SupervisorEnv extends AppTierQuotaEnv {
+export interface SupervisorEnv extends AppTierQuotaEnv, UserAppCostControlsEnv {
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_KV: KVNamespace;
   R2_BUCKET?: R2Bucket;
@@ -1138,13 +1140,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     this.assertNoConflictHold();
 
     const wrapperRevision = wrapperDiagnosticRevision(identity.dispatchScriptName);
+    const cpuMs = dynamicWorkerCpuMs(this.env, identity.dispatchScriptName);
     if (wrapperRevision && this.ctx.storage.kv.get('__chiridion_meta:wrapper_revision') !== wrapperRevision) {
       this.abortMainFacet('Refreshing incident diagnostic wrapper');
       this.ctx.storage.kv.put('__chiridion_meta:wrapper_revision', wrapperRevision);
     }
-    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}${wrapperRevision}`;
+    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}:cpu${cpuMs ?? 'default'}${wrapperRevision}`;
     if (this.activeFacetConfig && this.activeFacetConfig.key !== nextFacetBundleKey) {
-      this.abortMainFacet('Bundle or env version updated');
+      this.abortMainFacet('Bundle, env or runtime policy updated');
     }
     const facetConfig = this.activeFacetConfig ??= { key: nextFacetBundleKey };
 
@@ -1171,6 +1174,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           managedOverlay: vars,
           envHash,
           quotaTier,
+          cpuMs,
           runtimeMode: accessInfo.runtime_mode,
           quotaLimits: quotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),
           observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),

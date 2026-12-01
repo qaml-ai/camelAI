@@ -728,6 +728,98 @@ describe('TenantObjectSupervisorDO warm facets', () => {
   });
 });
 
+describe('Dynamic Workers per-app CPU policy', () => {
+  beforeEach(clearBundleStoreCachesForTest);
+  afterEach(() => vi.restoreAllMocks());
+
+  function cpuLimits(workerCodes: Map<string, WorkerLoaderWorkerCode>, prefix: string): Array<number | undefined> {
+    return [...workerCodes]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, code]) => {
+        const limits = (code as WorkerLoaderWorkerCode & { limits?: { cpuMs?: number } }).limits;
+        if (limits === undefined) expect(code).not.toHaveProperty('limits');
+        else expect(limits.cpuMs).toBeTypeOf('number');
+        return limits?.cpuMs;
+      });
+  }
+
+  it.each([
+    { name: 'inherited default', defaultCpu: undefined, overrides: undefined, expected: undefined },
+    { name: 'ignored global default', defaultCpu: '22000', overrides: undefined, expected: undefined },
+    { name: 'positive exact app override', defaultCpu: '22000', overrides: `${appId}=45000`, expected: 45_000 },
+    { name: 'zero app override', defaultCpu: '22000', overrides: `${appId}=0`, expected: 300_000 },
+    { name: 'ignored zero global default', defaultCpu: '0', overrides: undefined, expected: undefined },
+    { name: 'override above the platform maximum', defaultCpu: '22000', overrides: `${appId}=600000`, expected: 300_000 },
+    { name: 'different organization', defaultCpu: '22000', overrides: 'migration-test--other=0', expected: undefined },
+    { name: 'different script in the same organization', defaultCpu: '22000', overrides: 'other-test--acme=0', expected: undefined },
+  ])('preserves the $name CPU policy for both fetch and facet workers', async ({ defaultCpu, overrides, expected }) => {
+    const { edgeFetch, env, workerCodes } = setup();
+    env.USER_APP_CPU_MS = defaultCpu;
+    env.USER_APP_CPU_MS_OVERRIDES = overrides;
+
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+
+    expect(cpuLimits(workerCodes, 'http:')).toEqual([expected]);
+    expect(cpuLimits(workerCodes, 'do:')).toEqual([expected]);
+  });
+
+  it('replaces warm fetch and facet workers only when their resolved CPU budget changes', async () => {
+    const { edgeFetch, env, workerCodes, abortFacet, startFacet, loaderGet } = setup();
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    const inheritedIds = [...workerCodes.keys()];
+    expect(cpuLimits(workerCodes, 'http:')).toEqual([undefined]);
+    expect(cpuLimits(workerCodes, 'do:')).toEqual([undefined]);
+
+    env.USER_APP_CPU_MS_OVERRIDES = `${appId}=45000`;
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(abortFacet).toHaveBeenCalledExactlyOnceWith('main', expect.any(Error));
+    expect(startFacet).toHaveBeenCalledTimes(2);
+
+    // Global defaults, unrelated overrides and formatting changes must not restart this app.
+    env.USER_APP_CPU_MS_OVERRIDES = `other-test--acme=0,\n ${appId}=45000`;
+    env.USER_APP_CPU_MS = '30000';
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(abortFacet).toHaveBeenCalledTimes(1);
+    expect(startFacet).toHaveBeenCalledTimes(2);
+
+    env.USER_APP_CPU_MS_OVERRIDES = `${appId}=0`;
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(abortFacet).toHaveBeenCalledTimes(2);
+    expect(startFacet).toHaveBeenCalledTimes(3);
+    expect(cpuLimits(workerCodes, 'http:')).toEqual([undefined, 45_000, 300_000]);
+    expect(cpuLimits(workerCodes, 'do:')).toEqual([undefined, 45_000, 300_000]);
+
+    env.USER_APP_CPU_MS_OVERRIDES = 'other-test--acme=0';
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(abortFacet).toHaveBeenCalledTimes(3);
+    expect(startFacet).toHaveBeenCalledTimes(4);
+    expect(loaderGet.mock.calls.slice(-2).map(([key]) => key)).toEqual(inheritedIds);
+    expect(cpuLimits(workerCodes, 'http:')).toEqual([undefined, 45_000, 300_000]);
+    expect(cpuLimits(workerCodes, 'do:')).toEqual([undefined, 45_000, 300_000]);
+  });
+
+  it('applies a changed CPU override on an alarm-only wakeup after an RPC mounted the facet', async () => {
+    const { supervisor, env, workerCodes, facet, abortFacet, setAppAccessInfo } = setup();
+    setAppAccessInfo({
+      org_id: bundle.orgId,
+      is_public: true,
+      runtime_mode: 'dynamic',
+      bundle_r2_key: bundleR2Key,
+      bundle_sha: bundleSha,
+    });
+    await expect(supervisor.rpcCall(identity, 'read', [])).resolves.toBe('rpc');
+    env.USER_APP_CPU_MS_OVERRIDES = `${appId}=0`;
+
+    await supervisor.alarm();
+    await supervisor.alarm();
+
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledTimes(2);
+    expect(abortFacet).toHaveBeenCalledExactlyOnceWith('main', expect.any(Error));
+    expect(cpuLimits(workerCodes, 'do:')).toEqual([undefined, 300_000]);
+    expect(cpuLimits(workerCodes, 'http:')).toEqual([]);
+  });
+});
+
 describe('Migration importer verification', () => {
   it('supports the verification queries against real Durable Object SQLite storage', async () => {
     const stub = testEnv.ORG.get(testEnv.ORG.idFromName('migration-importer-verification-sql'));

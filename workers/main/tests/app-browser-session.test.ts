@@ -34,6 +34,9 @@ function createFakePage(overrides: Partial<Record<string, unknown>> = {}) {
       existing.push(listener);
       listeners.set(event, existing);
     },
+    off(event: string, listener: Listener) {
+      listeners.set(event, (listeners.get(event) ?? []).filter((existing) => existing !== listener));
+    },
     emit(event: string, ...args: unknown[]) {
       for (const listener of listeners.get(event) ?? []) listener(...args);
     },

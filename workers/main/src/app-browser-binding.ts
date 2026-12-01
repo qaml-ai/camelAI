@@ -1,5 +1,5 @@
 import { RpcTarget, WorkerEntrypoint } from 'cloudflare:workers';
-import type { Browser, HTTPResponse, KeyInput, Page } from '@cloudflare/puppeteer';
+import type { Browser, HTTPRequest, HTTPResponse, KeyInput, Page } from '@cloudflare/puppeteer';
 import type { CodeModeToolsProps } from './code-mode-tools.js';
 import type { OrgDO } from './auth.js';
 import {
@@ -568,12 +568,30 @@ export class AppBrowserSession extends RpcTarget {
       // and HTTP error statuses are returned (not thrown) so tests can assert on
       // 404/500 pages.
       await state.authorizeNavigation?.(new URL(targetUrl));
-      const response = await state.page.goto(targetUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: BROWSER_SESSION_NAVIGATION_TIMEOUT_MS,
-      });
+      // Every top-level document this navigation requested, redirects
+      // included: a sign-in hop can be followed by an identity provider's own
+      // client-side redirects, which leave it out of the response's chain.
+      const navigations: string[] = [];
+      const onRequest = (request: HTTPRequest) => {
+        if (request.isNavigationRequest() && request.frame() === state.page.mainFrame()) {
+          navigations.push(request.url());
+        }
+      };
+      state.page.on('request', onRequest);
+      let response: HTTPResponse | null;
+      try {
+        response = await state.page.goto(targetUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: BROWSER_SESSION_NAVIGATION_TIMEOUT_MS,
+        });
+      } finally {
+        state.page.off('request', onRequest);
+      }
       const status = response?.status() ?? null;
-      assertPrivateAppAccessGranted(state, targetUrl, state.page.url(), status, redirectChainUrls(response));
+      assertPrivateAppAccessGranted(state, targetUrl, state.page.url(), status, [
+        ...redirectChainUrls(response),
+        ...navigations,
+      ]);
       return { url: state.page.url(), status };
     });
   }

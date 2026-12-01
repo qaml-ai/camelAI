@@ -144,11 +144,25 @@ interface FakePageState {
   interception: boolean;
 }
 
-function fakeBrowser(options: { redirectToSignIn?: boolean; landOn?: string; redirectChain?: string[] } = {}) {
+function fakeBrowser(options: {
+  redirectToSignIn?: boolean;
+  landOn?: string;
+  redirectChain?: string[];
+  /** Top-level navigation requests the goto makes (redirect hops included). */
+  navigations?: string[];
+} = {}) {
   const state: FakePageState = { url: 'about:blank', cookies: [], gotoUrls: [], viewports: [], interception: false };
+  const handlers = new Map<string, Set<(value: unknown) => void>>();
+  const mainFrame = {};
   const page = {
-    on: vi.fn(),
-    off: vi.fn(),
+    on: vi.fn((event: string, handler: (value: unknown) => void) => {
+      if (!handlers.has(event)) handlers.set(event, new Set());
+      handlers.get(event)!.add(handler);
+    }),
+    off: vi.fn((event: string, handler: (value: unknown) => void) => {
+      handlers.get(event)?.delete(handler);
+    }),
+    mainFrame: () => mainFrame,
     url: () => state.url,
     viewport: () => state.viewports.at(-1) ?? null,
     setViewport: vi.fn(async (viewport: { width: number; height: number }) => {
@@ -163,6 +177,10 @@ function fakeBrowser(options: { redirectToSignIn?: boolean; landOn?: string; red
     }),
     goto: vi.fn(async (url: string) => {
       state.gotoUrls.push(url);
+      for (const navigation of options.navigations ?? []) {
+        const request = { url: () => navigation, isNavigationRequest: () => true, frame: () => mainFrame };
+        for (const handler of handlers.get('request') ?? []) handler(request);
+      }
       state.url = options.landOn ?? (options.redirectToSignIn ? 'https://camelai.com/auth/worker?state=abc' : url);
       const chain = (options.redirectChain ?? []).map((chained) => ({ url: () => chained }));
       return { status: () => 200, request: () => ({ redirectChain: () => chain }) };
@@ -315,6 +333,15 @@ describe('agent browser sessions on private apps', () => {
     ['the login page /auth/worker sends a signed-out browser to', { landOn: 'https://camelai.com/login?redirect=%2Fauth%2Fworker%3Fstate%3Dabc' }],
     ['an identity proxy login whose return path is /auth/worker', {
       landOn: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/staging.camelai.com?kid=k&redirect_url=%2Fauth%2Fworker%3Fstate%3Dabc',
+    }],
+    ['an identity provider reached through /auth/worker and client-side redirects', {
+      landOn: 'https://accounts.google.com/v3/signin/identifier?redirect_uri=https%3A%2F%2Fteam.cloudflareaccess.com%2Fcdn-cgi%2Faccess%2Fcallback',
+      navigations: [
+        `https://private-app-${ORG_SLUG}.camelai.app/`,
+        'https://staging.camelai.com/auth/worker?state=abc',
+        'https://team.cloudflareaccess.com/cdn-cgi/access/login/staging.camelai.com',
+        'https://accounts.google.com/v3/signin/identifier',
+      ],
     }],
     ['any page reached through /auth/worker', {
       landOn: 'https://camelai.com/elsewhere',

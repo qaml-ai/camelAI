@@ -144,7 +144,7 @@ interface FakePageState {
   interception: boolean;
 }
 
-function fakeBrowser(options: { redirectToSignIn?: boolean } = {}) {
+function fakeBrowser(options: { redirectToSignIn?: boolean; landOn?: string; redirectChain?: string[] } = {}) {
   const state: FakePageState = { url: 'about:blank', cookies: [], gotoUrls: [], viewports: [], interception: false };
   const page = {
     on: vi.fn(),
@@ -163,8 +163,9 @@ function fakeBrowser(options: { redirectToSignIn?: boolean } = {}) {
     }),
     goto: vi.fn(async (url: string) => {
       state.gotoUrls.push(url);
-      state.url = options.redirectToSignIn ? 'https://camelai.com/auth/worker?state=abc' : url;
-      return { status: () => 200 };
+      state.url = options.landOn ?? (options.redirectToSignIn ? 'https://camelai.com/auth/worker?state=abc' : url);
+      const chain = (options.redirectChain ?? []).map((chained) => ({ url: () => chained }));
+      return { status: () => 200, request: () => ({ redirectChain: () => chain }) };
     }),
     close: vi.fn(async () => {}),
   };
@@ -308,6 +309,32 @@ describe('agent browser sessions on private apps', () => {
       /did not accept the browser's preview credential on kitesurf/,
     );
     expect(fake.browser.close).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the login page /auth/worker sends a signed-out browser to', { landOn: 'https://camelai.com/login?redirect=%2Fauth%2Fworker%3Fstate%3Dabc' }],
+    ['an identity proxy login whose return path is /auth/worker', {
+      landOn: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/staging.camelai.com?kid=k&redirect_url=%2Fauth%2Fworker%3Fstate%3Dabc',
+    }],
+    ['any page reached through /auth/worker', {
+      landOn: 'https://camelai.com/elsewhere',
+      redirectChain: [`https://private-app-${ORG_SLUG}.camelai.app/`, 'https://camelai.com/auth/worker?state=abc'],
+    }],
+  ])('fails when the sign-in redirect ends on %s', async (_label, landing) => {
+    const { env } = appEnv();
+    const fake = fakeBrowser(landing);
+    puppeteerMock.connect.mockResolvedValue(fake.browser);
+    await expect(launchAppBrowserSession(env as never, CONTEXT, { scriptName: 'private-app' })).rejects.toThrow(
+      /did not accept the browser's preview credential on kitesurf/,
+    );
+  });
+
+  it('does not mistake an app redirecting to an unrelated site for sign-in', async () => {
+    const { env } = appEnv();
+    const fake = fakeBrowser({ landOn: 'https://accounts.example.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fexample.com%2Fcallback' });
+    puppeteerMock.connect.mockResolvedValue(fake.browser);
+    const session = await launchAppBrowserSession(env as never, CONTEXT, { scriptName: 'private-app' });
+    expect(appBrowserSessionEngine(session)).toBe('kitesurf');
   });
 
   it('refreshes the preview cookie and restores the launch viewport on every reconnect', async () => {

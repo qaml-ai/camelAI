@@ -1,5 +1,5 @@
 import { RpcTarget, WorkerEntrypoint } from 'cloudflare:workers';
-import type { Browser, KeyInput, Page } from '@cloudflare/puppeteer';
+import type { Browser, HTTPResponse, KeyInput, Page } from '@cloudflare/puppeteer';
 import type { CodeModeToolsProps } from './code-mode-tools.js';
 import type { OrgDO } from './auth.js';
 import {
@@ -360,20 +360,14 @@ function assertPrivateAppAccessGranted(
   targetUrl: string,
   finalUrl: string,
   status: number | null,
+  redirectChainUrls: readonly string[] = [],
 ): void {
   if (!state.authorizeNavigation) return;
   const target = new URL(targetUrl);
   const route = resolveWorkspaceAppRoute(state.hostIndex, target.hostname);
   if (!route || route.isPublic) return;
-  let landed: URL | null = null;
-  try {
-    landed = new URL(finalUrl);
-  } catch {
-    landed = null;
-  }
-  const redirectedToSignIn = landed !== null
-    && !isWorkspaceAppHostname(state.hostIndex, landed.hostname)
-    && landed.pathname.startsWith('/auth/worker');
+  const redirectedToSignIn = [finalUrl, ...redirectChainUrls]
+    .some((url) => isPlatformSignInUrl(state.hostIndex, url));
   if (redirectedToSignIn) {
     throw new Error(
       `the private app ${route.scriptName} did not accept the browser's preview credential on ${state.engine}`
@@ -381,6 +375,38 @@ function assertPrivateAppAccessGranted(
         + (state.engine === 'kitesurf' ? '. Relaunch with engine "chromium" if this persists.' : ''),
     );
   }
+}
+
+/**
+ * The dispatcher's sign-in hop for a private app: the main app's
+ * /auth/worker, or wherever that sends a browser with no session — /login
+ * with redirect=/auth/worker..., or an identity proxy (Cloudflare Access on
+ * staging) whose login URL carries /auth/worker as its return path.
+ */
+function isPlatformSignInUrl(hostIndex: WorkspaceAppHostIndex, value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (isWorkspaceAppHostname(hostIndex, url.hostname)) return false;
+  if (url.pathname.startsWith('/auth/worker')) return true;
+  for (const param of url.searchParams.values()) {
+    if (param.startsWith('/auth/worker')) return true;
+    try {
+      if (new URL(param).pathname.startsWith('/auth/worker')) return true;
+    } catch {
+      // Not an absolute URL.
+    }
+  }
+  return false;
+}
+
+/** The URLs a navigation was redirected through, when the engine reports them. */
+function redirectChainUrls(response: HTTPResponse | null): string[] {
+  if (typeof response?.request !== 'function') return [];
+  return response.request().redirectChain().map((request) => request.url());
 }
 
 /** The engine a session runs on (module-scoped so it is not on the RPC surface). */
@@ -547,7 +573,7 @@ export class AppBrowserSession extends RpcTarget {
         timeout: BROWSER_SESSION_NAVIGATION_TIMEOUT_MS,
       });
       const status = response?.status() ?? null;
-      assertPrivateAppAccessGranted(state, targetUrl, state.page.url(), status);
+      assertPrivateAppAccessGranted(state, targetUrl, state.page.url(), status, redirectChainUrls(response));
       return { url: state.page.url(), status };
     });
   }

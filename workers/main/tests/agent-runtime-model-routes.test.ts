@@ -168,15 +168,49 @@ describe("runtimeModelRoute", () => {
 });
 
 describe("v2 BYOK and Codex routing", () => {
-  it("maps Codex, Bedrock Mantle, and hosted wire scopes for v2", () => {
+  it("runs Bedrock Claude on v2 as its inference profile, on the org's second-generation scope", () => {
     expect(v2RuntimeRouteTarget({ kind: "codex", model: "chiridion/openai-codex/gpt-6-luna" }, "org1"))
-      .toEqual({ model: "openai-codex/gpt-6-luna", keyScope: "org_org1" });
+      .toEqual({ model: "openai-codex/gpt-6-luna", keyScope: "org_org1.g2" });
     expect(v2RuntimeRouteTarget({ kind: "scope", model: "amazon-bedrock/us.anthropic.claude-opus-5-5", keyScope: "org_org1" }, "org1"))
-      .toEqual({ model: "amazon-bedrock/anthropic.claude-opus-5-5", keyScope: "org_org1" });
+      .toEqual({ model: "amazon-bedrock/us.anthropic.claude-opus-5-5", keyScope: "org_org1.g2" });
     expect(v2RuntimeRouteTarget({ kind: "scope", model: "amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", keyScope: "org_org1" }, "org1"))
-      .toEqual({ model: "amazon-bedrock/anthropic.claude-haiku-4-5", keyScope: "org_org1" });
+      .toEqual({ model: "amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", keyScope: "org_org1.g2" });
+    expect(v2RuntimeRouteTarget({ kind: "scope", model: "bedrock-openai-us-east-1/gpt-5.6-terra", keyScope: "org_org1" }, "org1"))
+      .toEqual({ model: "bedrock-openai-us-east-1/gpt-5.6-terra", keyScope: "org_org1.g2" });
+    expect(v2RuntimeRouteTarget({ kind: "scope", model: "azure/gpt-6.1-terra", keyScope: "hosted" }, "org1"))
+      .toEqual({ model: "azure/gpt-6.1-terra", keyScope: "hosted" });
     expect(v2WireKeyScope("hosted")).toBeNull();
-    expect(v2WireKeyScope("org_org1")).toBe("org_org1");
+    expect(v2WireKeyScope("org_org1.g2")).toBe("org_org1.g2");
     expect(v2WireKeyScope(null)).toBeNull();
+  });
+
+  // The ids a us-east-1 Bedrock org's v2 agents run, each verified through camelRun v2 against
+  // bedrock-runtime's Anthropic endpoint on 2026-12-01 (none is served by bedrock-mantle but Opus 5.5).
+  it.each([
+    ["us-east-1", "claude-opus-5-5", "us.anthropic.claude-opus-5-5"],
+    ["us-east-1", "claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5"],
+    ["us-east-1", "claude-haiku-5-5", "global.anthropic.claude-haiku-5-5"],
+    ["us-east-1", "claude-fable-5-1", "us.anthropic.claude-fable-5-1"],
+    ["eu-west-1", "claude-opus-5-5", "eu.anthropic.claude-opus-5-5"],
+    ["eu-west-1", "claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5"],
+    ["eu-west-1", "claude-fable-5-1", "global.anthropic.claude-fable-5-1"],
+    ["ap-northeast-1", "claude-opus-5-5", "jp.anthropic.claude-opus-5-5"],
+    ["ap-southeast-2", "claude-haiku-5-5", "global.anthropic.claude-haiku-5-5"],
+  ])("gives a v2 agent in %s on %s the model %s", (region, picked, profile) => {
+    const mapping = new PiModelMapping();
+    const route = runtimeModelRoute(config({
+      usageProvider: "bedrock",
+      model: { provider: "custom", api: "anthropic-messages", id: mapping.bedrockClaudeModel(picked), baseUrl: mapping.bedrockAnthropicMessagesBaseUrl(region) },
+    }), org);
+    expect(route).not.toBeNull();
+    expect(runtimeAgentModel({ orgId: "org1" } as never, route!, "opus-5.5" as never, "v2")).toMatchObject({
+      model: `amazon-bedrock/${profile}`,
+      keyScope: "org_org1.g2",
+    });
+    // v1 keeps running the same id on the first-generation scope.
+    expect(runtimeAgentModel({ orgId: "org1", workspaceId: "w", threadId: "t" } as never, route!, "opus-5.5" as never, "v1")).toMatchObject({
+      model: `amazon-bedrock/${profile}`,
+      keyScope: "org_org1",
+    });
   });
 });

@@ -10257,7 +10257,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
     if (orgId && chatEnv.AGENT_RUNTIME_V2_API_TOKEN) {
       this.ctx.waitUntil(
-        syncV2OrgKeyScope(chatEnv, orgId, providerConfig).catch((error) => {
+        syncV2OrgKeyScope(chatEnv, orgId, providerConfig, undefined, { providerChanged: true }).catch((error) => {
           console.error("[OrgDO] agent runtime v2 key scope sync failed", {
             orgId,
             error: error instanceof Error ? error.message : String(error),

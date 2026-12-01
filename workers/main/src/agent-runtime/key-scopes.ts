@@ -48,6 +48,22 @@ export function orgKeyScope(orgId: string): string {
   return `org_${orgId}`;
 }
 
+/**
+ * The org's key scope on camelRun v2. Its second generation (`.g2`) holds the
+ * amazon-bedrock record at bedrock-runtime's Anthropic endpoint, run with
+ * inference-profile ids; the first (`org_<id>`) held it at bedrock-mantle's,
+ * run with bare ids. Each id only works on its own endpoint, so a new scope
+ * name, not an update of the old one, moves an org: an agent's model and key
+ * scope change in one configuration (and each run names its scope), so no
+ * request pairs a model id with the other endpoint, whatever a release still
+ * running the first generation, or a run it started, does meanwhile. The first
+ * generation is deleted a day after the second is first synced
+ * (syncV2OrgKeyScope), or at once when the org changes its provider.
+ */
+export function v2OrgKeyScope(orgId: string): string {
+  return `${orgKeyScope(orgId)}.g2`;
+}
+
 export interface KeyScopeEnv extends RuntimeApiEnv, SelfhostAiProviderEnv {
   APP_KV: KVNamespace;
   ORG: DurableObjectNamespace;
@@ -476,12 +492,14 @@ function v2EntriesFromScope(entries: ScopeEntries, codex?: CodexRoute | null): R
   const out: Record<string, V2ScopeProviderPayload> = {};
   for (const [name, entry] of Object.entries(entries.providers)) {
     if (name === "amazon-bedrock") {
-      // Bedrock Mantle serves standard Anthropic Messages API at /anthropic/v1/messages with the Bedrock bearer key.
-      const regionMatch = /^https:\/\/bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com\/?$/.exec(entry.baseUrl ?? "");
-      const region = regionMatch?.[1] ?? "us-east-1";
+      // bedrock-runtime serves the Anthropic Messages API at /anthropic/v1/messages (x-api-key: the Bedrock API
+      // key) for every current Claude, by inference-profile id (model-routes.ts, bedrockInferenceProfileId).
+      // bedrock-mantle's /anthropic takes bare ids but serves neither Sonnet 5.5, Haiku 5.5 nor Fable 5.1.
+      const region = BEDROCK_RUNTIME_BASE_URL.exec(entry.baseUrl ?? "")?.[1];
+      if (!region) throw new Error("The org's Bedrock key scope entry names no bedrock-runtime region");
       out["amazon-bedrock"] = {
         apiKey: entry.apiKey ?? "",
-        baseUrl: `https://bedrock-mantle.${region}.api.aws/anthropic`,
+        baseUrl: `https://bedrock-runtime.${region}.amazonaws.com/anthropic`,
         apiStyle: "anthropic",
       };
       continue;
@@ -529,6 +547,9 @@ function v2EntriesFromScope(entries: ScopeEntries, codex?: CodexRoute | null): R
   }
   return out;
 }
+
+/** bedrock-runtime in a region (the region captured): the org's amazon-bedrock scope entry (scopeEntries). */
+const BEDROCK_RUNTIME_BASE_URL = /^https:\/\/bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com\/?$/;
 
 const syncedV2Key = (scope: string) => `agent_runtime_v2_key_scope:${scope}`;
 const syncedV2Here = new Map<string, { print: string; at: number }>();
@@ -580,20 +601,70 @@ export async function syncV2KeyScope(
   syncedV2Here.set(scope, { print, at: Date.now() });
 }
 
+/**
+ * Sync the org's v2 key scope (v2OrgKeyScope), then retire its first
+ * generation. `providerChanged`: the org just changed its provider settings,
+ * so the first generation's copy of its old key goes at once.
+ */
 export async function syncV2OrgKeyScope(
   env: ChatEnv,
   orgId: string,
   record?: ProviderRecord,
   codex?: CodexRoute | null,
+  options: { providerChanged?: boolean } = {},
 ): Promise<void> {
   const selfhost = await selfhostScopeProviders(env);
   if (selfhost) {
-    await syncV2KeyScope(env, orgKeyScope(orgId), selfhost, codex);
+    await syncV2KeyScope(env, v2OrgKeyScope(orgId), selfhost, codex);
+  } else {
+    const current = record !== undefined
+      ? record
+      : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(): Promise<ProviderRecord> })
+          .getLlmProviderConfig();
+    await syncV2KeyScope(env, v2OrgKeyScope(orgId), await orgScopeProviders(env, current), codex);
+  }
+  // Never fails the sync: an undeleted first generation is retried by a later one.
+  await retireFirstGenerationV2Scope(env, orgId, options.providerChanged === true).catch((error: unknown) => {
+    console.warn("[key-scopes] could not retire the org's first-generation v2 key scope", {
+      orgId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
+/** How long the first-generation scope outlives the second: runs a release before this one started finish on it. */
+export const FIRST_GENERATION_V2_SCOPE_GRACE_MS = 24 * 60 * 60_000;
+
+/** Orgs (in this isolate) whose first-generation scope is gone, or is not due to go before the time given. */
+const firstGenerationRetired = new Map<string, number>();
+
+/**
+ * Delete the org's first-generation v2 scope (`org_<id>`, bedrock-mantle
+ * records) once the grace has passed since the second was synced: agents of a
+ * release that ran on it are moved to the second by their next send, and
+ * until then a run it started (or a send it still serves) keeps its own
+ * consistent records. At once when `now` (a provider change).
+ */
+async function retireFirstGenerationV2Scope(env: ChatEnv, orgId: string, now: boolean): Promise<void> {
+  const legacy = orgKeyScope(orgId);
+  const due = firstGenerationRetired.get(orgId);
+  if (!now && due !== undefined && Date.now() < due) return;
+  const synced = await env.APP_KV.get<{ fingerprint: string; providers: string[]; retireAfter?: number }>(syncedV2Key(legacy), "json");
+  if (!synced) {
+    if (firstGenerationRetired.size >= SYNCED_HERE_MAX) firstGenerationRetired.clear();
+    firstGenerationRetired.set(orgId, Number.POSITIVE_INFINITY);
     return;
   }
-  const current = record !== undefined
-    ? record
-    : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(): Promise<ProviderRecord> })
-        .getLlmProviderConfig();
-  await syncV2KeyScope(env, orgKeyScope(orgId), await orgScopeProviders(env, current), codex);
+  if (!now && (synced.retireAfter === undefined || Date.now() < synced.retireAfter)) {
+    const retireAfter = synced.retireAfter ?? Date.now() + FIRST_GENERATION_V2_SCOPE_GRACE_MS;
+    if (synced.retireAfter === undefined) await env.APP_KV.put(syncedV2Key(legacy), JSON.stringify({ ...synced, retireAfter }));
+    if (firstGenerationRetired.size >= SYNCED_HERE_MAX) firstGenerationRetired.clear();
+    firstGenerationRetired.set(orgId, retireAfter);
+    return;
+  }
+  await v2Json(env, `/key-scopes/${encodeURIComponent(legacy)}`, { method: "DELETE" });
+  await env.APP_KV.delete(syncedV2Key(legacy));
+  syncedV2Here.delete(legacy);
+  if (firstGenerationRetired.size >= SYNCED_HERE_MAX) firstGenerationRetired.clear();
+  firstGenerationRetired.set(orgId, Number.POSITIVE_INFINITY);
 }

@@ -29,6 +29,7 @@ import {
   customEndpointRunsOnRuntime,
   orgKeyScope,
   runtimeModelId,
+  v2OrgKeyScope,
 } from "./key-scopes";
 
 export type RuntimeModelRoute =
@@ -46,15 +47,15 @@ export function v2RuntimeRouteTarget(
   if (route.kind === "codex") {
     const prefix = `${RUNTIME_MODEL_ENDPOINT}/openai-codex/`;
     const modelId = route.model.startsWith(prefix) ? route.model.slice(prefix.length) : route.model;
-    return { model: `openai-codex/${modelId}`, keyScope: orgKeyScope(orgId) };
+    return { model: `openai-codex/${modelId}`, keyScope: v2OrgKeyScope(orgId) };
   }
-  if (route.model.startsWith("amazon-bedrock/")) {
-    const rest = route.model.slice("amazon-bedrock/".length);
-    const stripped = rest.replace(/^(?:us|eu|apac|jp|au|global)\./, "");
-    const bare = BEDROCK_MANTLE_IDS[stripped] ?? stripped;
-    return { model: `amazon-bedrock/${bare}`, keyScope: route.keyScope };
-  }
-  return { model: route.model, keyScope: route.keyScope };
+  // Bedrock Claude runs as the inference-profile id runtimeModelRoute names
+  // (`us.`/`eu.`/`jp.`/`au.`/`global.`): the scope's amazon-bedrock record is
+  // bedrock-runtime's Anthropic endpoint, which takes only those (key-scopes.ts,
+  // v2EntriesFromScope). The org's scope is v2's generation of it, whose
+  // records are always the shape this id needs.
+  const keyScope = route.keyScope === orgKeyScope(orgId) ? v2OrgKeyScope(orgId) : route.keyScope;
+  return { model: route.model, keyScope };
 }
 
 /** The tenant model endpoint in the runtime that is chiridion's Codex forwarder. */
@@ -117,10 +118,6 @@ const BEDROCK_CONVERSE_IDS: Record<string, string> = {
   "anthropic.claude-haiku-4-5": "anthropic.claude-haiku-4-5-20251001-v1:0",
 };
 
-const BEDROCK_MANTLE_IDS: Record<string, string> = Object.fromEntries(
-  Object.entries(BEDROCK_CONVERSE_IDS).map(([mantleId, converseId]) => [converseId, mantleId]),
-);
-
 /**
  * The geographic cross-region inference profiles Bedrock offers for each Claude model chiridion
  * resolves, as the runtime's catalog (Pi 0.87.1) lists them and `aws bedrock
@@ -147,9 +144,11 @@ function bedrockGeo(region: string): string | undefined {
 }
 
 /**
- * Converse on bedrock-runtime takes Claude through a cross-region inference profile: the region's
- * geography (`us.`/`eu.`/`jp.`/`au.`) + the model id where Bedrock has one, `global.` otherwise.
- * The bedrock-mantle endpoint chiridion's own loop uses takes the bare id.
+ * bedrock-runtime (Converse on v1, its Anthropic Messages endpoint on v2) takes Claude through a
+ * cross-region inference profile: the region's geography (`us.`/`eu.`/`jp.`/`au.`) + the model id
+ * where Bedrock has one, `global.` otherwise. Bare ids are refused there ("on-demand throughput
+ * isn't supported"). The bedrock-mantle endpoint chiridion's own loop uses takes the bare id, and
+ * serves neither Sonnet 5.5, Haiku 5.5 nor Fable 5.1.
  */
 export function bedrockInferenceProfileId(modelId: string, region: string): string {
   if (/^(us|eu|apac|jp|au|global)\./.test(modelId)) return modelId;

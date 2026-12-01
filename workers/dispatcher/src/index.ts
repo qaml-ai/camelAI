@@ -73,19 +73,24 @@ import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
   signMigrationRequest,
+  sha256HexString,
   verifyMigrationSignature,
 } from './dynamic/migration-protocol';
 import { dynamicSecretsR2Key, encryptSecretsPayload } from './dynamic/secret-crypto';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
 import { createRouterDiagnostic, diagnosticId } from './dynamic/router-diagnostics';
 import { normalizeImportError } from './dynamic/import-errors';
-import { disposeRpcResource, forwardRpcResult } from '../../main/src/rpc-result';
+import { disposeRpcResource, forwardRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../main/src/rpc-result';
 import {
   LEGACY_CONFLICT_PATH, legacyConflictSigningScope, parseLegacyConflictRequest,
   type LegacyConflictRequest,
 } from './dynamic/legacy-conflict-protocol';
 import { canonicalLegacyName } from './dynamic/hex-routing';
 import { assertValidClassIdentifier } from './dynamic/wrapper-generator';
+import { assertLiveExecutionPolicy } from './dynamic/live-execution-policy';
+import { deriveLiveSourceSecret } from './dynamic/live-protocol';
+import { acquireLiveMutation, assertNoLiveMigration, releaseLiveMutation, finishLiveApp, readLiveObjectOwnership, resolveLiveOwnership } from './dynamic/live-ownership';
+import { decodeLiveValue, encodeLiveValue, decodeLiveRequest } from './dynamic/live-wire';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
 export { CamelAiService } from '../../main/src/camelai-service';
@@ -151,6 +156,7 @@ interface Env extends UserAppCostControlsEnv {
   MAIN_APP_URL?: string;
   CF_ACCOUNT_ID?: string;
   CF_DISPATCH_NAMESPACE?: string;
+  LIVE_MIGRATION_SCRIPT?: string;
   CF_GATEWAY_NAME?: string;
   CF_GATEWAY_TOKEN?: string;
   AI_GATEWAY_AUTH_TOKEN?: string;
@@ -1259,6 +1265,80 @@ async function fetchPlatformWorkspaceApp(
   );
 }
 
+/** Internal WfP service binding: no public same-zone subrequest is involved. */
+export class LiveMigrationAuthority extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    return await handleLiveAuthority(request, this.env, this.ctx) ?? new Response('Not found', { status: 404 });
+  }
+}
+export async function handleLiveAuthority(request: Request, env: Env, scope: RpcStreamForwardScope): Promise<Response | null> {
+  const url = new URL(request.url);
+    if (['/__chiridion_migrate/live-ownership', '/__chiridion_migrate/live-forward', '/__chiridion_migrate/live-probe'].includes(url.pathname) && request.method === 'POST') {
+      const bodyText = await request.text();
+      if (new TextEncoder().encode(bodyText).byteLength > 4 * 1024 * 1024) return new Response('Live RPC envelope exceeds 4 MiB', { status: 413 });
+      try {
+        const body = JSON.parse(bodyText) as { dispatchScriptName: string; className: string; objectId: string; migrationId: string; kind?: string; method?: string; args?: unknown; request?: Parameters<typeof decodeLiveRequest>[0]; hop?: number };
+        if (![body.dispatchScriptName, body.className, body.objectId, body.migrationId].every(v => typeof v === 'string' && v.length > 0 && v.length <= 256)) return new Response('Invalid identity', { status: 400 });
+        const master = env.MIGRATION_HMAC_SECRET?.trim();
+        const valid = master && await verifyMigrationSignature(await deriveLiveSourceSecret(master, body.dispatchScriptName),
+          `${url.pathname}:${await sha256HexString(bodyText)}`, request.headers.get(MIGRATION_SIG_HEADER), request.headers.get(MIGRATION_TS_HEADER));
+        if (!valid) return new Response('Forbidden', { status: 403 });
+        if (!env.R2_BUCKET) throw new Error('Live ownership authority unavailable');
+        if (url.pathname.endsWith('/live-probe')) {
+          await env.R2_BUCKET.get(`dynamic-live-gate/${encodeURIComponent(body.dispatchScriptName)}.json`);
+          return Response.json({ ok: true, app: body.dispatchScriptName, authority: 'service-binding' });
+        }
+        if (url.pathname.endsWith('/live-ownership')) {
+          const result = await resolveLiveOwnership(env.R2_BUCKET, body.dispatchScriptName, body, body.migrationId);
+          return Response.json({ ownership: result.ownership, migrationId: body.migrationId });
+        }
+        const pointer = await readLiveObjectOwnership(env.R2_BUCKET, body.dispatchScriptName, body.className, body.objectId);
+        if (!pointer || pointer.live_migration.migrationId !== body.migrationId || pointer.live_migration.state !== 'committed') {
+          return new Response('Object ownership has not committed', { status: 503, headers: { 'Retry-After': '1' } });
+        }
+        if (!env.TENANT_DO_SUPERVISOR) throw new Error('Dynamic supervisor unavailable');
+        if (!Number.isInteger(body.hop) || body.hop! < 1 || body.hop! > 4) throw new Error('Invalid live forwarding hop');
+        const objectId = pointer.live_migration.objectId;
+        const supervisorKey = `${body.dispatchScriptName}:${body.className}:${objectId}`;
+        const identity = { supervisorKey, dispatchScriptName: body.dispatchScriptName, className: body.className, objectId,
+          bundleR2Key: pointer.bundle_r2_key, runtimeMode: 'dynamic' as const };
+        const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+        if (body.kind === 'rpc') {
+          if (!body.method || body.method === 'fetch' || body.method.startsWith('__chiridion')) throw new Error('Invalid forwarded RPC method');
+          const args = decodeLiveValue(body.args);
+          if (!Array.isArray(args)) throw new Error('Invalid forwarded RPC arguments');
+          try {
+            // Keep failures as data across the supervisor hop, then detach both
+            // the JSON result and any customer error before disposing its pipeline.
+            // Encode inside unwrap: live RPC cannot transport streams/capabilities.
+            const value = await forwardRpcResult(scope,
+              stub.rpcCall(identity, body.method, args, { errorsAsValues: true }),
+              (reply) => encodeLiveValue(unwrapRpcOutcome(reply)));
+            return Response.json({ ok: true, value });
+          } catch (error) {
+            return Response.json({ ok: false, customerError: true, name: error instanceof Error ? error.name : 'Error', error: error instanceof Error ? error.message : String(error) }, { status: 422 });
+          } finally {
+            disposeRpcResource(stub);
+          }
+        }
+        if (body.kind !== 'fetch' || !body.request) throw new Error('Invalid forwarded request');
+        const forwarded = decodeLiveRequest(body.request);
+        forwarded.headers.set('x-chiridion-app-id', body.dispatchScriptName);
+        forwarded.headers.set('x-chiridion-do-class', body.className);
+        forwarded.headers.set('x-chiridion-do-id', objectId);
+        forwarded.headers.set('x-chiridion-supervisor-key', supervisorKey);
+        forwarded.headers.set('x-chiridion-runtime-mode', 'dynamic');
+        forwarded.headers.set('x-chiridion-live-forward', String(body.hop));
+        try { return await stub.fetch(forwarded); }
+        catch (error) { return Response.json({ customerError: true, name: error instanceof Error ? error.name : 'Error', error: error instanceof Error ? error.message : String(error) }, { status: 500 }); }
+      } catch (error) {
+        return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) }, { status: 503, headers: { 'Retry-After': '1' } });
+      }
+    }
+
+  return null;
+}
+
 /**
  * Default dispatcher entrypoint: public HTTP routing via fetch(), trusted platform
  * workspace-app fetches via fetchWorkspaceApp() RPC from the main app worker.
@@ -1277,6 +1357,91 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
     const ctx = this.ctx;
     const url = new URL(request.url);
     const hostname = getRequestHostname(request, url);
+
+    // Observational only. Do not resolve a name, import, initialize an identity,
+    // wake a tenant constructor, or manufacture a destination to make this pass.
+    if (url.pathname === '/__chiridion_migrate/verify-read' && request.method === 'GET') {
+      const script = url.searchParams.get('dispatchScriptName') ?? '';
+      const className = url.searchParams.get('className') ?? '';
+      const objectId = url.searchParams.get('objectId') ?? '';
+      const sourceHexId = url.searchParams.get('sourceHexId') ?? '';
+      if (!/^[A-Za-z0-9_-]+--[A-Za-z0-9_-]+$/.test(script) ||
+        !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(className) ||
+        !objectId || objectId.length > 256 || objectId.includes(':') && !/^(?:name|unique):[^:]+$/.test(objectId) ||
+        !/^[0-9a-f]{64}$/.test(sourceHexId)) {
+        return Response.json({ ok: false, errorCode: 'READ_ONLY_IDENTITY_INVALID' }, { status: 400 });
+      }
+      const secret = env.MIGRATION_HMAC_SECRET?.trim();
+      const valid = secret && await verifyMigrationSignature(secret,
+        `verify-read:${script}:${className}:${objectId}:${sourceHexId}`,
+        request.headers.get(MIGRATION_SIG_HEADER), request.headers.get(MIGRATION_TS_HEADER));
+      if (!valid) return new Response('Forbidden', { status: 403 });
+      if (!env.TENANT_DO_SUPERVISOR) return Response.json({ ok: false, errorCode: 'READ_ONLY_UNAVAILABLE' }, { status: 409 });
+      const supervisorKey = `${script}:${className}:${objectId}`;
+      const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+      try {
+        const result = await forwardRpcResult(ctx, stub.getReadOnlySqlSnapshot({ dispatchScriptName: script, className, objectId, sourceHexId }));
+        return Response.json({ ok: true, ...result });
+      } catch {
+        return Response.json({ ok: false, errorCode: 'READ_ONLY_DESTINATION_NOT_VERIFIABLE' }, { status: 409 });
+      } finally {
+        disposeRpcResource(stub);
+      }
+    }
+
+    if (url.pathname === '/__chiridion_migrate/live' && request.method === 'POST') {
+      const bodyText = await request.text();
+      const secret = env.MIGRATION_HMAC_SECRET?.trim();
+      const canonical = `${url.pathname}:${await sha256HexString(bodyText)}`;
+      const valid = secret && await verifyMigrationSignature(secret, canonical,
+        request.headers.get(MIGRATION_SIG_HEADER), request.headers.get(MIGRATION_TS_HEADER));
+      if (!valid) return new Response('Forbidden', { status: 403 });
+      if (!env.TENANT_DO_SUPERVISOR) return Response.json({ ok: false, error: 'TENANT_DO_SUPERVISOR not configured' }, { status: 500 });
+      try {
+        const body = JSON.parse(bodyText) as {
+          dispatchScriptName: string; className: string; objectId: string; bundleR2Key?: string;
+          migrationId: string; action: 'claim' | 'cancel-claim' | 'start' | 'step' | 'status' | 'verify' | 'switch' | 'abort' | 'finish' | 'restore-done' | 'mutation-check' | 'mutation-acquire' | 'mutation-release'; force?: boolean;
+          budgetMs?: number; pageSize?: number; fenceMs?: number;
+          inventory?: Array<{ className: string; objectId: string }>;
+          restoreToken?: string; mutationToken?: string; mutationKind?: string;
+        };
+        if (![body.dispatchScriptName, body.className, body.objectId, body.migrationId].every(v => typeof v === 'string' && v.length > 0 && v.length <= 256) ||
+          !['claim', 'cancel-claim', 'start', 'step', 'status', 'verify', 'switch', 'abort', 'finish', 'restore-done', 'mutation-check', 'mutation-acquire', 'mutation-release'].includes(body.action) ||
+          [body.budgetMs, body.pageSize, body.fenceMs].some(v => v !== undefined && (!Number.isFinite(v) || v <= 0))) {
+          return Response.json({ ok: false, error: 'Invalid live migration request' }, { status: 400 });
+        }
+        if (body.action === 'mutation-check' || body.action === 'mutation-acquire' || body.action === 'mutation-release') {
+          if (!env.R2_BUCKET) throw new Error('R2 is required to exclude a live migration');
+          if (body.action === 'mutation-check') await assertNoLiveMigration(env.R2_BUCKET, body.dispatchScriptName);
+          else if (body.action === 'mutation-acquire') return Response.json({ ok: true, token: await acquireLiveMutation(env.R2_BUCKET, body.dispatchScriptName, body.mutationKind ?? 'legacy') });
+          else { if (!body.mutationToken) throw new Error('Missing mutation token'); await releaseLiveMutation(env.R2_BUCKET, body.dispatchScriptName, body.mutationToken); }
+          return Response.json({ ok: true });
+        }
+        assertLiveExecutionPolicy({ namespace: env.CF_DISPATCH_NAMESPACE, allowedScript: env.LIVE_MIGRATION_SCRIPT, script: body.dispatchScriptName });
+        if (body.action === 'restore-done') throw new Error('Plain restoration is disabled: retain the WfP bridge after abort');
+        if (body.action === 'finish') {
+          if (!env.R2_BUCKET || !Array.isArray(body.inventory) || body.inventory.some(item => !item || typeof item.className !== 'string' || typeof item.objectId !== 'string')) throw new Error('A complete object inventory is required');
+          const registry = await getWorkerAccessInfo(env.APP_KV, body.dispatchScriptName);
+          if (!registry) throw new Error('Missing WfP app registry');
+          const result = await finishLiveApp(env.R2_BUCKET, body.dispatchScriptName, registry, body.inventory);
+          let registryUpdated = false;
+          if (result.pointer) {
+            try { await env.APP_KV.put(`script:${body.dispatchScriptName}`, JSON.stringify(result.pointer)); registryUpdated = true; }
+            catch { /* R2 is committed; stale KV continues through the WfP forwarding wrapper. */ }
+          }
+          return Response.json({ ok: true, status: result.pointer ? 'app_committed' : 'objects_remaining', remaining: result.remaining, registryUpdated });
+        }
+        const prior = env.R2_BUCKET ? await readLiveObjectOwnership(env.R2_BUCKET, body.dispatchScriptName, body.className, body.objectId) : null;
+        const canonicalObjectId = prior?.live_migration.objectId ?? body.objectId;
+        const supervisorKey = `${body.dispatchScriptName}:${body.className}:${canonicalObjectId}`;
+        const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+        const result = await stub.liveMigration({ supervisorKey, dispatchScriptName: body.dispatchScriptName,
+          className: body.className, objectId: canonicalObjectId, bundleR2Key: body.bundleR2Key }, { ...body, action: body.action });
+        return Response.json({ ok: true, supervisorKey, ...result });
+      } catch (error) {
+        return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) }, { status: 409 });
+      }
+    }
 
     if (url.pathname === LEGACY_CONFLICT_PATH && request.method === 'POST') {
       let body: LegacyConflictRequest;
@@ -2295,6 +2460,13 @@ async function dispatchToWorker(
   const quarantine = quarantinedAppResponse(resolvedAccess, pageHomeUrl);
   if (quarantine) return quarantine;
 
+  // Live-migration KV is only a hint. Its strongly consistent R2 pointer decides
+  // the default route; absent/stale hints still serve through the WfP bridge.
+  if (resolvedAccess?.live_routing && !isDynamicRuntimeMode(resolvedAccess.runtime_mode) && env.R2_BUCKET) {
+    const pointer = await readDynamicCutoverPointer(env.R2_BUCKET, dispatchScriptName);
+    if (pointer) resolvedAccess = { ...resolvedAccess, ...pointer };
+  }
+
   let retryRequest: Request | undefined;
   try {
     console.log(`[dispatcher] Routing to worker: ${dispatchScriptName}`);
@@ -2406,6 +2578,7 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
 
   for (const header of [
     'X-Chiridion-Session-Id',
+    'X-Chiridion-Live-Forward',
     'CF-Access-Jwt-Assertion',
     'CF-Access-Authenticated-User-Email',
     'X-Pomerium-Jwt-Assertion',

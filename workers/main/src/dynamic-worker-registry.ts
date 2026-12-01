@@ -36,6 +36,17 @@ export interface DynamicWorkerRegistryFields {
   do_classes?: string[];
   has_assets?: boolean;
   migrated_at?: string;
+  /** Opt-in live transfer. Also pins the migrated name/hex alias without KV lag. */
+  live_migration?: {
+    migrationId: string;
+    className: string;
+    objectId: string;
+    hexId: string;
+    expiresAt: number;
+    state: 'tracking' | 'prepared' | 'committed' | 'aborted';
+  };
+  /** During per-object migration, uncopied objects continue on WfP. */
+  live_routing?: boolean;
 }
 
 export interface DynamicWorkerModule {

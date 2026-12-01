@@ -262,6 +262,7 @@ jobs:
           - { suite: workers, command: test:workers, shard: 2, total: 4 }
           - { suite: workers, command: test:workers, shard: 3, total: 4 }
           - { suite: workers, command: test:workers, shard: 4, total: 4 }
+          - { suite: read-only-snapshot, command: test:read-only-snapshot, shard: 1, total: 1 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

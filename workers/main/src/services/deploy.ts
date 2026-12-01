@@ -190,6 +190,7 @@ export async function refreshAppRegistryAfterDeploy(
         ...(existingRegistry.do_classes ? { do_classes: existingRegistry.do_classes } : {}),
         ...(existingRegistry.has_assets !== undefined ? { has_assets: existingRegistry.has_assets } : {}),
         ...(existingRegistry.migrated_at ? { migrated_at: existingRegistry.migrated_at } : {}),
+        ...(existingRegistry.live_routing ? { live_routing: true } : {}),
       }
     : {};
   // A field the new bundle leaves undefined (the org read for `quota_tier`

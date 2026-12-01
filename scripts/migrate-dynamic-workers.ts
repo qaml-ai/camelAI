@@ -7,13 +7,14 @@
  *   opted in via `--include-enterprise` or `--script <exact-dispatch-name>`.
  * - When an Enterprise org IS migrated, it automatically receives `quota_tier: "enterprise"`
  *   (protected from tier quota enforcement).
- * - Always supports instant `<1s` rollback via `--rollback <dispatchScriptName>`.
+ * - Migration rollback execution is disabled: latest writes cannot be proven
+ *   from eventually consistent metadata, and there is no lossless reverse sync.
  *
  * Usage:
  *   npx tsx scripts/migrate-dynamic-workers.ts --cohort a --dry-run
  *   npx tsx scripts/migrate-dynamic-workers.ts --cohort a --script hello--acme85 --env staging
  *   bun scripts/migrate-dynamic-workers.ts --cohort b --script counter--acme85 --singleton-ids name:default --fresh --max-minutes 90
- *   npx tsx scripts/migrate-dynamic-workers.ts --rollback counter--acme85
+ *   bun scripts/migrate-dynamic-workers.ts --rollback counter--acme85 --dry-run
  *
  * Cohort B requires the dispatcher's verificationVersion=1 and alarmHoldVersion=1
  * status capabilities before installing the shim. --fresh forces exactly the first
@@ -39,6 +40,7 @@ import {
 import { hydrateMigratedBindings } from '../workers/main/src/dynamic-migration-bindings';
 import { buildWfpExportShimSource } from '../workers/dispatcher/src/dynamic/export-shim';
 import { importAndVerifyShards, pollMigratedApp, checkMigrationVerificationSupport, finishMigrationAlarmHolds } from './lib/cohort-b-migration';
+import { assertRollbackSelection } from './lib/migration-rollback';
 import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
@@ -81,7 +83,7 @@ interface CliOptions {
   r2BucketOverrides: Record<string, string>;
 }
 
-const ENV_CONFIG = {
+export const ENV_CONFIG = {
   staging: {
     accountId: '85bbd288051330fb51ee1c86031a299b',
     dispatchNamespace: 'chiridion-platform-staging',
@@ -89,6 +91,7 @@ const ENV_CONFIG = {
     appDbId: 'f73a764a-e6e2-4813-aa5c-6058b0212c51',
     r2Bucket: 'chiridion-sandbox',
     dispatcherOrigin: 'https://chiridion-dispatcher-staging.miguel-85b.workers.dev',
+    dispatcherService: 'chiridion-dispatcher-staging',
   },
   prod: {
     accountId: '85bbd288051330fb51ee1c86031a299b',
@@ -97,6 +100,7 @@ const ENV_CONFIG = {
     appDbId: 'd4e6f5ca-08ec-4920-a4da-5651336beb79',
     r2Bucket: 'chiridion-sandbox',
     dispatcherOrigin: 'https://custom-domains.camelai.app',
+    dispatcherService: 'chiridion-dispatcher',
   },
 } as const;
 
@@ -180,7 +184,7 @@ export function cohortBDryRunPlan(opts: CliOptions) {
 
 function printRollback(opts: CliOptions, dispatchScriptName: string) {
   console.log(`Rollback: bun scripts/migrate-dynamic-workers.ts --env ${opts.env} --rollback ${dispatchScriptName}`);
-  console.log('WARNING: rollback after users wrote on Dynamic loses those writes.');
+  console.log('Rollback is disabled: current publication cannot be proven from eventually consistent KV, and no reverse sync or write fence is available. Keep current routing and both copies intact.');
 }
 
 export function extractOrgSlugFromDispatchName(dispatchScriptName: string): string {
@@ -248,7 +252,7 @@ async function cfFetch<T>(
   return (parsed.result ?? parsed) as T;
 }
 
-async function kvGet(apiToken: string, accountId: string, kvId: string, key: string): Promise<string | null> {
+export async function kvGet(apiToken: string, accountId: string, kvId: string, key: string): Promise<string | null> {
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent(key)}`;
   const resp = await fetchWithRetry(url, { headers: { Authorization: `Bearer ${apiToken}` } });
   if (resp.status === 404) return null;
@@ -266,20 +270,17 @@ async function kvPut(apiToken: string, accountId: string, kvId: string, key: str
   if (!resp.ok) throw new Error(`KV PUT ${key} failed (${resp.status}): ${await resp.text()}`);
 }
 
-async function r2GetJson<T>(
+export async function r2GetJson<T>(
   apiToken: string,
   accountId: string,
   bucket: string,
   key: string,
-  strict = false,
+  _strict = true,
 ): Promise<T | null> {
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${bucket}/objects/${encodeURIComponent(key)}`;
   const resp = await fetchWithRetry(url, { headers: { Authorization: `Bearer ${apiToken}` } });
   if (resp.status === 404) return null;
-  if (!resp.ok) {
-    if (strict) throw new Error(`R2 preflight read failed (HTTP ${resp.status})`);
-    return null;
-  }
+  if (!resp.ok) throw new Error(`R2 preflight read failed (HTTP ${resp.status})`);
   return (await resp.json()) as T;
 }
 
@@ -456,7 +457,7 @@ async function r2PutJson(
   if (!resp.ok) throw new Error(`R2 PUT ${key} failed (${resp.status}): ${await resp.text()}`);
 }
 
-async function fetchWfpScriptContent(
+export async function fetchWfpScriptContent(
   apiToken: string,
   accountId: string,
   namespace: string,
@@ -654,6 +655,25 @@ function detectStaticSingletonIds(modules: Record<string, DynamicWorkerModule>):
     singletonIds: [...staticNames],
     dynamicCalls,
   };
+}
+
+export async function legacyLiveGuard(origin: string, secret: string, app: string,
+  action: 'check' | 'acquire' | 'release', token?: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
+  if (!secret) throw new Error('MIGRATION_HMAC_SECRET is required to exclude live migration before legacy mutation');
+  const endpoint = '/__chiridion_migrate/live';
+  const body = JSON.stringify({ dispatchScriptName: app, className: '__guard', objectId: 'app', migrationId: 'legacy',
+    action: `mutation-${action}`, mutationToken: token, mutationKind: 'legacy-migration' });
+  const timestamp = Date.now();
+  const hash = crypto.createHash('sha256').update(body).digest('hex');
+  const response = await fetcher(`${origin}${endpoint}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', [MIGRATION_TS_HEADER]: String(timestamp),
+      [MIGRATION_SIG_HEADER]: await signMigrationRequest(secret, `${endpoint}:${hash}`, timestamp) },
+    body, signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) throw new Error(`Live migration guard refused ${app} (HTTP ${response.status})`);
+  const result = await response.json() as { ok?: boolean; token?: string };
+  if (!result.ok || (action === 'acquire' && !result.token)) throw new Error('Invalid live migration guard response');
+  return result.token;
 }
 
 async function migrateSingleScript(
@@ -974,6 +994,9 @@ async function migrateSingleScript(
     });
   }
 
+  // Acquire only after all read-only eligibility checks. On an ambiguous failed
+  // mutation leave the durable exclusion in place for explicit recovery.
+  const mutationToken = await legacyLiveGuard(cfg.dispatcherOrigin, migrationHmacSecret, dispatchScriptName, 'acquire');
   await r2PutJson(apiToken, cfg.accountId, cfg.r2Bucket, `wfp-backups/${dispatchScriptName}.json`, {
     backedUpAt: new Date().toISOString(),
     settings,
@@ -1147,6 +1170,7 @@ async function migrateSingleScript(
     console.log(`SUCCESS: ${dispatchScriptName} verified, cut over, and responding HTTP ${appProbe.status}`);
   }
 
+  await legacyLiveGuard(cfg.dispatcherOrigin, migrationHmacSecret, dispatchScriptName, 'release', mutationToken);
   return {
     dispatchScriptName,
     status: 'migrated',
@@ -1161,6 +1185,10 @@ async function migrateSingleScript(
 
 export async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.rollback) {
+    assertRollbackSelection(opts.rollback, opts.script, isProtectedEnterpriseScript(opts.rollback));
+    if (opts.cohort || opts.scriptsFile || opts.orgSlug) throw new Error('--rollback cannot be combined with batch or cohort selection');
+  }
   if (opts.fresh && opts.cohort !== 'b') throw new Error('--fresh requires --cohort b');
   if (opts.cohort === 'b' && opts.script === 'freight-analyzer--gmie6a' && !opts.fresh) {
     throw new Error('freight-analyzer--gmie6a has stale checkpoints; --fresh is required');
@@ -1172,9 +1200,13 @@ export async function main() {
     return;
   }
   if (opts.dryRun && opts.rollback) {
-    console.log(JSON.stringify({ status: 'dry_run_ready', action: 'rollback', script: opts.rollback, writes: false }));
+    console.log(JSON.stringify({ status: 'offline_plan', action: 'rollback', script: opts.rollback, writes: false,
+      disabled: true, eligible: false, requirement: 'Execution is disabled: eventual KV cannot prove the latest publication, and no reverse sync or write fence is available' }));
     printRollback(opts, opts.rollback);
     return;
+  }
+  if (opts.rollback) {
+    throw new Error('ROLLBACK_DISABLED: eventual KV cannot prove the latest publication, and no reverse sync or write fence is available. Keep current routing and both copies intact; no reads or changes made');
   }
   const apiToken = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || '';
   const migrationHmacSecret = process.env.MIGRATION_HMAC_SECRET || process.env.TOKEN_SIGNING_SECRET || '';
@@ -1184,51 +1216,6 @@ export async function main() {
   }
   const cfg = ENV_CONFIG[opts.env];
 
-  if (opts.rollback) {
-    printRollback(opts, opts.rollback);
-    const key = `script:${opts.rollback}`;
-    const raw = await kvGet(apiToken, cfg.accountId, cfg.appKvId, key);
-    if (!raw) throw new Error(`Registry key not found: ${key}`);
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const bundleKey = typeof parsed.bundle_r2_key === 'string' ? parsed.bundle_r2_key : '';
-    const doClasses = Array.isArray(parsed.do_classes) ? parsed.do_classes : [];
-    let restoredWfp = false;
-    if (bundleKey && doClasses.length > 0) {
-      const r2Resp = await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets/${cfg.r2Bucket}/objects/${bundleKey.split('/').map(encodeURIComponent).join('/')}`,
-        { headers: { Authorization: `Bearer ${apiToken}` } },
-      );
-      if (r2Resp.ok) {
-        const bundle = (await r2Resp.json()) as DynamicWorkerBundleRecord;
-        await restoreWfpScriptFromBundle({
-          apiToken,
-          accountId: cfg.accountId,
-          namespace: cfg.dispatchNamespace,
-          dispatchScriptName: opts.rollback,
-          bundle,
-        });
-        restoredWfp = true;
-      }
-    }
-    parsed.runtime_mode = 'wfp';
-    await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets/${cfg.r2Bucket}/objects/dynamic-bundles/${encodeURIComponent(opts.rollback)}/latest.json`,
-      { method: 'DELETE', headers: { Authorization: `Bearer ${apiToken}` } },
-    ).catch(() => {});
-    await kvPut(apiToken, cfg.accountId, cfg.appKvId, key, JSON.stringify(parsed));
-    if (Array.isArray(parsed.migration_shards) && parsed.migration_shards.length > 0) {
-      if (!migrationHmacSecret) throw new Error('WfP routing restored, but MIGRATION_HMAC_SECRET is required to cancel pending alarm holds');
-      await finishMigrationAlarmHolds({
-        origin: cfg.dispatcherOrigin, secret: migrationHmacSecret,
-        shards: parsed.migration_shards.map((shard: { className: string; objectId: string }) => ({
-          dispatchScriptName: opts.rollback!, className: shard.className, objectId: shard.objectId,
-          orgId: String(parsed.org_id ?? ''),
-        })), fresh: false, maxMinutes: opts.maxMinutes,
-      }, 'cancel');
-    }
-    console.log(JSON.stringify({ ok: true, action: 'rollback', dispatchScriptName: opts.rollback, runtime_mode: 'wfp', restoredWfp }));
-    return;
-  }
 
   if (!opts.cohort) {
     console.error('Error: --cohort a|b|c (or --rollback <name>) is required.');

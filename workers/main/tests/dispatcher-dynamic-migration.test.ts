@@ -170,7 +170,12 @@ function setup(
   };
   const env = {
     APP_KV: appKv,
-    R2_BUCKET: { get: r2Get },
+    R2_BUCKET: {
+      // This legacy fixture has no live-migration state. Keep the original
+      // bundle-read spy focused on bundle/legacy metadata accesses.
+      get: (key: string) => key.startsWith('dynamic-live-gate/') ? Promise.resolve(null) : r2Get(key),
+      list: async () => ({ objects: [], truncated: false, delimitedPrefixes: [] }),
+    },
     USER_APP_LOADER: { get: loadWorker },
     ORG: getAppEnvVarsForDeploy && { idFromName: (name: string) => name, get: () => ({ getAppEnvVarsForDeploy }) },
     MAIN_APP_BROKER: broker,

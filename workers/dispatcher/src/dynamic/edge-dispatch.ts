@@ -243,6 +243,8 @@ export async function dispatchDynamicWorkerEdge(input: {
     quotaLimits: quotaLimitsForTier(quotaTier, env),
     observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, env, dispatchScriptName, accessInfo.org_slug),
     runtimeMode: accessInfo.runtime_mode,
+    liveMigration: accessInfo.live_migration,
+    liveRouting: accessInfo.live_routing,
     preferBroker: Boolean(env.MAIN_APP_BROKER),
     enableLogsTail,
   });

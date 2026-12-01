@@ -2,7 +2,11 @@ import { cloudflareTest } from '@cloudflare/vitest-pool-workers';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'path';
+import { Response as MiniflareResponse } from 'miniflare';
 import { defineConfig } from 'vitest/config';
+import { buildWfpLiveSource } from './workers/dispatcher/src/dynamic/live-source';
+import { LIVE_MIGRATION_IMPORTER_FACET_SOURCE } from './workers/dispatcher/src/dynamic/live-importer-facet';
+import { NATIVE_ALARM_APP, NATIVE_ALARM_SECRET, NATIVE_ALARM_AUTHORITY_SCOPE, NATIVE_ALARM_CUSTOMER_SOURCE, NATIVE_ALARM_TARGET_SOURCE } from './workers/main/tests/fixtures/live-migration-native-alarm';
 
 const smithyCoreConfigNodeEntry = path.resolve(
   'node_modules/@smithy/core/dist-es/submodules/config/index.js',
@@ -123,6 +127,43 @@ function loadRuntimeEvalBindings(): Record<string, string> {
   );
 }
 
+// Local synthetic authority for generated live-migration wrappers. Native
+// service bindings can be passed as WorkerLoader.globalOutbound; dynamic worker
+// entrypoints and facet RPC stubs cannot. Never forward these requests online.
+const liveMigrationTestAuthorities = new Map<string, {
+  mode: {ownership: string};
+  requests: Array<{path: string; body: Record<string, unknown>; headers: Array<[string, string]>}>;
+}>();
+async function liveMigrationTestAuthority(request: {
+  url: string;
+  method: string;
+  json(): Promise<unknown>;
+  headers: {[Symbol.iterator](): Iterator<[string, string]>};
+}) {
+  const url = new URL(request.url);
+  const id = url.searchParams.get('harness');
+  if (url.hostname !== 'synthetic-authority.invalid' || !id || !/^[0-9a-f-]{36}$/.test(id)) {
+    return new MiniflareResponse('Invalid synthetic authority request', {status: 400});
+  }
+  let state = liveMigrationTestAuthorities.get(id);
+  if (!state) {state = {mode: {ownership: 'wfp'}, requests: []}; liveMigrationTestAuthorities.set(id, state);}
+  const json = (value: unknown) => new MiniflareResponse(JSON.stringify(value), {headers: {'Content-Type': 'application/json'}});
+  if (url.pathname === '/state') return json(state);
+  if (request.method !== 'POST') return new MiniflareResponse('Invalid method', {status: 405});
+  const body = await request.json() as Record<string, unknown>;
+  if (url.pathname === '/set') {state.mode = {ownership: String(body.ownership)}; return json({ok: true});}
+  state.requests.push({path: url.pathname, body, headers: Array.from(request.headers)});
+  if (state.mode.ownership === 'unavailable') return new MiniflareResponse('unavailable', {status: 503});
+  if (url.pathname === '/__chiridion_migrate/live-probe') return json({ok: true, app: body.dispatchScriptName, authority: 'service-binding'});
+  if (url.pathname === '/__chiridion_migrate/live-forward') {
+    if (state.mode.ownership !== 'dynamic') return new MiniflareResponse('not committed', {status: 409});
+    if (body.kind === 'fetch') return new MiniflareResponse('dynamic:' + new URL((body.request as {url: string}).url).pathname, {status: 202, headers: {'x-synthetic-owner': 'dynamic'}});
+    return json({ok: true, value: 'dynamic:' + body.method});
+  }
+  if (url.pathname !== '/__chiridion_migrate/live-ownership') return new MiniflareResponse('Invalid synthetic path', {status: 404});
+  return json({...state.mode, migrationId: body.migrationId});
+}
+
 export default defineConfig({
   plugins: [
     cloudflareTest({
@@ -132,7 +173,52 @@ export default defineConfig({
         bindings: {
           ...loadBedrockDevVars(),
           ...loadRuntimeEvalBindings(),
+          // Synthetic local benchmark only; isolated workers do not inherit
+          // arbitrary process.env values from the Vitest launcher.
+          ...(process.env.LIVE_MIGRATION_BENCHMARK === '1' ? {
+            LIVE_MIGRATION_BENCHMARK: '1',
+            LIVE_MIGRATION_BENCHMARK_ROWS: process.env.LIVE_MIGRATION_BENCHMARK_ROWS ?? '500000',
+          } : {}),
         },
+        // The Worker pool may suppress console output. Persist measurements in
+        // the local launcher process; this binding never exists in deployments.
+        serviceBindings: {
+          LIVE_MIGRATION_TEST_AUTHORITY: liveMigrationTestAuthority,
+          LIVE_MIGRATION_NATIVE_ALARMS: 'live-migration-native-alarms',
+          ...(process.env.LIVE_MIGRATION_BENCHMARK === '1' ? {
+            LIVE_MIGRATION_BENCHMARK_REPORTER: async (request: { url: string; method: string; json(): Promise<unknown> }) => {
+              const pathname = new URL(request.url).pathname;
+              if (request.method !== 'POST' || !['/metrics', '/smoke'].includes(pathname)) {
+                return new MiniflareResponse('Invalid benchmark report', { status: 400 });
+              }
+              const report = await request.json();
+              const file = pathname === '/smoke'
+                ? '/tmp/zdm-benchmark-reporter-smoke.json'
+                : '/tmp/zdm-benchmark-metrics.json';
+              fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+              return new MiniflareResponse(JSON.stringify({ ok: true, file }), {
+                headers: { 'Content-Type': 'application/json' },
+              });
+            },
+          } : {}),
+        },
+        workers: [{
+          name: 'live-migration-native-alarms',
+          compatibilityDate: '2026-03-24',
+          modules: [
+            {type: 'ESModule', path: path.resolve('workers/main/tests/fixtures/native-live.js'), contents: buildWfpLiveSource({
+              dispatchScriptName: NATIVE_ALARM_APP, classNames: ['Store'], bindingMap: {STORE: 'Store'},
+              hmacSecret: NATIVE_ALARM_SECRET, customerModule: './customer.js',
+              ownershipAuthorityUrl: `https://synthetic-authority.invalid/__chiridion_migrate/live-ownership?harness=${NATIVE_ALARM_AUTHORITY_SCOPE}`,
+            }) + '\nexport {NativeTarget} from "./native-target.js";\n'},
+            {type: 'ESModule', path: path.resolve('workers/main/tests/fixtures/customer.js'), contents: NATIVE_ALARM_CUSTOMER_SOURCE},
+            {type: 'ESModule', path: path.resolve('workers/main/tests/fixtures/importer.js'), contents: LIVE_MIGRATION_IMPORTER_FACET_SOURCE},
+            {type: 'ESModule', path: path.resolve('workers/main/tests/fixtures/native-target.js'), contents: NATIVE_ALARM_TARGET_SOURCE},
+          ],
+          bindings: {ROLE: 'wfp'},
+          serviceBindings: {__CHIRIDION_AUTHORITY: liveMigrationTestAuthority},
+          durableObjects: {STORE: {className: 'Store', useSQLite: true}, NATIVE_TARGET: {className: 'NativeTarget', useSQLite: true}},
+        }],
         compatibilityDate: '2026-03-24',
         compatibilityFlags: ['nodejs_compat'],
         durableObjects: {

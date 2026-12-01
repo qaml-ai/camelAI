@@ -48,6 +48,28 @@ export function orgKeyScope(orgId: string): string {
   return `org_${orgId}`;
 }
 
+/**
+ * The scope an org's Bedrock Claude runs under on camelRun v2: `org_<id>.g2`.
+ * Its amazon-bedrock record is bedrock-runtime's Anthropic endpoint, run with
+ * inference-profile ids. Every other v2 route of every org, Bedrock orgs'
+ * included (Bedrock's GPT, a ChatGPT subscription), stays on `org_<id>`, whose
+ * records are exactly what earlier releases wrote there: its amazon-bedrock
+ * record is bedrock-mantle's, which takes bare ids. Each id works only on its
+ * own endpoint, so moving Bedrock Claude to a new scope name, rather than
+ * rewriting `org_<id>`, keeps every request consistent: an agent's model and
+ * key scope change in one configuration and each run names its scope, so
+ * whatever an earlier release still running does meanwhile, a model id never
+ * meets the other endpoint, and no other route's providers change at all.
+ */
+export function v2BedrockRuntimeKeyScope(orgId: string): string {
+  return `${orgKeyScope(orgId)}.g2`;
+}
+
+/** The scope's records' shape: `org_<id>.g2` is bedrock-runtime's (v2BedrockRuntimeKeyScope), any other the earlier one. */
+function bedrockRuntimeScope(scope: string): boolean {
+  return /^org_.+\.g2$/.test(scope);
+}
+
 export interface KeyScopeEnv extends RuntimeApiEnv, SelfhostAiProviderEnv {
   APP_KV: KVNamespace;
   ORG: DurableObjectNamespace;
@@ -174,6 +196,13 @@ export async function selfhostScopeProviders(env: KeyScopeEnv): Promise<ScopeEnt
   return await scopeEntries(record.provider, creds, parseStoredLlmProviderConfig(record.config), { operatorOrigin: selfhostOperatorEndpointOrigin(env) });
 }
 
+/** The documented default region of a Bedrock org that set none (scopeEntries). */
+export const DEFAULT_BEDROCK_SCOPE_REGION = "us-east-1";
+
+function bedrockScopeRegion(config: LlmProviderStoredConfig): string {
+  return config.aws_region?.trim() || DEFAULT_BEDROCK_SCOPE_REGION;
+}
+
 async function scopeEntries(
   provider: string,
   creds: Record<string, string>,
@@ -187,7 +216,12 @@ async function scopeEntries(
     case "openrouter":
       return { providers: creds.api_key ? { openrouter: { apiKey: creds.api_key, headers: OPENROUTER_ATTRIBUTION } } : {} };
     case "bedrock": {
-      const region = config.aws_region?.trim() || "us-east-1";
+      // An org that never set a region runs in us-east-1, the region the settings page offers first (a
+      // documented default: every Bedrock save through the API names a valid region, so only records
+      // older than that check, or a self-host install's without SELFHOST_AI_AWS_REGION, have none). A
+      // region that is set but malformed gives no entry here; v2's Bedrock sync refuses it by name
+      // (syncV2OrgKeyScope).
+      const region = bedrockScopeRegion(config);
       if (!creds.bearer_token || !/^[a-z0-9-]+$/.test(region)) return { providers: {} };
       return {
         providers: { "amazon-bedrock": { apiKey: creds.bearer_token, baseUrl: `https://bedrock-runtime.${region}.amazonaws.com` } },
@@ -472,18 +506,34 @@ type V2ScopeProviderPayload = {
   apiStyle?: "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini";
 };
 
-function v2EntriesFromScope(entries: ScopeEntries, codex?: CodexRoute | null): Record<string, V2ScopeProviderPayload> {
+function v2EntriesFromScope(
+  entries: ScopeEntries,
+  codex: CodexRoute | null | undefined,
+  bedrockRuntime: boolean,
+): Record<string, V2ScopeProviderPayload> {
   const out: Record<string, V2ScopeProviderPayload> = {};
   for (const [name, entry] of Object.entries(entries.providers)) {
     if (name === "amazon-bedrock") {
-      // Bedrock Mantle serves standard Anthropic Messages API at /anthropic/v1/messages with the Bedrock bearer key.
-      const regionMatch = /^https:\/\/bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com\/?$/.exec(entry.baseUrl ?? "");
-      const region = regionMatch?.[1] ?? "us-east-1";
-      out["amazon-bedrock"] = {
-        apiKey: entry.apiKey ?? "",
-        baseUrl: `https://bedrock-mantle.${region}.api.aws/anthropic`,
-        apiStyle: "anthropic",
-      };
+      const region = BEDROCK_RUNTIME_BASE_URL.exec(entry.baseUrl ?? "")?.[1];
+      if (bedrockRuntime) {
+        // bedrock-runtime serves the Anthropic Messages API at /anthropic/v1/messages (x-api-key: the Bedrock
+        // API key) for every current Claude, by inference-profile id (bedrockInferenceProfileId). An entry
+        // without a base URL is the documented us-east-1 default; one naming no bedrock-runtime region is refused.
+        if (entry.baseUrl && !region) throw new Error(`The org's Bedrock key scope entry names no bedrock-runtime region (${entry.baseUrl})`);
+        out["amazon-bedrock"] = {
+          apiKey: entry.apiKey ?? "",
+          baseUrl: `https://bedrock-runtime.${region ?? DEFAULT_BEDROCK_SCOPE_REGION}.amazonaws.com/anthropic`,
+          apiStyle: "anthropic",
+        };
+      } else {
+        // `org_<id>`: bedrock-mantle's Anthropic API, bare ids, exactly as earlier releases wrote it, so this
+        // scope's records (and their fingerprint) do not change.
+        out["amazon-bedrock"] = {
+          apiKey: entry.apiKey ?? "",
+          baseUrl: `https://bedrock-mantle.${region ?? DEFAULT_BEDROCK_SCOPE_REGION}.api.aws/anthropic`,
+          apiStyle: "anthropic",
+        };
+      }
       continue;
     }
     const headers = entry.headers && Object.keys(entry.headers).length > 0 ? { ...entry.headers } : undefined;
@@ -530,6 +580,9 @@ function v2EntriesFromScope(entries: ScopeEntries, codex?: CodexRoute | null): R
   return out;
 }
 
+/** bedrock-runtime in a region (the region captured): the org's amazon-bedrock scope entry (scopeEntries). */
+const BEDROCK_RUNTIME_BASE_URL = /^https:\/\/bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com\/?$/;
+
 const syncedV2Key = (scope: string) => `agent_runtime_v2_key_scope:${scope}`;
 const syncedV2Here = new Map<string, { print: string; at: number }>();
 
@@ -544,23 +597,23 @@ export async function syncV2KeyScope(
   scope: string,
   entries: ScopeEntries,
   codex?: CodexRoute | null,
-): Promise<void> {
-  const mapped = v2EntriesFromScope(entries, codex);
+): Promise<boolean> {
+  const mapped = v2EntriesFromScope(entries, codex, bedrockRuntimeScope(scope));
   const print = await fingerprintV2(mapped);
   const seen = syncedV2Here.get(scope);
-  if (seen?.print === print && Date.now() - seen.at < SYNCED_HERE_TTL_MS) return;
+  if (seen?.print === print && Date.now() - seen.at < SYNCED_HERE_TTL_MS) return false;
   const synced = await env.APP_KV.get<{ fingerprint: string; providers: string[] }>(syncedV2Key(scope), "json");
   if (synced?.fingerprint === print) {
     if (syncedV2Here.size >= SYNCED_HERE_MAX) syncedV2Here.clear();
     syncedV2Here.set(scope, { print, at: Date.now() });
-    return;
+    return false;
   }
   const names = Object.keys(mapped);
   if (names.length === 0) {
     if (synced) await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}`, { method: "DELETE" }).catch(() => undefined);
     await env.APP_KV.delete(syncedV2Key(scope));
     syncedV2Here.set(scope, { print, at: Date.now() });
-    return;
+    return true;
   }
   for (const name of names) {
     await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(name)}`, {
@@ -578,22 +631,77 @@ export async function syncV2KeyScope(
   await env.APP_KV.put(syncedV2Key(scope), JSON.stringify({ fingerprint: print, providers: names }));
   if (syncedV2Here.size >= SYNCED_HERE_MAX) syncedV2Here.clear();
   syncedV2Here.set(scope, { print, at: Date.now() });
+  return true;
 }
 
+/**
+ * Sync one of the org's v2 key scopes: `keyScope` is the scope the route runs
+ * under (model-routes.ts, v2RuntimeRouteTarget): `org_<id>` by default, or
+ * Bedrock Claude's `org_<id>.g2` (v2BedrockRuntimeKeyScope).
+ */
 export async function syncV2OrgKeyScope(
   env: ChatEnv,
   orgId: string,
   record?: ProviderRecord,
   codex?: CodexRoute | null,
+  options: { keyScope?: string } = {},
 ): Promise<void> {
-  const selfhost = await selfhostScopeProviders(env);
-  if (selfhost) {
-    await syncV2KeyScope(env, orgKeyScope(orgId), selfhost, codex);
-    return;
+  const scope = options.keyScope ?? orgKeyScope(orgId);
+  if (scope !== orgKeyScope(orgId) && scope !== v2BedrockRuntimeKeyScope(orgId)) {
+    throw new Error(`${scope} is not one of the org's v2 key scopes`);
   }
+  const entries = await v2OrgScopeEntries(env, orgId, record);
+  if (bedrockRuntimeScope(scope) && !entries.providers["amazon-bedrock"]) {
+    throw new Error(entries.invalidBedrockRegion
+      ? `The org's Bedrock region "${entries.invalidBedrockRegion}" is not a valid AWS region`
+      : "The org has no Bedrock key for Bedrock's Claude models");
+  }
+  const changed = await syncV2KeyScope(env, scope, entries, codex);
+  // `org_<id>` changed and holds no Bedrock key: the org left Bedrock, so its Claude scope goes too.
+  if (changed && !bedrockRuntimeScope(scope) && !entries.providers["amazon-bedrock"]) {
+    await dropV2BedrockRuntimeScope(env, orgId);
+  }
+}
+
+/**
+ * The org's provider settings changed: bring `org_<id>` up to date, and the
+ * Bedrock Claude scope with it (made for a Bedrock org, deleted for any other),
+ * so neither keeps a key the org replaced.
+ */
+export async function syncV2OrgKeyScopesOnProviderChange(
+  env: ChatEnv,
+  orgId: string,
+  record: ProviderRecord,
+): Promise<void> {
+  const entries = await v2OrgScopeEntries(env, orgId, record);
+  await syncV2KeyScope(env, orgKeyScope(orgId), entries);
+  if (entries.providers["amazon-bedrock"]) await syncV2KeyScope(env, v2BedrockRuntimeKeyScope(orgId), entries);
+  else await dropV2BedrockRuntimeScope(env, orgId);
+}
+
+async function v2OrgScopeEntries(
+  env: ChatEnv,
+  orgId: string,
+  record: ProviderRecord | undefined,
+): Promise<ScopeEntries & { invalidBedrockRegion?: string }> {
+  const selfhost = await selfhostScopeProviders(env);
+  if (selfhost) return selfhost;
   const current = record !== undefined
     ? record
     : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(): Promise<ProviderRecord> })
         .getLlmProviderConfig();
-  await syncV2KeyScope(env, orgKeyScope(orgId), await orgScopeProviders(env, current), codex);
+  const entries = await orgScopeProviders(env, current);
+  if (current?.provider === "bedrock" && !entries.providers["amazon-bedrock"]) {
+    const region = bedrockScopeRegion(parseStoredLlmProviderConfig(current.config));
+    if (!/^[a-z0-9-]+$/.test(region)) return { ...entries, invalidBedrockRegion: region };
+  }
+  return entries;
+}
+
+async function dropV2BedrockRuntimeScope(env: ChatEnv, orgId: string): Promise<void> {
+  const scope = v2BedrockRuntimeKeyScope(orgId);
+  if (!await env.APP_KV.get(syncedV2Key(scope))) return;
+  await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}`, { method: "DELETE" });
+  await env.APP_KV.delete(syncedV2Key(scope));
+  syncedV2Here.delete(scope);
 }

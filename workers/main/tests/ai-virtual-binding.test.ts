@@ -23,6 +23,7 @@ import {
   buildBedrockPiModel,
   chatCompletionToPiCall,
   piMessageToChatCompletion,
+  runBedrockViaPi,
 } from "../src/bedrock-pi-adapter.js";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
@@ -241,10 +242,12 @@ describe("self-host install Bedrock virtual AI", () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const upstream = new URL(url);
     expect(`${upstream.origin}${upstream.pathname}`).toBe(
-      "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages",
+      "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic/v1/messages",
     );
     expect(new Headers(init.headers).get("x-api-key")).toBe("install-bedrock-key");
-    expect(JSON.parse(String(init.body)).model).toBe("anthropic.claude-sonnet-5-5");
+    // bedrock-runtime takes Claude by inference profile; Bedrock refuses `thinking: disabled` for Sonnet 5.5.
+    expect(JSON.parse(String(init.body)).model).toBe("global.anthropic.claude-sonnet-5-5");
+    expect(JSON.parse(String(init.body))).not.toHaveProperty("thinking");
     expect(scope.waitUntil).toHaveBeenCalledOnce();
     await Promise.all(backgroundTasks);
     expect(orgStub.recordUsage).toHaveBeenCalledOnce();
@@ -271,7 +274,7 @@ describe("self-host install Bedrock virtual AI", () => {
     });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toMatchObject({
-      model: "anthropic.claude-sonnet-5-5",
+      model: "global.anthropic.claude-sonnet-5-5",
       messages: [{ role: "user", content: [{ type: "text", text: "Say ok" }] }],
     });
     expect(result).toMatchObject({ response: "ok" });
@@ -444,21 +447,21 @@ describe("hosted virtual AI is unchanged by self-host Bedrock support", () => {
 });
 
 describe("buildBedrockPiModel", () => {
-  it("uses the suffix-free Opus 5.5 Mantle model with adaptive-thinking metadata", () => {
+  it("runs Opus 5.5 on bedrock-runtime by its inference profile, with adaptive-thinking metadata", () => {
     expect(
       buildBedrockPiModel("global.anthropic.claude-opus-5-5", "us-west-2"),
     ).toMatchObject({
-      id: "anthropic.claude-opus-5-5",
+      id: "us.anthropic.claude-opus-5-5",
       name: "Claude Opus 5.5",
       api: "anthropic-messages",
       provider: "custom",
-      baseUrl: "https://bedrock-mantle.us-west-2.api.aws/anthropic",
+      baseUrl: "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic",
       compat: {
         forceAdaptiveThinking: true,
         supportsTemperature: false,
         supportsEagerToolInputStreaming: false,
       },
-      thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+      thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
       cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       contextWindow: 1_000_000,
       maxTokens: 128_000,
@@ -467,16 +470,16 @@ describe("buildBedrockPiModel", () => {
 
   it("upgrades legacy Opus Mantle IDs to Opus 5.5", () => {
     expect(buildBedrockPiModel("anthropic.claude-opus-4-8").id).toBe(
-      "anthropic.claude-opus-5-5",
+      "us.anthropic.claude-opus-5-5",
     );
     expect(buildBedrockPiModel("anthropic.claude-opus-5").id).toBe(
-      "anthropic.claude-opus-5-5",
+      "us.anthropic.claude-opus-5-5",
     );
   });
 
   it("upgrades Fable Mantle IDs to Fable 5.1", () => {
     expect(buildBedrockPiModel("anthropic.claude-fable-5")).toMatchObject({
-      id: "anthropic.claude-fable-5-1",
+      id: "us.anthropic.claude-fable-5-1",
       name: "Claude Fable 5.1",
       cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
     });
@@ -485,15 +488,48 @@ describe("buildBedrockPiModel", () => {
   it("knows Haiku 5.5 as Pi's catalog has it", () => {
     for (const id of ["anthropic.claude-haiku-5-5", "global.anthropic.claude-haiku-5-5", "claude-haiku-5-5"]) {
       expect(buildBedrockPiModel(id, "eu-west-1")).toMatchObject({
-        id: "anthropic.claude-haiku-5-5",
+        id: "global.anthropic.claude-haiku-5-5",
         name: "Claude Haiku 5.5",
-        baseUrl: "https://bedrock-mantle.eu-west-1.api.aws/anthropic",
+        baseUrl: "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic",
         thinkingLevelMap: { off: null, minimal: null },
         cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
         contextWindow: 1_000_000,
         maxTokens: 128_000,
       });
     }
+  });
+});
+
+describe("the AI binding's Bedrock models", () => {
+  // Each verified against bedrock-runtime's Anthropic endpoint on 2026-12-01 with the request the binding sends.
+  it.each([
+    ["anthropic.claude-opus-5-5", "us-east-1", "us.anthropic.claude-opus-5-5"],
+    ["anthropic.claude-sonnet-5-5", "us-east-1", "global.anthropic.claude-sonnet-5-5"],
+    ["anthropic.claude-haiku-5-5", "us-east-1", "global.anthropic.claude-haiku-5-5"],
+    ["anthropic.claude-fable-5-1", "us-east-1", "us.anthropic.claude-fable-5-1"],
+    ["anthropic.claude-haiku-4-5", "us-east-1", "us.anthropic.claude-haiku-4-5-20251001-v1:0"],
+    ["anthropic.claude-opus-5-5", "eu-west-1", "eu.anthropic.claude-opus-5-5"],
+    ["anthropic.claude-sonnet-5-5", "ap-northeast-1", "global.anthropic.claude-sonnet-5-5"],
+  ])("runs %s in %s as %s, never sending Opus or Sonnet 5.5 `thinking: disabled`", async (modelId, region, profile) => {
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(bedrockMessagesSseBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+    try {
+      await runBedrockViaPi({ call: chatCompletionToPiCall({ messages: [{ role: "user", content: "Say ok" }] }), modelId, bearerToken: "k", region });
+      const [url, init] = spy.mock.calls[0] as [string, RequestInit];
+      const upstream = new URL(url);
+      expect(`${upstream.origin}${upstream.pathname}`).toBe(`https://bedrock-runtime.${region}.amazonaws.com/anthropic/v1/messages`);
+      const body = JSON.parse(String(init.body));
+      expect(body.model).toBe(profile);
+      if (/opus-5-5|sonnet-5-5/.test(modelId)) expect(body).not.toHaveProperty("thinking");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("runs in us-east-1 when no region is set, and refuses a malformed one by name", () => {
+    expect(buildBedrockPiModel("anthropic.claude-sonnet-5-5").baseUrl).toBe("https://bedrock-runtime.us-east-1.amazonaws.com/anthropic");
+    expect(buildBedrockPiModel("anthropic.claude-sonnet-5-5", "").baseUrl).toBe("https://bedrock-runtime.us-east-1.amazonaws.com/anthropic");
+    expect(() => buildBedrockPiModel("anthropic.claude-sonnet-5-5", "us-east-1.evil.example/")).toThrow(/not a valid AWS region/);
   });
 });
 

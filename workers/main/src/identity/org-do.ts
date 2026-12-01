@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { readOrgExportManifest, readOrgExportPage, readExportRecord, ORG_EXPORT_SETS, type OrgExportSet } from "../org-export.js";
-import { syncOrgKeyScope, syncV2OrgKeyScope, type KeyScopeEnv } from "../agent-runtime/key-scopes";
+import { syncOrgKeyScope, syncV2OrgKeyScopesOnProviderChange, type KeyScopeEnv } from "../agent-runtime/key-scopes";
 import { RuntimeApiError, runtimeApi } from "../agent-runtime/runtime-api";
 import { v2AgentPath, v2Fetch } from "../agent-runtime/runtime-v2";
 import type { ChatEnv } from "../chat-thread/types";
@@ -10257,7 +10257,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
     if (orgId && chatEnv.AGENT_RUNTIME_V2_API_TOKEN) {
       this.ctx.waitUntil(
-        syncV2OrgKeyScope(chatEnv, orgId, providerConfig).catch((error) => {
+        syncV2OrgKeyScopesOnProviderChange(chatEnv, orgId, providerConfig).catch((error) => {
           console.error("[OrgDO] agent runtime v2 key scope sync failed", {
             orgId,
             error: error instanceof Error ? error.message : String(error),

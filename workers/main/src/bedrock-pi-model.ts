@@ -1,5 +1,7 @@
 import type { Model } from "@earendil-works/pi-ai";
 
+import { bedrockInferenceProfileId } from "./bedrock-inference-profiles.js";
+
 const DEFAULT_REGION = "us-east-1";
 
 type AnthropicMantleMetadata = Pick<
@@ -14,18 +16,26 @@ type AnthropicMantleMetadata = Pick<
   | "maxTokens"
 >;
 
+/**
+ * The AI binding's Bedrock Claude: bedrock-runtime's Anthropic Messages endpoint (x-api-key: the
+ * Bedrock API key), by inference-profile id (bedrockInferenceProfileId). bedrock-mantle's, which
+ * took the bare id, serves neither Sonnet 5.5, Haiku 5.5 nor Fable 5.1. `region` unset: us-east-1.
+ */
 export function buildBedrockPiModel(
   modelId: string,
-  region: string = DEFAULT_REGION,
+  requestedRegion?: string,
 ): Model<"anthropic-messages"> {
+  // An org or install that set no region runs in us-east-1 (the documented default).
+  const region = requestedRegion?.trim() || DEFAULT_REGION;
+  if (!/^[a-z0-9-]+$/.test(region)) throw new Error(`The Bedrock region "${region}" is not a valid AWS region`);
   const mantleModelId = toMantleAnthropicModelId(modelId);
   const metadata = anthropicMantleMetadata(mantleModelId);
   return {
-    id: mantleModelId,
+    id: bedrockInferenceProfileId(mantleModelId, region),
     name: metadata.name,
     api: "anthropic-messages",
     provider: "custom",
-    baseUrl: `https://bedrock-mantle.${region}.api.aws/anthropic`,
+    baseUrl: `https://bedrock-runtime.${region}.amazonaws.com/anthropic`,
     reasoning: metadata.reasoning,
     thinkingLevelMap: metadata.thinkingLevelMap,
     input: metadata.input,
@@ -89,7 +99,9 @@ function anthropicMantleMetadata(modelId: string): AnthropicMantleMetadata {
         supportsTemperature: false,
       },
       reasoning: true,
-      thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+      // `off: null`: the AI binding's requests (thinking off) send no `thinking`. Bedrock refuses
+      // `thinking: {type: "disabled"}` for Opus and Sonnet 5.5 (400), on bedrock-runtime and mantle alike.
+      thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
       input: ["text", "image"],
       cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       contextWindow: 1_000_000,
@@ -125,6 +137,8 @@ function anthropicMantleMetadata(modelId: string): AnthropicMantleMetadata {
   return {
     name: "Claude Sonnet 5.5",
     reasoning: true,
+    // As Opus 5.5: no `thinking` when off (Bedrock refuses `disabled` for Sonnet 5.5).
+    thinkingLevelMap: { off: null },
     input: ["text", "image"],
     cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
     contextWindow: 1_000_000,

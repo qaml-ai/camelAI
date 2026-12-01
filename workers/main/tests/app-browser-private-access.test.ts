@@ -323,9 +323,11 @@ describe('agent browser sessions on private apps', () => {
     const { env } = appEnv();
     const fake = fakeBrowser({ redirectToSignIn: true });
     puppeteerMock.connect.mockResolvedValue(fake.browser);
-    await expect(launchAppBrowserSession(env as never, CONTEXT, { scriptName: 'private-app' })).rejects.toThrow(
-      /did not accept the browser's preview credential on kitesurf/,
-    );
+    const failure = await launchAppBrowserSession(env as never, CONTEXT, { scriptName: 'private-app' })
+      .then(() => null, (error: Error) => error.message);
+    expect(failure).toMatch(/did not accept the browser's preview credential on kitesurf/);
+    // One relaunch hint, not the sign-in check's and the launch wrapper's.
+    expect(failure?.match(/engine "chromium"/g)).toHaveLength(1);
     expect(fake.browser.close).toHaveBeenCalled();
   });
 

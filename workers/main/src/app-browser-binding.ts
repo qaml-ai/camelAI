@@ -1100,9 +1100,12 @@ export async function launchAppBrowserSession(
     return session;
   } catch (error) {
     await browser.close().catch(() => {});
+    const reason = truncateError(error);
     throw new Error(
-      `Browser session launch failed on ${engine}: ${truncateError(error)}`
-        + (engine === 'kitesurf' ? ' (relaunch with engine "chromium" to use Chromium instead)' : ''),
+      `Browser session launch failed on ${engine}: ${reason}`
+        + (engine === 'kitesurf' && !reason.includes('engine "chromium"')
+          ? ' (relaunch with engine "chromium" to use Chromium instead)'
+          : ''),
     );
   }
 }

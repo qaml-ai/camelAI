@@ -85,6 +85,7 @@ import {
   type LegacyConflictRequest,
 } from './dynamic/legacy-conflict-protocol';
 import { canonicalLegacyName } from './dynamic/hex-routing';
+import { retryDynamicR2Read } from './dynamic/r2-read';
 import { assertValidClassIdentifier } from './dynamic/wrapper-generator';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
@@ -2259,7 +2260,10 @@ function quarantinedAppResponse(
 
 async function readDynamicCutoverPointer(bucket: R2Bucket, dispatchScriptName: string) {
   try {
-    const object = await bucket.get(dynamicCutoverPointerKey(dispatchScriptName));
+    const object = await retryDynamicR2Read(
+      () => bucket.get(dynamicCutoverPointerKey(dispatchScriptName)),
+      { operation: 'cutover_pointer' },
+    );
     const pointer = await object?.json<Partial<WorkerAccessInfo>>();
     if (isDynamicRuntimeMode(pointer?.runtime_mode) && pointer?.bundle_r2_key) return pointer;
   } catch {

@@ -16,6 +16,7 @@ import { recordErrorEvent, type ObservabilityEnv } from '../../../main/src/obser
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
+import { retryDynamicR2Read } from './r2-read';
 import {
   decryptSecretsPayload,
   dynamicSecretsR2Key,
@@ -161,7 +162,8 @@ export async function loadMigratedSecretsOverlay(
   if (!hasRedactedSecret) return [];
 
   const masterSecret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-  if (!masterSecret || !env.R2_BUCKET) return [];
+  const bucket = env.R2_BUCKET;
+  if (!masterSecret || !bucket) return [];
 
   const now = Date.now();
   const cached = migratedSecretsCache.get(record.dispatchScriptName);
@@ -171,7 +173,8 @@ export async function loadMigratedSecretsOverlay(
 
   const context = { operation: 'migrated_secrets', dispatchScriptName: record.dispatchScriptName, orgId: record.orgId } as const;
   try {
-    const obj = await env.R2_BUCKET.get(dynamicSecretsR2Key(record.dispatchScriptName));
+    const key = dynamicSecretsR2Key(record.dispatchScriptName);
+    const obj = await retryDynamicR2Read(() => bucket.get(key), { operation: 'migrated_secrets' });
     if (!obj) {
       // A genuine absence (R2 errors throw): nothing was exported for this app.
       setMetadataCacheEntry(migratedSecretsCache, record.dispatchScriptName, {
@@ -294,8 +297,9 @@ export async function loadDynamicBundleRecord(
     // Cache API unavailable in unit test / miniflare contexts without caches.default.
   }
 
-  if (!env.R2_BUCKET) return null;
-  const object = await env.R2_BUCKET.get(bundleR2Key);
+  const bucket = env.R2_BUCKET;
+  if (!bucket) return null;
+  const object = await retryDynamicR2Read(() => bucket.get(bundleR2Key), { operation: 'bundle' });
   if (!object) return null;
 
   const text = await object.text();

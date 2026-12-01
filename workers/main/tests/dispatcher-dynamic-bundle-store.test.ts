@@ -27,6 +27,7 @@ const KEY = "INT_STRIPE_BILLING_SECRET_KEY";
 const SECOND_KEY = "INT_SLACK_MESSAGES_BOT_TOKEN";
 const CACHE_TTL_MS = 5 * 60_000;
 const MIB = 1024 * 1024;
+const R2_TRANSIENT_ERROR_MESSAGE = "get: We encountered an internal error. Please try again. (10001)";
 
 function secret(key: string, value: string) {
   return { key, value, isSecret: true as const };
@@ -135,6 +136,27 @@ describe("dispatcher bundle cache bounds", () => {
   });
 });
 
+describe("dispatcher R2 bundle recovery", () => {
+  beforeEach(clearBundleStoreCachesForTest);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("boots from an R2 bundle that succeeds on retry and caches the result", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubGlobal("caches", { default: { match: async () => undefined, put: async () => {} } });
+    const object = makeBundleObject("");
+    const get = vi.fn(async () => object).mockRejectedValueOnce(new Error(R2_TRANSIENT_ERROR_MESSAGE));
+    const env = { R2_BUCKET: { get } as unknown as R2Bucket };
+
+    const bundle = await loadDynamicBundleRecord(env, "bundle-retry");
+    expect(bundle?.modules["index.js"].content).toBe(object.content);
+    expect(await loadDynamicBundleRecord(env, "bundle-retry")).toBe(bundle);
+    expect(get.mock.calls).toEqual([["bundle-retry"], ["bundle-retry"]]);
+  });
+});
+
 describe("dispatcher metadata cache bounds", () => {
   beforeEach(clearBundleStoreCachesForTest);
   afterEach(() => {
@@ -213,6 +235,21 @@ function captureWorkerConfig(
 describe("dispatcher migrated secrets overlay", () => {
   beforeEach(clearBundleStoreCachesForTest);
   afterEach(() => vi.restoreAllMocks());
+
+  it("decrypts a cold migrated-secrets overlay after a transient R2 failure", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const masterSecret = "test-migration-key";
+    const envelope = await encryptSecretsPayload(masterSecret, { APP_SECRET: "migrated" });
+    const get = vi.fn(async () => ({ json: async () => envelope }))
+      .mockRejectedValueOnce(new Error(R2_TRANSIENT_ERROR_MESSAGE));
+    const env = { MIGRATION_HMAC_SECRET: masterSecret, R2_BUCKET: { get } as unknown as R2Bucket };
+    const record = makeRecord([redacted("APP_SECRET")]);
+
+    const overlay = await loadDynamicEnvOverlay(env, record);
+    expect(overlay.vars).toEqual([secret("APP_SECRET", "migrated")]);
+    expect(overlay.envHash).not.toBe("0");
+    expect(get.mock.calls).toEqual([[dynamicSecretsR2Key(SCRIPT)], [dynamicSecretsR2Key(SCRIPT)]]);
+  });
 
   it("keeps HTTP and facet keys stable for reordered secrets and changes both after a same-count rotation", async () => {
     const epoch = Date.now();
@@ -318,6 +355,7 @@ describe("dispatcher env overlay read failures", () => {
 
   it("fails a cold migrated-secrets read and serves the last-good secrets past their TTL", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     const epoch = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
     const masterSecret = "test-migration-key";
@@ -331,16 +369,24 @@ describe("dispatcher env overlay read failures", () => {
     };
     const record = makeRecord([redacted("APP_SECRET")]);
 
-    get.mockRejectedValueOnce(new Error("R2 unavailable"));
-    await expect(loadDynamicEnvOverlay(env, record)).rejects.toThrow(/migrated_secrets overlay/);
+    const originalReadError = new Error(R2_TRANSIENT_ERROR_MESSAGE);
+    const repeatedReadError = new Error("get: The service is temporarily unavailable. (10043)");
+    get.mockRejectedValueOnce(originalReadError)
+      .mockRejectedValueOnce(repeatedReadError)
+      .mockRejectedValueOnce(repeatedReadError);
+    const failure = loadDynamicEnvOverlay(env, record);
+    await expect(failure).rejects.toThrow(/migrated_secrets overlay/);
+    await expect(failure.catch((error: Error) => error.cause)).resolves.toBe(originalReadError);
+    expect(get).toHaveBeenCalledTimes(3);
     expect(writeDataPoint.mock.calls[0]![0].blobs.slice(2, 4)).toEqual(["migrated_secrets", "failed"]);
 
     const original = await loadDynamicEnvOverlay(env, record);
     expect(original.vars).toEqual([secret("APP_SECRET", "migrated")]);
     clock.mockReturnValue(epoch + CACHE_TTL_MS);
-    get.mockRejectedValueOnce(new Error("R2 unavailable"));
+    get.mockRejectedValue(repeatedReadError);
     const stale = await loadDynamicEnvOverlay(env, record);
     expect(stale).toEqual(original);
+    expect(get).toHaveBeenCalledTimes(7);
     expect(writeDataPoint.mock.calls[1]![0].blobs.slice(2, 4)).toEqual(["migrated_secrets", "stale_served"]);
   });
 });

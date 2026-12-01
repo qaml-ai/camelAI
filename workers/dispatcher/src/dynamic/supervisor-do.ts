@@ -82,6 +82,7 @@ import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, legacyB
 import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legacy-conflict';
 import { wrapperDiagnosticRevision } from './wrapper-generator';
 import { dynamicWorkerCpuMs } from './cpu-policy';
+import { retryDynamicR2Read } from './r2-read';
 import {
   createRouterDiagnostic, diagnosticId, diagnosticObjectKind, diagnosticResultKind,
   type RouterDiagnostic, type RouterDiagnosticContext,
@@ -727,12 +728,17 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   private async legacyRoutingMarkerExists(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<boolean> {
+    const bucket = this.env.R2_BUCKET;
     const marker = await this.awaitLegacyControl(
-      this.env.R2_BUCKET?.get(dynamicDoHexRoutingKey(identity.dispatchScriptName)) ?? Promise.resolve(null), diag, 'routing.marker',
+      bucket ? retryDynamicR2Read(
+        () => bucket.get(dynamicDoHexRoutingKey(identity.dispatchScriptName)),
+        { operation: 'hex_routing_marker' },
+      ) : Promise.resolve(null), diag, 'routing.marker',
     );
-    diag?.phase('routing.marker.result', { present: marker !== null && marker !== undefined });
-    diag?.phase('routing.decision', { needed: marker !== null && marker !== undefined, reason: marker !== null && marker !== undefined ? 'marker' : 'legacy_lazy' });
-    return marker !== null && marker !== undefined;
+    const present = marker !== null && marker !== undefined;
+    diag?.phase('routing.marker.result', { present });
+    diag?.phase('routing.decision', { needed: present, reason: present ? 'marker' : 'legacy_lazy' });
+    return present;
   }
 
   private async needsLegacyRouting(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<boolean> {
@@ -2725,9 +2731,13 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
    * so a `wfp` registry record alone is not a rollback. A rollback deletes the pointer.
    */
   private async cutoverPointerIsDynamic(identity: SupervisorIdentity): Promise<boolean> {
-    if (!this.env.R2_BUCKET) return false;
+    const bucket = this.env.R2_BUCKET;
+    if (!bucket) return false;
     try {
-      const object = await this.env.R2_BUCKET.get(dynamicCutoverPointerKey(identity.dispatchScriptName));
+      const object = await retryDynamicR2Read(
+        () => bucket.get(dynamicCutoverPointerKey(identity.dispatchScriptName)),
+        { operation: 'cutover_pointer' },
+      );
       if (!object) return false;
       const pointer = JSON.parse(await object.text()) as { runtime_mode?: string };
       return isDynamicRuntimeMode(pointer.runtime_mode);

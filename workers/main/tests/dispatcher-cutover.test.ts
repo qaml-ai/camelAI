@@ -135,6 +135,18 @@ describe('dispatcher stale KV cutover', () => {
     expect(app.getR2).not.toHaveBeenCalled();
   });
 
+  it('routes to Dynamic after a transient cutover pointer error', async () => {
+    const app = setup();
+    app.getLegacyWorker.mockImplementationOnce(() => { throw new Error('Worker not found'); });
+    app.getR2.mockRejectedValueOnce(new Error('get: We encountered an internal error. Please try again. (10001)'));
+
+    const response = await app.dispatcher.fetchWorkspaceApp(new Request(appUrl));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('dynamic');
+    expect(app.getR2.mock.calls.filter(([key]) => key === pointerKey)).toHaveLength(2);
+    expect(app.dynamicFetch).toHaveBeenCalledOnce();
+  });
+
   it('returns the missing-worker 404 when the pointer is absent', async () => {
     const app = setup();
     app.legacyFetch.mockRejectedValueOnce(new Error('Worker not found'));

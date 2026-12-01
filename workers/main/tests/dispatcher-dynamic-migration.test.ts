@@ -745,7 +745,7 @@ describe('Dynamic Workers per-app CPU policy', () => {
 
   it.each([
     { script: appId, revision: '' },
-    { script: 'telegram-loop-bot--hypcaq', revision: ':router-boundary-v2' },
+    { script: 'telegram-loop-bot--hypcaq', revision: '' },
   ])('preserves main-format keys and the warm facet for unlisted $script', async ({ script, revision }) => {
     const { edgeFetch, supervisor, env, workerCodes, abortFacet, startFacet, values } = setup(undefined, {
       record: { ...bundle, appId: script, dispatchScriptName: script },

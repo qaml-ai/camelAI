@@ -292,21 +292,17 @@ describe('real RPC migration routing lifetime', () => {
         hasResource: false,
       });
     }
-    await vi.waitFor(() => expect(f.runtimeOutput.join('')).toContain('envelope.unwrap.error'));
-    expect(f.runtimeOutput.join('')).toContain('dispose.reply.after');
-    expect(f.runtimeOutput.join('')).toContain('dispose.call.after');
-    expect(f.runtimeOutput.join('')).not.toContain('code had hung');
+    const output = f.runtimeOutput.join('');
+    expect(output).not.toContain('tenant_router_diagnostic');
+    expect(output).not.toContain('code had hung');
   });
 
-  it.each(['spinback--j7ao5f', 'telegram-loop-bot--hypcaq'])('keeps diagnostics active without changing RPC values for %s', async (testApp) => {
+  it.each(['spinback--j7ao5f', 'telegram-loop-bot--hypcaq'])('keeps routine diagnostics disabled without changing RPC values for %s', async (testApp) => {
     const f = await fixture(false, false, undefined, testApp);
     expect(await f.request('router', 'name:private-instance', 'boxed')).toMatchObject({ status: 200, ok: true, value: 'capability-ok' });
     expect(await f.request('router', 'name:private-instance', 'stream')).toMatchObject({ status: 200, ok: true, value: 'stream-ok' });
-    await vi.waitFor(() => expect(f.runtimeOutput.join('')).toContain('rpc.finally.after'));
     const output = f.runtimeOutput.join('');
-    for (const phase of ['alias.lookup.before', 'rpc.enter', 'routing.decision', 'lazy.before', 'facet.call.after', 'envelope.unwrap.after', 'rpc.capability', 'stream.return']) {
-      expect(output).toContain(phase);
-    }
+    expect(output).not.toContain('tenant_router_diagnostic');
     expect(output).not.toContain('code had hung');
   });
 

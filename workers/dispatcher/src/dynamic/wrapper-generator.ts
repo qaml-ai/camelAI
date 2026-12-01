@@ -19,8 +19,8 @@ import { createHash } from 'node:crypto';
 import { quotaExceededMessage } from './quota-policy';
 
 /** Force regeneration of the temporary instrumented wrappers on dispatcher deploy. */
-export function wrapperDiagnosticRevision(app: string): string {
-  return app === 'telegram-loop-bot--hypcaq' || app === 'spinback--j7ao5f' ? ':router-boundary-v2' : '';
+export function wrapperDiagnosticRevision(_app: string): string {
+  return '';
 }
 
 function quotedModuleSpecifier(moduleName: string): string {

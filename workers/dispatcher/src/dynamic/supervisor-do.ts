@@ -377,8 +377,13 @@ function sortTablesByForeignKeys<T extends { name: string }>(
 }
 
 export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
+  private static readonly ACTIVITY_PERSIST_INTERVAL_MS = 60_000;
   private identityCache: SupervisorIdentity | null = null;
   private quotaCache: PersistedShardQuotaState | null = null;
+  private lastTenantServedAt?: number;
+  private lastTenantWriteAt?: number;
+  private lastServedPersistedAt = 0;
+  private lastWritePersistedAt = 0;
   private lastQuotaPersistAt = 0;
   private unsavedQuotaRowsRead = 0;
   private unsavedQuotaRowsWritten = 0;
@@ -408,7 +413,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       objectId: identity.objectId, migrationStatus: state?.status, hasCheckpoint: Boolean(checkpoint),
       legacyHexId: state?.legacyHexId ?? checkpoint?.freeze.hexId,
       tenantServed: this.ctx.storage.kv.get(META_TENANT_SERVED_KEY) === true,
-      lastTenantServedAt: activity?.lastTenantServedAt, lastTenantWriteAt: activity?.lastTenantWriteAt,
+      lastTenantServedAt: activity ? (Math.max(activity.lastTenantServedAt ?? 0, this.lastTenantServedAt ?? 0) || undefined) : undefined,
+      lastTenantWriteAt: activity ? (Math.max(activity.lastTenantWriteAt ?? 0, this.lastTenantWriteAt ?? 0) || undefined) : undefined,
       quotaRowsWritten: quota?.rowsWritten, quotaLastUpdatedAt: quota?.lastUpdatedAt,
       alarmAt: await this.ctx.storage.getAlarm(),
     };
@@ -765,9 +771,25 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       await this.awaitLegacyControl<void>(this.peer(identity, route.hexId).markLegacyRouteServed(identity.objectId, true, diag?.context), diag, 'admission.mark');
     }
     this.assertNoConflictHold();
-    this.ctx.storage.kv.put(META_TENANT_SERVED_KEY, true);
-    const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
-    this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, { ...activity, lastTenantServedAt: Date.now() });
+    if (this.ctx.storage.kv.get(META_TENANT_SERVED_KEY) !== true) {
+      this.ctx.storage.kv.put(META_TENANT_SERVED_KEY, true);
+    }
+    const now = Date.now();
+    this.lastTenantServedAt = now;
+    if (this.lastServedPersistedAt === 0) {
+      const existing = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY);
+      if (typeof existing?.lastTenantServedAt === 'number') this.lastServedPersistedAt = existing.lastTenantServedAt;
+      if (typeof existing?.lastTenantWriteAt === 'number') this.lastWritePersistedAt = Math.max(this.lastWritePersistedAt, existing.lastTenantWriteAt);
+    }
+    if (this.lastServedPersistedAt === 0 || now - this.lastServedPersistedAt >= TenantObjectSupervisorDO.ACTIVITY_PERSIST_INTERVAL_MS) {
+      const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
+      this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, {
+        ...activity,
+        lastTenantServedAt: now,
+        ...(this.lastTenantWriteAt ? { lastTenantWriteAt: Math.max(activity.lastTenantWriteAt ?? 0, this.lastTenantWriteAt) } : {}),
+      });
+      this.lastServedPersistedAt = now;
+    }
     diag?.phase('admission.after');
   }
 
@@ -1223,8 +1245,22 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       state.rowsRead += metrics.rowsRead;
       state.rowsWritten += metrics.rowsWritten;
       if (metrics.rowsWritten > 0) {
-        const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
-        this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, { ...activity, lastTenantWriteAt: Date.now() });
+        const now = Date.now();
+        this.lastTenantWriteAt = now;
+        if (this.lastWritePersistedAt === 0) {
+          const existing = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY);
+          if (typeof existing?.lastTenantWriteAt === 'number') this.lastWritePersistedAt = existing.lastTenantWriteAt;
+          if (typeof existing?.lastTenantServedAt === 'number') this.lastServedPersistedAt = Math.max(this.lastServedPersistedAt, existing.lastTenantServedAt);
+        }
+        if (this.lastWritePersistedAt === 0 || now - this.lastWritePersistedAt >= TenantObjectSupervisorDO.ACTIVITY_PERSIST_INTERVAL_MS) {
+          const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
+          this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, {
+            ...activity,
+            lastTenantWriteAt: now,
+            ...(this.lastTenantServedAt ? { lastTenantServedAt: Math.max(activity.lastTenantServedAt ?? 0, this.lastTenantServedAt) } : {}),
+          });
+          this.lastWritePersistedAt = now;
+        }
       }
       this.noteAppQuotaUsage(identity, orgId, quotaTier, metrics.rowsRead, metrics.rowsWritten);
       if (metrics.trips > 0) {
@@ -2794,6 +2830,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     this.identityCache = null;
     this.quotaCache = null;
+    this.lastTenantServedAt = undefined;
+    this.lastTenantWriteAt = undefined;
+    this.lastServedPersistedAt = 0;
+    this.lastWritePersistedAt = 0;
+    this.lastQuotaPersistAt = 0;
+    this.unsavedQuotaRowsRead = 0;
+    this.unsavedQuotaRowsWritten = 0;
+    this.appQuotaLocal = undefined;
     this.activeBundleMeta = null;
     this.bundleReads = undefined;
     this.bundleLoads = undefined;

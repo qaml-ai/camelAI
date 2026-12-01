@@ -23,9 +23,9 @@ export interface RouterDiagnostic {
   error(phase: string, error: unknown): void;
 }
 
-/** Temporary incident scope. No new binding, persistent state, or background work. */
-function isDiagnosticApp(app: string): boolean {
-  return app === 'telegram-loop-bot--hypcaq' || app === 'spinback--j7ao5f';
+/** Temporary incident scope disabled after confirming telemetry overhead; keep import diagnostics active. */
+function isDiagnosticApp(_app: string): boolean {
+  return false;
 }
 
 export function diagnosticId(value: string): string {

@@ -36,44 +36,29 @@ describe('app-side router diagnostic boundary', () => {
     expect(wrapperDiagnosticRevision('unrelated-app')).toBe('');
   });
 
-  it.each(['telegram-loop-bot--hypcaq', 'spinback--j7ao5f'])('observes settlement without reading values for %s', async (app) => {
+  it.each(['telegram-loop-bot--hypcaq', 'spinback--j7ao5f'])('keeps RPC settlement clean without routine wrapper logs for %s', async (app) => {
     const pending = Promise.withResolvers<unknown>();
     const router = { rpcObject: vi.fn<(...args: unknown[]) => unknown>(() => pending.promise) };
     const fixture = load(app, router);
     expect(fixture.uuid).not.toHaveBeenCalled();
     const value = { stream: new ReadableStream(), capability: { ping: () => 'ok' } };
     const call = fixture.namespace.getByName('private-instance').privateMethod('private-argument');
-    expect(fixture.log.mock.calls.map(([, event]: [string, { phase: string }]) => event.phase))
-      .toEqual(['call.before', 'call.created']);
-    const context = router.rpcObject.mock.calls[0]![5] as { traceId: string; startedAt: number };
-    expect(context).toMatchObject({ traceId: expect.any(String), startedAt: expect.any(Number) });
+    expect(router.rpcObject).toHaveBeenCalledTimes(1);
     pending.resolve(value);
     expect(await call).toBe(value);
-    expect(fixture.log.mock.calls.map(([, event]: [string, { phase: string }]) => event.phase))
-      .toEqual(['call.before', 'call.created', 'call.fulfilled', 'return']);
-    for (const [, event] of fixture.log.mock.calls) {
-      expect(event).toMatchObject({
-        component: 'app.doRpc', appHash: expect.stringMatching(/^[a-f0-9]{24}$/),
-        classHash: expect.stringMatching(/^[a-f0-9]{24}$/), traceId: context.traceId,
-      });
-    }
-    const output = JSON.stringify(fixture.log.mock.calls);
-    for (const secret of [app, 'private-instance', 'privateMethod', 'private-argument']) expect(output).not.toContain(secret);
-    expect(wrapperDiagnosticRevision(app)).not.toBe('');
+    expect(fixture.log).not.toHaveBeenCalled();
+    expect(wrapperDiagnosticRevision(app)).toBe('');
   });
 
-  it('preserves rejection identity and excludes tenant error text', async () => {
+  it('preserves rejection identity without emitting routine wrapper logs', async () => {
     const error = Object.assign(new Error('private-error-text'), { name: 'PrivateTenantError', code: 'PRIVATE_TENANT_CODE' });
     const router = { rpcObject: vi.fn<(...args: unknown[]) => unknown>(() => Promise.reject(error)) };
     const fixture = load('spinback--j7ao5f', router);
     await expect(fixture.namespace.getByName('private-name').read()).rejects.toBe(error);
-    expect(fixture.log.mock.calls.map(([, event]: [string, { phase: string }]) => event.phase))
-      .toEqual(['call.before', 'call.created', 'call.rejected', 'throw']);
-    const output = JSON.stringify(fixture.log.mock.calls);
-    for (const privateValue of ['private-error-text', 'PrivateTenantError', 'PRIVATE_TENANT_CODE']) expect(output).not.toContain(privateValue);
+    expect(fixture.log).not.toHaveBeenCalled();
   });
 
-  it('logs the app handler and facet loader boundaries without changing results', async () => {
+  it('passes through app handler fetch and facet RPC results without wrapper logs', async () => {
     const response = new Response('private-response');
     const capability = { ping: () => 'ok' };
     const fixture = load('spinback--j7ao5f', { rpcObject: vi.fn() }, {
@@ -82,12 +67,6 @@ describe('app-side router diagnostic boundary', () => {
     expect(await fixture.handler.fetch(new Request('https://private-request.invalid'), {}, {})).toBe(response);
     const facet = new fixture.Store({ storage: {} }, {});
     expect(await facet.__chiridionCallMethod('read', [])).toBe(capability);
-    const output = JSON.stringify(fixture.log.mock.calls);
-    expect(output).toContain('app.fetch');
-    expect(output).toContain('app.facetRpc');
-    expect(output).toContain('loader.before');
-    expect(output).toContain('handler.after');
-    expect(output).not.toContain('private-response');
-    expect(output).not.toContain('private-request');
+    expect(fixture.log).not.toHaveBeenCalled();
   });
 });

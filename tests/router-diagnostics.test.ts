@@ -17,25 +17,25 @@ afterEach(() => {
 });
 
 describe('temporary router diagnostics', () => {
-  it('logs only the two incident apps and hashes their identities', () => {
+  it('suppresses routine RPC diagnostics for all apps while keeping import diagnostics active', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const unrelated = createRouterDiagnostic({ ...identity, dispatchScriptName: 'another-app' }, 'router.rpcObject');
-    expect(unrelated).toBeUndefined();
+    for (const dispatchScriptName of ['another-app', 'telegram-loop-bot--hypcaq', 'spinback--j7ao5f']) {
+      expect(createRouterDiagnostic({ ...identity, dispatchScriptName }, 'router.rpcObject')).toBeUndefined();
+      expect(createRouterDiagnostic({ ...identity, dispatchScriptName }, 'supervisor.rpcCall')).toBeUndefined();
+    }
     expect(log).not.toHaveBeenCalled();
 
-    for (const dispatchScriptName of ['telegram-loop-bot--hypcaq', 'spinback--j7ao5f']) {
-      const diagnostic = createRouterDiagnostic({ ...identity, dispatchScriptName }, 'router.rpcObject');
-      expect(diagnostic).toBeDefined();
-      diagnostic!.phase('enter');
-      expect(log).toHaveBeenLastCalledWith('tenant_router_diagnostic', expect.objectContaining({
-        event: 'tenant_router_diagnostic',
-        component: 'router.rpcObject',
-        appHash: diagnosticId(dispatchScriptName),
-        classHash: diagnosticId(identity.className),
-        objectHash: diagnosticId(identity.objectId),
-        objectKind: 'name',
-      }));
-    }
+    const diagnostic = createRouterDiagnostic(identity, 'dispatcher.import');
+    expect(diagnostic).toBeDefined();
+    diagnostic!.phase('enter');
+    expect(log).toHaveBeenLastCalledWith('tenant_router_diagnostic', expect.objectContaining({
+      event: 'tenant_router_diagnostic',
+      component: 'dispatcher.import',
+      appHash: diagnosticId(identity.dispatchScriptName),
+      classHash: diagnosticId(identity.className),
+      objectHash: diagnosticId(identity.objectId),
+      objectKind: 'name',
+    }));
     expect(JSON.stringify(log.mock.calls)).not.toContain(identity.dispatchScriptName);
     expect(JSON.stringify(log.mock.calls)).not.toContain(identity.className);
     expect(JSON.stringify(log.mock.calls)).not.toContain(identity.objectId);
@@ -66,8 +66,8 @@ describe('temporary router diagnostics', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(Date, 'now').mockReturnValueOnce(1_100).mockReturnValue(1_125);
     const parent = { traceId: '12345678-1234-1234-1234-123456789abc', startedAt: 1_000 };
-    const diagnostic = createRouterDiagnostic(identity, 'supervisor.rpcCall', parent)!;
-    diagnostic.phase('rpc.enter');
+    const diagnostic = createRouterDiagnostic(identity, 'supervisor.import', parent)!;
+    diagnostic.phase('import.enter');
 
     expect(diagnostic.context).toEqual(parent);
     expect(diagnostic.context).not.toBe(parent);
@@ -152,7 +152,7 @@ describe('temporary router diagnostics', () => {
     });
   });
 
-  it('records only the category of generic RPC errors without inspecting them', () => {
+  it('records sanitized import error fields without leaking private identifiers', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const inspect = vi.fn(() => { throw new Error('must not inspect tenant error'); });
     const error = Object.defineProperties({}, {
@@ -160,14 +160,12 @@ describe('temporary router diagnostics', () => {
       stack: { get: inspect },
       toString: { value: inspect },
     });
-    createRouterDiagnostic(identity, 'supervisor.rpcCall')!.error('rpc.error', error);
+    createRouterDiagnostic(identity, 'dispatcher.import')!.error('import.error', error);
 
     expect(inspect).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith('tenant_router_diagnostic', expect.objectContaining({
-      phase: 'rpc.error', exception: true, valueType: 'object',
+      phase: 'import.error', exception: true, valueType: 'object', errorCode: 'IMPORT_UNKNOWN',
     }));
-    expect(log.mock.calls[0]![1]).not.toHaveProperty('errorMessage');
-    expect(log.mock.calls[0]![1]).not.toHaveProperty('errorStack');
   });
 
   it('omits response snippets from JSON parser errors but keeps the stack', () => {
@@ -225,10 +223,8 @@ describe('temporary router diagnostics', () => {
   it('never changes the caller outcome when either console method throws', () => {
     vi.spyOn(console, 'log').mockImplementation(() => { throw new Error('log unavailable'); });
     vi.spyOn(console, 'error').mockImplementation(() => { throw new Error('error log unavailable'); });
-    const rpcDiagnostic = createRouterDiagnostic(identity, 'supervisor.rpcCall')!;
     const importDiagnostic = createRouterDiagnostic(identity, 'dispatcher.import')!;
-    expect(() => rpcDiagnostic.phase('rpc.return')).not.toThrow();
-    expect(() => rpcDiagnostic.error('rpc.error', new Error('original failure'))).not.toThrow();
+    expect(() => importDiagnostic.phase('import.return')).not.toThrow();
     expect(() => importDiagnostic.error('supervisor_call.error', new Error('original failure'))).not.toThrow();
   });
 

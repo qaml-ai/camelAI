@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { runtimeModelRoute, v2RuntimeRouteTarget, v2WireKeyScope } from "../src/agent-runtime/model-routes";
 import { PiModelMapping } from "../src/pi-model-resolution";
 import type { PiResolvedModelConfig } from "../src/chat-thread/pi-model-config";
-import { resolveThreadRuntimeRoute, runtimeAgentModel } from "../src/agent-runtime/run-gates";
+import { resolveThreadRuntimeRoute, runtimeAgentModel, syncV2RouteKeyScope } from "../src/agent-runtime/run-gates";
 
 const b64url = (value: unknown) => btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const CODEX_TOKEN = `${b64url({})}.${b64url({ "https://api.openai.com/auth": { chatgpt_account_id: "acct" } })}.sig`;
@@ -168,19 +168,21 @@ describe("runtimeModelRoute", () => {
 });
 
 describe("v2 BYOK and Codex routing", () => {
-  it("runs Bedrock Claude on v2 as its inference profile, on the org's second-generation scope", () => {
+  it("runs Bedrock Claude on v2 as its inference profile under its own scope, and every other route as before", () => {
     expect(v2RuntimeRouteTarget({ kind: "codex", model: "chiridion/openai-codex/gpt-6-luna" }, "org1"))
-      .toEqual({ model: "openai-codex/gpt-6-luna", keyScope: "org_org1.g2" });
+      .toEqual({ model: "openai-codex/gpt-6-luna", keyScope: "org_org1" });
     expect(v2RuntimeRouteTarget({ kind: "scope", model: "amazon-bedrock/us.anthropic.claude-opus-5-5", keyScope: "org_org1" }, "org1"))
       .toEqual({ model: "amazon-bedrock/us.anthropic.claude-opus-5-5", keyScope: "org_org1.g2" });
     expect(v2RuntimeRouteTarget({ kind: "scope", model: "amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", keyScope: "org_org1" }, "org1"))
       .toEqual({ model: "amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", keyScope: "org_org1.g2" });
-    expect(v2RuntimeRouteTarget({ kind: "scope", model: "bedrock-openai-us-east-1/gpt-5.6-terra", keyScope: "org_org1" }, "org1"))
-      .toEqual({ model: "bedrock-openai-us-east-1/gpt-5.6-terra", keyScope: "org_org1.g2" });
+    for (const model of ["bedrock-openai-us-east-1/gpt-5.6-terra", "anthropic/claude-opus-5-5", "openai/gpt-6.1-sol", "openrouter/anthropic/claude-sonnet-5.5:nitro", "custom/acme-70b"]) {
+      expect(v2RuntimeRouteTarget({ kind: "scope", model, keyScope: "org_org1" }, "org1")).toEqual({ model, keyScope: "org_org1" });
+    }
     expect(v2RuntimeRouteTarget({ kind: "scope", model: "azure/gpt-6.1-terra", keyScope: "hosted" }, "org1"))
       .toEqual({ model: "azure/gpt-6.1-terra", keyScope: "hosted" });
     expect(v2WireKeyScope("hosted")).toBeNull();
     expect(v2WireKeyScope("org_org1.g2")).toBe("org_org1.g2");
+    expect(v2WireKeyScope("org_org1")).toBe("org_org1");
     expect(v2WireKeyScope(null)).toBeNull();
   });
 
@@ -207,10 +209,37 @@ describe("v2 BYOK and Codex routing", () => {
       model: `amazon-bedrock/${profile}`,
       keyScope: "org_org1.g2",
     });
-    // v1 keeps running the same id on the first-generation scope.
+    // v1 runs the same id on the org's scope.
     expect(runtimeAgentModel({ orgId: "org1", workspaceId: "w", threadId: "t" } as never, route!, "opus-5.5" as never, "v1")).toMatchObject({
       model: `amazon-bedrock/${profile}`,
       keyScope: "org_org1",
     });
+  });
+
+  it("syncs the scope each route's agent runs under before the run", async () => {
+    const { encryptCredentials } = await import("../../../src/lib/integration-crypto");
+    const secret = "test-integration-secret-key-for-route-sync";
+    const data = new Map<string, string>();
+    const kv = {
+      get: async (key: string, type?: string) => (data.has(key) ? (type === "json" ? JSON.parse(data.get(key)!) : data.get(key)) : null),
+      put: async (key: string, value: string) => { data.set(key, value); },
+      delete: async (key: string) => { data.delete(key); },
+    };
+    const paths: string[] = [];
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      paths.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname}`);
+      return Response.json({ ok: true });
+    });
+    try {
+      const env = { APP_KV: kv, ORG: {}, INTEGRATION_SECRET_KEY: secret, AGENT_RUNTIME_V2_URL: "https://v2.test", AGENT_RUNTIME_V2_API_TOKEN: "t" } as never;
+      const llmProviderRecord = { provider: "bedrock", credentials_encrypted: await encryptCredentials({ bearer_token: "k" }, secret), config: JSON.stringify({ aws_region: "us-east-1" }) };
+      await syncV2RouteKeyScope(env, { orgId: "rs" } as never, { route: { kind: "scope", model: "amazon-bedrock/us.anthropic.claude-opus-5-5", keyScope: "org_rs" }, config: {} as never, llmProviderRecord });
+      expect(paths).toEqual(["PUT /v2/key-scopes/org_rs.g2/providers/amazon-bedrock", "PUT /v2/key-scopes/org_rs.g2/providers/bedrock-openai-us-east-1"]);
+      paths.length = 0;
+      await syncV2RouteKeyScope(env, { orgId: "rs" } as never, { route: { kind: "scope", model: "bedrock-openai-us-east-1/openai.gpt-5.6-terra", keyScope: "org_rs" }, config: {} as never, llmProviderRecord });
+      expect(paths).toEqual(["PUT /v2/key-scopes/org_rs/providers/amazon-bedrock", "PUT /v2/key-scopes/org_rs/providers/bedrock-openai-us-east-1"]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

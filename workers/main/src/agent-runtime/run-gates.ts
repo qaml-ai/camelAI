@@ -361,7 +361,9 @@ export async function syncV2RouteKeyScope(
     // Hosted models on v2 run on the tenant/platform provider credentials (no scoped override).
     return;
   }
-  await syncV2OrgKeyScope(env, context.orgId, llmProviderRecord);
+  // The scope the route's agent runs under: Bedrock Claude's own, or the org's.
+  const { keyScope } = v2RuntimeRouteTarget(route, context.orgId);
+  await syncV2OrgKeyScope(env, context.orgId, llmProviderRecord, undefined, keyScope ? { keyScope } : {});
 }
 
 /**

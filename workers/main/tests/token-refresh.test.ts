@@ -597,7 +597,10 @@ describe('OAuth Token Refresh', () => {
         target.env.NOTION_CLIENT_ID = 'test-client-id';
         target.env.NOTION_CLIENT_SECRET = 'test-client-secret';
 
-        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        // A fresh Response per call: the DO's own scheduled alarm can run
+        // alongside this explicit alarm() and also fetch, and a shared
+        // Response's body can be read only once, in one DO context.
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
           new Response(JSON.stringify({ error: 'rate_limited' }), {
             status: 429,
             headers: { 'Retry-After': '90' },
@@ -653,7 +656,8 @@ describe('OAuth Token Refresh', () => {
         target.env.NOTION_CLIENT_ID = 'test-client-id';
         target.env.NOTION_CLIENT_SECRET = 'test-client-secret';
 
-        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        // A fresh Response per call (see the Retry-After test above).
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
           new Response(JSON.stringify({ error: 'rate_limited' }), {
             status: 429,
           })

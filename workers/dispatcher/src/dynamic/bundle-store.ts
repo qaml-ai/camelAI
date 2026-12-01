@@ -16,6 +16,7 @@ import { recordErrorEvent, type ObservabilityEnv } from '../../../main/src/obser
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
+import { retryDynamicR2Read } from './r2-read';
 import {
   decryptSecretsPayload,
   dynamicSecretsR2Key,
@@ -155,13 +156,15 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
+  signal?: AbortSignal,
 ): Promise<ManagedAppEnvVar[]> {
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
   if (!hasRedactedSecret) return [];
 
   const masterSecret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
-  if (!masterSecret || !env.R2_BUCKET) return [];
+  const bucket = env.R2_BUCKET;
+  if (!masterSecret || !bucket) return [];
 
   const now = Date.now();
   const cached = migratedSecretsCache.get(record.dispatchScriptName);
@@ -171,7 +174,8 @@ export async function loadMigratedSecretsOverlay(
 
   const context = { operation: 'migrated_secrets', dispatchScriptName: record.dispatchScriptName, orgId: record.orgId } as const;
   try {
-    const obj = await env.R2_BUCKET.get(dynamicSecretsR2Key(record.dispatchScriptName));
+    const key = dynamicSecretsR2Key(record.dispatchScriptName);
+    const obj = await retryDynamicR2Read(() => bucket.get(key), { operation: 'migrated_secrets', signal });
     if (!obj) {
       // A genuine absence (R2 errors throw): nothing was exported for this app.
       setMetadataCacheEntry(migratedSecretsCache, record.dispatchScriptName, {
@@ -195,6 +199,7 @@ export async function loadMigratedSecretsOverlay(
     });
     return vars;
   } catch (error) {
+    if (signal?.aborted) throw error;
     return recoverOverlayRead(env, context, error, cached?.vars);
   }
 }
@@ -268,6 +273,7 @@ export function clearBundleStoreCachesForTest(): void {
 export async function loadDynamicBundleRecord(
   env: BundleStoreEnv,
   bundleR2Key: string,
+  signal?: AbortSignal,
 ): Promise<DynamicWorkerBundleRecord | null> {
   const cached = bundleLru.get(bundleR2Key);
   if (cached) {
@@ -294,8 +300,9 @@ export async function loadDynamicBundleRecord(
     // Cache API unavailable in unit test / miniflare contexts without caches.default.
   }
 
-  if (!env.R2_BUCKET) return null;
-  const object = await env.R2_BUCKET.get(bundleR2Key);
+  const bucket = env.R2_BUCKET;
+  if (!bucket) return null;
+  const object = await retryDynamicR2Read(() => bucket.get(bundleR2Key), { operation: 'bundle', signal });
   if (!object) return null;
 
   const text = await object.text();
@@ -433,10 +440,11 @@ export async function loadDynamicEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'scriptName' | 'bindings'>,
   envVersion = 0,
+  signal?: AbortSignal,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
     loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName),
-    loadMigratedSecretsOverlay(env, record),
+    loadMigratedSecretsOverlay(env, record, signal),
   ]);
   const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars);
 

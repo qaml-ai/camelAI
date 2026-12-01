@@ -662,7 +662,7 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect(loaderGet).toHaveBeenCalledTimes(1);
   });
 
-  it('retries a failed bundle read during env rotation on the next request', async () => {
+  it('recovers on the next request after exhausting bundle read retries during env rotation', async () => {
     const getAppEnvVarsForDeploy = vi.fn(async () => [{ key: 'APP_SETTING', value: 'initial', isSecret: false }]);
     const { supervisor, startFacet, r2Get, loaderGet, setAppAccessInfo } = setup(undefined, {
       record: largeBundle(),
@@ -674,14 +674,16 @@ describe('TenantObjectSupervisorDO warm facets', () => {
 
     getAppEnvVarsForDeploy.mockResolvedValue([{ key: 'APP_SETTING', value: 'updated', isSecret: false }]);
     setAppAccessInfo({ ...accessInfo, env_version: 2 });
-    r2Get.mockRejectedValueOnce(new Error('R2 temporarily unavailable'));
+    const originalError = new Error('get: We encountered an internal error. Please try again. (10001)');
+    const laterError = new Error('get: We encountered an internal error. Please try again. (10001)');
+    r2Get.mockRejectedValueOnce(originalError).mockRejectedValueOnce(laterError).mockRejectedValueOnce(laterError);
 
-    await expect(supervisor.fetch(request())).rejects.toThrow('R2 temporarily unavailable');
+    await expect(supervisor.fetch(request())).rejects.toBe(originalError);
     expect(loaderGet).toHaveBeenCalledTimes(1);
 
     const recovered = await Promise.all(Array.from({ length: batchSize }, () => supervisor.fetch(request())));
     for (const response of recovered) expect(response.status).toBe(200);
-    expect(r2Get.mock.calls).toEqual([[bundleR2Key], [bundleR2Key], [bundleR2Key]]);
+    expect(r2Get.mock.calls).toEqual(Array.from({ length: 5 }, () => [bundleR2Key]));
     expect(loaderGet).toHaveBeenCalledTimes(2);
     expect(startFacet).toHaveBeenCalledTimes(2);
   });
@@ -2588,6 +2590,28 @@ describe('hex-keyed lazy migration adoption', () => {
     expect((await f.fetch(nameId)).status).toBe(503);
     expect(f.sourceFetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual(['/__migrate/resolve-id']);
     expect(f.importedRows()).toBe(0);
+    expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
+  });
+
+  it('adopts the legacy owner after a transient routing marker error', async () => {
+    const f = adoptionFixture();
+    await f.supervisor(hexId).migrateFromWfpShim(identityFor(hexId), { pendingByHex: true });
+    const { r2Get } = f.get(nameId);
+    const read = r2Get.getMockImplementation()!;
+    const markerKey = dynamicDoHexRoutingKey(appId);
+    let markerReads = 0;
+    r2Get.mockImplementation(async (key) => {
+      if (key === markerKey && ++markerReads === 1) {
+        throw new Error('get: We encountered an internal error. Please try again. (10001)');
+      }
+      return read(key);
+    });
+
+    const response = await f.fetch(nameId);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ owner: hexId, value: 10 });
+    expect(markerReads).toBe(2);
+    expect(f.importedRows()).toBe(2);
     expect(f.get(nameId).facet.fetch).not.toHaveBeenCalled();
   });
 

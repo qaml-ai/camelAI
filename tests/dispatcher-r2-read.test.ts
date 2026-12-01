@@ -106,15 +106,6 @@ describe("retryDynamicR2Read", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("skips the read when the request has already aborted", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    const read = vi.fn<() => Promise<object>>();
-
-    await expect(retryDynamicR2Read(read, { ...options, signal: controller.signal })).rejects.toBe(controller.signal.reason);
-    expect(read).not.toHaveBeenCalled();
-  });
-
   it("returns a successful null read once", async () => {
     const read = vi.fn<() => Promise<null>>().mockResolvedValue(null);
 
@@ -123,17 +114,26 @@ describe("retryDynamicR2Read", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("stops during backoff when the request aborts", async () => {
-    const controller = new AbortController();
+  it("stops during the second backoff when the retry budget runs out", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
     const original = new Error("get: We encountered an internal error. Please try again. (10001)");
-    const read = vi.fn<() => Promise<object>>().mockRejectedValue(original);
-    const assertion = expect(retryDynamicR2Read(read, { ...options, signal: controller.signal })).rejects.toBe(original);
+    const retry = Promise.withResolvers<object>();
+    const read = vi.fn<() => Promise<object>>()
+      .mockRejectedValueOnce(original)
+      .mockReturnValueOnce(retry.promise);
+    const rejected = vi.fn();
+    const result = retryDynamicR2Read(read, options).catch(rejected);
 
-    await vi.advanceTimersByTimeAsync(0);
-    controller.abort();
-    await assertion;
+    await vi.advanceTimersByTimeAsync(450);
+    expect(read).toHaveBeenCalledTimes(2);
+    retry.reject(new Error("Network connection lost."));
+    await vi.advanceTimersByTimeAsync(49);
+    expect(rejected).not.toHaveBeenCalled();
 
-    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    expect(rejected).toHaveBeenCalledExactlyOnceWith(original);
+    expect(read).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

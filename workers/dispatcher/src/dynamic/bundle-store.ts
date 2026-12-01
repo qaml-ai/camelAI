@@ -156,7 +156,6 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
-  signal?: AbortSignal,
 ): Promise<ManagedAppEnvVar[]> {
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
@@ -175,7 +174,7 @@ export async function loadMigratedSecretsOverlay(
   const context = { operation: 'migrated_secrets', dispatchScriptName: record.dispatchScriptName, orgId: record.orgId } as const;
   try {
     const key = dynamicSecretsR2Key(record.dispatchScriptName);
-    const obj = await retryDynamicR2Read(() => bucket.get(key), { operation: 'migrated_secrets', signal });
+    const obj = await retryDynamicR2Read(() => bucket.get(key), { operation: 'migrated_secrets' });
     if (!obj) {
       // A genuine absence (R2 errors throw): nothing was exported for this app.
       setMetadataCacheEntry(migratedSecretsCache, record.dispatchScriptName, {
@@ -199,7 +198,6 @@ export async function loadMigratedSecretsOverlay(
     });
     return vars;
   } catch (error) {
-    if (signal?.aborted) throw error;
     return recoverOverlayRead(env, context, error, cached?.vars);
   }
 }
@@ -273,7 +271,6 @@ export function clearBundleStoreCachesForTest(): void {
 export async function loadDynamicBundleRecord(
   env: BundleStoreEnv,
   bundleR2Key: string,
-  signal?: AbortSignal,
 ): Promise<DynamicWorkerBundleRecord | null> {
   const cached = bundleLru.get(bundleR2Key);
   if (cached) {
@@ -302,7 +299,7 @@ export async function loadDynamicBundleRecord(
 
   const bucket = env.R2_BUCKET;
   if (!bucket) return null;
-  const object = await retryDynamicR2Read(() => bucket.get(bundleR2Key), { operation: 'bundle', signal });
+  const object = await retryDynamicR2Read(() => bucket.get(bundleR2Key), { operation: 'bundle' });
   if (!object) return null;
 
   const text = await object.text();
@@ -440,11 +437,10 @@ export async function loadDynamicEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'scriptName' | 'bindings'>,
   envVersion = 0,
-  signal?: AbortSignal,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
     loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName),
-    loadMigratedSecretsOverlay(env, record, signal),
+    loadMigratedSecretsOverlay(env, record),
   ]);
   const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars);
 

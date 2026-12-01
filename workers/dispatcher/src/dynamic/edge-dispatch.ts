@@ -180,14 +180,13 @@ async function tryServeEdgeStaticAsset(
 
 export async function dispatchDynamicWorkerEdge(input: {
   request: Request;
-  signal?: AbortSignal;
   env: EdgeDispatchEnv;
   ctx: ExecutionContext;
   exports: DynamicRuntimeExports;
   dispatchScriptName: string;
   accessInfo: WorkerAccessInfo;
 }): Promise<Response> {
-  const { request, signal = request.signal, env, ctx, exports, dispatchScriptName, accessInfo } = input;
+  const { request, env, ctx, exports, dispatchScriptName, accessInfo } = input;
   const startedAt = Date.now();
   const url = new URL(request.url);
   const quotaTier = resolveAppQuotaTier(accessInfo.quota_tier, env, dispatchScriptName, accessInfo.org_slug);
@@ -223,16 +222,15 @@ export async function dispatchDynamicWorkerEdge(input: {
     throw new Error(`Worker not found: missing bundle_r2_key for ${dispatchScriptName}`);
   }
 
-  const record = await loadDynamicBundleRecord(env, accessInfo.bundle_r2_key, signal);
+  const record = await loadDynamicBundleRecord(env, accessInfo.bundle_r2_key);
   if (!record) {
     throw new Error(`Worker not found: bundle missing in R2 for ${dispatchScriptName}`);
   }
 
   const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-    loadDynamicEnvOverlay(env, record, accessInfo.env_version, signal),
+    loadDynamicEnvOverlay(env, record, accessInfo.env_version),
     isDynamicLogsTailEnabled(env, record),
   ]);
-  signal.throwIfAborted();
 
   const worker = loadDynamicUserWorker({
     loader: env.USER_APP_LOADER,

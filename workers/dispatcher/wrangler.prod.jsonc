@@ -9,7 +9,7 @@
 		{ "type": "Text", "globs": ["**/db-query-runner.mjs"], "fallthrough": true }
 	],
 	"compatibility_date": "2026-07-13",
-	"compatibility_flags": ["nodejs_compat", "enable_request_signal"],
+	"compatibility_flags": ["nodejs_compat"],
 	"observability": {
 		"enabled": true,
 		"issues": {

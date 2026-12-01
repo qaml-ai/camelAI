@@ -76,34 +76,33 @@ async function readWithinRetryBudget<T>(read: () => Promise<T>, signal: AbortSig
 
 export async function retryDynamicR2Read<T>(
   read: () => Promise<T>,
-  { operation, signal }: { operation: DynamicR2ReadOperation; signal?: AbortSignal },
+  { operation }: { operation: DynamicR2ReadOperation },
 ): Promise<T> {
-  signal?.throwIfAborted();
   let originalError: unknown;
-  let retrySignal: AbortSignal | undefined;
+  let deadline: AbortController | undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     for (let attempt = 1; ; attempt += 1) {
       try {
-        return retrySignal ? await readWithinRetryBudget(read, retrySignal) : await read();
+        return deadline ? await readWithinRetryBudget(read, deadline.signal) : await read();
       } catch (error) {
         if (attempt === 1) originalError = error;
         const kind = retryKind(error);
         const baseDelayMs = RETRY_DELAYS_MS[attempt - 1];
-        if (kind && baseDelayMs !== undefined && !signal?.aborted && !retrySignal?.aborted) {
-          if (!retrySignal) {
-            const deadline = new AbortController();
-            deadlineTimer = setTimeout(() => deadline.abort(), RETRY_BUDGET_MS);
-            retrySignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+        if (kind && baseDelayMs !== undefined && !deadline?.signal.aborted) {
+          if (!deadline) {
+            const controller = new AbortController();
+            deadlineTimer = setTimeout(() => controller.abort(), RETRY_BUDGET_MS);
+            deadline = controller;
           }
           const delayMs = Math.round(baseDelayMs * (0.8 + Math.random() * 0.4));
-          await waitForRetry(delayMs, retrySignal);
-          if (!retrySignal.aborted) {
+          await waitForRetry(delayMs, deadline.signal);
+          if (!deadline.signal.aborted) {
             console.warn({ event: 'dynamic_r2_read_retry', operation, errorKind: kind, attempt: attempt + 1, delayMs });
             continue;
           }
         }
-        const errorKind = signal?.aborted ? 'aborted' : retrySignal?.aborted ? 'deadline' : kind ?? 'permanent';
+        const errorKind = deadline?.signal.aborted ? 'deadline' : kind ?? 'permanent';
         console.error({ event: 'dynamic_r2_read_failed', operation, errorKind, attempt });
         throw originalError;
       }

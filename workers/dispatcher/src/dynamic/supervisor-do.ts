@@ -727,12 +727,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return route;
   }
 
-  private async legacyRoutingMarkerExists(identity: SupervisorIdentity, diag?: RouterDiagnostic, signal?: AbortSignal): Promise<boolean> {
+  private async legacyRoutingMarkerExists(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<boolean> {
     const bucket = this.env.R2_BUCKET;
     const marker = await this.awaitLegacyControl(
       bucket ? retryDynamicR2Read(
         () => bucket.get(dynamicDoHexRoutingKey(identity.dispatchScriptName)),
-        { operation: 'hex_routing_marker', signal },
+        { operation: 'hex_routing_marker' },
       ) : Promise.resolve(null), diag, 'routing.marker',
     );
     const present = marker !== null && marker !== undefined;
@@ -741,7 +741,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return present;
   }
 
-  private async needsLegacyRouting(identity: SupervisorIdentity, diag?: RouterDiagnostic, signal?: AbortSignal): Promise<boolean> {
+  private async needsLegacyRouting(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<boolean> {
     diag?.phase('routing.decision.before');
     if (identity.objectId.startsWith('unique:')) {
       diag?.phase('routing.decision', { needed: false, reason: 'unique' });
@@ -759,7 +759,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     // without resolve-id. A marker is written before any background hex import.
     // Strongly consistent and independent of latest.json/registry redeploys. Keep this marker
     // and the resolver shim until every possible future name no longer needs legacy adoption.
-    return this.legacyRoutingMarkerExists(identity, diag, signal);
+    return this.legacyRoutingMarkerExists(identity, diag);
   }
 
   private async admitTenantWork(identity: SupervisorIdentity, diag?: RouterDiagnostic): Promise<void> {
@@ -1023,7 +1023,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     identity: SupervisorIdentity,
     run: (app: ResolvedApp) => Promise<T>,
     onMissing: () => T,
-    signal?: AbortSignal,
   ): Promise<T> {
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
@@ -1034,7 +1033,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const effectiveBundleKey = accessInfo?.bundle_r2_key || identity.bundleR2Key;
     if (!effectiveBundleKey) return onMissing();
     const runWithMeta = async (bundleMeta: BundleMeta) => {
-      signal?.throwIfAborted();
       try {
         return await run(this.resolveAccess(identity, accessInfo, bundleMeta));
       } catch (error) {
@@ -1045,7 +1043,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (this.activeBundleMeta?.bundleR2Key === effectiveBundleKey) {
       return runWithMeta(this.activeBundleMeta);
     }
-    signal?.throwIfAborted();
 
     // Share the first read across metadata resolution and the loader's startup callback.
     // The flight is only held by requests that encountered a metadata miss.
@@ -1114,7 +1111,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   private readBundleRecord(bundleR2Key: string): Promise<DynamicWorkerBundleRecord | null> {
     // A rotation can replace a facet while its startup callback is still reading R2.
-    // A shared load can serve another fetch, RPC, or alarm after one caller disconnects.
     const loads = this.bundleLoads ??= new Map<string, Promise<DynamicWorkerBundleRecord | null>>();
     const pending = loads.get(bundleR2Key);
     if (pending) return pending;
@@ -1148,7 +1144,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     quotaTier: AppQuotaTier,
     quotaState: PersistedShardQuotaState,
     run: (facet: MeteredFacetStub) => Promise<T>,
-    signal?: AbortSignal,
   ): Promise<T> {
     this.assertNoConflictHold();
     const loader = this.env.USER_APP_LOADER;
@@ -1157,7 +1152,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, signal),
+      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version),
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 
@@ -1172,7 +1167,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     this.assertNoConflictHold();
 
-    signal?.throwIfAborted();
     const wrapperRevision = wrapperDiagnosticRevision(identity.dispatchScriptName);
     const cpuMs = dynamicWorkerCpuMs(this.env, identity.dispatchScriptName);
     const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
@@ -1310,7 +1304,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   async fetch(request: Request): Promise<Response> {
     const startedAt = Date.now();
-    const signal = request.signal;
     const dispatchScriptName = request.headers.get('x-chiridion-app-id')?.trim();
     const className = request.headers.get('x-chiridion-do-class')?.trim();
     const objectId = request.headers.get('x-chiridion-do-id')?.trim();
@@ -1342,10 +1335,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) return suspendedByUsageGuardResponse();
-      if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity, signal))) return migrationPendingResponse();
+      if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) return migrationPendingResponse();
       let route: LegacyRoute | undefined;
       try {
-        if (await this.needsLegacyRouting(identity, undefined, signal)) route = await this.resolveLegacyRoute(identity);
+        if (await this.needsLegacyRouting(identity)) route = await this.resolveLegacyRoute(identity);
       } catch (error) {
         console.error('[supervisor] legacy routing failed', { supervisorKey: identity.supervisorKey, error: String(error) });
         return migrationPendingResponse();
@@ -1361,7 +1354,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         return response.body && response.status !== 101 && !response.webSocket
           ? new Response(forwardRpcStream(this.ctx, response.body), response) : response;
       }
-      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode, undefined, signal))) {
+      if (!(await this.ensureLazyMigrated(identity, accessInfo, quotaTier, registryRuntimeMode))) {
         return migrationPendingResponse();
       }
 
@@ -1437,8 +1430,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           }
           throw error;
         }
-      }, signal);
-    }, () => new Response('Worker bundle not found', { status: 404 }), signal);
+      });
+    }, () => new Response('Worker bundle not found', { status: 404 }));
   }
 
   async rpcCall(
@@ -2720,10 +2713,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     quotaTier: AppQuotaTier,
     registryRuntimeMode: AppRuntimeMode | undefined,
     diag?: RouterDiagnostic,
-    signal?: AbortSignal,
   ): Promise<boolean> {
     const gate = await this.lazyMigrationGate(
-      identity, accessInfo, quotaTier, registryRuntimeMode, LAZY_MIGRATION_REQUEST_BUDGET_MS, diag, signal,
+      identity, accessInfo, quotaTier, registryRuntimeMode, LAZY_MIGRATION_REQUEST_BUDGET_MS, diag,
     );
     diag?.phase('lazy.gate.result', { gate });
     if (gate === 'rolled_back') return false;
@@ -2738,19 +2730,18 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
    * KV lags a WfP -> Dynamic cutover (the migration writes the strongly consistent R2 pointer first),
    * so a `wfp` registry record alone is not a rollback. A rollback deletes the pointer.
    */
-  private async cutoverPointerIsDynamic(identity: SupervisorIdentity, signal?: AbortSignal): Promise<boolean> {
+  private async cutoverPointerIsDynamic(identity: SupervisorIdentity): Promise<boolean> {
     const bucket = this.env.R2_BUCKET;
     if (!bucket) return false;
     try {
       const object = await retryDynamicR2Read(
         () => bucket.get(dynamicCutoverPointerKey(identity.dispatchScriptName)),
-        { operation: 'cutover_pointer', signal },
+        { operation: 'cutover_pointer' },
       );
       if (!object) return false;
       const pointer = JSON.parse(await object.text()) as { runtime_mode?: string };
       return isDynamicRuntimeMode(pointer.runtime_mode);
     } catch (error) {
-      if (signal?.aborted) throw error;
       // Unknown: do not touch the source. The caller answers 503 / lets the alarm lapse.
       console.error('[supervisor] could not read the cutover pointer', {
         supervisorKey: identity.supervisorKey,
@@ -2783,13 +2774,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     registryRuntimeMode: AppRuntimeMode | undefined,
     budgetMs: number,
     diag?: RouterDiagnostic,
-    signal?: AbortSignal,
   ): Promise<LazyMigrationGate> {
     diag?.phase('lazy.gate.enter', { runtimeMode: accessInfo.runtime_mode, registryRuntimeMode });
     // After a rollback the WfP script runs the tenant's own code again, not the export shim, and its
     // data moves on without us: never resume (or start) a lazy import against it, and never serve the
     // stale facet. Only an explicit operator /import call can migrate a `wfp` app.
-    if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity, signal))) {
+    if (registryRuntimeMode === 'wfp' && !(await this.cutoverPointerIsDynamic(identity))) {
       if (this.migrationInFlight || this.migrationNeedsResume !== false) {
         console.warn('[supervisor] lazy migration skipped: app rolled back to WfP', {
           supervisorKey: identity.supervisorKey,

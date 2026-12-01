@@ -1004,7 +1004,6 @@ function preparePlatformDispatchRequest(request: Request): Request {
     headers,
     method: request.method,
     redirect: request.redirect,
-    signal: request.signal,
   };
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     init.body = request.body;
@@ -2259,11 +2258,11 @@ function quarantinedAppResponse(
   return response;
 }
 
-async function readDynamicCutoverPointer(bucket: R2Bucket, dispatchScriptName: string, signal: AbortSignal) {
+async function readDynamicCutoverPointer(bucket: R2Bucket, dispatchScriptName: string) {
   try {
     const object = await retryDynamicR2Read(
       () => bucket.get(dynamicCutoverPointerKey(dispatchScriptName)),
-      { operation: 'cutover_pointer', signal },
+      { operation: 'cutover_pointer' },
     );
     const pointer = await object?.json<Partial<WorkerAccessInfo>>();
     if (isDynamicRuntimeMode(pointer?.runtime_mode) && pointer?.bundle_r2_key) return pointer;
@@ -2339,7 +2338,7 @@ async function dispatchToWorker(
       }
 
       // A stale KV record can outlive the WfP export shim. R2 holds the cutover pointer.
-      const pointer = await readDynamicCutoverPointer(cutoverBucket, dispatchScriptName, request.signal);
+      const pointer = await readDynamicCutoverPointer(cutoverBucket, dispatchScriptName);
       if (!pointer) {
         if (wfpResponse) return wfpResponse;
         throw missingWorker;
@@ -2359,7 +2358,6 @@ async function dispatchToWorker(
     const exports = ((ctx as unknown as { exports?: DynamicRuntimeExports })?.exports ?? {}) as DynamicRuntimeExports;
     return await dispatchDynamicWorkerEdge({
       request: dynamicRequest,
-      signal: request.signal,
       env,
       ctx,
       exports,

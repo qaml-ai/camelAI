@@ -82,7 +82,7 @@ import {
   type SandboxExecDeadline,
 } from "./sandbox-exec-deadline";
 import type { ProjectScaffoldResult } from "./project-scaffold";
-import { connectAppBrowserSession, launchAppBrowserSession } from "./app-browser-binding";
+import { appBrowserSessionEngine, connectAppBrowserSession, launchAppBrowserSession, resolveAppBrowserEngine } from "./app-browser-binding";
 import { AUDIO_TRANSCRIPTION_MAX_BYTES, transcribeAudioBytes, type AudioTranscriptionAiBinding } from "./audio-transcription";
 import type { GenerateImageOptions, GenerateImageResult } from "./generate-image";
 import { deployWorkerModulesDirect, rollbackWorkerDeployFromArtifactCache, type DirectDispatchDeployResult } from "./direct-dispatch-deploy";
@@ -1493,12 +1493,15 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "browser_launch",
-    "Open an interactive browser session on a deployed workspace app (including access-controlled apps), navigated to path. Opt-in: use it when the user or task calls for testing the running UI, not after every deploy. Returns { sessionId, scriptName }; drive it with browser_action and always close it (sessions auto-close after 5 minutes). Arguments: { script_name, path?, width?, height? }.",
+    "Open an interactive browser session on a deployed workspace app (including access-controlled apps), navigated to path. Opt-in: use it when the user or task calls for testing the running UI, not after every deploy. Runs on Kitesurf (fast, light) unless engine is \"chromium\": choose chromium for apps that use WebGL, video, or need pixel-exact rendering, or when a Kitesurf launch or page fails. Returns { sessionId, scriptName, engine }; drive it with browser_action and always close it (sessions auto-close after 5 minutes). A codemode script that drives a session needs a longer timeout (// @options: {\"timeout_ms\": 300000}, at most 15 minutes); screenshots taken in a script are attached to its result. Arguments: { script_name, path?, width?, height?, engine? }.",
     Type.Object({
       script_name: Type.String({ description: "Deployed app script name (see list_apps)." }),
       path: Type.Optional(Type.String({ description: "Path to open. Defaults to /." })),
       width: Type.Optional(Type.Number()),
       height: Type.Optional(Type.Number()),
+      engine: Type.Optional(Type.Union([Type.Literal("kitesurf"), Type.Literal("chromium")], {
+        description: "Browser engine: kitesurf (default) or chromium (WebGL, video, pixel-exact rendering).",
+      })),
     }),
     { category: "apps" },
   ),
@@ -4814,6 +4817,7 @@ class CodeModeToolsExecutor {
     path?: string;
     width?: number;
     height?: number;
+    engine?: "kitesurf" | "chromium";
   } {
     return {
       scriptName: typeof args.scriptName === "string"
@@ -4824,6 +4828,9 @@ class CodeModeToolsExecutor {
       path: typeof args.path === "string" ? args.path : undefined,
       width: typeof args.width === "number" ? args.width : undefined,
       height: typeof args.height === "number" ? args.height : undefined,
+      ...(args.engine === undefined || args.engine === null || args.engine === ""
+        ? {}
+        : { engine: resolveAppBrowserEngine(args.engine) }),
     };
   }
 
@@ -4844,6 +4851,7 @@ class CodeModeToolsExecutor {
       return {
         sessionId,
         scriptName: this.browserLaunchInput(args).scriptName,
+        engine: appBrowserSessionEngine(session),
       };
     } finally {
       await session.disconnect().catch(() => {});

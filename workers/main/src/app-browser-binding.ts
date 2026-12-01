@@ -1,5 +1,5 @@
 import { RpcTarget, WorkerEntrypoint } from 'cloudflare:workers';
-import type { Browser, KeyInput, Page } from '@cloudflare/puppeteer';
+import type { Browser, HTTPRequest, HTTPResponse, KeyInput, Page } from '@cloudflare/puppeteer';
 import type { CodeModeToolsProps } from './code-mode-tools.js';
 import type { OrgDO } from './auth.js';
 import {
@@ -13,13 +13,120 @@ import {
   buildWorkspaceAppHostIndex,
   buildWorkspaceAppUrl,
   isWorkspaceAppHostname,
+  resolveWorkspaceAppRoute,
   type WorkspaceAppFetcherEnv,
   type WorkspaceAppHostIndex,
 } from './workspace-app-fetcher.js';
+import { APP_PREVIEW_COOKIE, mintAppPreviewToken } from './app-preview-token.js';
 
 export interface AppBrowserBindingEnv extends WorkspaceAppFetcherEnv {
   BROWSER?: Fetcher;
   ORG: DurableObjectNamespace<OrgDO>;
+  /** Signs the short-lived preview cookie that admits the browser to a private app. */
+  TOKEN_SIGNING_SECRET?: string;
+  /** `kitesurf` (the default) or `chromium`: the engine a launch uses when the call names none. */
+  APP_BROWSER_DEFAULT_ENGINE?: string;
+}
+
+/**
+ * Browser Run engines. Kitesurf (Cloudflare's agent-first browser, free in
+ * beta) is the default; Chromium is the explicit choice for what Kitesurf does
+ * not do (WebGL, video, pixel-exact rendering, TLS-fingerprint bot checks).
+ * A launch never switches engine on its own: a Kitesurf failure is reported
+ * with the hint to relaunch with engine "chromium".
+ */
+export type AppBrowserEngine = 'kitesurf' | 'chromium';
+export const APP_BROWSER_ENGINES: readonly AppBrowserEngine[] = ['kitesurf', 'chromium'];
+
+export function resolveAppBrowserEngine(
+  requested: unknown,
+  env: Pick<AppBrowserBindingEnv, 'APP_BROWSER_DEFAULT_ENGINE'> = {},
+): AppBrowserEngine {
+  if (requested === undefined || requested === null || requested === '') {
+    const configured = env.APP_BROWSER_DEFAULT_ENGINE?.trim().toLowerCase();
+    if (!configured || configured === 'kitesurf') return 'kitesurf';
+    if (configured === 'chromium') return 'chromium';
+    throw new Error(`APP_BROWSER_DEFAULT_ENGINE is '${configured}': expected "kitesurf" or "chromium"`);
+  }
+  if (requested === 'kitesurf' || requested === 'chromium') return requested;
+  throw new Error(`Invalid browser engine '${String(requested)}': expected "kitesurf" or "chromium"`);
+}
+
+const BROWSER_RUN_ACQUIRE_URL = 'https://fake.host/v1/devtools/browser';
+
+/**
+ * Acquire a Browser Run session on `engine` through the binding.
+ * `@cloudflare/puppeteer`'s `launch()` cannot name an engine, so this makes
+ * the same acquire request it does, plus `browser=kitesurf` (the parameter
+ * Browser Run's CDP endpoint takes; Chromium is the request without it), and
+ * then attaches with `puppeteer.connect`.
+ */
+export async function acquireBrowserRunSession(
+  binding: Fetcher,
+  engine: AppBrowserEngine,
+  options: { keepAliveMs?: number } = {},
+): Promise<string> {
+  const url = new URL(BROWSER_RUN_ACQUIRE_URL);
+  if (options.keepAliveMs) url.searchParams.set('keep_alive', String(options.keepAliveMs));
+  if (engine === 'kitesurf') url.searchParams.set('browser', 'kitesurf');
+  const response = await binding.fetch(url.toString(), { method: 'POST' });
+  const text = await response.text();
+  if (response.status !== 200) {
+    throw new Error(
+      `Unable to create a ${engine} browser: code: ${response.status}: message: ${text.slice(0, 300)}`
+        + (engine === 'kitesurf' ? '. Relaunch with engine "chromium" to use Chromium instead.' : ''),
+    );
+  }
+  let sessionId: unknown;
+  try {
+    sessionId = (JSON.parse(text) as { sessionId?: unknown }).sessionId;
+  } catch {
+    sessionId = undefined;
+  }
+  if (typeof sessionId !== 'string' || !sessionId) {
+    throw new Error(`Browser Run returned no ${engine} session id`);
+  }
+  return sessionId;
+}
+
+/** The preview cookie for one private app's origin: HttpOnly, host-only, never in a URL. */
+export async function appPreviewCookie(
+  env: Pick<AppBrowserBindingEnv, 'TOKEN_SIGNING_SECRET'>,
+  context: AppBrowserBindingProps,
+  origin: URL,
+  dispatchScriptName: string,
+  now = Date.now(),
+): Promise<{
+  name: string;
+  value: string;
+  url: string;
+  path: string;
+  httpOnly: true;
+  secure: boolean;
+  sameSite: 'Lax';
+  expires: number;
+}> {
+  const { token, expiresAt } = await mintAppPreviewToken(
+    env.TOKEN_SIGNING_SECRET,
+    { app: dispatchScriptName, org: context.orgId, ws: context.workspaceId },
+    { now },
+  );
+  return {
+    name: APP_PREVIEW_COOKIE,
+    value: token,
+    url: origin.origin,
+    path: '/',
+    httpOnly: true,
+    secure: origin.protocol === 'https:',
+    sameSite: 'Lax',
+    expires: Math.floor(expiresAt / 1000),
+  };
+}
+
+/** Whether the app's URL is only reachable from this machine (local dev): the browser cannot reach it over the network. */
+function isLoopbackAppHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === '127.0.0.1';
 }
 
 export type AppBrowserBindingProps = Pick<CodeModeToolsProps, 'orgId' | 'workspaceId'>;
@@ -51,6 +158,8 @@ export interface AppBrowserLaunchInput {
   path?: string;
   width?: number;
   height?: number;
+  /** Browser Run engine; defaults to APP_BROWSER_DEFAULT_ENGINE, else kitesurf. */
+  engine?: AppBrowserEngine;
 }
 
 export interface AppBrowserActionOptions {
@@ -153,6 +262,14 @@ export interface AppBrowserSessionInit {
   logContext: Record<string, unknown>;
   remoteSessionId?: string | null;
   removeInterception?: () => void;
+  /**
+   * Gives the browser access to a private workspace app before it navigates
+   * there (sets that app's preview cookie). Absent for sessions that reach
+   * private apps by request interception instead.
+   */
+  authorizeNavigation?: (url: URL) => Promise<void>;
+  /** The engine the session runs on, reported back to the caller. */
+  engine?: AppBrowserEngine;
   maxLifetimeMs?: number;
   // Best-effort cleanup hook fired once when the session closes (any reason:
   // explicit close, lifetime expiry, or disposer). Used to drop the session
@@ -175,6 +292,8 @@ interface AppBrowserSessionState {
   readonly logContext: Record<string, unknown>;
   readonly remoteSessionId: string | null;
   readonly removeInterception?: () => void;
+  readonly authorizeNavigation?: (url: URL) => Promise<void>;
+  readonly engine: AppBrowserEngine;
   readonly onClose?: () => void | Promise<void>;
   readonly lifetimeTimer: ReturnType<typeof setTimeout>;
   readonly consoleEntries: BrowserConsoleEntry[];
@@ -229,6 +348,70 @@ function attachBrowserLogListeners(state: AppBrowserSessionState): void {
       });
     }
   });
+}
+
+/**
+ * A private app that refused the browser (the platform's access check sent it
+ * to sign-in) fails the navigation with a reason, instead of handing the agent
+ * a sign-in page as if it were the app.
+ */
+function assertPrivateAppAccessGranted(
+  state: AppBrowserSessionState,
+  targetUrl: string,
+  finalUrl: string,
+  status: number | null,
+  redirectChainUrls: readonly string[] = [],
+): void {
+  if (!state.authorizeNavigation) return;
+  const target = new URL(targetUrl);
+  const route = resolveWorkspaceAppRoute(state.hostIndex, target.hostname);
+  if (!route || route.isPublic) return;
+  const redirectedToSignIn = [finalUrl, ...redirectChainUrls]
+    .some((url) => isPlatformSignInUrl(state.hostIndex, url));
+  if (redirectedToSignIn) {
+    throw new Error(
+      `the private app ${route.scriptName} did not accept the browser's preview credential on ${state.engine}`
+        + ` (it redirected to sign-in${status === null ? '' : `, HTTP ${status}`})`
+        + (state.engine === 'kitesurf' ? '. Relaunch with engine "chromium" if this persists.' : ''),
+    );
+  }
+}
+
+/**
+ * The dispatcher's sign-in hop for a private app: the main app's
+ * /auth/worker, or wherever that sends a browser with no session — /login
+ * with redirect=/auth/worker..., or an identity proxy (Cloudflare Access on
+ * staging) whose login URL carries /auth/worker as its return path.
+ */
+function isPlatformSignInUrl(hostIndex: WorkspaceAppHostIndex, value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (isWorkspaceAppHostname(hostIndex, url.hostname)) return false;
+  if (url.pathname.startsWith('/auth/worker')) return true;
+  for (const param of url.searchParams.values()) {
+    if (param.startsWith('/auth/worker')) return true;
+    try {
+      if (new URL(param).pathname.startsWith('/auth/worker')) return true;
+    } catch {
+      // Not an absolute URL.
+    }
+  }
+  return false;
+}
+
+/** The URLs a navigation was redirected through, when the engine reports them. */
+function redirectChainUrls(response: HTTPResponse | null): string[] {
+  if (typeof response?.request !== 'function') return [];
+  return response.request().redirectChain().map((request) => request.url());
+}
+
+/** The engine a session runs on (module-scoped so it is not on the RPC surface). */
+export function appBrowserSessionEngine(session: AppBrowserSession): AppBrowserEngine {
+  return getBrowserSessionState(session).engine;
 }
 
 function ensureBrowserSessionOpen(state: AppBrowserSessionState): void {
@@ -353,6 +536,8 @@ export class AppBrowserSession extends RpcTarget {
       logContext: init.logContext,
       remoteSessionId: init.remoteSessionId ?? null,
       removeInterception: init.removeInterception,
+      authorizeNavigation: init.authorizeNavigation,
+      engine: init.engine ?? 'chromium',
       onClose: init.onClose,
       lifetimeTimer: setTimeout(() => {
         void closeBrowserSessionInternal(
@@ -382,11 +567,32 @@ export class AppBrowserSession extends RpcTarget {
       // Explicit waitForSelector/waitForText handle post-load dynamic content,
       // and HTTP error statuses are returned (not thrown) so tests can assert on
       // 404/500 pages.
-      const response = await state.page.goto(targetUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: BROWSER_SESSION_NAVIGATION_TIMEOUT_MS,
-      });
-      return { url: state.page.url(), status: response?.status() ?? null };
+      await state.authorizeNavigation?.(new URL(targetUrl));
+      // Every top-level document this navigation requested, redirects
+      // included: a sign-in hop can be followed by an identity provider's own
+      // client-side redirects, which leave it out of the response's chain.
+      const navigations: string[] = [];
+      const onRequest = (request: HTTPRequest) => {
+        if (request.isNavigationRequest() && request.frame() === state.page.mainFrame()) {
+          navigations.push(request.url());
+        }
+      };
+      state.page.on('request', onRequest);
+      let response: HTTPResponse | null;
+      try {
+        response = await state.page.goto(targetUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: BROWSER_SESSION_NAVIGATION_TIMEOUT_MS,
+        });
+      } finally {
+        state.page.off('request', onRequest);
+      }
+      const status = response?.status() ?? null;
+      assertPrivateAppAccessGranted(state, targetUrl, state.page.url(), status, [
+        ...redirectChainUrls(response),
+        ...navigations,
+      ]);
+      return { url: state.page.url(), status };
     });
   }
 
@@ -713,6 +919,70 @@ export class AppBrowserSession extends RpcTarget {
   }
 }
 
+/**
+ * How a session reaches the workspace's private apps. Over the network (the
+ * default): each private app the browser opens gets a short-lived preview
+ * cookie on its own origin, re-minted on every call, so access holds between
+ * tool calls (when no Worker is attached to the browser) and works on any
+ * engine. Only an app on a loopback host (local dev, which a remote browser
+ * cannot reach) falls back to routing the page's requests through the
+ * dispatcher binding, which lasts only while a call is attached.
+ */
+async function installPrivateAppAccess(
+  env: AppBrowserBindingEnv,
+  context: AppBrowserBindingProps,
+  page: Page,
+  baseUrl: URL,
+  hostIndex: WorkspaceAppHostIndex,
+  hasPrivateApps: boolean,
+): Promise<Pick<AppBrowserSessionInit, 'authorizeNavigation' | 'removeInterception'>> {
+  if (!hasPrivateApps) return {};
+  if (isLoopbackAppHost(baseUrl.hostname)) {
+    if (!env.DISPATCHER) {
+      throw new Error('Browser sessions for private apps on a local host require the DISPATCHER binding');
+    }
+    return {
+      removeInterception: await installDispatchRequestInterception(
+        page,
+        env,
+        context,
+        hostIndex,
+        { redirect: 'manual' },
+      ),
+    };
+  }
+  if (!env.TOKEN_SIGNING_SECRET?.trim()) {
+    throw new Error('Browser sessions for private apps require TOKEN_SIGNING_SECRET to sign the preview credential');
+  }
+  const granted = new Map<string, number>();
+  const authorizeNavigation = async (url: URL) => {
+    const route = resolveWorkspaceAppRoute(hostIndex, url.hostname);
+    if (!route || route.isPublic) return;
+    if (route.orgId !== context.orgId || route.workspaceId !== context.workspaceId) {
+      throw new Error('Workspace app access denied');
+    }
+    const now = Date.now();
+    // Re-mint when less than a minute is left; a fresh cookie per call keeps
+    // a driven session signed in and lets an abandoned one lapse.
+    if ((granted.get(url.origin) ?? 0) - now > 60_000) return;
+    const cookie = await appPreviewCookie(env, context, url, route.dispatchScriptName, now);
+    await page.setCookie(cookie);
+    granted.set(url.origin, cookie.expires * 1000);
+  };
+  // Grant the session's own app now, so requests the page makes on its own
+  // (polling, lazy chunks, a click's fetch after the call returned) carry it.
+  await authorizeNavigation(baseUrl);
+  return { authorizeNavigation };
+}
+
+function hasPrivateWorkspaceApps(hostIndex: WorkspaceAppHostIndex, scriptIsPublic: boolean): boolean {
+  if (!scriptIsPublic) return true;
+  for (const route of hostIndex.routesByHostname.values()) {
+    if (!route.isPublic) return true;
+  }
+  return false;
+}
+
 export async function launchAppBrowserSession(
   env: AppBrowserBindingEnv,
   context: AppBrowserBindingProps,
@@ -726,6 +996,7 @@ export async function launchAppBrowserSession(
   if (!env.BROWSER) {
     throw new Error('Browser sessions require the BROWSER binding');
   }
+  const engine = resolveAppBrowserEngine(input.engine, env);
 
   const orgStub = env.ORG.get(env.ORG.idFromName(context.orgId));
   const script = await orgStub.getWorkerScript(scriptName);
@@ -735,15 +1006,13 @@ export async function launchAppBrowserSession(
   if (script.workspace_id !== context.workspaceId) {
     throw new Error(`App ${scriptName} is not in this workspace`);
   }
-  if (!script.is_public && !env.DISPATCHER) {
-    throw new Error('Browser sessions for private apps require the DISPATCHER binding');
-  }
 
   const baseUrl = new URL(await buildWorkspaceAppUrl(env, context, scriptName, '/'));
   const logContext = {
     scriptName,
     orgId: context.orgId,
     workspaceId: context.workspaceId,
+    engine,
   };
 
   const { default: puppeteer } = await import('@cloudflare/puppeteer');
@@ -773,27 +1042,30 @@ export async function launchAppBrowserSession(
     assertWorkspaceBrowserSessionCapacity(workspaceSessionCount);
   }
 
-  const browser = await puppeteer.launch(env.BROWSER, options.reconnectable
-    ? { keep_alive: BROWSER_SESSION_MAX_LIFETIME_MS }
-    : undefined);
-  const browserSessionId =
-    typeof browser.sessionId === 'function' ? browser.sessionId() : null;
+  const browserSessionId = await acquireBrowserRunSession(env.BROWSER, engine, {
+    keepAliveMs: options.reconnectable ? BROWSER_SESSION_MAX_LIFETIME_MS : undefined,
+  });
+  let browser: Browser;
+  try {
+    browser = await puppeteer.connect(env.BROWSER, browserSessionId);
+  } catch (error) {
+    throw new Error(`Browser session launch failed on ${engine}: ${truncateError(error)}`);
+  }
   try {
     const page = await browser.newPage();
-    await page.setViewport(screenshotViewport(input.width, input.height));
+    const viewport = screenshotViewport(input.width, input.height);
+    await page.setViewport(viewport);
     page.setDefaultTimeout(BROWSER_SESSION_DEFAULT_ACTION_TIMEOUT_MS);
 
     const hostIndex = await buildWorkspaceAppHostIndex(env, context);
-    let removeInterception: (() => void) | undefined;
-    if (!script.is_public) {
-      removeInterception = await installDispatchRequestInterception(
-        page,
-        env,
-        context,
-        hostIndex,
-        { redirect: 'manual' },
-      );
-    }
+    const access = await installPrivateAppAccess(
+      env,
+      context,
+      page,
+      baseUrl,
+      hostIndex,
+      hasPrivateWorkspaceApps(hostIndex, script.is_public),
+    );
 
     const session = new AppBrowserSession({
       browser,
@@ -802,10 +1074,9 @@ export async function launchAppBrowserSession(
       hostIndex,
       logContext,
       remoteSessionId: browserSessionId,
-      removeInterception,
-      onClose: browserSessionId
-        ? () => orgStub.removeBrowserSession(browserSessionId)
-        : undefined,
+      ...access,
+      engine,
+      onClose: () => orgStub.removeBrowserSession(browserSessionId),
     });
     try {
       await session.goto(input.path ?? '/');
@@ -813,21 +1084,29 @@ export async function launchAppBrowserSession(
       await session.close().catch(() => {});
       throw error;
     }
-    if (browserSessionId) {
-      await orgStub
-        .recordBrowserSession(context.workspaceId, browserSessionId)
-        .catch((error) => {
-          if (options.reconnectable) throw error;
-          console.warn('[app-browser] failed to record browser session', {
-            ...logContext,
-            error: truncateError(error),
-          });
+    await orgStub
+      .recordBrowserSession(context.workspaceId, browserSessionId, {
+        viewportWidth: viewport.width,
+        viewportHeight: viewport.height,
+        engine,
+      })
+      .catch((error) => {
+        if (options.reconnectable) throw error;
+        console.warn('[app-browser] failed to record browser session', {
+          ...logContext,
+          error: truncateError(error),
         });
-    }
+      });
     return session;
   } catch (error) {
     await browser.close().catch(() => {});
-    throw new Error(`Browser session launch failed: ${truncateError(error)}`);
+    const reason = truncateError(error);
+    throw new Error(
+      `Browser session launch failed on ${engine}: ${reason}`
+        + (engine === 'kitesurf' && !reason.includes('engine "chromium"')
+          ? ' (relaunch with engine "chromium" to use Chromium instead)'
+          : ''),
+    );
   }
 }
 
@@ -856,12 +1135,12 @@ export async function connectAppBrowserSession(
   if (script.workspace_id !== context.workspaceId) {
     throw new Error(`App ${scriptName} is not in this workspace`);
   }
-  if (!script.is_public && !env.DISPATCHER) {
-    throw new Error('Browser sessions for private apps require the DISPATCHER binding');
-  }
-  if (!await orgStub.hasBrowserSession(context.workspaceId, sessionId)) {
+  const recorded = await orgStub.getBrowserSession(context.workspaceId, sessionId);
+  if (!recorded) {
     throw new Error('Browser session is unavailable in this workspace. Launch a new browser.');
   }
+  // Sessions recorded before engines were tracked ran on Chromium.
+  const engine = resolveAppBrowserEngine(recorded.engine ?? 'chromium', env);
 
   const baseUrl = new URL(await buildWorkspaceAppUrl(env, context, scriptName, '/'));
   const logContext = {
@@ -869,6 +1148,7 @@ export async function connectAppBrowserSession(
     orgId: context.orgId,
     workspaceId: context.workspaceId,
     browserSessionId: sessionId,
+    engine,
   };
   const { default: puppeteer } = await import('@cloudflare/puppeteer');
   let browser: Browser;
@@ -895,18 +1175,31 @@ export async function connectAppBrowserSession(
         return false;
       }
     }) ?? pages.at(-1) ?? await browser.newPage();
-    await page.setViewport(screenshotViewport(input.width, input.height));
+    // Attaching resets the page's emulated viewport: restore the one the
+    // session was launched with (an explicit width/height wins).
+    await page.setViewport(screenshotViewport(
+      input.width ?? recorded.viewportWidth ?? undefined,
+      input.height ?? recorded.viewportHeight ?? undefined,
+    ));
     page.setDefaultTimeout(BROWSER_SESSION_DEFAULT_ACTION_TIMEOUT_MS);
 
-    let removeInterception: (() => void) | undefined;
-    if (!script.is_public) {
-      removeInterception = await installDispatchRequestInterception(
-        page,
-        env,
-        context,
-        hostIndex,
-        { redirect: 'manual' },
-      );
+    const access = await installPrivateAppAccess(
+      env,
+      context,
+      page,
+      baseUrl,
+      hostIndex,
+      hasPrivateWorkspaceApps(hostIndex, script.is_public),
+    );
+    // Refresh the credential of the private app the page is on now, too.
+    let current: URL | null = null;
+    try {
+      current = new URL(page.url());
+    } catch {
+      current = null;
+    }
+    if (current && (current.protocol === 'http:' || current.protocol === 'https:')) {
+      await access.authorizeNavigation?.(current);
     }
 
     return new AppBrowserSession({
@@ -916,7 +1209,8 @@ export async function connectAppBrowserSession(
       hostIndex,
       logContext,
       remoteSessionId: sessionId,
-      removeInterception,
+      ...access,
+      engine,
       onClose: () => orgStub.removeBrowserSession(sessionId),
     });
   } catch (error) {

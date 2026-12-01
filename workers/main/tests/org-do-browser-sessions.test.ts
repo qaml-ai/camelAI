@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { env } from 'cloudflare:test';
+import { env, evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { createUser, createOrg, type TestEnv } from './test-helpers';
 
 const testEnv = env as unknown as TestEnv;
@@ -20,6 +20,54 @@ async function freshOrg() {
 }
 
 describe('OrgDO browser-session registry', () => {
+  it('keeps the launch viewport and engine for reconnects, scoped to the workspace', async () => {
+    const { orgStub, workspaceId } = await freshOrg();
+    await orgStub.recordBrowserSession(workspaceId, 'mobile', {
+      viewportWidth: 390,
+      viewportHeight: 844,
+      engine: 'kitesurf',
+    });
+    await orgStub.recordBrowserSession(workspaceId, 'legacy');
+    expect(await orgStub.getBrowserSession(workspaceId, 'mobile')).toEqual({
+      viewportWidth: 390,
+      viewportHeight: 844,
+      engine: 'kitesurf',
+    });
+    expect(await orgStub.getBrowserSession(workspaceId, 'legacy')).toEqual({
+      viewportWidth: null,
+      viewportHeight: null,
+      engine: null,
+    });
+    expect(await orgStub.getBrowserSession(`${workspaceId}-other`, 'mobile')).toBeNull();
+  });
+
+  it('adds the reconnect columns to an org whose registry predates them', async () => {
+    const { orgStub, workspaceId } = await freshOrg();
+    // An org created before the viewport/engine columns: the V39 table only,
+    // already stamped at the current schema version.
+    await runInDurableObject(orgStub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec('DROP TABLE workspace_browser_sessions');
+      sql.exec(`CREATE TABLE workspace_browser_sessions (
+        session_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`);
+    });
+    await evictDurableObject(orgStub);
+
+    await orgStub.recordBrowserSession(workspaceId, 'after-upgrade', {
+      viewportWidth: 390,
+      viewportHeight: 844,
+      engine: 'chromium',
+    });
+    expect(await orgStub.getBrowserSession(workspaceId, 'after-upgrade')).toEqual({
+      viewportWidth: 390,
+      viewportHeight: 844,
+      engine: 'chromium',
+    });
+  });
+
   it('counts only sessions recorded for the given workspace', async () => {
     const { orgStub, workspaceId } = await freshOrg();
     const otherWorkspace = `${workspaceId}-other`;

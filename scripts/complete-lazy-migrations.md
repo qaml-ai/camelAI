@@ -1,7 +1,7 @@
 # Completing lazy WfP migrations
 
 `complete-lazy-migrations.ts` can finish every listed source instance without
-knowing its name. Enterprise/protected apps remain excluded. Run this only after
+knowing its name. Enterprise/protected apps remain excluded by default. Run this only after
 deploying the dispatcher implementation with `hexRoutingVersion: 1`.
 
 The hex supervisor durably chooses one destination. A background import chooses
@@ -47,6 +47,31 @@ bun scripts/complete-lazy-migrations.ts --env prod --all --concurrency 3 --out /
 The canary selects the first five eligible apps in sorted order. Review its
 `app_done` events and JSON report before running all remaining apps. Failures keep
 the app in `dynamic_migrating` and cause a nonzero exit. All reports are local.
+
+## One explicitly approved enterprise app
+
+An operator can select exactly one enterprise/protected app by setting
+`COMPLETE_ENTERPRISE_SCRIPT` to the exact `--script` value. This is required for
+both a dry run and a real run; it cannot be combined with `--all`, and a mismatch
+fails before credentials, network requests, or local report writes. Selection
+reads only the named registry key. The authorization is checked again before
+the shim refresh and registry flip. `freight-analyzer--gmie6a` remains excluded,
+even with an exact opt-in. The existing `COMPLETE_INTERNAL_TEAM_ORGS=1` option
+continues to apply only to the internal-team allowlist.
+
+```bash
+COMPLETE_ENTERPRISE_SCRIPT=accounts-by-state--gmie6a \
+  bun scripts/complete-lazy-migrations.ts --env prod \
+  --script accounts-by-state--gmie6a --dry-run --concurrency 1 \
+  --out /tmp/accounts-plan.json --log-file /tmp/accounts-plan.jsonl
+```
+
+After reviewing the plan and independently approving the production operation,
+the same command without `--dry-run` completes that one app. A real run still
+refreshes the source shim, writes the routing marker, imports instances and
+flips the registry; the opt-in does not change those steps or establish that an
+app can tolerate the refresh. It accepts only `dynamic_migrating` apps, so it
+does not republish an app that is still on WfP.
 
 Dry run makes read-only requests. It reports instances, resolvable and
 hex-importable counts, and bytes where the namespace objects API supplies them.

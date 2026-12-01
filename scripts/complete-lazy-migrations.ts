@@ -10,6 +10,8 @@
  *
  * Safety invariants:
  *  - Only `dynamic_migrating` entries are ever touched; `dynamic` apps are skipped untouched.
+ *  - Protected/enterprise apps require matching --script and COMPLETE_ENTERPRISE_SCRIPT;
+ *    that opt-in cannot run with --all, and freight-analyzer--gmie6a always stays excluded.
  *  - Unknown names import through the dispatcher's coordinated pending-by-hex path. The hex
  *    supervisor owns the data; later name resolution adopts that destination without copying rows.
  *  - An app flips only when EVERY addressable instance has a terminal import and durable status.
@@ -195,6 +197,8 @@ export interface Ctx {
   fetcher: Fetcher;
   log: (entry: Record<string, unknown>) => void;
   estimateRows?: boolean;
+  /** Validated exact --script / COMPLETE_ENTERPRISE_SCRIPT pair, never a broad bypass. */
+  enterpriseScript?: string;
 }
 
 async function cf<T>(ctx: Ctx, url: string, init: RequestInit = {}, attempts = 5): Promise<T> {
@@ -246,8 +250,8 @@ const isProtectedEnterpriseScript = (script: string) => {
 };
 
 // camelAI's own team workspaces. They sit on the enterprise tier but hold no customer data, so
-// an operator may opt them in with COMPLETE_INTERNAL_TEAM_ORGS=1. Protected customer orgs and
-// held apps stay excluded regardless.
+// an operator may opt them in with COMPLETE_INTERNAL_TEAM_ORGS=1. Customer apps require the
+// separate exact-script opt-in below, and held apps stay excluded regardless.
 export const INTERNAL_TEAM_ORG_SLUGS = new Set([
   'camelai-team-d9e', 'ms-workspace-b3c', 'illianas-workspace-9bf', 'isabellas-workspace-613',
 ]);
@@ -256,18 +260,21 @@ const orgSlugOf = (script: string) => {
   return i >= 0 ? script.slice(i + 2) : '';
 };
 
-/** Enterprise apps (and explicitly held ones) are never touched by this tool. */
-export function isExcludedApp(script: string, registry: Record<string, any>): boolean {
-  if (script === 'freight-analyzer--gmie6a' || isProtectedEnterpriseScript(script)) return true;
+/** An enterprise opt-in authorizes only its exact script; explicitly held apps remain excluded. */
+export function isExcludedApp(script: string, registry: Record<string, any>, enterpriseScript?: string): boolean {
+  if (script === 'freight-analyzer--gmie6a') return true;
+  if (enterpriseScript) return script !== enterpriseScript;
+  if (isProtectedEnterpriseScript(script)) return true;
   if (String(registry.quota_tier ?? '').toLowerCase() !== 'enterprise') return false;
   const internalOptIn = process.env.COMPLETE_INTERNAL_TEAM_ORGS === '1';
   return !(internalOptIn && INTERNAL_TEAM_ORG_SLUGS.has(orgSlugOf(script)));
 }
 
-async function listMigratingScripts(ctx: Ctx): Promise<Array<{ script: string; registry: Record<string, any> }>> {
+async function listMigratingScripts(ctx: Ctx, selectedScript?: string): Promise<Array<{ script: string; registry: Record<string, any> }>> {
   const keys: string[] = [];
   let cursor = '';
-  while (true) {
+  if (selectedScript) keys.push(`script:${selectedScript}`);
+  while (!selectedScript) {
     const page = await cf<{ result: Array<{ name: string }>; result_info?: { cursor?: string } }>(
       ctx,
       `${kvUrl(ctx.env)}?prefix=script:&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
@@ -281,7 +288,10 @@ async function listMigratingScripts(ctx: Ctx): Promise<Array<{ script: string; r
     const raw = await kvGetText(ctx, key);
     if (!raw) return;
     const registry = JSON.parse(raw) as Record<string, any>;
-    if (isExcludedApp(key.slice('script:'.length), registry)) return;
+    if (isExcludedApp(key.slice('script:'.length), registry, ctx.enterpriseScript)) {
+      if (selectedScript) throw new Error('Selected app is excluded; enterprise apps require matching --script and COMPLETE_ENTERPRISE_SCRIPT (held apps cannot be opted in)');
+      return;
+    }
     if (registry.runtime_mode === 'dynamic_migrating') found.push({ script: key.slice('script:'.length), registry });
   });
   return found.sort((a, b) => a.script.localeCompare(b.script));
@@ -604,7 +614,7 @@ async function flipToDynamic(ctx: Ctx, script: string): Promise<boolean> {
   const raw = await kvGetText(ctx, key);
   if (!raw) throw new Error('registry vanished');
   const registry = JSON.parse(raw) as Record<string, any>;
-  if (registry.runtime_mode !== 'dynamic_migrating' || isExcludedApp(script, registry)) return false;
+  if (registry.runtime_mode !== 'dynamic_migrating' || isExcludedApp(script, registry, ctx.enterpriseScript)) return false;
   registry.runtime_mode = 'dynamic';
   const r2Key = `dynamic-bundles/${encodeURIComponent(script)}/latest.json`;
   const r2Url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${cfg.r2Bucket}/objects/${encodeURIComponent(r2Key)}`;
@@ -741,7 +751,7 @@ export async function executeApp(ctx: Ctx, plan: AppPlan, registry: Record<strin
   const currentRaw = await kvGetText(ctx, `script:${plan.script}`);
   if (!currentRaw) throw new Error('registry vanished');
   const current = JSON.parse(currentRaw) as Record<string, any>;
-  if (current.runtime_mode !== 'dynamic_migrating' || isExcludedApp(plan.script, current)) {
+  if (current.runtime_mode !== 'dynamic_migrating' || isExcludedApp(plan.script, current, ctx.enterpriseScript)) {
     plan.result = { flipped: false, reason: 'registry_changed_or_excluded' };
     return;
   }
@@ -874,9 +884,19 @@ export function parseArgs(argv: string[]): Opts {
   return o;
 }
 
+/** Validate before credentials, network requests or report writes, including for dry runs. */
+export function enterpriseScriptOptIn(opts: Pick<Opts, 'script' | 'all'>, value = process.env.COMPLETE_ENTERPRISE_SCRIPT): string | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (opts.all || !opts.script || value !== opts.script) {
+    throw new Error('COMPLETE_ENTERPRISE_SCRIPT requires exactly matching --script and cannot be used with --all');
+  }
+  return value;
+}
+
 export async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.all && !opts.script) throw new Error('pass --all or --script <dispatchScriptName>');
+  const enterpriseScript = enterpriseScriptOptIn(opts);
   const apiToken = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || '';
   const hmacSecret = process.env.MIGRATION_HMAC_SECRET || '';
   if (!apiToken) throw new Error('CF_API_TOKEN required');
@@ -892,10 +912,10 @@ export async function main() {
       fs.appendFileSync(opts.logFile, `${line}\n`);
     },
     estimateRows: opts.dryRun,
+    enterpriseScript,
   };
 
-  let apps = await listMigratingScripts(ctx);
-  if (opts.script) apps = apps.filter((a) => a.script === opts.script);
+  let apps = await listMigratingScripts(ctx, opts.script);
   const namespaces = await listDoNamespaces(ctx);
   apps = apps.slice(0, opts.limit);
   ctx.log({ event: 'start', env: opts.env, dryRun: opts.dryRun, apps: apps.length });

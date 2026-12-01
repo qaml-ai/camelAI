@@ -8,6 +8,7 @@
 
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
+import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
 import type { WorkerAccessInfo } from '../access-control';
 import {
   isDynamicLogsTailEnabled,
@@ -17,9 +18,10 @@ import {
   type DynamicRuntimeExports,
 } from './bundle-store';
 import { MIGRATION_PENDING_MESSAGE, migrationPendingResponse } from './migration-protocol';
+import { dynamicWorkerCpuMs } from './cpu-policy';
 import { emitAppUsageMetric, isQuotaExceededError, observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
-export interface EdgeDispatchEnv extends AppTierQuotaEnv {
+export interface EdgeDispatchEnv extends AppTierQuotaEnv, UserAppCostControlsEnv {
   APP_KV?: KVNamespace;
   R2_BUCKET?: R2Bucket;
   ORG?: DurableObjectNamespace<OrgDO>;
@@ -237,6 +239,7 @@ export async function dispatchDynamicWorkerEdge(input: {
     managedOverlay: vars,
     envHash,
     quotaTier,
+    cpuMs: dynamicWorkerCpuMs(env, dispatchScriptName),
     quotaLimits: quotaLimitsForTier(quotaTier, env),
     observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, env, dispatchScriptName, accessInfo.org_slug),
     runtimeMode: accessInfo.runtime_mode,

@@ -24,6 +24,7 @@
  */
 
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import type { UserAppCostControlsEnv } from '../../main/src/user-app-cost-controls-policy';
 
 import {
   getDispatcherSession,
@@ -111,7 +112,7 @@ export {
   DynamicWarehouseService,
 } from './dynamic/service-proxies';
 
-interface Env {
+interface Env extends UserAppCostControlsEnv {
   /** Tier quotas are enforced only by an explicit production/runtime opt-in. */
   APP_TIER_QUOTA_MODE?: string;
   APP_TIER_QUOTA_ENFORCE_LIMITS?: string;
@@ -163,8 +164,8 @@ interface Env {
 // Cloudflare's own paid-plan default. Virtualized bindings (KV, AI, data
 // proxy) are service calls into the main worker and each one counts, so this
 // stays well above 1,000; it only needs to stop runaway fan-out loops.
-// CPU is capped per script by `limits.cpu_ms` at upload time (which also
-// covers Durable Object requests and alarms), not here.
+// WfP CPU is capped by `limits.cpu_ms` at upload time. Dynamic Workers apply
+// explicit per-app CPU overrides in dynamic/bundle-store.ts, without a default cap.
 const DEFAULT_USER_WORKER_SUBREQUEST_LIMIT = 10_000;
 
 function userWorkerSubrequestLimit(env: Env): number {

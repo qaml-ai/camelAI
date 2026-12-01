@@ -25,6 +25,9 @@
 		}
 	},
 	"vars": {
+		// Explicit app overrides only: unlisted Dynamic Workers retain inherited limits.
+		// Covers fetch and DO facets; 0 selects the 300,000 ms platform maximum.
+		"USER_APP_CPU_MS_OVERRIDES": "freight-analyzer--gmie6a=0 freight-terms-analyzer--gmie6a=0 freight-cost-drivers--gmie6a=0",
 		"APP_TIER_QUOTA_MODE": "observe",
 		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"APP_QUOTA_PROTECTED_ORG_SLUGS": "gmie6a,seclock,qn5nuk,brandrankai-bc3,rubicon9-c7c,rubicon9-e75,r17qk2,sanjay-05a,6itpbw",

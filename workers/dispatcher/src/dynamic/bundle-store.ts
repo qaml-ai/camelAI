@@ -670,6 +670,8 @@ interface DynamicWorkerOptions {
   managedOverlay: ManagedAppEnvVar[];
   envHash: string;
   quotaTier: AppQuotaTier;
+  /** Explicit app override; undefined preserves inherited HTTP/facet limits. */
+  cpuMs?: number;
   runtimeMode?: AppRuntimeMode;
   quotaLimits?: ShardQuotaLimits | null;
   observedQuotaLimits?: ShardQuotaLimits | null;
@@ -696,6 +698,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     managedOverlay,
     envHash,
     quotaTier,
+    cpuMs,
     runtimeMode,
     quotaLimits,
     observedQuotaLimits,
@@ -716,7 +719,10 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
     : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
-  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + wrapperDiagnosticRevision(dispatchScriptName);
+  // Worker Loader caches code and limits together. Only explicit overrides change
+  // the ID; unlisted apps must retain the existing warm isolate identity.
+  const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
+  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + cpuSuffix + wrapperDiagnosticRevision(dispatchScriptName);
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
     const modules: Record<string, WorkerLoaderModule | string> = {
@@ -815,6 +821,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       mainModule: '__chiridion_wrapper.js',
       modules,
       env: dynamicEnv,
+      ...(cpuMs === undefined ? {} : { limits: { cpuMs } }),
       ...(globalOutbound ? { globalOutbound } : {}),
       ...(tails ? { tails } : {}),
     } as WorkerLoaderWorkerCode;

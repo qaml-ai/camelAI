@@ -1141,11 +1141,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
     const wrapperRevision = wrapperDiagnosticRevision(identity.dispatchScriptName);
     const cpuMs = dynamicWorkerCpuMs(this.env, identity.dispatchScriptName);
+    const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
     if (wrapperRevision && this.ctx.storage.kv.get('__chiridion_meta:wrapper_revision') !== wrapperRevision) {
       this.abortMainFacet('Refreshing incident diagnostic wrapper');
       this.ctx.storage.kv.put('__chiridion_meta:wrapper_revision', wrapperRevision);
     }
-    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}:cpu${cpuMs ?? 'default'}${wrapperRevision}`;
+    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}${cpuSuffix}${wrapperRevision}`;
     if (this.activeFacetConfig && this.activeFacetConfig.key !== nextFacetBundleKey) {
       this.abortMainFacet('Bundle, env or runtime policy updated');
     }

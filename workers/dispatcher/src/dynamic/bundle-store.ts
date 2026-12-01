@@ -719,8 +719,10 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
     : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
-  // Worker Loader caches code and limits together. A policy update needs a new ID.
-  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + `:cpu${cpuMs ?? 'default'}` + wrapperDiagnosticRevision(dispatchScriptName);
+  // Worker Loader caches code and limits together. Only explicit overrides change
+  // the ID; unlisted apps must retain the existing warm isolate identity.
+  const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
+  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + cpuSuffix + wrapperDiagnosticRevision(dispatchScriptName);
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
     const modules: Record<string, WorkerLoaderModule | string> = {

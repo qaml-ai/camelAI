@@ -744,6 +744,34 @@ describe('Dynamic Workers per-app CPU policy', () => {
   }
 
   it.each([
+    { script: appId, revision: '' },
+    { script: 'telegram-loop-bot--hypcaq', revision: ':router-boundary-v2' },
+  ])('preserves main-format keys and the warm facet for unlisted $script', async ({ script, revision }) => {
+    const { edgeFetch, supervisor, env, workerCodes, abortFacet, startFacet, values } = setup(undefined, {
+      record: { ...bundle, appId: script, dispatchScriptName: script },
+    });
+    env.USER_APP_CPU_MS_OVERRIDES = 'other-test--acme=0';
+    if (revision) values.set('__chiridion_meta:wrapper_revision', revision);
+    // Freeze the key format from main before CPU overrides were introduced.
+    // This fixture has no tier metadata, so main resolves it to exempt/unlimited.
+    const mainHttpId = `http:${script}:${bundleSha}:0:exempt:unlimited:t0:dynamic${revision}`;
+    const mainDoId = `do:${script}:${className}:${objectId}:${bundleSha}:0:exempt:unlimited:t0:dynamic${revision}`;
+    const mainFacetKey = `${dynamicBundleObjectKey(script, bundleSha)}:${bundleSha}:0:unlimited:dynamic:0${revision}`;
+
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect([...workerCodes.keys()]).toEqual([mainHttpId, mainDoId]);
+    expect(Reflect.get(supervisor, 'activeFacetConfig')).toEqual({ key: mainFacetKey });
+
+    // Model a facet retained from main. The first request after this deploy must
+    // reattach it without aborting it or loading a second worker identity.
+    Reflect.set(supervisor, 'activeFacetConfig', { key: mainFacetKey });
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(abortFacet).not.toHaveBeenCalled();
+    expect(startFacet).toHaveBeenCalledTimes(1);
+    expect([...workerCodes.keys()]).toEqual([mainHttpId, mainDoId]);
+  });
+
+  it.each([
     { name: 'inherited default', defaultCpu: undefined, overrides: undefined, expected: undefined },
     { name: 'ignored global default', defaultCpu: '22000', overrides: undefined, expected: undefined },
     { name: 'positive exact app override', defaultCpu: '22000', overrides: `${appId}=45000`, expected: 45_000 },

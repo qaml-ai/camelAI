@@ -98,6 +98,79 @@ describe("scan login door", () => {
     expect((await redeem(config, token)).status).toBe(303);
   });
 
+  it("routes through the alternate origin without re-entering ingress and signs in on the public host", async () => {
+    const { account, config, mint } = await provision();
+    const { token } = await mint();
+    const aliasHost = "scan-origin.example.test";
+    const aliasOrigin = `https://${aliasHost}`;
+    const aliasConfig = { ...config, SCAN_LOGIN_ORIGIN: aliasHost };
+    const publicUrl = `${origin}${SCAN_LOGIN_PATH}?t=${token}`;
+    const headers = { "cf-connecting-ip": ip };
+
+    function makeRouter(appConfig: Env, edgeOrigin?: string) {
+      const forwarded: Request[] = [];
+      const appRequests: Request[] = [];
+      async function route(request: Request): Promise<Response> {
+        const url = new URL(request.url);
+        if (url.origin === origin && url.pathname === SCAN_LOGIN_PATH) {
+          return handleScanLoginIngress(request, {
+            SCAN_LOGIN_SECRET: secret,
+            SCAN_LOGIN_ORIGIN: edgeOrigin,
+          }, (next) => {
+            forwarded.push(next);
+            if (request.headers.has("cf-worker")) throw new Error("Worker subrequest reached the origin fetch");
+            const workerHeaders = new Headers(next.headers);
+            workerHeaders.set("cf-worker", new URL(origin).hostname);
+            return route(new Request(next, { headers: workerHeaders }));
+          });
+        }
+        if (url.origin === aliasOrigin && url.pathname === SCAN_LOGIN_PATH) {
+          appRequests.push(request);
+          return appFetch(request, appConfig);
+        }
+        throw new Error("Unexpected request in scan login test router");
+      }
+      return { route, forwarded, appRequests };
+    }
+
+    const alternate = makeRouter(aliasConfig, aliasHost);
+    const worker = await alternate.route(new Request(publicUrl, { headers: { ...headers, "cf-worker": "camelai.dev" } }));
+    expect(worker.status).toBe(403);
+    expect(await responseBodyWithoutToken(worker, token)).toBe("Forbidden");
+    expect(alternate.forwarded).toHaveLength(0);
+
+    const sameHost = makeRouter(config);
+    const loop = await sameHost.route(new Request(publicUrl, { headers }));
+    expect(loop.status).toBe(403);
+    expect(await responseBodyWithoutToken(loop, token)).toBe("Forbidden");
+    expect(sameHost.forwarded.map((request) => request.url)).toEqual([`${origin}${SCAN_LOGIN_PATH}`]);
+    expect(sameHost.appRequests).toHaveLength(0);
+
+    const unconfiguredAlias = makeRouter(config, aliasHost);
+    expect((await unconfiguredAlias.route(new Request(publicUrl, { headers }))).status).toBe(404);
+    expect(unconfiguredAlias.appRequests).toHaveLength(1);
+    const wrongAlias = await appFetch(new Request(`https://other.${aliasHost}${SCAN_LOGIN_PATH}`, {
+      headers: unconfiguredAlias.appRequests[0].headers,
+    }), aliasConfig);
+    expect(wrongAlias.status).toBe(404);
+
+    const success = await alternate.route(new Request(publicUrl, { headers }));
+    expect(alternate.appRequests).toHaveLength(1);
+    expect(alternate.appRequests[0].url).toBe(`${aliasOrigin}${SCAN_LOGIN_PATH}`);
+    expect(alternate.appRequests[0].headers.get("host")).toBe(aliasHost);
+    expect(success.status).toBe(303);
+    expect(await responseBodyWithoutToken(success, token)).toBe("");
+    expect(success.headers.get("location")).toBe("/");
+    const setCookie = success.headers.get("set-cookie")!;
+    const [cookie] = setCookie.split(";");
+    const followUp = new Request(new URL(success.headers.get("location")!, origin), {
+      headers: { host: new URL(origin).host, cookie },
+    });
+    expect(setCookie).toBe(createSessionCookieHeader(cookie.slice(cookie.indexOf("=") + 1), followUp));
+    const auth = await requireSession(followUp, aliasConfig);
+    expect(auth).toMatchObject({ session: { user_id: account.id, org_id: account.orgId, workspace_id: account.workspaceId } });
+  });
+
   it("returns the same 403 for wrong IP, malformed, unknown, expired and unsigned requests", async () => {
     const { config, mint, user } = await provision();
     const { token } = await mint();

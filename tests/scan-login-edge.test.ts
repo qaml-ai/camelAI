@@ -24,9 +24,13 @@ afterEach(() => {
 });
 
 describe('scan login ingress', () => {
-  it('forwards only the signed IP, keyed hash, and origin host with a clean URL', async () => {
-    const fetchOrigin = vi.fn(async (request: Request) => new Response(null, {
-      status: 303, headers: { location: '/', 'set-cookie': createSessionCookie('signed', request) },
+  it.each([
+    [undefined, originHost],
+    ['scan-origin.example.test', 'scan-origin.example.test'],
+  ])('forwards the signed handoff to origin override %s with a clean URL', async (configuredHost, forwardedHost) => {
+    const canonicalRequest = new Request(originUrl, { headers: { host: originHost } });
+    const fetchOrigin = vi.fn(async (_request: Request) => new Response(null, {
+      status: 303, headers: { location: '/', 'set-cookie': createSessionCookie('signed', canonicalRequest) },
     }));
     const request = new Request(`${originUrl}?t=${token}`, {
       headers: {
@@ -42,17 +46,20 @@ describe('scan login ingress', () => {
       },
     });
 
-    const response = await handleScanLoginIngress(request, { SCAN_LOGIN_SECRET: secret }, fetchOrigin);
+    const response = await handleScanLoginIngress(request, {
+      SCAN_LOGIN_SECRET: secret,
+      SCAN_LOGIN_ORIGIN: configuredHost,
+    }, fetchOrigin);
     expect(fetchOrigin).toHaveBeenCalledTimes(1);
     const [forwarded] = fetchOrigin.mock.calls[0];
     const hash = createHmac('sha256', secret).update(`scan-login-token\0${token}`).digest('hex');
     const proof = createHmac('sha256', secret).update(`${ip}\0${hash}`).digest('hex');
 
-    expect(forwarded.url).toBe(originUrl);
+    expect(forwarded.url).toBe(`https://${forwardedHost}${SCAN_LOGIN_PATH}`);
     expect(forwarded.redirect).toBe('manual');
     expect(forwarded.cache).toBe('no-store');
     expect(Object.fromEntries(forwarded.headers)).toEqual({
-      host: originHost,
+      host: forwardedHost,
       [SCAN_LOGIN_IP_HEADER]: ip,
       [SCAN_LOGIN_HASH_HEADER]: hash,
       [SCAN_LOGIN_PROOF_HEADER]: proof,
@@ -80,21 +87,40 @@ describe('scan login ingress', () => {
     expect(fetchOrigin).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['t=malformed', {}, ip],
-    [`t=${token}&t=${token}`, {}, ip],
-    [`t=${token}`, { 'cf-worker': 'example.test' }, ''],
-  ] as const)('makes malformed tokens or Worker subrequests ineligible at the origin', async (query, extraHeaders, signedIp) => {
+  it.each(['t=malformed', `t=${token}&t=${token}`])('makes malformed tokens ineligible at the origin', async (query) => {
     const fetchOrigin = vi.fn(async (_request: Request) => new Response('Forbidden', { status: 403 }));
-    const headers = new Headers(extraHeaders);
-    headers.set('cf-connecting-ip', ip);
-    const request = new Request(`${originUrl}?${query}`, { headers });
+    const request = new Request(`${originUrl}?${query}`, { headers: { 'cf-connecting-ip': ip } });
     const response = await handleScanLoginIngress(request, { SCAN_LOGIN_SECRET: secret }, fetchOrigin);
     const [forwarded] = fetchOrigin.mock.calls[0];
     expect(forwarded.url).toBe(originUrl);
-    expect(forwarded.headers.get(SCAN_LOGIN_IP_HEADER)).toBe(signedIp);
-    if (signedIp) expect(forwarded.headers.get(SCAN_LOGIN_HASH_HEADER)).toBe('');
+    expect(forwarded.headers.get(SCAN_LOGIN_IP_HEADER)).toBe(ip);
+    expect(forwarded.headers.get(SCAN_LOGIN_HASH_HEADER)).toBe('');
     expect(response.status).toBe(403);
     expect(await response.text()).toBe('Forbidden');
   });
+
+  it('rejects a Worker subrequest before contacting the origin', async () => {
+    const fetchOrigin = vi.fn();
+    const request = new Request(`${originUrl}?t=${token}`, {
+      headers: { 'cf-worker': 'camelai.dev', 'cf-connecting-ip': ip },
+    });
+    const response = await handleScanLoginIngress(request, { SCAN_LOGIN_SECRET: secret }, fetchOrigin);
+    expect(fetchOrigin).not.toHaveBeenCalled();
+    expect(response.status).toBe(403);
+    expect(await response.text()).toBe('Forbidden');
+    expect(JSON.stringify([...response.headers])).not.toContain(token);
+  });
+
+  it.each(['https://scan-origin.example.test', 'scan-origin.example.test:443', 'scan-origin.example.test/path'])(
+    'rejects a non-hostname origin override %s without forwarding', async (configuredHost) => {
+      const fetchOrigin = vi.fn();
+      const request = new Request(`${originUrl}?t=${token}`, { headers: { 'cf-connecting-ip': ip } });
+      const response = await handleScanLoginIngress(request, {
+        SCAN_LOGIN_SECRET: secret,
+        SCAN_LOGIN_ORIGIN: configuredHost,
+      }, fetchOrigin);
+      expect(response.status).toBe(503);
+      expect(fetchOrigin).not.toHaveBeenCalled();
+    },
+  );
 });

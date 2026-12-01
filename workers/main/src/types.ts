@@ -198,6 +198,7 @@ export interface Env
   SCAN_LOGIN_SECRET?: string;
   SCAN_LOGIN_USER?: string;
   SCAN_LOGIN_IPS?: string;
+  SCAN_LOGIN_ORIGIN?: string;
   // Optional comma/whitespace-separated bootstrap superuser emails.
   // Prefer `wrangler secret put SUPERUSER_EMAILS`.
   SUPERUSER_EMAILS?: string;

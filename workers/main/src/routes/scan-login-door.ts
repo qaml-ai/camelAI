@@ -14,6 +14,7 @@ import {
   SCAN_LOGIN_HEADERS,
   SCAN_LOGIN_IP_HEADER,
   SCAN_LOGIN_PROOF_HEADER,
+  scanLoginOriginOverride,
   scanLoginTokenHash,
   verifyScanLoginProof,
 } from "../scan-login-handoff";
@@ -33,11 +34,12 @@ function getScanLoginConfig(env: Env) {
     .map((ip) => ip.trim().replace(/\/32$/, ""))
     .filter(isIPv4));
   const origin = scanLoginAppOrigin(env);
+  const handoffOrigin = scanLoginOriginOverride(env.SCAN_LOGIN_ORIGIN);
   if (!secret?.trim() || !env.TOKEN_SIGNING_SECRET?.trim() ||
       secret === env.TOKEN_SIGNING_SECRET || secret === env.SCAN_LOGIN_ADMIN_TOKEN?.trim() ||
-      !user || !ips.size || !origin ||
+      !user || !ips.size || !origin || handoffOrigin === null ||
       getAccessConfig(env) || isPomeriumConfigured(env)) return null;
-  return { secret, user, ips, origin };
+  return { secret, user, ips, origin, handoffOrigin };
 }
 
 async function configuredAccount(env: Env, user: string) {
@@ -49,7 +51,7 @@ export async function handleScanLoginDoor(request: Request, env: Env): Promise<R
   const config = getScanLoginConfig(env);
   const url = new URL(request.url);
   if (!config || request.method !== "GET" || request.headers.has("upgrade") ||
-      config.origin !== url.origin) {
+      (config.origin !== url.origin && config.handoffOrigin !== url.origin)) {
     return new Response("Not Found", { status: 404, headers: SCAN_LOGIN_HEADERS });
   }
   const forbidden = () => new Response("Forbidden", { status: 403, headers: SCAN_LOGIN_HEADERS });
@@ -67,7 +69,9 @@ export async function handleScanLoginDoor(request: Request, env: Env): Promise<R
     const user = env.USER.get(env.USER.idFromName(account.id));
     const signedToken = await user.redeemScanLoginToken(account, hash, ip);
     if (!signedToken) return forbidden();
-    const cookieRequest = new Request(url.origin, { headers: { host: url.host } });
+    // The browser receives this cookie on the public host, even after an alternate-origin handoff.
+    const appUrl = new URL(config.origin);
+    const cookieRequest = new Request(appUrl, { headers: { host: appUrl.host } });
     return new Response(null, {
       status: 303,
       headers: {

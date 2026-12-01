@@ -9,6 +9,16 @@ export const SCAN_LOGIN_HEADERS = {
 export const SCAN_LOGIN_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 export const SCAN_LOGIN_HASH = /^[0-9a-f]{64}$/;
 
+export function scanLoginOriginOverride(value: string | undefined): string | undefined | null {
+  const hostname = value?.trim();
+  if (!hostname) return undefined;
+  const url = `https://${hostname}`;
+  if (hostname.length > 253 ||
+      !hostname.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) ||
+      !URL.canParse(url)) return null;
+  return new URL(url).origin;
+}
+
 const encoder = new TextEncoder();
 
 function importHmacKey(secret: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {

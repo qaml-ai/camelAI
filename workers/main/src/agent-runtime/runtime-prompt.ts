@@ -23,6 +23,7 @@ export const RUNTIME_PROMPT_PREAMBLE = [
     "A tool result that was too long is cut, and its whole text saved under /workspace/tool-results/: read that file in parts from your code tool (tools.read with offset and length in codemode, fs.readFile in js_exec), not with the camel__ file tools.",
     "Where the instructions below name a camelAI file path (such as /workspace/AGENTS.md, or a project VM's /workspace for shell commands), that is the camelAI workspace or the project, not the scratch space.",
   ].join(" "),
+  `Browser testing: a codemode script stops after 30 seconds, tool calls included, so a script that drives ${TOOL_PREFIX}browser_launch / ${TOOL_PREFIX}browser_action must start with \`// @options: {"timeout_ms": 180000}\`, or call those tools directly one step at a time. Images never reach you from code: call ${TOOL_PREFIX}browser_action with method "screenshot" (or ${TOOL_PREFIX}take_screenshot with include_image_data_url) directly to see the page. Always close the session when done.`,
   `In your code tool, await tools.${TOOL_PREFIX}<tool>(args) returns the tool's data itself (for example ${TOOL_PREFIX}list_apps gives { total, count, apps: [...] }; a file read gives its text, or { text, ...details }): use it directly, without JSON.parse or unwrapping.`,
 ].join("\n\n");
 
@@ -31,7 +32,7 @@ export const RUNTIME_PROMPT_PREAMBLE = [
  * (RUNTIME_PROMPT_PREAMBLE and the prompt after it). Bump it when they change
  * in a way existing threads must get: their next send re-sends them.
  */
-export const RUNTIME_PROMPT_VERSION = 5;
+export const RUNTIME_PROMPT_VERSION = 6;
 
 /** A run's configuration: a Pi model id (or the Codex forwarder's), its key scope, and its spend limit. */
 export interface RuntimeRunConfig {

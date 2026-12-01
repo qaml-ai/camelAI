@@ -54,6 +54,7 @@ import {
 } from './error-pages';
 import { getSessionCookieName } from '../../main/src/cookies';
 import { parseSignedSession } from '../../main/src/signed-session';
+import { APP_PREVIEW_COOKIE, verifyAppPreviewToken } from '../../main/src/app-preview-token';
 import type { OrgDO } from '../../main/src/auth';
 import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
@@ -2166,6 +2167,21 @@ export async function handleWorkerRequest(
     return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
   }
 
+  // Private worker - an agent's browser testing this app carries a
+  // short-lived preview token minted by the main worker for exactly this app
+  // (see app-preview-token.ts). It admits only this app, only until it
+  // expires, and is stripped before the request reaches the app.
+  const previewToken = getCookieValue(cookieHeader, APP_PREVIEW_COOKIE);
+  if (previewToken) {
+    const claims = await verifyAppPreviewToken(env.TOKEN_SIGNING_SECRET, previewToken, {
+      app: dispatchScriptName,
+      org: accessInfo.org_id,
+    });
+    if (claims) {
+      return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
+    }
+  }
+
   // Private worker - check session
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
@@ -2387,6 +2403,7 @@ async function dispatchToWorker(
 
 const PLATFORM_AUTH_COOKIE_NAMES = new Set([
   DISPATCHER_SESSION_COOKIE,
+  APP_PREVIEW_COOKIE,
   'chiridion_oauth_state',
   '__Host-chiridion_oauth_state',
   'CF_Authorization',

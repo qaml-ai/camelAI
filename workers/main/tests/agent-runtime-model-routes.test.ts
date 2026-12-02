@@ -116,6 +116,11 @@ describe("runtimeModelRoute", () => {
     ["us-east-1", "anthropic.claude-haiku-5-5", "global.anthropic.claude-haiku-5-5"],
     ["eu-west-1", "anthropic.claude-haiku-5-5", "global.anthropic.claude-haiku-5-5"],
     ["sa-east-1", "anthropic.claude-opus-5-5", "global.anthropic.claude-opus-5-5"],
+    // GovCloud: its own `us-gov.` geography, never `us.` nor `global.` (neither is offered there).
+    ["us-gov-west-1", "anthropic.claude-opus-5-5", "us-gov.anthropic.claude-opus-5-5"],
+    ["us-gov-east-1", "anthropic.claude-sonnet-5-5", "us-gov.anthropic.claude-sonnet-5-5"],
+    ["us-gov-west-1", "anthropic.claude-haiku-4-5", "us-gov.anthropic.claude-haiku-4-5-20251001-v1:0"],
+    ["us-gov-west-1", "us-gov.anthropic.claude-opus-5-5", "us-gov.anthropic.claude-opus-5-5"],
   ])("runs Bedrock in %s: %s as %s", (region, id, profile) => {
     expect(runtimeModelRoute(config({ usageProvider: "bedrock", model: { provider: "custom", api: "anthropic-messages", id, baseUrl: `https://bedrock-mantle.${region}.api.aws/anthropic` } }), org))
       .toEqual({ kind: "scope", model: `amazon-bedrock/${profile}`, keyScope: "org_org1" });

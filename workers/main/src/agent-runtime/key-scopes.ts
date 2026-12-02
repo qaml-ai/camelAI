@@ -26,6 +26,7 @@ import {
 } from "../../../../src/lib/selfhost-ai-provider";
 import type { LlmModel } from "../../../../src/types";
 import { piCatalogModel } from "../chat-thread/pi-model-config";
+import { BEDROCK_CLAUDE_MODEL_IDS, bedrockConverseModelId, bedrockInferenceProfileId } from "../bedrock-inference-profiles";
 import { PiModelMapping } from "../pi-model-resolution";
 import {
   deleteKeyScope,
@@ -499,18 +500,60 @@ export async function ensureHostedKeyScope(env: KeyScopeEnv, fetcher?: typeof gl
   return true;
 }
 
+/** camelRun v2's declaration of a model its catalog lacks: a provider record's `models[<id>]`. */
+type V2DeclaredModel = { contextWindow: number; maxTokens: number; input: Array<"text" | "image">; reasoning: boolean };
+
 type V2ScopeProviderPayload = {
   apiKey: string;
   baseUrl?: string | null;
   headers?: Record<string, string>;
   apiStyle?: "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini";
+  models?: Record<string, V2DeclaredModel>;
 };
 
-function v2EntriesFromScope(
+/**
+ * Declared models as camelRun v2 takes them. v2 runs a model id its catalog lacks only on a declaration
+ * (`contextWindow` and `maxTokens`, both required), and otherwise fails the run with `model_context_unknown`:
+ * the ids of an org's own providers (`custom/<id>`, `bedrock-openai-<region>/openai.gpt-…`) are never in it.
+ * A model without an output limit is left out (v2 refuses it), so a run on it fails by that name.
+ */
+function v2DeclaredModels(models: readonly KeyScopeModel[]): Record<string, V2DeclaredModel> | undefined {
+  const out: Record<string, V2DeclaredModel> = {};
+  for (const model of models) {
+    if (!model.maxOutputTokens) continue;
+    out[model.id] = {
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxOutputTokens,
+      input: model.input?.includes("image") ? ["text", "image"] : ["text"],
+      reasoning: Boolean(model.reasoning),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Bedrock Claude by the inference-profile ids it runs as in `region` (bedrockInferenceProfileId), declared from
+ * the Pi catalog's bare model: the `us-gov.` ids of GovCloud are in no catalog, so v2 needs them declared. A
+ * declaration never overrides v2's catalog, which sizes the ids it lists itself.
+ */
+async function bedrockClaudeDeclarations(region: string): Promise<Record<string, V2DeclaredModel> | undefined> {
+  const getModel = await catalogGetModel();
+  const models: KeyScopeModel[] = [];
+  for (const id of BEDROCK_CLAUDE_MODEL_IDS) {
+    const declared = declaredModel(
+      bedrockInferenceProfileId(id, region),
+      piCatalogModel(getModel, "amazon-bedrock", bedrockConverseModelId(id)),
+    );
+    if (declared) models.push(declared);
+  }
+  return v2DeclaredModels(models);
+}
+
+async function v2EntriesFromScope(
   entries: ScopeEntries,
   codex: CodexRoute | null | undefined,
   bedrockRuntime: boolean,
-): Record<string, V2ScopeProviderPayload> {
+): Promise<Record<string, V2ScopeProviderPayload>> {
   const out: Record<string, V2ScopeProviderPayload> = {};
   for (const [name, entry] of Object.entries(entries.providers)) {
     if (name === "amazon-bedrock") {
@@ -520,10 +563,13 @@ function v2EntriesFromScope(
         // API key) for every current Claude, by inference-profile id (bedrockInferenceProfileId). An entry
         // without a base URL is the documented us-east-1 default; one naming no bedrock-runtime region is refused.
         if (entry.baseUrl && !region) throw new Error(`The org's Bedrock key scope entry names no bedrock-runtime region (${entry.baseUrl})`);
+        const runtimeRegion = region ?? DEFAULT_BEDROCK_SCOPE_REGION;
+        const models = await bedrockClaudeDeclarations(runtimeRegion);
         out["amazon-bedrock"] = {
           apiKey: entry.apiKey ?? "",
-          baseUrl: `https://bedrock-runtime.${region ?? DEFAULT_BEDROCK_SCOPE_REGION}.amazonaws.com/anthropic`,
+          baseUrl: `https://bedrock-runtime.${runtimeRegion}.amazonaws.com/anthropic`,
           apiStyle: "anthropic",
+          ...(models ? { models } : {}),
         };
       } else {
         // `org_<id>`: bedrock-mantle's Anthropic API, bare ids, exactly as earlier releases wrote it, so this
@@ -559,11 +605,13 @@ function v2EntriesFromScope(
       headers.Authorization = `Bearer ${apiKey}`;
       apiKey = "";
     }
+    const models = v2DeclaredModels(mp.models);
     out[name] = {
       apiKey,
       baseUrl: mp.baseUrl,
       apiStyle,
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(models ? { models } : {}),
     };
   }
   if (codex) {
@@ -598,7 +646,7 @@ export async function syncV2KeyScope(
   entries: ScopeEntries,
   codex?: CodexRoute | null,
 ): Promise<boolean> {
-  const mapped = v2EntriesFromScope(entries, codex, bedrockRuntimeScope(scope));
+  const mapped = await v2EntriesFromScope(entries, codex, bedrockRuntimeScope(scope));
   const print = await fingerprintV2(mapped);
   const seen = syncedV2Here.get(scope);
   if (seen?.print === print && Date.now() - seen.at < SYNCED_HERE_TTL_MS) return false;

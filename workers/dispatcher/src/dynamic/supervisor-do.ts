@@ -83,8 +83,6 @@ import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legac
 import { wrapperDiagnosticRevision } from './wrapper-generator';
 import { dynamicWorkerCpuMs } from './cpu-policy';
 import { retryDynamicR2Read } from './r2-read';
-import type { ReadOnlySqlSnapshot } from './read-only-snapshot';
-import { deriveReadOnlySnapshotCapability, isReadOnlyVerificationApp, type ReadOnlyVerificationIdentity } from './read-only-verification-auth';
 import {
   createRouterDiagnostic, diagnosticId, diagnosticObjectKind, diagnosticResultKind,
   type RouterDiagnostic, type RouterDiagnosticContext,
@@ -1193,11 +1191,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         const record = await this.loadBundleForFacet(bundleR2Key);
         if (this.activeFacetConfig !== facetConfig) throw new Error('Facet configuration changed during startup');
         handoff.record = record;
-        // Add the observer only on an ordinary cold start of the two opted-in apps.
-        // Its capability never participates in the existing isolate/facet keys.
-        const verificationMaster = this.env.MIGRATION_HMAC_SECRET?.trim() || this.env.TOKEN_SIGNING_SECRET?.trim();
-        const verificationSecret = verificationMaster && isReadOnlyVerificationApp(identity.dispatchScriptName)
-          ? await deriveReadOnlySnapshotCapability(verificationMaster, identity.dispatchScriptName) : undefined;
         const worker = loadDynamicUserWorker({
           loader,
           bundleIdentity: bundleMeta,
@@ -1220,7 +1213,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           dailyRowsWritten: quotaState.rowsWritten,
           preferBroker: Boolean(this.env.MAIN_APP_BROKER),
           enableLogsTail,
-          ...(verificationSecret ? { verificationSecret } : {}),
         });
         return { class: worker.getDurableObjectClass(identity.className) };
       } catch (error) {
@@ -1468,9 +1460,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     forwarded: boolean,
     diag?: RouterDiagnostic,
   ): Promise<unknown> {
-    if (typeof method !== 'string' || method.startsWith('__chiridion')) {
-      throw new Error('Disallowed Durable Object RPC method');
-    }
     const startedAt = Date.now();
     diag?.phase('identity.before');
     const identity = await this.ensureIdentity(identityInput);
@@ -2840,58 +2829,6 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       });
       return 'retry';
     }
-  }
-
-  /** Observe a physical destination through its ordinary facet startup path. */
-  async getReadOnlySqlSnapshot(expected: ReadOnlyVerificationIdentity): Promise<{
-    snapshot: ReadOnlySqlSnapshot; supervisorKey: string; sourceHexId: string; startedAt: string; completedAt: string;
-  }> {
-    const secret = this.env.MIGRATION_HMAC_SECRET?.trim() || this.env.TOKEN_SIGNING_SECRET?.trim();
-    if (!secret || !isReadOnlyVerificationApp(expected.dispatchScriptName)) {
-      throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE');
-    }
-    const metadata = () => ({
-      identity: this.ctx.storage.kv.get<SupervisorIdentity>(META_IDENTITY_KEY),
-      state: this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY),
-      checkpoint: this.ctx.storage.kv.get(MIGRATION_CHECKPOINT_KEY),
-      route: this.ctx.storage.kv.get(META_LEGACY_ROUTE_KEY),
-      hexRoute: this.ctx.storage.kv.get(HEX_ROUTE_KEY),
-      conflictHold: this.ctx.storage.kv.get(META_CONFLICT_HOLD_KEY),
-    });
-    const before = metadata();
-    const identity = before.identity;
-    const state = before.state;
-    if (!identity || identity.dispatchScriptName !== expected.dispatchScriptName ||
-        identity.className !== expected.className || identity.objectId !== expected.objectId ||
-        identity.supervisorKey !== `${expected.dispatchScriptName}:${expected.className}:${expected.objectId}` ||
-        !state || (state.status !== 'migrated' && state.status !== 'empty') ||
-        state.legacyHexId !== expected.sourceHexId || before.checkpoint !== undefined || before.conflictHold !== undefined) {
-      throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE');
-    }
-    const initialMetadata = JSON.stringify(before);
-    const owner = await this.currentLegacyDestination(identity);
-    if (owner !== undefined && owner !== identity.objectId) throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE');
-    const startedAt = new Date().toISOString();
-    const capability = await deriveReadOnlySnapshotCapability(secret, expected.dispatchScriptName);
-    const snapshot = await this.resolveAppAndBundle(identity, async ({ accessInfo, bundleMeta, quotaTier }) => {
-      const quotaState = await this.loadQuotaState();
-      if (JSON.stringify(metadata()) !== initialMetadata) throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE');
-      // Destination startup is explicitly allowed. Reuse the ordinary factory
-      // and its exact bundle/env/policy key; never install a verification-only
-      // factory or initialize an identity, route, or migration here.
-      return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
-        const observer = facet as MeteredFacetStub & {
-          __chiridionReadOnlySnapshot(capability: string, maxBytes: number): Promise<ReadOnlySqlSnapshot>;
-        };
-        return forwardRpcResult(this.ctx, observer.__chiridionReadOnlySnapshot(capability, 4 * 1024 * 1024));
-      });
-    }, () => { throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE'); });
-    const finalOwner = await this.currentLegacyDestination(identity);
-    if (finalOwner !== owner || JSON.stringify(metadata()) !== initialMetadata) {
-      throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE');
-    }
-    return { snapshot, supervisorKey: identity.supervisorKey, sourceHexId: expected.sourceHexId,
-      startedAt, completedAt: new Date().toISOString() };
   }
 
   /** Permanent data wipe for app deletion / GDPR purge. */

@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
 import path from 'node:path';
-import { dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../workers/main/src/dynamic-worker-registry';
+import { dynamicCutoverPointerKey, dynamicDoAliasKey, dynamicDoHexRoutingKey } from '../workers/main/src/dynamic-worker-registry';
 import {
   MIGRATION_SIG_HEADER,
   MIGRATION_TS_HEADER,
@@ -41,6 +41,7 @@ import {
   verifySqliteSequenceParity,
 } from '../workers/dispatcher/src/dynamic/migration-protocol';
 import type { MigrationVerification } from '../workers/dispatcher/src/dynamic/supervisor-do';
+import { READ_ONLY_MIGRATION_DISPATCHER_ORIGINS } from '../workers/dispatcher/src/dynamic/read-only-verification-auth';
 import { normalizeImportError, safeUnaddressableEvidence, type UnaddressableEvidence, type ImportErrorEnvelope } from '../workers/dispatcher/src/dynamic/import-errors';
 import { refreshLazyShim, ShimRefreshError } from './lib/refresh-lazy-shim';
 
@@ -230,6 +231,24 @@ export async function kvGetText(ctx: Ctx, key: string): Promise<string | null> {
   return resp.text();
 }
 
+export async function listKvKeys(ctx: Ctx, prefix: string): Promise<string[]> {
+  const names: string[] = [];
+  const cursors = new Set<string>();
+  let cursor = '';
+  do {
+    const query = new URLSearchParams({ prefix, limit: '1000', ...(cursor ? { cursor } : {}) });
+    const page = await cf<{ result: Array<{ name: string }>; result_info?: { cursor?: string }; success?: boolean }>(ctx, `${kvUrl(ctx.env)}?${query}`);
+    if (page.success === false || !Array.isArray(page.result) || page.result.some((key) => !key?.name?.startsWith(prefix))) {
+      throw new Error('Invalid KV key inventory');
+    }
+    names.push(...page.result.map((key) => key.name));
+    cursor = page.result_info?.cursor ?? '';
+    if (typeof cursor !== 'string' || (cursor && cursors.has(cursor))) throw new Error('Invalid KV key inventory cursor');
+    cursors.add(cursor);
+  } while (cursor);
+  return names;
+}
+
 async function kvPutText(ctx: Ctx, key: string, value: string): Promise<void> {
   const resp = await ctx.fetcher(kvUrl(ctx.env, key), {
     method: 'PUT',
@@ -304,13 +323,15 @@ export interface DoNamespace {
   dispatch_namespace?: string;
 }
 
-async function listDoNamespaces(ctx: Ctx): Promise<Map<string, DoNamespace[]>> {
+export async function listDoNamespaces(ctx: Ctx): Promise<Map<string, DoNamespace[]>> {
   const byScript = new Map<string, DoNamespace[]>();
   for (let page = 1; ; page += 1) {
-    const r = await cf<{ result: DoNamespace[]; result_info: { total_count: number; per_page: number } }>(
+    const r = await cf<{ result: DoNamespace[]; result_info: { total_count: number; per_page: number }; success?: boolean }>(
       ctx,
       `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/durable_objects/namespaces?per_page=100&page=${page}`,
     );
+    if (r.success === false || !Array.isArray(r.result) || !Number.isSafeInteger(r.result_info?.total_count) ||
+        !Number.isSafeInteger(r.result_info?.per_page) || r.result_info.per_page <= 0) throw new Error('Invalid DO namespace inventory');
     for (const ns of r.result) {
       if (ns.dispatch_namespace !== ENV_CONFIG[ctx.env].dispatchNamespace) continue;
       const list = byScript.get(ns.script) ?? [];
@@ -331,18 +352,21 @@ interface NamespaceObject {
   databaseSize?: number;
 }
 
-async function listObjects(ctx: Ctx, namespaceId: string): Promise<NamespaceObject[]> {
+export async function listObjects(ctx: Ctx, namespaceId: string): Promise<NamespaceObject[]> {
   const out: NamespaceObject[] = [];
+  const cursors = new Set<string>();
   let cursor = '';
-  while (true) {
-    const r = await cf<{ result: NamespaceObject[]; result_info?: { cursor?: string } }>(
+  do {
+    const r = await cf<{ result: NamespaceObject[]; result_info?: { cursor?: string }; success?: boolean }>(
       ctx,
       `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/durable_objects/namespaces/${namespaceId}/objects?limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
     );
+    if (r.success === false || !Array.isArray(r.result)) throw new Error('Invalid DO object inventory');
     out.push(...r.result);
     cursor = r.result_info?.cursor ?? '';
-    if (!cursor || r.result.length === 0) break;
-  }
+    if (typeof cursor !== 'string' || (cursor && cursors.has(cursor))) throw new Error('Invalid DO object inventory cursor');
+    cursors.add(cursor);
+  } while (cursor);
   return out;
 }
 
@@ -376,11 +400,13 @@ export interface CompletionStatus {
   verification?: MigrationVerification | null;
 }
 
-async function readShard<T>(ctx: Ctx, shard: ShardIdentity, op: 'status' | 'verify-counts' | 'resolve-id'): Promise<T> {
-  const endpoint = op === 'status' ? 'status' : 'shim-read';
-  const url = new URL(`/__chiridion_migrate/${endpoint}`, ENV_CONFIG[ctx.env].dispatcherOrigin);
+export async function readShard<T>(ctx: Ctx, shard: ShardIdentity, op: 'status' | 'accept-destination-status' | 'verify-counts' | 'resolve-id'): Promise<T> {
+  const endpoint = op === 'status' || op === 'accept-destination-status' ? 'status' : 'shim-read';
+  const origin = op === 'accept-destination-status' ? READ_ONLY_MIGRATION_DISPATCHER_ORIGINS[ctx.env] : ENV_CONFIG[ctx.env].dispatcherOrigin;
+  const url = new URL(`/__chiridion_migrate/${endpoint}`, origin);
   for (const key of ['dispatchScriptName', 'className', 'objectId'] as const) url.searchParams.set(key, shard[key]);
-  if (op !== 'status') url.searchParams.set('op', op);
+  if (op === 'accept-destination-status') url.searchParams.set('view', 'accept-destination');
+  if (endpoint === 'shim-read') url.searchParams.set('op', op);
   const ts = Date.now();
   const sig = await signMigrationRequest(ctx.hmacSecret, `${op}:${shard.dispatchScriptName}:${shard.className}:${shard.objectId}`, ts);
   const response = await ctx.fetcher(url.toString(), {
@@ -607,20 +633,37 @@ export async function postImport(
   return importFailure({ errorCode: 'IMPORT_TIMEOUT' }, 'import');
 }
 
-async function flipToDynamic(ctx: Ctx, script: string): Promise<boolean> {
-  const cfg = ENV_CONFIG[ctx.env];
+function r2ObjectUrl(ctx: Ctx, key: string): string {
+  return `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${ENV_CONFIG[ctx.env].r2Bucket}/objects/${encodeURIComponent(key)}`;
+}
+
+export async function readR2Object(ctx: Ctx, key: string): Promise<string | null> {
+  const response = await ctx.fetcher(r2ObjectUrl(ctx, key), { headers: { Authorization: `Bearer ${ctx.apiToken}` } });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`R2 GET ${key} -> ${response.status}`);
+  return response.text();
+}
+
+export async function flipToDynamic(ctx: Ctx, script: string, expected?: {
+  registryRaw: string; pointerRaw: string | null; evidenceExpiresAt: number;
+}): Promise<boolean> {
   const key = `script:${script}`;
   // Re-read right before the write: never overwrite an entry that changed under us.
   const raw = await kvGetText(ctx, key);
   if (!raw) throw new Error('registry vanished');
+  if (expected && raw !== expected.registryRaw) throw new Error('Registry changed before cutover');
   const registry = JSON.parse(raw) as Record<string, any>;
   if (registry.runtime_mode !== 'dynamic_migrating' || isExcludedApp(script, registry, ctx.enterpriseScript)) return false;
   registry.runtime_mode = 'dynamic';
-  const r2Key = `dynamic-bundles/${encodeURIComponent(script)}/latest.json`;
-  const r2Url = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/r2/buckets/${cfg.r2Bucket}/objects/${encodeURIComponent(r2Key)}`;
-  const pointerResp = await ctx.fetcher(r2Url, { headers: { Authorization: `Bearer ${ctx.apiToken}` } });
-  if (pointerResp.ok) {
-    const pointer = (await pointerResp.json()) as Record<string, any>;
+  const r2Key = dynamicCutoverPointerKey(script);
+  const r2Url = r2ObjectUrl(ctx, r2Key);
+  const pointerRaw = expected ? await readR2Object(ctx, r2Key) : await ctx.fetcher(r2Url, {
+    headers: { Authorization: `Bearer ${ctx.apiToken}` },
+  }).then((response) => response.ok ? response.text() : null);
+  if (expected && pointerRaw !== expected.pointerRaw) throw new Error('R2 cutover pointer changed before cutover');
+  if (expected && Date.now() > expected.evidenceExpiresAt) throw new Error('Receipt expired before cutover');
+  if (pointerRaw !== null) {
+    const pointer = JSON.parse(pointerRaw) as Record<string, any>;
     if (pointer.runtime_mode === 'dynamic_migrating') {
       const put = await ctx.fetcher(r2Url, {
         method: 'PUT',
@@ -630,6 +673,8 @@ async function flipToDynamic(ctx: Ctx, script: string): Promise<boolean> {
       if (!put.ok) throw new Error(`R2 pointer PUT -> ${put.status}`);
     }
   }
+  if (expected && await kvGetText(ctx, key) !== raw) throw new Error('Registry changed during cutover');
+  if (expected && Date.now() > expected.evidenceExpiresAt) throw new Error('Receipt expired before the registry update');
   await kvPutText(ctx, key, JSON.stringify(registry));
   return true;
 }

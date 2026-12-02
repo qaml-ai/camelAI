@@ -7,12 +7,12 @@ import {
   compareReadOnlySqlSnapshots, type ReadOnlySqlSnapshot, type SnapshotSqlResult,
 } from '../workers/dispatcher/src/dynamic/read-only-snapshot';
 import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER, signMigrationRequest } from '../workers/dispatcher/src/dynamic/migration-protocol';
-import { isReadOnlyVerificationApp, READ_ONLY_VERIFICATION_PATH, readOnlyVerificationScope } from '../workers/dispatcher/src/dynamic/read-only-verification-auth';
+import { isReadOnlyVerificationApp, READ_ONLY_MIGRATION_DISPATCHER_ORIGINS, READ_ONLY_VERIFICATION_PATH, readOnlyVerificationScope } from '../workers/dispatcher/src/dynamic/read-only-verification-auth';
 
 const ACCOUNT = '85bbd288051330fb51ee1c86031a299b';
 const CONFIG = {
-  prod: { namespace: 'chiridion-platform', origin: 'https://custom-domains.camelai.app' },
-  staging: { namespace: 'chiridion-platform-staging', origin: 'https://chiridion-dispatcher-staging.miguel-85b.workers.dev' },
+  prod: { namespace: 'chiridion-platform' },
+  staging: { namespace: 'chiridion-platform-staging' },
 } as const;
 const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
 
@@ -100,13 +100,13 @@ async function sourceSnapshot(ctx: VerificationContext, instance: VerificationMa
   return finishReadOnlySqlSnapshot(schema, await read(readOnlySnapshotQuery(schema, columns)), MAX_SNAPSHOT_BYTES);
 }
 
-function validatedSnapshot(value: unknown): ReadOnlySqlSnapshot {
+export function validatedSnapshot(value: unknown): ReadOnlySqlSnapshot {
   const data = value as ReadOnlySqlSnapshot;
   if (!data || data.version !== 1 || data.scope !== 'declared-sql-columns' || !Array.isArray(data.tables) ||
       JSON.stringify(data.excludes) !== JSON.stringify(['durable-object-kv', 'alarms', 'hidden-rowids'])) throw new Error('DESTINATION_SNAPSHOT_INVALID');
   const names = new Set<string>();
   for (const table of data.tables) {
-    if (typeof table.name !== 'string' || names.has(table.name) || !Number.isSafeInteger(table.rowCount) || table.rowCount < 0 ||
+    if (!table || typeof table.name !== 'string' || names.has(table.name) || !Number.isSafeInteger(table.rowCount) || table.rowCount < 0 ||
         !/^[0-9a-f]{64}$/.test(table.contentSha256) || !/^[0-9a-f]{64}$/.test(table.schemaSha256)) throw new Error('DESTINATION_SNAPSHOT_INVALID');
     names.add(table.name);
   }
@@ -149,7 +149,7 @@ export async function verifyDynamicMigration(ctx: VerificationContext, manifest:
       const sourceBefore = await sourceSnapshot(ctx, item);
       observedSource = sourceBefore;
       const timestamp = Date.now();
-      const url = new URL(READ_ONLY_VERIFICATION_PATH, CONFIG[manifest.env].origin);
+      const url = new URL(READ_ONLY_VERIFICATION_PATH, READ_ONLY_MIGRATION_DISPATCHER_ORIGINS[manifest.env]);
       const identity = { dispatchScriptName: manifest.script, className: item.className, objectId: item.objectId, sourceHexId: item.sourceHexId };
       for (const [key, value] of Object.entries(identity)) url.searchParams.set(key, value);
       const target = readOnlyVerificationScope(identity);

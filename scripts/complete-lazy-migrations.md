@@ -73,6 +73,73 @@ flips the registry; the opt-in does not change those steps or establish that an
 app can tolerate the refresh. It accepts only `dynamic_migrating` apps, so it
 does not republish an app that is still on WfP.
 
+## Accept an already-serving Dynamic destination
+
+Use `accept-dynamic-destination.ts` when the verifier has observed the same SQL
+schema on both copies and the operator has decided to retain the live Dynamic
+data. The tool takes the verifier's exact-environment receipt from the last six
+hours. It accepts different contents and row counts. Each destination must
+contain application SQL rows, have terminal migration state for that source ID,
+and have admitted ordinary tenant work. The receipt is local operator evidence.
+Keep it with the dry-run output and pass the original file to execution.
+
+The dry run inventories the exact app's WfP DO namespaces and aliases, and
+requires a receipt entry for every stored source. Signed physical status checks
+inspect the receipt destination and its legacy hex and bare-name counterparts
+without forwarding or starting tenant code. Imports, checkpoints, holds,
+unsettled legacy routes and competing physical copies stop execution. A retained
+hex-routing marker also stops execution because workloads using it still depend
+on the WfP shim for future name resolution.
+
+Execution requires `--execute` and repeats the checks. It uses the same registry
+flip as the normal completer. For Accounts, the recorded R2 pointer is absent,
+so the flip is one atomic write of `script:accounts-by-state--gmie6a` in KV. If
+an eligible app already has a matching migrating R2 pointer, the shared flip
+updates it before KV. Both records continue to target the same Dynamic copy.
+Cloudflare has no cross-store transaction for R2 and KV. If the KV write fails
+after the pointer update, rerun the checks and complete the KV write with a
+fresh receipt. If KV already reports `dynamic`, verify the outcome before
+taking further action. Coordinate the run with other app deployments and
+migration operations since KV does not support compare-and-swap. The normal
+runtime-mode change can remount the Dynamic facet on subsequent access.
+
+The production operator needs the dispatcher version that supports the signed
+physical status view. Run from the reviewed checkout with `bun` on `PATH`.
+The verifier returns exit 1 for observed content differences and writes the
+receipt in that case. The cutover preflight independently rejects incomplete or
+invalid receipts.
+
+```bash
+app=accounts-by-state--gmie6a
+secrets="$HOME/projects/chiridion/.dev.vars"
+hmac="$HOME/.config/chiridion/migration-hmac-secret"
+run_dir=$(mktemp -d /tmp/accounts-cutover.XXXXXX)
+receipt="$run_dir/accounts-sql-receipt.json"
+
+COMPLETE_ENTERPRISE_SCRIPT="$app" \
+  bun --env-file="$secrets" scripts/verify-dynamic-migration.ts --env prod \
+  --script "$app" --manifest "scripts/migration-manifests/$app.json" \
+  --hmac-secret-file "$hmac" --out "$receipt" || test -s "$receipt" || exit 1
+
+COMPLETE_ENTERPRISE_SCRIPT="$app" \
+  bun --env-file="$secrets" scripts/accept-dynamic-destination.ts --env prod \
+  --script "$app" --accept-destination --receipt "$receipt" --hmac-secret-file "$hmac"
+```
+
+After reviewing the plan and confirming the observed destination should be
+authoritative, execute the same exact-app command while the receipt is fresh.
+
+```bash
+COMPLETE_ENTERPRISE_SCRIPT="$app" \
+  bun --env-file="$secrets" scripts/accept-dynamic-destination.ts --env prod \
+  --script "$app" --accept-destination --receipt "$receipt" --hmac-secret-file "$hmac" --execute
+```
+
+The only remote writes are the shared registry flip's routing records. The WfP
+source remains a backup with its existing code and data intact.
+
+## Normal completer estimates and retention
+
 Dry run makes read-only requests. It reports instances, resolvable and
 hex-importable counts, and bytes where the namespace objects API supplies them.
 With the HMAC secret it also obtains source row counts and probes dispatcher/shim

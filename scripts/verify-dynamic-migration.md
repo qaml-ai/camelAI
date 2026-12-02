@@ -60,6 +60,6 @@ alarms, hidden rowids, and writes outside those instants are excluded. Receipts 
 `sourceReadOnly: true`, `destinationStartup: "normal-request-path"`,
 `snapshotReadOnly: true`, and always `cutoverAuthorized: false`.
 
-Accounts' retained normal WfP source still blocks the current completer's generated
-shim check. PO's supported initial-copy path still has maintenance responses.
-This PR changes neither migration nor recovery behavior.
+For an already-serving destination, an operator may use the receipt with the
+explicit destination acceptance flow. See [Accept an already-serving Dynamic
+destination](complete-lazy-migrations.md#accept-an-already-serving-dynamic-destination).

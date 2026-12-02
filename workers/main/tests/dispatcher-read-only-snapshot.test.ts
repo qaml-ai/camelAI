@@ -132,6 +132,112 @@ describe('read-only destination observation with ordinary startup', () => {
   });
 });
 
+describe('physical destination acceptance status', () => {
+  it('reads local blocker and forwarding records without forwarding or opening the facet', () => {
+    const fixture = setup({ checkpoint: true });
+    const legacyRoute = { objectId: 'name:other', hexId: expected.sourceHexId };
+    const hexRoute = { objectId: 'name:other', claimedName: 'name:other', served: false };
+    fixture.data.set('__chiridion_meta:legacy_route', legacyRoute);
+    fixture.data.set('__chiridion_meta:hex_route', hexRoute);
+    fixture.data.set('__chiridion_meta:tenant_served', true);
+    fixture.data.set('__chiridion_meta:conflict_hold', { expiresAt: Date.now() + 1000 });
+    fixture.data.set('__chiridion_migration_alarm_hold', { sourceAlarmMs: Date.now() });
+    Object.defineProperties(fixture.supervisor, {
+      migrationInFlight: { value: Promise.resolve() },
+      conflictResolving: { value: false },
+      routeInFlight: { value: Promise.resolve(legacyRoute) },
+    });
+
+    expect(fixture.supervisor.getAcceptDestinationStatus()).toEqual({
+      acceptDestinationVersion: 1,
+      state: { status: 'migrated', legacyHexId: expected.sourceHexId },
+      tenantServed: true,
+      hasCheckpoint: true,
+      conflictHold: true,
+      importInProgress: true,
+      routeInProgress: true,
+      alarmHeld: true,
+      legacyRoute,
+      hexRoute,
+    });
+    expect(fixture.owner).not.toHaveBeenCalled();
+    expect(fixture.resolveAppAndBundle).not.toHaveBeenCalled();
+    expect(fixture.getFacet).not.toHaveBeenCalled();
+    expect(fixture.forbidden).not.toHaveBeenCalled();
+  });
+
+  it('requires a signature scoped to the physical status view and exact target', async () => {
+    const getAcceptDestinationStatus = vi.fn(async () => ({ acceptDestinationVersion: 1, tenantServed: true }));
+    const getMigrationStatus = vi.fn(async () => ({ verificationVersion: 1 }));
+    const get = vi.fn(() => ({ getAcceptDestinationStatus, getMigrationStatus }));
+    const dispatcher = new DispatcherEntrypoint({ waitUntil: vi.fn() } as unknown as ExecutionContext, {
+      MIGRATION_HMAC_SECRET: secret,
+      TENANT_DO_SUPERVISOR: { idFromName: (key: string) => key, get },
+    } as unknown as ConstructorParameters<typeof DispatcherEntrypoint>[1]);
+
+    const request = async (view: string | undefined, scope: string, objectId = expected.objectId) => {
+      const url = new URL('https://operator.invalid/__chiridion_migrate/status');
+      url.searchParams.set('dispatchScriptName', expected.dispatchScriptName);
+      url.searchParams.set('className', expected.className);
+      url.searchParams.set('objectId', objectId);
+      if (view) url.searchParams.set('view', view);
+      const timestamp = Date.now();
+      return new Request(url, { headers: {
+        [MIGRATION_TS_HEADER]: String(timestamp),
+        [MIGRATION_SIG_HEADER]: await signMigrationRequest(secret, `${scope}:${identity.supervisorKey}`, timestamp),
+      } });
+    };
+    expect((await dispatcher.fetch(await request('accept-destination', 'status'))).status).toBe(403);
+    expect((await dispatcher.fetch(await request(undefined, 'accept-destination-status'))).status).toBe(403);
+    expect((await dispatcher.fetch(await request('accept-destination', 'accept-destination-status', 'name:other'))).status).toBe(403);
+    expect(get).not.toHaveBeenCalled();
+
+    const response = await dispatcher.fetch(await request('accept-destination', 'accept-destination-status'));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, supervisorKey: identity.supervisorKey, acceptDestinationVersion: 1, tenantServed: true });
+    expect(get).toHaveBeenCalledExactlyOnceWith(identity.supervisorKey);
+    expect(getAcceptDestinationStatus).toHaveBeenCalledOnce();
+    expect(getMigrationStatus).not.toHaveBeenCalled();
+
+    const ordinaryStatus = await dispatcher.fetch(await request(undefined, 'status'));
+    expect(ordinaryStatus.status).toBe(200);
+    expect(await ordinaryStatus.json()).toEqual({ ok: true, supervisorKey: identity.supervisorKey, verificationVersion: 1 });
+    expect(getMigrationStatus).toHaveBeenCalledOnce();
+    expect(getAcceptDestinationStatus).toHaveBeenCalledOnce();
+  });
+
+  it('limits the staging verification key to the designated fixture and physical view', async () => {
+    const get = vi.fn(() => ({ getAcceptDestinationStatus: () => ({ acceptDestinationVersion: 1 }) }));
+    const stagingKey = 'synthetic-staging-verification-key';
+    const dispatcher = new DispatcherEntrypoint({ waitUntil: vi.fn() } as unknown as ExecutionContext, {
+      READ_ONLY_VERIFICATION_STAGING: true,
+      STAGING_READ_ONLY_VERIFICATION_HMAC_SECRET: stagingKey,
+      MIGRATION_HMAC_SECRET: secret,
+      TENANT_DO_SUPERVISOR: { idFromName: (key: string) => key, get },
+    } as unknown as ConstructorParameters<typeof DispatcherEntrypoint>[1]);
+    const fixture = 'dyn-verifier-fixture--verifyv2';
+    const request = async (script: string, key: string, physical = true) => {
+      const url = new URL('https://operator.invalid/__chiridion_migrate/status');
+      url.searchParams.set('dispatchScriptName', script);
+      url.searchParams.set('className', expected.className);
+      url.searchParams.set('objectId', expected.objectId);
+      if (physical) url.searchParams.set('view', 'accept-destination');
+      const timestamp = Date.now();
+      const scope = `${physical ? 'accept-destination-status' : 'status'}:${script}:${expected.className}:${expected.objectId}`;
+      return new Request(url, { headers: {
+        [MIGRATION_TS_HEADER]: String(timestamp),
+        [MIGRATION_SIG_HEADER]: await signMigrationRequest(key, scope, timestamp),
+      } });
+    };
+    expect((await dispatcher.fetch(await request(fixture, secret))).status).toBe(403);
+    expect((await dispatcher.fetch(await request(fixture, stagingKey, false))).status).toBe(403);
+    expect((await dispatcher.fetch(await request(expected.dispatchScriptName, stagingKey))).status).toBe(403);
+    expect(get).not.toHaveBeenCalled();
+    expect((await dispatcher.fetch(await request(fixture, stagingKey))).status).toBe(200);
+    expect(get).toHaveBeenCalledOnce();
+  });
+});
+
 async function signedRequest(target: ReadOnlyVerificationIdentity = expected, timestamp = Date.now(), key = secret): Promise<Request> {
   const url = new URL('https://operator.invalid/__chiridion_migrate/verify-read');
   for (const [key, value] of Object.entries(target)) url.searchParams.set(key, value);

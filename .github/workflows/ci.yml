@@ -108,6 +108,8 @@ jobs:
       - run: bun run lint
       - run: bun run typecheck
       - run: bun run test:discord-bridge
+      - run: bun scripts/generate-dispatcher-wrapper-helpers.mjs --check
+      - run: bun run test:dispatcher:read-only-verification
       - run: bun run build
 
   selfhost:

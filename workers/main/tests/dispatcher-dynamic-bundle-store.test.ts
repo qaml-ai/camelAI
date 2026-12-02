@@ -19,6 +19,8 @@ import {
 } from "../../dispatcher/src/dynamic/secret-crypto";
 import type { DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
 import { observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from "../../dispatcher/src/dynamic/quota-policy";
+import { generateDynamicWorkerWrapperSource, wrapperDiagnosticRevision } from "../../dispatcher/src/dynamic/wrapper-generator";
+import { createHash } from "node:crypto";
 
 const SCRIPT = "demo--acme85";
 const WORKSPACE = "ws-1";
@@ -231,6 +233,39 @@ function captureWorkerConfig(
   });
   return result;
 }
+
+describe("read-only verification leaves unrelated workers unchanged", () => {
+  it("preserves the exact origin/main generated wrapper bytes", () => {
+    const record = {
+      ...makeRecord([]), appId: "unrelated--abc123", scriptName: "unrelated",
+      dispatchScriptName: "unrelated--abc123", orgId: "org", orgSlug: "abc123", workspaceId: "ws",
+      createdAt: "", modules: {}, doBindings: { STORE: "Store" }, doClasses: ["Store"],
+    };
+    // Captured from e7f7505ee880b76bb22e12d24217d36120b78764 under this Vitest transform on a Sprite.
+    expect(createHash("sha256").update(generateDynamicWorkerWrapperSource(record)).digest("hex"))
+      .toBe("f029b8edc3f21bbba13a58bdb83d18423fb44048ebd877d2c998f792fac05b7f");
+    expect(wrapperDiagnosticRevision(record.dispatchScriptName)).toBe("");
+  });
+
+  it.each([
+    { supervisorKey: undefined, runtimeMode: undefined, cpuMs: undefined, enableLogsTail: false },
+    { supervisorKey: "unrelated:Store:name:one", runtimeMode: "dynamic" as const, cpuMs: undefined, enableLogsTail: false },
+    { supervisorKey: "unrelated:Store:name:one", runtimeMode: "dynamic_migrating" as const, cpuMs: 30000, enableLogsTail: true },
+  ])("keeps unrelated loader identities and hidden env unchanged: %j", (variant) => {
+    const record = makeRecord([]);
+    const captured = {} as { id: string; code: WorkerLoaderWorkerCode };
+    loadDynamicUserWorker({ loader: { get: (id: string, factory: () => WorkerLoaderWorkerCode) => {
+      captured.id = id; captured.code = factory(); return {};
+    } } as unknown as WorkerLoader, record, exports: {}, managedOverlay: [], envHash: "fixed-env",
+      quotaTier: "free", ...variant, verificationSecret: "must-not-reach-unrelated-worker" });
+    const base = variant.supervisorKey
+      ? `do:${variant.supervisorKey}:abcdef0123456789:fixed-env:free:unlimited:t${variant.enableLogsTail ? 1 : 0}`
+      : "http:demo--acme85:abcdef0123456789:fixed-env:free:unlimited:t0";
+    expect(captured.id).toBe(base + (variant.runtimeMode ? `:${variant.runtimeMode}` : "") + (variant.cpuMs ? `:cpu${variant.cpuMs}` : ""));
+    expect(captured.code.env).not.toHaveProperty("__CHIRIDION_VERIFICATION_SECRET");
+    expect(captured.code.modules["__chiridion_wrapper.js"]).not.toContain("__chiridionReadOnlySnapshot");
+  });
+});
 
 describe("dispatcher migrated secrets overlay", () => {
   beforeEach(clearBundleStoreCachesForTest);

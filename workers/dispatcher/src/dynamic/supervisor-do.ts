@@ -39,6 +39,12 @@ import {
 } from './bundle-store';
 import { MIGRATION_IMPORTER_FACET_SOURCE } from './importer-facet';
 import { isWfpShimVersion, normalizeImportError, readWfpShimFailure, wfpShimError, wfpShimErrorFromHeaders, type ImportErrorEnvelope } from './import-errors';
+import { LIVE_MIGRATION_IMPORTER_FACET_SOURCE } from './live-importer-facet';
+import { deriveLiveSourceSecret } from './live-protocol';
+import { encodeLiveRequest, encodeLiveValue, decodeLiveRpcResponse } from './live-wire';
+import { assertLiveDestinationAvailable } from './live-destination-guard';
+import { LiveMigrationCoordinator, type LiveImportCheckpoint, type LiveImportProgress } from './live-import';
+import { assertNoLiveMigration, beginLiveTracking, claimLiveWrapper, commitLiveOwnership, prepareLiveOwnership, readLiveObjectOwnership, resolveLiveOwnership } from './live-ownership';
 import {
   MIGRATION_RETRY_AFTER_SECONDS,
   MIGRATION_SIG_HEADER,
@@ -47,6 +53,7 @@ import {
   migrationPendingResponse,
   signMigrationRequest,
   verifySqliteSequenceParity,
+  sha256HexString,
   type FreezeResponsePayload,
   type KvPagePayload,
   type SqlPagePayload,
@@ -81,6 +88,7 @@ import type { AppQuotaDO } from './app-quota-do';
 import { canonicalLegacyName, claimHexRoute, getHexRoute, HEX_ROUTE_KEY, legacyBareCandidate, markHexRouteServed, type HexRoute } from './hex-routing';
 import { selectLegacyConflictOwner, type LegacyConflictCandidate } from './legacy-conflict';
 import { wrapperDiagnosticRevision } from './wrapper-generator';
+import type { ReadOnlySqlSnapshot } from './read-only-snapshot';
 import { dynamicWorkerCpuMs } from './cpu-policy';
 import { retryDynamicR2Read } from './r2-read';
 import {
@@ -125,6 +133,8 @@ const MIGRATION_ALARM_CANCELLED_KEY = '__chiridion_migration_alarm_cancelled';
 interface MigrationAlarmHold {
   sourceAlarmMs: number;
 }
+const LIVE_ACTIVATION_KEY = '__chiridion_live_activation';
+const LIVE_IDENTITY_KEY = '__chiridion_live_ownership';
 
 export interface SupervisorIdentity {
   supervisorKey: string;
@@ -179,6 +189,26 @@ export interface SupervisorEnv extends AppTierQuotaEnv, UserAppCostControlsEnv {
   DISPATCHER?: {
     get(name: string): { fetch(request: Request): Promise<Response> };
   };
+}
+
+/** Experimental WorkerLoader/Facet APIs are not present in every deployed type bundle. */
+interface LiveImporterFacet {
+  fetch(request: Request): Promise<Response>;
+}
+interface LiveFacetHost {
+  facets: { get(name: string, factory: () => { class: unknown }): LiveImporterFacet };
+}
+interface LiveImporterWorker {
+  getDurableObjectClass(name: string): unknown;
+}
+function supportsLiveFacets(value: unknown): value is LiveFacetHost {
+  if (value === null || typeof value !== 'object' || !('facets' in value)) return false;
+  const facets = value.facets;
+  return facets !== null && typeof facets === 'object' && 'get' in facets && typeof facets.get === 'function';
+}
+function supportsLiveImporterClass(value: unknown): value is LiveImporterWorker {
+  return value !== null && typeof value === 'object' && 'getDurableObjectClass' in value &&
+    typeof value.getDurableObjectClass === 'function';
 }
 
 interface MeteredFacetStub {
@@ -799,6 +829,31 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     diag?.phase('admission.after');
   }
 
+  private liveMigrationInFlight = false;
+  private liveActivationFlight?: Promise<void>;
+
+  /** Complete alarm restoration before any customer method can schedule a new one. */
+  private async activateLiveObject(): Promise<void> {
+    if (!this.liveActivationFlight) {
+      this.liveActivationFlight = this.ctx.blockConcurrencyWhile(async () => {
+        const activation = this.ctx.storage.kv.get<{ alarmMs: number | null; legacyHexId?: string }>(LIVE_ACTIVATION_KEY);
+        if (!activation) return;
+        const previous = this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY);
+        const checkpoint = this.ctx.storage.kv.get<LiveImportCheckpoint>('__chiridion_live_migration_checkpoint');
+        const legacyHexId = activation.legacyHexId ?? previous?.legacyHexId ?? checkpoint?.source.hexId;
+        await this.setMigrationState({ ...previous, status: 'migrated',
+          migratedAt: previous?.migratedAt ?? new Date().toISOString(),
+          ...(legacyHexId ? { legacyHexId } : {}),
+        });
+        if (activation.alarmMs === null) await this.ctx.storage.deleteAlarm();
+        else await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, activation.alarmMs));
+        this.ctx.storage.kv.delete(LIVE_ACTIVATION_KEY);
+      });
+    }
+    try { await this.liveActivationFlight; }
+    finally { this.liveActivationFlight = undefined; }
+  }
+
   private async ensureIdentity(incoming?: SupervisorIdentity): Promise<SupervisorIdentity | null> {
     if (!this.identityCache) {
       const stored = await this.ctx.storage.get<SupervisorIdentity>(META_IDENTITY_KEY);
@@ -1024,7 +1079,22 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     run: (app: ResolvedApp) => Promise<T>,
     onMissing: () => T,
   ): Promise<T> {
-    const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
+    let accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
+    const live = this.ctx.storage.kv.get<{ migrationId: string }>(LIVE_IDENTITY_KEY) ?? accessInfo?.live_migration;
+    if (live && accessInfo?.runtime_mode === 'dynamic' && accessInfo.live_routing && this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY)?.status === 'migrated') {
+      await this.activateLiveObject();
+      this.ctx.storage.kv.delete(LIVE_IDENTITY_KEY);
+    } else if (live) {
+      if (!this.env.R2_BUCKET) throw new Error('Live ownership authority unavailable');
+      const authority = await resolveLiveOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity, live.migrationId);
+      // Before app promotion the per-object record pins the copied bundle. Once
+      // the app is dynamic, ordinary deployments still select its current code.
+      accessInfo = accessInfo?.runtime_mode === 'dynamic' && accessInfo.live_routing
+        ? { ...authority.pointer, ...accessInfo, live_migration: authority.pointer.live_migration }
+        : authority.pointer;
+      if (authority.ownership !== 'dynamic') return onMissing();
+      await this.activateLiveObject();
+    }
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
     // is what the calling isolate was booted from (or what a request last reported) and
     // is only a fallback for records without one (cutover pointers, local runs): a DO
@@ -1174,7 +1244,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       this.abortMainFacet('Refreshing incident diagnostic wrapper');
       this.ctx.storage.kv.put('__chiridion_meta:wrapper_revision', wrapperRevision);
     }
-    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}${cpuSuffix}${wrapperRevision}`;
+    const liveRevision = accessInfo.live_routing || accessInfo.live_migration
+      ? `:${accessInfo.live_routing ? 'live' : ''}:${accessInfo.live_migration?.migrationId ?? ''}`
+      : '';
+    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${accessInfo.runtime_mode}:${enableLogsTail ? '1' : '0'}${cpuSuffix}${wrapperRevision}${liveRevision}`;
     if (this.activeFacetConfig && this.activeFacetConfig.key !== nextFacetBundleKey) {
       this.abortMainFacet('Bundle, env or runtime policy updated');
     }
@@ -1208,6 +1281,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           quotaLimits: quotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),
           observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),
           dailyQuotaDay: quotaState.dayBucket,
+          liveMigration: accessInfo.live_migration,
+          liveRouting: accessInfo.live_routing,
           supervisorKey: identity.supervisorKey,
           dailyRowsRead: quotaState.rowsRead,
           dailyRowsWritten: quotaState.rowsWritten,
@@ -1302,6 +1377,26 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
   }
 
+  /** A rolled-back target may still receive stale routes/alarms while copying.
+   * Consult the durable object decision before ever mounting its customer facet. */
+  private async liveSourceOwns(identity: SupervisorIdentity): Promise<boolean> {
+    const live = this.ctx.storage.kv.get<{ migrationId: string }>(LIVE_IDENTITY_KEY);
+    if (!live) return false;
+    if (!this.env.R2_BUCKET) return true;
+    try {
+      return (await resolveLiveOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity, live.migrationId)).ownership !== 'dynamic';
+    } catch { return true; } // WfP's own marker still prevents reopening a committed writer.
+  }
+  private async forwardLiveSource(identity: SupervisorIdentity, action: 'object-fetch' | 'object-rpc', body: Record<string, unknown>): Promise<Response> {
+    if (!this.env.DISPATCHER) throw new Error('Live WfP forwarding is unavailable');
+    const url = new URL('/__chiridion_live/' + action, 'https://wfp-live.internal');
+    for (const [key, value] of Object.entries({ dispatchScriptName: identity.dispatchScriptName, className: identity.className, objectId: identity.objectId })) url.searchParams.set(key, value);
+    const text = JSON.stringify(body), timestamp = Date.now();
+    const secret = await deriveLiveSourceSecret(this.migrationHmacSecret(), identity.dispatchScriptName);
+    const signature = await signMigrationRequest(secret, url.pathname + url.search + ':' + await sha256HexString(text), timestamp);
+    return this.env.DISPATCHER.get(identity.dispatchScriptName).fetch(new Request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', [MIGRATION_TS_HEADER]: String(timestamp), [MIGRATION_SIG_HEADER]: signature }, body: text }));
+  }
+
   async fetch(request: Request): Promise<Response> {
     const startedAt = Date.now();
     const dispatchScriptName = request.headers.get('x-chiridion-app-id')?.trim();
@@ -1331,6 +1426,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     );
     if (!identity) {
       return new Response('Missing Durable Object supervisor identity', { status: 400 });
+    }
+
+    if (await this.liveSourceOwns(identity)) {
+      const hop = Number(request.headers.get('x-chiridion-live-forward') || 0);
+      if (!Number.isInteger(hop) || hop >= 4) throw new Error('Live forwarding hop limit exceeded');
+      return this.forwardLiveSource(identity, 'object-fetch', { request: await encodeLiveRequest(request), hop: hop + 1 });
     }
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
@@ -1467,6 +1568,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!identity) throw new Error('Missing Durable Object supervisor identity');
 
     diag?.phase('bundle.before');
+    if (await this.liveSourceOwns(identity)) {
+      const response = await this.forwardLiveSource(identity, 'object-rpc', { method, args: encodeLiveValue(args), hop: 1 });
+      return decodeLiveRpcResponse(response);
+    }
+
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       diag?.phase('bundle.ready', { runtimeMode: accessInfo.runtime_mode, registryRuntimeMode });
       if (isUsageGuardBlocked(accessInfo)) throw new Error(USAGE_GUARD_SUSPENDED_MESSAGE);
@@ -1569,6 +1675,27 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     // The chosen physical destination keeps its original alarm untouched.
     const destination = await this.currentLegacyDestination(identity);
     if (destination && destination !== identity.objectId) return;
+
+    const activation = this.ctx.storage.kv.get<{ migrationId: string; alarmMs: number | null }>(LIVE_ACTIVATION_KEY);
+    if (activation) {
+      if (this.liveMigrationInFlight) { await this.ctx.storage.setAlarm(Date.now() + 1_000); return; }
+      if (!this.env.R2_BUCKET) throw new Error('Live ownership authority unavailable');
+      const authority = await resolveLiveOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity, activation.migrationId);
+      if (authority.ownership === 'pending') { await this.ctx.storage.setAlarm(authority.pointer.live_migration.expiresAt + 1); return; }
+      if (authority.ownership === 'wfp') {
+        this.ctx.storage.kv.delete(LIVE_ACTIVATION_KEY);
+        // A stale Dynamic registry entry can still reach this partial target.
+        // Keep its source-routing marker after an expired/aborted transfer.
+        this.ctx.storage.kv.put(LIVE_IDENTITY_KEY, { migrationId: activation.migrationId });
+        return;
+      }
+      await this.activateLiveObject();
+      // This event was the recovery wake, not the copied customer alarm. The
+      // restored native alarm above delivers due alarms exactly once later.
+      return;
+    }
+
+    if (await this.liveSourceOwns(identity)) return;
 
     return this.resolveAppAndBundle(identity, async ({ accessInfo, registryRuntimeMode, bundleMeta, quotaTier }) => {
       if (isUsageGuardBlocked(accessInfo)) {
@@ -1887,6 +2014,199 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     this.migrationNeedsResume = state.status === 'in_progress';
   }
 
+  /** Explicit per-object live transfer; unrelated WfP objects keep serving. */
+  async liveMigration(
+    identityInput: SupervisorIdentity,
+    options: { action: 'claim' | 'cancel-claim' | 'start' | 'step' | 'status' | 'verify' | 'switch' | 'abort'; migrationId: string; force?: boolean; budgetMs?: number; pageSize?: number; fenceMs?: number },
+  ): Promise<LiveImportProgress | { status: 'aborted'; migrationId: string; canRestorePlain: boolean; bridgeRetained?: boolean }> {
+    if (this.liveMigrationInFlight) throw new Error('Another live migration call is in progress');
+    this.liveMigrationInFlight = true;
+    const key = '__chiridion_live_migration_checkpoint';
+    let importer: LiveImporterFacet | undefined;
+    try {
+      // The per-object R2 decision survives lost switch responses and a worker
+      // restart even if the last checkpoint save or app-KV mirror was lost.
+      if (!this.env.R2_BUCKET) throw new Error('R2_BUCKET is required for live ownership');
+      const committed = await readLiveObjectOwnership(this.env.R2_BUCKET, identityInput.dispatchScriptName, identityInput.className, identityInput.objectId);
+      if (committed?.live_migration.migrationId === options.migrationId && committed.live_migration.state === 'committed') {
+        if (options.action === 'abort') throw new Error('Committed ownership cannot be aborted');
+        const saved = this.ctx.storage.kv.get<LiveImportCheckpoint>(key);
+        if (saved?.migrationId === options.migrationId) { saved.phase = 'committed'; this.ctx.storage.kv.put(key, saved); }
+        return { status: 'committed', migrationId: options.migrationId, rowsCopied: saved?.rowsCopied ?? 0 } as LiveImportProgress;
+      }
+      // Read errors fail closed; no fresh copy can replace a committed object.
+      const raw = await this.env.APP_KV.get(`script:${identityInput.dispatchScriptName}`);
+      const registry = raw ? JSON.parse(raw) as WorkerAccessInfo : null;
+      if (registry?.runtime_mode !== 'wfp') throw new Error('Live migration requires a WfP app');
+      if (!this.env.R2_BUCKET) throw new Error('R2_BUCKET is required to prove no dynamic cutover exists');
+      const pointer = await this.env.R2_BUCKET.get(dynamicCutoverPointerKey(identityInput.dispatchScriptName));
+      if (pointer) {
+        const value = JSON.parse(await pointer.text()) as { runtime_mode?: string };
+        if (isDynamicRuntimeMode(value.runtime_mode)) throw new Error('App already has a dynamic cutover pointer');
+      }
+      if (this.migrationInFlight) throw new Error('Legacy import is already in progress');
+      if (this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY)?.status === 'in_progress' || this.ctx.storage.kv.get(MIGRATION_CHECKPOINT_KEY)) {
+        throw new Error('Resolve the legacy migration checkpoint before starting live transfer');
+      }
+      if (options.action === 'claim' || options.action === 'start') {
+        assertLiveDestinationAvailable({
+          migrationId: options.migrationId,
+          expectedIdentity: { ...identityInput, bundleR2Key: identityInput.bundleR2Key ?? registry.bundle_r2_key },
+          storedIdentity: this.ctx.storage.kv.get<SupervisorIdentity>(META_IDENTITY_KEY),
+          authority: committed,
+          liveIdentity: this.ctx.storage.kv.get<{ migrationId: string }>(LIVE_IDENTITY_KEY),
+          liveCheckpoint: this.ctx.storage.kv.get<LiveImportCheckpoint>(key),
+          legacyMigration: this.ctx.storage.kv.get(META_MIGRATION_KEY),
+          legacyCheckpoint: this.ctx.storage.kv.get(MIGRATION_CHECKPOINT_KEY),
+          tenantServed: this.ctx.storage.kv.get(META_TENANT_SERVED_KEY),
+          tenantActivity: this.ctx.storage.kv.get(META_TENANT_ACTIVITY_KEY),
+          quota: this.ctx.storage.kv.get(META_QUOTA_KEY),
+          legacyRoute: this.ctx.storage.kv.get(META_LEGACY_ROUTE_KEY),
+        });
+      }
+      const identity = await this.ensureIdentity({ ...identityInput, bundleR2Key: identityInput.bundleR2Key ?? registry.bundle_r2_key });
+      if (!identity) throw new Error('Missing supervisor identity');
+      const source = async <T>(action: string, query: Record<string, string> = {}, body?: Record<string, unknown>): Promise<T> => {
+        if (!this.env.DISPATCHER) throw new Error('DISPATCHER is required for live migration');
+        const url = new URL(`https://migrate.internal/__chiridion_live/${action}`);
+        url.searchParams.set('dispatchScriptName', identity.dispatchScriptName);
+        url.searchParams.set('className', identity.className);
+        url.searchParams.set('objectId', identity.objectId);
+        for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
+        const bodyText = body ? JSON.stringify(body) : '';
+        const canonical = `${url.pathname}${url.search}:${await sha256HexString(bodyText)}`;
+        const ts = Date.now();
+        const sourceSecret = await deriveLiveSourceSecret(this.migrationHmacSecret(), identity.dispatchScriptName);
+        const signature = await signMigrationRequest(sourceSecret, canonical, ts);
+        const response = await this.env.DISPATCHER.get(identity.dispatchScriptName).fetch(new Request(url, {
+          method: body ? 'POST' : 'GET',
+          headers: { [MIGRATION_SIG_HEADER]: signature, [MIGRATION_TS_HEADER]: String(ts), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+          ...(body ? { body: bodyText } : {}),
+        }));
+        if (!response.ok) throw new Error(`Live source ${action} failed (${response.status}): ${(await response.text()).slice(0, 256)}`);
+        return await response.json() as T;
+      };
+      if ((options.action === 'claim' || options.action === 'start') && committed?.live_migration.migrationId === options.migrationId && committed.live_migration.state === 'prepared') {
+        const previous = await resolveLiveOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity, options.migrationId);
+        if (previous.ownership === 'pending') throw new Error('Previous switch is settling; retry this generation after the fence deadline');
+      }
+      if (options.action === 'claim') {
+        await claimLiveWrapper(this.env.R2_BUCKET, identity.dispatchScriptName, identity, options.migrationId);
+        await beginLiveTracking(this.env.R2_BUCKET, identity.dispatchScriptName, registry, identity, options.migrationId);
+        return { status: 'claimed', migrationId: options.migrationId } as unknown as LiveImportProgress;
+      }
+      if (options.action === 'cancel-claim') {
+        if (this.ctx.storage.kv.get<LiveImportCheckpoint>(key)?.migrationId === options.migrationId) throw new Error('Started migration requires source tracking cleanup');
+        await resolveLiveOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity, options.migrationId, Date.now(), { abort: true });
+        return { status: 'aborted', migrationId: options.migrationId, canRestorePlain: false, bridgeRetained: true };
+      }
+      if (options.action === 'abort') {
+        const existing = await readLiveObjectOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity.className, identity.objectId);
+        if (existing) {
+          const outcome = await resolveLiveOwnership(this.env.R2_BUCKET, identity.dispatchScriptName, identity, options.migrationId, Date.now(), { abort: true });
+          if (outcome.ownership === 'dynamic') throw new Error('Committed ownership cannot be aborted or restored to plain WfP');
+        }
+        // Keep the source-routing tombstone for stale Dynamic callers; clearing
+        // it while a prior Dynamic KV value is cached could reopen this target.
+        this.ctx.storage.kv.delete(LIVE_ACTIVATION_KEY);
+        await this.ctx.storage.deleteAlarm();
+      }
+      // An interrupted setup might create source triggers before a destination checkpoint exists.
+      if (options.action === 'abort' && this.ctx.storage.kv.get<LiveImportCheckpoint>(key)?.migrationId !== options.migrationId) {
+        await source('track-stop', {}, { migrationId: options.migrationId });
+        return { status: 'aborted', migrationId: options.migrationId, canRestorePlain: false, bridgeRetained: true };
+      }
+      const coordinator = new LiveMigrationCoordinator({
+        load: async () => this.ctx.storage.kv.get<LiveImportCheckpoint>(key),
+        save: async cp => { this.ctx.storage.kv.put(key, cp); },
+        source,
+        target: async <T>(action: string, body: Record<string, unknown>): Promise<T> => {
+          if (!this.env.USER_APP_LOADER) throw new Error('USER_APP_LOADER is required for live migration');
+          if (!importer) {
+            this.abortMainFacet('Mounting opt-in live migration importer');
+            const worker = this.env.USER_APP_LOADER.get('__chiridion_live_importer_v1', () => ({
+              compatibilityDate: '2026-07-13', compatibilityFlags: ['nodejs_compat'],
+              mainModule: '__live_importer.js', modules: { '__live_importer.js': LIVE_MIGRATION_IMPORTER_FACET_SOURCE },
+              globalOutbound: null,
+            }));
+            const facetHost = this.ctx;
+            if (!supportsLiveFacets(facetHost) || !supportsLiveImporterClass(worker)) {
+              throw new Error('Runtime does not support live migration importer facets');
+            }
+            importer = facetHost.facets.get('main', () => ({ class: worker.getDurableObjectClass('ChiridionLiveImporterDO') }));
+          }
+          const response = await importer.fetch(new Request(`https://import.internal/__live_import/${action}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+          }));
+          if (!response.ok) throw new Error(`Live importer ${action} failed (${response.status}): ${(await response.text()).slice(0, 256)}`);
+          return await response.json() as T;
+        },
+      });
+      switch (options.action) {
+        case 'start': {
+          await source('self-test', {}, { migrationId: options.migrationId });
+          await claimLiveWrapper(this.env.R2_BUCKET, identity.dispatchScriptName, identity, options.migrationId);
+          await beginLiveTracking(this.env.R2_BUCKET, identity.dispatchScriptName, registry, identity, options.migrationId);
+          this.ctx.storage.kv.put(LIVE_IDENTITY_KEY, { migrationId: options.migrationId });
+          this.abortMainFacet('Live source remains owner during copy');
+          await this.ctx.storage.deleteAlarm();
+          // An eventually consistent hint only; no object or default route flips here.
+          await this.env.APP_KV.put(`script:${identity.dispatchScriptName}`, JSON.stringify({ ...registry, live_routing: true }));
+          return await coordinator.start(options.migrationId, options.force === true);
+        }
+        case 'step': return await coordinator.step(options.migrationId, options);
+        case 'status': return await coordinator.status(options.migrationId);
+        case 'verify': return await coordinator.verify(options.migrationId, options);
+        case 'switch': return await coordinator.verify(options.migrationId, {
+          ...options,
+          onVerified: async (cp, deadline) => {
+            if (!cp.source.hexId) throw new Error('Source did not report a stable object ID');
+            const bucket = this.env.R2_BUCKET!;
+            let prepared = false;
+            try {
+              await prepareLiveOwnership(bucket, identity.dispatchScriptName, registry, {
+                migrationId: options.migrationId, className: identity.className, objectId: identity.objectId,
+                hexId: cp.source.hexId, expiresAt: deadline,
+              });
+              prepared = true;
+              await source('prepare-transfer', {}, { migrationId: options.migrationId });
+              this.ctx.storage.kv.put(LIVE_IDENTITY_KEY, { migrationId: options.migrationId });
+              this.ctx.storage.kv.put(LIVE_ACTIVATION_KEY, { migrationId: options.migrationId, alarmMs: cp.source.alarmMs, legacyHexId: cp.source.hexId });
+              // This alarm also recovers a crash between the R2 commit and normal alarm restoration.
+              await this.ctx.storage.setAlarm(deadline + 1);
+              this.abortMainFacet('Live importer finalized before ownership commit');
+              importer = undefined;
+              const outcome = await commitLiveOwnership(bucket, identity.dispatchScriptName, identity, options.migrationId);
+              if (outcome.ownership !== 'dynamic') throw new Error('Live ownership was aborted before commit');
+              await this.setMigrationState({ status: 'migrated', legacyHexId: cp.source.hexId, migratedAt: new Date().toISOString() });
+              await source('commit', {}, { migrationId: options.migrationId });
+              return { committed: true };
+            } catch (error) {
+              if (prepared) {
+                const outcome = await resolveLiveOwnership(bucket, identity.dispatchScriptName, identity, options.migrationId, Date.now(), { abort: true });
+                if (outcome.ownership === 'dynamic') {
+                  // A lost response must never roll back a committed transfer. Source
+                  // pending state continues refusing writes until its own reconciliation.
+                  try { await source('commit', {}, { migrationId: options.migrationId }); } catch { /* durable recovery on next event */ }
+                  return { committed: true };
+                }
+              }
+              throw error;
+            }
+          },
+        });
+        case 'abort': {
+          await coordinator.abort(options.migrationId);
+          return { status: 'aborted', migrationId: options.migrationId, canRestorePlain: false, bridgeRetained: true };
+        }
+        default: throw new Error('Unknown live migration action');
+      }
+    } finally {
+      if (importer) this.abortMainFacet('Live migration chunk finished');
+      this.liveMigrationInFlight = false;
+    }
+  }
+
   private migrationHmacSecret(): string {
     const secret =
       this.env.MIGRATION_HMAC_SECRET?.trim() || this.env.TOKEN_SIGNING_SECRET?.trim();
@@ -2058,7 +2378,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
       return this.migrationInFlight;
     }
-    const run = this.runMigrationFromWfpShim(identityInput, options, diag);
+    const callStartedAt = Date.now();
+    const run = (async () => {
+      await assertNoLiveMigration(this.env.R2_BUCKET, identityInput.dispatchScriptName, true);
+      return this.runMigrationFromWfpShim(identityInput, options, diag, callStartedAt);
+    })();
     this.migrationInFlight = run;
     try {
       const result = await run;
@@ -2079,9 +2403,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     identityInput: SupervisorIdentity,
     options?: { force?: boolean; resume?: boolean; budgetMs?: number; orgId?: string; quotaTier?: AppQuotaTier; holdAlarmUntilCutover?: boolean },
     diag?: RouterDiagnostic,
+    callStartedAt = Date.now(),
   ): Promise<MigrationRunResult> {
     this.assertNoConflictHold();
-    const callStartedAt = Date.now();
     const budgetMs =
       typeof options?.budgetMs === 'number' && options.budgetMs >= 5_000
         ? options.budgetMs
@@ -2829,6 +3153,31 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       });
       return 'retry';
     }
+  }
+
+  /** Observe only a previously migrated, already-running destination facet. */
+  async getReadOnlySqlSnapshot(expected: {
+    dispatchScriptName: string; className: string; objectId: string; sourceHexId: string;
+  }): Promise<{ snapshot: ReadOnlySqlSnapshot; supervisorKey: string; sourceHexId: string; startedAt: string; completedAt: string }> {
+    // Read raw durable metadata only: no resolve/init/import/rotation or customer code.
+    const identity = this.ctx.storage.kv.get<SupervisorIdentity>(META_IDENTITY_KEY);
+    const state = this.ctx.storage.kv.get<SupervisorMigrationState>(META_MIGRATION_KEY);
+    if (!identity || identity.dispatchScriptName !== expected.dispatchScriptName ||
+        identity.className !== expected.className || identity.objectId !== expected.objectId ||
+        identity.supervisorKey !== `${expected.dispatchScriptName}:${expected.className}:${expected.objectId}` ||
+        !state || (state.status !== 'migrated' && state.status !== 'empty') ||
+        state.legacyHexId !== expected.sourceHexId ||
+        this.ctx.storage.kv.get(MIGRATION_CHECKPOINT_KEY) !== undefined) {
+      throw new Error('READ_ONLY_DESTINATION_NOT_VERIFIABLE');
+    }
+    const startedAt = new Date().toISOString();
+    // get() never creates a durable destination here: a cold/missing facet refuses
+    // before returning startup options. Do not abort a pre-feature warm facet.
+    const facet = this.ctx.facets.get('main', () => {
+      throw new Error('READ_ONLY_DESTINATION_NOT_RUNNING');
+    }) as unknown as { __chiridionReadOnlySnapshot(maxBytes: number): Promise<ReadOnlySqlSnapshot> };
+    const snapshot = await facet.__chiridionReadOnlySnapshot(4 * 1024 * 1024);
+    return { snapshot, supervisorKey: identity.supervisorKey, sourceHexId: expected.sourceHexId, startedAt, completedAt: new Date().toISOString() };
   }
 
   /** Permanent data wipe for app deletion / GDPR purge. */

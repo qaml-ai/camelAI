@@ -396,6 +396,7 @@ describe('cohort B CLI controls', () => {
   it('restores the original WfP script on a verification failure without writing a cutover pointer or registry', async () => {
     const argv = process.argv;
     const exitCode = process.exitCode;
+    const nativeSetImmediate = setImmediate;
     vi.useFakeTimers();
     const calls: Array<{ url: URL; init?: RequestInit }> = [];
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -410,6 +411,7 @@ describe('cohort B CLI controls', () => {
       }
       if (decodedPath.endsWith('/content')) return new Response('export class FreightDO {}; export default {};');
       if (decodedPath.endsWith('/latest.json') && (!init?.method || init.method === 'GET')) return new Response('', { status: 404 });
+      if (decodedPath.endsWith('/__chiridion_migrate/live')) return Response.json({ ok: true, token: 'synthetic-legacy-mutation' });
       if (init?.method === 'PUT') return Response.json({ success: true });
       throw new Error(`Unexpected test request ${init?.method ?? 'GET'} ${decodedPath}`);
     }));
@@ -423,8 +425,16 @@ describe('cohort B CLI controls', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       process.argv = ['bun', 'scripts/migrate-dynamic-workers.ts', '--env', 'prod', '--cohort', 'b', '--script', shard.dispatchScriptName, '--singleton-ids', 'name:global', '--fresh'];
-      const running = main();
-      await vi.runAllTimersAsync();
+      let completed = false;
+      const running = main().finally(() => { completed = true; });
+      // The guard signs with native WebCrypto. One timer drain can finish while
+      // signing is still on the native event loop, before later throttle/sleep
+      // timers exist. Alternate both queues until the operation has completed.
+      for (let turn = 0; turn < 1_000 && !completed; turn += 1) {
+        await vi.runAllTimersAsync();
+        await new Promise<void>((resolve) => nativeSetImmediate(resolve));
+      }
+      expect(completed).toBe(true);
       await running;
       expect(process.exitCode).toBe(1);
     } finally {

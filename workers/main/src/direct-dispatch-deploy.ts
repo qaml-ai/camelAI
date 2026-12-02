@@ -1,3 +1,4 @@
+import { acquireLiveMutation, assertNoLiveMigration, releaseLiveMutation } from '../../dispatcher/src/dynamic/live-ownership';
 import { waitUntil } from "cloudflare:workers";
 
 import {
@@ -290,6 +291,7 @@ export async function deployWorkerModulesDirect(
     existingRuntime.dynamicMode !== null ||
     (!existingRuntime.exists &&
       env.DYNAMIC_WORKERS_NEW_APPS_ENABLED?.trim().toLowerCase() === "true");
+  await assertNoLiveMigration(env.R2_BUCKET, dispatchScriptName, false, shouldDeployDynamic);
   if (shouldDeployDynamic) {
     return deployDynamicWorkerModulesDirect(
       env,
@@ -418,6 +420,19 @@ export async function deployWorkerModulesDirect(
   if (env.APP_DB && !(await acquireUsageGuardOperationLeaseWithRetry({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder })).acquired) {
     throw new Error("App deployment is temporarily busy; retry shortly");
   }
+  let liveMutationToken: string;
+  try {
+    liveMutationToken = await acquireLiveMutation(env.R2_BUCKET, dispatchScriptName, "deploy");
+  } catch (error) {
+    if (env.APP_DB) await releaseUsageGuardOperationLease({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder });
+    throw error;
+  }
+  let liveMutationReleased = false;
+  const releaseLiveMutationOnce = async () => {
+    if (liveMutationReleased) return;
+    await releaseLiveMutation(env.R2_BUCKET!, dispatchScriptName, liveMutationToken);
+    liveMutationReleased = true;
+  };
   let response: Response;
   try {
     response = await fetcher(url, {
@@ -433,6 +448,9 @@ export async function deployWorkerModulesDirect(
   }
   try {
     timings.cloudflareUploadMs = Date.now() - cloudflareUploadStartedAt;
+    // A definitive client rejection performed no upload; release even if its
+    // error body is malformed or cannot be read. A timeout remains ambiguous.
+    if (response.status >= 400 && response.status < 500 && response.status !== 408) await releaseLiveMutationOnce();
     const body = await readJsonOrText(response);
     const scriptVersion = response.ok
       ? await resolveUploadedDispatchScriptVersion({
@@ -480,6 +498,7 @@ export async function deployWorkerModulesDirect(
     if (response.ok && options.onDeploySideEffects) {
       await options.onDeploySideEffects(sideEffects);
     }
+    await releaseLiveMutationOnce();
     return {
       success: response.ok,
       scriptName: request.scriptName,
@@ -748,6 +767,7 @@ async function deployDynamicWorkerModulesDirect(
     fetcher?: typeof fetch;
     onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
   },
+  replayAssetsRecord?: SelfhostAssetsRecord,
 ): Promise<DirectDispatchDeployResult> {
   if (!env.R2_BUCKET) {
     throw new Error("R2_BUCKET is required for Dynamic Worker publishing");
@@ -829,9 +849,6 @@ async function deployDynamicWorkerModulesDirect(
   );
   timings.assetCount = storedAssets.assetCount;
   timings.assetBytes = storedAssets.assetBytes;
-  if (storedAssets.record) {
-    await publishDirectAssetsRecord(env, dispatchScriptName, storedAssets.record);
-  }
   timings.storeAssetsMs = Date.now() - storeAssetsStartedAt;
 
   const uploadStartedAt = Date.now();
@@ -869,50 +886,80 @@ async function deployDynamicWorkerModulesDirect(
   timings.artifactCacheMs = Date.now() - artifactCacheStartedAt;
   timings.totalMs = Date.now() - startedAt;
 
-  const dynamicBundle: DynamicWorkerRegistryFields = {
-    runtime_mode: runtimeMode,
-    bundle_r2_key: bundleR2Key,
-    bundle_sha: bundleSha,
-    do_classes: doClasses,
-    has_assets: hasAssets,
-  };
-
-  const sideEffects: DeploySideEffectsInfo = {
-    scriptName: request.scriptName,
-    dispatchScriptName,
-    orgId: request.identity.orgId,
-    orgSlug: request.identity.orgSlug,
-    workspaceId: request.identity.workspaceId,
-    hostname: request.hostname,
-    threadId: request.identity.threadId,
-    projectId: request.identity.projectId,
-    configPath:
-      typeof request.metadata.config_path === "string"
-        ? request.metadata.config_path
-        : undefined,
-    commitSha: request.commitSha,
-    artifactCacheKey,
-    scriptVersion: bundleSha,
-    dynamicBundle,
-  };
-  await options.onDeploySideEffects?.(sideEffects);
-
-  return {
-    success: true,
-    scriptName: request.scriptName,
-    dispatchScriptName,
-    status: 200,
-    timings,
-    sideEffects,
-    ...(warnings.length > 0 ? { warnings } : {}),
-    result: {
-      id: dispatchScriptName,
-      script_name: dispatchScriptName,
-      deployment_id: bundleSha,
+  // Content-addressed blobs, bundles, and artifacts above cannot change serving
+  // or overwrite a live wrapper. Acquire only for mutable publication, so a
+  // validation/fingerprinting/storage failure cannot wedge an ordinary app.
+  const liveMutationToken = await acquireLiveMutation(env.R2_BUCKET, dispatchScriptName, "dynamic-deploy", true);
+  let publicationAttempted = false;
+  try {
+    // The strongly consistent cutover pointer carries the WfP fallback contract
+    // across a deploy even when the APP_KV mirror still predates live migration.
+    // Legacy dynamic_migrating copies never use live routing: live enrollment
+    // starts from WfP and completes as dynamic. Keep their registry-only path.
+    const livePointerObject = runtimeMode === "dynamic"
+      ? await env.R2_BUCKET.get(dynamicCutoverPointerKey(dispatchScriptName))
+      : null;
+    const livePointer = livePointerObject ? await livePointerObject.json<{ live_routing?: boolean }>() : null;
+    const dynamicBundle: DynamicWorkerRegistryFields = {
+      ...(livePointer?.live_routing ? { live_routing: true } : {}),
+      runtime_mode: runtimeMode,
       bundle_r2_key: bundleR2Key,
-      source: "dynamic",
-    },
-  };
+      bundle_sha: bundleSha,
+      do_classes: doClasses,
+      has_assets: hasAssets,
+    };
+
+    const sideEffects: DeploySideEffectsInfo = {
+      scriptName: request.scriptName,
+      dispatchScriptName,
+      orgId: request.identity.orgId,
+      orgSlug: request.identity.orgSlug,
+      workspaceId: request.identity.workspaceId,
+      hostname: request.hostname,
+      threadId: request.identity.threadId,
+      projectId: request.identity.projectId,
+      configPath:
+        typeof request.metadata.config_path === "string"
+          ? request.metadata.config_path
+          : undefined,
+      commitSha: request.commitSha,
+      artifactCacheKey,
+      scriptVersion: bundleSha,
+      dynamicBundle,
+    };
+    const assetsToPublish = replayAssetsRecord ?? storedAssets.record;
+    if (assetsToPublish) {
+      publicationAttempted = true;
+      await publishDirectAssetsRecord(env, dispatchScriptName, assetsToPublish);
+    }
+    if (options.onDeploySideEffects) {
+      publicationAttempted = true;
+      await options.onDeploySideEffects(sideEffects);
+    }
+    await releaseLiveMutation(env.R2_BUCKET, dispatchScriptName, liveMutationToken);
+
+    return {
+      success: true,
+      scriptName: request.scriptName,
+      dispatchScriptName,
+      status: 200,
+      timings,
+      sideEffects,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      result: {
+        id: dispatchScriptName,
+        script_name: dispatchScriptName,
+        deployment_id: bundleSha,
+        bundle_r2_key: bundleR2Key,
+        source: "dynamic",
+      },
+    };
+  } catch (error) {
+    // An outstanding mutable publication may complete after its caller fails.
+    // Retain that lock; a failed read before publication is safe to retry.
+    if (!publicationAttempted) await releaseLiveMutation(env.R2_BUCKET, dispatchScriptName, liveMutationToken);
+    throw error;
+  }
 }
 
 function formatMiB(bytes: number): string {
@@ -1190,9 +1237,6 @@ export async function rollbackWorkerDeployFromArtifactCache(
     (!existingRuntime.exists &&
       env.DYNAMIC_WORKERS_NEW_APPS_ENABLED?.trim().toLowerCase() === "true")
   ) {
-    if (record.assetsRecord) {
-      await publishDirectAssetsRecord(env, record.dispatchScriptName, record.assetsRecord);
-    }
     const replayModules: DirectWorkerModule[] = record.modules.map((mod) => ({
       name: mod.name,
       contentType: mod.contentType,
@@ -1231,6 +1275,7 @@ export async function rollbackWorkerDeployFromArtifactCache(
       Date.now(),
       existingRuntime.dynamicMode ?? "dynamic",
       options,
+      record.assetsRecord ?? undefined,
     );
     return {
       ...replayResult,
@@ -1241,6 +1286,7 @@ export async function rollbackWorkerDeployFromArtifactCache(
     };
   }
 
+  await assertNoLiveMigration(env.R2_BUCKET, record.dispatchScriptName);
   if (!cfApiToken) throw new Error("CF_API_TOKEN is required for direct rollback");
   if (!accountId) throw new Error("CF_ACCOUNT_ID is required for direct rollback");
   if (!dispatchNamespace) throw new Error("CF_DISPATCH_NAMESPACE is required for direct rollback");
@@ -1303,6 +1349,19 @@ export async function rollbackWorkerDeployFromArtifactCache(
   if (env.APP_DB && !(await acquireUsageGuardOperationLeaseWithRetry({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder })).acquired) {
     throw new Error("App deployment is temporarily busy; retry shortly");
   }
+  let liveMutationToken: string;
+  try {
+    liveMutationToken = await acquireLiveMutation(env.R2_BUCKET, record.dispatchScriptName, "rollback");
+  } catch (error) {
+    if (env.APP_DB) await releaseUsageGuardOperationLease({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder });
+    throw error;
+  }
+  let liveMutationReleased = false;
+  const releaseLiveMutationOnce = async () => {
+    if (liveMutationReleased) return;
+    await releaseLiveMutation(env.R2_BUCKET!, record.dispatchScriptName, liveMutationToken);
+    liveMutationReleased = true;
+  };
   let response: Response;
   try {
     response = await fetcher(url, {
@@ -1317,6 +1376,9 @@ export async function rollbackWorkerDeployFromArtifactCache(
     throw error;
   }
   try {
+    // A definitive client rejection performed no upload; release even if its
+    // error body is malformed or cannot be read. A timeout remains ambiguous.
+    if (response.status >= 400 && response.status < 500 && response.status !== 408) await releaseLiveMutationOnce();
     const body = await readJsonOrText(response);
     const scriptVersion = response.ok
       ? await resolveUploadedDispatchScriptVersion({
@@ -1347,6 +1409,7 @@ export async function rollbackWorkerDeployFromArtifactCache(
     if (response.ok && options.onDeploySideEffects) {
       await options.onDeploySideEffects(sideEffects);
     }
+    await releaseLiveMutationOnce();
     return {
       success: response.ok,
       scriptName: record.scriptName,

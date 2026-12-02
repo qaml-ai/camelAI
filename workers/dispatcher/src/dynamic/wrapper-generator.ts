@@ -17,6 +17,7 @@ import {
 } from '../../../main/src/dynamic-worker-registry';
 import { createHash } from 'node:crypto';
 import { quotaExceededMessage } from './quota-policy';
+import { SNAPSHOT_SCHEMA_SQL, readOnlySnapshotQuery, finishReadOnlySqlSnapshot, createReadOnlySnapshotGuard } from './read-only-snapshot';
 
 /** Force regeneration of the temporary instrumented wrappers on dispatcher deploy. */
 export function wrapperDiagnosticRevision(_app: string): string {
@@ -95,6 +96,10 @@ const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
 const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
 const quotaExceededMessage = ${quotaExceededMessage.toString()};
+const readOnlySnapshotQuery = ${readOnlySnapshotQuery.toString()};
+const finishReadOnlySqlSnapshot = ${finishReadOnlySqlSnapshot.toString()};
+const assertReadOnlySnapshotPrimordials = (${createReadOnlySnapshotGuard.toString()})();
+const SNAPSHOT_SCHEMA_SQL = ${JSON.stringify(SNAPSHOT_SCHEMA_SQL)};
 
 // Snapshot primordials before dynamic user module import so isolate global or
 // prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.
@@ -673,9 +678,36 @@ function installNativeStoragePatches(ctx, env, meter) {
         }
       }
 
+      let snapshotCursor;
+      try {
+        assertReadOnlySnapshotPrimordials();
+        // Capture cursor operations before customer code can replace native
+        // prototype methods. SELECT has no durable or metered side effects.
+        const probe = _apply(nativeExec, sql, ["SELECT 1 WHERE 0"]);
+        const descriptor = (value, key) => {
+          for (let owner = value; owner && owner !== _ObjectProto; owner = _getPrototypeOf(owner)) {
+            const found = _getOwnPropertyDescriptor(owner, key);
+            if (found) return found;
+          }
+          return undefined;
+        };
+        const raw = descriptor(probe, "raw");
+        const columnNames = descriptor(probe, "columnNames");
+        if (raw && _apply(_hasOwnProperty, raw, ["value"]) && typeof raw.value === "function" &&
+            columnNames && _apply(_hasOwnProperty, columnNames, ["get"]) && typeof columnNames.get === "function") {
+          const iterator = _apply(raw.value, probe, []);
+          const next = descriptor(iterator, "next");
+          if (next && _apply(_hasOwnProperty, next, ["value"]) && typeof next.value === "function") {
+            snapshotCursor = { __proto__: null, raw: raw.value, next: next.value, columnNames: columnNames.get };
+          }
+        }
+      } catch {
+        // Ordinary serving remains available. Observation fails closed if native
+        // cursor operations could not be captured without customer callbacks.
+      }
       _apply(_wmSet, meteredSqlInstances, [
         sql,
-        { __proto__: null, meter, nativeExec, nativeDbSizeGetter },
+        { __proto__: null, meter, nativeExec, nativeDbSizeGetter, snapshotCursor },
       ]);
       _defineProperty(sql, "exec", {
         __proto__: null,
@@ -877,6 +909,38 @@ class ChiridionMeteredDurableObject extends DurableObject {
       trips,
       lastTripReason,
     };
+  }
+
+  async __chiridionReadOnlySnapshot(maxBytes) {
+    // Use captured native exec: even quota read-metering can report durable usage.
+    // No user module import, customer constructor, alarm, or metering callback.
+    assertReadOnlySnapshotPrimordials();
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024) throw new Error("SNAPSHOT_BUDGET_INVALID");
+    const sql = _apply(_wmGet, doSqlInstances, [this]);
+    const entry = sql && _apply(_wmGet, meteredSqlInstances, [sql]);
+    if (!entry || typeof entry.nativeExec !== "function" || !entry.snapshotCursor) throw new Error("SNAPSHOT_SQL_UNAVAILABLE");
+    const cursorOps = entry.snapshotCursor;
+    const read = (query) => _apply(entry.nativeExec, sql, [query]);
+    const nativeRows = (cursor) => {
+      const iterator = _apply(cursorOps.raw, cursor, []);
+      const rows = [];
+      let bytes = 0;
+      const encoder = new TextEncoder();
+      for (;;) {
+        const next = _apply(cursorOps.next, iterator, []);
+        if (next.done) break;
+        bytes += encoder.encode(JSON.stringify(next.value)).byteLength;
+        if (bytes > maxBytes) throw new Error("SNAPSHOT_BYTE_LIMIT");
+        rows.push(next.value);
+      }
+      return rows;
+    };
+    const schema = nativeRows(read(SNAPSHOT_SCHEMA_SQL)).map((row) => ({ name: row[0], sql: row[1] }));
+    const columns = schema.map((table) => _apply(cursorOps.columnNames, read('SELECT * FROM "' + table.name.replace(/"/g, '""') + '" LIMIT 0'), []));
+    const cursor = read(readOnlySnapshotQuery(schema, columns));
+    const rows = nativeRows(cursor);
+    // All storage reads above are synchronous. Only hashing yields to tenant traffic.
+    return finishReadOnlySqlSnapshot(schema, { columns: _apply(cursorOps.columnNames, cursor, []), rows }, maxBytes, assertReadOnlySnapshotPrimordials);
   }
 
   async __getUserInstance() {

@@ -1,3 +1,4 @@
+import { liveMigrationBucket } from './helpers/live-migration-bucket';
 import { describe, expect, it, vi } from "vitest";
 
 import { deployWorkerModulesDirect, rollbackWorkerDeployFromArtifactCache, type DirectDeployAsset } from "../src/direct-dispatch-deploy";
@@ -45,6 +46,7 @@ const env = {
   CF_ACCOUNT_ID: "account-id",
   CF_DISPATCH_NAMESPACE: "dispatch-ns",
   CF_WORKER_NAME: "chiridion-main",
+  R2_BUCKET: liveMigrationBucket({ get: async () => null, put: async () => undefined }),
 };
 
 const identity = {
@@ -76,7 +78,7 @@ describe("deployWorkerModulesDirect", () => {
       CF_ACCOUNT_ID: "selfhost",
       CF_DISPATCH_NAMESPACE: "selfhost",
       APP_KV: { get: vi.fn(async () => null), put: putKv } as unknown as KVNamespace,
-      R2_BUCKET: { get: vi.fn(async () => null), put: putR2 } as unknown as R2Bucket,
+      R2_BUCKET: liveMigrationBucket({ get: vi.fn(async () => null), put: putR2 }) as unknown as R2Bucket,
     }, {
       scriptName: "guestbook",
       hostname: "apps.example.test",
@@ -443,7 +445,7 @@ describe("deployWorkerModulesDirect", () => {
     const assetEnv = {
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
-      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
+      R2_BUCKET: liveMigrationBucket({ get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) }),
     };
 
     const result = await deployWorkerModulesDirect(assetEnv, {
@@ -537,7 +539,7 @@ describe("deployWorkerModulesDirect", () => {
     const result = await deployWorkerModulesDirect({
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
-      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
+      R2_BUCKET: liveMigrationBucket({ get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) }),
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -688,7 +690,7 @@ describe("deployWorkerModulesDirect", () => {
     const result = await deployWorkerModulesDirect({
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: kvPut },
-      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) },
+      R2_BUCKET: liveMigrationBucket({ get: vi.fn(async () => null), put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })) }),
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -721,7 +723,7 @@ describe("deployWorkerModulesDirect", () => {
     const result = await deployWorkerModulesDirect({
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
-      R2_BUCKET: { get: vi.fn(async () => null), put: r2Put },
+      R2_BUCKET: liveMigrationBucket({ get: vi.fn(async () => null), put: r2Put }),
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -761,7 +763,7 @@ describe("deployWorkerModulesDirect", () => {
     await expect(deployWorkerModulesDirect({
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
-      R2_BUCKET: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
+      R2_BUCKET: liveMigrationBucket({ get: vi.fn(async () => null), put: vi.fn(async () => undefined) }),
     }, {
       scriptName: "demo-app",
       hostname: "camelai.dev",
@@ -789,7 +791,7 @@ describe("deployWorkerModulesDirect", () => {
     const rollbackEnv = {
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async (key: string, value: string) => kv.set(key, value)) },
-      R2_BUCKET: {
+      R2_BUCKET: liveMigrationBucket({
         put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })),
         get: vi.fn(async (key: string) => {
           const item = r2.get(key);
@@ -800,7 +802,7 @@ describe("deployWorkerModulesDirect", () => {
               : new TextEncoder().encode(item.body).buffer,
           } : null;
         }),
-      },
+      }),
     };
     const deploy = await deployWorkerModulesDirect(rollbackEnv, {
       scriptName: "demo-app",
@@ -858,10 +860,10 @@ describe("deployWorkerModulesDirect", () => {
       const rollbackEnv = {
         ...env,
         APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
-        R2_BUCKET: {
+        R2_BUCKET: liveMigrationBucket({
           put: vi.fn(async () => undefined),
           get: vi.fn(async (key: string) => (r2.has(key) ? { text: async () => r2.get(key)! } : null)),
-        },
+        }),
       };
       const artifactCacheKey = `deploy-artifacts/org-1/workspace-1/project-1/demo-app--acme/do-${liveTag ?? "none"}.json`;
       r2.set(artifactCacheKey, JSON.stringify({
@@ -896,13 +898,13 @@ describe("deployWorkerModulesDirect", () => {
       ...env,
       TAIL_WORKER_NAME: "chiridion-user-logs-tail",
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
-      R2_BUCKET: {
+      R2_BUCKET: liveMigrationBucket({
         put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => r2.set(key, { body, options })),
         get: vi.fn(async (key: string) => {
           const item = r2.get(key);
           return item ? { text: async () => item.body as string } : null;
         }),
-      },
+      }),
     };
     // Cache an artifact whose metadata predates the tail-consumer behavior.
     const artifactCacheKey = "deploy-artifacts/org-1/workspace-1/project-1/demo-app--acme/legacy.json";
@@ -970,13 +972,13 @@ describe("deployWorkerModulesDirect", () => {
     const rollbackEnv = {
       ...env,
       APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
-      R2_BUCKET: {
+      R2_BUCKET: liveMigrationBucket({
         put: vi.fn(async () => undefined),
         get: vi.fn(async (key: string) => {
           const item = r2.get(key);
           return item ? { text: async () => item.body as string } : null;
         }),
-      },
+      }),
     };
     const artifactCacheKey = "deploy-artifacts/org-1/workspace-1/project-1/demo-app--acme/legacy-do.json";
     r2.set(artifactCacheKey, {
@@ -1062,13 +1064,13 @@ describe("deployWorkerModulesDirect", () => {
           kv.set(key, value);
         }),
       },
-      R2_BUCKET: {
+      R2_BUCKET: liveMigrationBucket({
         get: vi.fn(async () => null),
         put: vi.fn(async (key: string, body: string | Uint8Array, options?: unknown) => {
           r2Puts.push(key);
           r2.set(key, { body, options });
         }),
-      },
+      }),
     };
 
     const firstTracker = assetTracker();

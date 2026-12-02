@@ -11,6 +11,7 @@ import {
   type AppRuntimeMode,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
+  type DynamicWorkerRegistryFields,
 } from '../../../main/src/dynamic-worker-registry';
 import { recordErrorEvent, type ObservabilityEnv } from '../../../main/src/observability';
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
@@ -677,6 +678,8 @@ interface DynamicWorkerOptions {
   /** Explicit app override; undefined preserves inherited HTTP/facet limits. */
   cpuMs?: number;
   runtimeMode?: AppRuntimeMode;
+  liveMigration?: DynamicWorkerRegistryFields['live_migration'];
+  liveRouting?: boolean;
   quotaLimits?: ShardQuotaLimits | null;
   observedQuotaLimits?: ShardQuotaLimits | null;
   supervisorKey?: string;
@@ -704,6 +707,8 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     quotaTier,
     cpuMs,
     runtimeMode,
+    liveMigration,
+    liveRouting,
     quotaLimits,
     observedQuotaLimits,
     supervisorKey,
@@ -726,7 +731,8 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   // Worker Loader caches code and limits together. Only explicit overrides change
   // the ID; unlisted apps must retain the existing warm isolate identity.
   const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
-  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + cpuSuffix + wrapperDiagnosticRevision(dispatchScriptName);
+  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + cpuSuffix + wrapperDiagnosticRevision(dispatchScriptName) +
+    (liveMigration ? `:live:${liveMigration.migrationId}` : '') + (liveRouting ? ':live-routing' : '');
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
     const modules: Record<string, WorkerLoaderModule | string> = {
@@ -754,6 +760,8 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
           bundleR2Key: `dynamic-bundles/${encodeURIComponent(record.dispatchScriptName)}/${record.bundleSha}.json`,
           runtimeMode,
           classNames: [...new Set(Object.values(record.doBindings))],
+          liveMigration,
+          liveRouting,
         },
       });
     }

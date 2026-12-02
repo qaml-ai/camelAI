@@ -13,15 +13,23 @@ import {
   dynamicDoAliasKey,
   type AppQuotaTier,
   type AppRuntimeMode,
+  type DynamicWorkerRegistryFields,
 } from '../../../main/src/dynamic-worker-registry';
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { currentUtcDayBucket, observedQuotaLimitsForTier, quotaExceededMessage, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
 import { createRouterDiagnostic, diagnosticId, diagnosticObjectKind, type RouterDiagnostic, type RouterDiagnosticContext } from './router-diagnostics';
 import { assertValidClassIdentifier } from './wrapper-generator';
+import { readLiveObjectOwnership, type LiveOwnershipPointer } from './live-ownership';
+import { deriveLiveSourceSecret } from './live-protocol';
+import { sha256HexString, signMigrationRequest } from './migration-protocol';
+import { encodeLiveValue, decodeLiveRpcResponse, encodeLiveRequest } from './live-wire';
 
 export interface EntrypointsEnv extends AppTierQuotaEnv {
   APP_KV: KVNamespace;
+  R2_BUCKET?: R2Bucket;
+  MIGRATION_HMAC_SECRET?: string;
+  DISPATCHER?: { get(name: string): { fetch(request: Request): Promise<Response> } };
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   USER_APP_LOADER?: WorkerLoader;
   WORKER_LOGS?: DurableObjectNamespace<WorkerLogsDO>;
@@ -35,6 +43,8 @@ export interface TenantDoRouterProps {
   bundleR2Key?: string;
   runtimeMode?: AppRuntimeMode;
   classNames?: string[];
+  liveMigration?: DynamicWorkerRegistryFields['live_migration'];
+  liveRouting?: boolean;
 }
 
 const HEX_DO_ID_RE = /^[0-9a-f]{64}$/i;
@@ -202,6 +212,51 @@ async function resolveCanonicalObjectId(
   return rawObjectId;
 }
 
+async function readTenantLiveOwnership(
+  env: EntrypointsEnv,
+  props: TenantDoRouterProps | undefined,
+  appId: string,
+  className: string,
+  objectId: string,
+): Promise<LiveOwnershipPointer | null | undefined> {
+  if (!props?.liveMigration && !props?.liveRouting) return undefined;
+  if (!env.R2_BUCKET) throw new Error('Live object ownership storage is unavailable');
+  let pointer: LiveOwnershipPointer | null;
+  try { pointer = await readLiveObjectOwnership(env.R2_BUCKET, appId, className, objectId); }
+  catch {
+    // The WfP wrapper checks its durable marker before admitting a writer.
+    // Unknown objects keep serving there even if the ownership store is down.
+    return null;
+  }
+  if (pointer?.live_migration.state === 'committed' && pointer.runtime_mode !== 'dynamic') {
+    throw new Error('Invalid live object ownership');
+  }
+  return pointer;
+}
+
+async function forwardTenantWfpObject(
+  env: EntrypointsEnv,
+  appId: string,
+  className: string,
+  objectId: string,
+  action: 'object-fetch' | 'object-rpc',
+  body: Record<string, unknown>,
+): Promise<Response> {
+  if (!env.DISPATCHER || !env.MIGRATION_HMAC_SECRET) throw new Error('Live WfP object bridge is unavailable');
+  const url = new URL('/__chiridion_live/' + action, 'https://wfp-live.internal');
+  url.searchParams.set('dispatchScriptName', appId);
+  url.searchParams.set('className', className);
+  url.searchParams.set('objectId', objectId);
+  const text = JSON.stringify({ ...body, hop: 0 }), timestamp = Date.now();
+  const secret = await deriveLiveSourceSecret(env.MIGRATION_HMAC_SECRET, appId);
+  const signature = await signMigrationRequest(secret, url.pathname + url.search + ':' + await sha256HexString(text), timestamp);
+  return env.DISPATCHER.get(appId).fetch(new Request(url, {
+    method: 'POST', headers: {
+      'Content-Type': 'application/json', 'x-chiridion-migration-ts': String(timestamp), 'x-chiridion-migration-sig': signature,
+    }, body: text,
+  }));
+}
+
 async function getTenantDoSupervisor(
   env: EntrypointsEnv,
   props: TenantDoRouterProps | undefined,
@@ -209,6 +264,7 @@ async function getTenantDoSupervisor(
   className: string,
   rawObjectId: string,
   diagnostic?: RouterDiagnostic,
+  live?: LiveOwnershipPointer | null,
 ): Promise<{
   stub: DurableObjectStub<TenantObjectSupervisorDO>;
   identity: SupervisorIdentity;
@@ -216,7 +272,9 @@ async function getTenantDoSupervisor(
   if (!env.TENANT_DO_SUPERVISOR) {
     throw new Error('TENANT_DO_SUPERVISOR binding is not configured on dispatcher');
   }
-  const canonicalId = await resolveCanonicalObjectId(env, appId, className, rawObjectId, diagnostic);
+  const canonicalId = live?.live_migration.state === 'committed'
+    ? live.live_migration.objectId
+    : await resolveCanonicalObjectId(env, appId, className, rawObjectId, diagnostic);
   const supervisorKey = `${appId}:${className}:${canonicalId}`;
   diagnostic?.phase('supervisor.stub.before', { canonicalHash: diagnosticId(canonicalId), canonicalKind: diagnosticObjectKind(canonicalId) });
   const stub = env.TENANT_DO_SUPERVISOR.get(
@@ -230,9 +288,9 @@ async function getTenantDoSupervisor(
       dispatchScriptName: appId,
       className,
       objectId: canonicalId,
-      ...(props?.bundleR2Key ? { bundleR2Key: props.bundleR2Key } : {}),
+      ...(live?.bundle_r2_key || props?.bundleR2Key ? { bundleR2Key: live?.bundle_r2_key || props?.bundleR2Key } : {}),
       ...(props?.quotaTier ? { quotaTier: props.quotaTier } : {}),
-      ...(props?.runtimeMode ? { runtimeMode: props.runtimeMode } : {}),
+      ...(live?.live_migration.state === 'committed' ? { runtimeMode: 'dynamic' as const } : props?.runtimeMode ? { runtimeMode: props.runtimeMode } : {}),
     },
   };
 }
@@ -275,7 +333,12 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
         cancelRequestBody(request);
         return new Response('Forbidden Durable Object class', { status: 403 });
       }
-      const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId);
+      const live = await readTenantLiveOwnership(this.env, this.ctx.props, appId, className, objectId);
+      if (live !== undefined && live?.live_migration.state !== 'committed') {
+        const response = await forwardTenantWfpObject(this.env, appId, className, objectId, 'object-fetch', { request: await encodeLiveRequest(request) });
+        return await materializeDoResponse(this.ctx, response, request.method);
+      }
+      const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId, undefined, live);
       const headers = new Headers(request.headers);
       headers.set('x-chiridion-app-id', identity.dispatchScriptName);
       headers.set('x-chiridion-do-class', identity.className);
@@ -331,7 +394,12 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
       throw new Error(`Disallowed Durable Object RPC method: ${method}`);
     }
     diagnostic?.phase('guards.passed');
-    const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId, diagnostic);
+    const live = await readTenantLiveOwnership(this.env, this.ctx.props, appId, className, objectId);
+    if (live !== undefined && live?.live_migration.state !== 'committed') {
+      const response = await forwardTenantWfpObject(this.env, appId, className, objectId, 'object-rpc', { method, args: encodeLiveValue(args) });
+      return decodeLiveRpcResponse(response);
+    }
+    const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId, diagnostic, live);
     // Rejections across an RPC hop can pin its invocation in workerd. Receive
     // failures as data, release that pipeline, and throw in this invocation.
     diagnostic?.phase('supervisor.call.before');

@@ -1,3 +1,4 @@
+import { liveMigrationBucket } from './helpers/live-migration-bucket';
 import { describe, expect, it, vi } from "vitest";
 
 import { deployWorkerModulesDirect } from "../src/direct-dispatch-deploy";
@@ -27,13 +28,13 @@ function makeEnv(options: {
       get: vi.fn(options.kvGet ?? (async (key: string) => kv.get(key) ?? null)),
       put: vi.fn(async (key: string, value: string) => { kv.set(key, value); }),
     } as unknown as KVNamespace,
-    R2_BUCKET: {
+    R2_BUCKET: liveMigrationBucket({
       get: vi.fn(options.r2Get ?? (async (key: string) => {
         const body = r2.get(key);
         return body === undefined ? null : { text: async () => body, arrayBuffer: async () => new TextEncoder().encode(body).buffer };
       })),
       put: vi.fn(async (key: string, body: string | Uint8Array) => { r2.set(key, typeof body === "string" ? body : new TextDecoder().decode(body)); }),
-    } as unknown as R2Bucket,
+    }) as unknown as R2Bucket,
   };
   return { env, fetcher, kv, r2 };
 }

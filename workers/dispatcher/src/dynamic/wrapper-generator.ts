@@ -17,6 +17,7 @@ import {
 } from '../../../main/src/dynamic-worker-registry';
 import { createHash } from 'node:crypto';
 import { quotaExceededMessage } from './quota-policy';
+import { SNAPSHOT_SCHEMA_SQL, createReadOnlyCursorObserver, createReadOnlyPrototypeGuard, createReadOnlySnapshotGuard, finishReadOnlySqlSnapshot, readOnlySnapshotQuery } from './read-only-snapshot';
 
 /** Force regeneration of the temporary instrumented wrappers on dispatcher deploy. */
 export function wrapperDiagnosticRevision(_app: string): string {
@@ -68,7 +69,10 @@ export function isDbReclaimSql(query: unknown): boolean {
 
 export function generateDynamicWorkerWrapperSource(
   record: DynamicWorkerBundleRecord,
+  options?: { readOnlyCapability?: string },
 ): string {
+  const readOnlyCapability = options?.readOnlyCapability;
+  const readOnlyEnabled = typeof readOnlyCapability === 'string' && readOnlyCapability.length > 0;
   const classNames = [...new Set(Object.values(record.doBindings))];
   for (const className of classNames) {
     assertValidClassIdentifier(className);
@@ -83,6 +87,23 @@ export function generateDynamicWorkerWrapperSource(
     .map(
       (className) =>
         `export class ${className} extends ChiridionMeteredDurableObject {\n` +
+        (readOnlyEnabled ? `  constructor(...args) {\n` +
+          `    if (_getPrototypeOf(ChiridionMeteredDurableObject) !== DurableObject) throw new _TypeError("SNAPSHOT_CLASS_TAMPERED");\n` +
+          `    let eligible = false;\n` +
+          `    try { assertReadOnlySnapshotPrimordials(); const guard = _apply(_wmGet, readOnlyClassGuards, [new.target]); eligible = !!guard && guard(); } catch {}\n` +
+          `    const instance = readOnlyConstruct(ChiridionMeteredDurableObject, args, new.target);\n` +
+          `    if (eligible) {\n` +
+          `      // Bootstrap only this opted destination's native cursor descriptors before customer code runs.\n` +
+          `      // Do not iterate the SELECT cursor or charge customer SQL metrics.\n` +
+          `      try {\n` +
+          `        const sql = _apply(_wmGet, doSqlInstances, [instance]);\n` +
+          `        const entry = sql && _apply(_wmGet, meteredSqlInstances, [sql]);\n` +
+          `        if (entry && typeof entry.nativeExec === "function") readOnlyCursorObserver.capture(_apply(entry.nativeExec, sql, ["SELECT 1"]));\n` +
+          `      } catch {}\n` +
+          `      _apply(_wmSet, readOnlyEligibleInstances, [instance, true]);\n` +
+          `    }\n` +
+          `    return readOnlyPreventExtensions(instance);\n` +
+          `  }\n` : '') +
         `  static __chiridionClassName = ${JSON.stringify(className)};\n` +
         `}`,
     )
@@ -94,7 +115,20 @@ import { DurableObject } from "cloudflare:workers";
 const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
 const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
-const quotaExceededMessage = ${quotaExceededMessage.toString()};
+const quotaExceededMessage = ${quotaExceededMessage.toString()};${readOnlyEnabled ? `
+const assertReadOnlySnapshotPrimordials = (${createReadOnlySnapshotGuard.toString()})();
+const readOnlyCursorObserver = (${createReadOnlyCursorObserver.toString()})(assertReadOnlySnapshotPrimordials);
+const createReadOnlyPrototypeGuard = ${createReadOnlyPrototypeGuard.toString()};
+const readOnlyClassGuards = new WeakMap();
+const readOnlyEligibleInstances = new WeakMap();
+const readOnlySnapshotQuery = ${readOnlySnapshotQuery.toString()};
+const finishReadOnlySqlSnapshot = ${finishReadOnlySqlSnapshot.toString()};
+const SNAPSHOT_SCHEMA_SQL = ${JSON.stringify(SNAPSHOT_SCHEMA_SQL)};
+const readOnlySnapshotCapability = ${JSON.stringify(readOnlyCapability)};
+const readOnlyConstruct = Reflect.construct;
+const readOnlyPreventExtensions = Object.preventExtensions;
+const snapshotCharCodeAt = String.prototype.charCodeAt;
+const SnapshotError = Error;` : ''}
 
 // Snapshot primordials before dynamic user module import so isolate global or
 // prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.
@@ -663,7 +697,7 @@ function installNativeStoragePatches(ctx, env, meter) {
                   throw new _TypeError("Illegal invocation");
                 }
                 entry.meter.checkDbSize(this, query);
-                const rawCursor = _apply(entry.nativeExec, this, arguments);
+                const rawCursor = _apply(entry.nativeExec, this, arguments);${readOnlyEnabled ? '\n                readOnlyCursorObserver.capture(rawCursor);' : ''}
                 return createMeteredSqlCursor(rawCursor, entry.meter);
               },
             });
@@ -683,7 +717,7 @@ function installNativeStoragePatches(ctx, env, meter) {
         writable: false,
         value: function meteredExec(query) {
           meter.checkDbSize(sql, query);
-          const rawCursor = _apply(nativeExec, sql, arguments);
+          const rawCursor = _apply(nativeExec, sql, arguments);${readOnlyEnabled ? '\n          readOnlyCursorObserver.capture(rawCursor);' : ''}
           return createMeteredSqlCursor(rawCursor, meter);
         },
       });
@@ -879,7 +913,31 @@ class ChiridionMeteredDurableObject extends DurableObject {
     };
   }
 
-  async __getUserInstance() {
+${readOnlyEnabled ? `  async __chiridionReadOnlySnapshot(capability, maxBytes) {
+    const expected = readOnlySnapshotCapability;
+    if (typeof expected !== "string" || typeof capability !== "string" || expected.length !== capability.length) {
+      throw new SnapshotError("SNAPSHOT_AUTH_REQUIRED");
+    }
+    let different = 0;
+    for (let i = 0; i < expected.length; i += 1) {
+      different |= _apply(snapshotCharCodeAt, expected, [i]) ^ _apply(snapshotCharCodeAt, capability, [i]);
+    }
+    if (different !== 0) throw new SnapshotError("SNAPSHOT_AUTH_REQUIRED");
+    if (_apply(_wmGet, readOnlyEligibleInstances, [this]) !== true) throw new SnapshotError("SNAPSHOT_CONSTRUCTOR_UNTRUSTED");
+    assertReadOnlySnapshotPrimordials();
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024) throw new SnapshotError("SNAPSHOT_BUDGET_INVALID");
+    const sql = _apply(_wmGet, doSqlInstances, [this]);
+    const entry = sql && _apply(_wmGet, meteredSqlInstances, [sql]);
+    if (!entry || typeof entry.nativeExec !== "function") throw new SnapshotError("SNAPSHOT_SQL_UNAVAILABLE");
+    const read = (query) => readOnlyCursorObserver.read(entry.nativeExec, sql, query, maxBytes);
+    const schema = read(SNAPSHOT_SCHEMA_SQL).rows.map((row) => ({ name: row[0], sql: row[1] }));
+    const columns = schema.map((table) => read('SELECT * FROM "' + table.name.replace(/"/g, '""') + '" LIMIT 0').columns);
+    const result = read(readOnlySnapshotQuery(schema, columns));
+    // Every native SQL read finishes synchronously before hashing yields.
+    return finishReadOnlySqlSnapshot(schema, result, maxBytes, assertReadOnlySnapshotPrimordials);
+  }
+
+` : ''}  async __getUserInstance() {
     if (!this.__userInstancePromise) {
       this.__userInstancePromise = getUserModule().then((mod) => {
         const className = this.constructor.__chiridionClassName;
@@ -978,7 +1036,16 @@ class ChiridionMeteredDurableObject extends DurableObject {
   }
 }
 
-${durableObjectExports}
+${readOnlyEnabled ? `const readOnlySnapshotMethod = ChiridionMeteredDurableObject.prototype.__chiridionReadOnlySnapshot;
+_defineProperty(ChiridionMeteredDurableObject.prototype, "__chiridionReadOnlySnapshot", {
+  value: readOnlySnapshotMethod, writable: false, configurable: false,
+});
+
+` : ''}${durableObjectExports}${readOnlyEnabled ? classNames.map((className) => `
+_defineProperty(${className}.prototype, "__chiridionReadOnlySnapshot", {
+  value: readOnlySnapshotMethod, writable: false, configurable: false,
+});
+_apply(_wmSet, readOnlyClassGuards, [${className}, createReadOnlyPrototypeGuard(${className}.prototype)]);`).join('') : ''}
 
 export default {
   async fetch(request, env, ctx) {

@@ -23,6 +23,7 @@ import {
   type EncryptedSecretsEnvelope,
 } from './secret-crypto';
 import { generateDynamicWorkerWrapperSource, wrapperDiagnosticRevision } from './wrapper-generator';
+import { isReadOnlyVerificationApp } from './read-only-verification-auth';
 
 export interface DynamicRuntimeExports {
   AIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
@@ -685,6 +686,8 @@ interface DynamicWorkerOptions {
   dailyQuotaDay?: number;
   preferBroker?: boolean;
   enableLogsTail?: boolean;
+  /** Internal operator capability; omitted from tenant env and cache identities. */
+  verificationSecret?: string;
 }
 
 export type LoadDynamicWorkerOptions = DynamicWorkerOptions & (
@@ -712,6 +715,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     dailyQuotaDay,
     preferBroker = false,
     enableLogsTail = false,
+    verificationSecret,
   } = opts;
 
   const { bundleSha, dispatchScriptName } = 'record' in opts ? opts.record : opts.bundleIdentity;
@@ -729,8 +733,10 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + cpuSuffix + wrapperDiagnosticRevision(dispatchScriptName);
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
+    const verificationEnabled = Boolean(supervisorKey && verificationSecret && isReadOnlyVerificationApp(record.dispatchScriptName));
     const modules: Record<string, WorkerLoaderModule | string> = {
-      '__chiridion_wrapper.js': generateDynamicWorkerWrapperSource(record),
+      '__chiridion_wrapper.js': generateDynamicWorkerWrapperSource(record, verificationEnabled
+        ? { readOnlyCapability: verificationSecret } : undefined),
     };
     for (const [moduleName, module] of Object.entries(record.modules)) {
       const normalized = normalizeModuleName(moduleName);

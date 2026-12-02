@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "env": "prod",
+  "script": "accounts-by-state--gmie6a",
+  "instances": [
+    {
+      "className": "AccountsCache",
+      "namespaceId": "9b2d8ef2d4ab425ca288609d39b49a27",
+      "sourceHexId": "bdb5e4b4391a950c6175c5c5dee99e3f16a641887a3c081b3e1735cef1c7968d",
+      "objectId": "name:global"
+    }
+  ]
+}

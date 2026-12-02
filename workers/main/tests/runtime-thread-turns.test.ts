@@ -292,6 +292,8 @@ describe("startRuntimeTurn", () => {
     };
     const agentPath = `/v2/agents/chiridion-thread-${thread.id}`;
     const calls = fakeRuntime({
+      // A row from before rows recorded the agent's key: camelRun says it.
+      "GET /v2/agents/agt_1": () => Response.json({ id: "agt_1", key: `chiridion-thread-${thread.id}` }),
       [`PUT ${agentPath}`]: () => Response.json({ id: "agt_1" }),
       "POST /v2/agents/agt_1/runs": () => Response.json({ id: "run_1", status: "queued" }),
     }, "https://run.camelai.com");
@@ -300,10 +302,14 @@ describe("startRuntimeTurn", () => {
       context: { ...context, threadId: thread.id }, row, sender, text: "hello", clientMessageId: "cm_1", waitUntil: () => {},
     });
     expect(result).toMatchObject({ status: "accepted", agentId: "agt_1" });
-    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([`PUT ${agentPath}`, "POST /v2/agents/agt_1/runs"]);
-    expect(calls[0].body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      ...(configured ? ["GET /v2/agents/agt_1"] : []),
+      `PUT ${agentPath}`,
+      "POST /v2/agents/agt_1/runs",
+    ]);
+    expect(calls.find((call) => call.method === "PUT")!.body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL });
     expect(await orgStub.getThreadRuntime(thread.id)).toMatchObject({
-      agentId: "agt_1", model: CAMEL_CODE_RUNTIME_MODEL,
+      agentId: "agt_1", model: CAMEL_CODE_RUNTIME_MODEL, configured: { agentKey: `chiridion-thread-${thread.id}` },
     });
   });
 

@@ -42,7 +42,7 @@ import {
 } from "./run-gates";
 import { recordRuntimeAgentPrewarm, recordRuntimeSendTiming } from "./runtime-thread-telemetry";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
-import { v2ThreadAgentKey, type DoHistorySeedResult, type HistorySeedRecord } from "./v2-history";
+import { pinnedV2AgentKey, v2ThreadAgentKey, type DoHistorySeedResult, type HistorySeedRecord } from "./v2-history";
 import { recordWorkspaceThreadStreaming } from "../thread-status";
 import { reserveCamelCodeRuntimeTurn, settleCamelCodeRuntimeTurn } from "./camel-code-allowance";
 import { CamelCodeDailyLimitError } from "../user-llm-usage-policy";
@@ -489,21 +489,38 @@ async function ensureConfiguredAgent(
   if (row.runtimeVersion === "v2") {
     if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION) {
       const clearScope = Boolean(v2WireKeyScope(row.keyScope)) && !v2WireKeyScope(run.keyScope);
-      // PUT under the key the agent was made with (a promoted agent's is not the thread's default).
+      // PUT under the key the agent was made with: the row's, or (a row from
+      // before rows recorded it, such as a recovered thread's `-v1rec-<ms>`)
+      // the one camelRun reports for the pinned agent. The row then records it.
+      const { key, source } = await pinnedV2AgentKey(env, row);
+      if (source === "runtime") {
+        recordObservabilityEvent(env, {
+          event: "runtime_v2_agent_key_resolved",
+          component: "runtime_thread",
+          operation: "send",
+          status: key === v2ThreadAgentKey(context.threadId) ? "default" : "other",
+          orgId: context.orgId,
+          workspaceId: context.workspaceId,
+          threadId: context.threadId,
+        });
+      }
       const updated = await createV2ThreadAgent(
         env,
         context,
         context.userId ?? context.orgId,
         run.model,
-        v2ThreadAgentKey(context.threadId, row),
+        key,
         clearScope ? null : (v2WireKeyScope(run.keyScope) ?? undefined),
       );
-      if (updated !== id) throw new RuntimeApiError("Chiridion's pinned v2 agent changed", 409, "v2_agent_mismatch");
+      if (updated !== id) {
+        console.error("[runtime-thread] the v2 key of the thread's agent names another agent", { threadId: context.threadId, key, pinned: id, returned: updated });
+        throw new RuntimeApiError("Chiridion's pinned v2 agent changed", 409, "v2_agent_mismatch");
+      }
       const made = madeConfiguration(run);
       await org.setThreadRuntimeAgent(context.threadId, {
         agentId: id,
         ...made,
-        configured: { ...carriedConfiguration(row), ...made.configured },
+        configured: { ...carriedConfiguration(row), ...made.configured, agentKey: key },
         runtimeVersion: "v2",
       });
     }

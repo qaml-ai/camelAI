@@ -24,7 +24,7 @@
  */
 
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-import { READ_ONLY_VERIFICATION_PATH } from './dynamic/read-only-verification-auth';
+import { isReadOnlyVerificationApp, READ_ONLY_VERIFICATION_PATH } from './dynamic/read-only-verification-auth';
 import { handleReadOnlyVerification } from './dynamic/read-only-verification-endpoint';
 import type { UserAppCostControlsEnv } from '../../main/src/user-app-cost-controls-policy';
 
@@ -1769,12 +1769,18 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
       (url.pathname === '/__chiridion_migrate/shim-read' || url.pathname === '/__chiridion_migrate/status') &&
       request.method === 'GET'
     ) {
-      const secret = env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
       const dispatchScriptName = url.searchParams.get('dispatchScriptName')?.trim() || '';
       const className = url.searchParams.get('className')?.trim() || '';
       const objectId = url.searchParams.get('objectId')?.trim() || '';
       const isShimRead = url.pathname === '/__chiridion_migrate/shim-read';
-      const op = isShimRead ? url.searchParams.get('op')?.trim() || '' : 'status';
+      const acceptDestination = !isShimRead && url.searchParams.get('view') === 'accept-destination';
+      const secret = acceptDestination && env.READ_ONLY_VERIFICATION_STAGING === true
+        ? env.STAGING_READ_ONLY_VERIFICATION_HMAC_SECRET?.trim()
+        : env.MIGRATION_HMAC_SECRET?.trim() || env.TOKEN_SIGNING_SECRET?.trim();
+      if (acceptDestination && !isReadOnlyVerificationApp(dispatchScriptName, env.READ_ONLY_VERIFICATION_STAGING)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const op = isShimRead ? url.searchParams.get('op')?.trim() || '' : acceptDestination ? 'accept-destination-status' : 'status';
       const target = `${op}:${dispatchScriptName}:${className}:${objectId}`;
       const valid = secret && dispatchScriptName && className && objectId
         ? await verifyMigrationSignature(
@@ -1792,6 +1798,12 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
         }
         const supervisorKey = `${dispatchScriptName}:${className}:${objectId}`;
         const stub = env.TENANT_DO_SUPERVISOR.get(env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey));
+        if (acceptDestination) {
+          try {
+            const status = await forwardRpcResult(ctx, stub.getAcceptDestinationStatus());
+            return Response.json({ ok: true, supervisorKey, ...status }, { headers: { 'Cache-Control': 'no-store' } });
+          } finally { disposeRpcResource(stub); }
+        }
         return Response.json({ ok: true, supervisorKey, ...(await stub.getMigrationStatus()) });
       }
 

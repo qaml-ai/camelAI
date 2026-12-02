@@ -8,6 +8,10 @@ export interface ReadOnlyVerificationIdentity {
 }
 
 export const READ_ONLY_VERIFICATION_PATH = '/__chiridion_migrate/verify-read';
+export const READ_ONLY_MIGRATION_DISPATCHER_ORIGINS = {
+  prod: 'https://custom-domains.camelai.app',
+  staging: 'https://custom-domains.staging.camelai.app',
+} as const;
 /** The staging fixture is separate from the two production opt-ins. */
 export function isReadOnlyVerificationApp(app: string, staging?: boolean): boolean {
   if (staging === true) return app === 'dyn-verifier-fixture--verifyv2';

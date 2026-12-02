@@ -1790,6 +1790,23 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     return (await this.ctx.storage.get<SupervisorMigrationState>(META_MIGRATION_KEY)) ?? null;
   }
 
+  /** Inspect this physical supervisor, without forwarding or opening its facet. */
+  getAcceptDestinationStatus() {
+    const storage = this.ctx.storage.kv;
+    return {
+      acceptDestinationVersion: 1,
+      state: storage.get<SupervisorMigrationState>(META_MIGRATION_KEY) ?? null,
+      tenantServed: storage.get(META_TENANT_SERVED_KEY) === true,
+      hasCheckpoint: storage.get(MIGRATION_CHECKPOINT_KEY) !== undefined,
+      importInProgress: this.migrationInFlight !== null || this.migrationNeedsResume === true,
+      conflictHold: storage.get(META_CONFLICT_HOLD_KEY) !== undefined || this.conflictResolving,
+      routeInProgress: this.routeInFlight !== undefined,
+      alarmHeld: storage.get(MIGRATION_ALARM_HOLD_KEY) !== undefined,
+      legacyRoute: storage.get<LegacyRoute>(META_LEGACY_ROUTE_KEY) ?? null,
+      hexRoute: getHexRoute(storage) ?? null,
+    };
+  }
+
   /**
    * Read-only operator view of a lazy import: the terminal/in-progress marker plus the checkpoint's
    * position and counts. Never runs the migration gate, never writes, never touches the facet.

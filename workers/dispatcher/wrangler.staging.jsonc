@@ -15,6 +15,7 @@
 		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://staging.camelai.dev",
+		"READ_ONLY_VERIFICATION_STAGING": true,
 		"CF_GATEWAY_NAME": "chiridion"
 	},
 	"worker_loaders": [

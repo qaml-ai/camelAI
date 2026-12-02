@@ -24,6 +24,8 @@
  */
 
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
+import { READ_ONLY_VERIFICATION_PATH } from './dynamic/read-only-verification-auth';
+import { handleReadOnlyVerification } from './dynamic/read-only-verification-endpoint';
 import type { UserAppCostControlsEnv } from '../../main/src/user-app-cost-controls-policy';
 
 import {
@@ -147,6 +149,8 @@ interface Env extends UserAppCostControlsEnv {
   AI?: Ai;
   INTEGRATION_SECRET_KEY?: string;
   MIGRATION_HMAC_SECRET?: string;
+  READ_ONLY_VERIFICATION_STAGING?: boolean;
+  STAGING_READ_ONLY_VERIFICATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;
   // Set to "true" to skip all auth checks (local development only)
   SKIP_AUTH?: string;
@@ -1278,6 +1282,9 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
     const env = this.env;
     const ctx = this.ctx;
     const url = new URL(request.url);
+    if (url.pathname === READ_ONLY_VERIFICATION_PATH) {
+      return handleReadOnlyVerification(request, env, ctx);
+    }
     const hostname = getRequestHostname(request, url);
 
     if (url.pathname === LEGACY_CONFLICT_PATH && request.method === 'POST') {

@@ -730,6 +730,24 @@ describe('TenantObjectSupervisorDO warm facets', () => {
   });
 });
 
+describe('read-only verification rollout isolation', () => {
+  beforeEach(clearBundleStoreCachesForTest);
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps an unrelated app on the original facet key without replacing its warm facet', async () => {
+    const { edgeFetch, supervisor, startFacet, abortFacet, workerCodes } = setup('dynamic');
+    const originalKey = `${bundleR2Key}:${bundleSha}:0:unlimited:dynamic:0`;
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(Reflect.get(supervisor, 'activeFacetConfig')).toEqual({ key: originalKey });
+    const originalWorkerIds = [...workerCodes.keys()];
+    expect((await edgeFetch('/fetch', 'dynamic')).status).toBe(200);
+    expect(Reflect.get(supervisor, 'activeFacetConfig')).toEqual({ key: originalKey });
+    expect([...workerCodes.keys()]).toEqual(originalWorkerIds);
+    expect(startFacet).toHaveBeenCalledTimes(1);
+    expect(abortFacet).not.toHaveBeenCalled();
+  });
+});
+
 describe('Dynamic Workers per-app CPU policy', () => {
   beforeEach(clearBundleStoreCachesForTest);
   afterEach(() => vi.restoreAllMocks());

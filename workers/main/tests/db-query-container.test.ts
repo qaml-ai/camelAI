@@ -311,6 +311,37 @@ describe("DbQueryContainer lifecycle", () => {
     await instance.start();
     expect(container.start).toHaveBeenCalledTimes(2);
   });
+
+  it("replaces a container after 3 relay transport failures within 5 minutes", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 3, 20, 15) });
+    const { container } = fakeContainer();
+    const { instance } = createContainer({ container });
+    await instance.start();
+    const failure = { operation: "db_query", error: "Proxy connection timed out" };
+    await expect(instance.recordRelayTransportFailure(failure)).resolves.toEqual({ destroyed: false, failures: 1 });
+    vi.advanceTimersByTime(60_000);
+    await expect(instance.recordRelayTransportFailure(failure)).resolves.toEqual({ destroyed: false, failures: 2 });
+    expect(container.destroy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    await expect(instance.recordRelayTransportFailure(failure)).resolves.toEqual({ destroyed: true, failures: 3 });
+    expect(container.destroy).toHaveBeenCalledTimes(1);
+    // The fresh container starts with a clean count.
+    await instance.start();
+    await expect(instance.recordRelayTransportFailure(failure)).resolves.toEqual({ destroyed: false, failures: 1 });
+  });
+
+  it("does not count relay transport failures older than the 5-minute window", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 3, 20, 15) });
+    const { container } = fakeContainer();
+    const { instance } = createContainer({ container });
+    await instance.start();
+    const failure = { operation: "db_query", error: "read ECONNRESET" };
+    await instance.recordRelayTransportFailure(failure);
+    await instance.recordRelayTransportFailure(failure);
+    vi.advanceTimersByTime(5 * 60_000);
+    await expect(instance.recordRelayTransportFailure(failure)).resolves.toEqual({ destroyed: false, failures: 1 });
+    expect(container.destroy).not.toHaveBeenCalled();
+  });
 });
 
 describe("DbQueryContainer runner and relay forwarder", () => {

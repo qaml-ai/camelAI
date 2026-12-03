@@ -432,6 +432,7 @@ function dbContainer(overrides: Record<string, unknown> = {}) {
     prepareWarehouseExport: vi.fn(async () => {}),
     publishWarehouseExport: vi.fn(async () => {}),
     destroy: vi.fn(async () => ({ destroyed: true })),
+    recordRelayTransportFailure: vi.fn(async () => ({ destroyed: false, failures: 1 })),
     ...overrides,
   };
 }

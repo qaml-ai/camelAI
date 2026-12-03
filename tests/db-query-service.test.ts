@@ -70,6 +70,7 @@ function fakeContainer(options: FakeOptions) {
     prepareWarehouseExport: vi.fn(async () => {}),
     publishWarehouseExport: vi.fn(async () => {}),
     destroy: vi.fn(async () => ({ destroyed: true })),
+    recordRelayTransportFailure: vi.fn(async () => ({ destroyed: false, failures: 1 })),
   } satisfies DbQueryContainerStub;
   return { container, runnerEnvs, runnerTimeouts };
 }
@@ -267,6 +268,49 @@ describe('runDbQuery — ship + run', () => {
     expect(result).toMatchObject({
       ok: false,
       error: { message: expect.stringContaining('blocked IPv4 range'), status: 400 },
+    });
+  });
+
+  it('reports relay transport failures to the container, and nothing else', async () => {
+    const proxy = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: 'Proxy connection timed out', status: 502 } }),
+    });
+    await expect(runDbQuery(deps(proxy.container), REQUEST)).resolves.toMatchObject({ ok: false });
+    expect(proxy.container.recordRelayTransportFailure).toHaveBeenCalledWith({
+      operation: 'db_query',
+      error: 'Proxy connection timed out',
+    });
+
+    const sqlError = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: "Table 'x' doesn't exist", status: 400 } }),
+    });
+    await runDbQuery(deps(sqlError.container), REQUEST);
+    expect(sqlError.container.recordRelayTransportFailure).not.toHaveBeenCalled();
+
+    const ok = fakeContainer({ ready: [true] });
+    await runDbQuery(deps(ok.container), REQUEST);
+    expect(ok.container.recordRelayTransportFailure).not.toHaveBeenCalled();
+
+    // Direct mode never went through the relay.
+    const direct = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: 'read ECONNRESET', status: 502 } }),
+    });
+    await runDbQuery(deps(direct.container, { relay: null }), REQUEST);
+    expect(direct.container.recordRelayTransportFailure).not.toHaveBeenCalled();
+  });
+
+  it('returns the query result even when the failure report itself fails', async () => {
+    const fake = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: 'read ECONNRESET', status: 502 } }),
+    });
+    fake.container.recordRelayTransportFailure.mockRejectedValueOnce(new Error('DO unavailable'));
+    await expect(runDbQuery(deps(fake.container), REQUEST)).resolves.toMatchObject({
+      ok: false,
+      error: { message: 'read ECONNRESET' },
     });
   });
 

@@ -39,6 +39,7 @@ export function fakeDbQueryContainerNamespace(respond: (request: DbQueryRequest)
     }),
     publishWarehouseExport: vi.fn(async () => {}),
     destroy: vi.fn(async () => ({ destroyed: true })),
+    recordRelayTransportFailure: vi.fn(async () => ({ destroyed: false, failures: 1 })),
   } satisfies DbQueryContainerStub;
   const namespace = {
     getByName: (name: string) => {

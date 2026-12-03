@@ -32,6 +32,7 @@ import {
 import {
   DB_RELAY_LOCAL_PORT,
   DbQueryContainerUnavailableError,
+  isRelayTransportFailure,
   type DbQueryContainerStub,
   type DbRunnerOutput,
 } from "./db-query-contracts.js";
@@ -448,6 +449,31 @@ async function requestWedgedContainerRestart(
   }
 }
 
+/**
+ * Report a relay-mode runner failure that looks like the container's path to
+ * the relay broke, so the DO can replace a container that keeps failing that
+ * way (see DB_QUERY_RELAY_FAILURE_THRESHOLD). Best-effort: the call's own
+ * result is returned unchanged either way.
+ */
+async function noteRelayTransportFailure(
+  deps: DbQueryDeps,
+  operation: "db_query" | "db_export",
+  result: { ok: boolean; error?: { message?: string } },
+): Promise<void> {
+  if (!deps.relay || result.ok || !isRelayTransportFailure(result.error?.message)) return;
+  try {
+    await deps.container.recordRelayTransportFailure({
+      operation,
+      error: (result.error?.message ?? "").slice(0, 300),
+    });
+  } catch (reportError) {
+    console.warn("[db-query] relay transport failure report failed", {
+      operation,
+      error: reportError instanceof Error ? reportError.message : String(reportError),
+    });
+  }
+}
+
 /** Relay forwarder readiness, deadline-bounded after the container start. */
 async function ensureRelayPrelude(deps: DbQueryDeps, setup: SandboxExecDeadline): Promise<void> {
   const relay = deps.relay;
@@ -515,7 +541,9 @@ export async function runDbQuery(deps: DbQueryDeps, request: DbQueryRequest): Pr
     markDispatched();
     const exec = await dbQueryDeadline(deps, "db_query", containerTimeoutMs).run(() =>
       deps.container.runRunner(runnerEnv(deps, request), containerTimeoutMs));
-    return parseRunnerOutput(exec, containerTimeoutMs);
+    const result = parseRunnerOutput(exec, containerTimeoutMs);
+    await noteRelayTransportFailure(deps, "db_query", result);
+    return result;
   });
 }
 
@@ -585,6 +613,7 @@ export async function runDbExport(
   });
   const exportTimeoutMs = (request.timeoutMs ?? DEFAULT_EXPORT_TIMEOUT_MS) + EXPORT_EXEC_OVERHEAD_MS;
   const parsed = parseRunnerOutput(exec, exportTimeoutMs) as unknown as DbExportResult;
+  await noteRelayTransportFailure(deps, "db_export", parsed);
   if (parsed.ok && (typeof parsed.rowCount !== "number" || typeof parsed.bytes !== "number")) {
     return { ok: false, error: { message: "export runner returned a malformed result", status: 502 } };
   }

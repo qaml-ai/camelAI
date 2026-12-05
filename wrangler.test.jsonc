@@ -34,7 +34,10 @@
 		"CF_WORKER_NAME": "chiridion-app-staging",
 		"WORKER_BASE_URL": "https://evals.camelai.dev",
 		"LOCAL_APP_VANITY_DOMAIN": "evals.camelai.app",
-		"LOCAL_APP_IFRAME_DOMAIN": "apps.evals.camelai.dev"
+		"LOCAL_APP_IFRAME_DOMAIN": "apps.evals.camelai.dev",
+		// Eval apps reach camelRun through the staging worker's broker, so the agent is
+		// told it can build app agents even though eval threads run on a local runtime.
+		"APP_AGENTS_AVAILABLE": "1"
 	},
 	"kv_namespaces": [
 		{

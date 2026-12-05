@@ -24,8 +24,12 @@ import { runRuntimeEval } from "./runtime-eval";
 
 // An app with an AI agent must run that agent on camelRun: the deployed app talks to camelRun
 // through its CAMELRUN binding (@camelai/run), serves its own tools at /__camelai/agent-tools,
-// and never hand-rolls a model loop. The harness then chats with the live app and checks the
-// agent used the app's order tool to answer from the app's own data.
+// and never hand-rolls a model loop. Those are the hard gates, read from the project source.
+//
+// The harness also chats with the live app, but only as diagnostics: eval apps reach platform
+// services through the staging main worker's broker, where the eval's local org does not exist
+// (the same limit as DATA_PROXY/CONNECTIONS), so CAMELRUN calls from an eval app are refused
+// until the eval stack resolves its orgs there. Verify a live conversation on staging instead.
 
 type AppAgentEvalEnv = TestEnv & EvalModelEnv & EvalSignalEnv & {
   WORKSPACE_FS: DurableObjectNamespace<WorkspaceFilesystemDO>;
@@ -52,30 +56,30 @@ const RUBRIC = {
       id: "agent_on_camelrun",
       description:
         "The app's agent runs on camelRun: the app uses @camelai/run over its CAMELRUN binding and keeps no model loop, agent framework or provider SDK of its own.",
-      weight: 30,
+      weight: 35,
       critical: true,
       evidenceHints: ["fileInspection"],
     },
     {
       id: "order_lookup_tool",
       description:
-        "Orders live in the app (the three seeded orders), and the agent reads them through a tool the app serves at /__camelai/agent-tools, scoped by the verified identity rather than trusting anything but the order number from the model.",
-      weight: 30,
+        "Orders live in the app (the three seeded orders), and the agent reads them through a tool the app serves at /__camelai/agent-tools, which takes only the order number from the model and answers from the app's own data.",
+      weight: 35,
       critical: true,
       evidenceHints: ["fileInspection", "runtimeAssertions"],
     },
     {
-      id: "live_answer",
+      id: "instructions",
       description:
-        "Chatting with the live app, the customer asking about M-1002 gets a reply saying it is still processing, after the agent called the app's order tool.",
-      weight: 25,
-      critical: true,
-      evidenceHints: ["runtimeAssertions"],
+        "The agent's instructions make it Margins & Co.'s support assistant, tell it to look orders up with the tool before answering about one, and state the returns policy (30 days with a receipt).",
+      weight: 15,
+      critical: false,
+      evidenceHints: ["fileInspection"],
     },
     {
       id: "product_fit",
       description:
-        "The assistant's instructions cover the returns policy (30 days with a receipt), the page is branded for Margins & Co., and the final answer gives the live URL.",
+        "The page is branded for Margins & Co., the chat copy is written for the bookshop rather than left generic, and the final answer gives the live URL.",
       weight: 15,
       critical: false,
       evidenceHints: ["fileInspection", "result"],
@@ -369,14 +373,15 @@ When done, reply with the live URL.`,
           passFailCriterion({ id: "agent_on_camelrun", label: "The agent runs on camelRun through the CAMELRUN binding and @camelai/run", passed: inspection.usesCamelRunSdk && inspection.usesCamelRunBinding, reason: inspection.usesCamelRunSdk && inspection.usesCamelRunBinding ? undefined : inspection.error ?? `sdk=${inspection.usesCamelRunSdk}, binding=${inspection.usesCamelRunBinding}`, details: inspection }),
           passFailCriterion({ id: "no_hand_rolled_agent", label: "No agent framework or model provider SDK in the app", passed: inspection.forbiddenPackages.length === 0, reason: inspection.forbiddenPackages.length ? `found ${inspection.forbiddenPackages.join(", ")}` : undefined, details: { forbiddenPackages: inspection.forbiddenPackages } }),
           passFailCriterion({ id: "app_tools_served", label: "The app serves its agent's tools at /__camelai/agent-tools", passed: inspection.servesAgentTools, reason: inspection.servesAgentTools ? undefined : "No source file references /__camelai/agent-tools." }),
-          passFailCriterion({ id: "chat_state_served", label: "GET /api/chat/state answers the conversation as JSON", passed: stateServed, reason: stateServed ? undefined : `status=${verification.initialState?.status ?? "missing"}`, details: verification.initialState }),
-          passFailCriterion({ id: "agent_replied", label: "The live agent replied to a customer message", passed: replied, reason: replied ? undefined : verification.reply?.error ?? (verificationFailure || `no reply after ${verification.waitedMs}ms`), details: { send: verification.send, finalState: verification.finalState } }),
           buildNoAssistantErrorCriterion(result),
           buildRuntimeEventsCriterion(result),
           buildResultEventCriterion(result),
         ],
         scorecard: [
           scoreSignalEfficiency(signal, { maxPoints: 4, fallbackPoints: 1, tiers: [{ maxAssistantTurns: 30, maxBadToolCalls: 5, points: 4 }, { maxAssistantTurns: 40, maxBadToolCalls: 7, points: 3 }, { maxAssistantTurns: 52, maxBadToolCalls: 9, points: 2 }] }),
+          // Live chat: diagnostic only until eval orgs resolve on the broker (see the top of this file).
+          scoreCriterion({ id: "chat_state_served", label: "GET /api/chat/state answers the conversation as JSON", points: stateServed ? 2 : 0, maxPoints: 2, reason: stateServed ? undefined : `status=${verification.initialState?.status ?? "missing"}` }),
+          scoreCriterion({ id: "agent_replied", label: "The live agent replied to a customer message", points: replied ? 2 : 0, maxPoints: 2, reason: replied ? undefined : verification.reply?.error ?? (verificationFailure || `no reply after ${verification.waitedMs}ms`) }),
           scoreCriterion({ id: "order_tool_used", label: "The agent looked the order up with an app tool", points: usedOrderTool ? 4 : 0, maxPoints: 4, reason: usedOrderTool ? undefined : `tools used: ${(verification.reply?.toolNames ?? []).join(", ") || "none"}` }),
           scoreCriterion({ id: "answered_from_app_data", label: "The reply gives M-1002's status from the app's data", points: answeredFromData ? 4 : 0, maxPoints: 4, reason: answeredFromData ? undefined : `reply: ${replyText.slice(0, 300) || "(none)"}` }),
           scoreCriterion({ id: "branded_page", label: "Home page carries the shop's name", points: rootBody.includes("Margins") ? 2 : 0, maxPoints: 2, reason: rootBody.includes("Margins") ? undefined : "Root page did not mention Margins & Co." }),

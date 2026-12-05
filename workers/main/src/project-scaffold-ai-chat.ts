@@ -436,7 +436,13 @@ export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false
       reply = await handle({ env: context.cloudflare.env, request, id, params });
     } catch (error) {
       if (!(error instanceof CamelRunError)) throw error;
-      reply = Response.json({ error: error.message }, { status: error.status ?? 502 });
+      if (error.status === 402) {
+        // Out of credits: tell the visitor without showing the workspace's balance. The app's logs keep the detail.
+        console.error("camelRun refused for funding:", error.code, error.message);
+        reply = Response.json({ error: "The assistant is unavailable right now. Please try again later." }, { status: 402 });
+      } else {
+        reply = Response.json({ error: error.message }, { status: error.status ?? 502 });
+      }
     }
     for (const [name, value] of headers) if (!reply.headers.has(name)) reply.headers.set(name, value);
     return reply;

@@ -164,7 +164,8 @@ test("the built resource routes use one visitor agent, restore history, forward 
   for (const [path, body] of [["messages", { text: "Hi", clientMessageId: "again" }], ["state"], ["events?after=4"]]) {
     const failed = await route(path, body);
     assert.equal(failed.status, 402);
-    assert.deepEqual(await failed.json(), { error: "No credits left" });
+    // A funding refusal never shows the workspace's balance to the visitor.
+    assert.deepEqual(await failed.json(), { error: "The assistant is unavailable right now. Please try again later." });
   }
   respond = () => Response.json({ error: { code: "tenant_not_found", message: "Unknown tenant" } }, { status: 404 });
   const missingTenant = await route("state");

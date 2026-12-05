@@ -122,7 +122,16 @@ async function pendingInputs(env: ChatEnv, agentId: string, viewer: string, sign
 }
 
 type BrowserFrame = Record<string, unknown>;
+/** Where the watcher must ask: it reads the agent's state (and history) to learn whether a turn runs. */
 const snapshot = { type: "snapshot" };
+/**
+ * A run's own event (it started, resumed, or began or finished a tool call): the run is running, and history has
+ * what it finished so far. The watcher takes a snapshot's `turn` as running from the moment the frame arrives;
+ * a bare snapshot instead marks it not running until its state read answers, so every tool call showed the run
+ * as ended for as long as that read took (runtime_view_missed_reply, reason run_ended). `start: null` leaves the
+ * messages to the history read.
+ */
+const runningSnapshot = { type: "snapshot", turn: { start: null, messages: [], partial: null } };
 const eventFrame = (event: BrowserFrame) => ({ type: "event", event });
 
 function translateEvents(env: ChatEnv, agentId: string, viewer: string, signal: AbortSignal) {
@@ -141,7 +150,7 @@ function translateEvents(env: ChatEnv, agentId: string, viewer: string, signal: 
     partialStep = null;
     if (type === "tool_call_start" || type === "tool_call_end" || type === "run_started" || type === "run_resumed") {
       // v2 persists assistant and tool messages before publishing these events.
-      return [snapshot];
+      return [runningSnapshot];
     }
     if (type === "input_resolved") {
       const resolvedId = data.id ?? data.inputId;
@@ -328,5 +337,8 @@ export async function readV2Thread(env: ChatEnv, agentId: string, userId: string
   }
   if (read === "inputs") return Response.json(await pendingInputs(env, agentId, userId, request.signal));
   const state = await v2Json<V2Agent>(env, v2AgentPath(agentId), { signal: request.signal });
-  return Response.json({ requests: state.activeRunId ? [{ method: "prompt", state: "running", began: true }] : [] });
+  // `activeRunId` is the agent object's in-memory note, empty for a while after the object restarts mid-run; the
+  // latest run's stored status is not.
+  const running = Boolean(state.activeRunId) || state.lastRun?.status === "running";
+  return Response.json({ requests: running ? [{ method: "prompt", state: "running", began: true }] : [] });
 }

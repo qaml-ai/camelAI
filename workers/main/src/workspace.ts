@@ -240,6 +240,11 @@ export interface WorkspaceEnv {
 export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   private sql: SqlStorage;
   private lastThreadStatusBroadcasts = new Map<string, string>();
+  /**
+   * The completion time each thread's running row was last cleared through (in
+   * memory: the race it guards spans seconds). See WorkspaceThreadStreamingOptions.eventAt.
+   */
+  private runningClearedThrough = new Map<string, number>();
   private statusStreams = new Set<WorkspaceStatusStream>();
   private statusHeartbeat: ReturnType<typeof setInterval> | null = null;
 
@@ -530,6 +535,28 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
           return;
         }
       } else {
+        const eventAt = options?.eventAt;
+        const clearedThrough = this.runningClearedThrough.get(normalizedThreadId);
+        if (typeof eventAt === 'number' && clearedThrough !== undefined && eventAt <= clearedThrough) {
+          // An event of a turn that already ended (its completion cleared the
+          // row first): renew a row a newer turn holds, never create one.
+          const renewed = this.sql.exec(
+            'UPDATE thread_streaming_status SET updated_at = ? WHERE thread_id = ?',
+            now,
+            normalizedThreadId,
+          ).rowsWritten;
+          if (renewed === 0) {
+            recordObservabilityEvent(this.env, {
+              event: 'thread_running_late_event_ignored',
+              severity: 'info',
+              component: 'workspace_do',
+              operation: 'lease_create',
+              status: options?.source ?? 'unspecified',
+              threadId: normalizedThreadId,
+            });
+          }
+          return;
+        }
         this.sql.exec(
           `INSERT INTO thread_streaming_status (
              thread_id,
@@ -589,6 +616,15 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         normalizedThreadId,
       );
       this.lastThreadStatusBroadcasts.delete(normalizedThreadId);
+      if (completedAt !== null) {
+        const through = this.runningClearedThrough.get(normalizedThreadId);
+        if (through === undefined || completedAt > through) this.runningClearedThrough.set(normalizedThreadId, completedAt);
+        // Bounded: only the recent race matters.
+        if (this.runningClearedThrough.size > 1000) {
+          const oldest = this.runningClearedThrough.keys().next().value;
+          if (oldest !== undefined) this.runningClearedThrough.delete(oldest);
+        }
+      }
     }
     const runningActivity = isStreaming
       ? this.sql

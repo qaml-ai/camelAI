@@ -33,6 +33,8 @@ type WorkspaceStatusStub = DurableObjectStub<{
       clearRunningStartedAtOrBefore?: number | null;
       clearRunningStartedAt?: number;
       startedAt?: number;
+      eventAt?: number;
+      source?: string;
     },
   ): Promise<void>;
   listStreamingThreadIds(): Promise<string[]>;
@@ -243,6 +245,21 @@ describe("WorkspaceDO thread status", () => {
     });
 
     await expect(workspaceStub.listStreamingThreadStatuses()).resolves.toEqual([]);
+  });
+
+  it("does not let a finished run's late usage event recreate the row its completion cleared (lease expiry)", async () => {
+    const workspaceStub = await createWorkspaceStatusStub();
+    const threadId = crypto.randomUUID();
+    await workspaceStub.recordThreadStreaming(threadId, true);
+    const [runningStatus] = await workspaceStub.listStreamingThreadStatuses();
+    const completedAt = runningStatus.startedAt + 60_000;
+    // The run's completion clears the thread first; its last response's usage, delivered alongside, lands after.
+    await workspaceStub.recordThreadStreaming(threadId, false, { completedAt, summaryStatus: "pending" });
+    await workspaceStub.recordThreadStreaming(threadId, true, { eventAt: completedAt - 500, source: "runtime_usage" });
+    await expect(workspaceStub.listStreamingThreadStatuses()).resolves.toEqual([]);
+    // A later run's usage still marks the thread running.
+    await workspaceStub.recordThreadStreaming(threadId, true, { eventAt: completedAt + 5_000, source: "runtime_usage" });
+    await expect(workspaceStub.listStreamingThreadIds()).resolves.toEqual([threadId]);
   });
 
   it("makes a guarded terminal pre-clear a no-op when no running row exists", async () => {

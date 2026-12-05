@@ -22,15 +22,17 @@ chat with one example tool. Reshape it; do not rebuild it.
 | File | What it holds |
 | --- | --- |
 | `app/lib/agent.server.ts` | The agent: `AGENT` (instructions, built-ins), the conversation cookie, `ensureAgent`. Edit this first. |
-| `app/lib/agent-tools.server.ts` | The app's tools: description, JSON Schema input, `run`. |
+| `app/lib/agent-tools.server.ts` | The app's tools (description, JSON Schema input, `run`) and their MCP endpoint. |
 | `app/lib/agent-tool-labels.ts` | What the chat shows while a tool runs ("Looking up the order"). |
 | `app/lib/camelrun.server.ts` | `camelRun(env)`: the camelRun client over the binding. |
-| `app/routes/api.chat.*.ts` | Server routes: state, send, stream, stop, answer a question, new conversation. |
-| `app/lib/use-agent-chat.ts` | The client hook: messages, streaming text, tool activity, questions, errors. |
+| `app/lib/chat-api.server.ts` | The chat API behind `app/routes/api.chat.*.ts`: state, send, stream, stop, answer, new conversation. |
+| `app/lib/use-agent-chat.ts`, `app/lib/chat-state.ts` | The client hook and its event reducer: messages, streaming text, tool activity, questions, errors. |
 | `app/components/chat/agent-chat.tsx` | The chat UI. `CHAT_COPY` holds its words: rewrite them for the product. |
+| `app/routes/home.tsx` | The page around the chat: header, name, layout. |
 
 Typical changes: write the agent's instructions for the product, replace the example tool with real ones backed by the
-app's data, set the labels and suggestions, and restyle the page around the chat.
+app's data, set the labels, rewrite `CHAT_COPY` (title, suggestions, placeholder), and restyle the page around the chat.
+The chat API answers only on a camelAI deploy (it needs `CAMELRUN`), so test the agent on the deployed app.
 
 To add an agent to another kind of app (a `crud` app with a support assistant, say), add `@camelai/run` with
 `add_dependency` and follow the same pieces below; the `ai-chat` template is the reference implementation.
@@ -76,7 +78,8 @@ const run = await agent.submit(text, { actor: user.id, idempotencyKey: clientMes
   specific model.
 - **Spend**: each run stops at its `spendLimitUsd` (default $1, at most $25). Pass a higher limit on `submit` only
   for long tasks.
-- **Sending while a reply runs**: messages queue behind the running reply.
+- **Sending while a reply runs**: `submit` queues the message behind the running reply. The template's composer
+  shows Stop instead until the reply ends.
 
 ## Streaming
 
@@ -100,17 +103,18 @@ The agent's tools live in the app, in `app/lib/agent-tools.server.ts`, served at
 and gives `run` the verified identity. Private apps receive tool calls too.
 
 ```ts
-export const tools = defineTools({
+const tools: Record<string, Tool> = defineTools({
   lookup_order: {
     description: "Find one of the signed-in customer's orders by number: status, items, and ship date.",
-    label: "Looking up the order",
     inputSchema: {
       type: "object",
       properties: { orderNumber: { type: "string", description: "The order number, like A-1234" } },
       required: ["orderNumber"],
+      additionalProperties: false,
     },
-    async run({ orderNumber }, { env, identity }) {
-      const order = await orders(env).find(identity.subject, orderNumber); // scoped by identity, not by arguments
+    async run(args, { env, identity }) {
+      const orderNumber = String(args.orderNumber);
+      const order = await findOrder(env, identity.subject, orderNumber); // scoped by identity, not by arguments
       if (!order) throw new Error(`No order ${orderNumber} for this customer.`);
       return order;
     },
@@ -118,6 +122,8 @@ export const tools = defineTools({
 });
 ```
 
+- `args` arrive as untyped JSON: the handler checks `required` and `additionalProperties: false`; check types and
+  values yourself.
 - `identity` is `{ agent, subject, actor, context, runId, toolCallId }`. Authorize from it.
 - Return JSON the model can read (keep it small). Throw an `Error` whose message tells the model what went wrong;
   it reads it and can recover.

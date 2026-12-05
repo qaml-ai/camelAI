@@ -1,4 +1,33 @@
 import { defaultReactRouterScaffoldFiles, replaceScaffoldFile, updateScaffoldJson, type ProjectScaffoldFile } from "./project-scaffold";
+import { SHADCN_NPM_PACKAGE_VERSIONS, SHADCN_REGISTRY } from "./shadcn-registry.generated";
+
+// shadcn/ui chat primitives the chat UI is built from, on top of the seeded defaults.
+const CHAT_SHADCN_COMPONENTS = ["bubble", "empty", "input-group", "marker", "message", "message-scroller", "spinner"];
+
+function addShadcnComponents(files: ProjectScaffoldFile[], names: string[]): void {
+  const dependencies = new Set<string>();
+  const seen = new Set<string>();
+  const queue = [...names];
+  while (queue.length > 0) {
+    const name = queue.shift()!;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const item = SHADCN_REGISTRY[name];
+    if (!item) throw new Error(`The ai-chat scaffold requires the bundled shadcn component "${name}"`);
+    queue.push(...item.registryDependencies);
+    for (const dependency of item.dependencies) dependencies.add(dependency);
+    for (const registryFile of item.files) replaceScaffoldFile(files, registryFile.path, registryFile.content);
+  }
+  updateScaffoldJson(files, "/package.json", (pkg) => {
+    const packageDependencies = pkg.dependencies as Record<string, string>;
+    for (const name of dependencies) {
+      if (packageDependencies[name]) continue;
+      const version = SHADCN_NPM_PACKAGE_VERSIONS[name];
+      if (!version) throw new Error(`Missing bundled version for shadcn dependency ${name}`);
+      packageDependencies[name] = version;
+    }
+  });
+}
 
 export function aiChatScaffoldFiles(projectName: string, scriptName: string): ProjectScaffoldFile[] {
   const files = defaultReactRouterScaffoldFiles(projectName, scriptName);
@@ -6,6 +35,7 @@ export function aiChatScaffoldFiles(projectName: string, scriptName: string): Pr
   updateScaffoldJson(files, "/package.json", (pkg) => {
     (pkg.dependencies as Record<string, string>)["@camelai/run"] = "2.0.1";
   });
+  addShadcnComponents(files, CHAT_SHADCN_COMPONENTS);
 
   file("/workers/camelrun-binding.ts", `export interface CamelRunBinding {
   fetch(request: Request): Promise<Response>;
@@ -79,10 +109,14 @@ import type { Env } from "../../workers/app";
 import { appToolsServer } from "./agent-tools.server";
 import { camelRun } from "./camelrun.server";
 
-// Edit the instructions and enabled tools here to change how every conversation behaves.
-// The platform chooses the organization's default model when model is omitted.
+// The app's agent. It runs on camelRun; every conversation uses this configuration.
+// Write the instructions for the product: who the agent works for, what it helps with,
+// and when to use which tool. Leave model out to use the workspace's default model.
 export const AGENT = {
-  instructions: "You are a helpful assistant. Use the app's time tool for current times and web tools when a question needs current sources.",
+  instructions: [
+    "You are a friendly, capable assistant. Answer clearly and concisely, and use Markdown when it helps.",
+    "Use get_current_time for the current date or time anywhere. Search the web when a question needs current information, and say where it came from.",
+  ].join(" "),
   builtins: ["web_search", "web_fetch"],
 } satisfies AgentConfig;
 
@@ -116,7 +150,6 @@ export function toolLabel(name: string) {
 
   file("/app/lib/agent-tools.server.ts", `import type { McpServerConfig } from "@camelai/run";
 import type { Env } from "../../workers/app";
-import { toolLabels } from "./agent-tool-labels";
 
 export interface AgentToolIdentity {
   agent: string;
@@ -130,7 +163,6 @@ export interface AgentToolIdentity {
 type Fields = Record<string, unknown>;
 type Tool = {
   description: string;
-  label: string;
   inputSchema: { type: "object"; properties: Fields; required?: string[]; additionalProperties?: boolean };
   run(args: Fields, context: { env: Env; identity: AgentToolIdentity }): unknown;
 };
@@ -139,12 +171,12 @@ export function defineTools<T extends Record<string, Tool>>(definitions: T): T {
   return definitions;
 }
 
-// Add app tools here and add their display labels in agent-tool-labels.ts.
-// The dispatcher verifies the caller. Use the identity in the second argument for access checks.
+// The agent's tools. The model sees each one as app__<name>; give it a label in
+// agent-tool-labels.ts. camelAI verifies every call comes from this app's own agent:
+// authorize from \`identity\` (who the agent works for and who is asking), never from arguments.
 const tools: Record<string, Tool> = defineTools({
   get_current_time: {
-    description: "Get the current time in an optional IANA time zone (defaults to UTC).",
-    label: toolLabels.app__get_current_time,
+    description: "Get the current date and time, in an optional IANA time zone (defaults to UTC).",
     inputSchema: {
       type: "object",
       properties: { timeZone: { type: "string", description: "IANA time zone, for example America/Chicago" } },
@@ -281,7 +313,7 @@ export function mapInput(input: Pick<HumanInput, "id" | "kind" | "prompt">): Pen
 
 export function failureMessage(error: unknown) {
   const message = typeof error === "string" ? error : object(error).message;
-  return typeof message === "string" && message ? message : "The agent run failed.";
+  return typeof message === "string" && message ? message : "Please try again.";
 }
 
 export function assistantMessage(id: string): Extract<ChatMessage, { role: "assistant" }> {
@@ -394,6 +426,10 @@ type Handler = (ctx: Context) => Promise<Response> | Response;
 export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false) {
   return async ({ request, context, params }: RouteArgs) => {
     if (request.method !== method) return Response.json({ error: "Method not allowed." }, { status: 405, headers: { Allow: method } });
+    // camelAI adds the CAMELRUN binding when it deploys the app; a local run has none.
+    if (!context.cloudflare.env.CAMELRUN) {
+      return Response.json({ error: "The assistant works once the app is deployed on camelAI." }, { status: 503 });
+    }
     const { id, headers } = conversation(request, fresh);
     let reply;
     try {
@@ -533,8 +569,13 @@ async function json<T>(url: string, signal: AbortSignal, body?: unknown): Promis
   const response = await fetch(url, { signal, ...(body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   }) });
-  const data = await response.json();
-  if (!response.ok) throw new Error(String(object(data).error || response.statusText));
+  const text = await response.text();
+  let data: unknown = null;
+  try { data = text ? JSON.parse(text) : null; } catch { /* An error page, not JSON. */ }
+  if (!response.ok) {
+    const error = object(data).error;
+    throw new Error(typeof error === "string" && error ? error : "Something went wrong (HTTP " + response.status + "). Please try again.");
+  }
   return data as T;
 }
 
@@ -680,46 +721,683 @@ export function useAgentChat(options?: { endpoint?: string }) {
   return { messages: chat.messages, status, pendingInput: chat.pendingInput, error: chat.error, busy, send, stop, answer, newConversation };
 }`);
 
-  file("/app/routes/home.tsx", `import { useState } from "react";
+  // The chat UI. CHAT_COPY in agent-chat.tsx holds every word it shows.
+  file("/app/components/chat/markdown.tsx", `import { Fragment, type ReactNode } from "react";
+
+import { cn } from "~/lib/utils";
+
+/**
+ * Renders the Markdown an agent writes (paragraphs, headings, lists, quotes, code,
+ * tables, links, emphasis) as React elements. No HTML is ever injected, and links
+ * are limited to http(s) and mailto.
+ */
+export function Markdown({ text, className }: { text: string; className?: string }) {
+  return <div className={cn("flex flex-col gap-3 text-sm leading-7", className)}>{renderBlocks(text)}</div>;
+}
+
+type Block =
+  | { type: "paragraph"; text: string }
+  | { type: "heading"; level: number; text: string }
+  | { type: "code"; lang: string; text: string }
+  | { type: "quote"; text: string }
+  | { type: "list"; ordered: boolean; start: number; items: string[] }
+  | { type: "table"; header: string[]; rows: string[][] }
+  | { type: "rule" };
+
+const FENCE = /^\\s*(\`\`\`|~~~)\\s*([\\w+-]*)\\s*$/;
+const HEADING = /^(#{1,6})\\s+(.*?)\\s*#*\\s*$/;
+const BULLET = /^\\s*[-*+]\\s+(.*)$/;
+const ORDERED = /^\\s*(\\d{1,9})[.)]\\s+(.*)$/;
+const QUOTE = /^\\s*>\\s?(.*)$/;
+const RULE = /^\\s*([-*_])(\\s*\\1){2,}\\s*$/;
+const TABLE_DIVIDER = /^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$/;
+
+function splitRow(line: string): string[] {
+  return line.trim().replace(/^\\|/, "").replace(/\\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+function parseBlocks(source: string): Block[] {
+  const lines = source.replace(/\\r\\n?/g, "\\n").split("\\n");
+  const blocks: Block[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    const fence = FENCE.exec(line);
+    if (fence) {
+      const body: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith(fence[1])) body.push(lines[i++]);
+      i++; // closing fence (or end of a reply still streaming)
+      blocks.push({ type: "code", lang: fence[2], text: body.join("\\n") });
+      continue;
+    }
+    const heading = HEADING.exec(line);
+    if (heading) {
+      blocks.push({ type: "heading", level: heading[1].length, text: heading[2] });
+      i++;
+      continue;
+    }
+    if (RULE.test(line)) {
+      blocks.push({ type: "rule" });
+      i++;
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && TABLE_DIVIDER.test(lines[i + 1])) {
+      const header = splitRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) rows.push(splitRow(lines[i++]));
+      blocks.push({ type: "table", header, rows });
+      continue;
+    }
+    if (QUOTE.test(line)) {
+      const body: string[] = [];
+      while (i < lines.length && QUOTE.test(lines[i])) body.push(QUOTE.exec(lines[i++])![1]);
+      blocks.push({ type: "quote", text: body.join("\\n") });
+      continue;
+    }
+    const bullet = BULLET.exec(line);
+    const ordered = ORDERED.exec(line);
+    if (bullet || ordered) {
+      const isOrdered = !bullet;
+      const items: string[] = [];
+      while (i < lines.length) {
+        const current = lines[i];
+        const item = isOrdered ? ORDERED.exec(current) : BULLET.exec(current);
+        if (item) {
+          items.push(isOrdered ? item[2] : item[1]);
+          i++;
+        } else if (current.trim() && /^\\s{2,}/.test(current) && items.length > 0) {
+          items[items.length - 1] += \`\\n\${current.trim()}\`; // continuation or nested line
+          i++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({ type: "list", ordered: isOrdered, start: ordered ? Number(ordered[1]) : 1, items });
+      continue;
+    }
+    const body: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !FENCE.test(lines[i]) &&
+      !HEADING.test(lines[i]) &&
+      !QUOTE.test(lines[i]) &&
+      !BULLET.test(lines[i]) &&
+      !ORDERED.test(lines[i]) &&
+      !RULE.test(lines[i])
+    ) {
+      body.push(lines[i++]);
+    }
+    blocks.push({ type: "paragraph", text: body.join("\\n") });
+  }
+  return blocks;
+}
+
+const HEADING_CLASSES: Record<number, string> = {
+  1: "text-xl font-semibold tracking-tight",
+  2: "text-lg font-semibold tracking-tight",
+  3: "text-base font-semibold",
+};
+
+function renderBlocks(source: string): ReactNode[] {
+  return parseBlocks(source).map((block, index) => {
+    switch (block.type) {
+      case "heading":
+        return (
+          <p key={index} role="heading" aria-level={block.level} className={cn("mt-1", HEADING_CLASSES[block.level] ?? "font-semibold")}>
+            {renderInline(block.text)}
+          </p>
+        );
+      case "code":
+        return (
+          <pre key={index} className="overflow-x-auto rounded-lg border bg-muted/50 px-4 py-3 font-mono text-xs leading-6">
+            <code data-language={block.lang || undefined}>{block.text}</code>
+          </pre>
+        );
+      case "quote":
+        return (
+          <blockquote key={index} className="border-l-2 pl-4 text-muted-foreground">
+            {renderBlocks(block.text)}
+          </blockquote>
+        );
+      case "list": {
+        const ListTag = block.ordered ? "ol" : "ul";
+        return (
+          <ListTag
+            key={index}
+            start={block.ordered && block.start !== 1 ? block.start : undefined}
+            className={cn("flex flex-col gap-1 pl-5", block.ordered ? "list-decimal" : "list-disc")}
+          >
+            {block.items.map((item, itemIndex) => (
+              <li key={itemIndex} className="pl-1 whitespace-pre-line">
+                {renderInline(item)}
+              </li>
+            ))}
+          </ListTag>
+        );
+      }
+      case "table":
+        return (
+          <div key={index} className="overflow-x-auto rounded-lg border">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-muted/50">
+                <tr>
+                  {block.header.map((cell, cellIndex) => (
+                    <th key={cellIndex} className="px-3 py-2 font-medium">
+                      {renderInline(cell)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rowIndex) => (
+                  <tr key={rowIndex} className="border-t">
+                    {row.map((cell, cellIndex) => (
+                      <td key={cellIndex} className="px-3 py-2 align-top">
+                        {renderInline(cell)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      case "rule":
+        return <hr key={index} className="border-border" />;
+      default:
+        return (
+          <p key={index} className="whitespace-pre-line">
+            {renderInline(block.text)}
+          </p>
+        );
+    }
+  });
+}
+
+type InlineRule = {
+  pattern: RegExp;
+  render: (match: RegExpExecArray, key: number) => ReactNode;
+};
+
+function safeHref(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function link(label: ReactNode, url: string, key: number): ReactNode {
+  const href = safeHref(url);
+  if (!href) return <Fragment key={key}>{label}</Fragment>;
+  return (
+    <a key={key} href={href} target="_blank" rel="noreferrer noopener" className="font-medium underline underline-offset-4 hover:text-primary">
+      {label}
+    </a>
+  );
+}
+
+// Order breaks ties between rules that match at the same position.
+const INLINE_RULES: InlineRule[] = [
+  {
+    pattern: /\`([^\`\\n]+)\`/,
+    render: (m, key) => (
+      <code key={key} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[0.85em]">
+        {m[1]}
+      </code>
+    ),
+  },
+  { pattern: /\\[([^\\]\\n]+)\\]\\(([^)\\s]+)(?:\\s+"[^"]*")?\\)/, render: (m, key) => link(renderInline(m[1]), m[2], key) },
+  { pattern: /<(https?:\\/\\/[^\\s>]+)>/, render: (m, key) => link(m[1], m[1], key) },
+  { pattern: /https?:\\/\\/[^\\s<]*[^\\s<.,:;"')\\]!?*_~]/, render: (m, key) => link(m[0], m[0], key) },
+  { pattern: /\\*\\*(.+?)\\*\\*|__(.+?)__/, render: (m, key) => <strong key={key} className="font-semibold">{renderInline(m[1] ?? m[2])}</strong> },
+  { pattern: /~~(.+?)~~/, render: (m, key) => <del key={key}>{renderInline(m[1])}</del> },
+  { pattern: /\\*([^*\\s](?:[^*]*[^*\\s])?)\\*|(?<![\\w])_([^_\\s](?:[^_]*[^_\\s])?)_(?![\\w])/, render: (m, key) => <em key={key}>{renderInline(m[1] ?? m[2])}</em> },
+];
+
+function renderInline(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let rest = text;
+  let key = 0;
+  while (rest) {
+    let best: { match: RegExpExecArray; rule: InlineRule } | null = null;
+    for (const rule of INLINE_RULES) {
+      const match = rule.pattern.exec(rest);
+      if (match && (!best || match.index < best.match.index)) best = { match, rule };
+    }
+    if (!best) {
+      nodes.push(rest);
+      break;
+    }
+    if (best.match.index > 0) nodes.push(rest.slice(0, best.match.index));
+    nodes.push(best.rule.render(best.match, key++));
+    rest = rest.slice(best.match.index + best.match[0].length);
+  }
+  return nodes;
+}`);
+
+  file("/app/components/chat/agent-chat.tsx", `import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import ArrowUp from "lucide-react/dist/esm/icons/arrow-up.js";
+import Check from "lucide-react/dist/esm/icons/check.js";
+import CircleAlert from "lucide-react/dist/esm/icons/circle-alert.js";
+import CircleQuestionMark from "lucide-react/dist/esm/icons/circle-question-mark.js";
+import ShieldCheck from "lucide-react/dist/esm/icons/shield-check.js";
+import Sparkles from "lucide-react/dist/esm/icons/sparkles.js";
+import Square from "lucide-react/dist/esm/icons/square.js";
+
+import { Bubble, BubbleContent } from "~/components/ui/bubble";
 import { Button } from "~/components/ui/button";
-import { Input } from "~/components/ui/input";
-import { Textarea } from "~/components/ui/textarea";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "~/components/ui/empty";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput, InputGroupTextarea } from "~/components/ui/input-group";
+import { Marker, MarkerContent, MarkerIcon } from "~/components/ui/marker";
+import { Message, MessageContent } from "~/components/ui/message";
+import {
+  MessageScroller,
+  MessageScrollerButton,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerProvider,
+  MessageScrollerViewport,
+} from "~/components/ui/message-scroller";
+import { Spinner } from "~/components/ui/spinner";
+import { Markdown } from "~/components/chat/markdown";
+import type { ChatMessage, PendingInput, ToolActivity, useAgentChat } from "~/lib/use-agent-chat";
+import { cn } from "~/lib/utils";
+
+/** Words the chat shows. Rewrite them for the product: they are the agent's first impression. */
+export const CHAT_COPY = {
+  emptyTitle: "How can I help?",
+  emptyDescription: "Ask me anything, or start with one of these.",
+  suggestions: [
+    "What time is it in Tokyo right now?",
+    "Search the web for this week's biggest tech news",
+    "What can you help me with?",
+  ],
+  placeholder: "Message the assistant",
+  thinking: "Thinking",
+  stopped: "Stopped",
+  failed: "The assistant couldn't finish this reply.",
+  approvalTitle: "Approval needed",
+  questionTitle: "The assistant has a question",
+  approve: "Approve",
+  decline: "Decline",
+  answerPlaceholder: "Type your answer",
+};
+
+type Chat = ReturnType<typeof useAgentChat>;
+
+export function AgentChat({ chat, copy = CHAT_COPY, className }: { chat: Chat; copy?: typeof CHAT_COPY; className?: string }) {
+  const { messages, status, pendingInput } = chat;
+  const last = messages[messages.length - 1];
+  const showThinking =
+    status === "thinking" &&
+    (!last || last.role === "user" || (!last.text && !last.tools.some((tool) => tool.status === "running")));
+
+  return (
+    <div className={cn("flex min-h-0 flex-col", className)}>
+      {status === "loading" ? (
+        <div className="flex flex-1 items-center justify-center" aria-live="polite">
+          <Spinner className="text-muted-foreground" aria-label="Loading the conversation" />
+        </div>
+      ) : messages.length === 0 && !pendingInput ? (
+        <EmptyState copy={copy} onPick={(text) => void chat.send(text)} />
+      ) : (
+        <MessageScrollerProvider autoScroll defaultScrollPosition="end">
+          <MessageScroller className="flex-1">
+            <MessageScrollerViewport aria-label="Conversation">
+              <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-6 px-4 py-8">
+                {messages.map((message) => (
+                  <MessageScrollerItem key={message.id} messageId={message.id} scrollAnchor={message.role === "user"}>
+                    {message.role === "user" ? (
+                      <UserMessage message={message} />
+                    ) : (
+                      <AssistantMessage message={message} copy={copy} />
+                    )}
+                  </MessageScrollerItem>
+                ))}
+                {showThinking ? (
+                  <MessageScrollerItem messageId="thinking">
+                    <Marker aria-live="polite">
+                      <MarkerIcon>
+                        <Spinner aria-hidden="true" role={undefined} />
+                      </MarkerIcon>
+                      <MarkerContent className="animate-pulse">{copy.thinking}</MarkerContent>
+                    </Marker>
+                  </MessageScrollerItem>
+                ) : null}
+                {pendingInput ? (
+                  <MessageScrollerItem messageId={\`input-\${pendingInput.id}\`}>
+                    <InputRequest input={pendingInput} copy={copy} onAnswer={chat.answer} />
+                  </MessageScrollerItem>
+                ) : null}
+              </MessageScrollerContent>
+            </MessageScrollerViewport>
+            <MessageScrollerButton />
+          </MessageScroller>
+        </MessageScrollerProvider>
+      )}
+      <Composer
+        chat={chat}
+        copy={copy}
+        // A failed reply shows its error on the message itself.
+        error={chat.error && !(last?.role === "assistant" && last.error === chat.error) ? chat.error : null}
+      />
+    </div>
+  );
+}
+
+function EmptyState({ copy, onPick }: { copy: typeof CHAT_COPY; onPick: (text: string) => void }) {
+  return (
+    <Empty className="flex-1">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <Sparkles />
+        </EmptyMedia>
+        <EmptyTitle className="font-display text-2xl font-semibold">{copy.emptyTitle}</EmptyTitle>
+        <EmptyDescription>{copy.emptyDescription}</EmptyDescription>
+      </EmptyHeader>
+      {copy.suggestions.length > 0 ? (
+        <EmptyContent className="max-w-md gap-2">
+          {copy.suggestions.map((suggestion) => (
+            <Button
+              key={suggestion}
+              type="button"
+              variant="outline"
+              className="h-auto w-full justify-start rounded-xl px-4 py-2.5 text-left font-normal whitespace-normal"
+              onClick={() => onPick(suggestion)}
+            >
+              {suggestion}
+            </Button>
+          ))}
+        </EmptyContent>
+      ) : null}
+    </Empty>
+  );
+}
+
+function UserMessage({ message }: { message: Extract<ChatMessage, { role: "user" }> }) {
+  return (
+    <Message align="end">
+      <MessageContent>
+        <Bubble align="end" className={cn("transition-opacity", message.pending && "opacity-60")}>
+          <BubbleContent className="px-4 py-2.5 whitespace-pre-wrap">{message.text}</BubbleContent>
+        </Bubble>
+      </MessageContent>
+    </Message>
+  );
+}
+
+function AssistantMessage({ message, copy }: { message: Extract<ChatMessage, { role: "assistant" }>; copy: typeof CHAT_COPY }) {
+  return (
+    <Message align="start" aria-busy={message.streaming || undefined}>
+      <MessageContent className="gap-3">
+        {message.tools.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            {message.tools.map((tool) => (
+              <ToolMarker key={tool.id} tool={tool} />
+            ))}
+          </div>
+        ) : null}
+        {message.text ? (
+          <Bubble variant="ghost" className="w-full">
+            <BubbleContent className="w-full overflow-visible">
+              <Markdown text={message.text} />
+            </BubbleContent>
+          </Bubble>
+        ) : null}
+        {message.error ? (
+          <Bubble variant="destructive" role="alert">
+            <BubbleContent className="flex items-start gap-2 px-4 py-2.5">
+              <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span>
+                {copy.failed} {message.error}
+              </span>
+            </BubbleContent>
+          </Bubble>
+        ) : null}
+        {message.stopped ? <p className="text-xs text-muted-foreground">{copy.stopped}</p> : null}
+      </MessageContent>
+    </Message>
+  );
+}
+
+function ToolMarker({ tool }: { tool: ToolActivity }) {
+  return (
+    <Marker className={cn("text-xs", tool.status === "error" && "text-destructive")}>
+      <MarkerIcon>
+        {tool.status === "running" ? (
+          <Spinner className="size-3.5" aria-hidden="true" role={undefined} />
+        ) : tool.status === "error" ? (
+          <CircleAlert className="size-3.5" />
+        ) : (
+          <Check className="size-3.5" />
+        )}
+      </MarkerIcon>
+      <MarkerContent className={cn(tool.status === "running" && "animate-pulse")}>{tool.label}</MarkerContent>
+    </Marker>
+  );
+}
+
+function InputRequest({
+  input,
+  copy,
+  onAnswer,
+}: {
+  input: PendingInput;
+  copy: typeof CHAT_COPY;
+  onAnswer: Chat["answer"];
+}) {
+  const [answer, setAnswer] = useState("");
+  const [sending, setSending] = useState(false);
+  const isApproval = input.kind === "approval";
+
+  async function reply(value: { approved?: boolean; answer?: string }) {
+    setSending(true);
+    try {
+      await onAnswer(value);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    const text = answer.trim();
+    if (text) void reply({ answer: text });
+  }
+
+  return (
+    <section
+      aria-label={isApproval ? copy.approvalTitle : copy.questionTitle}
+      className="flex flex-col gap-3 rounded-xl border bg-card p-4 text-card-foreground shadow-xs"
+    >
+      <div className="flex items-start gap-3">
+        <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
+          {isApproval ? <ShieldCheck className="size-4" /> : <CircleQuestionMark className="size-4" />}
+        </div>
+        <div className="flex min-w-0 flex-col gap-1">
+          <p className="text-sm font-medium">{isApproval ? copy.approvalTitle : copy.questionTitle}</p>
+          <p className="text-sm text-muted-foreground whitespace-pre-wrap">{input.question}</p>
+        </div>
+      </div>
+      {isApproval ? (
+        <div className="flex gap-2 sm:pl-11">
+          <Button size="sm" disabled={sending} onClick={() => void reply({ approved: true })}>
+            {copy.approve}
+          </Button>
+          <Button size="sm" variant="outline" disabled={sending} onClick={() => void reply({ approved: false })}>
+            {copy.decline}
+          </Button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2 sm:pl-11">
+          {input.options.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {input.options.map((option) => (
+                <Button key={option} size="sm" variant="outline" disabled={sending} onClick={() => void reply({ answer: option })}>
+                  {option}
+                </Button>
+              ))}
+            </div>
+          ) : null}
+          <form onSubmit={onSubmit}>
+            <InputGroup>
+              <InputGroupInput
+                aria-label={copy.answerPlaceholder}
+                placeholder={copy.answerPlaceholder}
+                value={answer}
+                disabled={sending}
+                onChange={(event) => setAnswer(event.target.value)}
+              />
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton type="submit" size="icon-xs" variant="default" disabled={sending || !answer.trim()} aria-label="Send answer">
+                  <ArrowUp />
+                </InputGroupButton>
+              </InputGroupAddon>
+            </InputGroup>
+          </form>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; error: string | null }) {
+  const [draft, setDraft] = useState("");
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const loading = chat.status === "loading";
+  // The next message can be typed while a reply runs and sent once it is done.
+  const canSend = draft.trim().length > 0 && !loading && !chat.busy && chat.status !== "submitting";
+
+  useEffect(() => {
+    if (!loading) textareaRef.current?.focus();
+  }, [loading]);
+
+  function submit() {
+    const text = draft.trim();
+    if (!text || !canSend) return;
+    setDraft("");
+    void chat.send(text);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      submit();
+    }
+  }
+
+  return (
+    <div className="bg-background px-4 pb-4">
+      <form
+        className="mx-auto flex w-full max-w-3xl flex-col gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        {error ? (
+          <p role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
+            {error}
+          </p>
+        ) : null}
+        <InputGroup className="rounded-2xl bg-background shadow-sm">
+          <InputGroupTextarea
+            ref={textareaRef}
+            aria-label={copy.placeholder}
+            placeholder={copy.placeholder}
+            rows={1}
+            value={draft}
+            disabled={loading}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={onKeyDown}
+            className="max-h-48 min-h-12 px-4 field-sizing-content"
+          />
+          <InputGroupAddon align="block-end" className="justify-between">
+            <span className="hidden text-xs font-normal text-muted-foreground sm:inline">
+              <kbd className="font-sans">Enter</kbd> to send, <kbd className="font-sans">Shift</kbd> + <kbd className="font-sans">Enter</kbd> for a new line
+            </span>
+            {chat.busy ? (
+              <InputGroupButton
+                type="button"
+                size="icon-sm"
+                variant="default"
+                className="ml-auto rounded-full"
+                onClick={() => void chat.stop()}
+                aria-label="Stop the reply"
+              >
+                <Square className="size-3 fill-current" />
+              </InputGroupButton>
+            ) : (
+              <InputGroupButton
+                type="submit"
+                size="icon-sm"
+                variant="default"
+                className="ml-auto rounded-full"
+                disabled={!canSend}
+                aria-label="Send message"
+              >
+                <ArrowUp />
+              </InputGroupButton>
+            )}
+          </InputGroupAddon>
+        </InputGroup>
+      </form>
+    </div>
+  );
+}`);
+
+  file("/app/routes/home.tsx", `import Sparkles from "lucide-react/dist/esm/icons/sparkles.js";
+import SquarePen from "lucide-react/dist/esm/icons/square-pen.js";
+
+import { AgentChat } from "~/components/chat/agent-chat";
+import { Button } from "~/components/ui/button";
 import { useAgentChat } from "~/lib/use-agent-chat";
 
-export function meta() { return [{ title: ${JSON.stringify(projectName)} }]; }
+const APP_NAME = ${JSON.stringify(projectName)};
+
+export function meta() {
+  return [{ title: APP_NAME }, { name: "description", content: "Chat with an AI assistant" }];
+}
 
 export default function Home() {
   const chat = useAgentChat();
-  const [draft, setDraft] = useState("");
-  const [reply, setReply] = useState("");
-  return <main className="mx-auto max-w-2xl space-y-5 p-6">
-    <header className="flex items-center justify-between">
-      <h1 className="text-xl font-semibold">{${JSON.stringify(projectName)}}</h1>
-      <Button variant="outline" disabled={chat.status === "loading" || chat.status === "submitting"} onClick={() => void chat.newConversation()}>New conversation</Button>
-    </header>
-    <ol className="space-y-3">{chat.messages.map((m) => <li key={m.id}>
-      <strong>{m.role === "user" ? "You" : "Assistant"}</strong>
-      <p className="whitespace-pre-wrap">{m.text}</p>
-      {m.role === "assistant" && <>{m.tools.map((tool) => <small className="block" key={tool.id}>{tool.label} ({tool.status})</small>)}
-        {m.stopped && <small>Stopped</small>}{m.error && <p>{m.error}</p>}</>}
-    </li>)}</ol>
-    {chat.status === "thinking" && <p role="status">Thinking…</p>}
-    {chat.error && <p role="alert">{chat.error}</p>}
-    {chat.pendingInput && <section><p>{chat.pendingInput.question}</p>
-      {chat.pendingInput.kind === "approval" ? <div className="flex gap-2">
-        <Button onClick={() => void chat.answer({ approved: true })}>Approve</Button>
-        <Button variant="outline" onClick={() => void chat.answer({ approved: false })}>Decline</Button>
-      </div> : <form onSubmit={(e) => { e.preventDefault(); if (reply.trim()) { void chat.answer({ answer: reply }); setReply(""); } }}>
-        {chat.pendingInput.options.map((option) => <Button key={option} type="button" variant="outline" onClick={() => void chat.answer({ answer: option })}>{option}</Button>)}
-        <Input aria-label="Your answer" value={reply} onChange={(e) => setReply(e.target.value)} /><Button disabled={!reply.trim()}>Answer</Button>
-      </form>}
-    </section>}
-    <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (draft.trim() && !chat.busy) { void chat.send(draft); setDraft(""); } }}>
-      <Textarea aria-label="Message" placeholder="Write a message" maxLength={16000} value={draft} onChange={(e) => setDraft(e.target.value)} />
-      {chat.busy ? <Button type="button" onClick={() => void chat.stop()}>Stop</Button>
-        : <Button disabled={!draft.trim() || chat.status === "loading" || chat.status === "submitting"}>Send</Button>}
-    </form>
-  </main>;
+  return (
+    <div className="flex h-svh flex-col bg-background">
+      <header className="shrink-0 border-b">
+        <div className="mx-auto flex h-14 w-full max-w-3xl items-center justify-between gap-4 px-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+              <Sparkles className="size-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="truncate font-display text-base leading-tight font-semibold">{APP_NAME}</h1>
+              <p className="text-xs text-muted-foreground">AI assistant</p>
+            </div>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void chat.newConversation()}
+            disabled={chat.status === "loading" || chat.messages.length === 0}
+          >
+            <SquarePen />
+            New chat
+          </Button>
+        </div>
+      </header>
+      <AgentChat chat={chat} className="min-h-0 flex-1" />
+    </div>
+  );
 }`);
 
   const routes = [
@@ -732,7 +1410,7 @@ export default function Home() {
   ] as const;
   const entries = ['index("routes/home.tsx")'];
   for (const [path, method, handler] of routes) {
-    const module = "routes/chat-" + handler + ".ts";
+    const module = "routes/api.chat." + path.replace("/:", ".$") + ".ts";
     entries.push(`route("api/chat/${path}", "${module}")`);
     const freshCookie = path === "new" ? ", true" : "";
     file("/app/" + module, [

@@ -57,6 +57,9 @@ import { APP_PREVIEW_COOKIE, verifyAppPreviewToken } from '../../main/src/app-pr
 import type { OrgDO } from '../../main/src/auth';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
 import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
+import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
+import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
+import { recordObservabilityEvent } from '../../main/src/observability';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
@@ -69,7 +72,7 @@ import {
 import { dispatchDynamicWorkerEdge } from './dynamic/edge-dispatch';
 import type { DynamicRuntimeExports } from './dynamic/bundle-store';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
-import { forwardRpcResult } from '../../main/src/rpc-result';
+import { awaitRpc, forwardRpcResult, materializeRpcResult } from '../../main/src/rpc-result';
 import { assertValidClassIdentifier } from './dynamic/wrapper-generator';
 export { AIVirtualBinding } from '../../main/src/ai-virtual-binding';
 export { AssetsVirtualBinding } from '../../main/src/assets-virtual-binding';
@@ -109,6 +112,7 @@ interface Env extends UserAppCostControlsEnv {
   USER_APP_LOADER?: WorkerLoader;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_USAGE_AE?: AnalyticsEngineDataset;
+  OBSERVABILITY_EVENTS?: AnalyticsEngineDataset;
   // Structured errors from the Dynamic Workers runtime (env overlay reads, secrets).
   ERROR_ANALYTICS?: AnalyticsEngineDataset;
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
@@ -1385,7 +1389,9 @@ export async function handleWorkerRequest(
   // Every deployment mode honors the canonical per-app visibility flag.
   // In self-host mode the identity proxy leaves deployed-app hosts reachable,
   // and this dispatcher remains the enforcement point for private apps.
-  if (isPublicAppRequest(accessInfo, env)) {
+  // The reserved path authenticates at the common dispatch boundary, including
+  // for trusted workspace RPC and SKIP_AUTH requests that skip browser auth.
+  if (url.pathname === APP_AGENT_TOOLS_PATH || isPublicAppRequest(accessInfo, env)) {
     return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
   }
 
@@ -1496,6 +1502,47 @@ function quarantinedAppResponse(
   return response;
 }
 
+async function authenticateAgentToolRequest(
+  env: Env, request: Request, headers: Headers, appId: string, orgId: string,
+): Promise<Response | null> {
+  const startedAt = Date.now();
+  const token = /^Bearer +([^\s,]+)$/i.exec(headers.get('Authorization') ?? '')?.[1];
+  let result: AppAgentToolVerification | { ok: false; reason: 'missing_token' | 'broker_unavailable' };
+  if (!token) {
+    result = { ok: false, reason: 'missing_token' };
+  } else if (!env.MAIN_APP_BROKER) {
+    result = { ok: false, reason: 'not_configured' };
+  } else {
+    try {
+      // The broker constructs this DTO from JSON. The Workers RPC types cannot
+      // infer serializability for AgentToolIdentity.context's unknown values.
+      result = materializeRpcResult<AppAgentToolVerification>(await awaitRpc(env.MAIN_APP_BROKER.verifyAppAgentToolCall({
+        token, url: request.url, appId, orgId,
+      })));
+    } catch {
+      result = { ok: false, reason: 'broker_unavailable' };
+    }
+  }
+  const unavailable = !result.ok && ['not_configured', 'jwks_unavailable', 'broker_unavailable'].includes(result.reason);
+  const statusCode = result.ok ? 200 : unavailable ? 503 : 401;
+  recordObservabilityEvent(env, {
+    event: 'app_agent_tool_call', component: 'dispatcher', operation: 'verify',
+    status: result.ok ? 'ok' : result.reason, severity: result.ok ? 'info' : 'warn',
+    orgId, sampleIndex: appId, durationMs: Date.now() - startedAt, statusCode,
+  });
+  if (!result.ok) {
+    const message = unavailable
+      ? 'Agent tools are unavailable on this installation.'
+      : 'A valid camelRun agent tool token is required.';
+    return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message } }, {
+      status: statusCode, headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+  headers.delete('Authorization');
+  headers.set(AGENT_TOOL_IDENTITY_HEADER, encodeAgentToolIdentity(result.identity));
+  return null;
+}
+
 /**
  * Dispatch request to the user worker
  * @param dispatchScriptName - The app registry key ({script}--{org-slug})
@@ -1509,7 +1556,8 @@ async function dispatchToWorker(
   userFacingScriptName: string,
   accessInfo?: WorkerAccessInfo,
 ): Promise<Response> {
-  const hostname = getRequestHostname(request, new URL(request.url));
+  const url = new URL(request.url);
+  const hostname = getRequestHostname(request, url);
   const pageHomeUrl = getMainAppUrl(hostname, env.MAIN_APP_URL);
   let resolvedAccess = accessInfo ?? null;
   if (!resolvedAccess && env.APP_KV) {
@@ -1527,6 +1575,11 @@ async function dispatchToWorker(
     console.log(`[dispatcher] Routing to worker: ${dispatchScriptName}`);
     const headers = new Headers(request.headers);
     stripPlatformAuthMaterial(headers, hostname);
+    if (url.pathname === APP_AGENT_TOOLS_PATH) {
+      if (!resolvedAccess) return errorResponse(error404Page(pageHomeUrl, userFacingScriptName));
+      const refusal = await authenticateAgentToolRequest(env, request, headers, dispatchScriptName, resolvedAccess.org_id);
+      if (refusal) return refusal;
+    }
 
     if (isSelfhostPublishingMode(env)) {
       if (!env.SELFHOST_APP_RUNNER) {
@@ -1595,6 +1648,7 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
   else headers.delete('Cookie');
 
   for (const header of [
+    AGENT_TOOL_IDENTITY_HEADER,
     'X-Chiridion-Session-Id',
     'CF-Access-Jwt-Assertion',
     'CF-Access-Authenticated-User-Email',

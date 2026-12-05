@@ -120,6 +120,13 @@ export class PiModelMapping {
         // Dynamic routes are reachable only through the gateway's
         // /compat/chat/completions endpoint, so this tier uses the completions
         // shape like the other two hosted fallback routes.
+        //
+        // No request takes this route any more: the in-DO loop is gone, and
+        // run-gates uses this config only for billing and access while the
+        // thread runs camelCode's runtime route, capped at
+        // CAMEL_CODE_CONTEXT_TOKENS (agent-runtime/model-routes.ts). The route
+        // has no context cap of its own and a 272K long-context price tier, so
+        // nothing should send a request here.
         return {
           ...openAiReference("gpt-5.6-luna"),
           byokAllowed: false,

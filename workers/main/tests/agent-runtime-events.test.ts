@@ -105,6 +105,44 @@ describe("POST /agent-runtime/events/v2", () => {
     });
   }
 
+  it("checks app ownership and bills each app event once without touching the thread", async () => {
+    const { orgStub, metadata, runEnv, streaming, userId, workspaceId } = await setup({ v2: true });
+    const info = await orgStub.getInfo();
+    const script = "customer-chat";
+    const app = `${script}--${info!.slug}`;
+    await orgStub.registerWorkerScript(script, workspaceId, userId);
+    const configured = { ...runEnv, AGENT_RUNTIME_V2_TENANT: tenant, AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret };
+    const event = { type: "usage.recorded", tenantId: tenant, id: eventId(), createdAt: Date.now(),
+      data: { agentId: "agt_app", actor: "visitor", model: "azure/gpt-6.1-terra", kind: "response",
+        input: 10, output: 20, cost: { usd: 0.15, source: "catalog" },
+        context: { ...metadata, app, billing: "hosted" },
+      },
+    };
+    const send = async (body: object) => (await handleAgentRuntimeV2Events({ req: await signedRequest(body), env: configured })).status;
+    expect(await send({ ...event, type: "run.completed", data: { context: { app } } })).toBe(204);
+    for (const change of [{ org: "wrong-org" }, { workspace: "wrong-workspace" }, { app: script + "--some-other-org" }]) {
+      expect(await send({ ...event, data: { ...event.data, context: { ...event.data.context, ...change } } })).toBe(409);
+    }
+    expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+    expect(await send(event)).toBe(204);
+    expect(await send(event)).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+      usage_surface: "app_agent", thread_id: `app:${app}`, workspace_id: workspaceId,
+      user_id: "visitor", credit_chargeable: 1, billing_source: "hosted", cost_usd: 0.15, source_id: `v2:${event.id}`,
+    }]);
+    expect(await send({ ...event, id: eventId(), data: { ...event.data, context: { ...event.data.context, billing: "byok" } } })).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
+      usage_surface: "app_agent", credit_chargeable: 0, billing_source: "byok",
+    }));
+    await orgStub.updateBillingState({ billing_status: "enterprise" });
+    const enterpriseId = eventId();
+    expect(await send({ ...event, id: enterpriseId })).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
+      source_id: `v2:${enterpriseId}`, usage_surface: "app_agent", credit_chargeable: 0, billing_source: "hosted",
+    }));
+    expect(streaming).not.toHaveBeenCalled();
+  });
+
   it("charges the acting user once and rejects unbound or unverified deliveries", async () => {
     const { orgStub, agentId, metadata, runEnv, userId, threadId, workspaceId } = await setup({ v2: true });
     const configured = { ...runEnv, AGENT_RUNTIME_V2_TENANT: tenant, AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret };

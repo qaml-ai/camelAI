@@ -1,0 +1,483 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { v2RuntimeConfigured } from "../../../src/lib/agent-runtime-shared";
+import {
+  CAMELRUN_APP_TIMEOUT_MS,
+  camelRunUnavailableResponse,
+  matchCamelRunAppRoute,
+  type AppAgentOperation,
+} from "./camelrun-app-routes";
+import { getWorkspaceModelPickerStateForOrg, selectNewThreadModel } from "../../../src/lib/chat-do.server";
+import { checkHostedModelAccess, HostedModelAccessDenied, type AIVirtualBindingProps } from "./ai-virtual-binding";
+import { HostedModelFallbackRequiredError } from "./chat-thread/pi-model-config";
+import { orgKeyScope, v2BedrockRuntimeKeyScope } from "./agent-runtime/key-scopes";
+import { v2RuntimeRouteTarget, v2WireKeyScope } from "./agent-runtime/model-routes";
+import { resolveThreadRuntimeRoute, RuntimeRunRefused, syncV2RouteKeyScope } from "./agent-runtime/run-gates";
+import { RuntimeApiError } from "./agent-runtime/runtime-api";
+import {
+  isRuntimeFundingError,
+  reportRuntimeFundingBlocked,
+  RUNTIME_FUNDING_UNAVAILABLE_CODE,
+  RUNTIME_FUNDING_USER_MESSAGE,
+} from "./agent-runtime/runtime-funding";
+import { v2AgentPath, v2Fetch } from "./agent-runtime/runtime-v2";
+import { recordObservabilityEvent } from "./observability";
+import type { Env } from "./types";
+import type { VirtualServiceScope } from "./virtual-service-scope";
+
+const APP_AGENT_DEFAULT_RUN_SPEND_USD = 1;
+const APP_AGENT_MAX_RUN_SPEND_USD = 25;
+const agentFields = [
+  "instructions",
+  "language",
+  "thinkingLevel",
+  "tools",
+  "mcpServers",
+  "builtins",
+  "approvalRequired",
+  "queue",
+  "compactThresholdTokens",
+  "compactOnIdle",
+  "toolIdentity",
+  "model",
+];
+const runFields = [
+  "prompt",
+  "actor",
+  "idempotencyKey",
+  "wait",
+  "outputSchema",
+  "outputSchemaRetries",
+  "maxSteps",
+  "spendLimitUsd",
+  "whileRunning",
+  "outcome",
+];
+const builtins = ["files", "codemode", "images", "web_search", "web_fetch", "human", "tool_search"];
+const reserved = ["org", "workspace", "app", "key", "billing", "thread"];
+
+type Fields = Record<string, unknown>;
+type Props = AIVirtualBindingProps & { appId?: string };
+type Scope = Pick<VirtualServiceScope<Env, Props>, "env" | "props">;
+type Billing = "hosted" | "byok";
+
+class Refusal extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function invalid(message: string, code = "invalid_request"): never {
+  throw new Refusal(400, code, message);
+}
+function errorResponse(status: number, code: string, message: string) {
+  return Response.json({ error: { code, message } }, { status });
+}
+function isObject(value: unknown): value is Fields {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function validateFields(body: Fields, allowed: string[], code: string) {
+  const unsupported = Object.keys(body).filter((field) => !allowed.includes(field));
+  if (!unsupported.length) return;
+  const hint = unsupported.includes("spendLimitUsd") ? " Set spendLimitUsd on each run." : "";
+  invalid(`Fields unavailable in camelAI apps: ${unsupported.join(", ")}.${hint}`, code);
+}
+function validateAgentKey(value: unknown): string {
+  if (typeof value !== "string" || !value.length || [...value].length > 200 || /[\p{Cc}/]/u.test(value)) {
+    invalid("Agent keys must be 1–200 characters without slashes or control characters.", "invalid_agent_key");
+  }
+  return value;
+}
+
+// camelRun trims trailing whitespace on PUT and fork. Escape only keys that
+// would be trimmed, including a literal run of escapes after that whitespace.
+function wireKey(prefix: string, key: string): string {
+  return prefix + (/\s~*$/u.test(key) ? key + "~" : key);
+}
+function publicAgent(agent: unknown, prefix: string) {
+  if (!isObject(agent) || typeof agent.key !== "string" || !agent.key.startsWith(prefix)) {
+    throw new Error("Invalid scoped agent response");
+  }
+  const suffix = agent.key.slice(prefix.length);
+  const key = /\s~+$/u.test(suffix) ? suffix.slice(0, -1) : suffix;
+  const result: Fields = { ...agent, id: key, key };
+  delete result.agentToken;
+  return result;
+}
+
+function rewrittenJson(response: Response, value: unknown) {
+  const headers = new Headers(response.headers);
+  headers.delete("Content-Length");
+  headers.delete("Content-Encoding");
+  headers.delete("ETag");
+  return Response.json(value, { status: response.status, statusText: response.statusText, headers });
+}
+
+function actor(value: unknown) {
+  if (value === undefined) return "app-user";
+  if (typeof value !== "string" || !value.trim() || [...value].length > 150)
+    invalid("actor must be a nonempty string of at most 150 characters.");
+  return value;
+}
+
+async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
+  const code = "invalid_agent_config";
+  validateFields(body, agentFields, code);
+  if (body.builtins !== undefined) {
+    if (!Array.isArray(body.builtins)) invalid("builtins must be an array.", code);
+    for (const name of body.builtins) {
+      if (!builtins.includes(name)) invalid(`${name} is not available to camelAI apps yet`, code);
+    }
+  }
+  const identity = body.toolIdentity === undefined ? {} : body.toolIdentity;
+  if (!isObject(identity)) invalid("toolIdentity must be an object.", code);
+  validateFields(identity, ["subject", "context"], code);
+  const custom = identity.context === undefined ? {} : identity.context;
+  if (!isObject(custom)) invalid("toolIdentity.context must be an object.", code);
+  for (const field of reserved) {
+    if (Object.hasOwn(custom, field)) invalid(`toolIdentity.context.${field} is reserved by camelAI.`, code);
+  }
+  if (identity.subject !== undefined && (typeof identity.subject !== "string" || !identity.subject.trim())) {
+    invalid("toolIdentity.subject must be a nonempty string.", code);
+  }
+  if (body.mcpServers !== undefined) {
+    if (!Array.isArray(body.mcpServers)) invalid("mcpServers must be an array.", code);
+    body.mcpServers = body.mcpServers.map((server: unknown) => {
+      if (!isObject(server) || typeof server.url !== "string" || !URL.canParse(server.url))
+        invalid("Invalid mcpServers URL.", code);
+      return new URL(server.url).pathname === "/__camelai/agent-tools"
+        ? { ...server, auth: { type: "runtime" } }
+        : server;
+    });
+  }
+  const {
+    env,
+    props: { orgId, workspaceId, appId, userId },
+  } = scope;
+  const picker = await getWorkspaceModelPickerStateForOrg(env, orgId, workspaceId);
+  const requested = body.model === undefined ? picker.defaultModel : body.model;
+  if (body.model === null) invalid("model must be a string.", code);
+  let selectedModel;
+  try {
+    selectedModel = selectNewThreadModel(picker, requested).model;
+  } catch {
+    invalid(`Model ${JSON.stringify(requested)} is unavailable for this app.`, code);
+  }
+  const context = {
+    orgId,
+    workspaceId,
+    threadId: `app:${appId}`,
+    userId: userId ?? null,
+    userName: null,
+    userEmail: null,
+  };
+  const resolved = await resolveThreadRuntimeRoute(env, context, {
+    selectedModel,
+    allowFallback: body.model === undefined,
+    persistFallback: false,
+  }).catch((error) => {
+    if (error instanceof RuntimeRunRefused || error instanceof HostedModelFallbackRequiredError) {
+      invalid(`Model ${requested} is unavailable for this app. ${error.message}`, code);
+    }
+    throw error;
+  });
+  if (!resolved.route) invalid(`Model ${requested} cannot run on camelRun.`, code);
+  if (resolved.route.kind === "codex")
+    invalid(`Model ${requested} uses a ChatGPT subscription, which is unavailable for app agents.`, code);
+  await syncV2RouteKeyScope(env, context, resolved);
+  const target = v2RuntimeRouteTarget(resolved.route, orgId);
+  const keyScope = v2WireKeyScope(target.keyScope);
+  return {
+    ...body,
+    model: target.model,
+    keyScope,
+    toolIdentity: {
+      // v2 requires a nonblank subject when supplying any context.
+      subject: identity.subject ?? (key.trim() ? key : "app-agent"),
+      context: {
+        ...custom,
+        org: orgId,
+        workspace: workspaceId,
+        app: appId,
+        key,
+        billing: keyScope ? "byok" : "hosted",
+      },
+    },
+  };
+}
+
+function readAppAgentIdentity(state: unknown, props: Props, key: string) {
+  const identity = isObject(state) ? state.toolIdentity : null;
+  const ctx = isObject(identity) ? identity.context : null;
+  if (
+    !isObject(identity) ||
+    !isObject(ctx) ||
+    ctx.org !== props.orgId ||
+    ctx.workspace !== props.workspaceId ||
+    ctx.app !== props.appId ||
+    ctx.key !== key ||
+    (ctx.billing !== "hosted" && ctx.billing !== "byok")
+  ) {
+    throw new Refusal(
+      409,
+      "agent_scope_mismatch",
+      "Agent billing or ownership does not match this app. Upsert the agent before starting a run.",
+    );
+  }
+  // A fork copies its source's model and key scope inside camelRun. Reject an
+  // inconsistent snapshot if that source was reconfigured during the fork.
+  const keyScope = isObject(state) ? state.keyScope : undefined;
+  const validScope =
+    ctx.billing === "hosted"
+      ? keyScope === null
+      : keyScope === orgKeyScope(props.orgId) || keyScope === v2BedrockRuntimeKeyScope(props.orgId);
+  if (!validScope)
+    throw new Refusal(
+      409,
+      "agent_scope_mismatch",
+      "The agent's key scope does not match its billing context. Upsert the agent again.",
+    );
+  return { subject: identity.subject, context: ctx, billing: ctx.billing as Billing, keyScope };
+}
+
+async function sanitizeRun(scope: Scope, body: Fields, billing: Billing) {
+  validateFields(body, runFields, "invalid_run_config");
+  if (body.whileRunning !== undefined && body.whileRunning !== "queue")
+    invalid('App runs require whileRunning: "queue".', "invalid_run_config");
+  const requested = body.spendLimitUsd === undefined ? APP_AGENT_DEFAULT_RUN_SPEND_USD : body.spendLimitUsd;
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested < 0)
+    invalid("spendLimitUsd must be a finite non-negative number.", "invalid_run_config");
+  const runActor = actor(body.actor);
+  const credit =
+    billing === "hosted" ? (await checkHostedModelAccess(scope.env, scope.props)).remainingCreditUsd : null;
+  if (credit !== null && !Number.isFinite(credit)) throw new Error("Invalid credit balance");
+  return {
+    ...body,
+    actor: runActor,
+    wait: false,
+    whileRunning: "queue",
+    spendLimitUsd: Math.min(requested, APP_AGENT_MAX_RUN_SPEND_USD, credit ?? Infinity),
+  };
+}
+
+async function jsonBody(request: Request) {
+  if (!request.body) return {};
+  const value: unknown = await request.json().catch(() => invalid("Expected a JSON object."));
+  if (!isObject(value)) invalid("Expected a JSON object.");
+  return value;
+}
+
+const queryFields: Partial<Record<AppAgentOperation, string[]>> = {
+  agent_list: ["cursor", "limit"],
+  run_get: ["by"],
+  events: ["after", "runId", "follow"],
+  history: ["after", "before", "limit"],
+};
+
+async function proxyRequest(
+  scope: Scope,
+  request: Request,
+  url: URL,
+  route: NonNullable<ReturnType<typeof matchCamelRunAppRoute>>,
+) {
+  const { env, props } = scope;
+  if (!props.appId || props.appId.includes(".") || !props.workspaceId || !props.orgId)
+    throw new Error("Missing app scope");
+  const { operation, segment, action, id } = route;
+  const prefix = `capp.${props.appId}.`;
+  const key = segment ? validateAgentKey(decodeURIComponent(segment)) : "";
+  const agentPath = v2AgentPath(wireKey(prefix, key));
+  const path = key
+    ? [agentPath, action, id && encodeURIComponent(decodeURIComponent(id))].filter(Boolean).join("/")
+    : url.pathname.slice("/v2".length);
+  const query = new URLSearchParams();
+  for (const field of queryFields[operation] ?? []) {
+    const value = url.searchParams.get(field);
+    if (value !== null) query.set(field, value);
+  }
+  const headers = new Headers();
+  for (const header of operation === "events"
+    ? ["Accept", "Last-Event-ID"]
+    : operation === "agent_upsert"
+      ? ["If-None-Match"]
+      : []) {
+    const value = request.headers.get(header);
+    if (value !== null) headers.set(header, value);
+  }
+  if (operation === "agent_list") {
+    const paged = query.has("limit") || query.has("cursor");
+    // Without limit/cursor the upstream returns its whole tenant and ignores prefix.
+    if (!query.has("limit")) query.set("limit", paged ? "50" : "200");
+    query.set("prefix", prefix);
+    const agents: Fields[] = [];
+    for (;;) {
+      const response = await v2Fetch(env, path + "?" + query, { signal: request.signal });
+      if (!response.ok) return response;
+      const page = await response.json<{ agents: Fields[]; nextCursor?: string; total: number }>();
+      agents.push(...page.agents.map((item) => publicAgent(item, prefix)));
+      if (paged) return rewrittenJson(response, { agents, total: page.total, nextCursor: page.nextCursor });
+      if (!page.nextCursor) return rewrittenJson(response, { agents });
+      if (Number(page.nextCursor) <= Number(query.get("cursor") ?? 0))
+        throw new Error("Invalid agent list cursor");
+      query.set("cursor", page.nextCursor);
+    }
+  }
+
+  let body = request.method === "POST" || request.method === "PUT" ? await jsonBody(request) : undefined;
+  if (body && operation === "agent_upsert") body = await sanitizeUpsert(scope, key, body);
+  if (body && (operation === "run_start" || operation === "fork")) {
+    const state = await v2Fetch(env, agentPath, { signal: request.signal });
+    if (!state.ok) return state;
+    const identity = readAppAgentIdentity(await state.json(), props, key);
+    if (operation === "run_start") {
+      // Pin the scope that admission checked, including null for hosted. An
+      // app cannot supply this field or change it while the request is queued.
+      body = { ...(await sanitizeRun(scope, body, identity.billing)), keyScope: identity.keyScope };
+    } else {
+      validateFields(body, ["key", "atSeq", "atCommit", "forkRepo", "instructions"], "invalid_request");
+      const child = validateAgentKey(body.key);
+      body = {
+        ...body,
+        key: wireKey(prefix, child),
+        toolIdentity: {
+          subject: identity.subject,
+          context: { ...identity.context, key: child },
+        },
+      };
+    }
+  }
+  if (body && operation === "input_answer") {
+    validateFields(body, ["approved", "answer", "message", "actor", "wait"], "invalid_request");
+    body = { ...body, wait: false, actor: actor(body.actor) };
+  }
+  if (body) headers.set("Content-Type", "application/json");
+  const response = await v2Fetch(env, path + (query.size ? "?" + query : ""), {
+    method: request.method,
+    headers,
+    signal: request.signal,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (response.ok && ["agent_get", "agent_upsert", "fork"].includes(operation)) {
+    return rewrittenJson(response, publicAgent(await response.json(), prefix));
+  }
+  return response;
+}
+
+async function proxyResponse(
+  scope: Scope,
+  request: Request,
+  url: URL,
+  route: NonNullable<ReturnType<typeof matchCamelRunAppRoute>>,
+) {
+  const response = await proxyRequest(scope, request, url, route);
+  if (response.status === 402) {
+    const failure = await response
+      .clone()
+      .json<{ error?: { code?: string; message?: string } }>()
+      .catch(() => null);
+    const detail = failure?.error;
+    if (isRuntimeFundingError(detail?.code, detail?.message)) {
+      reportRuntimeFundingBlocked(
+        scope.env,
+        { code: detail?.code, message: detail?.message ?? "" },
+        {
+          operation: route.operation,
+          orgId: scope.props.orgId,
+          workspaceId: scope.props.workspaceId,
+        },
+      );
+      await response.body?.cancel();
+      return errorResponse(402, RUNTIME_FUNDING_UNAVAILABLE_CODE, RUNTIME_FUNDING_USER_MESSAGE);
+    }
+  }
+  if (!response.body || response.headers.get("Content-Type")?.split(";")[0].trim() === "text/event-stream") {
+    return response;
+  }
+  return new Response(await response.arrayBuffer(), response);
+}
+
+export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_TIMEOUT_MS) {
+  return {
+    async fetch(request: Request): Promise<Response> {
+      const start = Date.now();
+      const url = new URL(request.url);
+      const route = matchCamelRunAppRoute(request.method, url.pathname);
+      const operation = route?.operation ?? "blocked_route";
+      const controller = new AbortController();
+      const timeout = new Error("camelRun did not respond within the app request deadline.");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let status = "error";
+      let statusCode = 502;
+      try {
+        if (!v2RuntimeConfigured(scope.env)) {
+          status = "refused";
+          statusCode = 501;
+          return camelRunUnavailableResponse();
+        }
+        if (!route)
+          throw new Refusal(
+            403,
+            "not_available_in_apps",
+            `${request.method} ${url.pathname} is not available in camelAI apps.`,
+          );
+        const signal = AbortSignal.any([request.signal, controller.signal]);
+        const response = await Promise.race([
+          proxyResponse(scope, new Request(request, { signal }), url, route),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              reject(timeout);
+            }, timeoutMs);
+          }),
+        ]);
+        statusCode = response.status;
+        status = response.ok ? "ok" : `upstream_${statusCode}`;
+        return response;
+      } catch (error) {
+        if (error === timeout) {
+          statusCode = 504;
+          return errorResponse(statusCode, "runtime_timeout", timeout.message);
+        }
+        if (error instanceof Refusal || error instanceof HostedModelAccessDenied) {
+          status = "refused";
+          statusCode = error instanceof Refusal ? error.status : 402;
+          return errorResponse(statusCode, error.code, error.message);
+        }
+        if (error instanceof URIError) {
+          status = "refused";
+          statusCode = 400;
+          return errorResponse(400, "invalid_request", "Invalid URL encoding.");
+        }
+        if (error instanceof RuntimeApiError) {
+          statusCode = error.status;
+          status = `upstream_${statusCode}`;
+          return errorResponse(statusCode, error.code ?? "runtime_error", error.message);
+        }
+        status = "error";
+        statusCode = 502;
+        return errorResponse(statusCode, "runtime_error", "camelAI could not complete the camelRun request.");
+      } finally {
+        clearTimeout(timer);
+        recordObservabilityEvent(scope.env, {
+          event: "app_agent_proxy",
+          component: "app_agents",
+          operation,
+          status,
+          orgId: scope.props.orgId,
+          workspaceId: scope.props.workspaceId,
+          durationMs: Date.now() - start,
+          statusCode,
+        });
+      }
+    },
+  };
+}
+
+export class CamelRunAppService extends WorkerEntrypoint<Env, Props> {
+  fetch(request: Request) {
+    return createCamelRunAppService({ env: this.env, props: this.ctx.props }).fetch(request);
+  }
+}

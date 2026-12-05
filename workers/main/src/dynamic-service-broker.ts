@@ -31,6 +31,8 @@ import {
 
 export type { BrokerInvokeOptions, BrokeredFailure } from './rpc-result.js';
 import { executeVirtualAiRun, type AIVirtualBindingProps } from './ai-virtual-binding.js';
+import { CAMELRUN_APP_TIMEOUT_MS } from './camelrun-app-routes.js';
+import { createCamelRunAppService } from './camelrun-app-service.js';
 import { createCamelAiService } from './camelai-service.js';
 import { createConnectionsService } from './connections-service.js';
 import { createDataProxyService } from './data-proxy-service.js';
@@ -41,6 +43,7 @@ import type { Env } from './types.js';
 
 export type BrokeredVirtualServiceName =
   | 'AIVirtualBinding'
+  | 'CamelRunAppService'
   | 'CamelAiService'
   | 'ConnectionsService'
   | 'DataProxyService'
@@ -49,6 +52,7 @@ export type BrokeredVirtualServiceName =
 
 const ALLOWED_BROKERED_SERVICES: ReadonlySet<string> = new Set<BrokeredVirtualServiceName>([
   'AIVirtualBinding',
+  'CamelRunAppService',
   'CamelAiService',
   'ConnectionsService',
   'DataProxyService',
@@ -58,6 +62,7 @@ const ALLOWED_BROKERED_SERVICES: ReadonlySet<string> = new Set<BrokeredVirtualSe
 
 const ALLOWED_METHODS_BY_SERVICE: Record<BrokeredVirtualServiceName, ReadonlySet<string>> = {
   AIVirtualBinding: new Set(['run']),
+  CamelRunAppService: new Set(['fetch']),
   CamelAiService: new Set(['generateImage', 'transcribeAudio']),
   ConnectionsService: new Set([
     'list',
@@ -86,6 +91,7 @@ const ALLOWED_METHODS_BY_SERVICE: Record<BrokeredVirtualServiceName, ReadonlySet
  */
 export const DYNAMIC_SERVICE_BROKER_TIMEOUT_MS: Record<BrokeredVirtualServiceName, number> = {
   AIVirtualBinding: 180_000,
+  CamelRunAppService: CAMELRUN_APP_TIMEOUT_MS,
   CamelAiService: 180_000,
   ConnectionsService: 300_000,
   DataProxyService: 300_000,
@@ -159,6 +165,8 @@ const dispatchInProcess: InProcessDispatch = async (serviceScope, serviceName, m
       case 'AIVirtualBinding':
         return { run: (model: string, input: unknown, options?: unknown) =>
           executeVirtualAiRun(serviceScope, model, input, options) };
+      case 'CamelRunAppService':
+        return createCamelRunAppService(serviceScope, DYNAMIC_SERVICE_BROKER_TIMEOUT_MS.CamelRunAppService);
       case 'CamelAiService': return createCamelAiService(serviceScope);
       case 'ConnectionsService': return createConnectionsService(serviceScope);
       case 'DataProxyService': return createDataProxyService(serviceScope);
@@ -197,11 +205,16 @@ export async function invokeBrokeredVirtualService(
   const timeoutMs = DYNAMIC_SERVICE_BROKER_TIMEOUT_MS[serviceName];
   const startedAt = Date.now();
   try {
-    const raw = await withTimeout(
-      dispatch(scope, serviceName, method, args),
-      timeoutMs,
-      () => new DynamicServiceBrokerTimeoutError(serviceName, method, timeoutMs),
-    );
+    const call = dispatch(scope, serviceName, method, args);
+    // CAMELRUN applies this budget inside fetch so it can abort the upstream
+    // request and return an SDK-readable 504. An SSE body outlives that timer.
+    const raw = serviceName === 'CamelRunAppService' && dispatch === dispatchInProcess
+      ? await call
+      : await withTimeout(
+          call,
+          timeoutMs,
+          () => new DynamicServiceBrokerTimeoutError(serviceName, method, timeoutMs),
+        );
     if (raw instanceof ReadableStream) {
       // AI returns a local fetch stream (with usage tracked by scope.waitUntil).
       // No RPC forwarding is needed here. Keep a standard local TransformStream

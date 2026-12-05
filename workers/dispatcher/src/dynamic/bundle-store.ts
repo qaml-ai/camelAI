@@ -23,20 +23,23 @@ import {
 } from './secret-crypto';
 import { generateDynamicWorkerWrapperSource } from './wrapper-generator';
 
+type BrokeredFactory = (options: { props: Record<string, unknown> }) => unknown;
+
 export interface DynamicRuntimeExports {
-  AIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
-  AssetsVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
-  CamelAiService?: (options: { props: Record<string, unknown> }) => unknown;
-  ConnectionsService?: (options: { props: Record<string, unknown> }) => unknown;
-  DataProxyService?: (options: { props: Record<string, unknown> }) => unknown;
-  AnalysisAppService?: (options: { props: Record<string, unknown> }) => unknown;
-  WarehouseService?: (options: { props: Record<string, unknown> }) => unknown;
-  DynamicAIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
-  DynamicCamelAiService?: (options: { props: Record<string, unknown> }) => unknown;
-  DynamicConnectionsService?: (options: { props: Record<string, unknown> }) => unknown;
-  DynamicDataProxyService?: (options: { props: Record<string, unknown> }) => unknown;
-  DynamicAnalysisAppService?: (options: { props: Record<string, unknown> }) => unknown;
-  DynamicWarehouseService?: (options: { props: Record<string, unknown> }) => unknown;
+  AIVirtualBinding?: BrokeredFactory;
+  AssetsVirtualBinding?: BrokeredFactory;
+  CamelAiService?: BrokeredFactory;
+  ConnectionsService?: BrokeredFactory;
+  DataProxyService?: BrokeredFactory;
+  AnalysisAppService?: BrokeredFactory;
+  WarehouseService?: BrokeredFactory;
+  DynamicAIVirtualBinding?: BrokeredFactory;
+  DynamicCamelRunService?: BrokeredFactory;
+  DynamicCamelAiService?: BrokeredFactory;
+  DynamicConnectionsService?: BrokeredFactory;
+  DynamicDataProxyService?: BrokeredFactory;
+  DynamicAnalysisAppService?: BrokeredFactory;
+  DynamicWarehouseService?: BrokeredFactory;
   KVVirtualNamespace?: (options: { props: Record<string, unknown> }) => unknown;
   R2VirtualBucket?: (options: { props: Record<string, unknown> }) => unknown;
   TenantDoRouter?: (options: { props: TenantDoRouterProps }) => unknown;
@@ -563,6 +566,7 @@ function buildPlainAndBlobEnv(
 const BROKERED_PROXY_NAME: Record<string, keyof DynamicRuntimeExports> = {
   AIVirtualBinding: 'DynamicAIVirtualBinding',
   CamelAiService: 'DynamicCamelAiService',
+  CamelRunAppService: 'DynamicCamelRunService',
   ConnectionsService: 'DynamicConnectionsService',
   DataProxyService: 'DynamicDataProxyService',
   AnalysisAppService: 'DynamicAnalysisAppService',
@@ -573,15 +577,15 @@ function resolveServiceFactory(
   entrypoint: string,
   exports: DynamicRuntimeExports,
   preferBroker: boolean,
-): ((opts: { props: Record<string, unknown> }) => unknown) | undefined {
-  if (preferBroker) {
+): BrokeredFactory | undefined {
+  if (preferBroker || entrypoint === 'CamelRunAppService') {
     const brokeredKey = BROKERED_PROXY_NAME[entrypoint];
     if (brokeredKey && typeof exports[brokeredKey] === 'function') {
-      return exports[brokeredKey] as (opts: { props: Record<string, unknown> }) => unknown;
+      return exports[brokeredKey] as BrokeredFactory;
     }
   }
   const direct = (
-    exports as Record<string, ((opts: { props: Record<string, unknown> }) => unknown) | undefined>
+    exports as Record<string, BrokeredFactory | undefined>
   )[entrypoint];
   return typeof direct === 'function' ? direct : undefined;
 }

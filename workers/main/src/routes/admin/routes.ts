@@ -2908,7 +2908,7 @@ routes.get(
         provider: z.string().optional(),
         model: z.string().optional(),
         usage_kind: z.enum(["llm", "image", "audio", "capability", "unknown"]).optional(),
-        usage_surface: z.enum(["agent", "subagent", "compaction", "virtual_ai", "auxiliary", "capability", "unknown"]).optional(),
+        usage_surface: z.enum(["agent", "app_agent", "subagent", "compaction", "virtual_ai", "auxiliary", "capability", "unknown"]).optional(),
       }),
     },
     responses: {
@@ -2972,7 +2972,7 @@ routes.get(
         provider: z.string().optional(),
         model: z.string().optional(),
         usage_kind: z.enum(["llm", "image", "audio", "capability", "unknown"]).optional(),
-        usage_surface: z.enum(["agent", "subagent", "compaction", "virtual_ai", "auxiliary", "capability", "unknown"]).optional(),
+        usage_surface: z.enum(["agent", "app_agent", "subagent", "compaction", "virtual_ai", "auxiliary", "capability", "unknown"]).optional(),
       }),
     },
     responses: {

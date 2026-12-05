@@ -13,6 +13,7 @@ import {
   DynamicAIVirtualBinding,
   DynamicAnalysisAppService,
   DynamicCamelAiService,
+  DynamicCamelRunService,
   DynamicConnectionsService,
   DynamicDataProxyService,
   DynamicWarehouseService,
@@ -28,6 +29,7 @@ import { AppBrowserBinding, AppBrowserSession } from "../src/app-browser-binding
 import { AppScreenshotBinding } from "../src/app-screenshot-binding";
 import { AssetsVirtualBinding } from "../src/assets-virtual-binding";
 import { CamelAiService } from "../src/camelai-service";
+import { CamelRunAppService } from "../src/camelrun-app-service";
 import { CodeModeToolsBinding } from "../src/code-mode-tools";
 import { ConnectionsService } from "../src/connections-service";
 import { DataProxyService } from "../src/data-proxy-service";
@@ -104,6 +106,11 @@ describe("WorkerEntrypoint RPC prototype surface", () => {
       cls: DynamicAIVirtualBinding,
       expected: ["constructor", "run"],
       forbidden: ["callBroker", "serviceName"],
+    },
+    {
+      name: "DynamicCamelRunService",
+      cls: DynamicCamelRunService,
+      expected: ["constructor", "fetch"],
     },
     {
       name: "DynamicCamelAiService",
@@ -231,6 +238,11 @@ describe("WorkerEntrypoint RPC prototype surface", () => {
       name: "AIVirtualBinding",
       cls: AIVirtualBinding,
       expected: ["constructor", "run"],
+    },
+    {
+      name: "CamelRunAppService",
+      cls: CamelRunAppService,
+      expected: ["constructor", "fetch"],
     },
     {
       name: "CamelAiService",

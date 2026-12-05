@@ -135,15 +135,15 @@ function orgStub(env: ChatEnv, orgId: string): OrgStub {
 export async function resolveThreadRuntimeRoute(
   env: ChatEnv,
   context: ChatContextState,
-  options: { persistFallback?: boolean; allowFallback?: boolean; configuredModel?: string | null } = {},
+  options: { persistFallback?: boolean; allowFallback?: boolean; configuredModel?: string | null; selectedModel?: LlmModel } = {},
 ): Promise<ThreadRuntimeRoute> {
   const org = orgStub(env, context.orgId);
   const [thread, llmProviderRecord, orgInfo] = await Promise.all([
-    org.getThread(context.threadId),
+    options.selectedModel ? null : org.getThread(context.threadId),
     org.getLlmProviderConfig(),
     org.getInfo(),
   ]);
-  let threadModel = storedThreadModel(env, { thread, workspaceId: context.workspaceId, llmProviderRecord, orgInfo });
+  let threadModel = options.selectedModel ?? storedThreadModel(env, { thread, workspaceId: context.workspaceId, llmProviderRecord, orgInfo });
   let fallback: ThreadModelFallback | null = null;
   let ranOn: string | null = null;
   const modelMapping = new PiModelMapping();

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  APP_AGENTS_UNAVAILABLE_PROMPT,
   DEPLOYED_CONNECTIONS_BINDING_DISABLED_PROMPT,
   createPiSystemPrompt,
   createPiSubagentSystemPrompt,
@@ -11,6 +12,27 @@ const context = {
   workspaceId: "workspace_1",
   orgId: "org_1",
 };
+
+describe("createPiSystemPrompt app agents", () => {
+  it("sends every app agent to camelRun through the CAMELRUN binding by default", () => {
+    const prompt = createPiSystemPrompt(context, { skillNames: ["developing-software"] });
+
+    expect(prompt).toContain("runs on camelRun, camelAI's agent runtime, through the `CAMELRUN` binding");
+    expect(prompt).toContain("Never hand-roll an agent loop");
+    expect(prompt).toContain("`ai-chat` for an AI agent, chatbot, or assistant");
+    expect(prompt).not.toContain(APP_AGENTS_UNAVAILABLE_PROMPT);
+  });
+
+  it("falls back to the AI binding where apps cannot reach camelRun", () => {
+    const prompt = createPiSystemPrompt(context, {
+      skillNames: ["developing-software"],
+      appAgentsEnabled: false,
+    });
+
+    expect(prompt).toContain(APP_AGENTS_UNAVAILABLE_PROMPT);
+    expect(prompt).not.toContain("Never hand-roll an agent loop");
+  });
+});
 
 describe("createPiSystemPrompt deployed CONNECTIONS binding", () => {
   it("keeps js_exec CONNECTIONS guidance and omits the disable caveat by default", () => {

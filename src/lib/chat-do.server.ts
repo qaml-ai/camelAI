@@ -421,16 +421,15 @@ export async function getWorkspaceModelPickerState(
     orgId = wsInfo.org_id;
   }
 
-  return getWorkspaceModelPickerStateForOrg(context, orgId, workspaceId, options);
+  return getWorkspaceModelPickerStateForOrg(env, orgId, workspaceId, options);
 }
 
-async function getWorkspaceModelPickerStateForOrg(
-  context: AppLoadContext,
+export async function getWorkspaceModelPickerStateForOrg(
+  env: Pick<CloudflareEnv, "ORG" | "WORKSPACE"> & Parameters<typeof getEffectiveLlmProviderConfig>[0],
   orgId: string,
   workspaceId: string,
   options: ModelPickerStateOptions = {},
 ): Promise<WorkspaceModelPickerState> {
-  const env = getEnv(context);
   const orgStub = getOrgStub(env, orgId);
   const wsStub = env.WORKSPACE.get(
     env.WORKSPACE.idFromName(workspaceId),
@@ -582,8 +581,15 @@ async function resolveCreateThreadModel(
   knownOrgId?: string,
 ): Promise<{ orgId: string; model: LlmModel }> {
   const pickerState = knownOrgId
-    ? await getWorkspaceModelPickerStateForOrg(context, knownOrgId, workspaceId)
+    ? await getWorkspaceModelPickerStateForOrg(getEnv(context), knownOrgId, workspaceId)
     : await getWorkspaceModelPickerState(context, workspaceId);
+  return selectNewThreadModel(pickerState, requestedModel);
+}
+
+export function selectNewThreadModel(
+  pickerState: WorkspaceModelPickerState | null,
+  requestedModel?: unknown,
+): { orgId: string; model: LlmModel } {
   if (!pickerState || pickerState.allowedThreadModels.length === 0) {
     throw new Error("No models are available");
   }
@@ -616,7 +622,7 @@ async function resolveCreateThreadModel(
 }
 
 // Helper to get OrgDO stub
-function getOrgStub(env: CloudflareEnv, orgId: string): OrgDO {
+function getOrgStub(env: Pick<CloudflareEnv, "ORG">, orgId: string): OrgDO {
   return env.ORG.get(env.ORG.idFromName(orgId)) as unknown as OrgDO;
 }
 

@@ -9,6 +9,7 @@
  * models) included: their declared price is only the estimate the in-DO loop
  * records too.
  */
+import type { UsageRecordInput } from "../identity/org-do";
 import type { Env } from "../types.js";
 import {
   CAMEL_CODE_RUNTIME_MODEL,
@@ -58,9 +59,14 @@ function usageKindOf(kind: string | undefined): "llm" | "audio" | "image" | "unk
   return "unknown";
 }
 
+export interface AppUsageSource {
+  appId: string;
+  billing: "hosted" | "byok";
+}
+
 /** The usage_log row an event becomes (the provider and model as chiridion names them). */
-export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { billing_status?: unknown } | null) {
-  const hosted = data.keyScope === HOSTED_KEY_SCOPE;
+export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { billing_status?: unknown } | null, app?: AppUsageSource) {
+  const hosted = app ? app.billing === "hosted" : data.keyScope === HOSTED_KEY_SCOPE;
   let provider = text(data.provider);
   let model = text(data.model);
   // The Codex forwarder is a tenant endpoint (`chiridion/openai-codex/<model>`), and v2 runs `openai-codex/<model>`.
@@ -84,22 +90,23 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     workspace_id: text(context.workspace),
     // The runtime reports the agent itself as subject when it has none.
     user_id: text(data.actor) || (text(data.subject) !== text(data.agentId) ? text(data.subject) : ""),
-    thread_id: text(context.thread),
+    thread_id: app ? `app:${app.appId}` : text(context.thread),
     model: model || "unknown",
     provider: provider || "unknown",
     billing_source: hosted ? "hosted" : "byok",
     // A superseded response (blocked, and answered by the fallback's) is the platform's cost: the user pays for the answer once.
-    credit_chargeable: hosted && !freeTier && !data.superseded && org?.billing_status !== "enterprise",
+    credit_chargeable: hosted && (app !== undefined || !freeTier) && !data.superseded && org?.billing_status !== "enterprise",
     // Audio attached to a runtime message is transcribed for its agent, and its generate_image tool makes
     // images for it: audio and image usage, on the agent's surface (auxiliary when made alone, with no agent).
     // A kind chiridion does not know yet is still recorded, at the runtime's cost, as `unknown`: never
     // repriced as a model response from its tokens.
     usage_kind: usageKindOf(data.kind),
-    usage_surface: data.kind === "compaction" ? "compaction" : usageKindOf(data.kind) !== "llm" && !text(data.agentId) ? "auxiliary" : "agent",
+    usage_surface: app ? "app_agent" : data.kind === "compaction" ? "compaction" : usageKindOf(data.kind) !== "llm" && !text(data.agentId) ? "auxiliary" : "agent",
     input_tokens: count(data.input),
     output_tokens: count(data.output),
     cache_creation_input_tokens: count(data.cacheWrite),
     cache_read_input_tokens: count(data.cacheRead),
+    ...(app && data.cost?.usd === 0 ? { cost_usd: 0 } : {}),
     ...(typeof data.cost?.usd === "number" && data.cost.usd > 0
       ? data.cost.source === "provider"
         ? { reported_cost_usd: data.cost.usd }
@@ -109,18 +116,19 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     created_at_ms: typeof data.at === "number" ? data.at : Date.now(),
     source: "agent_runtime",
     source_id: eventId,
-  };
+  } satisfies UsageRecordInput;
 }
 
 /** Record one event's usage; false when it names no org chiridion can bill (acknowledged all the same). */
-export async function recordRuntimeUsage(env: Env, eventId: string, data: RuntimeUsageRecorded): Promise<boolean> {
+export async function recordRuntimeUsage(env: Env, eventId: string, data: RuntimeUsageRecorded, app?: AppUsageSource): Promise<boolean> {
   const orgId = text(data.context?.org);
   if (!orgId) return false;
   const org = env.ORG.get(env.ORG.idFromName(orgId));
   const info = await org.getInfo();
   // Idempotent by (source, source_id): a redelivery finds the row and inserts nothing.
-  const row = usageRowFor(eventId, data, info);
+  const row = usageRowFor(eventId, data, info, app);
   await org.recordUsage(row);
+  if (app) return true;
   // A model response means the run is still going: mark the thread running
   // (5-minute lease), which also brings back a row the sweeper cleared during
   // a long step. A response from before the thread's last completion is a

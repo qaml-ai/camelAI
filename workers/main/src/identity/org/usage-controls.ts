@@ -17,6 +17,7 @@ export type UsageKind =
   | "unknown";
 
 export type UsageSurface =
+  | "app_agent"
   | "agent"
   | "subagent"
   | "compaction"
@@ -275,7 +276,7 @@ function normalizeUsageKind(value: unknown): UsageKind {
 }
 
 function normalizeUsageSurface(value: unknown): UsageSurface {
-  return value === "agent" || value === "subagent" || value === "compaction" ||
+  return value === "app_agent" || value === "agent" || value === "subagent" || value === "compaction" ||
     value === "virtual_ai" || value === "auxiliary" || value === "capability"
     ? value
     : "unknown";

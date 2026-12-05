@@ -91,6 +91,7 @@ export { OutboundGate } from './dynamic/outbound-gate';
 export {
   DynamicAIVirtualBinding,
   DynamicAnalysisAppService,
+  DynamicCamelRunService,
   DynamicCamelAiService,
   DynamicConnectionsService,
   DynamicDataProxyService,
@@ -236,6 +237,7 @@ function getPlainEnv(record: SelfhostWorkerRecord): Record<string, unknown> {
 type SelfhostRuntimeExports = {
   AIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
   AssetsVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
+  DynamicCamelRunService?: (options: { props: Record<string, unknown> }) => unknown;
   CamelAiService?: (options: { props: Record<string, unknown> }) => unknown;
   ConnectionsService?: (options: { props: Record<string, unknown> }) => unknown;
   DataProxyService?: (options: { props: Record<string, unknown> }) => unknown;
@@ -335,6 +337,11 @@ function addVirtualServiceBinding(
   if (entrypoint === 'ConnectionsService') {
     if (!exports.ConnectionsService) throw new Error('ConnectionsService is not exported');
     result[binding.name] = exports.ConnectionsService({ props });
+    return;
+  }
+  if (binding.name === 'CAMELRUN' && entrypoint === 'CamelRunAppService') {
+    if (!exports.DynamicCamelRunService) throw new Error('DynamicCamelRunService is not exported');
+    result[binding.name] = exports.DynamicCamelRunService({ props });
     return;
   }
   if (entrypoint === 'CamelAiService') {

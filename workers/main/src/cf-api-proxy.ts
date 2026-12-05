@@ -19,12 +19,14 @@ import type { WorkspaceFilesystemDO } from "./workspace-filesystem-do.js";
 const VIRTUAL_DATA_PROXY_BINDING_NAME = "DATA_PROXY";
 const VIRTUAL_CONNECTIONS_BINDING_NAME = "CONNECTIONS";
 const VIRTUAL_CAMELAI_BINDING_NAME = "CAMELAI";
+const VIRTUAL_CAMELRUN_BINDING_NAME = "CAMELRUN";
 const VIRTUAL_WAREHOUSE_BINDING_NAME = "WAREHOUSE";
 const VIRTUAL_ANALYSIS_BINDING_NAME = "ANALYSIS";
 const ALLOWED_VIRTUAL_SERVICE_BINDINGS = new Set([
   VIRTUAL_DATA_PROXY_BINDING_NAME,
   VIRTUAL_CONNECTIONS_BINDING_NAME,
   VIRTUAL_CAMELAI_BINDING_NAME,
+  VIRTUAL_CAMELRUN_BINDING_NAME,
   VIRTUAL_WAREHOUSE_BINDING_NAME,
   VIRTUAL_ANALYSIS_BINDING_NAME,
 ]);
@@ -267,6 +269,16 @@ export function resolveEnvPrefix(
   return getEnvPrefix(hostname);
 }
 
+export function camelRunAppBinding(
+  workspaceId: string, orgId: string, userId: string | undefined, workerServiceName: string, appId: string,
+): WorkerBinding {
+  return {
+    type: "service", name: VIRTUAL_CAMELRUN_BINDING_NAME,
+    service: workerServiceName, entrypoint: "CamelRunAppService",
+    props: { workspaceId, orgId, appId, ...(userId ? { userId } : {}) },
+  };
+}
+
 export function mapVirtualizedBindings(
   bindings: WorkerBinding[],
   workspaceId: string,
@@ -291,7 +303,9 @@ export function mapVirtualizedBindings(
     ...(appId ? { appId } : {}),
     allowedR2Buckets,
   });
+  const camelRunBinding = camelRunAppBinding(workspaceId, orgId, userId, workerServiceName, appId);
   const mapped = bindings.flatMap((binding): WorkerBinding[] => {
+    if (binding.name === VIRTUAL_CAMELRUN_BINDING_NAME) return [camelRunBinding];
     if (binding.type === "kv_namespace") {
       return [{
         type: "service",
@@ -449,6 +463,7 @@ export function mapVirtualizedBindings(
       props,
     });
   }
+  if (!mapped.some((binding) => binding.name === VIRTUAL_CAMELRUN_BINDING_NAME)) mapped.push(camelRunBinding);
   return mapped;
 }
 

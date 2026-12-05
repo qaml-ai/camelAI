@@ -96,20 +96,48 @@ test("the built resource routes use one visitor agent, restore history, forward 
     seen.push(call);
     return respond(call);
   } } };
-  let cookie = "";
-  const route = (path, body, headers = {}, signal) => worker.fetch(new Request(origin + "/api/chat/" + path, {
-    method: body === undefined ? "GET" : "POST", headers: { cookie, ...headers }, signal,
+  const oldId = "12345678-1234-4000-8000-123456789abc";
+  const legacy = "agent_conversation=" + oldId;
+  let cookie = legacy + "; __host-agent_conversation=" + oldId + "; unrelated=__Host-agent_conversation=" + oldId;
+  const route = (path, body, headers = {}, signal, appOrigin = origin) => worker.fetch(new Request(appOrigin + "/api/chat/" + path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { cookie, ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...headers }, signal,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env, {});
   const first = await route("state");
   const state = await first.json();
-  cookie = first.headers.get("Set-Cookie").split(";")[0];
-  assert.ok(first.headers.get("Set-Cookie").includes("; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000"));
+  const cookiePair = "__Host-agent_conversation=" + state.conversationId;
+  assert.equal(first.headers.get("Set-Cookie"), cookiePair + "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000");
+  assert.notEqual(state.conversationId, oldId);
+  cookie = legacy + "; " + cookiePair;
+  assert.equal(first.headers.get("Access-Control-Allow-Origin"), null);
   assert.deepEqual(state, { ...empty, cursor: 0, conversationId: state.conversationId });
   const agentKey = "chat-" + state.conversationId;
   const actor = "visitor-" + state.conversationId;
   const base = "/v2/agents/" + agentKey;
   assert.deepEqual(seen.map((r) => r.method + r.url.pathname), ["GET" + base]);
+  const claimed = { "X-Conversation-Id": state.conversationId };
+  const changed = async (response, current) => {
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: "conversation_changed", conversationId: current });
+    assert.equal(response.headers.get("Set-Cookie"), null);
+  };
+  for (const path of ["messages", "stop", "inputs/inp", "new"]) {
+    for (const [headers, status, error] of [
+      [{ "Sec-Fetch-Site": "same-site" }, 403, "Requests to the chat must come from this app's own page."],
+      [{ Origin: "https://sibling.camelai.app" }, 403, "Requests to the chat must come from this app's own page."],
+      [{ "Content-Type": "text/plain" }, 415, "Requests to the chat must send JSON."],
+    ]) {
+      const response = await route(path, {}, headers);
+      assert.equal(response.status, status);
+      assert.deepEqual(await response.json(), { error });
+      assert.equal(response.headers.get("Set-Cookie"), null);
+    }
+    await changed(await route(path, {}, { "X-Conversation-Id": oldId }), state.conversationId);
+  }
+  await changed(await route("state", undefined, { cookie: legacy, ...claimed }), null);
+  await changed(await route("events?after=100&conversation=" + oldId), state.conversationId);
+  assert.equal(seen.length, 1);
   for (const text of [" ", "x".repeat(16001)]) {
     assert.equal((await route("messages", { text, clientMessageId: "client-id" })).status, 400);
   }
@@ -133,7 +161,10 @@ test("the built resource routes use one visitor agent, restore history, forward 
     if (path === "/abort") return Response.json({ aborted: true });
     throw new Error("Unexpected upstream call " + url);
   };
-  const sent = await route("messages", { text: "Time?", clientMessageId: "stable" });
+  const httpOrigin = origin.replace("https:", "http:");
+  const sent = await route("messages", { text: "Time?", clientMessageId: "stable" },
+    { ...claimed, "Sec-Fetch-Site": "same-origin", Origin: httpOrigin, "Content-Type": "application/json; charset=utf-8" },
+    undefined, httpOrigin);
   assert.deepEqual(await sent.json(), { runId: "r" });
   assert.partialDeepStrictEqual(seen.at(-2), { method: "PUT", body: { builtins: ["web_search", "web_fetch"], mcpServers: [
     { name: "app", auth: { type: "runtime" }, url: toolsUrl, deferred: false },
@@ -148,7 +179,8 @@ test("the built resource routes use one visitor agent, restore history, forward 
   assert.deepEqual(resumed.messages.map((m) => m.text), ["Time?", "Partial"]);
   assert.deepEqual(resumed.messages[1].tools, [{ id: "tc", name: "app__get_current_time", label: "Checking the time", status: "done" }]);
   const ctrl = new AbortController();
-  const stream = await route("events?after=1", undefined, { "Last-Event-ID": "42" }, ctrl.signal);
+  const stream = await route("events?after=1&conversation=" + state.conversationId, undefined, { "Last-Event-ID": "42" }, ctrl.signal);
+  assert.equal(stream.headers.get("Access-Control-Allow-Origin"), null);
   assert.equal(seen.at(-1).url.search, "?after=42&follow=1");
   assert.equal(seen.at(-1).headers.get("Last-Event-ID"), "42");
   assert.equal(stream.headers.get("content-type"), "text/event-stream");
@@ -171,9 +203,15 @@ test("the built resource routes use one visitor agent, restore history, forward 
   const missingTenant = await route("state");
   assert.equal(missingTenant.status, 404);
   assert.deepEqual(await missingTenant.json(), { error: "Unknown tenant" });
-  const fresh = await route("new", {});
-  assert.notEqual((await fresh.json()).conversationId, state.conversationId);
-  assert.ok(!fresh.headers.get("Set-Cookie").includes(cookie));
+  const fresh = await route("new", {}, claimed);
+  const next = (await fresh.json()).conversationId;
+  assert.notEqual(next, state.conversationId);
+  cookie = fresh.headers.get("Set-Cookie").split(";")[0];
+  assert.equal(cookie, "__Host-agent_conversation=" + next);
+  const before = seen.length;
+  await changed(await route("messages", { text: "old tab", clientMessageId: "stale" }, claimed), next);
+  await changed(await route("events?conversation=" + state.conversationId, undefined, { "Last-Event-ID": "42" }), next);
+  assert.equal(seen.length, before);
 });
 
 test("the browser hook hydrates, streams, answers, stops, changes conversations and closes its source", async (t) => {
@@ -181,6 +219,7 @@ test("the browser hook hydrates, streams, answers, stops, changes conversations 
   const streams = [];
   const posts = [];
   const requests = [];
+  let snapshot = empty;
   let accept;
   class Source extends EventTarget {
     static OPEN = 1;
@@ -194,11 +233,25 @@ test("the browser hook hydrates, streams, answers, stops, changes conversations 
   }
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true, EventSource: Source });
   t.mock.method(globalThis, "fetch", async (url, init) => {
-    requests.push(url);
-    if (url === "/demo/state") return Response.json(empty);
+    const id = init.headers.get("X-Conversation-Id");
+    requests.push({ url, id });
+    const changed = () => Response.json({ error: "conversation_changed", conversationId: snapshot?.conversationId ?? null }, { status: 409 });
+    if (url === "/demo/state") {
+      if (id !== null && id !== snapshot?.conversationId) return changed();
+      snapshot ??= { ...empty, conversationId: "after-clear", cursor: 0 };
+      return Response.json(snapshot);
+    }
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.get("Content-Type"), "application/json");
     posts.push(JSON.parse(init.body));
-    if (url === "/demo/messages") return new Promise((resolve) => { accept = () => resolve(Response.json({ runId: "r" })); });
-    if (url === "/demo/new") return Response.json({ conversationId: "next" });
+    if (url === "/demo/messages") return new Promise((resolve) => {
+      accept = () => resolve(id !== snapshot.conversationId ? changed() : Response.json({ runId: "r" }));
+    });
+    if (id !== snapshot.conversationId) return changed();
+    if (url === "/demo/new") {
+      snapshot = { ...empty, conversationId: "next", cursor: 0 };
+      return Response.json({ conversationId: snapshot.conversationId });
+    }
     return Response.json({});
   });
   const { createRoot } = await import("react-dom/client");
@@ -209,10 +262,12 @@ test("the browser hook hydrates, streams, answers, stops, changes conversations 
     await act(async () => { root.render(createElement(Chat)); });
     assert.equal(chat.status, "idle");
     const stream = streams[0];
-    assert.equal(stream.url, "/demo/events?after=4");
+    assert.equal(stream.url, "/demo/events?after=4&conversation=c");
+    assert.deepEqual(requests, [{ url: "/demo/state", id: null }]);
     let sending;
     await act(async () => { sending = chat.send("Hi"); });
     assert.equal(chat.status, "submitting");
+    assert.deepEqual(requests.at(-1), { url: "/demo/messages", id: "c" });
     assert.equal(chat.messages[0].pending, true);
     assert.match(posts[0].clientMessageId, /^[0-9a-f-]{36}$/);
     await act(async () => { accept(); await sending; });
@@ -226,16 +281,57 @@ test("the browser hook hydrates, streams, answers, stops, changes conversations 
     assert.equal(chat.status, "waiting_for_input");
     await act(async () => { await chat.answer({ answer: "Paris" }); });
     assert.deepEqual(posts.at(-1), { answer: "Paris" });
-    assert.equal(requests.at(-1), "/demo/inputs/q");
+    assert.deepEqual(requests.at(-1), { url: "/demo/inputs/q", id: "c" });
     await act(async () => { stream.frame(8, "input_resolved", { id: "q", status: "answered" }); await chat.stop(); });
-    assert.equal(requests.at(-1), "/demo/stop");
+    assert.deepEqual(requests.at(-1), { url: "/demo/stop", id: "c" });
     await act(async () => { stream.frame(9, "run_cancelled", {}); });
     assert.equal(chat.busy, false);
     assert.equal(chat.messages.at(-1).stopped, true);
     await act(async () => { await chat.newConversation(); stream.frame(10, "text_delta", { delta: "stale" }); });
     assert.equal(stream.readyState, Source.CLOSED);
-    assert.equal(streams.at(-1).url, "/demo/events?after=0");
+    assert.deepEqual(requests.at(-1), { url: "/demo/new", id: "c" });
+    const nextStream = streams.at(-1);
+    assert.equal(nextStream.url, "/demo/events?after=0&conversation=next");
     assert.deepEqual(chat.messages, []);
+
+    // The visitor can start another draft while their first send is in flight.
+    await act(async () => { chat.setDraft("  Still here?  "); });
+    await act(async () => { sending = chat.send(chat.draft); });
+    assert.equal(chat.draft, "");
+    await act(async () => { chat.setDraft("One more thing"); });
+    snapshot = { ...empty, conversationId: "other-tab", cursor: 2,
+      messages: [{ id: "new-user", role: "user", text: "In the other tab" }] };
+    await act(async () => { accept(); await sending; });
+    assert.equal(chat.draft, "  Still here?  \nOne more thing");
+    assert.equal(chat.error, null);
+    assert.equal(chat.status, "idle");
+    assert.deepEqual(chat.messages, snapshot.messages);
+    assert.deepEqual(requests.slice(-2), [{ url: "/demo/messages", id: "next" }, { url: "/demo/state", id: "other-tab" }]);
+    assert.equal(nextStream.readyState, Source.CLOSED);
+    const otherStream = streams.at(-1);
+    assert.equal(otherStream.url, "/demo/events?after=2&conversation=other-tab");
+
+    // EventSource exposes no HTTP status. Its state probe detects a second rotation.
+    await act(async () => { otherStream.frame(80, "text_delta", { delta: "earlier" }); });
+    snapshot = { ...empty, conversationId: "latest", cursor: 1 };
+    otherStream.readyState = Source.CLOSED;
+    await act(async () => { await Promise.all([otherStream.onerror(), otherStream.onerror()]); });
+    assert.deepEqual(requests.slice(-2), [{ url: "/demo/state", id: "other-tab" }, { url: "/demo/state", id: "latest" }]);
+    assert.equal(streams.at(-1).url, "/demo/events?after=1&conversation=latest");
+    await act(async () => {
+      otherStream.frame(81, "text_delta", { delta: "stale" });
+      streams.at(-1).frame(2, "text_delta", { delta: "fresh" });
+    });
+    assert.equal(chat.messages.at(-1).text, "fresh");
+    assert.equal(chat.draft, "  Still here?  \nOne more thing");
+    assert.equal(chat.error, null);
+
+    snapshot = null;
+    await act(async () => { await streams.at(-1).onerror(); });
+    assert.deepEqual(requests.slice(-2), [{ url: "/demo/state", id: "latest" }, { url: "/demo/state", id: null }]);
+    assert.equal(streams.at(-1).url, "/demo/events?after=0&conversation=after-clear");
+    assert.equal(chat.status, "idle");
+    assert.equal(chat.error, null);
   } finally {
     await act(async () => root.unmount());
     assert.equal(streams.at(-1).readyState, Source.CLOSED);

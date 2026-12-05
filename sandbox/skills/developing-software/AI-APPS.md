@@ -70,6 +70,9 @@ const run = await agent.submit(text, { actor: user.id, idempotencyKey: clientMes
 - **Key**: one stable key per conversation (per visitor, per signed-in user, per thread, per ticket). The same key
   always reaches the same history; keys are private to this app. Upserting on every request is fine: it is
   idempotent and keeps the configuration current.
+- **Visitors**: every camelAI app shares a parent domain with other people's apps, so their pages count as the same
+  site as yours. Keep an anonymous visitor's conversation key in a `__Host-` cookie, and refuse chat requests whose
+  `Sec-Fetch-Site` is not `same-origin` or whose body is not JSON. The template does both.
 - **`actor`**: who sent this message. It reaches tools signed, so they know which user is asking.
 - **`toolIdentity`**: who the agent works for (`subject`) and app facts the tools need (`context`). Tools read them
   from the verified identity, never from model-filled arguments. Do not set the reserved context keys `org`,

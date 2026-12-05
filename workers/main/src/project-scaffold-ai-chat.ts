@@ -123,11 +123,23 @@ export const AGENT = {
 export const agentKey = (conversationId: string) => "chat-" + conversationId;
 export const actorFor = (conversationId: string) => "visitor-" + conversationId;
 
-export function conversation(request: Request, fresh = false) {
-  const match = /(?:^|;\\s*)agent_conversation=([\\da-f]{8}-[\\da-f]{4}-4[\\da-f]{3}-[89ab][\\da-f]{3}-[\\da-f]{12})(?=;|$)/i.exec(request.headers.get("Cookie") ?? "");
-  const id = !fresh && match ? match[1] : crypto.randomUUID();
+const cookieName = "__Host-agent_conversation";
+const uuid = /^[\\da-f]{8}-[\\da-f]{4}-4[\\da-f]{3}-[89ab][\\da-f]{3}-[\\da-f]{12}$/i;
+
+export function readConversationId(request: Request): string | null {
+  for (const pair of (request.headers.get("Cookie") ?? "").split(";")) {
+    const equals = pair.indexOf("=");
+    if (equals < 0 || pair.slice(0, equals).trim() !== cookieName) continue;
+    const value = pair.slice(equals + 1).trim();
+    if (uuid.test(value)) return value;
+  }
+  return null;
+}
+
+export function conversation(current: string | null, fresh: boolean) {
+  const id = (!fresh && current) || crypto.randomUUID();
   const headers = new Headers({ "Cache-Control": "private, no-store" });
-  if (fresh || !match) headers.set("Set-Cookie", "agent_conversation=" + id + "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000");
+  if (id !== current) headers.set("Set-Cookie", cookieName + "=" + id + "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000");
   return { id, headers };
 }
 
@@ -192,7 +204,9 @@ const tools: Record<string, Tool> = defineTools({
 });
 
 export function appToolsServer(request: Request): McpServerConfig {
-  return { name: "app", url: new URL("/__camelai/agent-tools", request.url).href, auth: { type: "runtime" }, deferred: false };
+  const url = new URL("/__camelai/agent-tools", request.url);
+  url.protocol = "https:";
+  return { name: "app", url: url.href, auth: { type: "runtime" }, deferred: false };
 }
 
 function object(value: unknown): value is Fields {
@@ -415,7 +429,7 @@ export function reduceChatEvent(state: LiveChat, event: AgentEvent): LiveChat {
   file("/app/lib/chat-api.server.ts", `import { CamelRunError, type HistoryMessage, type RunRecord } from "@camelai/run";
 import type { AppLoadContext } from "react-router";
 import type { Env } from "../../workers/app";
-import { actorFor, agentKey, conversation, ensureAgent } from "./agent.server";
+import { actorFor, agentKey, conversation, ensureAgent, readConversationId } from "./agent.server";
 import { agentRead, camelRun } from "./camelrun.server";
 import { assistantMessage, failureMessage, mapInput, object, updateTool, type ChatMessage, type ChatSnapshot } from "./chat-state";
 
@@ -426,11 +440,30 @@ type Handler = (ctx: Context) => Promise<Response> | Response;
 export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false) {
   return async ({ request, context, params }: RouteArgs) => {
     if (request.method !== method) return Response.json({ error: "Method not allowed." }, { status: 405, headers: { Allow: method } });
+    const url = new URL(request.url);
+    if (method === "POST") {
+      const site = request.headers.get("Sec-Fetch-Site");
+      const origin = request.headers.get("Origin");
+      if ((site !== null && site !== "same-origin") || (origin !== null && origin !== url.origin)) {
+        return Response.json({ error: "Requests to the chat must come from this app's own page." }, { status: 403 });
+      }
+      if (request.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+        return Response.json({ error: "Requests to the chat must send JSON." }, { status: 415 });
+      }
+    }
+    const current = readConversationId(request);
+    const claimed = request.headers.get("X-Conversation-Id");
+    const streamConversation = url.searchParams.get("conversation");
+    if ((claimed !== null && claimed !== current) || (streamConversation !== null && streamConversation !== current)) {
+      return Response.json({ error: "conversation_changed", conversationId: current }, {
+        status: 409, headers: { "Cache-Control": "private, no-store" },
+      });
+    }
     // camelAI adds the CAMELRUN binding when it deploys the app; a local run has none.
     if (!context.cloudflare.env.CAMELRUN) {
       return Response.json({ error: "The assistant works once the app is deployed on camelAI." }, { status: 503 });
     }
-    const { id, headers } = conversation(request, fresh);
+    const { id, headers } = conversation(current, fresh);
     let reply;
     try {
       reply = await handle({ env: context.cloudflare.env, request, id, params });
@@ -571,15 +604,25 @@ export { reduceChatEvent } from "./chat-state";
 const empty = (): LiveChat => ({ messages: [], cursor: 0, openRuns: [], inputRunId: null, pendingInput: null, error: null });
 const describe = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-async function json<T>(url: string, signal: AbortSignal, body?: unknown): Promise<T> {
-  const response = await fetch(url, { signal, ...(body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+class ConversationChanged extends Error {
+  constructor(readonly conversationId: string | null) { super("conversation_changed"); }
+}
+
+async function json<T>(url: string, signal: AbortSignal, conversationId: string | null, body?: unknown): Promise<T> {
+  const headers = new Headers();
+  if (conversationId !== null) headers.set("X-Conversation-Id", conversationId);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  const response = await fetch(url, { signal, headers, ...(body === undefined ? {} : {
+    method: "POST", body: JSON.stringify(body),
   }) });
   const text = await response.text();
   let data: unknown = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* An error page, not JSON. */ }
   if (!response.ok) {
-    const error = object(data).error;
+    const { error, conversationId: current } = object(data);
+    if (response.status === 409 && error === "conversation_changed" && (typeof current === "string" || current === null)) {
+      throw new ConversationChanged(current);
+    }
     throw new Error(typeof error === "string" && error ? error : "Something went wrong (HTTP " + response.status + "). Please try again.");
   }
   return data as T;
@@ -590,10 +633,12 @@ export function useAgentChat(options?: { endpoint?: string }) {
   const [chat, setChat] = useState(empty);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [draft, setDraft] = useState("");
   const lifecycle = useRef<AbortController | null>(null);
   const cursor = useRef(0);
   const source = useRef<EventSource | null>(null);
   const reconnect = useRef<(() => void) | null>(null);
+  const rehydrate = useRef<((id: string | null) => Promise<void>) | null>(null);
   const action = useRef<Promise<void> | null>(null);
   const conversationId = useRef<string | null>(null);
 
@@ -603,10 +648,11 @@ export function useAgentChat(options?: { endpoint?: string }) {
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 1000;
     const connect = () => {
-      if (ctrl.signal.aborted) return;
+      const id = conversationId.current;
+      if (ctrl.signal.aborted || id === null) return;
       clearTimeout(retry);
       source.current?.close();
-      const stream = new EventSource(endpoint + "/events?after=" + cursor.current);
+      const stream = new EventSource(endpoint + "/events?after=" + cursor.current + "&conversation=" + encodeURIComponent(id));
       source.current = stream;
       stream.onopen = () => { delay = 1000; };
       for (const type of eventTypes) {
@@ -623,41 +669,69 @@ export function useAgentChat(options?: { endpoint?: string }) {
           }
         });
       }
-      stream.onerror = () => {
-        // Normal disconnects reconnect natively with Last-Event-ID. A 404 on a
-        // brand new conversation closes EventSource until the first agent exists.
-        if (stream.readyState === EventSource.CLOSED && !ctrl.signal.aborted && source.current === stream) {
+      let probing = false;
+      stream.onerror = async () => {
+        if (probing || source.current !== stream || ctrl.signal.aborted) return;
+        probing = true;
+        try {
+          // EventSource hides the HTTP status. Check the cookie against this stream's conversation.
+          await json<ChatSnapshot>(endpoint + "/state", ctrl.signal, id);
+        } catch (error) {
+          if (error instanceof ConversationChanged && source.current === stream && !ctrl.signal.aborted) {
+            await hydrate(error.conversationId);
+          }
+        } finally { probing = false; }
+        // Transient disconnects reconnect natively. A closed source needs a new connection.
+        if (source.current === stream && stream.readyState === EventSource.CLOSED && !ctrl.signal.aborted) {
           retry = setTimeout(connect, delay);
           delay = Math.min(delay * 2, 30000);
         }
       };
     };
+    async function hydrate(id: string | null): Promise<void> {
+      clearTimeout(retry);
+      source.current?.close();
+      source.current = null;
+      conversationId.current = id;
+      cursor.current = 0;
+      setChat(empty());
+      setLoading(true);
+      try {
+        const snapshot = await json<ChatSnapshot>(endpoint + "/state", ctrl.signal, id);
+        if (ctrl.signal.aborted) return;
+        conversationId.current = snapshot.conversationId;
+        cursor.current = snapshot.cursor;
+        setChat(fromSnapshot(snapshot));
+        connect();
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        if (err instanceof ConversationChanged) return hydrate(err.conversationId);
+        setChat((prev) => ({ ...prev, error: describe(err) }));
+      }
+      setLoading(false);
+    }
     reconnect.current = connect;
-    setChat(empty());
-    setLoading(true);
+    rehydrate.current = hydrate;
     setSubmitting(false);
     action.current = null;
-    void json<ChatSnapshot>(endpoint + "/state", ctrl.signal).then((snapshot) => {
-      if (ctrl.signal.aborted) return;
-      conversationId.current = snapshot.conversationId;
-      cursor.current = snapshot.cursor;
-      setChat(fromSnapshot(snapshot));
-      connect();
-    }).catch((err) => {
-      if (!ctrl.signal.aborted) setChat((prev) => ({ ...prev, error: describe(err) }));
-    }).finally(() => { if (!ctrl.signal.aborted) setLoading(false); });
+    void hydrate(null);
     return () => {
       ctrl.abort();
       clearTimeout(retry);
       source.current?.close();
       source.current = null;
       reconnect.current = null;
+      rehydrate.current = null;
     };
   }, [endpoint]);
 
   // Serialize cookie-changing requests with other actions. A Stop clicked while
   // submit is being acknowledged should run as soon as that request returns.
-  async function mutate(work: (signal: AbortSignal) => Promise<void>, fail?: (chat: LiveChat) => LiveChat) {
+  async function mutate(
+    work: (signal: AbortSignal, visitor: string | null) => Promise<void>,
+    fail?: (chat: LiveChat) => LiveChat,
+    onChanged?: () => void,
+  ) {
     const signal = lifecycle.current?.signal;
     if (loading || !signal || signal.aborted) return;
     const visitor = conversationId.current;
@@ -666,9 +740,15 @@ export function useAgentChat(options?: { endpoint?: string }) {
       if (previous) await previous;
       if (signal.aborted || visitor !== conversationId.current) return;
       try {
-        await work(signal);
+        await work(signal, visitor);
       } catch (err) {
-        if (!signal.aborted) setChat((prev) => ({ ...(fail ? fail(prev) : prev), error: describe(err) }));
+        if (signal.aborted) return;
+        if (err instanceof ConversationChanged) {
+          onChanged?.();
+          if (visitor === conversationId.current) await rehydrate.current?.(err.conversationId);
+        } else if (visitor === conversationId.current) {
+          setChat((prev) => ({ ...(fail ? fail(prev) : prev), error: describe(err) }));
+        }
       }
     })();
     action.current = task;
@@ -678,15 +758,19 @@ export function useAgentChat(options?: { endpoint?: string }) {
   }
 
   const busy = chat.openRuns.length > 0 || !!chat.pendingInput;
-  async function send(text: string) {
+  async function send(message: string) {
     if (busy || action.current) return;
+    const text = message.trim();
     const lifecycleAtSend = lifecycle.current;
     const id = crypto.randomUUID();
-    await mutate(async (signal) => {
+    await mutate(async (signal, visitor) => {
+      if (draft === message) setDraft("");
       setSubmitting(true);
       setChat((prev) => ({ ...prev, error: null, messages: [...prev.messages, { role: "user", id, text, pending: true }] }));
-      const { runId } = await json<{ runId: string }>(endpoint + "/messages", signal, { text, clientMessageId: id });
-      if (signal.aborted) return;
+      const { runId } = await json<{ runId: string }>(endpoint + "/messages", signal, visitor, { text, clientMessageId: id });
+      if (signal.aborted || visitor !== conversationId.current) return;
+      // Recover history too if the last state read failed before opening a stream.
+      if (!source.current) return rehydrate.current?.(visitor);
       setChat((prev) => {
         const known = prev.messages.some((m) => m.id === "user-" + runId);
         const messages = known ? prev.messages.filter((m) => m.id !== id) : prev.messages.map((m) =>
@@ -695,25 +779,26 @@ export function useAgentChat(options?: { endpoint?: string }) {
         return { ...prev, messages, openRuns: observed || prev.openRuns.includes(runId) ? prev.openRuns : [...prev.openRuns, runId] };
       });
       if (source.current?.readyState !== EventSource.OPEN) reconnect.current?.();
-    }, (prev) => ({ ...prev, messages: prev.messages.filter((m) => m.id !== id) }));
+    }, (prev) => ({ ...prev, messages: prev.messages.filter((m) => m.id !== id) }),
+      () => setDraft((current) => current ? message + "\\n" + current : message));
     if (!lifecycleAtSend?.signal.aborted) setSubmitting(false);
   }
 
   async function stop() {
-    await mutate(async (signal) => { await json(endpoint + "/stop", signal, {}); });
+    await mutate(async (signal, visitor) => { await json(endpoint + "/stop", signal, visitor, {}); });
   }
 
   async function answer(reply: { approved?: boolean; answer?: string }) {
     const id = chat.pendingInput?.id;
-    if (id) await mutate(async (signal) => {
-      await json(endpoint + "/inputs/" + encodeURIComponent(id), signal, reply);
+    if (id) await mutate(async (signal, visitor) => {
+      await json(endpoint + "/inputs/" + encodeURIComponent(id), signal, visitor, reply);
     });
   }
 
   async function newConversation() {
-    await mutate(async (signal) => {
-      const next = await json<{ conversationId: string }>(endpoint + "/new", signal, {});
-      if (signal.aborted) return;
+    await mutate(async (signal, visitor) => {
+      const next = await json<{ conversationId: string }>(endpoint + "/new", signal, visitor, {});
+      if (signal.aborted || visitor !== conversationId.current) return;
       conversationId.current = next.conversationId;
       cursor.current = 0;
       setChat(empty());
@@ -724,7 +809,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
   const streaming = chat.messages.some((m) => m.role === "assistant" && m.streaming && m.text);
   const status: ChatStatus = loading ? "loading" : chat.pendingInput ? "waiting_for_input" : busy ? (streaming ? "streaming" : "thinking")
     : submitting ? "submitting" : chat.error ? "error" : "idle";
-  return { messages: chat.messages, status, pendingInput: chat.pendingInput, error: chat.error, busy, send, stop, answer, newConversation };
+  return { messages: chat.messages, status, pendingInput: chat.pendingInput, error: chat.error, busy, draft, setDraft, send, stop, answer, newConversation };
 }`);
 
   // The chat UI. CHAT_COPY in agent-chat.tsx holds every word it shows.
@@ -1277,7 +1362,7 @@ function InputRequest({
 }
 
 function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; error: string | null }) {
-  const [draft, setDraft] = useState("");
+  const { draft, setDraft } = chat;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const loading = chat.status === "loading";
   // The next message can be typed while a reply runs and sent once it is done.
@@ -1288,10 +1373,7 @@ function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; e
   }, [loading]);
 
   function submit() {
-    const text = draft.trim();
-    if (!text || !canSend) return;
-    setDraft("");
-    void chat.send(text);
+    if (canSend) void chat.send(draft);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {

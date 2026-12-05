@@ -4,12 +4,10 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { posix } from 'node:path';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import {
   type AppQuotaTier,
-  type AppRuntimeMode,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
 } from '../../../main/src/dynamic-worker-registry';
@@ -23,8 +21,7 @@ import {
   dynamicSecretsR2Key,
   type EncryptedSecretsEnvelope,
 } from './secret-crypto';
-import { generateDynamicWorkerWrapperSource, wrapperDiagnosticRevision } from './wrapper-generator';
-import { isReadOnlyVerificationApp } from './read-only-verification-auth';
+import { generateDynamicWorkerWrapperSource } from './wrapper-generator';
 
 export interface DynamicRuntimeExports {
   AIVirtualBinding?: (options: { props: Record<string, unknown> }) => unknown;
@@ -56,6 +53,7 @@ export interface BundleStoreEnv extends ObservabilityEnv {
   ORG?: DurableObjectNamespace<OrgDO>;
   USER_APP_LOADER?: WorkerLoader;
   MAIN_APP_BROKER?: Pick<Service<DynamicServiceBroker>, 'resolveLegacyIntegrationEnvVars'>;
+  /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET?: string;
 }
@@ -656,7 +654,7 @@ function buildVirtualBindingsEnv(
       });
     } else if (binding.type === 'assets' && exports.AssetsVirtualBinding) {
       result[binding.name] = exports.AssetsVirtualBinding({
-        props: { appId: record.appId },
+        props: { appId: record.appId, retryTransientRead: true },
       });
     } else if (binding.type === 'ai') {
       const aiFactory = resolveServiceFactory('AIVirtualBinding', exports, preferBroker);
@@ -678,7 +676,6 @@ interface DynamicWorkerOptions {
   quotaTier: AppQuotaTier;
   /** Explicit app override; undefined preserves inherited HTTP/facet limits. */
   cpuMs?: number;
-  runtimeMode?: AppRuntimeMode;
   quotaLimits?: ShardQuotaLimits | null;
   observedQuotaLimits?: ShardQuotaLimits | null;
   supervisorKey?: string;
@@ -687,9 +684,6 @@ interface DynamicWorkerOptions {
   dailyQuotaDay?: number;
   preferBroker?: boolean;
   enableLogsTail?: boolean;
-  /** Internal operator capability; omitted from tenant env and cache identities. */
-  verificationSecret?: string;
-  verificationStaging?: boolean;
 }
 
 export type LoadDynamicWorkerOptions = DynamicWorkerOptions & (
@@ -708,7 +702,6 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     envHash,
     quotaTier,
     cpuMs,
-    runtimeMode,
     quotaLimits,
     observedQuotaLimits,
     supervisorKey,
@@ -717,8 +710,6 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     dailyQuotaDay,
     preferBroker = false,
     enableLogsTail = false,
-    verificationSecret,
-    verificationStaging,
   } = opts;
 
   const { bundleSha, dispatchScriptName } = 'record' in opts ? opts.record : opts.bundleIdentity;
@@ -732,20 +723,14 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
   // Worker Loader caches code and limits together. Only explicit overrides change
   // the ID; unlisted apps must retain the existing warm isolate identity.
-  const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
-  const isolateId = (runtimeMode ? `${isolateIdBase}:${runtimeMode}` : isolateIdBase) + cpuSuffix + wrapperDiagnosticRevision(dispatchScriptName);
+  const isolateId = cpuMs === undefined ? isolateIdBase : `${isolateIdBase}:cpu${cpuMs}`;
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
-    const verificationEnabled = Boolean(supervisorKey && verificationSecret && isReadOnlyVerificationApp(record.dispatchScriptName, verificationStaging));
     const modules: Record<string, WorkerLoaderModule | string> = {
-      '__chiridion_wrapper.js': generateDynamicWorkerWrapperSource(record, verificationEnabled
-        ? { readOnlyCapability: verificationSecret } : undefined),
+      '__chiridion_wrapper.js': generateDynamicWorkerWrapperSource(record),
     };
     for (const [moduleName, module] of Object.entries(record.modules)) {
       const normalized = normalizeModuleName(moduleName);
-      if (verificationEnabled && posix.normalize('/' + normalized) === '/__chiridion_wrapper.js') {
-        throw new Error('Reserved Dynamic Worker wrapper module');
-      }
       modules[normalized] = toWorkerLoaderModule({ ...module, name: normalized });
     }
 
@@ -764,7 +749,6 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
           orgId: record.orgId,
           quotaTier,
           bundleR2Key: `dynamic-bundles/${encodeURIComponent(record.dispatchScriptName)}/${record.bundleSha}.json`,
-          runtimeMode,
           classNames: [...new Set(Object.values(record.doBindings))],
         },
       });

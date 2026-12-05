@@ -15,15 +15,6 @@ import {
   extractCodemodeLoaderBindingNames,
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
-import { createHash } from 'node:crypto';
-import { quotaExceededMessage } from './quota-policy';
-import { SNAPSHOT_SCHEMA_SQL } from './read-only-snapshot';
-import { READ_ONLY_SNAPSHOT_HELPERS_SOURCE } from './read-only-snapshot-helpers.generated';
-
-/** Force regeneration of the temporary instrumented wrappers on dispatcher deploy. */
-export function wrapperDiagnosticRevision(_app: string): string {
-  return '';
-}
 
 function quotedModuleSpecifier(moduleName: string): string {
   return JSON.stringify(moduleName.startsWith('.') ? moduleName : `./${moduleName}`);
@@ -70,78 +61,45 @@ export function isDbReclaimSql(query: unknown): boolean {
 
 export function generateDynamicWorkerWrapperSource(
   record: DynamicWorkerBundleRecord,
-  options?: { readOnlyCapability?: string },
 ): string {
-  const readOnlyCapability = options?.readOnlyCapability;
-  const readOnlyEnabled = typeof readOnlyCapability === 'string' && readOnlyCapability.length > 0;
   const classNames = [...new Set(Object.values(record.doBindings))];
   for (const className of classNames) {
     assertValidClassIdentifier(className);
   }
   const codemodeBindingNames = extractCodemodeLoaderBindingNames(record.bindings);
-  const diagnosticConfig = wrapperDiagnosticRevision(record.dispatchScriptName) ? {
-    appHash: createHash('sha256').update(record.dispatchScriptName).digest('hex').slice(0, 24),
-    classHashes: Object.fromEntries(classNames.map((name) => [name, createHash('sha256').update(name).digest('hex').slice(0, 24)])),
-  } : null;
 
   const durableObjectExports = classNames
     .map(
       (className) =>
         `export class ${className} extends ChiridionMeteredDurableObject {\n` +
-        (readOnlyEnabled ? `  constructor(...args) {\n` +
-          `    if (_getPrototypeOf(ChiridionMeteredDurableObject) !== DurableObject) throw new _TypeError("SNAPSHOT_CLASS_TAMPERED");\n` +
-          `    let eligible = false;\n` +
-          `    try { assertReadOnlySnapshotPrimordials(); const guard = _apply(_wmGet, readOnlyClassGuards, [new.target]); eligible = !!guard && guard(); } catch {}\n` +
-          `    const instance = readOnlyConstruct(ChiridionMeteredDurableObject, args, new.target);\n` +
-          `    if (eligible) {\n` +
-          `      // Bootstrap only this opted destination's native cursor descriptors before customer code runs.\n` +
-          `      // Do not iterate the SELECT cursor or charge customer SQL metrics.\n` +
-          `      try {\n` +
-          `        const sql = _apply(_wmGet, doSqlInstances, [instance]);\n` +
-          `        const entry = sql && _apply(_wmGet, meteredSqlInstances, [sql]);\n` +
-          `        if (entry && typeof entry.nativeExec === "function") readOnlyCursorObserver.capture(_apply(entry.nativeExec, sql, ["SELECT 1"]));\n` +
-          `      } catch {}\n` +
-          `      _apply(_wmSet, readOnlyEligibleInstances, [instance, true]);\n` +
-          `    }\n` +
-          `    return readOnlyPreventExtensions(instance);\n` +
-          `  }\n` : '') +
         `  static __chiridionClassName = ${JSON.stringify(className)};\n` +
         `}`,
     )
     .join('\n\n');
 
+  // Keep the embedded quota message in sync with quota-policy.ts. Static source
+  // keeps dispatcher bundler helpers out of the separate tenant isolate while
+  // preserving the production wrapper bytes from before snapshot verification.
   return `
 import { DurableObject } from "cloudflare:workers";
 
 const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
-const ROUTER_DIAGNOSTIC = ${JSON.stringify(diagnosticConfig)};
-const quotaExceededMessage = ${quotaExceededMessage.toString()};${readOnlyEnabled ? `
-const {
-  assertReadOnlySnapshotPrimordials,
-  readOnlyCursorObserver,
-  createReadOnlyPrototypeGuard,
-  readOnlySnapshotQuery,
-  finishReadOnlySqlSnapshot,
-} = (() => {
-${READ_ONLY_SNAPSHOT_HELPERS_SOURCE}
-  const assertReadOnlySnapshotPrimordials = createReadOnlySnapshotGuard();
-  return {
-    assertReadOnlySnapshotPrimordials,
-    readOnlyCursorObserver: createReadOnlyCursorObserver(assertReadOnlySnapshotPrimordials),
-    createReadOnlyPrototypeGuard,
-    readOnlySnapshotQuery,
-    finishReadOnlySqlSnapshot,
-  };
-})();
-const readOnlyClassGuards = new WeakMap();
-const readOnlyEligibleInstances = new WeakMap();
-const SNAPSHOT_SCHEMA_SQL = ${JSON.stringify(SNAPSHOT_SCHEMA_SQL)};
-const readOnlySnapshotCapability = ${JSON.stringify(readOnlyCapability)};
-const readOnlyConstruct = Reflect.construct;
-const readOnlyPreventExtensions = Object.preventExtensions;
-const snapshotCharCodeAt = String.prototype.charCodeAt;
-const SnapshotError = Error;` : ''}
+const quotaExceededMessage = function quotaExceededMessage(tier, reason = "") {
+  const prefix = \`This app reached its \${tier} plan's \`;
+  if (reason.includes("daily") || reason === "daily_alarms") {
+    const resource2 = reason === "daily_alarms" ? "daily scheduled-task limit" : "daily database limit";
+    return \`\${prefix}\${resource2}. It resets at midnight UTC; upgrade the plan for higher limits.\`;
+  }
+  if (reason === "db_size_bytes") {
+    return \`\${prefix}database storage limit. Free up database space or upgrade the plan for higher limits.\`;
+  }
+  if (reason === "alarm_interval") {
+    return \`\${prefix}scheduled-task frequency limit. Schedule tasks less often or upgrade the plan for higher limits.\`;
+  }
+  const resource = reason.includes("subrequest") ? "outbound request limit" : reason.includes("hop") ? "Durable Object call limit" : "database limit";
+  return \`\${prefix}\${resource} for one request. Reduce the work per request or upgrade the plan for higher limits.\`;
+};
 
 // Snapshot primordials before dynamic user module import so isolate global or
 // prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.
@@ -172,40 +130,6 @@ const _strIncludes = String.prototype.includes;
 const _reExec = RegExp.prototype.exec;
 const _trailingSemiRe = /;+\\s*$/;
 const _isDbReclaimRe = /^(?:DELETE\\b|VACUUM\\b|DROP\\s+(?:TABLE|INDEX|TRIGGER|VIEW)\\b|PRAGMA\\s+(?:incremental_vacuum|freelist_count|page_count|page_size|table_info|index_list)\\b)/i;
-
-// No tenant object ids, method names, arguments, values, or error text leave here.
-function appDiagnostic(component, className) {
-  if (!ROUTER_DIAGNOSTIC) return undefined;
-  try {
-    const startedAt = Date.now();
-    const context = { traceId: crypto.randomUUID(), startedAt };
-    const spanId = crypto.randomUUID();
-    return {
-      context,
-      phase(phase, fields = {}) {
-        try {
-          console.log("tenant_router_diagnostic", {
-            ...fields, event: "tenant_router_diagnostic", version: 1, component, phase,
-            traceId: context.traceId, spanId, appHash: ROUTER_DIAGNOSTIC.appHash,
-            classHash: ROUTER_DIAGNOSTIC.classHashes[className],
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            traceElapsedMs: Math.max(0, Date.now() - context.startedAt),
-          });
-        } catch {}
-      },
-      error(phase, error) {
-        let errorName = "Error", errorCode = "RPC_FAILURE";
-        try {
-          const name = Object.getOwnPropertyDescriptor(error, "name")?.value;
-          if (["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "AbortError", "TimeoutError", "DataCloneError"].includes(name)) errorName = name;
-          const code = Object.getOwnPropertyDescriptor(error, "code")?.value;
-          if (["DYNAMIC_MIGRATION_PENDING", "CHIRIDION_QUOTA_EXCEEDED"].includes(code)) errorCode = code;
-        } catch {}
-        this.phase(phase, { errorName, errorCode });
-      },
-    };
-  } catch { return undefined; }
-}
 
 class QuotaExceededError extends Error {
   constructor(tier, reason, limit, observed) {
@@ -249,30 +173,13 @@ class DynamicDurableObjectStub {
     );
   }
   __rpc(method, args) {
-    const diagnostic = appDiagnostic("app.doRpc", this.__className);
-    if (!diagnostic) return this.__router.rpcObject(
+    return this.__router.rpcObject(
       this.__appId,
       this.__className,
       this.id.toString(),
       method,
       args,
     );
-    // Return the observed chain itself: no detached/un-awaited observer promise.
-    return (async () => {
-      diagnostic.phase("call.before");
-      try {
-        const call = this.__router.rpcObject(this.__appId, this.__className, this.id.toString(), method, args, diagnostic.context);
-        diagnostic.phase("call.created");
-        const result = await call;
-        diagnostic.phase("call.fulfilled", { valueType: typeof result });
-        diagnostic.phase("return");
-        return result;
-      } catch (error) {
-        diagnostic.error("call.rejected", error);
-        diagnostic.phase("throw");
-        throw error;
-      }
-    })();
   }
 }
 
@@ -710,7 +617,7 @@ function installNativeStoragePatches(ctx, env, meter) {
                   throw new _TypeError("Illegal invocation");
                 }
                 entry.meter.checkDbSize(this, query);
-                const rawCursor = _apply(entry.nativeExec, this, arguments);${readOnlyEnabled ? '\n                readOnlyCursorObserver.capture(rawCursor);' : ''}
+                const rawCursor = _apply(entry.nativeExec, this, arguments);
                 return createMeteredSqlCursor(rawCursor, entry.meter);
               },
             });
@@ -730,7 +637,7 @@ function installNativeStoragePatches(ctx, env, meter) {
         writable: false,
         value: function meteredExec(query) {
           meter.checkDbSize(sql, query);
-          const rawCursor = _apply(nativeExec, sql, arguments);${readOnlyEnabled ? '\n          readOnlyCursorObserver.capture(rawCursor);' : ''}
+          const rawCursor = _apply(nativeExec, sql, arguments);
           return createMeteredSqlCursor(rawCursor, meter);
         },
       });
@@ -926,31 +833,7 @@ class ChiridionMeteredDurableObject extends DurableObject {
     };
   }
 
-${readOnlyEnabled ? `  async __chiridionReadOnlySnapshot(capability, maxBytes) {
-    const expected = readOnlySnapshotCapability;
-    if (typeof expected !== "string" || typeof capability !== "string" || expected.length !== capability.length) {
-      throw new SnapshotError("SNAPSHOT_AUTH_REQUIRED");
-    }
-    let different = 0;
-    for (let i = 0; i < expected.length; i += 1) {
-      different |= _apply(snapshotCharCodeAt, expected, [i]) ^ _apply(snapshotCharCodeAt, capability, [i]);
-    }
-    if (different !== 0) throw new SnapshotError("SNAPSHOT_AUTH_REQUIRED");
-    if (_apply(_wmGet, readOnlyEligibleInstances, [this]) !== true) throw new SnapshotError("SNAPSHOT_CONSTRUCTOR_UNTRUSTED");
-    assertReadOnlySnapshotPrimordials();
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024) throw new SnapshotError("SNAPSHOT_BUDGET_INVALID");
-    const sql = _apply(_wmGet, doSqlInstances, [this]);
-    const entry = sql && _apply(_wmGet, meteredSqlInstances, [sql]);
-    if (!entry || typeof entry.nativeExec !== "function") throw new SnapshotError("SNAPSHOT_SQL_UNAVAILABLE");
-    const read = (query) => readOnlyCursorObserver.read(entry.nativeExec, sql, query, maxBytes);
-    const schema = read(SNAPSHOT_SCHEMA_SQL).rows.map((row) => ({ name: row[0], sql: row[1] }));
-    const columns = schema.map((table) => read('SELECT * FROM "' + table.name.replace(/"/g, '""') + '" LIMIT 0').columns);
-    const result = read(readOnlySnapshotQuery(schema, columns));
-    // Every native SQL read finishes synchronously before hashing yields.
-    return finishReadOnlySqlSnapshot(schema, result, maxBytes, assertReadOnlySnapshotPrimordials);
-  }
-
-` : ''}  async __getUserInstance() {
+  async __getUserInstance() {
     if (!this.__userInstancePromise) {
       this.__userInstancePromise = getUserModule().then((mod) => {
         const className = this.constructor.__chiridionClassName;
@@ -1025,64 +908,27 @@ ${readOnlyEnabled ? `  async __chiridionReadOnlySnapshot(capability, maxBytes) {
   }
 
   async __chiridionCallMethod(method, args) {
-    const diagnostic = appDiagnostic("app.facetRpc", this.constructor.__chiridionClassName);
     this.__beginEvent();
-    diagnostic?.phase("loader.before");
-    try {
-      const instance = await this.__getUserInstance();
-      diagnostic?.phase("loader.after");
-      const fn = instance?.[method];
-      if (typeof fn !== "function") {
-        throw new Error("Durable Object method not found: " + method);
-      }
-      if (!diagnostic) return fn.apply(instance, args);
-      diagnostic.phase("handler.before");
-      const result = await fn.apply(instance, args);
-      diagnostic.phase("handler.after", { valueType: typeof result });
-      diagnostic.phase("return");
-      return result;
-    } catch (error) {
-      diagnostic?.error("error", error);
-      diagnostic?.phase("throw");
-      throw error;
+    const instance = await this.__getUserInstance();
+    const fn = instance?.[method];
+    if (typeof fn !== "function") {
+      throw new Error("Durable Object method not found: " + method);
     }
+    return fn.apply(instance, args);
   }
 }
 
-${readOnlyEnabled ? `const readOnlySnapshotMethod = ChiridionMeteredDurableObject.prototype.__chiridionReadOnlySnapshot;
-_defineProperty(ChiridionMeteredDurableObject.prototype, "__chiridionReadOnlySnapshot", {
-  value: readOnlySnapshotMethod, writable: false, configurable: false,
-});
-
-` : ''}${durableObjectExports}${readOnlyEnabled ? classNames.map((className) => `
-_defineProperty(${className}.prototype, "__chiridionReadOnlySnapshot", {
-  value: readOnlySnapshotMethod, writable: false, configurable: false,
-});
-_apply(_wmSet, readOnlyClassGuards, [${className}, createReadOnlyPrototypeGuard(${className}.prototype)]);`).join('') : ''}
+${durableObjectExports}
 
 export default {
   async fetch(request, env, ctx) {
-    const diagnostic = appDiagnostic("app.fetch");
     const tenantEnv = buildTenantEnv(env);
-    diagnostic?.phase("loader.before");
-    try {
-      const mod = await getUserModule();
-      diagnostic?.phase("loader.after");
-      const handler = mod.default;
-      if (!handler || typeof handler.fetch !== "function") {
-        return new Response("User worker default fetch handler not found", { status: 500 });
-      }
-      if (!diagnostic) return handler.fetch(request, tenantEnv, ctx);
-      diagnostic.phase("handler.before");
-      const response = await handler.fetch(request, tenantEnv, ctx);
-      diagnostic.phase("handler.after");
-      diagnostic.phase("return");
-      return response;
-    } catch (error) {
-      diagnostic?.error("error", error);
-      diagnostic?.phase("throw");
-      throw error;
+    const mod = await getUserModule();
+    const handler = mod.default;
+    if (!handler || typeof handler.fetch !== "function") {
+      return new Response("User worker default fetch handler not found", { status: 500 });
     }
+    return handler.fetch(request, tenantEnv, ctx);
   },
 };
 `;

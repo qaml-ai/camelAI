@@ -1,18 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { deployWorkerModulesDirect } from "../src/direct-dispatch-deploy";
-import { dynamicBundleObjectKey, dynamicCutoverPointerKey } from "../src/dynamic-worker-registry";
 
 const scriptName = "tracker";
 const dispatchScriptName = "tracker--acme85";
-const pointerKey = dynamicCutoverPointerKey(dispatchScriptName);
 
 function makeEnv(options: {
   kv?: Record<string, string>;
   kvGet?: (key: string) => Promise<string | null>;
   r2?: Record<string, string>;
   r2Get?: (key: string) => Promise<{ text(): Promise<string> } | null>;
-  newAppsDynamic?: boolean;
 }) {
   const kv = new Map(Object.entries(options.kv ?? {}));
   const r2 = new Map(Object.entries(options.r2 ?? {}));
@@ -22,7 +19,6 @@ function makeEnv(options: {
     CF_ACCOUNT_ID: "account-id",
     CF_DISPATCH_NAMESPACE: "dispatch-ns",
     CF_WORKER_NAME: "chiridion-app",
-    ...(options.newAppsDynamic ? { DYNAMIC_WORKERS_NEW_APPS_ENABLED: "true" } : {}),
     APP_KV: {
       get: vi.fn(options.kvGet ?? (async (key: string) => kv.get(key) ?? null)),
       put: vi.fn(async (key: string, value: string) => { kv.set(key, value); }),
@@ -58,82 +54,33 @@ function deploy(env: ReturnType<typeof makeEnv>["env"], fetcher: ReturnType<type
   }, { fetcher: fetcher as unknown as typeof fetch });
 }
 
-const wfpRecord = JSON.stringify({ org_id: "org-1", org_slug: "acme85", is_public: true, runtime_mode: "wfp" });
-const migratingRecord = JSON.stringify({
-  org_id: "org-1", org_slug: "acme85", is_public: true, runtime_mode: "dynamic_migrating",
-  bundle_r2_key: dynamicBundleObjectKey(dispatchScriptName, "0123456789abcdef"),
-});
+describe("deployWorkerModulesDirect always publishes Dynamic Workers", () => {
+  it.each([undefined, "wfp", "dynamic_migrating", "dynamic", "unknown"])(
+    "ignores stored runtime_mode=%s for deployment routing",
+    async (runtimeMode) => {
+      const { env, fetcher } = makeEnv({ kv: {
+        [`script:${dispatchScriptName}`]: JSON.stringify({ org_id: "org-1", runtime_mode: runtimeMode }),
+      } });
+      const result = await deploy(env, fetcher);
+      expect(result).toMatchObject({ success: true, result: { source: "dynamic" }, sideEffects: { dynamicBundle: { runtime_mode: "dynamic" } } });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(env.APP_KV.get).not.toHaveBeenCalledWith(`script:${dispatchScriptName}`);
+      expect(env.R2_BUCKET.put).toHaveBeenCalledWith(
+        expect.stringMatching(/^dynamic-bundles\//), expect.any(String), expect.any(Object),
+      );
+    },
+  );
 
-describe("deployWorkerModulesDirect runtime-state resolution", () => {
-  it("fails the deploy when the runtime registry cannot be read instead of guessing the runtime", async () => {
-    const { env, fetcher } = makeEnv({
-      kvGet: async () => { throw new Error("KV unavailable"); },
-      newAppsDynamic: true,
-    });
-
-    await expect(deploy(env, fetcher)).rejects.toThrow(
-      `Deploy blocked: could not read the app runtime registry for ${dispatchScriptName}: KV unavailable`,
-    );
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(env.R2_BUCKET.put).not.toHaveBeenCalled();
-    expect(env.APP_KV.put).not.toHaveBeenCalled();
-  });
-
-  it("fails the deploy on an unreadable registry record", async () => {
-    const { env, fetcher } = makeEnv({ kv: { [`script:${dispatchScriptName}`]: "{not json" } });
-    await expect(deploy(env, fetcher)).rejects.toThrow(/Deploy blocked: app runtime registry record .* is unreadable/);
+  it("does not require a legacy registry record or runtime-selection flag", async () => {
+    const { env, fetcher } = makeEnv({ kvGet: async () => { throw new Error("legacy registry unavailable"); } });
+    expect((await deploy(env, fetcher)).success).toBe(true);
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it("keeps a dynamic_migrating app in dynamic_migrating mode", async () => {
-    const { env, fetcher } = makeEnv({ kv: { [`script:${dispatchScriptName}`]: migratingRecord } });
-
-    const result = await deploy(env, fetcher);
-
-    expect(result.success).toBe(true);
-    expect(result.result).toMatchObject({ source: "dynamic" });
-    expect(result.sideEffects.dynamicBundle).toMatchObject({ runtime_mode: "dynamic_migrating" });
+  it("ignores an old R2 cutover pointer", async () => {
+    const { env, fetcher } = makeEnv({ r2Get: async () => { throw new Error("legacy pointer unavailable"); } });
+    expect((await deploy(env, fetcher)).sideEffects.dynamicBundle?.runtime_mode).toBe("dynamic");
+    expect(env.R2_BUCKET.get).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
-    // KV already answered: the cutover pointer is not consulted.
-    expect(env.R2_BUCKET.get).not.toHaveBeenCalledWith(pointerKey);
-  });
-
-  it("treats an existing cutover pointer as dynamic while KV still says wfp", async () => {
-    const { env, fetcher } = makeEnv({
-      kv: { [`script:${dispatchScriptName}`]: wfpRecord },
-      r2: { [pointerKey]: migratingRecord },
-    });
-
-    const result = await deploy(env, fetcher);
-
-    expect(result.success).toBe(true);
-    expect(result.result).toMatchObject({ source: "dynamic" });
-    expect(result.sideEffects.dynamicBundle).toMatchObject({ runtime_mode: "dynamic_migrating" });
-    // The WfP upload would have overwritten the export shim that still serves the migration.
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(env.R2_BUCKET.get).toHaveBeenCalledWith(pointerKey);
-  });
-
-  it("fails the deploy when the cutover pointer cannot be read", async () => {
-    const { env, fetcher } = makeEnv({
-      kv: { [`script:${dispatchScriptName}`]: wfpRecord },
-      r2Get: async () => { throw new Error("R2 unavailable"); },
-    });
-    await expect(deploy(env, fetcher)).rejects.toThrow(
-      `Deploy blocked: could not read the Dynamic Workers cutover pointer for ${dispatchScriptName}: R2 unavailable`,
-    );
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it("still takes the WfP path for a wfp app with no pointer", async () => {
-    const { env, fetcher } = makeEnv({ kv: { [`script:${dispatchScriptName}`]: wfpRecord } });
-    fetcher.mockResolvedValue(Response.json({ success: true, result: { id: "version-1" } }));
-
-    const result = await deploy(env, fetcher);
-
-    expect(result.success).toBe(true);
-    expect(result.result).not.toMatchObject({ source: "dynamic" });
-    expect(fetcher).toHaveBeenCalled();
-    expect(env.R2_BUCKET.get).toHaveBeenCalledWith(pointerKey);
   });
 });

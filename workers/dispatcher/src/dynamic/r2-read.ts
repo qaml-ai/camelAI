@@ -1,4 +1,4 @@
-type DynamicR2ReadOperation = 'bundle' | 'migrated_secrets' | 'hex_routing_marker' | 'cutover_pointer';
+type DynamicR2ReadOperation = 'asset' | 'bundle' | 'migrated_secrets' | 'hex_routing_marker';
 type R2RetryKind = 'internal' | 'unavailable' | 'network' | 'http_5xx';
 
 const RETRY_DELAYS_MS = [50, 150] as const;

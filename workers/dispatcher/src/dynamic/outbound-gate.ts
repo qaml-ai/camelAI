@@ -8,7 +8,6 @@
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
-import { MIGRATION_SIG_HEADER, MIGRATION_TS_HEADER } from './migration-protocol';
 import { currentUtcDayBucket, emitAppUsageMetric, observedQuotaLimitsForTier, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
 export interface OutboundGateEnv extends AppTierQuotaEnv {
@@ -255,8 +254,8 @@ export class OutboundGate extends WorkerEntrypoint<OutboundGateEnv, OutboundGate
     budgetState.count = requestCount;
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-do-bridge');
-    headers.delete(MIGRATION_SIG_HEADER);
-    headers.delete(MIGRATION_TS_HEADER);
+    headers.delete('x-chiridion-migration-sig');
+    headers.delete('x-chiridion-migration-ts');
     let method = request.method;
     let body: ReadableStream | null = method !== 'GET' && method !== 'HEAD' ? request.body : null;
     let url = check.url;

@@ -15,7 +15,6 @@
 		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"MAIN_APP_URL": "https://staging.camelai.dev",
-		"READ_ONLY_VERIFICATION_STAGING": true,
 		"CF_GATEWAY_NAME": "chiridion"
 	},
 	"worker_loaders": [
@@ -39,6 +38,7 @@
 		// Fallback origin for Cloudflare for SaaS custom hostnames
 		{ "pattern": "custom-domains.staging.camelai.app", "custom_domain": true }
 	],
+	// Read-only imported name lookup; user requests always run as Dynamic Workers.
 	"dispatch_namespaces": [
 		{
 			"binding": "DISPATCHER",

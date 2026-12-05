@@ -6,7 +6,11 @@ import {
   type SelfhostAssetsRecord,
 } from "../src/selfhost-assets-registry.js";
 
-function makeBinding(record: SelfhostAssetsRecord | null, objects: Record<string, string> = {}) {
+function makeBinding(
+  record: SelfhostAssetsRecord | null,
+  objects: Record<string, string> = {},
+  retryTransientRead = false,
+) {
   const kvGet = vi.fn(async (key: string) =>
     record && key === selfhostAssetsKey(record.appId) ? JSON.stringify(record) : null,
   );
@@ -21,7 +25,7 @@ function makeBinding(record: SelfhostAssetsRecord | null, objects: Record<string
   });
 
   const service = new AssetsVirtualBinding(
-    { props: { appId: record?.appId ?? "app-1" } } as unknown as ExecutionContext,
+    { props: { appId: record?.appId ?? "app-1", retryTransientRead } } as unknown as ExecutionContext,
     {
       APP_KV: { get: kvGet } as unknown as KVNamespace,
       R2_BUCKET: { get: r2Get } as unknown as R2Bucket,
@@ -49,9 +53,13 @@ describe("AssetsVirtualBinding", () => {
     },
   );
 
-  it("serves valid percent-encoded asset paths", async () => {
+  it.each([
+    { name: "serves valid percent-encoded asset paths", retryTransientRead: false, expectedReads: 1 },
+    { name: "serves an asset after a transient dispatcher R2 failure", retryTransientRead: true, expectedReads: 2 },
+  ])("$name", async ({ retryTransientRead, expectedReads }) => {
     const hash = "hash-hello";
-    const { service } = makeBinding(
+    const objectKey = selfhostAssetObjectKey("app-1", hash);
+    const { service, r2Get } = makeBinding(
       {
         schemaVersion: 1,
         appId: "app-1",
@@ -60,13 +68,19 @@ describe("AssetsVirtualBinding", () => {
           "hello world.txt": { hash, contentType: "text/plain" },
         },
       },
-      { [selfhostAssetObjectKey("app-1", hash)]: "hello!" },
+      { [objectKey]: "hello!" },
+      retryTransientRead,
     );
+    if (retryTransientRead) {
+      r2Get.mockRejectedValueOnce(new Error("get: The service is temporarily unavailable. (10043)"));
+    }
 
     const response = await service.fetch(new Request("https://app.example/hello%20world.txt"));
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("hello!");
     expect(response.headers.get("content-type")).toBe("text/plain");
+    expect(r2Get).toHaveBeenCalledTimes(expectedReads);
+    expect(r2Get).toHaveBeenLastCalledWith(objectKey);
   });
 });

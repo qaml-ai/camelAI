@@ -1,25 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { legacyBareCandidate } from '../workers/dispatcher/src/dynamic/hex-routing';
-import { verifySqliteSequenceParity } from '../workers/dispatcher/src/dynamic/migration-protocol';
 import {
   assertValidClassIdentifier,
   generateDynamicWorkerWrapperSource,
 } from '../workers/dispatcher/src/dynamic/wrapper-generator';
-
-const HEX_A = 'a'.repeat(64);
-
-describe('Bug 1: legacyBareCandidate rejects empty and colliding names', () => {
-  it('returns bare candidate only for non-colliding canonical names', () => {
-    expect(legacyBareCandidate('name:room')).toBe('room');
-    expect(legacyBareCandidate('name:room with spaces')).toBe('room with spaces');
-    expect(legacyBareCandidate('name:')).toBeUndefined();
-    expect(legacyBareCandidate(`name:${HEX_A}`)).toBeUndefined();
-    expect(legacyBareCandidate(`name:${HEX_A.toUpperCase()}`)).toBeUndefined();
-    expect(legacyBareCandidate('name:name:nested')).toBeUndefined();
-    expect(legacyBareCandidate('name:unique:abc')).toBeUndefined();
-    expect(legacyBareCandidate('room')).toBeUndefined();
-  });
-});
 
 describe('Bug 3: assertValidClassIdentifier rejects injection payloads', () => {
   it('accepts valid JS class identifiers and rejects invalid ones', () => {
@@ -615,33 +598,5 @@ describe('Bug 5: SqlStorage.prototype.exec metering and quota lockdown', () => {
     mutableCandidate.maxDbSizeBytes = 0;
     mutableEnforced.maxDbSizeBytes = 0;
     expect(() => enforcedSql.exec('INSERT INTO t VALUES (1)')).toThrow(/plan's database storage limit/);
-  });
-});
-
-describe('Bug 6: verifySqliteSequenceParity', () => {
-  it('enforces identical sqlite_sequence rules across supervisor and completion verification', () => {
-    expect(verifySqliteSequenceParity(['items'], [{ name: 'items', seq: 5 }], [{ name: 'items', seq: 5 }]))
-      .toEqual({ ok: true });
-    expect(verifySqliteSequenceParity(['unused'], [], [])).toEqual({ ok: true });
-    expect(verifySqliteSequenceParity(['items'], [], [{ name: 'extra', seq: 1 }]))
-      .toEqual({ ok: false, reason: 'mismatch' });
-    expect(verifySqliteSequenceParity(['items'], [{ name: 'items', seq: 5 }], []))
-      .toEqual({ ok: false, reason: 'mismatch' });
-    expect(
-      verifySqliteSequenceParity(
-        ['items'],
-        [{ name: 'items', seq: 1 }, { name: 'items', seq: 1 }],
-        [{ name: 'items', seq: 1 }],
-      ),
-    ).toEqual({ ok: false, reason: 'duplicate' });
-    expect(
-      verifySqliteSequenceParity(
-        ['items'],
-        [{ name: 'items', seq: 1 }],
-        [{ name: 'items', seq: 1 }, { name: 'items', seq: 1 }],
-      ),
-    ).toEqual({ ok: false, reason: 'duplicate' });
-    expect(verifySqliteSequenceParity(['items'], [{ name: 'items', seq: -1 }], [{ name: 'items', seq: -1 }]))
-      .toEqual({ ok: false, reason: 'mismatch' });
   });
 });

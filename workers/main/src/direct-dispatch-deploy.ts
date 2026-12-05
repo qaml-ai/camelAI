@@ -1,5 +1,3 @@
-import { waitUntil } from "cloudflare:workers";
-
 import {
   mapVirtualizedBindings,
   validateBindings,
@@ -19,25 +17,17 @@ import {
 } from "./selfhost-worker-registry.js";
 import {
   dynamicBundleObjectKey,
-  dynamicCutoverPointerKey,
   extractHasAssetsBinding,
   extractHasCodemodeLoaderBinding,
   extractLocalDoBindings,
-  isDynamicRuntimeMode,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerRegistryFields,
 } from "./dynamic-worker-registry.js";
-import { resolveUploadedDispatchScriptVersion, withUsageGuardTracing } from "./usage-guard-config.js";
 import {
   userAppCostControlsConfig,
   userAppCostControlsForScript,
-  withUserAppCostControls,
   type UserAppCostControlsEnv,
 } from "./user-app-cost-controls.js";
-import {
-  acquireUsageGuardOperationLeaseWithRetry,
-  releaseUsageGuardOperationLease,
-} from "./usage-guard-state.js";
 
 const DIRECT_DEPLOY_WRITE_CONCURRENCY = 16;
 const CLOUDFLARE_STATIC_ASSET_MAX_BYTES = 25 * 1024 * 1024;
@@ -50,19 +40,12 @@ const CLOUDFLARE_STATIC_ASSET_MAX_BYTES = 25 * 1024 * 1024;
 // if every asset were read up front (see collectWorkerBundleFromSandbox).
 const DIRECT_DEPLOY_ASSET_BATCH_SIZE = 8;
 
-// Cloudflare's assets-upload-session groups files into buckets that each must
-// upload as a single multipart request, so one bucket's payloads are the
-// irreducible memory floor. Uploading buckets one at a time keeps peak memory
-// to a single bucket (plus base64 overhead) instead of every bucket at once.
-const DIRECT_DEPLOY_ASSET_UPLOAD_CONCURRENCY = 1;
-
 export interface DirectDispatchDeployEnv extends UserAppCostControlsEnv {
   CF_API_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
   CF_DISPATCH_NAMESPACE?: string;
   CF_WORKER_NAME?: string;
   TAIL_WORKER_NAME?: string;
-  DYNAMIC_WORKERS_NEW_APPS_ENABLED?: string;
   APP_KV?: KVNamespace;
   APP_DB?: D1Database;
   R2_BUCKET?: R2Bucket;
@@ -86,11 +69,6 @@ export interface DirectWorkerMetadata {
   [key: string]: unknown;
 }
 
-interface NativeAssetsUploadResult {
-  jwt: string;
-  assetCount: number;
-}
-
 /**
  * A deploy asset the pipeline reads on demand rather than buffering up front.
  * `read()` fetches the bytes from wherever they live (build sandbox, R2), so an
@@ -102,24 +80,6 @@ export interface DirectDeployAsset {
   path: string;
   contentType?: string;
   size: number;
-  read(): Promise<Uint8Array>;
-}
-
-/**
- * The hash/size fingerprint of a deploy asset, computed once in a bounded batch
- * that releases the asset bytes before the next batch. It retains only the
- * lazy `read()` handle (no bytes/base64), so a full list of prepared assets is
- * cheap to hold; the native upload and R2 rollback passes re-read each asset on
- * demand from this handle.
- */
-interface PreparedDirectAsset {
-  path: string;
-  normalizedPath: string;
-  cfPath: string;
-  contentType?: string;
-  size: number;
-  cfHash: string;
-  r2Hash: string;
   read(): Promise<Uint8Array>;
 }
 
@@ -196,23 +156,9 @@ export interface DirectDeployArtifactCacheRecord {
   assetsRecord: SelfhostAssetsRecord | null;
 }
 
-type AssetUploadSessionResult = {
-  jwt?: string;
-  buckets?: string[][];
-};
-
-type AssetUploadResult = {
-  jwt?: string;
-};
-
 type PreparedDeployArtifactCache = {
   key: string;
   record: Promise<DirectDeployArtifactCacheRecord>;
-};
-
-type CloudflareResultRead<T> = {
-  result: T | null;
-  errorText?: string;
 };
 
 export async function deployWorkerModulesDirect(
@@ -243,11 +189,6 @@ export async function deployWorkerModulesDirect(
     `Skipped static asset ${JSON.stringify(asset.path)} (${formatMiB(asset.size)} MiB, ${asset.size} bytes): ` +
     `Cloudflare Workers allows at most 25 MiB per asset. The deployed app will return 404 for this file.`
   );
-  const cfApiToken = env.CF_API_TOKEN?.trim();
-  const accountId = env.CF_ACCOUNT_ID?.trim();
-  const dispatchNamespace = env.CF_DISPATCH_NAMESPACE?.trim();
-  const workerServiceName = env.CF_WORKER_NAME?.trim();
-  const tailWorkerName = env.TAIL_WORKER_NAME?.trim();
   if (!request.modules.some((module) => module.name === request.metadata.main_module)) {
     throw new Error(`Direct deploy bundle is missing main module: ${request.metadata.main_module}`);
   }
@@ -285,217 +226,17 @@ export async function deployWorkerModulesDirect(
       options,
     );
   }
-  const existingRuntime = await resolveExistingRuntimeState(env, dispatchScriptName);
-  const shouldDeployDynamic =
-    existingRuntime.dynamicMode !== null ||
-    (!existingRuntime.exists &&
-      env.DYNAMIC_WORKERS_NEW_APPS_ENABLED?.trim().toLowerCase() === "true");
-  if (shouldDeployDynamic) {
-    return deployDynamicWorkerModulesDirect(
-      env,
-      request,
-      dispatchScriptName,
-      deployableAssets,
-      warnings,
-      baseTimings,
-      startedAt,
-      existingRuntime.dynamicMode ?? "dynamic",
-      options,
-    );
-  }
-  const prepareAssetsStartedAt = Date.now();
-  // Reject known-oversized files before read() transfers their base64 payload
-  // over sandbox RPC, where the transport otherwise fails opaquely.
-  const preparedAssets = await fingerprintDirectAssets(deployableAssets);
-  const prepareAssetsMs = Date.now() - prepareAssetsStartedAt;
-  const timings: DirectDispatchDeployTimings = {
-    ...baseTimings,
-    prepareAssetsMs,
-    assetCount: preparedAssets.length,
-    assetBytes: preparedAssets.reduce((sum, asset) => sum + asset.size, 0),
-  };
-  if (!cfApiToken) throw new Error("CF_API_TOKEN is required for direct deploy");
-  if (!accountId) throw new Error("CF_ACCOUNT_ID is required for direct deploy");
-  if (!dispatchNamespace) throw new Error("CF_DISPATCH_NAMESPACE is required for direct deploy");
-  if (!workerServiceName) throw new Error("CF_WORKER_NAME is required for direct deploy");
-  const nativeAssetsStartedAt = Date.now();
-  const nativeAssets = await uploadNativeWorkerAssets(env, dispatchNamespace, dispatchScriptName, request, preparedAssets, options.fetcher ?? fetch);
-  timings.nativeAssetsMs = Date.now() - nativeAssetsStartedAt;
-  let assetsRecord: SelfhostAssetsRecord | null = null;
-  let storeAssetsTask: Promise<void> | null = null;
-  const storeAssetsStartedAt = Date.now();
-  try {
-    const preparedStore = prepareDirectAssetsRecord(env, dispatchScriptName, request, preparedAssets);
-    assetsRecord = preparedStore.record;
-    storeAssetsTask = preparedStore.store;
-    storeAssetsTask?.catch(() => {});
-    if (!nativeAssets) await storeAssetsTask;
-  } catch (error) {
-    if (!nativeAssets) throw error;
-    warnings.push(`Deploy asset rollback cache unavailable: ${errorMessage(error)}`);
-    storeAssetsTask = null;
-    assetsRecord = null;
-  }
-  timings.storeAssetsMs = Date.now() - storeAssetsStartedAt;
-  const bindings = normalizedDirectBindings(request.metadata)
-    .filter((binding) => nativeAssets || binding.type !== "assets");
-  const migrationsStartedAt = Date.now();
-  const migrations = await migrationsForDirectDeploy(
-    accountId,
-    dispatchNamespace,
+  const result = await deployDynamicWorkerModulesDirect(
+    env,
+    request,
     dispatchScriptName,
-    request.metadata,
-    cfApiToken,
-    options.fetcher ?? fetch,
+    deployableAssets,
+    warnings,
+    baseTimings,
+    startedAt,
+    options,
   );
-  timings.migrationsMs = Date.now() - migrationsStartedAt;
-  const metadata: DirectWorkerMetadata = withUsageGuardTracing({
-    ...request.metadata,
-    migrations,
-    assets: nativeAssets
-      ? { jwt: nativeAssets.jwt }
-      : undefined,
-    bindings: mapDirectDispatchBindings(
-      bindings,
-      request.identity.workspaceId,
-      request.identity.orgId,
-      request.identity.userId,
-      workerServiceName,
-      dispatchScriptName,
-    ),
-    // Attach the tail worker so deployed app logs/exceptions flow into
-    // WorkerLogsDO. The direct-dispatch path owns the upload PUT, so we set
-    // tail_consumers inline on every deploy (incl. redeploys).
-    // Merge into (not replace) any consumers the project already declares so a
-    // project-configured tail consumer is preserved alongside the platform one.
-    ...(tailWorkerName
-      ? { tail_consumers: withPlatformTailConsumer(request.metadata.tail_consumers, tailWorkerName) }
-      : {}),
-  });
-  let artifactCacheKey: string | undefined;
-  let artifactCacheTask: Promise<string | undefined> | null = null;
-  const artifactCacheStartedAt = Date.now();
-  try {
-    const preparedArtifactCache = await prepareDeployArtifactCache(env, {
-      scriptName: request.scriptName,
-      dispatchScriptName,
-      identity: request.identity,
-      metadata,
-      modules: request.modules,
-      assetsRecord,
-    });
-    artifactCacheTask = preparedArtifactCache
-      ? Promise.resolve(storeAssetsTask)
-        .then(() => storePreparedDeployArtifactCache(env, preparedArtifactCache))
-        .then(() => preparedArtifactCache.key)
-      : null;
-    artifactCacheTask?.catch(() => {});
-  } catch (error) {
-    warnings.push(`Deploy artifact cache unavailable: ${errorMessage(error)}`);
-  }
-  timings.artifactCacheMs = Date.now() - artifactCacheStartedAt;
-  // The artifact cache keeps the app's own bundle; cost controls are applied to
-  // each upload (deploy and rollback) so they always reflect current config.
-  const upload = withUserAppCostControls(
-    metadata,
-    request.modules,
-    userAppCostControlsForScript(userAppCostControlsConfig(env), dispatchScriptName),
-    javascriptModule,
-  );
-  const form = new FormData();
-  form.append("metadata", new Blob([JSON.stringify(upload.metadata)], { type: "application/json" }));
-  for (const module of upload.modules) {
-    form.append(module.name, new Blob([blobPart(module.content)], { type: module.contentType }), module.name);
-  }
-
-  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}` +
-    `/workers/dispatch/namespaces/${encodeURIComponent(dispatchNamespace)}` +
-    `/scripts/${encodeURIComponent(dispatchScriptName)}`;
-  const fetcher = options.fetcher ?? fetch;
-  const cloudflareUploadStartedAt = Date.now();
-  const operationLeaseHolder = crypto.randomUUID();
-  const operationAppId = `${request.identity.orgId}:${request.scriptName}`;
-  if (env.APP_DB && !(await acquireUsageGuardOperationLeaseWithRetry({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder })).acquired) {
-    throw new Error("App deployment is temporarily busy; retry shortly");
-  }
-  let response: Response;
-  try {
-    response = await fetcher(url, {
-      method: "PUT",
-      headers: { Authorization: `Bearer ${cfApiToken}` },
-      body: form,
-    });
-  } catch (error) {
-    if (env.APP_DB) {
-      await releaseUsageGuardOperationLease({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder });
-    }
-    throw error;
-  }
-  try {
-    timings.cloudflareUploadMs = Date.now() - cloudflareUploadStartedAt;
-    const body = await readJsonOrText(response);
-    const scriptVersion = response.ok
-      ? await resolveUploadedDispatchScriptVersion({
-          uploadBody: body,
-          accountId,
-          dispatchNamespace,
-          dispatchScriptName,
-          apiToken: cfApiToken,
-          fetcher,
-        })
-      : undefined;
-    if (response.ok && assetsRecord) {
-      const publishAssetsStartedAt = Date.now();
-      scheduleDeployBackgroundTask(
-        Promise.resolve(storeAssetsTask)
-          .then(() => publishDirectAssetsRecord(env, dispatchScriptName, assetsRecord))
-          .catch((error) => console.warn("[direct-deploy] asset cache publish failed", { dispatchScriptName, error: errorMessage(error) })),
-      );
-      timings.publishAssetsRecordMs = Date.now() - publishAssetsStartedAt;
-    }
-    if (response.ok && artifactCacheTask) {
-      const artifactCacheStoreStartedAt = Date.now();
-      try {
-        artifactCacheKey = await artifactCacheTask;
-      } catch (error) {
-        warnings.push(`Deploy artifact cache unavailable: ${errorMessage(error)}`);
-      }
-      timings.artifactCacheMs += Date.now() - artifactCacheStoreStartedAt;
-    }
-    timings.totalMs = Date.now() - startedAt;
-    const sideEffects: DeploySideEffectsInfo = {
-      scriptName: request.scriptName,
-      dispatchScriptName,
-      orgId: request.identity.orgId,
-      orgSlug: request.identity.orgSlug,
-      workspaceId: request.identity.workspaceId,
-      hostname: request.hostname,
-      threadId: request.identity.threadId,
-      projectId: request.identity.projectId,
-      configPath: typeof request.metadata.config_path === "string" ? request.metadata.config_path : undefined,
-      commitSha: request.commitSha,
-      artifactCacheKey,
-      scriptVersion,
-    };
-    if (response.ok && options.onDeploySideEffects) {
-      await options.onDeploySideEffects(sideEffects);
-    }
-    return {
-      success: response.ok,
-      scriptName: request.scriptName,
-      dispatchScriptName,
-      status: response.status,
-      timings,
-      sideEffects,
-      ...(warnings.length > 0 ? { warnings } : {}),
-      ...(skippedAssets.length > 0 ? { skippedAssets } : {}),
-      ...(response.ok ? { result: body } : { error: typeof body === "string" ? body : JSON.stringify(body) }),
-    };
-  } finally {
-    if (env.APP_DB) {
-      await releaseUsageGuardOperationLease({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder });
-    }
-  }
+  return { ...result, ...(skippedAssets.length > 0 ? { skippedAssets } : {}) };
 }
 
 function isSelfhostDirectPublishingMode(env: DirectDispatchDeployEnv): boolean {
@@ -675,66 +416,6 @@ async function deploySelfhostWorkerModulesDirect(
   };
 }
 
-/**
- * Which runtime an existing app is on. This decides whether a deploy publishes a
- * Dynamic Workers bundle (and in which mode) or uploads a WfP script, so it must
- * never guess: a guess of "no record" on a `dynamic_migrating` app republishes it
- * as plain `dynamic` and orphans the Durable Object data that was still being
- * migrated, and a guess of "wfp" on a cut-over app uploads a WfP script over the
- * export shim. Read failures therefore fail the deploy.
- */
-async function resolveExistingRuntimeState(
-  env: DirectDispatchDeployEnv,
-  dispatchScriptName: string,
-): Promise<{ exists: boolean; dynamicMode: "dynamic" | "dynamic_migrating" | null }> {
-  if (!env.APP_KV) return { exists: false, dynamicMode: null };
-  let raw: string | null;
-  try {
-    raw = await env.APP_KV.get(`script:${dispatchScriptName}`);
-  } catch (error) {
-    throw new Error(
-      `Deploy blocked: could not read the app runtime registry for ${dispatchScriptName}: ${errorMessage(error)}`,
-    );
-  }
-  let exists = false;
-  if (raw) {
-    exists = true;
-    let parsed: { runtime_mode?: string };
-    try {
-      parsed = JSON.parse(raw) as { runtime_mode?: string };
-    } catch (error) {
-      throw new Error(
-        `Deploy blocked: app runtime registry record for ${dispatchScriptName} is unreadable: ${errorMessage(error)}`,
-      );
-    }
-    if (isDynamicRuntimeMode(parsed.runtime_mode)) {
-      return { exists: true, dynamicMode: parsed.runtime_mode };
-    }
-  }
-  // KV lags the WfP→dynamic cutover: the migration writes the R2 pointer first and KV is
-  // eventually consistent. The pointer is authoritative while KV still says `wfp`.
-  const pointerMode = await readDynamicCutoverPointerMode(env, dispatchScriptName);
-  if (pointerMode) return { exists: true, dynamicMode: pointerMode };
-  return { exists, dynamicMode: null };
-}
-
-async function readDynamicCutoverPointerMode(
-  env: DirectDispatchDeployEnv,
-  dispatchScriptName: string,
-): Promise<"dynamic" | "dynamic_migrating" | null> {
-  if (!env.R2_BUCKET) return null;
-  try {
-    const object = await env.R2_BUCKET.get(dynamicCutoverPointerKey(dispatchScriptName));
-    if (!object) return null;
-    const pointer = JSON.parse(await object.text()) as { runtime_mode?: string; bundle_r2_key?: string };
-    return isDynamicRuntimeMode(pointer.runtime_mode) && pointer.bundle_r2_key ? pointer.runtime_mode : null;
-  } catch (error) {
-    throw new Error(
-      `Deploy blocked: could not read the Dynamic Workers cutover pointer for ${dispatchScriptName}: ${errorMessage(error)}`,
-    );
-  }
-}
-
 async function deployDynamicWorkerModulesDirect(
   env: DirectDispatchDeployEnv,
   request: DirectDispatchDeployRequest,
@@ -743,7 +424,6 @@ async function deployDynamicWorkerModulesDirect(
   warnings: string[],
   timings: DirectDispatchDeployTimings,
   startedAt: number,
-  runtimeMode: "dynamic" | "dynamic_migrating",
   options: {
     fetcher?: typeof fetch;
     onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
@@ -870,7 +550,7 @@ async function deployDynamicWorkerModulesDirect(
   timings.totalMs = Date.now() - startedAt;
 
   const dynamicBundle: DynamicWorkerRegistryFields = {
-    runtime_mode: runtimeMode,
+    runtime_mode: "dynamic",
     bundle_r2_key: bundleR2Key,
     bundle_sha: bundleSha,
     do_classes: doClasses,
@@ -919,150 +599,6 @@ function formatMiB(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
 }
 
-async function migrationsForDirectDeploy(
-  accountId: string,
-  dispatchNamespace: string,
-  dispatchScriptName: string,
-  metadata: DirectWorkerMetadata,
-  cfApiToken: string,
-  fetcher: typeof fetch,
-): Promise<DirectWorkerMetadata["migrations"]> {
-  const configMigrations = metadata.migrations;
-  // Already in the API's object form (or absent): pass through untouched.
-  if (!Array.isArray(configMigrations)) {
-    return configMigrations;
-  }
-  // Wrangler-style config carries migrations as an ARRAY of steps, and
-  // @cloudflare/vite-plugin emits `migrations: []` by default in generated
-  // manifests. The upload API's reader unmarshals `migrations` into an
-  // object (internal ActorMigrations) and rejects any array — including an
-  // empty one — so an empty config array must become "no migrations field".
-  if (configMigrations.length === 0) {
-    return undefined;
-  }
-
-  const migrationTags = configMigrations.map((migration) => {
-    if (!migration || typeof migration !== "object" || Array.isArray(migration)) {
-      throw new Error("Deploy migrations must be objects");
-    }
-    const tag = (migration as Record<string, unknown>).tag;
-    if (typeof tag !== "string" || !tag.trim()) {
-      throw new Error("Deploy migration entries must include a string tag");
-    }
-    return tag;
-  });
-  const latestTag = migrationTags[migrationTags.length - 1]!;
-  const currentTag = await readCurrentWorkerMigrationTag(accountId, dispatchNamespace, dispatchScriptName, cfApiToken, fetcher);
-  if (currentTag) {
-    const currentIndex = migrationTags.findIndex((tag) => tag === currentTag);
-    if (currentIndex === migrationTags.length - 1) return undefined;
-    const pendingMigrations = currentIndex === -1
-      ? configMigrations
-      : configMigrations.slice(currentIndex + 1);
-    return {
-      old_tag: currentTag,
-      new_tag: latestTag,
-      steps: migrationStepsForUpload(pendingMigrations),
-    };
-  }
-
-  return {
-    new_tag: latestTag,
-    steps: migrationStepsForUpload(configMigrations),
-  };
-}
-
-function withPlatformTailConsumer(
-  existing: unknown,
-  tailWorkerName: string,
-): Array<Record<string, unknown>> {
-  const preserved = Array.isArray(existing)
-    ? existing.filter((consumer): consumer is Record<string, unknown> => {
-        if (!consumer || typeof consumer !== "object" || Array.isArray(consumer)) return false;
-        // Drop only the exact platform consumer we are about to add (same
-        // service, no environment scope). Wrangler treats a consumer with an
-        // `environment` as distinct, so environment-scoped consumers for the
-        // same service are preserved.
-        const { service, environment } = consumer as { service?: unknown; environment?: unknown };
-        const isExactPlatformConsumer = service === tailWorkerName && environment == null;
-        return !isExactPlatformConsumer;
-      })
-    : [];
-  return [...preserved, { service: tailWorkerName }];
-}
-
-/**
- * A cached artifact carries the migrations computed for its original deploy,
- * which have already run once the live script reached their new_tag. Replaying
- * them then fails ("migration tag precondition failed ... expected tag is
- * 'v1'"), so drop them. Any other live tag keeps them, and the upload fails
- * exactly as it did before.
- */
-async function migrationsForReplay(
-  accountId: string,
-  dispatchNamespace: string,
-  dispatchScriptName: string,
-  migrations: DirectWorkerMetadata["migrations"],
-  cfApiToken: string,
-  fetcher: typeof fetch,
-): Promise<DirectWorkerMetadata["migrations"]> {
-  if (!migrations || typeof migrations !== "object" || Array.isArray(migrations)) return migrations;
-  const newTag = (migrations as { new_tag?: unknown }).new_tag;
-  if (typeof newTag !== "string" || !newTag) return migrations;
-  const currentTag = await readCurrentWorkerMigrationTag(accountId, dispatchNamespace, dispatchScriptName, cfApiToken, fetcher);
-  return currentTag === newTag ? undefined : migrations;
-}
-
-function migrationStepsForUpload(migrations: unknown[]): Array<Record<string, unknown>> {
-  return migrations.map((migration) => {
-    const { tag: _tag, ...step } = migration as Record<string, unknown>;
-    return step;
-  });
-}
-
-async function readCurrentWorkerMigrationTag(
-  accountId: string,
-  dispatchNamespace: string,
-  dispatchScriptName: string,
-  cfApiToken: string,
-  fetcher: typeof fetch,
-): Promise<string | undefined> {
-  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}` +
-    `/workers/dispatch/namespaces/${encodeURIComponent(dispatchNamespace)}` +
-    `/scripts/${encodeURIComponent(dispatchScriptName)}`;
-  const response = await fetcher(url, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${cfApiToken}` },
-  });
-  const body = await readJsonOrText(response);
-  if (!response.ok) {
-    if (response.status === 404 || cloudflareErrorCodes(body).some((code) => code === 10092)) return undefined;
-    throw new Error(`Failed to read existing Worker migration tag: ${cloudflareBodyText(body)}`);
-  }
-  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
-  const result = (body as { result?: unknown }).result;
-  const script = result && typeof result === "object" && !Array.isArray(result) && "script" in result
-    ? (result as { script?: unknown }).script
-    : result;
-  if (!script || typeof script !== "object" || Array.isArray(script)) return undefined;
-  const migrationTag = (script as { migration_tag?: unknown }).migration_tag;
-  return typeof migrationTag === "string" && migrationTag.trim() ? migrationTag.trim() : undefined;
-}
-
-function cloudflareErrorCodes(body: unknown): number[] {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return [];
-  const errors = (body as { errors?: unknown }).errors;
-  if (!Array.isArray(errors)) return [];
-  return errors.map((error) => {
-    if (!error || typeof error !== "object" || Array.isArray(error)) return undefined;
-    return (error as { code?: unknown }).code;
-  }).filter((code): code is number => typeof code === "number");
-}
-
-function cloudflareBodyText(body: unknown): string {
-  return typeof body === "string" ? body : JSON.stringify(body);
-}
-
 function mapDirectDispatchBindings(
   bindings: WorkerBinding[],
   workspaceId: string,
@@ -1083,77 +619,6 @@ function mapDirectDispatchBindings(
   return [...assetBindings, ...mapped];
 }
 
-async function uploadNativeWorkerAssets(
-  env: DirectDispatchDeployEnv,
-  dispatchNamespace: string,
-  dispatchScriptName: string,
-  request: DirectDispatchDeployRequest,
-  preparedAssets: PreparedDirectAsset[],
-  fetcher: typeof fetch,
-): Promise<NativeAssetsUploadResult | null> {
-  if (!request.metadata.assets || preparedAssets.length === 0) return null;
-  const cfApiToken = env.CF_API_TOKEN?.trim();
-  const accountId = env.CF_ACCOUNT_ID?.trim();
-  if (!cfApiToken || !accountId) throw new Error("Cloudflare credentials are required for direct deploy assets");
-
-  const manifest: Record<string, { hash: string; size: number }> = {};
-  for (const asset of preparedAssets) {
-    manifest[asset.cfPath] = { hash: asset.cfHash, size: asset.size };
-  }
-
-  const sessionUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}` +
-    `/workers/dispatch/namespaces/${encodeURIComponent(dispatchNamespace)}` +
-    `/scripts/${encodeURIComponent(dispatchScriptName)}/assets-upload-session`;
-  const sessionResponse = await fetcher(sessionUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${cfApiToken}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ manifest }),
-  });
-  const sessionBody = await readCloudflareResult<AssetUploadSessionResult>(sessionResponse);
-  if (!sessionResponse.ok || !sessionBody.result) {
-    throw new Error(`Asset upload session failed: ${sessionBody.errorText ?? "missing result"}`);
-  }
-  const uploadJwt = sessionBody.result.jwt;
-  const buckets = sessionBody.result.buckets ?? [];
-  if (!uploadJwt) throw new Error("Asset upload session did not return an upload token");
-  if (buckets.length === 0) return { jwt: uploadJwt, assetCount: preparedAssets.length };
-
-  const entriesByHash = new Map(preparedAssets.map((asset) => [asset.cfHash, asset]));
-  const uploadUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/workers/assets/upload?base64=true`;
-  // Upload one bucket at a time (see DIRECT_DEPLOY_ASSET_UPLOAD_CONCURRENCY) and
-  // re-read each asset's bytes here rather than carrying base64 through from the
-  // fingerprint pass, so only the current bucket's payloads live in memory.
-  const uploadResults = await mapWithConcurrency(buckets, DIRECT_DEPLOY_ASSET_UPLOAD_CONCURRENCY, async (bucket) => {
-    const form = new FormData();
-    for (const hash of bucket) {
-      const entry = entriesByHash.get(hash);
-      if (!entry) throw new Error(`Asset upload bucket referenced unknown hash: ${hash}`);
-      const base64 = bytesToBase64(await entry.read());
-      form.append(
-        hash,
-        new Blob([base64], { type: entry.contentType ?? "application/null" }),
-        hash,
-      );
-    }
-    const uploadResponse = await fetcher(uploadUrl, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${uploadJwt}` },
-      body: form,
-    });
-    const uploadBody = await readCloudflareResult<AssetUploadResult>(uploadResponse);
-    if (!uploadResponse.ok || !uploadBody.result) {
-      throw new Error(`Asset upload failed: ${uploadBody.errorText ?? "missing result"}`);
-    }
-    return uploadBody.result.jwt;
-  });
-  const completionJwt = uploadResults.find((jwt): jwt is string => typeof jwt === "string" && jwt.length > 0) ?? "";
-  if (!completionJwt) throw new Error("Asset upload completed without a completion token");
-  return { jwt: completionJwt, assetCount: preparedAssets.length };
-}
-
 export async function rollbackWorkerDeployFromArtifactCache(
   env: DirectDispatchDeployEnv,
   request: DirectDeployRollbackRequest,
@@ -1162,11 +627,6 @@ export async function rollbackWorkerDeployFromArtifactCache(
     onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
   } = {},
 ): Promise<DirectDispatchDeployResult> {
-  const cfApiToken = env.CF_API_TOKEN?.trim();
-  const accountId = env.CF_ACCOUNT_ID?.trim();
-  const dispatchNamespace = env.CF_DISPATCH_NAMESPACE?.trim();
-  const tailWorkerName = env.TAIL_WORKER_NAME?.trim();
-  const fetcher = options.fetcher ?? fetch;
   if (!env.R2_BUCKET) throw new Error("R2_BUCKET is required for direct rollback");
 
   const artifactCacheKey = request.artifactCacheKey.trim();
@@ -1184,182 +644,32 @@ export async function rollbackWorkerDeployFromArtifactCache(
     throw new Error("Deploy artifact cache belongs to a different app");
   }
 
-  const existingRuntime = await resolveExistingRuntimeState(env, record.dispatchScriptName);
-  if (
-    existingRuntime.dynamicMode !== null ||
-    (!existingRuntime.exists &&
-      env.DYNAMIC_WORKERS_NEW_APPS_ENABLED?.trim().toLowerCase() === "true")
-  ) {
-    if (record.assetsRecord) {
-      await publishDirectAssetsRecord(env, record.dispatchScriptName, record.assetsRecord);
-    }
-    const replayModules: DirectWorkerModule[] = record.modules.map((mod) => ({
+  const replayResult = await deployWorkerModulesDirect(env, {
+    scriptName: record.scriptName,
+    hostname: request.hostname,
+    identity: {
+      ...record.identity,
+      ...(request.threadId ? { threadId: request.threadId } : {}),
+    },
+    metadata: record.metadata,
+    modules: record.modules.map((mod) => ({
       name: mod.name,
       contentType: mod.contentType,
       content: base64ToBytes(mod.contentBase64),
-    }));
-    const replayRequest: DirectDispatchDeployRequest = {
-      scriptName: record.scriptName,
-      hostname: request.hostname,
-      identity: {
-        ...record.identity,
-        ...(request.threadId ? { threadId: request.threadId } : {}),
-      },
-      metadata: record.metadata,
-      modules: replayModules,
-    };
-    const replayResult = await deployDynamicWorkerModulesDirect(
-      env,
-      replayRequest,
-      record.dispatchScriptName,
-      [],
-      [],
-      {
-        totalMs: 0,
-        prepareAssetsMs: 0,
-        nativeAssetsMs: 0,
-        storeAssetsMs: 0,
-        migrationsMs: 0,
-        artifactCacheMs: 0,
-        cloudflareUploadMs: 0,
-        publishAssetsRecordMs: 0,
-        moduleCount: replayModules.length,
-        assetCount: record.assetsRecord ? Object.keys(record.assetsRecord.manifest).length : 0,
-        moduleBytes: replayModules.reduce((sum, mod) => sum + contentBytes(mod.content).byteLength, 0),
-        assetBytes: 0,
-      },
-      Date.now(),
-      existingRuntime.dynamicMode ?? "dynamic",
-      options,
-    );
-    return {
-      ...replayResult,
-      sideEffects: {
-        ...replayResult.sideEffects,
-        artifactCacheKey,
-      },
-    };
-  }
-
-  if (!cfApiToken) throw new Error("CF_API_TOKEN is required for direct rollback");
-  if (!accountId) throw new Error("CF_ACCOUNT_ID is required for direct rollback");
-  if (!dispatchNamespace) throw new Error("CF_DISPATCH_NAMESPACE is required for direct rollback");
-
-  let metadata = record.metadata;
-  if (record.assetsRecord) {
-    const assets = loadDirectAssetsFromRecord(env, record.dispatchScriptName, record.assetsRecord);
-    const preparedAssets = await fingerprintDirectAssets(assets);
-    const nativeAssets = await uploadNativeWorkerAssets(env, dispatchNamespace, record.dispatchScriptName, {
-      scriptName: record.scriptName,
-      hostname: request.hostname,
-      identity: record.identity,
-      metadata: record.metadata,
-      modules: [],
-      assets,
-    }, preparedAssets, fetcher);
-    metadata = nativeAssets ? { ...record.metadata, assets: { jwt: nativeAssets.jwt } } : record.metadata;
-  }
-
-  // Re-apply the platform tail consumer so rolling back to an artifact cached
-  // before this behavior existed (or under a different tail worker name) still
-  // forwards logs to WorkerLogsDO. Idempotent for artifacts already carrying it.
-  if (tailWorkerName) {
-    metadata = { ...metadata, tail_consumers: withPlatformTailConsumer(metadata.tail_consumers, tailWorkerName) };
-  }
-  metadata = {
-    ...metadata,
-    migrations: await migrationsForReplay(
-      accountId,
-      dispatchNamespace,
-      record.dispatchScriptName,
-      metadata.migrations,
-      cfApiToken,
-      fetcher,
-    ),
+    })),
+    assets: record.assetsRecord
+      ? loadDirectAssetsFromRecord(env, record.dispatchScriptName, record.assetsRecord)
+      : [],
+  }, {
+    ...options,
+    onDeploySideEffects: options.onDeploySideEffects
+      ? (info) => options.onDeploySideEffects!({ ...info, artifactCacheKey })
+      : undefined,
+  });
+  return {
+    ...replayResult,
+    sideEffects: { ...replayResult.sideEffects, artifactCacheKey },
   };
-  metadata = withUsageGuardTracing(metadata);
-  const upload = withUserAppCostControls(
-    metadata,
-    record.modules,
-    userAppCostControlsForScript(userAppCostControlsConfig(env), record.dispatchScriptName),
-    (name, source) => ({ name, contentType: "application/javascript+module", contentBase64: bytesToBase64(new TextEncoder().encode(source)) }),
-  );
-
-  const form = new FormData();
-  form.append("metadata", new Blob([JSON.stringify(upload.metadata)], { type: "application/json" }));
-  for (const module of upload.modules) {
-    form.append(
-      module.name,
-      new Blob([base64ToBytes(module.contentBase64) as BlobPart], { type: module.contentType }),
-      module.name,
-    );
-  }
-
-  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}` +
-    `/workers/dispatch/namespaces/${encodeURIComponent(dispatchNamespace)}` +
-    `/scripts/${encodeURIComponent(record.dispatchScriptName)}`;
-  const operationLeaseHolder = crypto.randomUUID();
-  const operationAppId = `${record.identity.orgId}:${record.scriptName}`;
-  if (env.APP_DB && !(await acquireUsageGuardOperationLeaseWithRetry({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder })).acquired) {
-    throw new Error("App deployment is temporarily busy; retry shortly");
-  }
-  let response: Response;
-  try {
-    response = await fetcher(url, {
-      method: "PUT",
-      headers: { Authorization: `Bearer ${cfApiToken}` },
-      body: form,
-    });
-  } catch (error) {
-    if (env.APP_DB) {
-      await releaseUsageGuardOperationLease({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder });
-    }
-    throw error;
-  }
-  try {
-    const body = await readJsonOrText(response);
-    const scriptVersion = response.ok
-      ? await resolveUploadedDispatchScriptVersion({
-          uploadBody: body,
-          accountId,
-          dispatchNamespace,
-          dispatchScriptName: record.dispatchScriptName,
-          apiToken: cfApiToken,
-          fetcher,
-        })
-      : undefined;
-    if (response.ok && record.assetsRecord) {
-      await publishDirectAssetsRecord(env, record.dispatchScriptName, record.assetsRecord);
-    }
-    const sideEffects: DeploySideEffectsInfo = {
-      scriptName: record.scriptName,
-      dispatchScriptName: record.dispatchScriptName,
-      orgId: record.identity.orgId,
-      orgSlug: record.identity.orgSlug,
-      workspaceId: record.identity.workspaceId,
-      hostname: request.hostname,
-      threadId: request.threadId ?? record.identity.threadId,
-      projectId: record.identity.projectId,
-      configPath: typeof metadata.config_path === "string" ? metadata.config_path : undefined,
-      artifactCacheKey,
-      scriptVersion,
-    };
-    if (response.ok && options.onDeploySideEffects) {
-      await options.onDeploySideEffects(sideEffects);
-    }
-    return {
-      success: response.ok,
-      scriptName: record.scriptName,
-      dispatchScriptName: record.dispatchScriptName,
-      status: response.status,
-      sideEffects,
-      ...(response.ok ? { result: body } : { error: typeof body === "string" ? body : JSON.stringify(body) }),
-    };
-  } finally {
-    if (env.APP_DB) {
-      await releaseUsageGuardOperationLease({ db: env.APP_DB, appId: operationAppId, holder: operationLeaseHolder });
-    }
-  }
 }
 
 // Return lazy handles that fetch each rollback blob from R2 on demand, so a
@@ -1424,32 +734,6 @@ function assetsBindingName(assets: unknown): string {
     if (typeof configured === "string" && configured.trim()) return configured.trim();
   }
   return "ASSETS";
-}
-
-// Read each asset once, in bounded batches, to compute its Cloudflare and R2
-// hashes plus size, then release the bytes. The returned fingerprints carry no
-// payload — only the lazy `read()` handle — so the native upload and R2
-// rollback passes re-read on demand without the whole asset set ever being
-// resident at once.
-async function fingerprintDirectAssets(assets: DirectDeployAsset[]): Promise<PreparedDirectAsset[]> {
-  return mapWithConcurrency(assets, DIRECT_DEPLOY_ASSET_BATCH_SIZE, async (asset) => {
-    const bytes = await asset.read();
-    const normalizedPath = normalizeSelfhostAssetPath(asset.path);
-    const base64 = bytesToBase64(bytes);
-    const extension = asset.path.split(".").pop() ?? "";
-    const cfHash = (await sha256Hex(new TextEncoder().encode(`${base64}${extension}`))).slice(0, 32);
-    const r2Hash = await sha256Hex(bytes);
-    return {
-      path: asset.path,
-      normalizedPath,
-      cfPath: `/${normalizedPath}`,
-      ...(asset.contentType ? { contentType: asset.contentType } : {}),
-      size: bytes.byteLength,
-      cfHash,
-      r2Hash,
-      read: asset.read,
-    };
-  });
 }
 
 // Single-pass bounded streaming for Dynamic Workers and self-host deploys:
@@ -1544,48 +828,6 @@ async function fingerprintAndStoreSelfhostAssets(
     assetCount: entries.length,
     assetBytes,
   };
-}
-
-function prepareDirectAssetsRecord(
-  env: DirectDispatchDeployEnv,
-  appId: string,
-  request: DirectDispatchDeployRequest,
-  preparedAssets: PreparedDirectAsset[],
-): { record: SelfhostAssetsRecord | null; store: Promise<void> | null } {
-  if (preparedAssets.length === 0) return { record: null, store: null };
-  const hasAssetsBinding = request.metadata.bindings?.some((binding) => binding.type === "assets") || Boolean(request.metadata.assets);
-  if (!hasAssetsBinding) return { record: null, store: null };
-  if (!env.APP_KV) throw new Error("APP_KV is required for direct deploy assets");
-  if (preparedAssets.length > 0 && !env.R2_BUCKET) throw new Error("R2_BUCKET is required for direct deploy assets");
-
-  const manifest: SelfhostAssetsRecord["manifest"] = {};
-  for (const asset of preparedAssets) {
-    manifest[asset.normalizedPath] = {
-      hash: asset.r2Hash,
-      size: asset.size,
-      ...(asset.contentType ? { contentType: asset.contentType } : {}),
-    };
-  }
-
-  const record: SelfhostAssetsRecord = {
-    schemaVersion: 1 as const,
-    appId,
-    createdAt: new Date().toISOString(),
-    manifest,
-  };
-  // Write the rollback blobs in bounded batches, re-reading each asset on demand
-  // so at most DIRECT_DEPLOY_ASSET_BATCH_SIZE payloads are resident at a time.
-  const store = preparedAssets.length > 0
-    ? mapWithConcurrency(preparedAssets, DIRECT_DEPLOY_ASSET_BATCH_SIZE, async (asset) => {
-      if (!env.R2_BUCKET) throw new Error("R2_BUCKET is required for direct deploy assets");
-      await env.R2_BUCKET.put(
-        selfhostAssetObjectKey(appId, asset.r2Hash),
-        await asset.read(),
-        asset.contentType ? { httpMetadata: { contentType: asset.contentType } } : undefined,
-      );
-    }).then(() => undefined)
-    : Promise.resolve();
-  return { record, store };
 }
 
 async function publishDirectAssetsRecord(
@@ -1697,16 +939,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-function scheduleDeployBackgroundTask(task: Promise<unknown>): void {
-  try {
-    waitUntil(task);
-  } catch {
-    // Unit tests and non-request contexts may not provide an active waitUntil
-    // scope. Keep the work best-effort without blocking the deploy response.
-    task.catch(() => {});
-  }
-}
-
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunkSize = 0x8000;
@@ -1725,38 +957,6 @@ function base64ToBytes(value: string): Uint8Array {
   return bytes;
 }
 
-function javascriptModule(name: string, content: string): DirectWorkerModule {
-  return { name, contentType: "application/javascript+module", content };
-}
-
-function blobPart(content: string | Uint8Array | ArrayBuffer): BlobPart {
-  if (typeof content === "string" || content instanceof ArrayBuffer) return content;
-  return content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength) as ArrayBuffer;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-async function readJsonOrText(response: Response): Promise<unknown> {
-  const contentType = response.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
-    return response.json().catch(() => null);
-  }
-  return response.text().catch(() => "");
-}
-
-async function readCloudflareResult<T>(response: Response): Promise<CloudflareResultRead<T>> {
-  const body = await readJsonOrText(response);
-  if (body && typeof body === "object" && !Array.isArray(body) && "result" in body) {
-    const result = (body as { result?: T | null }).result ?? null;
-    return {
-      result,
-      ...(!response.ok || result == null ? { errorText: JSON.stringify(body) } : {}),
-    };
-  }
-  return {
-    result: response.ok ? body as T : null,
-    ...(!response.ok ? { errorText: typeof body === "string" ? body : JSON.stringify(body) } : {}),
-  };
 }

@@ -5,6 +5,7 @@
  * and `chiridion-dispatcher` (edge dispatch / TenantObjectSupervisorDO).
  */
 
+// Retain legacy values when reading stored registry metadata. Routing is always dynamic.
 export type AppRuntimeMode = "wfp" | "dynamic" | "dynamic_migrating";
 export type AppQuotaTier = "free" | "starter" | "pro" | "enterprise" | "exempt";
 
@@ -81,20 +82,7 @@ export function dynamicBundleObjectKey(
   return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/${bundleSha}.json`;
 }
 
-/**
- * R2 key of the WfP→Dynamic Workers cutover pointer. The migration writes it
- * before the KV registry record; a reader that finds it must treat the app as
- * dynamic even while KV still says `wfp`.
- */
-export function dynamicCutoverPointerKey(dispatchScriptName: string): string {
-  return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/latest.json`;
-}
-
-/** Retained with the WfP shim after completion: cold names still need name -> hex adoption. */
-export function dynamicDoHexRoutingKey(dispatchScriptName: string): string {
-  return `${DYNAMIC_BUNDLE_OBJECT_PREFIX}/${encodeURIComponent(dispatchScriptName)}/hex-routing.json`;
-}
-
+/** Existing imported objects may still be addressed through persisted name aliases. */
 export function dynamicDoAliasKey(
   appId: string,
   className: string,
@@ -103,6 +91,7 @@ export function dynamicDoAliasKey(
   return `${DYNAMIC_DO_ALIAS_PREFIX}${appId}:${className}:${hexId}`;
 }
 
+/** Kept for the usage guard's stored registry compatibility. */
 export function isDynamicRuntimeMode(
   mode: string | undefined,
 ): mode is "dynamic" | "dynamic_migrating" {

@@ -22,7 +22,7 @@ camelRun agent runtime (v2 API for hosted; v1 container on self-host) — model 
 Project files in WorkspaceFilesystemDO + R2 (do-r2 backend)
 Builds/deploys + analysis + SQL in Cloudflare sandbox containers
 
-Dispatcher Worker serves published user apps (Workers for Platforms and hosted Dynamic Workers).
+Dispatcher Worker serves published user apps as hosted Dynamic Workers.
 R2 stores uploads/assets/previews; D1 mirrors identity for admin indexes.
 The runtime calls model providers with keys from chiridion's key scopes (hosted or per-org BYOK).
 ```
@@ -42,9 +42,9 @@ data-proxy tree.
   threads moved to the camelRun v2 API in 2026-11 (staged route 11-18, rollout across
   production workspaces 11-19, lazy v1→v2 promotion 11-21). `ChatThreadDO` is a
   read-only exporter for threads not yet moved. See **Chat And Runtime Flow**.
-- **Hosted Dynamic Workers** (2026-11-26 on): new user apps deploy as Dynamic Workers
-  inside the dispatcher (sharded SQLite Durable Objects, per-tier quotas) instead of
-  Workers for Platforms scripts; existing WfP apps migrate by cohort. See **Hosted Apps**.
+- **Hosted Dynamic Workers**: user apps deploy and route as Dynamic Workers inside
+  the dispatcher (sharded SQLite Durable Objects, per-tier quotas). Registry
+  `runtime_mode` is retained as metadata, not a routing switch. See **Hosted Apps**.
 - **Per-app secrets/env vars and quota tiers** (2026-11-27/28): self-serve runtime
   env vars, the `prompt_app_secrets` agent flow, Starter/Pro/Enterprise app quota
   tiers synced from billing, usage dashboards and limit alerts.
@@ -67,7 +67,7 @@ data-proxy tree.
 - `workers/main/src/identity/` - `UserDO` / `OrgDO`, the DO→D1 identity mirror outbox, and identity helpers (`auth.ts` is a compatibility barrel).
 - `workers/main/src/agent-runtime/` - Everything chiridion does for threads on camelRun: turns, model routes, key scopes, usage webhooks, channel/scheduled turns, v2 reads, DO→runtime thread migration.
 - `workers/main/src/routes/` - Worker-native HTTP (`/mcp/agent`, `/agent-runtime/events*`, workspace status SSE, Stripe webhook, OAuth, admin MCP, most `/api/admin/*`). Prefer documenting new paths here vs `src/routes/api/` — see **API routing** below.
-- `workers/dispatcher/` - Serves deployed user apps: Workers for Platforms dispatch plus the hosted Dynamic Workers runtime (`src/dynamic/`).
+- `workers/dispatcher/` - Serves deployed user apps with the hosted Dynamic Workers runtime (`src/dynamic/`).
 - `workers/discord-bridge/` - Discord gateway/control Durable Objects (`bun run test:discord-bridge`).
 - `workers/app-usage-guard/` - Account-wide Durable Object SQLite usage monitor and reversible app quarantine Worker.
 - `workers/user-logs-tail/` - Tail worker for deployed app logs.
@@ -75,7 +75,7 @@ data-proxy tree.
 - `workers/eval-reports/` - Read-only results store + viewer for agent evals at `evals.camelai.dev` (evals run locally; `EVAL_REPORT=1` publishes them); deploy with `bun run deploy:eval-reports`.
 - The Go data-proxy (external `qaml-ai/project-runtime-service` `cmd/data-proxy`) is **retired**: SQL queries and warehouse exports now run in the `DbQueryContainer` Cloudflare container (`workers/main/src/db-query-service.ts` + `data-proxy.ts` compat surface), and the `SANDBOX_HOST` VPC binding is gone. Do not reintroduce either.
 - `sandbox/` - Agent skills, project scaffold templates (`create-worker/`), and the canonical `validate-notebook.py` (byte-copied into `workers/main/analysis-sandbox-assets/` for the analysis image build context). Not the agent harness — the model loop is camelRun's; the tools are `workers/main/src/code-mode-tools.ts`.
-- `scripts/` - Deploy, eval, self-host, migration (`migrate-dynamic-workers.ts`) and maintenance scripts.
+- `scripts/` - Deploy, eval, self-host and maintenance scripts.
 - `docs/` and `plans/` are **gitignored** (`.gitignore`): anything under them is a local-only note, except the two tracked plans `plans/agent-runtime-migration.md` (historical) and `plans/opus-5-upgrade.md`. Do not point this guide at `docs/*`. Tracked top-level docs: `README.md`, `SELF_HOSTING.md`, `ORG_EXPORT.md`, `CUSTOMER_SSO_SETUP_GUIDE.md`, `MARKETING_ATTRIBUTION.md`, `SECURITY_REVIEW.md`.
 - `infra/` - Terraform for the static-IP database egress relay VM (`infra/db-egress-relay/`), the Codex egress proxy, and `infra/selfhost/` cloud templates. See `infra/README.md`.
 - `tests/` - Vitest UI / `src/lib` unit tests (`vitest.config.ts`).
@@ -134,11 +134,11 @@ bun run deploy:usage-guard:staging
 
 ### Real-deploy evals (testing grounds)
 
-Agent evals deploy apps for real to a dedicated testing-grounds namespace so they are actually
+Agent evals deploy apps for real to dedicated testing-grounds storage so they are actually
 usable. The agent deploys with the normal `deploy_project` tool, which uploads via
-`deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) straight to the Cloudflare API from
+`deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) through the worker's R2/KV bindings from
 the worker, so nothing eval-specific sits in the deploy path. It publishes to the
-`chiridion-platform-evals` dispatch namespace and registers in OrgDO exactly like production —
+testing-grounds Dynamic Worker bundle store and registers in OrgDO exactly like production —
 so `list_apps` / `set_preview` and `AgentEvalSessionResult.deployedApps` surface the app through
 the normal app path with no eval-specific branches in the agent MCP tool path. The testing-grounds host
 comes from the eval env's `WORKER_BASE_URL` / `LOCAL_APP_VANITY_DOMAIN` (`*.evals.camelai.app`),
@@ -146,7 +146,7 @@ and virtual bindings resolve against the staging main worker (`CF_WORKER_NAME`);
 pinned in `wrangler.test.jsonc`. Real deploy is the default for agent eval runs whenever
 `CF_API_TOKEN` is set; `EVAL_REAL_DEPLOY=0` disables it (deploy evals then skip; the gate is
 `isRealEvalDeployEnabled` in `eval-deploy-context.ts`). Served by the evals dispatcher
-(`workers/dispatcher/wrangler.evals.jsonc`); the namespace + DNS routes are created out-of-band.
+(`workers/dispatcher/wrangler.evals.jsonc`); its resources and DNS routes are created out-of-band.
 Eval apps are kept (no cleanup). Live-data bindings (`DATA_PROXY`/`CONNECTIONS`) won't resolve
 to the eval's local workspace; self-contained apps render fully.
 
@@ -372,9 +372,11 @@ if any of them drift apart.
 
 ## Hosted Apps
 
-- Apps deploy from the worker straight to the Cloudflare API (`direct-dispatch-deploy.ts`, `services/deploy.ts`); nothing in the deploy path runs in a container. Two app runtimes coexist, recorded per app as `AppRuntimeMode` (`wfp` / `dynamic` / `dynamic_migrating`, `dynamic-worker-registry.ts`): Workers for Platforms scripts in `CF_DISPATCH_NAMESPACE`, and hosted **Dynamic Workers** loaded inside `workers/dispatcher/` (`src/dynamic/`: `TenantObjectSupervisorDO` hosts each tenant Durable Object as a sharded SQLite facet, `quota-policy.ts` tiers, `outbound-gate.ts`, R2 `bundle-store.ts`, encrypted secrets). `DYNAMIC_WORKERS_NEW_APPS_ENABLED` selects the runtime for new apps. Dynamic Workers reach platform services (AI, connections, data proxy, analysis, warehouse, logs) only through `DynamicServiceBroker`, the one trusted entrypoint the main worker exports as `MAIN_APP_BROKER`.
-- WfP → Dynamic Workers migration is by cohort with dry run and sub-second rollback: `scripts/migrate-dynamic-workers.ts`, `scripts/backfill-wfp-assets.ts`, and the staging verifiers `scripts/verify-dynamic-workers-staging.mjs` / `verify-wfp-do-migration-staging.mjs`. Tests: `bun run test:workers -- dynamic-workers-runtime dispatcher-dynamic dynamic-service-broker`.
-- Quotas and cost: the app quota tier (`AppQuotaTier`: free / starter / pro / enterprise / exempt) follows the org's billing plan (`billingPlanToQuotaTier`) and is re-synced on billing changes; WfP apps get deploy-time cost controls (`user-app-cost-controls.ts`); fleet-wide alerts, usage dashboards and limit emails come from one 15-minute Analytics Engine query (`app-quota-alerts.ts`, dataset `APP_USAGE_AE`); the account-wide quarantine is `workers/app-usage-guard/`.
+- Apps deploy directly to the Dynamic Worker R2 bundle store (`direct-dispatch-deploy.ts`, `services/deploy.ts`); nothing in the deploy path runs in a container. The dispatcher always uses **Dynamic Workers**, retaining registry reads for org, quota and bundle metadata. `TenantObjectSupervisorDO` hosts each tenant Durable Object as a sharded SQLite facet, with `quota-policy.ts` tiers, `outbound-gate.ts`, and encrypted secrets. Dynamic Workers reach platform services (AI, connections, data proxy, analysis, warehouse, logs) only through `DynamicServiceBroker`, the trusted entrypoint the main worker exports as `MAIN_APP_BROKER`.
+- WfP import, lazy migration, live forwarding and operator migration routes/scripts are removed. This cleanup must only merge after every registry entry is `runtime_mode=dynamic` and 24h of zero `lazy_migration_hit` / live forwarding. It does not delete WfP scripts or stored state. Tests: `bun run test:workers -- dynamic-workers-runtime dispatcher-dynamic dynamic-service-broker`.
+- Read-only WfP shim name lookup and persisted DO address records remain: completed imports can still need them to locate an existing facet. Remove these only after every named instance has a verified persisted mapping. Keep the installed source shims until then; this repo no longer generates or installs them. `MIGRATION_HMAC_SECRET` remains for authenticating that read-only lookup and decrypting existing secret overlays; operator migration routes are gone.
+- Explicitly incomplete imports (an `in_progress` marker or import checkpoint) refuse tenant execution; this is a read-only safety check, with no importer or resumption path. On legacy-marked apps, an unresolved name also needs a completed destination before execution.
+- Quotas and cost: the app quota tier (`AppQuotaTier`: free / starter / pro / enterprise / exempt) follows the org's billing plan (`billingPlanToQuotaTier`) and is re-synced on billing changes; fleet-wide alerts, usage dashboards and limit emails come from one 15-minute Analytics Engine query (`app-quota-alerts.ts`, dataset `APP_USAGE_AE`); the account-wide quarantine is `workers/app-usage-guard/`. Legacy WfP cost-control maintenance remains separate from the dynamic deploy path.
 - Per-app runtime secrets and env vars: `/api/workspaces/:id/apps/:scriptName/env-vars` plus the agent tools `prompt_app_secrets` / `list_app_secrets` (the user enters values in a dialog; the agent never sees them). Custom domains: `code-mode-custom-domains.ts`. Tests: `bun run test:workers -- org-do-app-env-vars user-app-cost-controls app-quota-alerts`.
 
 ## Testing Guidance

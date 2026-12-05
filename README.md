@@ -135,11 +135,15 @@ the app's bundle in R2 and its registry entry in KV
 for each request, and `TenantObjectSupervisorDO` hosts the app's own Durable
 Objects as facets with SQLite storage.
 
-Apps originally ran as Workers for Platforms scripts. They are being moved to
-Dynamic Workers: an app's registry `runtime_mode` is `wfp`, `dynamic_migrating`
-or `dynamic`, and its Durable Object data is copied on first use or ahead of time
-with `scripts/complete-lazy-migrations.ts`. Once every app is `dynamic`, the
-Workers for Platforms path and the migration code will be removed.
+The dispatcher always serves apps as Dynamic Workers, regardless of the legacy
+registry `runtime_mode` value. Deploys and rollbacks publish Dynamic Worker
+bundles; the registry still supplies org, quota and bundle metadata. WfP import,
+lazy migration and live forwarding code is removed. This cleanup must only merge
+after every registry entry is `runtime_mode=dynamic` and 24h of zero
+`lazy_migration_hit` / live forwarding. WfP scripts and stored state are not deleted.
+Read-only shim name lookup, persisted facet-address records and encrypted secret
+overlays remain for existing apps. Retiring the lookup requires evidence that
+every named instance already has a persisted mapping to its imported data.
 
 For the earlier design, where the agent loop ran inside a Durable Object, and
 the tradeoffs that led here, read [Our coding agent runs in a Cloudflare Durable
@@ -266,19 +270,19 @@ deliberate product decision, not a default.
 
 ### Re-applying user-app cost controls (Workers for Platforms apps)
 
-This applies to apps still running as Workers for Platforms scripts. Every app
-deploy (and rollback) wraps the app's Durable Object classes in an
-alarm throttle and sets a per-script CPU limit (`USER_APP_ALARM_MIN_INTERVAL_MS`,
+This retained maintenance tooling applies only to legacy Workers for Platforms
+scripts; normal app deploys and rollbacks now publish Dynamic Worker bundles.
+The WfP cost-control wrapper implements an alarm throttle and per-script CPU limit (`USER_APP_ALARM_MIN_INTERVAL_MS`,
 `USER_APP_ALARM_DAILY_BUDGET`, `USER_APP_CPU_MS` on the main worker; see
 `workers/main/src/user-app-cost-controls-policy.ts`). The CPU limit defaults to
 15000 ms (Cloudflare's own default is 30 s). `USER_APP_CPU_MS_OVERRIDES` sets it
 per app: a comma- or whitespace-separated list of `<dispatchScriptName>=<ms>`,
 for example `example-app--acme=30000 other-app--acme=0`, where `0` leaves
 that app without a `cpu_ms` limit. Malformed entries are ignored with a warning.
-The backfill script reads both from the target's `wrangler.<env>.jsonc` vars, so
-set overrides there for "already applied" to match what an upload produces.
-Apps deployed before a change only pick it up on their next deploy. To backfill
-them, replay each live app's latest cached deploy artifact:
+The backfill script reads both from the target's `wrangler.<env>.jsonc` vars and
+retains its legacy eligibility scan. Replaying a cached deploy artifact now
+publishes a Dynamic Worker bundle with the configured CPU limit; it no longer
+uploads a WfP script. Dynamic quota enforcement remains in the dispatcher.
 
 ```bash
 # Dry run (default): read-only Cloudflare API calls, lists what would be redeployed
@@ -291,8 +295,8 @@ CLOUDFLARE_API_TOKEN=... ADMIN_API_KEY=... bun run backfill:user-app-cost-contro
 
 - `--scripts a,b,c` limits the run to those dispatch script names; `--limit N`
   stops after N redeploys; `--delay-ms N` sets the pause between them (default 2000).
-- **Replaying uploads a new script version, which resets every Durable Object
-  instance of that app** (in-memory state and open WebSockets are dropped;
+- **Replaying publishes a new bundle, which can reset active Durable Object
+  facets** (in-memory state and open WebSockets are dropped;
   storage is kept). Run it off-peak and start with a small `--limit`.
 - Apps are skipped when they already carry the current controls, have no
   artifact record in the usage-guard state, are quarantined or suspended by the

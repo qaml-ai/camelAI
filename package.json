@@ -86,7 +86,6 @@
 		"test:stripe": "RUN_STRIPE_INTEGRATION_TESTS=1 vitest run tests/stripe-integration.test.ts",
 		"eval:chat-group-icons:live": "bun scripts/evaluate-chat-group-icon-selection.mjs",
 		"test:workers": "vitest run --config vitest.workers.config.ts",
-		"test:dispatcher:read-only-verification": "vitest run --config vitest.read-only-verification.config.ts",
 		"test:discord-bridge": "vitest run --config vitest.discord-bridge.config.ts",
 		"test:workers:web-model-provider": "vitest run --config vitest.workers.config.ts workers/main/tests/web-model-provider.test.ts",
 		"test:eval": "node scripts/run-agent-eval.mjs",

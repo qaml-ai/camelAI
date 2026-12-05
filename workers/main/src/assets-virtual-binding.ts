@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { retryDynamicR2Read } from "../../dispatcher/src/dynamic/r2-read";
 import {
   normalizeSelfhostAssetPath,
   selfhostAssetObjectKey,
@@ -13,6 +14,7 @@ interface AssetsVirtualBindingEnv {
 
 interface AssetsVirtualBindingProps {
   appId: string;
+  retryTransientRead?: boolean;
 }
 
 function lookupAsset(
@@ -47,9 +49,10 @@ export class AssetsVirtualBinding extends WorkerEntrypoint<AssetsVirtualBindingE
     const entry = lookupAsset(record, decodedPath);
     if (!entry) return new Response("Not Found", { status: 404 });
 
-    const object = await this.env.R2_BUCKET.get(
-      selfhostAssetObjectKey(record.appId, entry.hash),
-    );
+    const objectKey = selfhostAssetObjectKey(record.appId, entry.hash);
+    const object = this.ctx.props.retryTransientRead
+      ? await retryDynamicR2Read(() => this.env.R2_BUCKET.get(objectKey), { operation: "asset" })
+      : await this.env.R2_BUCKET.get(objectKey);
     if (!object) return new Response("Not Found", { status: 404 });
 
     const headers = new Headers();

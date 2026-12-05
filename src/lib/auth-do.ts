@@ -1893,18 +1893,7 @@ export async function deleteWorkerScript(
   actorId: string,
 ): Promise<boolean> {
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const result = await stub.deleteWorkerScript(scriptName, actorId);
-  if (result) {
-    // Get org slug to build dispatch script name
-    const orgInfo = await stub.getInfo();
-    const orgSlug = orgInfo?.slug;
-    if (orgSlug) {
-      const dispatchScriptName = `${scriptName}--${orgSlug}`;
-      // Remove from new format KV index
-      await env.APP_KV.delete(`${SCRIPT_PREFIX}${dispatchScriptName}`);
-    }
-  }
-  return result;
+  return stub.deleteWorkerScript(scriptName, actorId);
 }
 
 export async function setWorkerScriptPublic(

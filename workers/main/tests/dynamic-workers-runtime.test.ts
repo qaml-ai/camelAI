@@ -1,3 +1,4 @@
+import { env as workerEnv } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -17,6 +18,8 @@ import {
   type DirectDeployAsset,
 } from "../src/direct-dispatch-deploy";
 import { refreshAppRegistryAfterDeploy } from "../src/services/deploy";
+import type { Env } from "../src/types";
+import { createOrg, createUser, type TestEnv } from "./test-helpers";
 import {
   checkShardQuota,
   createEmptyShardQuotaState,
@@ -208,18 +211,20 @@ describe("wrapper-generator", () => {
 
 describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", () => {
   it("publishes directly to R2 bundle + APP_KV without calling WfP API", async () => {
-    const kv = new Map<string, string>();
+    const bindings = workerEnv as unknown as TestEnv;
+    const { userId } = await createUser(
+      bindings, `dynamic-registry-${crypto.randomUUID()}@example.test`, "password123", "App Owner",
+    );
+    const { org, defaultWorkspaceId } = await createOrg(bindings, "Dynamic Registry Org", userId);
+    const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+    await orgStub.registerWorkerScript("tracker", defaultWorkspaceId, userId);
+    const dispatchScriptName = `tracker--${org.slug}`;
     const r2 = new Map<string, string | Uint8Array>();
     const fetcher = vi.fn();
 
     const env = {
       CF_WORKER_NAME: "chiridion-app",
-      APP_KV: {
-        get: vi.fn(async (k: string) => kv.get(k) ?? null),
-        put: vi.fn(async (k: string, v: string) => {
-          kv.set(k, v);
-        }),
-      } as unknown as KVNamespace,
+      APP_KV: bindings.APP_KV,
       R2_BUCKET: {
         put: vi.fn(async (k: string, v: string | Uint8Array) => {
           r2.set(k, v);
@@ -242,10 +247,10 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
         scriptName: "tracker",
         hostname: "camelai.dev",
         identity: {
-          orgId: "org-1",
-          orgSlug: "acme85",
-          workspaceId: "ws-1",
-          userId: "user-1",
+          orgId: org.id,
+          orgSlug: org.slug,
+          workspaceId: defaultWorkspaceId,
+          userId,
         },
         metadata: {
           main_module: "index.js",
@@ -268,7 +273,7 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
       {
         fetcher: fetcher as unknown as typeof fetch,
         onDeploySideEffects: async (info) => {
-          await refreshAppRegistryAfterDeploy(env as never, info, true);
+          await refreshAppRegistryAfterDeploy(workerEnv as unknown as Env, info);
         },
       },
     );
@@ -277,16 +282,17 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
     expect(result.result).toMatchObject({ source: "dynamic" });
     expect(fetcher).not.toHaveBeenCalled();
 
-    const registry = JSON.parse(kv.get("script:tracker--acme85")!);
+    const registry = JSON.parse((await bindings.APP_KV.get(`script:${dispatchScriptName}`))!);
     expect(registry).toMatchObject({
-      org_id: "org-1",
-      org_slug: "acme85",
+      org_id: org.id,
+      org_slug: org.slug,
       is_public: true,
       runtime_mode: "dynamic",
       do_classes: ["TrackerDO"],
       has_assets: true,
     });
-    expect(registry.bundle_r2_key).toMatch(/^dynamic-bundles\/tracker--acme85\/[0-9a-f]{16}\.json$/);
+    expect(registry.bundle_sha).toMatch(/^[0-9a-f]{16}$/);
+    expect(registry.bundle_r2_key).toBe(dynamicBundleObjectKey(dispatchScriptName, registry.bundle_sha));
 
     const bundle = JSON.parse(r2.get(registry.bundle_r2_key) as string) as DynamicWorkerBundleRecord;
     expect(bundle.schemaVersion).toBe(2);

@@ -14,6 +14,7 @@ import {
 } from "../../app-usage-guard/src/telemetry";
 import { refreshAppRegistryAfterDeploy } from "../src/services/deploy";
 import type { Env } from "../src/types";
+import { createOrg, createUser, type TestEnv } from "./test-helpers";
 import {
   acquireUsageGuardOperationLease,
   acquireUsageGuardOperationLeaseWithRetry,
@@ -897,7 +898,13 @@ describe.sequential("usage guard exemptions mid-run", () => {
 describe.sequential("deploy eligibility", () => {
   const db = (testEnv as unknown as { APP_DB: D1Database }).APP_DB;
 
-  async function seed(appId: string, status: string, reason: string | null = null, decision: string | null = null) {
+  async function seed(
+    appId: string,
+    status: string,
+    reason: string | null = null,
+    decision: string | null = null,
+    identity = { scriptName: appId, dispatchScriptName: `${appId}--acme`, orgId: "org", workspaceId: "workspace" },
+  ) {
     await ensureUsageGuardSchema(db);
     await db.prepare("DELETE FROM app_usage_guard_state WHERE app_id = ?").bind(appId).run();
     await db.prepare(`
@@ -905,8 +912,10 @@ describe.sequential("deploy eligibility", () => {
         app_id, dispatch_script_name, org_id, workspace_id, script_name, status,
         eligible_script_version, eligible_at, probation_until, consecutive_over_limit,
         reason_code, decision_json, suspended_at, quarantine_version, quarantine_attempts, next_retry_at, updated_at
-      ) VALUES (?, ?, 'org', 'workspace', ?, ?, 'old-version', 1, 5, 3, ?, ?, 7, 'quarantine-version', 2, 9, 1)
-    `).bind(appId, `${appId}--acme`, appId, status, reason, decision).run();
+      ) VALUES (?, ?, ?, ?, ?, ?, 'old-version', 1, 5, 3, ?, ?, 7, 'quarantine-version', 2, 9, 1)
+    `).bind(
+      appId, identity.dispatchScriptName, identity.orgId, identity.workspaceId, identity.scriptName, status, reason, decision,
+    ).run();
   }
 
   function mark(appId: string, recovering: boolean, now = 1_000_000) {
@@ -974,38 +983,43 @@ describe.sequential("deploy eligibility", () => {
   it.each(["active", "suspended"] as const)(
     "mirrors exempt into the dispatcher registry on redeploy (registry was %s)",
     async (registryStatus) => {
-      const appId = `eligible-registry-${crypto.randomUUID()}`;
-      await seed(`org:${appId}`, "exempt", "customer_read_heavy");
-      const registry = new Map<string, string>([[
-        `script:${appId}--acme`,
-        JSON.stringify({ org_id: "org", org_slug: "acme", is_public: true, usage_guard_status: registryStatus }),
-      ]]);
-      const env = {
-        APP_DB: db,
-        APP_KV: {
-          get: async (key: string) => registry.get(key) ?? null,
-          put: async (key: string, value: string) => { registry.set(key, value); },
-        },
-      } as unknown as Env;
+      const bindings = testEnv as unknown as TestEnv;
+      const { userId } = await createUser(
+        bindings, `guard-registry-${crypto.randomUUID()}@example.test`, "password123", "App Owner",
+      );
+      const { org, defaultWorkspaceId } = await createOrg(bindings, "Guard Registry Org", userId);
+      const scriptName = "eligible-registry";
+      const appId = `${org.id}:${scriptName}`;
+      const identity = {
+        scriptName,
+        dispatchScriptName: `${scriptName}--${org.slug}`,
+        orgId: org.id,
+        workspaceId: defaultWorkspaceId,
+      };
+      const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+      await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+      await seed(appId, "exempt", "customer_read_heavy", null, identity);
+      const registryKey = `script:${identity.dispatchScriptName}`;
+      await bindings.APP_KV.put(
+        registryKey,
+        JSON.stringify({ org_id: org.id, org_slug: org.slug, is_public: true, usage_guard_status: registryStatus }),
+      );
 
-      await refreshAppRegistryAfterDeploy(env, {
-        scriptName: appId,
-        dispatchScriptName: `${appId}--acme`,
-        orgId: "org",
-        orgSlug: "acme",
-        workspaceId: "workspace",
+      await refreshAppRegistryAfterDeploy(testEnv as unknown as Env, {
+        ...identity,
+        orgSlug: org.slug,
         hostname: "camelai.dev",
         scriptVersion: "new-version",
       });
 
-      expect(JSON.parse(registry.get(`script:${appId}--acme`)!)).toMatchObject({
+      await expect(bindings.APP_KV.get(registryKey, "json")).resolves.toMatchObject({
         is_public: true,
         usage_guard_status: "exempt",
         usage_guard_eligible_version: "new-version",
         usage_guard_probation_until: null,
         usage_guard_reason: "customer_read_heavy",
       });
-      expect(await row(`org:${appId}`)).toMatchObject({ status: "exempt", eligible_script_version: "new-version" });
+      expect(await row(appId)).toMatchObject({ status: "exempt", eligible_script_version: "new-version" });
     },
   );
 });

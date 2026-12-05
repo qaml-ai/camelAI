@@ -1,5 +1,5 @@
 import { testRuntime } from '@camelai/run/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint from '../../dispatcher/src/index';
 import { clearBundleStoreCachesForTest } from '../../dispatcher/src/dynamic/bundle-store';
 import { dynamicBundleObjectKey, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
@@ -44,7 +44,7 @@ function setup(access: object = registry, options: { dynamic?: boolean; skipAuth
   });
   const putR2 = vi.fn();
   const getAssets = vi.fn(() => ({ fetch: () => Promise.resolve(new Response(null, { status: 404 })) }));
-  const verify = vi.fn<DynamicServiceBroker['verifyAppAgentToolCall']>().mockResolvedValue({ ok: false, reason: 'invalid_signature' });
+  const verify = vi.fn<DynamicServiceBroker['verifyAppAgentToolCall']>().mockResolvedValue({ ok: false, reason: 'invalid_token' });
   const recordEvent = vi.fn();
   const dispatcher = new DispatcherEntrypoint(
     { waitUntil: vi.fn(), exports: { AssetsVirtualBinding: getAssets } } as unknown as ExecutionContext,
@@ -71,6 +71,8 @@ beforeEach(async () => {
 describe('dispatcher app agent tools', () => {
   const toolsUrl = appUrl + APP_AGENT_TOOLS_PATH;
   const customOrigin = 'https://orders.example.test';
+  let runtime: Awaited<ReturnType<typeof testRuntime>>;
+  beforeAll(async () => { runtime = await testRuntime({ url: v2RuntimeUrl({}) }); });
 
   function setupCustomDomain() {
     const app = setup({ ...registry, is_public: true });
@@ -122,7 +124,7 @@ describe('dispatcher app agent tools', () => {
     expect(response.status).toBe(401);
     expect(app.dynamicFetch).not.toHaveBeenCalled();
     expect(app.recordEvent).toHaveBeenCalledOnce();
-    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('invalid_signature');
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('invalid_token');
     expect(JSON.stringify(app.recordEvent.mock.calls)).not.toMatch(/secret|session=private/);
   });
 
@@ -140,9 +142,6 @@ describe('dispatcher app agent tools', () => {
   it.each(['POST', 'GET', 'DELETE'])('admits a signed %s to a private app and forwards only the projected identity', async method => {
     const app = setup();
     const env = { AGENT_RUNTIME_V2_TENANT: 'tenant' };
-    const issuer = v2RuntimeUrl({});
-    await caches.default.delete(issuer + '/.well-known/jwks.json');
-    const runtime = await testRuntime({ url: issuer });
     const bearer = await runtime.token({
       tenant: env.AGENT_RUNTIME_V2_TENANT, subject: 'customer', actor: 'visitor',
       context: { app: appId, org: registry.org_id, key: '店員', product: 'café' },
@@ -173,14 +172,15 @@ describe('dispatcher app agent tools', () => {
     }
   });
 
-  it('returns a JSON-RPC 503 for an installation without v2 tools', async () => {
+  it.each(['not_configured', 'jwks_unavailable'] as const)('returns a JSON-RPC 503 for %s', async reason => {
     const app = setup();
-    app.verify.mockResolvedValueOnce({ ok: false, reason: 'not_configured' });
+    app.verify.mockResolvedValueOnce({ ok: false, reason });
     const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer token' } }));
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ jsonrpc: '2.0', id: null, error: {
       code: -32001, message: 'Agent tools are unavailable on this installation.',
     } });
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe(reason);
     expect(app.dynamicFetch).not.toHaveBeenCalled();
   });
 

@@ -1,7 +1,7 @@
 import { testRuntime } from '@camelai/run/testing';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_AGENT_TOOLS_PATH, decodeAgentToolIdentity } from '../src/app-agent-tools';
-import { verifyAppAgentToolCall } from '../src/agent-runtime/app-agent-tool-verifier';
+import { createAppAgentToolVerifier } from '../src/agent-runtime/app-agent-tool-verifier';
 import { v2RuntimeUrl } from '../src/agent-runtime/runtime-api';
 
 const env = { AGENT_RUNTIME_V2_TENANT: 'tenant', WORKER_BASE_URL: 'https://staging.camelai.dev' };
@@ -16,11 +16,16 @@ const identity = { agent: 'agt_runtime_id', context, tenant: env.AGENT_RUNTIME_V
 
 let runtime: Awaited<ReturnType<typeof testRuntime>>;
 beforeAll(async () => { runtime = await testRuntime({ url: issuer }); });
-beforeEach(async () => { await caches.default.delete(issuer + '/.well-known/jwks.json'); });
+let verify: ReturnType<typeof createAppAgentToolVerifier>;
+let fetcher: ReturnType<typeof vi.fn<typeof fetch>>;
+beforeEach(() => {
+  fetcher = vi.fn(runtime.fetch);
+  verify = createAppAgentToolVerifier(fetcher);
+});
 
 async function check(claims: Record<string, unknown> = {}) {
   const token = await runtime.token(identity, audience, { claims });
-  return verifyAppAgentToolCall(env, { ...call, token }, runtime.fetch);
+  return verify(env, { ...call, token });
 }
 
 describe('app agent tool JWT verification', () => {
@@ -47,17 +52,31 @@ describe('app agent tool JWT verification', () => {
     });
   });
 
+  it('verifies with runtime keys without consulting or populating the shared Cache API', async () => {
+    const read = vi.spyOn(caches.default, 'match');
+    const write = vi.spyOn(caches.default, 'put');
+    try {
+      expect((await check()).ok).toBe(true);
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      write.mockRestore();
+    }
+  });
+
   it.each([
-    ['wrong_issuer', { iss: issuer + '/' }],
-    ['wrong_audience', { aud: audience + '/' }],
-    ['wrong_audience', { aud: call.url }],
-    ['wrong_audience', { aud: ['https://other.test' + APP_AGENT_TOOLS_PATH] }],
-    ['expired', { exp: 1 }],
-    ['invalid_time', { exp: 'tomorrow' }],
-    ['invalid_time', { iat: 9_999_999_999 }],
-    ['invalid_time', { nbf: 9_999_999_999 }],
-    ['invalid_time', { nbf: '0' }],
-    ['wrong_tenant', { tenant: 'another' }],
+    ['invalid_token', { iss: issuer + '/' }],
+    ['invalid_token', { aud: audience + '/' }],
+    ['invalid_token', { aud: call.url }],
+    ['invalid_token', { aud: ['https://other.test' + APP_AGENT_TOOLS_PATH] }],
+    ['invalid_token', { exp: 1 }],
+    ['invalid_token', { exp: 'tomorrow' }],
+    ['invalid_token', { iat: 9_999_999_999 }],
+    ['invalid_token', { nbf: 9_999_999_999 }],
+    ['invalid_token', { nbf: '0' }],
+    ['invalid_token', { tenant: 'another' }],
     ['wrong_app', { ctx: { ...context, app: 'another--acme' } }],
     ['wrong_org', { ctx: { ...context, org: 'another' } }],
     ['malformed_token', { ctx: { ...context, key: null } }],
@@ -73,41 +92,71 @@ describe('app agent tool JWT verification', () => {
   it('rejects a signature from another key with the same kid', async () => {
     const other = await testRuntime({ url: issuer });
     const token = await other.token(identity, audience, { header: { kid: runtime.jwk.kid } });
-    expect(await verifyAppAgentToolCall(env, { ...call, token }, runtime.fetch))
-      .toEqual({ ok: false, reason: 'invalid_signature' });
+    expect(await verify(env, { ...call, token }))
+      .toEqual({ ok: false, reason: 'invalid_token' });
+  });
+
+  it('rejects malformed tokens before fetching keys', async () => {
+    for (const token of ['invalid', 'e30.e30.AA', 'bnVsbA.e30.AA', 'eyJraWQiOiJrIn0.bnVsbA.AA']) {
+      expect(await verify(env, { ...call, token })).toEqual({ ok: false, reason: 'malformed_token' });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it('rejects a non-EdDSA alg before fetching keys', async () => {
-    const fetcher = vi.fn(runtime.fetch);
     const token = await runtime.token(identity, audience, { header: { alg: 'HS256' } });
-    expect(await verifyAppAgentToolCall(env, { ...call, token }, fetcher))
-      .toEqual({ ok: false, reason: 'invalid_algorithm' });
+    expect(await verify(env, { ...call, token }))
+      .toEqual({ ok: false, reason: 'invalid_token' });
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it('reuses cached JWKS, refreshes once on rotation and caches the new key', async () => {
-    const fetcher = vi.fn(runtime.fetch);
-    const old = { ...call, token: await runtime.token(identity, audience) };
-    expect((await verifyAppAgentToolCall(env, old, fetcher)).ok).toBe(true);
-    expect((await verifyAppAgentToolCall(env, old, fetcher)).ok).toBe(true);
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith(issuer + '/.well-known/jwks.json',
-      expect.objectContaining({ signal: expect.any(AbortSignal), cache: 'no-store' }));
+  it('reuses keys and throttles unknown kids before and after a rotation', async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const old = { ...call, token: await runtime.token(identity, audience) };
+      expect((await verify(env, old)).ok).toBe(true);
+      expect((await verify(env, old)).ok).toBe(true);
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith(issuer + '/.well-known/jwks.json',
+        expect.objectContaining({ signal: expect.any(AbortSignal), cache: 'no-store' }));
 
-    const rotated = await testRuntime({ url: issuer });
-    fetcher.mockImplementation(rotated.fetch);
-    const current = { ...call, token: await rotated.token(identity, audience) };
-    expect((await verifyAppAgentToolCall(env, current, fetcher)).ok).toBe(true);
-    expect((await verifyAppAgentToolCall(env, current, fetcher)).ok).toBe(true);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(await verifyAppAgentToolCall(env, old, fetcher)).toEqual({ ok: false, reason: 'unknown_kid' });
-    expect(fetcher).toHaveBeenCalledTimes(3);
+      const rotated = await testRuntime({ url: issuer });
+      fetcher.mockImplementation(rotated.fetch);
+      const current = { ...call, token: await rotated.token(identity, audience) };
+      for (let index = 0; index < 5; index++) {
+        const token = await rotated.token(identity, audience, { header: { kid: 'missing-' + index } });
+        expect(await verify(env, { ...call, token })).toEqual({ ok: false, reason: 'invalid_token' });
+      }
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(now + 10_001);
+      expect((await verify(env, current)).ok).toBe(true);
+      expect((await verify(env, current)).ok).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(await verify(env, old)).toEqual({ ok: false, reason: 'invalid_token' });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
-  it('distinguishes an unconfigured tenant from an unavailable JWKS endpoint', async () => {
-    const fetcher = vi.fn(async () => new Response(null, { status: 503 }));
+  it('distinguishes configuration and JWKS failures, and bounds refetches during an outage', async () => {
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
     const input = { ...call, token: await runtime.token(identity, audience) };
-    expect(await verifyAppAgentToolCall({}, input, fetcher)).toEqual({ ok: false, reason: 'not_configured' });
+    expect(await verify({}, input)).toEqual({ ok: false, reason: 'not_configured' });
     expect(fetcher).not.toHaveBeenCalled();
-    expect(await verifyAppAgentToolCall(env, input, fetcher)).toEqual({ ok: false, reason: 'jwks_unavailable' });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const unknown = { ...call, token: await runtime.token(identity, audience, { header: { kid: 'missing' } }) };
+      expect(await verify(env, unknown)).toEqual({ ok: false, reason: 'jwks_unavailable' });
+      clock.mockReturnValue(now + 9_999);
+      expect(await verify(env, unknown)).toEqual({ ok: false, reason: 'jwks_unavailable' });
+      expect(fetcher).toHaveBeenCalledOnce();
+      clock.mockReturnValue(now + 10_001);
+      expect((await verify(env, input)).ok).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

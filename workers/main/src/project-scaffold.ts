@@ -1,3 +1,4 @@
+import { aiChatScaffoldFiles } from "./project-scaffold-ai-chat";
 import { SHADCN_NPM_PACKAGE_VERSIONS, SHADCN_REGISTRY } from "./shadcn-registry.generated";
 import { DEFAULT_CRUD_BUN_LOCK } from "./project-scaffold-lock.generated";
 
@@ -413,7 +414,7 @@ function defaultDataAnalysisScaffoldFiles(projectName: string): ProjectScaffoldF
   ];
 }
 
-function defaultReactRouterScaffoldFiles(projectName: string, scriptName: string): ProjectScaffoldFile[] {
+export function defaultReactRouterScaffoldFiles(projectName: string, scriptName: string): ProjectScaffoldFile[] {
   const packageName = scaffoldPackageName(projectName);
   const svgProjectName = escapeXmlText(projectName);
   const file = (lines: string[]) => `${lines.join("\n")}\n`;
@@ -1090,14 +1091,14 @@ function defaultReactRouterScaffoldFiles(projectName: string, scriptName: string
   ];
 }
 
-function replaceScaffoldFile(files: ProjectScaffoldFile[], path: string, content: string): void {
+export function replaceScaffoldFile(files: ProjectScaffoldFile[], path: string, content: string): void {
   const index = files.findIndex((file) => file.path === path);
   const next = { path, content: content.endsWith("\n") ? content : `${content}\n` };
   if (index === -1) files.push(next);
   else files[index] = next;
 }
 
-function updateScaffoldJson(
+export function updateScaffoldJson(
   files: ProjectScaffoldFile[],
   path: string,
   update: (value: Record<string, unknown>) => void,
@@ -1293,105 +1294,6 @@ export default function Home() {
                 ))}</TableBody>
               </Table>
             )}
-          </CardContent>
-        </Card>
-      </div>
-    </main>
-  );
-}
-`);
-  return files;
-}
-
-function aiChatScaffoldFiles(projectName: string, scriptName: string): ProjectScaffoldFile[] {
-  const files = defaultReactRouterScaffoldFiles(projectName, scriptName);
-  updateScaffoldJson(files, "/wrangler.jsonc", (config) => {
-    config.ai = { binding: "AI" };
-  });
-  replaceScaffoldFile(files, "/workers/app.ts", `import { createRequestHandler } from "react-router";
-import type { CamelAiBinding } from "./camelai-binding";
-
-interface AiBinding {
-  run(model: string, input: { messages: Array<{ role: string; content: string }> }): Promise<unknown>;
-}
-
-interface Env {
-  ASSETS?: { fetch(request: Request): Promise<Response> | Response };
-  AI: AiBinding;
-  CAMELAI: CamelAiBinding;
-}
-
-declare module "react-router" {
-  export interface AppLoadContext {
-    cloudflare: { env: Env; ctx: ExecutionContext };
-  }
-}
-
-const requestHandler = createRequestHandler(() => import("virtual:react-router/server-build"), import.meta.env.MODE);
-
-function shouldServeAsset(request: Request): boolean {
-  const method = request.method.toUpperCase();
-  if (method !== "GET" && method !== "HEAD") return false;
-  const pathname = new URL(request.url).pathname;
-  return pathname.startsWith("/assets/") || pathname.includes(".") || pathname === "/robots.txt";
-}
-
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    if (env.ASSETS && shouldServeAsset(request)) {
-      const assetResponse = await env.ASSETS.fetch(request);
-      if (assetResponse.status !== 404) return assetResponse;
-    }
-    return requestHandler(request, { cloudflare: { env, ctx } });
-  },
-} satisfies ExportedHandler<Env>;
-`);
-  replaceScaffoldFile(files, "/app/routes/home.tsx", `import { Form, useActionData, useNavigation } from "react-router";
-import Bot from "lucide-react/dist/esm/icons/bot.js";
-import Send from "lucide-react/dist/esm/icons/send.js";
-import Sparkles from "lucide-react/dist/esm/icons/sparkles.js";
-
-import { Badge } from "~/components/ui/badge";
-import { Button } from "~/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
-import { Label } from "~/components/ui/label";
-import { Textarea } from "~/components/ui/textarea";
-import type { Route } from "./+types/home";
-
-function responseText(result: unknown): string {
-  if (typeof result === "string") return result;
-  if (result && typeof result === "object" && "response" in result && typeof result.response === "string") return result.response;
-  return JSON.stringify(result, null, 2);
-}
-
-export async function action({ request, context }: Route.ActionArgs) {
-  const form = await request.formData();
-  const message = String(form.get("message") ?? "").trim();
-  if (!message) return { message: "", response: "Enter a message to begin." };
-  const result = await context.cloudflare.env.AI.run("auto", {
-    messages: [
-      { role: "system", content: "You are a concise, helpful assistant." },
-      { role: "user", content: message },
-    ],
-  });
-  return { message, response: responseText(result) };
-}
-
-export function meta() { return [{ title: ${JSON.stringify(projectName)} }, { name: "description", content: "An AI chat starter" }]; }
-
-export default function Home() {
-  const result = useActionData<typeof action>();
-  const navigation = useNavigation();
-  const busy = navigation.state !== "idle";
-  return (
-    <main className="min-h-svh bg-muted/30 px-6 py-10">
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-        <div><Badge variant="outline" className="mb-3"><Sparkles className="size-3" /> AI starter</Badge><h1 className="font-display text-4xl font-semibold tracking-tight">${projectName}</h1><p className="mt-2 text-muted-foreground">A server-rendered chat surface wired to camelAI's virtual AI binding.</p></div>
-        <Card>
-          <CardHeader><CardTitle className="flex items-center gap-2"><Bot className="size-5" /> Assistant</CardTitle><CardDescription>Replace the system instruction and add your product context or tools.</CardDescription></CardHeader>
-          <CardContent className="space-y-5">
-            {result ? <div className="space-y-3"><div className="ml-auto max-w-[85%] rounded-xl bg-primary px-4 py-3 text-sm text-primary-foreground">{result.message}</div><div className="max-w-[85%] whitespace-pre-wrap rounded-xl border bg-background px-4 py-3 text-sm leading-6">{result.response}</div></div> : <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">Ask a question to test the AI binding.</div>}
-            <Form method="post" className="grid gap-3"><Label htmlFor="message">Message</Label><Textarea id="message" name="message" required rows={4} placeholder="How can you help me today?" /><Button type="submit" disabled={busy}>{busy ? "Thinking…" : "Send message"}<Send className="size-4" /></Button></Form>
           </CardContent>
         </Card>
       </div>

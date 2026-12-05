@@ -1,0 +1,244 @@
+// Runs inside the generated project after its production build.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import worker from "./build/server/worker.js";
+import { fromSnapshot } from "./app/lib/chat-state";
+import { JSDOM } from "jsdom";
+import { act, createElement } from "react";
+import { useAgentChat, reduceChatEvent } from "./app/lib/use-agent-chat";
+import { handleAgentToolsRequest } from "./app/lib/agent-tools.server";
+
+const origin = "https://example.camelai.app";
+const toolsUrl = origin + "/__camelai/agent-tools";
+const identity = { agent: "chat-test", actor: "visitor-test", subject: null, runId: "r", toolCallId: "c", context: { label: "día" } };
+const header = Buffer.from(JSON.stringify(identity)).toString("base64url");
+const empty = { conversationId: "c", cursor: 4, messages: [], pendingInput: null, activeRun: null };
+const rpc = (method, params, id = 1) => ({ jsonrpc: "2.0", id, method, params });
+const call = (body, identityHeader = header) => new Request(toolsUrl, {
+  method: "POST", headers: { "x-camelai-agent-identity": identityHeader }, body: JSON.stringify(body),
+});
+
+test("the tool endpoint authenticates every request and handles batched calls, notifications and tool errors", async () => {
+  for (const malformed of ["", "bad!", Buffer.from('{"agent":"a"}').toString("base64url")]) {
+    const reply = await handleAgentToolsRequest(call(rpc("ping"), malformed), {});
+    assert.equal(reply.status, 401);
+    assert.equal((await reply.json()).error.code, -32001);
+  }
+  const batch = [rpc("initialize", {}), rpc("tools/list", {}, 2),
+    rpc("tools/call", { name: "get_current_time", arguments: { timeZone: "America/Chicago" }, _meta: { "agent-runtime/callId": "c" } }, 3),
+    rpc("tools/call", { name: "get_current_time", arguments: { timeZone: "invalid/zone" } }, 4),
+    { jsonrpc: "2.0", method: "notifications/initialized" }, rpc("other", {}, 5), rpc("ping", {}, 6),
+    rpc("tools/call", { name: "constructor" }, 7),
+    rpc("tools/call", { name: "get_current_time", arguments: { identity } }, 8)];
+  // Exercise the built Worker entry. Asset and loader paths must not handle this request.
+  const reply = await worker.fetch(call(batch), {}, {});
+  const [init, list, time, failed, unknown, ping, inherited, forged] = await reply.json();
+  assert.partialDeepStrictEqual(init.result, { capabilities: { tools: {} }, serverInfo: { name: "app" } });
+  assert.partialDeepStrictEqual(list.result.tools[0], { name: "get_current_time", inputSchema: { type: "object" } });
+  assert.ok(!Object.hasOwn(list.result.tools[0], "label"));
+  assert.partialDeepStrictEqual(time.result.structuredContent, { timeZone: "America/Chicago" });
+  assert.equal(new Date(time.result.structuredContent.iso).toISOString(), time.result.structuredContent.iso);
+  assert.deepEqual(JSON.parse(time.result.content[0].text), time.result.structuredContent);
+  assert.equal(failed.result.isError, true);
+  assert.ok(failed.result.content[0].text);
+  assert.partialDeepStrictEqual(unknown, { id: 5, error: { code: -32601 } });
+  assert.deepEqual(ping.result, {});
+  assert.equal(inherited.error.code, -32602);
+  assert.equal(forged.error.code, -32602);
+  const notification = await handleAgentToolsRequest(call({ jsonrpc: "2.0", method: "notifications/initialized" }), {});
+  assert.equal(notification.status, 202);
+  assert.equal(await notification.text(), "");
+  for (const method of ["GET", "DELETE"]) {
+    assert.equal((await worker.fetch(new Request(toolsUrl, { method, headers: { "x-camelai-agent-identity": header } }), {}, {})).status, 405);
+  }
+});
+
+test("the reducer replays named SSE frames once and keeps prompts and tool activity with their runs", () => {
+  let chat = fromSnapshot({ ...empty, messages: [{ role: "user", id: "optimistic", text: "Time?", pending: true }] });
+  const apply = (seq, type, data, runId = "run-a") => {
+    chat = reduceChatEvent(chat, { seq, type, data, runId, createdAt: 100 });
+  };
+  apply(5, "run_queued", { queueMode: "each" });
+  apply(6, "run_started", { prompt: "Time?" });
+  apply(7, "thinking_start", { contentIndex: 0 });
+  apply(8, "text_delta", { delta: "It " });
+  apply(9, "text_delta", { delta: "is" });
+  const beforeReplay = chat;
+  apply(9, "text_delta", { delta: "is" });
+  assert.equal(chat, beforeReplay);
+  assert.deepEqual(chat.messages.map((m) => m.text), ["Time?", "It is"]);
+  apply(10, "tool_call_start", { callId: "c", name: "app__get_current_time" });
+  assert.deepEqual(chat.messages[1].tools[0], { id: "c", name: "app__get_current_time", label: "Checking the time", status: "running" });
+  apply(11, "tool_call_end", { callId: "c", name: "app__get_current_time", ok: false });
+  assert.equal(chat.messages[1].tools[0].status, "error");
+  apply(12, "input_required", { input: { id: "q", kind: "question", prompt: { question: "Where?", options: ["Paris"] } } });
+  assert.deepEqual(chat.pendingInput, { id: "q", kind: "question", question: "Where?", options: ["Paris"], toolName: null });
+  apply(13, "input_resolved", { id: "q", status: "answered" });
+  assert.equal(chat.pendingInput, null);
+  apply(14, "run_completed", { text: "The final time." });
+  assert.partialDeepStrictEqual(chat.messages[1], { text: "The final time.", streaming: false });
+  assert.deepEqual(chat.openRuns, []);
+  apply(15, "run_started", { prompt: "And tomorrow?" }, "b");
+  apply(16, "run_failed", { error: { code: "model_error", message: "Model unavailable" } }, "b");
+  assert.equal(chat.messages.at(-1).error, "Model unavailable");
+  assert.equal(chat.error, "Model unavailable");
+  apply(17, "run_queued", {}, "c");
+  apply(18, "run_cancelled", {}, "c");
+  assert.partialDeepStrictEqual(chat.messages.at(-1), { stopped: true, streaming: false });
+  assert.deepEqual(chat.openRuns, []);
+});
+
+test("the built resource routes use one visitor agent, restore history, forward SSE bytes, and rotate the cookie", async () => {
+  const seen = [];
+  let respond = () => Response.json({ error: { code: "agent_not_found", message: "Missing" } }, { status: 404 });
+  const env = { CAMELRUN: { async fetch(req) {
+    const call = { url: new URL(req.url), method: req.method, body: req.method === "GET" ? null : await req.json(), headers: req.headers, signal: req.signal };
+    seen.push(call);
+    return respond(call);
+  } } };
+  let cookie = "";
+  const route = (path, body, headers = {}, signal) => worker.fetch(new Request(origin + "/api/chat/" + path, {
+    method: body === undefined ? "GET" : "POST", headers: { cookie, ...headers }, signal,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }), env, {});
+  const first = await route("state");
+  const state = await first.json();
+  cookie = first.headers.get("Set-Cookie").split(";")[0];
+  assert.ok(first.headers.get("Set-Cookie").includes("; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000"));
+  assert.deepEqual(state, { ...empty, cursor: 0, conversationId: state.conversationId });
+  const agentKey = "chat-" + state.conversationId;
+  const actor = "visitor-" + state.conversationId;
+  const base = "/v2/agents/" + agentKey;
+  assert.deepEqual(seen.map((r) => r.method + r.url.pathname), ["GET" + base]);
+  for (const text of [" ", "x".repeat(16001)]) {
+    assert.equal((await route("messages", { text, clientMessageId: "client-id" })).status, 400);
+  }
+  assert.equal(seen.length, 1);
+
+  const input = { id: "inp", kind: "approval", status: "pending", prompt: { tool: "app__get_current_time", message: "Approve the clock?" } };
+  const run = { id: "r", status: "input_required", text: "Partial", toolCalls: [], inputs: [input] };
+  const wire = ": connected\n\nid: 43\nevent: text_delta\ndata: {\"seq\":43,\"runId\":\"r\",\"type\":\"text_delta\",\"data\":{\"delta\":\"☀\"}}\n\n";
+  respond = ({ url, headers }) => {
+    const path = url.pathname.slice(base.length);
+    if (path === "") return Response.json({ id: agentKey, key: agentKey });
+    if (path === "/runs") return Response.json({ ...run, activeRunId: null, cursor: 42, runs: [run] });
+    if (path === "/inputs") return Response.json({ runs: [run] });
+    if (path === "/history") return Response.json({ messages: [
+      { seq: 10, role: "user", runId: "r", content: { text: "Time?" } },
+      { seq: 11, role: "assistant", runId: "r", content: { toolCalls: [{ id: "tc", name: "app__get_current_time", args: {}, argumentsJson: "{}" }] } },
+      { seq: 12, role: "tool", runId: "r", content: { toolCallId: "tc", toolName: "app__get_current_time", text: "UTC" } },
+    ] });
+    if (path === "/events") return headers.get("Accept") === "text/event-stream" ? new Response(wire) : Response.json({ nextAfter: 41, events: [] });
+    if (path === "/inputs/inp") return Response.json(run);
+    if (path === "/abort") return Response.json({ aborted: true });
+    throw new Error("Unexpected upstream call " + url);
+  };
+  const sent = await route("messages", { text: "Time?", clientMessageId: "stable" });
+  assert.deepEqual(await sent.json(), { runId: "r" });
+  assert.partialDeepStrictEqual(seen.at(-2), { method: "PUT", body: { builtins: ["web_search", "web_fetch"], mcpServers: [
+    { name: "app", auth: { type: "runtime" }, url: toolsUrl, deferred: false },
+  ] } });
+  assert.ok(!Object.hasOwn(seen.at(-2).body, "model"));
+  assert.deepEqual(seen.at(-1).body, { prompt: "Time?", idempotencyKey: "stable", actor, wait: false });
+  const resumed = await (await route("state")).json();
+  assert.equal(seen.at(-1).url.searchParams.get("before"), "latest");
+  assert.equal(seen.at(-1).url.searchParams.get("limit"), "50");
+  assert.partialDeepStrictEqual(resumed, { conversationId: state.conversationId, cursor: 42, activeRun: { id: "r", status: "input_required" },
+    pendingInput: { id: "inp", kind: "approval", question: "Approve the clock?", options: [], toolName: "app__get_current_time" } });
+  assert.deepEqual(resumed.messages.map((m) => m.text), ["Time?", "Partial"]);
+  assert.deepEqual(resumed.messages[1].tools, [{ id: "tc", name: "app__get_current_time", label: "Checking the time", status: "done" }]);
+  const ctrl = new AbortController();
+  const stream = await route("events?after=1", undefined, { "Last-Event-ID": "42" }, ctrl.signal);
+  assert.equal(seen.at(-1).url.search, "?after=42&follow=1");
+  assert.equal(seen.at(-1).headers.get("Last-Event-ID"), "42");
+  assert.equal(stream.headers.get("content-type"), "text/event-stream");
+  assert.equal(stream.headers.get("cache-control"), "no-cache, no-transform");
+  assert.equal(await stream.text(), wire);
+  ctrl.abort();
+  assert.equal(seen.at(-1).signal.aborted, true);
+  await route("inputs/inp", { approved: false, actor: "other" });
+  assert.deepEqual(seen.at(-1).body, { approved: false, actor });
+  assert.deepEqual(await (await route("stop", {})).json(), { aborted: true });
+
+  respond = () => Response.json({ error: { code: "credits_exhausted", message: "No credits left" } }, { status: 402 });
+  for (const [path, body] of [["messages", { text: "Hi", clientMessageId: "again" }], ["state"], ["events?after=4"]]) {
+    const failed = await route(path, body);
+    assert.equal(failed.status, 402);
+    assert.deepEqual(await failed.json(), { error: "No credits left" });
+  }
+  respond = () => Response.json({ error: { code: "tenant_not_found", message: "Unknown tenant" } }, { status: 404 });
+  const missingTenant = await route("state");
+  assert.equal(missingTenant.status, 404);
+  assert.deepEqual(await missingTenant.json(), { error: "Unknown tenant" });
+  const fresh = await route("new", {});
+  assert.notEqual((await fresh.json()).conversationId, state.conversationId);
+  assert.ok(!fresh.headers.get("Set-Cookie").includes(cookie));
+});
+
+test("the browser hook hydrates, streams, answers, stops, changes conversations and closes its source", async (t) => {
+  const dom = new JSDOM("<div id='root'></div>", { url: origin });
+  const streams = [];
+  const posts = [];
+  const requests = [];
+  let accept;
+  class Source extends EventTarget {
+    static OPEN = 1;
+    static CLOSED = 2;
+    readyState = Source.OPEN;
+    constructor(url) { super(); this.url = url; streams.push(this); }
+    close() { this.readyState = Source.CLOSED; }
+    frame(seq, type, data) {
+      this.dispatchEvent(new MessageEvent(type, { lastEventId: String(seq), data: JSON.stringify({ seq, runId: "r", type, data }) }));
+    }
+  }
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true, EventSource: Source });
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push(url);
+    if (url === "/demo/state") return Response.json(empty);
+    posts.push(JSON.parse(init.body));
+    if (url === "/demo/messages") return new Promise((resolve) => { accept = () => resolve(Response.json({ runId: "r" })); });
+    if (url === "/demo/new") return Response.json({ conversationId: "next" });
+    return Response.json({});
+  });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  let chat;
+  function Chat() { chat = useAgentChat({ endpoint: "/demo" }); return null; }
+  try {
+    await act(async () => { root.render(createElement(Chat)); });
+    assert.equal(chat.status, "idle");
+    const stream = streams[0];
+    assert.equal(stream.url, "/demo/events?after=4");
+    let sending;
+    await act(async () => { sending = chat.send("Hi"); });
+    assert.equal(chat.status, "submitting");
+    assert.equal(chat.messages[0].pending, true);
+    assert.match(posts[0].clientMessageId, /^[0-9a-f-]{36}$/);
+    await act(async () => { accept(); await sending; });
+    assert.equal(chat.status, "thinking");
+    assert.equal(chat.busy, true);
+    assert.ok(!chat.messages[0].pending);
+    await act(async () => { stream.frame(5, "run_started", { prompt: "Hi" }); stream.frame(6, "text_delta", { delta: "Where" }); });
+    assert.equal(chat.messages.length, 2);
+    assert.equal(chat.status, "streaming");
+    await act(async () => { stream.frame(7, "input_required", { inputId: "q", kind: "question", prompt: { question: "Where?" } }); });
+    assert.equal(chat.status, "waiting_for_input");
+    await act(async () => { await chat.answer({ answer: "Paris" }); });
+    assert.deepEqual(posts.at(-1), { answer: "Paris" });
+    assert.equal(requests.at(-1), "/demo/inputs/q");
+    await act(async () => { stream.frame(8, "input_resolved", { id: "q", status: "answered" }); await chat.stop(); });
+    assert.equal(requests.at(-1), "/demo/stop");
+    await act(async () => { stream.frame(9, "run_cancelled", {}); });
+    assert.equal(chat.busy, false);
+    assert.equal(chat.messages.at(-1).stopped, true);
+    await act(async () => { await chat.newConversation(); stream.frame(10, "text_delta", { delta: "stale" }); });
+    assert.equal(stream.readyState, Source.CLOSED);
+    assert.equal(streams.at(-1).url, "/demo/events?after=0");
+    assert.deepEqual(chat.messages, []);
+  } finally {
+    await act(async () => root.unmount());
+    assert.equal(streams.at(-1).readyState, Source.CLOSED);
+    dom.window.close();
+    for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "EventSource"]) delete globalThis[key];
+  }
+});

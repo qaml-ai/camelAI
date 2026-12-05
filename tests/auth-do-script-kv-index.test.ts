@@ -3,9 +3,6 @@ import { deleteWorkerScript, setWorkerScriptPublic } from '@/lib/auth-do';
 
 function buildAuthEnv() {
   const orgStub = {
-    async getInfo() {
-      return { slug: 'acme-85b' };
-    },
     async setWorkerScriptPublic() {
       return {
         script_name: 'my-app',
@@ -20,9 +17,7 @@ function buildAuthEnv() {
         preview_error: null,
       };
     },
-    async deleteWorkerScript() {
-      return true;
-    },
+    deleteWorkerScript: vi.fn(async () => true),
   };
 
   const appKv = {
@@ -42,7 +37,7 @@ function buildAuthEnv() {
     APP_KV: appKv,
   } as any;
 
-  return { env, appKv };
+  return { env, appKv, orgStub };
 }
 
 describe('worker script KV index writes', () => {
@@ -54,12 +49,12 @@ describe('worker script KV index writes', () => {
     expect(appKv.put).not.toHaveBeenCalled();
   });
 
-  it('deletes dispatch index entries using script--org dispatch key format', async () => {
-    const { env, appKv } = buildAuthEnv();
+  it('delegates script deletion to the OrgDO that owns the dispatcher index', async () => {
+    const { env, appKv, orgStub } = buildAuthEnv();
 
-    await deleteWorkerScript(env, 'org-1', 'my-app', 'user-1');
+    await expect(deleteWorkerScript(env, 'org-1', 'my-app', 'user-1')).resolves.toBe(true);
 
-    const keys = appKv.delete.mock.calls.map((call: [string]) => call[0]);
-    expect(keys).toEqual(['script:my-app--acme-85b']);
+    expect(orgStub.deleteWorkerScript).toHaveBeenCalledWith('my-app', 'user-1');
+    expect(appKv.delete).not.toHaveBeenCalled();
   });
 });

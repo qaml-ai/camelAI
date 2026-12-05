@@ -17,10 +17,7 @@ import type { WorkspaceDO } from "./workspace";
 import type { ScheduledRunOutcomeStatus, WorkspaceCronDO } from "./workspace-cron";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, normalizeWorkspacePath as normalizeDurableWorkspacePath, type WorkspaceFileStoreLike, type WorkspaceProject, type WorkspaceProjectCloneSummary, projectNameKey } from "./workspace-filesystem-do";
 import { getPreferredAppUrl } from "../../../src/lib/app-url";
-import {
-  deleteDeployedAppRuntime,
-  getDispatchScriptName,
-} from "../../../src/lib/deployed-app-delete.server";
+import { deleteDeployedAppRuntime } from "../../../src/lib/deployed-app-delete.server";
 import { findConnectionMethodEntry, getConnection, invokeConnectionMethod, listConnectionMethods, listConnections, listConnectionTools, testConnectionMethodEntry, verifyConnection } from "./connections-runtime";
 import { confirmDestructiveAction, DESTRUCTIVE_CONFIRM_LABEL } from "./confirmed-destructive-action";
 import { collectProjectDeletionTargets } from "./project-deletion";
@@ -5366,9 +5363,6 @@ class CodeModeToolsExecutor {
     if (!deleted) {
       throw new Error(`Failed to delete app metadata for '${script.script_name}'`);
     }
-    await this.env.APP_KV.delete(
-      `script:${getDispatchScriptName(script.script_name, orgSlug)}`,
-    );
   }
 
   private async listAppSecrets(args: Record<string, unknown>): Promise<unknown> {

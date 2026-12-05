@@ -87,6 +87,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
 
     // Deleting the worker script purges its env vars.
     expect(await orgStub.deleteWorkerScript('inventreetracker', userId)).toBe(true);
+    await expect(testEnv.APP_KV.get(kvKey)).resolves.toBeNull();
     expect(await orgStub.getAppEnvVarsForDeploy('inventreetracker')).toEqual([]);
   });
 

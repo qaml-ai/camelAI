@@ -23,7 +23,7 @@ import { AlertCircle, AlertTriangle, Database, ExternalLink, Sparkles, Trash2 } 
 import { AppSecretsSection } from './AppSecretsSection';
 import { type AppUrlInput, getPreferredAppUrl } from '@/lib/app-url';
 import { getContrastTextColor } from '@/lib/avatar';
-import { buildSetAppPublicPayload } from '@/lib/app-visibility';
+import { APP_VISIBILITY_PROPAGATION_NOTE, buildSetAppPublicPayload } from '@/lib/app-visibility';
 
 const TIER_LIMIT_DISPLAY: Record<string, { label: string; dbCapBytes: number; writesCap: number }> = {
   free: { label: 'Free', dbCapBytes: 500 * 1024 * 1024, writesCap: 100_000 },
@@ -337,9 +337,13 @@ export function AppSettingsDialog({
                           : 'Only members of this workspace can access this app.'}
                         {!isAdmin ? ' Only admins can change visibility.' : ''}
                       </p>
+                      <p id="public-access-note" className="text-sm text-muted-foreground">
+                        {APP_VISIBILITY_PROPAGATION_NOTE}
+                      </p>
                     </div>
                     <Switch
                       id="public-access"
+                      aria-describedby="public-access-note"
                       checked={isPublic}
                       onCheckedChange={(nextIsPublic) =>
                         setDialogState((prev) => ({

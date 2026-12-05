@@ -16,7 +16,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { buildSetAppPublicPayload } from "@/lib/app-visibility";
+import { APP_VISIBILITY_PROPAGATION_NOTE, buildSetAppPublicPayload } from "@/lib/app-visibility";
 import { cn } from "@/lib/utils";
 
 interface ShareStatusButtonProps {
@@ -139,6 +139,9 @@ export function ShareStatusButton({
             </div>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
+        <p className="px-2 py-1.5 text-xs text-muted-foreground">
+          {APP_VISIBILITY_PROPAGATION_NOTE}
+        </p>
       </DropdownMenuContent>
     </DropdownMenu>
   );

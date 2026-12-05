@@ -100,7 +100,13 @@ import { SCRIPT_PREFIX } from "../types";
 import {
   orgBillingToQuotaTier,
   type AppQuotaTier,
+  type DynamicWorkerRegistryFields,
 } from "../dynamic-worker-registry";
+import {
+  isUsageGuardRecovery,
+  markUsageGuardEligible,
+  type UsageGuardRegistryFields,
+} from "../usage-guard-state";
 import {
   buildChatErrorEventPayload,
   mergeModelHistory,
@@ -186,10 +192,17 @@ const ORG_MODEL_PICKER_CONFIG_KEY = "model_picker_config";
 const ORG_INDEX_PREFIX = "org_index:";
 const WORKSPACE_ORG_INDEX_PREFIX = "workspace_org:";
 const CUSTOM_DOMAIN_HOST_PREFIX = "custom_domain_host:";
-const SCRIPT_REGISTRY_KV_PREFIX = "script:";
 const APP_ENV_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const APP_ENV_VAR_MAX_COUNT = 64;
 const APP_ENV_VAR_MAX_VALUE_LENGTH = 16_384;
+
+type AppRegistryRecord = DynamicWorkerRegistryFields & UsageGuardRegistryFields & Record<string, unknown>;
+
+interface AppRegistryDeployFields {
+  artifactCacheKey?: string;
+  scriptVersion?: string;
+  dynamicBundle?: DynamicWorkerRegistryFields;
+}
 
 export interface AppEnvVarMetadata {
   key: string;
@@ -1021,6 +1034,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   private usageControlsInstance?: OrgUsageControls;
   private workerScriptsHasPreviewColumns = true;
   private readonly integrationRefreshes = new Map<string, Promise<void>>();
+  private readonly appRegistryWrites = new Map<string, Promise<void>>();
   private static readonly ACCESS_MAPPED_ORG_ID_KEY = "accessMappedOrgId";
   private static readonly SCAN_LOGIN_ORG_KEY = "scanLoginOrganization";
   private static readonly WORKSPACE_ACCESS_MIGRATION_PREFIX =
@@ -2661,7 +2675,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     // workspace_browser_sessions viewport/engine columns. Keyed on the columns.
     this.ensureBrowserSessionsReconnectColumns();
 
-    const CURRENT_SCHEMA_VERSION = 55;
+    if (version < 56) {
+      // V56: Keep the last app registry record written by this OrgDO.
+      this.ensureColumn("worker_scripts", "registry_json", "TEXT");
+    }
+
+    const CURRENT_SCHEMA_VERSION = 56;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -4183,23 +4202,22 @@ export class OrgDO extends DurableObject<DOEnv> {
       if (!scriptName) continue;
       const kvKey = `${SCRIPT_PREFIX}${scriptName}--${org.slug}`;
       try {
-        const raw = await this.env.APP_KV.get(kvKey);
-        if (!raw) continue;
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-        if (parsed.quota_tier === "exempt") continue;
-        const isDynamicOrTiered =
-          parsed.runtime_mode === "dynamic" ||
-          parsed.runtime_mode === "dynamic_migrating" ||
-          typeof parsed.quota_tier === "string";
-        if (!isDynamicOrTiered || parsed.quota_tier === nextTier) continue;
-        await this.env.APP_KV.put(
-          kvKey,
-          JSON.stringify({
-            ...parsed,
+        await this.withAppRegistryLock(scriptName, async () => {
+          const script = await this.getWorkerScript(scriptName);
+          if (!script) return;
+          const record = await this.readAppRegistry(scriptName, kvKey);
+          if (!record || record.quota_tier === "exempt") return;
+          const isDynamicOrTiered =
+            record.runtime_mode === "dynamic" ||
+            record.runtime_mode === "dynamic_migrating" ||
+            typeof record.quota_tier === "string";
+          if (!isDynamicOrTiered || record.quota_tier === nextTier) return;
+          await this.putAppRegistry(scriptName, kvKey, {
+            ...record,
+            is_public: script.is_public,
             quota_tier: nextTier,
-          }),
-        );
+          });
+        });
       } catch (err) {
         console.error("[OrgDO] Failed to sync app quota_tier", {
           orgId: org.id,
@@ -6483,9 +6501,8 @@ export class OrgDO extends DurableObject<DOEnv> {
       // Same workspace - update the script (redeploy) while preserving its
       // configured visibility.
       this.sql.exec(
-        "UPDATE worker_scripts SET updated_at = ?, is_public = ?, config_path = ?, project_id = ?, commit_sha = ?, artifact_cache_key = ? WHERE script_name = ?",
+        "UPDATE worker_scripts SET updated_at = ?, config_path = ?, project_id = ?, commit_sha = ?, artifact_cache_key = ? WHERE script_name = ?",
         now,
-        existing.is_public ? 1 : 0,
         configPath ?? null,
         projectId ?? null,
         commitSha ?? null,
@@ -6852,66 +6869,174 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.getWorkerScript(scriptName);
   }
 
+  private withAppRegistryLock<T>(scriptName: string, write: () => Promise<T>): Promise<T> {
+    const previous = this.appRegistryWrites.get(scriptName) ?? Promise.resolve();
+    const result = previous.then(write);
+    const tail = result.then(() => {}, () => {});
+    this.appRegistryWrites.set(scriptName, tail);
+    return result.finally(() => {
+      if (this.appRegistryWrites.get(scriptName) === tail) {
+        this.appRegistryWrites.delete(scriptName);
+      }
+    });
+  }
+
+  // Call under withAppRegistryLock. Only legacy apps without a SQL snapshot
+  // use KV as the base record.
+  private async readAppRegistry(scriptName: string, kvKey: string): Promise<AppRegistryRecord | null> {
+    const saved = this.sql.exec<{ registry_json: string | null }>(
+      "SELECT registry_json FROM worker_scripts WHERE script_name = ?",
+      scriptName,
+    ).toArray()[0]?.registry_json;
+    const raw = await this.env.APP_KV.get(kvKey);
+    let kvRecord: AppRegistryRecord | null = null;
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          kvRecord = parsed as AppRegistryRecord;
+        }
+      } catch (error) {
+        console.warn("[OrgDO] Failed to parse app registry", { kvKey, error: String(error) });
+      }
+    }
+    if (!saved) return kvRecord;
+
+    const record = JSON.parse(saved) as AppRegistryRecord;
+    // The usage guard can change status and reason directly in KV. Only
+    // carry those fields forward from the same eligibility record.
+    if (
+      kvRecord?.usage_guard_status &&
+      kvRecord.usage_guard_eligible_version === record.usage_guard_eligible_version &&
+      kvRecord.usage_guard_eligible_at === record.usage_guard_eligible_at
+    ) {
+      record.usage_guard_status = kvRecord.usage_guard_status;
+      record.usage_guard_reason = kvRecord.usage_guard_reason;
+    }
+    return record;
+  }
+
+  private async putAppRegistry(
+    scriptName: string,
+    kvKey: string,
+    record: AppRegistryRecord,
+  ): Promise<void> {
+    const value = JSON.stringify(record);
+    await this.env.APP_KV.put(kvKey, value);
+    this.sql.exec(
+      "UPDATE worker_scripts SET registry_json = ? WHERE script_name = ?",
+      value,
+      scriptName,
+    );
+  }
+
+  async writeAppRegistryAfterDeploy(
+    scriptName: string,
+    { artifactCacheKey, scriptVersion, dynamicBundle }: AppRegistryDeployFields,
+  ): Promise<void> {
+    await this.withAppRegistryLock(scriptName, async () => {
+      const script = await this.getWorkerScript(scriptName);
+      const org = await this.getInfo();
+      if (!script || !org?.slug) {
+        throw new Error(`Cannot publish app registry for unregistered script "${scriptName}"`);
+      }
+      const dispatchScriptName = `${scriptName}--${org.slug}`;
+      const kvKey = `${SCRIPT_PREFIX}${dispatchScriptName}`;
+      const existing = await this.readAppRegistry(scriptName, kvKey);
+      let usageGuardFields: UsageGuardRegistryFields = existing?.usage_guard_status
+        ? {
+            usage_guard_status: existing.usage_guard_status,
+            usage_guard_eligible_version: existing.usage_guard_eligible_version,
+            usage_guard_eligible_at: existing.usage_guard_eligible_at,
+            usage_guard_probation_until: existing.usage_guard_probation_until,
+            usage_guard_reason: existing.usage_guard_reason,
+          }
+        : {};
+      if (scriptVersion && this.env.APP_DB) {
+        const eligibility = await markUsageGuardEligible({
+          db: this.env.APP_DB,
+          appId: `${org.id}:${scriptName}`,
+          dispatchScriptName,
+          orgId: org.id,
+          workspaceId: script.workspace_id,
+          scriptName,
+          scriptVersion,
+          artifactCacheKey,
+          recovering: isUsageGuardRecovery(existing?.usage_guard_status),
+        });
+        usageGuardFields = {
+          usage_guard_status: eligibility.status,
+          usage_guard_eligible_version: scriptVersion,
+          usage_guard_eligible_at: Date.now(),
+          usage_guard_probation_until: eligibility.probationUntil,
+          usage_guard_reason: eligibility.reasonCode,
+        };
+      }
+
+      const existingDynamicFields: DynamicWorkerRegistryFields = existing?.runtime_mode
+        ? {
+            runtime_mode: existing.runtime_mode,
+            ...(existing.bundle_r2_key ? { bundle_r2_key: existing.bundle_r2_key } : {}),
+            ...(existing.bundle_sha ? { bundle_sha: existing.bundle_sha } : {}),
+            ...(existing.env_version !== undefined ? { env_version: existing.env_version } : {}),
+            ...(existing.quota_tier ? { quota_tier: existing.quota_tier } : {}),
+            ...(existing.do_classes ? { do_classes: existing.do_classes } : {}),
+            ...(existing.has_assets !== undefined ? { has_assets: existing.has_assets } : {}),
+            ...(existing.migrated_at ? { migrated_at: existing.migrated_at } : {}),
+          }
+        : {};
+      // A field left undefined by the deploy must not erase its stored value.
+      const definedBundleFields = Object.fromEntries(
+        Object.entries(dynamicBundle ?? {}).filter(([, value]) => value !== undefined),
+      );
+      await this.putAppRegistry(scriptName, kvKey, {
+        ...usageGuardFields,
+        ...existingDynamicFields,
+        ...definedBundleFields,
+        ...(existingDynamicFields.quota_tier === "exempt" ? { quota_tier: "exempt" } : {}),
+        org_id: org.id,
+        org_slug: org.slug,
+        is_public: script.is_public,
+      });
+    });
+  }
+
   async setWorkerScriptPublic(
     scriptName: string,
     isPublic: boolean,
     actorId: string,
   ): Promise<WorkerScript | null> {
-    const existing = await this.getWorkerScript(scriptName);
-    if (!existing) return null;
-    const info = await this.getInfo();
-    const visibilityIndexKey = info?.slug
-      ? `${SCRIPT_PREFIX}${scriptName}--${info.slug}`
-      : null;
-    let existingKvRecord: Record<string, unknown> = {};
-    if (visibilityIndexKey) {
-      const existingRaw = await this.env.APP_KV.get(visibilityIndexKey);
-      if (existingRaw) {
-        try {
-          const parsed = JSON.parse(existingRaw);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            existingKvRecord = parsed as Record<string, unknown>;
-          }
-        } catch {
-          // Overwrite malformed KV entry with fresh metadata.
-        }
-      }
-    }
-    const visibilityIndexValue = info
-      ? JSON.stringify({
-          ...existingKvRecord,
-          org_id: info.id,
-          org_slug: info.slug,
-          is_public: isPublic,
-        })
-      : null;
+    return this.withAppRegistryLock(scriptName, async () => {
+      const existing = await this.getWorkerScript(scriptName);
+      if (!existing) return null;
+      const org = await this.getInfo();
+      if (!org?.slug) throw new Error("Organization slug is required to change app visibility");
+      const kvKey = `${SCRIPT_PREFIX}${scriptName}--${org.slug}`;
+      const existingRegistry = await this.readAppRegistry(scriptName, kvKey);
+      const record = {
+        ...existingRegistry,
+        org_id: org.id,
+        org_slug: org.slug,
+        is_public: isPublic,
+      };
 
-    // Keep visibility changes fail-closed across the OrgDO + KV boundary:
-    // lock private apps before changing the product record, and only publish
-    // apps to the dispatcher after the product record is public.
-    if (!isPublic && visibilityIndexKey && visibilityIndexValue) {
-      await this.env.APP_KV.put(visibilityIndexKey, visibilityIndexValue);
-    }
-    const now = Date.now();
-    this.sql.exec(
-      "UPDATE worker_scripts SET is_public = ?, updated_at = ? WHERE script_name = ?",
-      isPublic ? 1 : 0,
-      now,
-      scriptName,
-    );
-    this.markMirrorDirty("app", scriptName);
-    this.log("worker_script_visibility_changed", actorId, scriptName, {
-      is_public: isPublic,
+      // Keep visibility changes fail-closed across the OrgDO + KV boundary:
+      // remove public access in KV first, and grant it only after SQL commits.
+      if (!isPublic) await this.putAppRegistry(scriptName, kvKey, record);
+      const now = Date.now();
+      this.sql.exec(
+        "UPDATE worker_scripts SET is_public = ?, updated_at = ? WHERE script_name = ?",
+        isPublic ? 1 : 0,
+        now,
+        scriptName,
+      );
+      this.markMirrorDirty("app", scriptName);
+      this.log("worker_script_visibility_changed", actorId, scriptName, {
+        is_public: isPublic,
+      });
+      if (isPublic) await this.putAppRegistry(scriptName, kvKey, record);
+      return { ...existing, is_public: isPublic, updated_at: now };
     });
-    const updated = {
-      ...existing,
-      is_public: isPublic,
-      updated_at: now,
-    };
-    if (isPublic && visibilityIndexKey && visibilityIndexValue) {
-      await this.env.APP_KV.put(visibilityIndexKey, visibilityIndexValue);
-    }
-    return updated;
   }
 
   async updateWorkerScriptPreview(
@@ -7091,27 +7216,33 @@ export class OrgDO extends DurableObject<DOEnv> {
     scriptName: string,
     actorId: string,
   ): Promise<boolean> {
-    const existing = await this.getWorkerScript(scriptName);
-    if (!existing) return false;
-    if (existing.custom_domain_hostname) {
-      await this.env.APP_KV.delete(
-        `${CUSTOM_DOMAIN_HOST_PREFIX}${existing.custom_domain_hostname}`,
+    return this.withAppRegistryLock(scriptName, async () => {
+      const existing = await this.getWorkerScript(scriptName);
+      if (!existing) return false;
+      if (existing.custom_domain_hostname) {
+        await this.env.APP_KV.delete(
+          `${CUSTOM_DOMAIN_HOST_PREFIX}${existing.custom_domain_hostname}`,
+        );
+      }
+      const org = await this.getInfo();
+      if (org?.slug) {
+        await this.env.APP_KV.delete(`${SCRIPT_PREFIX}${scriptName}--${org.slug}`);
+      }
+      this.sql.exec(
+        "DELETE FROM worker_scripts WHERE script_name = ?",
+        scriptName,
       );
-    }
-    this.sql.exec(
-      "DELETE FROM worker_scripts WHERE script_name = ?",
-      scriptName,
-    );
-    this.ensureWorkerScriptEnvVarsTable();
-    this.sql.exec(
-      "DELETE FROM worker_script_env_vars WHERE script_name = ?",
-      scriptName,
-    );
-    this.markMirrorDirty("app", scriptName);
-    this.log("worker_script_deleted", actorId, scriptName, {
-      workspace_id: existing.workspace_id,
+      this.ensureWorkerScriptEnvVarsTable();
+      this.sql.exec(
+        "DELETE FROM worker_script_env_vars WHERE script_name = ?",
+        scriptName,
+      );
+      this.markMirrorDirty("app", scriptName);
+      this.log("worker_script_deleted", actorId, scriptName, {
+        workspace_id: existing.workspace_id,
+      });
+      return true;
     });
-    return true;
   }
 
   // ── App Runtime Environment Variables & Secrets ──────────────────────
@@ -7135,25 +7266,30 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   private async bumpScriptEnvVersionInKv(scriptName: string): Promise<number> {
-    const info = await this.getInfo();
-    const orgSlug = info?.slug;
-    if (!orgSlug || !this.env.APP_KV) return Date.now();
-    const kvKey = `${SCRIPT_REGISTRY_KV_PREFIX}${scriptName}--${orgSlug}`;
-    try {
-      const raw = await this.env.APP_KV.get(kvKey);
-      if (!raw) return Date.now();
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const prevVersion =
-        typeof parsed.env_version === "number" && Number.isFinite(parsed.env_version)
-          ? parsed.env_version
-          : 0;
-      const nextVersion = prevVersion + 1;
-      parsed.env_version = nextVersion;
-      await this.env.APP_KV.put(kvKey, JSON.stringify(parsed));
-      return nextVersion;
-    } catch {
-      return Date.now();
-    }
+    return this.withAppRegistryLock(scriptName, async () => {
+      const info = await this.getInfo();
+      if (!info?.slug || !this.env.APP_KV) return Date.now();
+      const kvKey = `${SCRIPT_PREFIX}${scriptName}--${info.slug}`;
+      try {
+        const script = await this.getWorkerScript(scriptName);
+        if (!script) return Date.now();
+        const record = await this.readAppRegistry(scriptName, kvKey);
+        if (!record) return Date.now();
+        const prevVersion =
+          typeof record.env_version === "number" && Number.isFinite(record.env_version)
+            ? record.env_version
+            : 0;
+        const nextVersion = prevVersion + 1;
+        await this.putAppRegistry(scriptName, kvKey, {
+          ...record,
+          is_public: script.is_public,
+          env_version: nextVersion,
+        });
+        return nextVersion;
+      } catch {
+        return Date.now();
+      }
+    });
   }
 
   async listAppEnvVars(scriptName: string): Promise<AppEnvVarMetadata[]> {

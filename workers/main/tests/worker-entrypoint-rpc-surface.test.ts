@@ -319,7 +319,9 @@ describe("WorkerEntrypoint RPC prototype surface", () => {
     {
       name: "DynamicServiceBroker",
       cls: DynamicServiceBroker,
-      expected: ["constructor", "invoke", "resolveLegacyIntegrationEnvVars"],
+      // verifyAppAgentToolCall only checks a camelRun tool token against the app and org the
+      // dispatcher resolved from its registry; it reads nothing but camelRun's public keys.
+      expected: ["constructor", "invoke", "resolveLegacyIntegrationEnvVars", "verifyAppAgentToolCall"],
     },
   ];
 

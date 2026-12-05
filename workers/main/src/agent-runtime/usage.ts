@@ -130,7 +130,10 @@ export async function recordRuntimeUsage(env: Env, eventId: string, data: Runtim
     const completedAt = thread?.last_assistant_completed_at ?? null;
     // Completion times come from run events' `created`, whole seconds.
     const finished = completedAt !== null && completedAt + 1_000 >= row.created_at_ms;
-    await recordWorkspaceThreadStreaming(env, row.workspace_id, row.thread_id, true, finished ? { refresh: true, source: "runtime_usage" } : undefined);
+    // Not known finished yet: its completion may be clearing the thread right
+    // now (the runtime delivers a run's last usage and its end together), so a
+    // row is only created when no completion at or after this event cleared it.
+    await recordWorkspaceThreadStreaming(env, row.workspace_id, row.thread_id, true, finished ? { refresh: true, source: "runtime_usage" } : { eventAt: row.created_at_ms, source: "runtime_usage" });
   };
   await running()
     .catch((error) => console.warn("[agent-runtime-usage] could not renew the thread's running lease", error));

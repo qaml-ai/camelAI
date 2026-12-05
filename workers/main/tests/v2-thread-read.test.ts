@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { v2Fetch } from "../src/agent-runtime/runtime-v2";
 import { readV2Thread } from "../src/agent-runtime/v2-thread-read";
+import { watchAgent } from "@camelai/run/watch";
 import type { ChatEnv } from "../src/chat-thread/types";
 
 const env = { AGENT_RUNTIME_V2_API_TOKEN: "captured-server-key" } as ChatEnv;
@@ -62,13 +63,22 @@ it("delivers a tool snapshot and a text delta while the run is still active", as
     const read = async () => decoder.decode((await reader.read()).value);
     expect(await read()).toContain("event: ready");
     expect(await read()).toContain("id: 1");
-    expect(await read()).toContain('id: 2\ndata: {"type":"snapshot"}');
+    expect(await read()).toContain('id: 2\ndata: {"type":"snapshot","turn":{"start":null,"messages":[],"partial":null}}');
     const text = await read();
     expect(text).toContain('"type":"message_start"');
     expect(text).toContain('"delta":"Working"');
   } finally {
     await reader.cancel();
   }
+});
+
+it("reads a run as running from its latest run's status when the agent's activeRunId is empty", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ activeRunId: null, lastRun: { id: "run_abc", status: "running" } }));
+  const state = await readV2Thread(env, agentId, "viewer", "state", request("state"));
+  expect(await state.json()).toEqual({ requests: [{ method: "prompt", state: "running", began: true }] });
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ activeRunId: null, lastRun: { id: "run_abc", status: "completed" } }));
+  const idle = await readV2Thread(env, agentId, "viewer", "state", request("state"));
+  expect(await idle.json()).toEqual({ requests: [] });
 });
 
 describe("v2 browser long polls", () => {
@@ -164,7 +174,7 @@ describe("v2 browser long polls", () => {
     const pending = readV2Thread(env, agentId, "viewer", "events", poll());
     await vi.advanceTimersByTimeAsync(12_000);
     f.emit(event(11));
-    expect(await (await pending).json()).toEqual({ cursor: 11, events: [{ id: "11", data: { type: "snapshot" } }] });
+    expect(await (await pending).json()).toEqual({ cursor: 11, events: [{ id: "11", data: { type: "snapshot", turn: { start: null, messages: [], partial: null } } }] });
     expect(f.fetcher).toHaveBeenCalledTimes(3); // Initial page, subscription, then one canonical page on wake.
     expect(f.fetcher.mock.calls.every(([url]) => !String(url).includes("/runs/"))).toBe(true);
     expect(f.source().cancelled).toHaveBeenCalledTimes(1);
@@ -185,7 +195,7 @@ describe("v2 browser long polls", () => {
     expect(body.events.filter((item) => item.data.event?.type === "message_start")).toHaveLength(1);
     records.push(event(14));
     const second = await readV2Thread(env, agentId, "viewer", "events", poll(13));
-    expect(await second.json()).toEqual({ cursor: 14, events: [{ id: "14", data: { type: "snapshot" } }] });
+    expect(await second.json()).toEqual({ cursor: 14, events: [{ id: "14", data: { type: "snapshot", turn: { start: null, messages: [], partial: null } } }] });
     expect(f.fetcher).toHaveBeenCalledTimes(4); // The second poll keeps the original immediate-page fast path.
     expect(f.source().cancelled).toHaveBeenCalledTimes(1);
   });
@@ -472,4 +482,54 @@ describe("v2 input_required and input_resolved event projection", () => {
     expect(inputs).toHaveLength(1);
     expect(inputs[0]).toMatchObject({ id: "inp_valid_flat", message: "Confirm?" });
   });
+});
+
+it("keeps the browser watcher's run running across tool calls while its reads are pending (runtime_view_missed_reply)", async () => {
+  // The camelRun side: a run that is running, then a tool call's end and the next call's start, as one chunk.
+  const event = (seq: number, type: string, data: object = {}) =>
+    `id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, type, runId: "run_abc", createdAt: 123, data })}\n\n`;
+  let push!: (text: string) => void;
+  const upstream = new ReadableStream<Uint8Array>({ start(controller) { push = (text) => controller.enqueue(new TextEncoder().encode(text)); } });
+  // Reads made for the tool-call frames are held open, as a slow read is in production.
+  const held: Array<() => void> = [];
+  let readsAfterTools = 0;
+  let toolsSent = false;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = new URL(String(input));
+    if (url.searchParams.get("after") === "latest") return Response.json({ nextAfter: 1 });
+    if (url.searchParams.has("follow")) return new Response(upstream, { headers: { "content-type": "text/event-stream" } });
+    const body = url.pathname.endsWith("/history")
+      ? { messages: [{ seq: 1, role: "user", createdAt: 1, content: { text: "Hello" } }], nextBefore: null }
+      : { activeRunId: "run_abc", lastRun: { id: "run_abc", status: "running" } };
+    if (!toolsSent) return Response.json(body);
+    readsAfterTools++;
+    await new Promise<void>((resolve) => held.push(resolve));
+    return Response.json(body);
+  });
+  // The browser's watcher, reading chiridion's runtime read route (here, readV2Thread itself).
+  const routeFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const read = url.pathname.split("/").at(-1)!;
+    return readV2Thread(env, agentId, "viewer", read, new Request(url, init));
+  };
+  const watcher = watchAgent({ url: "https://app.test/rt", agentId, token: "chiridion-v2-session", transport: "sse", fetch: routeFetch });
+  try {
+    await vi.waitFor(() => expect(watcher.state.loaded).toBe(true));
+    push(event(2, "run_started"));
+    await vi.waitFor(() => expect(watcher.state.running).toBe(true));
+    toolsSent = true;
+    push(event(3, "tool_call_end", { callId: "call_1" }) + event(4, "tool_call_start", { callId: "call_2" }));
+    // While the frames' reads are pending, the view (which renders this state object) must still say running.
+    await vi.waitFor(() => expect(readsAfterTools).toBeGreaterThan(0));
+    expect(watcher.state.running).toBe(true);
+    while (held.length) held.shift()!();
+    await vi.waitFor(() => expect(readsAfterTools).toBeGreaterThan(1));
+    expect(watcher.state.running).toBe(true);
+    while (held.length) held.shift()!();
+  } finally {
+    watcher.close();
+    while (held.length) held.shift()!();
+    // Let the closed watcher's aborted reads settle before the next test mocks fetch.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 });

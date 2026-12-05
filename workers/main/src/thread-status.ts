@@ -20,6 +20,14 @@ export interface WorkspaceThreadStreamingOptions {
   /** Who sent a `refresh`, for the lease-refresh-missed event (e.g. `chat_thread_do`, `runtime_usage`). */
   source?: string;
   /**
+   * When the event that marks the thread running happened (a runtime usage
+   * event's time). A row is not created for an event at or before the time a
+   * turn's terminal transition already cleared the thread: a late event of a
+   * finished run, delivered alongside (or just after) its completion, must not
+   * leave a phantom "running" row for the whole lease.
+   */
+  eventAt?: number;
+  /**
    * Terminal pre-clear used before completion metadata is persisted. Delete and
    * broadcast only when a running row currently exists; a duplicate/stale
    * completion must not manufacture a fresh unread transition.

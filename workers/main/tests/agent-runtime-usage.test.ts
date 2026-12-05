@@ -210,7 +210,7 @@ describe("usage.recorded on POST /agent-runtime/events", () => {
     const { env, recordThreadStreaming, workspaces } = fakeEnv({ last_assistant_completed_at: data.at! - 60_000 });
     await deliver(env, usageEvent());
     expect(workspaces).toEqual(["ws1"]);
-    expect(recordThreadStreaming).toHaveBeenCalledWith("t1", true, undefined);
+    expect(recordThreadStreaming).toHaveBeenCalledWith("t1", true, { eventAt: data.at, source: "runtime_usage" });
   });
 
   it("only renews the lease for a response from before the thread's last completion", async () => {

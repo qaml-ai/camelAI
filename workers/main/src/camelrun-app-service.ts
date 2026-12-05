@@ -36,7 +36,8 @@ const agentFields = [
   "approvalRequired",
   "queue",
   "compactThresholdTokens",
-  "compactOnIdle",
+  // compactOnIdle is not offered: camelRun bills idle and manual compaction
+  // to the tenant without a usage event, so the org could not be charged.
   "toolIdentity",
   "model",
 ];

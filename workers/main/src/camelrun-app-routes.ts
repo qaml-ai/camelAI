@@ -14,7 +14,6 @@ const routes = {
   "GET agents/:key/inputs": "inputs",
   "POST agents/:key/inputs/:id": "input_answer",
   "POST agents/:key/abort": "abort",
-  "POST agents/:key/compact": "compact",
   "POST agents/:key/reset-context": "reset_context",
   "POST agents/:key/fork": "fork",
 } as const;

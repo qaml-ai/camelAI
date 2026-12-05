@@ -124,7 +124,8 @@ const tools: Record<string, Tool> = defineTools({
 
 - `args` arrive as untyped JSON: the handler checks `required` and `additionalProperties: false`; check types and
   values yourself.
-- `identity` is `{ agent, subject, actor, context, runId, toolCallId }`. Authorize from it.
+- `identity` is `{ agent, subject, actor, context, runId, toolCallId }`: the agent's key, its `toolIdentity.subject`
+  (its key again when it has none), who sent the message, and your `toolIdentity.context`. Authorize from it.
 - Return JSON the model can read (keep it small). Throw an `Error` whose message tells the model what went wrong;
   it reads it and can recover.
 - The model sees tools as `app__<name>`; add each tool's label to `app/lib/agent-tool-labels.ts`.
@@ -134,8 +135,8 @@ const tools: Record<string, Tool> = defineTools({
 Built-ins (`builtins`): `web_search`, `web_fetch`, `files` (the agent's own private files), `codemode` (the model
 writes JavaScript that calls its tools: good for many tool calls or data work), `images` (render SVG to PNG),
 `human` (the agent may ask the user a question), `tool_search`. Not available to apps yet: `bash`, `browser`,
-`delegate`, `workflows`, `skills`, definitions, repos, schedules, and files attached to a message. Do not build around
-them.
+`delegate`, `workflows`, `skills`, definitions, repos, schedules, files attached to a message, and manual or idle
+compaction (camelRun compacts long conversations during replies on its own). Do not build around them.
 
 ## Structured Results
 

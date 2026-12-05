@@ -45,6 +45,9 @@ data-proxy tree.
 - **Hosted Dynamic Workers**: user apps deploy and route as Dynamic Workers inside
   the dispatcher (sharded SQLite Durable Objects, per-tier quotas). Registry
   `runtime_mode` is retained as metadata, not a routing switch. See **Hosted Apps**.
+- **App agents run on camelRun** (2026-12): every deployed app gets a `CAMELRUN`
+  binding to camelRun through a platform proxy, and the `ai-chat` template is a
+  streaming agent chat on it with app tools. See **Hosted Apps**.
 - **Per-app secrets/env vars and quota tiers** (2026-11-27/28): self-serve runtime
   env vars, the `prompt_app_secrets` agent flow, Starter/Pro/Enterprise app quota
   tiers synced from billing, usage dashboards and limit alerts.

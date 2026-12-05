@@ -106,6 +106,13 @@ describe("CAMELRUN", () => {
     expect(observe).toHaveBeenCalledTimes(1);
     expect(observe.mock.calls[0][0].blobs.slice(2, 5)).toEqual(["app_agents", "blocked_route", "refused"]);
   });
+  it("denies manual compaction, which camelRun does not bill to the org", async () => {
+    const { call, upstream } = fixture();
+    const response = await call("POST", "/v2/agents/chat/compact", {});
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { code: "not_available_in_apps" } });
+    expect(upstream).not.toHaveBeenCalled();
+  });
   it("lists only its own paginated namespace, including the SDK's unpaginated list", async () => {
     const { call, upstream } = fixture();
     for (const [key, nextCursor] of [
@@ -187,6 +194,7 @@ describe("CAMELRUN", () => {
       "dreaming",
       "engine",
       "prompt",
+      "compactOnIdle",
       "unknown",
     ].map((field) => [{ [field]: true }, field]),
     [{ spendLimitUsd: 1 }, "on each run"],

@@ -11,7 +11,7 @@ import {
   normalizeImageMimeType,
 } from "../image-tool-content";
 import { RuntimeApiError, v2RuntimeUrl } from "./runtime-api";
-import { v2WireKeyScope } from "./model-routes";
+import { v2CompactThresholdTokens, v2WireKeyScope } from "./model-routes";
 import { runtimeSystemPromptAppend } from "./run-gates";
 
 const MAX_ATTACHMENTS = 20;
@@ -170,13 +170,18 @@ export async function createV2ThreadAgent(
   model: string,
   key = `chiridion-thread-${context.threadId}`,
   keyScope?: string | null,
-  options: { signal?: AbortSignal } = {},
+  options: {
+    signal?: AbortSignal;
+    /** The agent's compaction threshold; by default camelCode's cap for its model (v2CompactThresholdTokens). */
+    compactThresholdTokens?: number;
+  } = {},
 ) {
   if (!env.WORKER_BASE_URL || !env.AGENT_RUNTIME_V2_TENANT || !env.AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET) {
     throw new RuntimeApiError("Chiridion's v2 tenant and callback URLs are required", 503, "v2_not_configured");
   }
   const url = new URL("/mcp/agent/v2", env.WORKER_BASE_URL).toString();
   const wireKeyScope = v2WireKeyScope(keyScope);
+  const compactThresholdTokens = options.compactThresholdTokens ?? v2CompactThresholdTokens(model);
   const agent = await v2Json<{ id: string }>(env, v2AgentPath(key), {
     method: "PUT",
     signal: options.signal,
@@ -187,6 +192,7 @@ export async function createV2ThreadAgent(
       builtins: ["codemode", "web_search", "web_fetch", "human"],
       mcpServers: [{ name: RUNTIME_TOOL_SERVER, url, audience: url, auth: { type: "runtime" } }],
       toolIdentity: { subject, context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId } },
+      ...(compactThresholdTokens !== undefined ? { compactThresholdTokens } : {}),
     },
   });
   if (!agent.id) throw new RuntimeApiError("camelRun v2 returned no agent id", 502);

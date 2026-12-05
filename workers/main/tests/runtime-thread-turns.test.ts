@@ -13,7 +13,13 @@ import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
-import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_CAMEL_CODE_RUNTIME_MODELS, PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
+import {
+  CAMEL_CODE_COMPACT_THRESHOLD_TOKENS,
+  CAMEL_CODE_RUNTIME_MODEL,
+  PREVIOUS_CAMEL_CODE_RUNTIME_MODELS,
+  PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL,
+  V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS,
+} from "../src/agent-runtime/model-routes";
 import { getOrCreateChannelThread } from "../src/channels";
 import {
   abortRuntimeThread,
@@ -307,10 +313,57 @@ describe("startRuntimeTurn", () => {
       `PUT ${agentPath}`,
       "POST /v2/agents/agt_1/runs",
     ]);
-    expect(calls.find((call) => call.method === "PUT")!.body).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL });
-    expect(await orgStub.getThreadRuntime(thread.id)).toMatchObject({
-      agentId: "agt_1", model: CAMEL_CODE_RUNTIME_MODEL, configured: { agentKey: `chiridion-thread-${thread.id}` },
+    expect(calls.find((call) => call.method === "PUT")!.body).toMatchObject({
+      model: CAMEL_CODE_RUNTIME_MODEL, compactThresholdTokens: CAMEL_CODE_COMPACT_THRESHOLD_TOKENS,
     });
+    expect(await orgStub.getThreadRuntime(thread.id)).toMatchObject({
+      agentId: "agt_1", model: CAMEL_CODE_RUNTIME_MODEL,
+      configured: { agentKey: `chiridion-thread-${thread.id}`, compactThresholdTokens: CAMEL_CODE_COMPACT_THRESHOLD_TOKENS },
+    });
+  });
+
+  it("caps a v2 camelCode agent's context with its compaction threshold, and lifts it when the thread leaves camelCode", async () => {
+    const setup = await runtimeThread();
+    const { orgStub, context, sender } = setup;
+    const thread = await orgStub.createThread(context.workspaceId, "V2 camelCode cap", sender.userId);
+    await orgStub.updateThreadModel(thread.id, CAMEL_CODE_LLM_MODEL);
+    await orgStub.pinThreadRuntime(thread.id, null, "v2");
+    const agentKey = `chiridion-thread-${thread.id}`;
+    // An agent made before chiridion sent the threshold: current model and instructions, none recorded.
+    await orgStub.setThreadRuntimeAgent(thread.id, {
+      agentId: "agt_1", model: CAMEL_CODE_RUNTIME_MODEL, keyScope: "hosted",
+      configured: { promptVersion: RUNTIME_PROMPT_VERSION, thinkingLevel: "low", agentKey },
+    });
+    const hostedEnv = {
+      ...runtimeEnv, CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "gw-token",
+      WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2", AGENT_RUNTIME_V2_API_TOKEN: "test-key",
+      AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+    };
+    const send = async (text: string, clientMessageId: string) => {
+      const calls = fakeRuntime({
+        [`PUT /v2/agents/${agentKey}`]: () => Response.json({ id: "agt_1" }),
+        "POST /v2/agents/agt_1/runs": () => Response.json({ id: `run_${clientMessageId}`, status: "queued" }),
+      }, "https://run.camelai.com");
+      const row = (await orgStub.getThreadRuntime(thread.id))!;
+      expect(await startRuntimeTurn(hostedEnv, {
+        context: { ...context, threadId: thread.id }, row, sender, text, clientMessageId, waitUntil: () => {},
+      })).toMatchObject({ status: "accepted", agentId: "agt_1" });
+      vi.restoreAllMocks();
+      return calls.find((call) => call.method === "PUT" && call.path === `/v2/agents/${agentKey}`)?.body;
+    };
+
+    // Its next send configures the threshold once, then sends go straight to the run.
+    expect(await send("first", "cm_1")).toMatchObject({ model: CAMEL_CODE_RUNTIME_MODEL, compactThresholdTokens: CAMEL_CODE_COMPACT_THRESHOLD_TOKENS });
+    expect((await orgStub.getThreadRuntime(thread.id))!.configured).toMatchObject({ compactThresholdTokens: CAMEL_CODE_COMPACT_THRESHOLD_TOKENS });
+    expect(await send("second", "cm_2")).toBeUndefined();
+
+    // camelRun keeps a threshold a PUT leaves out: leaving camelCode sends one it clamps to the model's own.
+    await orgStub.updateThreadModel(thread.id, "opus");
+    const switched = await send("on opus", "cm_3");
+    expect(switched.model).not.toBe(CAMEL_CODE_RUNTIME_MODEL);
+    expect(switched).toMatchObject({ compactThresholdTokens: V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS });
+    expect((await orgStub.getThreadRuntime(thread.id))!.configured).not.toHaveProperty("compactThresholdTokens");
+    expect(await send("again on opus", "cm_4")).toBeUndefined();
   });
 
   it("leaves run limits alone when neither model is camelCode", async () => {

@@ -445,6 +445,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       clearRunningStartedAtOrBefore?: number | null;
       clearRunningStartedAt?: number;
       startedAt?: number;
+      eventAt?: number;
     },
   ): Promise<void> {
     const normalizedThreadId = threadId.trim();

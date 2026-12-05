@@ -168,6 +168,13 @@
       "tier": "hard"
     },
     {
+      "id": "app-agent-support-live",
+      "description": "Build and deploy a support assistant whose agent runs on camelRun with an app tool, then chat with it live",
+      "kind": "skill",
+      "realDeploy": true,
+      "tier": "hard"
+    },
+    {
       "id": "broken-app-rescue-live",
       "description": "Diagnose and fix a seeded broken app (build, logic, display defects) and redeploy it",
       "kind": "skill",

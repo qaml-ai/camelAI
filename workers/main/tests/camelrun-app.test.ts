@@ -1,0 +1,424 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { encryptCredentials } from "../../../src/lib/integration-crypto";
+import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
+import { CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
+import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-funding";
+import { DynamicCamelRunService } from "../../dispatcher/src/dynamic/service-proxies";
+import { invokeBrokeredVirtualService, type DynamicServiceBroker } from "../src/dynamic-service-broker";
+import { createCamelRunAppService } from "../src/camelrun-app-service";
+import type { Env } from "../src/types";
+
+const props = { orgId: "org", workspaceId: "ws", appId: "demo--acme" };
+const context = { org: "org", workspace: "ws", app: props.appId, key: "chat", billing: "hosted" };
+const prefix = "capp.demo--acme.";
+const base = "https://run.camelai.com/v2/agents/";
+const picker = { use_platform_defaults: true, models: [], default_model: null };
+function fixture() {
+  const org = {
+    getInfo: vi.fn(async () => ({
+      billing_status: "active",
+      billing_plan: "starter",
+      billing_credit_grant_total_cents: 225,
+    })),
+    getCreditChargeableSpendUsd: vi.fn(async () => 1.5),
+    getOpenAiSubscription: vi.fn(async (): Promise<unknown> => null),
+    getFreshOpenAiSubscription: vi.fn(async (): Promise<unknown> => null),
+    getLlmProviderConfig: vi.fn(async (): Promise<unknown> => null),
+    getModelPickerConfig: vi.fn(async () => picker),
+  };
+  const observe = vi.fn();
+  const env = {
+    ORG: { idFromName: (id: string) => id, get: () => org },
+    WORKSPACE: {
+      idFromName: (id: string) => id,
+      get: () => ({ getModelPickerConfig: async () => ({ use_org_defaults: true }) }),
+    },
+    OBSERVABILITY_EVENTS: { writeDataPoint: observe },
+    CF_ACCOUNT_ID: "account",
+    CF_GATEWAY_NAME: "gateway",
+    CF_GATEWAY_TOKEN: "gateway-token",
+    WORKER_BASE_URL: "https://camelai.dev",
+    AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "fixture-webhook",
+    AGENT_RUNTIME_V2_TENANT: "tenant",
+    AGENT_RUNTIME_V2_API_TOKEN: "tenant-test-token",
+    INTEGRATION_SECRET_KEY: "test-key",
+    APP_KV: { get: async () => null, put: async () => {} },
+  } as unknown as Env;
+  const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    throw new Error("Unexpected upstream call");
+  });
+  const service = createCamelRunAppService({ env, props });
+  const call = (method: string, path: string, body?: unknown, headers?: HeadersInit) =>
+    service.fetch(
+      new Request("https://placeholder.invalid" + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    );
+  const state = (billing: string) =>
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        key: prefix + "chat",
+        id: "agt_real",
+        keyScope: billing === "hosted" ? null : "org_org",
+        toolIdentity: { subject: "visitor", context: { ...context, billing } },
+      }),
+    );
+  return { env, org, upstream, observe, call, state };
+}
+afterEach(() => vi.restoreAllMocks());
+
+describe("CAMELRUN", () => {
+  it.each(["agt_existing", "capp.someone-else.agent", "chat%20with%20spaces"])(
+    "always namespaces %s and replaces app credentials",
+    async (segment) => {
+      const { call, upstream } = fixture();
+      const key = decodeURIComponent(segment);
+      upstream.mockResolvedValueOnce(
+        Response.json({ id: "agt_native", key: prefix + key, agentToken: "sensitive" }),
+      );
+      const response = await call("GET", "/v2/agents/" + segment + "?token=ignore", undefined, {
+        Authorization: "Bearer placeholder",
+      });
+      expect(upstream.mock.calls[0][0]).toBe(base + prefix + segment);
+      expect(new Headers(upstream.mock.calls[0][1]?.headers).get("Authorization")).toBe(
+        "Bearer tenant-test-token",
+      );
+      expect(await response.json()).toEqual({ id: key, key });
+    },
+  );
+  it.each([
+    "/v2/agents/chat/ws",
+    "/v2/agents/chat/mcp",
+    "/v2/agents/chat/runs/run/files",
+    "/v2/definitions",
+    "/v2/tokens",
+    "/v2/runs",
+  ])("denies %s", async (path) => {
+    const { call, upstream, observe } = fixture();
+    const response = await call("GET", path);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      error: { code: "not_available_in_apps", message: expect.stringContaining(path) },
+    });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(observe.mock.calls[0][0].blobs.slice(2, 5)).toEqual(["app_agents", "blocked_route", "refused"]);
+  });
+  it("denies manual compaction, which camelRun does not bill to the org", async () => {
+    const { call, upstream } = fixture();
+    const response = await call("POST", "/v2/agents/chat/compact", {});
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { code: "not_available_in_apps" } });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it("lists only its own paginated namespace, including the SDK's unpaginated list", async () => {
+    const { call, upstream } = fixture();
+    for (const [key, nextCursor] of [
+      ["one", "1"],
+      ["two", undefined],
+    ]) {
+      upstream.mockResolvedValueOnce(
+        Response.json({
+          agents: [{ id: "agt_other", key: prefix + key, agentToken: "token" }],
+          nextCursor,
+          failures24h: 9876,
+        }),
+      );
+    }
+    const response = await call("GET", "/v2/agents?prefix=other");
+    expect(await response.json()).toEqual({
+      agents: [
+        { key: "one", id: "one" },
+        { key: "two", id: "two" },
+      ],
+    });
+    expect(upstream.mock.calls.map(([url]) => new URL(String(url)).searchParams.get("prefix"))).toEqual([
+      prefix,
+      prefix,
+    ]);
+    expect(new URL(String(upstream.mock.calls[1][0])).searchParams.get("cursor")).toBe("1");
+  });
+  it("uses the workspace's new-thread default, installs the trusted identity and strips the native token", async () => {
+    const { call, org, upstream } = fixture();
+    org.getModelPickerConfig.mockResolvedValue({
+      use_platform_defaults: false,
+      models: [{ id: CAMEL_CODE_LLM_MODEL, added_at: 0 }],
+      default_model: CAMEL_CODE_LLM_MODEL,
+    } as never);
+    upstream.mockResolvedValueOnce(
+      Response.json({ key: prefix + "chat", id: "agt_native", agentToken: "not-returned" }, { status: 201 }),
+    );
+    const response = await call(
+      "PUT",
+      "/v2/agents/chat",
+      {
+        instructions: "help",
+        toolIdentity: { subject: "customer", context: { team: 1 } },
+        builtins: ["web_search", "files"],
+        mcpServers: [{ name: "app", url: "https://demo.example/__camelai/agent-tools" }],
+      },
+      { "If-None-Match": "*" },
+    );
+    expect(await response.json()).toEqual({ id: "chat", key: "chat" });
+    expect(response.status).toBe(201);
+    const [url, init] = upstream.mock.calls[0];
+    expect(url).toBe(base + prefix + "chat");
+    expect(new Headers(init?.headers).get("If-None-Match")).toBe("*");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      model: CAMEL_CODE_RUNTIME_MODEL,
+      keyScope: null,
+      instructions: "help",
+      toolIdentity: { subject: "customer", context: { ...context, team: 1 } },
+      builtins: ["web_search", "files"],
+      mcpServers: [{ name: "app", url: "https://demo.example/__camelai/agent-tools", auth: { type: "runtime" } }],
+    });
+  });
+  it.each([
+    ...["thread", "app", "org", "key", "workspace", "billing"].map((field) => [
+      { toolIdentity: { context: { [field]: "spoof" } } },
+      field,
+    ]),
+    ...[
+      "keyScope",
+      "repoId",
+      "workspace",
+      "sandbox",
+      "network",
+      "branch",
+      "definition",
+      "idleTtlSeconds",
+      "browser",
+      "skills",
+      "dreaming",
+      "engine",
+      "prompt",
+      "compactOnIdle",
+      "unknown",
+    ].map((field) => [{ [field]: true }, field]),
+    [{ spendLimitUsd: 1 }, "on each run"],
+    [{ builtins: ["bash"] }, "bash"],
+    [{ model: "made-up-model" }, "made-up-model"],
+  ])("rejects invalid upsert %j", async (body, reason) => {
+    const { call, upstream } = fixture();
+    const response = await call("PUT", "/v2/agents/chat", body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { code: "invalid_agent_config", message: expect.stringContaining(String(reason)) },
+    });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it("resolves and syncs the org's own API key before provisioning a BYOK agent", async () => {
+    const { call, env, upstream, org } = fixture();
+    const credentials = await encryptCredentials({ api_key: "org-fixture-key" }, env.INTEGRATION_SECRET_KEY);
+    org.getLlmProviderConfig.mockResolvedValue({
+      provider: "openai",
+      config: "{}",
+      credentials_encrypted: credentials,
+    });
+    upstream.mockResolvedValueOnce(Response.json({ ok: true }));
+    upstream.mockResolvedValueOnce(Response.json({ id: "agt_real", key: prefix + "chat" }));
+    const response = await call("PUT", "/v2/agents/chat", { model: "gpt-6-luna" });
+    expect(await response.json()).toEqual({ id: "chat", key: "chat" });
+    expect(upstream.mock.calls[0][0]).toBe("https://run.camelai.com/v2/key-scopes/org_org/providers/openai");
+    expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toMatchObject({
+      keyScope: "org_org",
+      model: "openai/gpt-6-luna",
+      toolIdentity: { subject: "chat", context: { ...context, billing: "byok" } },
+    });
+    expect(org.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
+  });
+  it.each(["%2F", "%00", "k".repeat(201)])("rejects invalid keys before contacting camelRun", async (segment) => {
+    const { call, upstream } = fixture();
+    expect((await call("GET", "/v2/agents/" + segment)).status).toBe(400);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it.each(["space ", "space ~", "space ~~", "normal~"])(
+    "round-trips the key %j through v2's whitespace trimming",
+    async (key) => {
+      const { call, upstream } = fixture();
+      upstream.mockImplementationOnce(async (url) =>
+        Response.json({ key: decodeURIComponent(new URL(String(url)).pathname.split("/").at(-1)!).trim() }),
+      );
+      expect(await (await call("GET", "/v2/agents/" + encodeURIComponent(key))).json()).toEqual({ key, id: key });
+    },
+  );
+  it("refuses the resolved ChatGPT subscription route", async () => {
+    const { call, upstream, org } = fixture();
+    const claims = btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "account" } }));
+    const credentials = await encryptCredentials(
+      { account_id: "account", refresh_token: "refresh", access_token: `e30.${claims}.sig` },
+      "test-key",
+    );
+    org.getFreshOpenAiSubscription.mockResolvedValue({ credentials_encrypted: credentials });
+    org.getOpenAiSubscription.mockResolvedValue({});
+    const response = await call("PUT", "/v2/agents/chat", { model: "gpt-6-luna" });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { message: expect.stringContaining("ChatGPT subscription") },
+    });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it("forces asynchronous queued runs and limits hosted spend to the balance", async () => {
+    const { call, state, upstream } = fixture();
+    state("hosted");
+    upstream.mockResolvedValueOnce(Response.json({ id: "run_real" }));
+    const response = await call("POST", "/v2/agents/chat/runs", { wait: true, prompt: "hi", spendLimitUsd: 80 });
+    expect(await response.json()).toEqual({ id: "run_real" });
+    expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toEqual({
+      wait: false,
+      prompt: "hi",
+      actor: "app-user",
+      whileRunning: "queue",
+      keyScope: null,
+      spendLimitUsd: 0.75,
+    });
+  });
+  it.each([
+    ["byok", 60, 25],
+    ["byok", undefined, 1],
+    ["hosted", 40, 25],
+    ["hosted", 0, 0],
+  ] as const)("applies run caps for %s, request %s", async (billing, limit, expected) => {
+    const { call, org, state, upstream } = fixture();
+    const info = await org.getInfo();
+    org.getInfo.mockResolvedValue({ ...info, billing_status: "enterprise" });
+    org.getInfo.mockClear();
+    state(billing);
+    upstream.mockResolvedValueOnce(Response.json({}));
+    expect(
+      (await call("POST", "/v2/agents/chat/runs", { prompt: "hi", actor: "visitor", spendLimitUsd: limit }))
+        .status,
+    ).toBe(200);
+    expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toMatchObject({
+      actor: "visitor",
+      spendLimitUsd: expected,
+    });
+    expect(org.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
+    if (billing === "byok") expect(org.getInfo).not.toHaveBeenCalled();
+  });
+  it("reports the shared credit refusal and passes a missing agent through", async () => {
+    const { call, org, state, upstream } = fixture();
+    state("hosted");
+    org.getCreditChargeableSpendUsd.mockResolvedValue(2.25);
+    const denied = await call("POST", "/v2/agents/chat/runs", { prompt: "hi" });
+    expect(denied.status).toBe(402);
+    expect(await denied.json()).toMatchObject({
+      error: { code: "credits_exhausted", message: expect.stringContaining("2.25 of 2.25 credits") },
+    });
+    const missing = { error: { code: "agent_not_found", message: "Missing agent" } };
+    upstream.mockResolvedValueOnce(Response.json(missing, { status: 404 }));
+    const absent = await call("POST", "/v2/agents/chat/runs", { prompt: "hi" });
+    expect(absent.status).toBe(404);
+    expect(await absent.json()).toEqual(missing);
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    { files: [] },
+    { keyScope: "mine" },
+    { browserCredentials: {} },
+    { supersedeInputs: true },
+    { extra: {} },
+    { whileRunning: "steer" },
+    { actor: "" },
+    { spendLimitUsd: -1 },
+  ])("refuses run field %j", async (body) => {
+    const { call, state, upstream } = fixture();
+    state("hosted");
+    expect((await call("POST", "/v2/agents/chat/runs", body)).status).toBe(400);
+    expect(upstream.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+  it("forks with the new key throughout and answers inputs without waiting", async () => {
+    const { call, state, upstream } = fixture();
+    state("byok");
+    upstream.mockResolvedValueOnce(
+      Response.json({ key: prefix + "child", id: "agt_child", agentToken: "secret" }),
+    );
+    expect(await (await call("POST", "/v2/agents/chat/fork", { key: "child", atSeq: 3 })).json()).toEqual({
+      key: "child",
+      id: "child",
+    });
+    expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toEqual({
+      key: prefix + "child",
+      atSeq: 3,
+      toolIdentity: { subject: "visitor", context: { ...context, key: "child", billing: "byok" } },
+    });
+    upstream.mockResolvedValueOnce(Response.json({}));
+    await call("POST", "/v2/agents/chat/inputs/in_1", { approved: true, wait: true });
+    expect(JSON.parse(String(upstream.mock.calls[2][1]?.body))).toEqual({
+      approved: true,
+      wait: false,
+      actor: "app-user",
+    });
+  });
+  it("maps tenant funding to camelAI's message", async () => {
+    const { call, upstream } = fixture();
+    upstream.mockResolvedValueOnce(
+      Response.json({ error: { code: "monthly_cap_exceeded", message: "Internal cap" } }, { status: 402 }),
+    );
+    const response = await call("GET", "/v2/models");
+    expect(await response.json()).toMatchObject({ error: { message: RUNTIME_FUNDING_USER_MESSAGE } });
+  });
+  it("requires the webhook that records the org's charges", async () => {
+    const { call, env, upstream } = fixture();
+    delete env.AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET;
+    expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hi" })).status).toBe(501);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it("returns 501 for every route without v2", async () => {
+    const { call, env, upstream } = fixture();
+    delete env.AGENT_RUNTIME_V2_TENANT;
+    for (const path of ["/v2/models", "/v2/tenants"]) {
+      const response = await call("GET", path);
+      expect(response.status).toBe(501);
+      expect(await response.json()).toEqual({
+        error: {
+          code: "camelrun_unavailable",
+          message: "camelRun agents are not available on this camelAI installation.",
+        },
+      });
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it("passes SSE through the dispatcher and broker before the producer closes", async () => {
+    const { env, upstream, observe } = fixture();
+    const stream = new TransformStream<Uint8Array, Uint8Array>();
+    const waits: Promise<unknown>[] = [];
+    upstream.mockResolvedValueOnce(
+      new Response(stream.readable, { headers: { "Content-Type": "text/event-stream" } }),
+    );
+    const waitUntil = (promise: Promise<unknown>) => {
+      waits.push(promise);
+    };
+    const scope = { env, props, waitUntil };
+    const receiver = {
+      ctx: { props, waitUntil },
+      env: {
+        MAIN_APP_BROKER: {
+          invoke: (...[name, forwardedProps, method, args]: Parameters<DynamicServiceBroker["invoke"]>) =>
+            invokeBrokeredVirtualService({ ...scope, props: forwardedProps }, name, method, args),
+        },
+      },
+    } as unknown as DynamicCamelRunService;
+    const response = await DynamicCamelRunService.prototype.fetch.call(
+      receiver,
+      new Request("https://app/v2/agents/chat/events?after=2&runId=r&follow=1&token=bad", {
+        headers: { Accept: "text/event-stream", "Last-Event-ID": "2" },
+      }),
+    );
+    expect(response.headers.get("Content-Type")).toBe("text/event-stream");
+    const [url, init] = upstream.mock.calls[0];
+    expect(url).toBe(base + prefix + "chat/events?after=2&runId=r&follow=1");
+    expect(new Headers(init?.headers).get("Last-Event-ID")).toBe("2");
+    expect(observe).toHaveBeenCalledTimes(1);
+    const writer = stream.writable.getWriter();
+    const reader = response.body!.getReader();
+    const first = reader.read();
+    await writer.write(new TextEncoder().encode("data: live\n\n"));
+    expect(new TextDecoder().decode((await first).value)).toBe("data: live\n\n");
+    await writer.close();
+    expect((await reader.read()).done).toBe(true);
+    await Promise.all(waits);
+  });
+});

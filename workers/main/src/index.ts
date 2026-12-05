@@ -91,6 +91,7 @@ export {
   DeterministicAutomationWorkflow,
   DynamicWorkflowBinding,
 } from './deterministic-automation-workflow.js';
+export { CamelRunAppService } from './camelrun-app-service.js';
 export { CamelAiService } from './camelai-service.js';
 export { DynamicServiceBroker } from './dynamic-service-broker.js';
 export { SecureFetchBinding } from './secure-fetch-service.js';

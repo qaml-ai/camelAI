@@ -1,7 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { testRuntime } from '@camelai/run/testing';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint from '../../dispatcher/src/index';
 import { clearBundleStoreCachesForTest } from '../../dispatcher/src/dynamic/bundle-store';
 import { dynamicBundleObjectKey, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, decodeAgentToolIdentity } from '../src/app-agent-tools';
+import { DynamicServiceBroker } from '../src/dynamic-service-broker';
+import { v2RuntimeUrl } from '../src/agent-runtime/runtime-api';
 
 const appId = 'orders--acme123';
 const appUrl = 'https://orders--acme123.camelai.app';
@@ -28,7 +32,7 @@ const bundle: DynamicWorkerBundleRecord = {
   hasCodemodeLoader: false,
 };
 
-function setup(access: object = registry, options: { dynamic?: boolean } = {}) {
+function setup(access: object = registry, options: { dynamic?: boolean; skipAuth?: boolean } = {}) {
   const legacyFetch = vi.fn(async (_request: Request) => new Response('legacy'));
   const getLegacyWorker = vi.fn((_name: string) => ({ fetch: legacyFetch }));
   const dynamicFetch = vi.fn(async (_request: Request) => new Response('dynamic'));
@@ -40,6 +44,8 @@ function setup(access: object = registry, options: { dynamic?: boolean } = {}) {
   });
   const putR2 = vi.fn();
   const getAssets = vi.fn(() => ({ fetch: () => Promise.resolve(new Response(null, { status: 404 })) }));
+  const verify = vi.fn<DynamicServiceBroker['verifyAppAgentToolCall']>().mockResolvedValue({ ok: false, reason: 'invalid_token' });
+  const recordEvent = vi.fn();
   const dispatcher = new DispatcherEntrypoint(
     { waitUntil: vi.fn(), exports: { AssetsVirtualBinding: getAssets } } as unknown as ExecutionContext,
     {
@@ -47,9 +53,12 @@ function setup(access: object = registry, options: { dynamic?: boolean } = {}) {
       DISPATCHER: { get: getLegacyWorker },
       R2_BUCKET: { get: getR2, put: putR2 },
       USER_APP_LOADER: options.dynamic === false ? undefined : { get: getDynamicWorker },
+      MAIN_APP_BROKER: { verifyAppAgentToolCall: verify },
+      OBSERVABILITY_EVENTS: { writeDataPoint: recordEvent },
+      SKIP_AUTH: options.skipAuth ? 'true' : undefined,
     } as unknown as ConstructorParameters<typeof DispatcherEntrypoint>[1],
   );
-  return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry };
+  return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry, verify, recordEvent };
 }
 
 beforeEach(async () => {
@@ -57,6 +66,134 @@ beforeEach(async () => {
   // The worker pool retains Cache API entries across tests independently of
   // the in-isolate caches. Each fixture must exercise its own R2 response.
   await caches.default.delete(`https://chiridion-bundle-cache.internal/${encodeURIComponent(bundleKey)}`);
+});
+
+describe('dispatcher app agent tools', () => {
+  const toolsUrl = appUrl + APP_AGENT_TOOLS_PATH;
+  const customOrigin = 'https://orders.example.test';
+  let runtime: Awaited<ReturnType<typeof testRuntime>>;
+  beforeAll(async () => { runtime = await testRuntime({ url: v2RuntimeUrl({}) }); });
+
+  function setupCustomDomain() {
+    const app = setup({ ...registry, is_public: true });
+    app.getRegistry.mockImplementation(async key => {
+      if (key === 'custom_domain_host:orders.example.test') return JSON.stringify({
+        script_name: 'orders', org_slug: 'acme123', dispatch_script_name: appId,
+      });
+      return key === 'script:' + appId ? JSON.stringify({ ...registry, is_public: true }) : null;
+    });
+    return app;
+  }
+
+  it.each([
+    ['fetch', appUrl], ['fetch', customOrigin], ['fetchWorkspaceApp', appUrl], ['fetchWorkspaceApp', customOrigin],
+  ] as const)('strips caller-supplied identity on %s at %s', async (entry, origin) => {
+    const app = setupCustomDomain();
+    const response = await app.dispatcher[entry](new Request(origin + APP_AGENT_TOOLS_PATH + '/', {
+      headers: { [AGENT_TOOL_IDENTITY_HEADER]: 'untrusted', Authorization: 'Bearer app-credential' },
+    }));
+    expect(await response.text()).toBe('dynamic');
+    const headers = app.dynamicFetch.mock.calls[0][0].headers;
+    expect(headers.get(AGENT_TOOL_IDENTITY_HEADER)).toBeNull();
+    expect(headers.get('Authorization')).toBe('Bearer app-credential');
+    expect(app.verify).not.toHaveBeenCalled();
+    expect(app.recordEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['fetch', 'GET', false], ['fetch', 'DELETE', true], ['fetchWorkspaceApp', 'POST', false],
+  ] as const)('requires a token on %s %s (SKIP_AUTH=%s)', async (entry, method, skipAuth) => {
+    const app = setup(registry, { skipAuth });
+    const response = await app.dispatcher[entry](new Request(toolsUrl, {
+      method, headers: { [AGENT_TOOL_IDENTITY_HEADER]: 'untrusted' },
+    }));
+    expect(response.status).toBe(401);
+    expect(response.headers.get('Content-Type')).toContain('application/json');
+    expect(await response.json()).toEqual({ jsonrpc: '2.0', id: null, error: { code: -32001, message: expect.any(String) } });
+    expect(app.verify).not.toHaveBeenCalled();
+    expect(app.dynamicFetch).not.toHaveBeenCalled();
+    expect(app.recordEvent).toHaveBeenCalledOnce();
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('missing_token');
+  });
+
+  it('uses the custom origin and registry app id and refuses an invalid token even for a public app', async () => {
+    const app = setupCustomDomain();
+    const url = customOrigin + APP_AGENT_TOOLS_PATH + '?session=private';
+    const response = await app.dispatcher.fetch(new Request(url, { headers: { Authorization: 'Bearer secret' } }));
+    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id });
+    expect(response.status).toBe(401);
+    expect(app.dynamicFetch).not.toHaveBeenCalled();
+    expect(app.recordEvent).toHaveBeenCalledOnce();
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('invalid_token');
+    expect(JSON.stringify(app.recordEvent.mock.calls)).not.toMatch(/secret|session=private/);
+  });
+
+  it('keeps browser authentication on adjacent paths of a private app', async () => {
+    const app = setup();
+    const response = await app.dispatcher.fetch(new Request('https://orders--acme123.apps.camelai.dev' + APP_AGENT_TOOLS_PATH + '/', {
+      headers: { Authorization: 'Bearer token', [AGENT_TOOL_IDENTITY_HEADER]: 'untrusted' },
+    }));
+    expect(response.status).toBe(401);
+    expect(response.headers.get('Content-Type')).toContain('text/html');
+    expect(app.verify).not.toHaveBeenCalled();
+    expect(app.dynamicFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['POST', 'GET', 'DELETE'])('admits a signed %s to a private app and forwards only the projected identity', async method => {
+    const app = setup();
+    const env = { AGENT_RUNTIME_V2_TENANT: 'tenant' };
+    const bearer = await runtime.token({
+      tenant: env.AGENT_RUNTIME_V2_TENANT, subject: 'customer', actor: 'visitor',
+      context: { app: appId, org: registry.org_id, key: '店員', product: 'café' },
+    }, toolsUrl, { claims: { req: 'run', tcid: 'call' } });
+    const broker = { env } as unknown as DynamicServiceBroker;
+    app.verify.mockImplementation(DynamicServiceBroker.prototype.verifyAppAgentToolCall.bind(broker));
+    const jwks = vi.spyOn(globalThis, 'fetch').mockImplementation(runtime.fetch);
+    try {
+      const body = method === 'POST' ? '{"jsonrpc":"2.0","method":"tools/list","id":1}' : undefined;
+      const response = await app.dispatcher.fetch(new Request(toolsUrl + '?session=private', {
+        method, body, headers: { Authorization: 'Bearer ' + bearer, [AGENT_TOOL_IDENTITY_HEADER]: 'untrusted' },
+      }));
+      expect(await response.text()).toBe('dynamic');
+      const forwarded = app.dynamicFetch.mock.calls[0][0];
+      expect(forwarded.method).toBe(method);
+      expect(await forwarded.text()).toBe(body ?? '');
+      expect(forwarded.headers.has('Authorization')).toBe(false);
+      const header = forwarded.headers.get(AGENT_TOOL_IDENTITY_HEADER);
+      expect(header).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(decodeAgentToolIdentity(header)).toEqual({
+        agent: '店員', subject: 'customer', actor: 'visitor', context: { product: 'café' }, runId: 'run', toolCallId: 'call',
+      });
+      expect(app.recordEvent).toHaveBeenCalledOnce();
+      expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('ok');
+      expect(JSON.stringify(app.recordEvent.mock.calls)).not.toMatch(/customer|visitor|session=private|café/);
+    } finally {
+      jwks.mockRestore();
+    }
+  });
+
+  it.each(['not_configured', 'jwks_unavailable'] as const)('returns a JSON-RPC 503 for %s', async reason => {
+    const app = setup();
+    app.verify.mockResolvedValueOnce({ ok: false, reason });
+    const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer token' } }));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ jsonrpc: '2.0', id: null, error: {
+      code: -32001, message: 'Agent tools are unavailable on this installation.',
+    } });
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe(reason);
+    expect(app.dynamicFetch).not.toHaveBeenCalled();
+  });
+
+  it('retains suspension and missing-app responses before tool authentication', async () => {
+    const app = setup({ ...registry, usage_guard_status: 'suspended' });
+    const suspended = await app.dispatcher.fetch(new Request(toolsUrl));
+    expect(suspended.status).toBe(503);
+    expect(suspended.headers.get('X-CamelAI-App-Status')).toBe('suspended');
+    app.getRegistry.mockResolvedValue(null);
+    expect((await app.dispatcher.fetchWorkspaceApp(new Request(toolsUrl))).status).toBe(404);
+    expect(app.verify).not.toHaveBeenCalled();
+    expect(app.dynamicFetch).not.toHaveBeenCalled();
+  });
 });
 
 describe('dispatcher workspace app quarantine', () => {

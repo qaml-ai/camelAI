@@ -1024,7 +1024,7 @@ const UsageLogEntrySchema = z.object({
   metered_cost_usd: z.number().nullable(),
   cost_source: z.enum(["provider_reported", "org_override", "builtin_pricing", "legacy_estimate", "unpriced"]),
   usage_kind: z.enum(["llm", "image", "audio", "capability", "unknown"]),
-  usage_surface: z.enum(["agent", "subagent", "compaction", "virtual_ai", "auxiliary", "capability", "unknown"]),
+  usage_surface: z.enum(["agent", "app_agent", "subagent", "compaction", "virtual_ai", "auxiliary", "capability", "unknown"]),
   duration_ms: z.number().int(),
   created_at_ms: z.number().int(),
   source: z.string().optional(),

@@ -124,6 +124,9 @@ export interface Env
   AGENT_RUNTIME_TENANT?: string;
   AGENT_RUNTIME_V2_TENANT?: string;
   AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET?: string;
+  // "1" tells the agent deployed apps can run camelRun agents even though this
+  // worker has no v2 tenant (agent-runtime/app-agents-availability.ts).
+  APP_AGENTS_AVAILABLE?: string;
   AGENT_RUNTIME_MCP_AUDIENCE?: string;
   // Standard Webhooks secret (whsec_…) of the runtime's webhook endpoint for
   // run, input and usage events (routes/agent-runtime-events.ts).

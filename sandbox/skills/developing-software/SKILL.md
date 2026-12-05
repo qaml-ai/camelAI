@@ -1,6 +1,6 @@
 ---
 name: developing-software
-description: Build and deploy software with camelAI projects on Cloudflare Workers. Use whenever creating, scaffolding, modifying, building, testing, or deploying an API, website, browser game, fullstack application, internal tool, dashboard, or AI-powered app. Covers create_project template selection, scaffold adaptation, vanilla web apps, React Router, Durable Objects, workspace connections, AI bindings, validation, and deployment.
+description: Build and deploy software with camelAI projects on Cloudflare Workers. Use whenever creating, scaffolding, modifying, building, testing, or deploying an API, website, browser game, fullstack application, internal tool, dashboard, AI agent or chatbot, or AI-powered app. Covers create_project template selection, scaffold adaptation, vanilla web apps, React Router, Durable Objects, workspace connections, AI bindings, validation, and deployment.
 ---
 
 # Developing Software
@@ -25,7 +25,7 @@ Use camelAI project tools for scaffolding, dependencies, builds, and deploys. Do
 | --- | --- |
 | `crud` | The product is primarily a stateful app, admin tool, tracker, portal, or workflow. This is the default and includes React Router loaders/actions plus Durable Object SQLite CRUD. |
 | `vanilla` | The experience is client-only plain HTML/CSS/JavaScript: a small site, landing page, calculator, quiz, interactive demo, or simple DOM/canvas game. Prefer `crud` when it needs accounts, durable server records, a shared leaderboard, or multiplayer state. |
-| `ai-chat` | Conversation or direct model interaction is the primary experience. An otherwise stateful app with one AI-assisted feature should normally remain `crud` and add the `AI` binding. |
+| `ai-chat` | An agent, chatbot or assistant is the primary experience: a streaming chat whose agent runs on camelRun, with app tools, questions and approvals. An otherwise stateful app with one AI-assisted feature should normally remain `crud` and add an agent or the `AI` binding (see `AI-APPS.md`). |
 | `integration-dashboard` | Discovering, monitoring, or operating workspace-connected SaaS/database services is central. If connections only provide business metrics, prefer `data-dashboard`. |
 | `data-dashboard` | Users interact with KPIs, filters, charts, tables, exports, or drill-downs. |
 | `data-analysis` | The deliverable is a notebook-first, read-only analytical report. Use the `data-analysis` skill and `run_notebook`; do not treat it like a React app. |
@@ -48,7 +48,8 @@ The React Router templates include SSR, Tailwind v4, Cloudflare deployment metad
 - Durable Object SQL is not D1. Use `ctx.storage.sql.exec(sql, ...params)` and cursor methods; never use `.prepare()`, `.bind()`, `.all()`, `.first()`, or `.run()`.
 - Calls through a Durable Object binding/stub are RPCs and always return promises, even when the class method itself is synchronous. `await` every stub result before passing it to `Response.json`, loaders, actions, or UI data.
 - Keep Durable Object exports, `durable_objects.bindings`, and `migrations.new_sqlite_classes` aligned.
-- Use virtual `AI`, `CONNECTIONS`, `ANALYSIS`, and R2 bindings; never place connection credentials in source or environment variables.
+- Use virtual `CAMELRUN`, `AI`, `CONNECTIONS`, `ANALYSIS`, and R2 bindings; never place connection or model credentials in source or environment variables.
+- Every agent or chatbot runs on camelRun through the `CAMELRUN` binding; never hand-roll an agent loop (see `AI-APPS.md`).
 - Declare every package and build CLI in `package.json`. Add packages with `add_dependency`.
 - Preserve the scaffold's build script, deploy-manifest writer, TypeScript strictness, and binding metadata unless the architecture requires a deliberate change.
 - Fail loudly on unexpected persistence, binding, or runtime errors. Do not turn failures into empty data.
@@ -59,7 +60,7 @@ The React Router templates include SSR, Tailwind v4, Cloudflare deployment metad
 - Call `read_skill({ skill: "developing-software", file: "VANILLA-APPS.md" })` when using the `vanilla` template or building a client-only browser game.
 - Call `read_skill({ skill: "developing-software", file: "REACT-ROUTER.md" })` when adding routes, forms, APIs, or UI behavior.
 - Call `read_skill({ skill: "developing-software", file: "DURABLE-OBJECTS.md" })` when changing persistence, migrations, instance identity, transactions, or WebSockets.
-- Call `read_skill({ skill: "developing-software", file: "AI-APPS.md" })` when adding model calls, chat persistence, agents, tool orchestration, or image generation.
+- Call `read_skill({ skill: "developing-software", file: "AI-APPS.md" })` when the app has an agent, chatbot or assistant, agent tools, model calls, or image generation.
 - Call `read_skill({ skill: "developing-software", file: "CONNECTIONS-AND-STORAGE.md" })` when using workspace connections, databases, external providers, uploads, R2, or large analytics (`ANALYSIS` / DuckDB).
 
 Do not load references unrelated to the requested feature.

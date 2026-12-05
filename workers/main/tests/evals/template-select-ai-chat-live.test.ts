@@ -24,9 +24,9 @@ describe("AI chat template intent selection agent eval", () => {
           projectPrefix: "support-assistant",
           title: "Support assistant starter selection",
           prompt:
-            "It will be a customer-support assistant with a message composer, conversation responses, and server-side model calls through the platform's AI capability.",
-          markerPath: "/app/routes/home.tsx",
-          markerText: "AI starter",
+            "It will be a customer-support assistant: a chat where an AI agent answers customers, streams its replies, and looks up their orders with tools the app provides.",
+          markerPath: "/app/lib/camelrun.server.ts",
+          markerText: "env.CAMELRUN.fetch",
         },
         SESSION_TIMEOUT_MS,
       );

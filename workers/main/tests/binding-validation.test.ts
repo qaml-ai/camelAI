@@ -367,6 +367,17 @@ describe('Worker Binding Validation', () => {
   });
 
   describe('mapVirtualizedBindings', () => {
+    const camelRun = (workspaceId: string, orgId: string, appId: string, userId?: string) => ({
+      type: 'service', name: 'CAMELRUN', service: 'chiridion-app', entrypoint: 'CamelRunAppService',
+      props: { workspaceId, orgId, appId, ...(userId ? { userId } : {}) },
+    });
+    it('accepts the declared CAMELRUN shim and replaces its service, entrypoint and props', () => {
+      const bindings = [{ type: 'service', name: 'CAMELRUN', service: 'starter', entrypoint: 'LocalCamelRun', props: { orgId: 'other' } }];
+      expect(validateBindings(bindings).valid).toBe(true);
+      expect(mapVirtualizedBindings(bindings, 'ws', 'org', undefined, 'chiridion-app', 'demo--acme')
+        .filter(binding => binding.name === 'CAMELRUN')).toEqual([camelRun('ws', 'org', 'demo--acme')]);
+    });
+
     it('rewrites declared virtual bindings and injects CAMELAI', () => {
       const bindings: WorkerBinding[] = [
         { type: 'kv_namespace', name: 'KV', namespace_id: 'messages' },
@@ -431,6 +442,7 @@ describe('Worker Binding Validation', () => {
           entrypoint: 'CamelAiService',
           props: { workspaceId: 'ws_123', orgId: 'org_456', userId: 'user_789' },
         },
+        camelRun('ws_123', 'org_456', 'demo--acme', 'user_789'),
       ]);
     });
 
@@ -465,6 +477,7 @@ describe('Worker Binding Validation', () => {
           entrypoint: 'CamelAiService',
           props: { workspaceId: 'ws_123', orgId: 'org_456', userId: 'user_789' },
         },
+        camelRun('ws_123', 'org_456', 'demo--acme', 'user_789'),
       ]);
     });
 
@@ -538,6 +551,7 @@ describe('Worker Binding Validation', () => {
           entrypoint: 'CamelAiService',
           props: { workspaceId: 'ws_abc', orgId: 'org_xyz' },
         },
+        camelRun('ws_abc', 'org_xyz', 'demo--acme'),
       ]);
     });
 
@@ -546,7 +560,7 @@ describe('Worker Binding Validation', () => {
         { type: 'plain_text', name: 'APP_ENV', text: 'prod' },
       ];
 
-      const transformed = mapVirtualizedBindings(bindings, 'ws_auto', 'org_auto', 'user_auto', 'chiridion-app');
+      const transformed = mapVirtualizedBindings(bindings, 'ws_auto', 'org_auto', 'user_auto', 'chiridion-app', 'demo--acme');
 
       expect(transformed).toEqual([
         { type: 'plain_text', name: 'APP_ENV', text: 'prod' },
@@ -564,6 +578,7 @@ describe('Worker Binding Validation', () => {
           entrypoint: 'CamelAiService',
           props: { workspaceId: 'ws_auto', orgId: 'org_auto', userId: 'user_auto' },
         },
+        camelRun('ws_auto', 'org_auto', 'demo--acme', 'user_auto'),
       ]);
     });
 
@@ -594,6 +609,7 @@ describe('Worker Binding Validation', () => {
           entrypoint: 'CamelAiService',
           props: { workspaceId: 'ws_locked', orgId: 'org_locked', userId: 'user_locked' },
         },
+        camelRun('ws_locked', 'org_locked', 'app_locked', 'user_locked'),
       ]);
     });
 

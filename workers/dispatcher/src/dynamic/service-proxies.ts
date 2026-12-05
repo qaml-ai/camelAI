@@ -9,6 +9,8 @@
  */
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
+import { camelRunUnavailableResponse, matchCamelRunAppRoute } from '../../../main/src/camelrun-app-routes';
+import { recordObservabilityEvent, type ObservabilityEnv } from '../../../main/src/observability';
 import type {
   BrokeredVirtualServiceName,
   DynamicServiceBroker,
@@ -21,7 +23,7 @@ import {
   materializeRpcResult,
 } from '../../../main/src/rpc-result';
 
-export interface ServiceProxyEnv {
+export interface ServiceProxyEnv extends ObservabilityEnv {
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
 }
 
@@ -61,7 +63,13 @@ async function callDynamicBroker(
   });
   let releaseCall = true;
   try {
-    const raw = await call;
+    const raw: unknown = await call;
+    if (serviceName === 'CamelRunAppService' && raw instanceof Response) {
+      if (!raw.body) return new Response(null, raw);
+      const body = forwardRpcStream(ctx, raw.body, () => disposeRpcResource(call));
+      releaseCall = false;
+      return new Response(body, raw);
+    }
     if (raw instanceof ReadableStream) {
       // MAIN_APP_BROKER returns this stream over RPC. Forwarding it over RPC
       // again leaves this invocation with no tracked work, so keep a local
@@ -99,6 +107,21 @@ async function callDynamicBroker(
 export class DynamicAIVirtualBinding extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
   run(model: string, input: unknown, options?: unknown): Promise<unknown> {
     return callDynamicBroker(this.env, this.ctx, 'AIVirtualBinding', 'run', model, input, options);
+  }
+}
+
+export class DynamicCamelRunService extends WorkerEntrypoint<ServiceProxyEnv, TenantServiceProps> {
+  async fetch(request: Request): Promise<Response> {
+    if (!this.env.MAIN_APP_BROKER) {
+      const { orgId, workspaceId } = this.ctx.props;
+      const route = matchCamelRunAppRoute(request.method, new URL(request.url).pathname);
+      recordObservabilityEvent(this.env, { event: 'app_agent_proxy', component: 'app_agents',
+        operation: route?.operation ?? 'blocked_route', status: 'refused', orgId, workspaceId, statusCode: 501, durationMs: 0 });
+      return camelRunUnavailableResponse();
+    }
+    const response = await callDynamicBroker(this.env, this.ctx, 'CamelRunAppService', 'fetch', request);
+    if (!(response instanceof Response)) throw new Error('Invalid CAMELRUN broker response');
+    return response;
   }
 }
 

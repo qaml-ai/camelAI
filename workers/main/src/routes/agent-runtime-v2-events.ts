@@ -3,9 +3,11 @@ import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import { v2AgentPath, v2Json, type V2Run } from "../agent-runtime/runtime-v2.js";
 import { runtimeThreadMetadata } from "../agent-runtime/thread-metadata.js";
-import { recordRuntimeUsage } from "../agent-runtime/usage.js";
+import { recordObservabilityEvent } from "../observability.js";
+import { recordRuntimeUsage, type AppUsageSource } from "../agent-runtime/usage.js";
 import { verifyV2Webhook } from "../agent-runtime/webhooks.js";
 import { recordWorkspaceThreadStreaming } from "../thread-status.js";
+import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import type { RouteContext } from "../types.js";
 
 const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
@@ -27,6 +29,82 @@ async function declineUnattendedInput(env: RouteContext["env"], path: string, ru
   }
 }
 
+interface RuntimeEvent {
+  id?: unknown;
+  type?: unknown;
+  tenantId?: unknown;
+  createdAt?: unknown;
+  data?: {
+    agentId?: unknown;
+    runId?: unknown;
+    actor?: unknown;
+    model?: unknown;
+    kind?: unknown;
+    cacheRead?: unknown;
+    input?: unknown;
+    output?: unknown;
+    text?: unknown;
+    error?: { message?: unknown; code?: unknown };
+    cost?: { usd?: unknown; source?: unknown };
+    context?: { org?: unknown; workspace?: unknown; thread?: unknown; app?: unknown; billing?: unknown };
+  };
+}
+
+async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
+  if (event.type !== "usage.recorded") return new Response(null, { status: 204 });
+  const data = event.data;
+  const appId = text(data?.context?.app);
+  const orgId = text(data?.context?.org);
+  const workspaceId = text(data?.context?.workspace);
+  const billing = data?.context?.billing;
+  if (!appId || !orgId || !workspaceId || (billing !== "hosted" && billing !== "byok") ||
+      !text(event.id) || !text(data?.actor) || !text(data?.agentId) || !tokenCount(event.createdAt) || !event.createdAt) {
+    return Response.json({ error: "Invalid v2 app usage event" }, { status: 400 });
+  }
+  const org = env.ORG.get(env.ORG.idFromName(orgId));
+  const info = await org.getInfo();
+  // The binding receives the dispatch name; OrgDO stores the bare script name.
+  const suffix = `--${info?.slug}`;
+  const script = info?.id === orgId && appId.endsWith(suffix)
+    ? await org.getWorkerScript(appId.slice(0, -suffix.length)) : null;
+  if (!script || script.workspace_id !== workspaceId) {
+    recordObservabilityEvent(env, { event: "app_agent_usage_mismatch", component: "app_agents",
+      operation: "usage.recorded", status: "refused", severity: "warn", orgId, workspaceId, statusCode: 409 });
+    return Response.json({ error: "Event does not match an app in this organization and workspace" }, { status: 409 });
+  }
+  return recordUsageEvent(env, event, null, { appId, billing });
+}
+
+async function recordUsageEvent(env: RouteContext["env"], event: RuntimeEvent, keyScope: string | null, app?: AppUsageSource) {
+  const usage = event.data;
+  const modelRoute = text(usage?.model);
+  const separator = modelRoute.indexOf("/");
+  if (
+    separator < 1 || separator === modelRoute.length - 1 ||
+    (usage?.kind !== "response" && usage?.kind !== "compaction") ||
+    !tokenCount(usage.input) || !tokenCount(usage.output) ||
+    usage.cost?.source !== "catalog" || typeof usage.cost.usd !== "number" ||
+    !Number.isFinite(usage.cost.usd) || usage.cost.usd < 0
+  ) {
+    return Response.json({ error: "Invalid v2 usage event" }, { status: 400 });
+  }
+  await recordRuntimeUsage(env, `v2:${text(event.id)}`, {
+    agentId: text(usage.agentId),
+    actor: text(usage.actor),
+    context: usage.context,
+    keyScope,
+    provider: modelRoute.slice(0, separator),
+    model: modelRoute.slice(separator + 1),
+    kind: usage.kind,
+    input: usage.input,
+    output: usage.output,
+    cost: { usd: usage.cost.usd, source: "catalog" },
+    ...(app && tokenCount(usage.cacheRead) ? { cacheRead: usage.cacheRead } : {}),
+    at: Number(event.createdAt),
+  }, app);
+  return new Response(null, { status: 204 });
+}
+
 /** Receives usage and run lifecycle events from Chiridion's dedicated hosted v2 tenant. */
 export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteContext, "req" | "env"> & Partial<Pick<RouteContext, "ctx">>): Promise<Response> {
   const secret = env.AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET?.trim();
@@ -37,25 +115,7 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     return Response.json({ error: "Invalid webhook signature" }, { status: 401 });
   }
 
-  let event: {
-    id?: unknown;
-    type?: unknown;
-    tenantId?: unknown;
-    createdAt?: unknown;
-    data?: {
-      agentId?: unknown;
-      runId?: unknown;
-      actor?: unknown;
-      model?: unknown;
-      kind?: unknown;
-      input?: unknown;
-      output?: unknown;
-      text?: unknown;
-      error?: { message?: unknown; code?: unknown };
-      cost?: { usd?: unknown; source?: unknown };
-      context?: { org?: unknown; workspace?: unknown; thread?: unknown };
-    };
-  } | null;
+  let event: RuntimeEvent | null;
   try {
     event = JSON.parse(body);
   } catch {
@@ -64,10 +124,9 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
   if (event?.tenantId !== tenant) {
     return Response.json({ error: "Unexpected runtime tenant" }, { status: 403 });
   }
+  if (event.data?.context && Object.hasOwn(event.data.context, "app")) return handleAppEvent(env, event);
   const id = text(event.id);
   const usage = event.data;
-  const modelRoute = text(usage?.model);
-  const separator = modelRoute.indexOf("/");
   const agentId = text(usage?.agentId);
   const actor = text(usage?.actor);
   const orgId = text(usage?.context?.org);
@@ -80,7 +139,9 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     return Response.json({ error: "Invalid v2 thread event" }, { status: 400 });
   }
   const org = env.ORG.get(env.ORG.idFromName(orgId));
-  const [thread, runtime] = await Promise.all([org.getThread(threadId), org.getThreadRuntime(threadId)]);
+  const [thread, runtime] = await Promise.all([
+    org.getThread(threadId), org.getThreadRuntime(threadId) as Promise<ThreadRuntimeRecord | null>,
+  ]);
   if (thread?.workspace_id !== workspaceId || runtime?.agentId !== agentId ||
       runtime.runtimeVersion !== "v2") {
     return Response.json({ error: "Event does not match a v2 thread" }, { status: 409 });
@@ -130,27 +191,5 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     }
     return new Response(null, { status: 204 });
   }
-  if (
-    separator < 1 || separator === modelRoute.length - 1 ||
-    (usage?.kind !== "response" && usage?.kind !== "compaction") ||
-    !tokenCount(usage.input) || !tokenCount(usage.output) ||
-    usage.cost?.source !== "catalog" || typeof usage.cost.usd !== "number" ||
-    !Number.isFinite(usage.cost.usd) || usage.cost.usd < 0
-  ) {
-    return Response.json({ error: "Invalid v2 usage event" }, { status: 400 });
-  }
-  await recordRuntimeUsage(env, `v2:${id}`, {
-    agentId,
-    actor,
-    context: { org: orgId, workspace: workspaceId, thread: threadId },
-    keyScope: runtime.keyScope ?? HOSTED_KEY_SCOPE,
-    provider: modelRoute.slice(0, separator),
-    model: modelRoute.slice(separator + 1),
-    kind: usage.kind,
-    input: usage.input,
-    output: usage.output,
-    cost: { usd: usage.cost.usd, source: "catalog" },
-    at: event.createdAt,
-  });
-  return new Response(null, { status: 204 });
+  return recordUsageEvent(env, event, runtime.keyScope ?? HOSTED_KEY_SCOPE);
 }

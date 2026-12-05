@@ -1,4 +1,5 @@
 import {
+  camelRunAppBinding,
   mapVirtualizedBindings,
   validateBindings,
   type DeploySideEffectsInfo,
@@ -313,6 +314,12 @@ async function deploySelfhostWorkerModulesDirect(
   const bindings = normalizedDirectBindings(request.metadata).filter(
     (binding) => binding.type !== "worker_loader",
   );
+  // Self-host keeps native bindings. CAMELRUN still needs a trusted app scope
+  // and returns the standard 501 response on installations without v2.
+  const camelRun = camelRunAppBinding(
+    request.identity.workspaceId,
+    request.identity.orgId, request.identity.userId, env.CF_WORKER_NAME ?? "chiridion-app", dispatchScriptName,
+  );
   const version = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const record: SelfhostWorkerRecord = {
@@ -337,7 +344,7 @@ async function deploySelfhostWorkerModulesDirect(
       : [],
     mainModule: request.metadata.main_module,
     modules: selfhostWorkerModules(request.modules, request.metadata),
-    bindings: bindings as Array<Record<string, unknown>>,
+    bindings: [...bindings.filter(binding => binding.name !== "CAMELRUN"), camelRun] as Array<Record<string, unknown>>,
   };
 
   const storeAssetsStartedAt = Date.now();

@@ -585,11 +585,17 @@ async function runLegacyAutoImage(
   return result;
 }
 
-async function checkHostedModelAccess(
+export class HostedModelAccessDenied extends Error {
+  constructor(message: string, readonly code: "billing_access_required" | "credits_exhausted" = "billing_access_required") {
+    super(message);
+  }
+}
+
+export async function checkHostedModelAccess(
   env: AIVirtualBindingEnv,
   props: AIVirtualBindingProps,
   creditFree = false,
-): Promise<{ creditChargeable: boolean; vllmPriority: string }> {
+): Promise<{ creditChargeable: boolean; vllmPriority: string; remainingCreditUsd: number | null }> {
   const orgStub = env.ORG.get(env.ORG.idFromName(props.orgId));
   const org = materializeRpcResult(await awaitRpc(orgStub.getInfo()));
   if (!org) {
@@ -599,25 +605,25 @@ async function checkHostedModelAccess(
   const plan = org.billing_plan ?? "payg";
   const vllmPriority = getHostedVllmPriority(org);
   if (status === "enterprise") {
-    return { creditChargeable: false, vllmPriority };
+    return { creditChargeable: false, vllmPriority, remainingCreditUsd: null };
   }
   const isPayAsYouGo = plan === "payg";
   if (status === "past_due") {
-    throw new Error(
+    throw new HostedModelAccessDenied(
       "Your subscription is past due. Update payment details, switch to Pay as you go in Settings -> Billing, or add your own API key in Settings -> AI Provider to continue.",
     );
   }
   if (status === "canceled") {
-    throw new Error(
+    throw new HostedModelAccessDenied(
       "Your subscription was canceled. Start a new subscription, switch to Pay as you go in Settings -> Billing, or add your own API key in Settings -> AI Provider to continue.",
     );
   }
   if (!isPayAsYouGo && status !== "trialing" && status !== "active") {
-    throw new Error(
+    throw new HostedModelAccessDenied(
       "Hosted models require billing access. Choose Pay as you go, start a subscription, or add your own API key in Settings -> AI Provider.",
     );
   }
-  if (creditFree) return { creditChargeable: false, vllmPriority };
+  if (creditFree) return { creditChargeable: false, vllmPriority, remainingCreditUsd: null };
   const spentCents = Math.round(
     Number(await awaitRpc(orgStub.getCreditChargeableSpendUsd())) * 100,
   );
@@ -625,11 +631,12 @@ async function checkHostedModelAccess(
     (org.billing_credit_purchase_total_cents ?? 0) +
     (org.billing_credit_grant_total_cents ?? 0);
   if (totalCreditsCents - spentCents <= 0) {
-    throw new Error(
+    throw new HostedModelAccessDenied(
       `Hosted model credits are used up. You have used ${(spentCents / 100).toFixed(2)} of ${(totalCreditsCents / 100).toFixed(2)} credits.`,
+      "credits_exhausted",
     );
   }
-  return { creditChargeable: true, vllmPriority };
+  return { creditChargeable: true, vllmPriority, remainingCreditUsd: (totalCreditsCents - spentCents) / 100 };
 }
 
 async function recordVirtualAiUsage(

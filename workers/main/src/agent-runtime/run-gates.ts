@@ -35,6 +35,7 @@ import {
 import { PiModelMapping } from "../pi-model-resolution";
 import { assertUserLlmUsageAccess, UserLlmUsageLimitError } from "../user-llm-usage-policy";
 import { createPiSystemPrompt } from "../pi-system-prompt";
+import { appAgentsAvailable } from "./app-agents-availability";
 import { resolveAgentSkillCatalog } from "../selfhost-agent-pack";
 import { RUNTIME_PROMPT_PREAMBLE, type RuntimeRunConfig } from "./runtime-prompt";
 import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_AZURE_SOL_CAMEL_CODE_RUNTIME_MODEL, runtimeModelRoute, v2RuntimeRouteTarget, type RuntimeModelRoute } from "./model-routes";
@@ -134,15 +135,15 @@ function orgStub(env: ChatEnv, orgId: string): OrgStub {
 export async function resolveThreadRuntimeRoute(
   env: ChatEnv,
   context: ChatContextState,
-  options: { persistFallback?: boolean; allowFallback?: boolean; configuredModel?: string | null } = {},
+  options: { persistFallback?: boolean; allowFallback?: boolean; configuredModel?: string | null; selectedModel?: LlmModel } = {},
 ): Promise<ThreadRuntimeRoute> {
   const org = orgStub(env, context.orgId);
   const [thread, llmProviderRecord, orgInfo] = await Promise.all([
-    org.getThread(context.threadId),
+    options.selectedModel ? null : org.getThread(context.threadId),
     org.getLlmProviderConfig(),
     org.getInfo(),
   ]);
-  let threadModel = storedThreadModel(env, { thread, workspaceId: context.workspaceId, llmProviderRecord, orgInfo });
+  let threadModel = options.selectedModel ?? storedThreadModel(env, { thread, workspaceId: context.workspaceId, llmProviderRecord, orgInfo });
   let fallback: ThreadModelFallback | null = null;
   let ranOn: string | null = null;
   const modelMapping = new PiModelMapping();
@@ -407,6 +408,7 @@ export function runtimeSystemPromptAppend(env: ChatEnv, context: ChatContextStat
     promptPrepend: catalog.promptPrepend,
     promptAppend: catalog.promptAppend,
     deployedConnectionsBindingEnabled: connectionsBindingEnabled(env),
+    appAgentsEnabled: appAgentsAvailable(env),
   });
   const scratch = runtimeVersion === "v2"
     ? "\n\nOn camelRun v2, use codemode's fs.readFile, fs.writeFile and fs.readdir for the thread's scratch workspace."

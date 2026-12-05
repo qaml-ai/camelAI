@@ -113,6 +113,31 @@ export function runtimeRunLimits(model: string | null | undefined): { contextTok
     : null;
 }
 
+/**
+ * camelRun v2 has no `runLimits`: the cap is its compaction threshold instead
+ * (`compactThresholdTokens`). camelCode compacts once its context passes this,
+ * leaving a round of tool results' room so the next request stays within
+ * CAMEL_CODE_CONTEXT_TOKENS. Without it a v2 camelCode agent compacted at 85%
+ * of Terra's 1.05M window, so its requests passed the 272K price tier.
+ */
+export const CAMEL_CODE_COMPACT_THRESHOLD_TOKENS = CAMEL_CODE_CONTEXT_TOKENS - 32_768;
+
+/**
+ * The `compactThresholdTokens` a v2 agent on `model` is configured with: only
+ * camelCode has one of chiridion's own.
+ */
+export function v2CompactThresholdTokens(model: string | null | undefined): number | undefined {
+  return runtimeRunLimits(model) ? CAMEL_CODE_COMPACT_THRESHOLD_TOKENS : undefined;
+}
+
+/**
+ * camelRun v2 cannot remove an agent's `compactThresholdTokens` (a PUT without
+ * it keeps it; null is refused), and it clamps one to 80% of the model's
+ * window. An agent that leaves camelCode gets this instead, which the runtime
+ * clamps to that 80%: near its default of 85%, not camelCode's cap.
+ */
+export const V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS = 100_000_000;
+
 export { bedrockInferenceProfileId } from "../bedrock-inference-profiles";
 
 export function runtimeModelRoute(

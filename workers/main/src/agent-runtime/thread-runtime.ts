@@ -26,7 +26,7 @@ import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-path
 import { applyMentionContext } from "../mention-context";
 import { WorkspaceFilesystemClient } from "../workspace-filesystem-do";
 import { HOSTED_KEY_SCOPE } from "./key-scopes";
-import { CAMEL_CODE_RUNTIME_MODEL, runtimeRunLimits, v2WireKeyScope } from "./model-routes";
+import { CAMEL_CODE_RUNTIME_MODEL, runtimeRunLimits, V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS, v2CompactThresholdTokens, v2WireKeyScope } from "./model-routes";
 import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry.server";
 import { RuntimeApiError, runtimeApi, runtimeUrl } from "./runtime-api";
 import { attachV2Uploads, createV2ThreadAgent, isV2NativeImageContentType, v2AgentPath, v2Json, type V2Run } from "./runtime-v2";
@@ -384,14 +384,19 @@ async function createThreadAgent(
   return created.id;
 }
 
-/** The configuration recorded for an agent made for `run` (see ensureConfiguredAgent). */
+/**
+ * The configuration recorded for an agent made for `run` (see ensureConfiguredAgent).
+ * `compactThresholdTokens` is what a v2 agent was given (createV2ThreadAgent); v1 does not read it.
+ */
 function madeConfiguration(run: PreparedRuntimeRun) {
+  const compactThresholdTokens = v2CompactThresholdTokens(run.model);
   return {
     model: run.model,
     keyScope: run.keyScope,
     configured: {
       thinkingLevel: run.thinkingLevel,
       promptVersion: RUNTIME_PROMPT_VERSION,
+      ...(compactThresholdTokens !== undefined ? { compactThresholdTokens } : {}),
     },
   };
 }
@@ -487,7 +492,13 @@ async function ensureConfiguredAgent(
   }
   const id = row.agentId;
   if (row.runtimeVersion === "v2") {
-    if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION) {
+    // camelCode's context cap (v2CompactThresholdTokens): an agent made before
+    // chiridion sent it gets it on its next send; one that leaves camelCode
+    // has it lifted, since camelRun keeps a threshold a PUT leaves out.
+    const recordedThreshold = typeof row.configured?.compactThresholdTokens === "number" ? row.configured.compactThresholdTokens : undefined;
+    const threshold = v2CompactThresholdTokens(run.model);
+    const thresholdChanged = recordedThreshold !== threshold;
+    if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION || thresholdChanged) {
       const clearScope = Boolean(v2WireKeyScope(row.keyScope)) && !v2WireKeyScope(run.keyScope);
       // PUT under the key the agent was made with: the row's, or (a row from
       // before rows recorded it, such as a recovered thread's `-v1rec-<ms>`)
@@ -511,6 +522,9 @@ async function ensureConfiguredAgent(
         run.model,
         key,
         clearScope ? null : (v2WireKeyScope(run.keyScope) ?? undefined),
+        threshold === undefined && recordedThreshold !== undefined
+          ? { compactThresholdTokens: V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS }
+          : {},
       );
       if (updated !== id) {
         console.error("[runtime-thread] the v2 key of the thread's agent names another agent", { threadId: context.threadId, key, pinned: id, returned: updated });

@@ -12,6 +12,8 @@ import {
   startWithRetry,
 } from "./container-start.js";
 import {
+  DB_QUERY_RELAY_FAILURE_THRESHOLD,
+  DB_QUERY_RELAY_FAILURE_WINDOW_MS,
   DB_QUERY_RUNNER_DIR,
   DB_RELAY_LOCAL_PORT,
   DbQueryContainerUnavailableError,
@@ -131,6 +133,12 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
   private starting = false;
   /** Stops the container when its DO never goes idle (container-idle.ts). */
   private readonly idle: ContainerIdleReaper;
+  /**
+   * When recent relay transport failures happened, for THIS container only:
+   * cleared whenever the container goes away, so a verdict never outlives the
+   * container it describes.
+   */
+  private relayFailureTimes: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env, deps: DbQueryContainerDeps = {}) {
     super(ctx, env);
@@ -142,6 +150,7 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
       stop: async () => {
         this.setup = null;
         this.starting = false;
+        this.relayFailureTimes = [];
         if (ctx.container?.running) await ctx.container.destroy();
       },
       onStopped: (outcome) => {
@@ -301,6 +310,7 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
     }
     this.setup = null;
     this.starting = false;
+    this.relayFailureTimes = [];
     const container = this.ctx.container;
     const destroyed = container?.running === true;
     if (destroyed) await container.destroy();
@@ -316,6 +326,28 @@ export class DbQueryContainer extends DurableObject<Env> implements DbQueryConta
       });
     }
     return { destroyed };
+  }
+
+  /**
+   * One relay transport failure on this container. Past the threshold within
+   * the window, the container is destroyed (recorded as
+   * `db_query_container_destroyed`, operation `relay_transport_failure`) and the
+   * next call starts a fresh one. No cooldown: a fresh container must fail the
+   * threshold again before it is replaced, so even a relay-wide outage costs at
+   * most one restart per three failed queries.
+   */
+  async recordRelayTransportFailure(reason: { operation: string; error: string }): Promise<{ destroyed: boolean; failures: number }> {
+    const now = Date.now();
+    this.relayFailureTimes = this.relayFailureTimes
+      .filter((at) => now - at < DB_QUERY_RELAY_FAILURE_WINDOW_MS)
+      .concat(now);
+    const failures = this.relayFailureTimes.length;
+    if (failures < DB_QUERY_RELAY_FAILURE_THRESHOLD) return { destroyed: false, failures };
+    const { destroyed } = await this.destroy({
+      operation: "relay_transport_failure",
+      error: `${failures} relay transport failures in ${DB_QUERY_RELAY_FAILURE_WINDOW_MS / 1000}s (last: ${reason.operation}): ${reason.error}`,
+    });
+    return { destroyed, failures };
   }
 
   /** Generation 0 only: moves this sandbox to a new DO (sandbox-placement.ts). */

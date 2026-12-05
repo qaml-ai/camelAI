@@ -3,6 +3,8 @@
  * was never persisted. The installed shim computes an ID without constructing
  * or waking the source Durable Object. No tenant request or data is forwarded.
  */
+import { retryDynamicR2Read } from './r2-read';
+
 export interface PersistedNameLookupEnv {
   R2_BUCKET?: R2Bucket;
   MIGRATION_HMAC_SECRET?: string;
@@ -11,8 +13,11 @@ export interface PersistedNameLookupEnv {
 }
 
 export async function hasPersistedNameLookupMarker(env: PersistedNameLookupEnv, appId: string): Promise<boolean> {
-  if (!env.R2_BUCKET) return false;
-  return (await env.R2_BUCKET.get(`dynamic-bundles/${encodeURIComponent(appId)}/hex-routing.json`)) !== null;
+  const bucket = env.R2_BUCKET;
+  if (!bucket) return false;
+  const key = `dynamic-bundles/${encodeURIComponent(appId)}/hex-routing.json`;
+  const marker = await retryDynamicR2Read(() => bucket.get(key), { operation: 'hex_routing_marker' });
+  return marker !== null;
 }
 
 export async function lookupImportedNameHex(

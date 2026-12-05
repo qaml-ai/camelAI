@@ -15,7 +15,6 @@ import {
   extractCodemodeLoaderBindingNames,
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
-import { quotaExceededMessage } from './quota-policy';
 
 function quotedModuleSpecifier(moduleName: string): string {
   return JSON.stringify(moduleName.startsWith('.') ? moduleName : `./${moduleName}`);
@@ -78,12 +77,29 @@ export function generateDynamicWorkerWrapperSource(
     )
     .join('\n\n');
 
+  // Keep the embedded quota message in sync with quota-policy.ts. Static source
+  // keeps dispatcher bundler helpers out of the separate tenant isolate while
+  // preserving the production wrapper bytes from before snapshot verification.
   return `
 import { DurableObject } from "cloudflare:workers";
 
 const USER_MAIN_MODULE = ${quotedModuleSpecifier(record.mainModule)};
 const CODEMODE_BINDING_NAMES = ${JSON.stringify(codemodeBindingNames)};
-const quotaExceededMessage = ${quotaExceededMessage.toString()};
+const quotaExceededMessage = function quotaExceededMessage(tier, reason = "") {
+  const prefix = \`This app reached its \${tier} plan's \`;
+  if (reason.includes("daily") || reason === "daily_alarms") {
+    const resource2 = reason === "daily_alarms" ? "daily scheduled-task limit" : "daily database limit";
+    return \`\${prefix}\${resource2}. It resets at midnight UTC; upgrade the plan for higher limits.\`;
+  }
+  if (reason === "db_size_bytes") {
+    return \`\${prefix}database storage limit. Free up database space or upgrade the plan for higher limits.\`;
+  }
+  if (reason === "alarm_interval") {
+    return \`\${prefix}scheduled-task frequency limit. Schedule tasks less often or upgrade the plan for higher limits.\`;
+  }
+  const resource = reason.includes("subrequest") ? "outbound request limit" : reason.includes("hop") ? "Durable Object call limit" : "database limit";
+  return \`\${prefix}\${resource} for one request. Reduce the work per request or upgrade the plan for higher limits.\`;
+};
 
 // Snapshot primordials before dynamic user module import so isolate global or
 // prototype tampering cannot bypass SQLite metering, dbSize enforcement, or flushing.

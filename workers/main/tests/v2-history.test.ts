@@ -3,8 +3,9 @@
  *
  * Run with: bun run test:workers
  */
-import { describe, expect, it } from "vitest";
-import { toV2ImportMessages, v2ThreadAgentKey } from "../src/agent-runtime/v2-history";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChatEnv } from "../src/chat-thread/types";
+import { pinnedV2AgentKey, toV2ImportMessages, v2ThreadAgentKey } from "../src/agent-runtime/v2-history";
 import { convertTranscript, withImportNote } from "../src/agent-runtime/thread-migration";
 
 describe("toV2ImportMessages", () => {
@@ -42,10 +43,49 @@ describe("toV2ImportMessages", () => {
 });
 
 describe("v2ThreadAgentKey", () => {
-  it("is the recorded key, else -v2 for a thread promoted from a v1 agent, else the thread's own", () => {
-    expect(v2ThreadAgentKey("t1", { configured: { agentKey: "custom-key" } })).toBe("custom-key");
-    expect(v2ThreadAgentKey("t1", { configured: { migratedFromV1AgentId: "client_1" } })).toBe("chiridion-thread-t1-v2");
-    expect(v2ThreadAgentKey("t1", { configured: null })).toBe("chiridion-thread-t1");
+  it("is the thread's own key, for a new or moved thread's agent", () => {
     expect(v2ThreadAgentKey("t1")).toBe("chiridion-thread-t1");
+  });
+});
+
+describe("pinnedV2AgentKey", () => {
+  const env = { AGENT_RUNTIME_V2_API_TOKEN: "test-key", WORKER_BASE_URL: "https://camelai.dev" } as ChatEnv;
+  afterEach(() => vi.restoreAllMocks());
+
+  function fakeAgent(response: Response) {
+    const paths: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      paths.push(`${init?.method ?? "GET"} ${url.origin}${url.pathname}`);
+      return response.clone();
+    });
+    return paths;
+  }
+
+  it("is the key the row records, with no runtime call", async () => {
+    const paths = fakeAgent(Response.json({}));
+    expect(await pinnedV2AgentKey(env, { agentId: "agt_1", configured: { agentKey: "custom-key", migratedFromV1AgentId: "client_1" } }))
+      .toEqual({ key: "custom-key", source: "recorded" });
+    expect(paths).toEqual([]);
+  });
+
+  it("asks camelRun for the pinned agent's own key when the row records none (a recovered thread's -v1rec key)", async () => {
+    const paths = fakeAgent(Response.json({ id: "agt_recovered", key: "chiridion-thread-t1-v1rec-1795292252046" }));
+    expect(await pinnedV2AgentKey(env, { agentId: "agt_recovered", configured: { migratedFromV1AgentId: "client_1" } }))
+      .toEqual({ key: "chiridion-thread-t1-v1rec-1795292252046", source: "runtime" });
+    expect(paths).toEqual(["GET https://run.camelai.com/v2/agents/agt_recovered"]);
+  });
+
+  it("fails as v2_agent_missing when camelRun no longer has the pinned agent, instead of letting a PUT make another", async () => {
+    fakeAgent(Response.json({ error: { code: "not_found", message: "Agent not found" } }, { status: 404 }));
+    await expect(pinnedV2AgentKey(env, { agentId: "agt_gone", configured: null })).rejects.toMatchObject({ status: 409, code: "v2_agent_missing" });
+  });
+
+  it("fails as v2_agent_key_unknown when camelRun reports another agent or no key", async () => {
+    fakeAgent(Response.json({ id: "agt_other", key: "chiridion-thread-t1" }));
+    await expect(pinnedV2AgentKey(env, { agentId: "agt_1", configured: null })).rejects.toMatchObject({ code: "v2_agent_key_unknown" });
+    vi.restoreAllMocks();
+    fakeAgent(Response.json({ id: "agt_1" }));
+    await expect(pinnedV2AgentKey(env, { agentId: "agt_1", configured: null })).rejects.toMatchObject({ code: "v2_agent_key_unknown" });
   });
 });

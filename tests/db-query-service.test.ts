@@ -1,5 +1,6 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
+  DB_QUERY_SOCKET_CONNECT_TIMEOUT_MS,
   DbQueryContainerUnavailableError,
   relayConfigFromEnv,
   runDbExport,
@@ -8,6 +9,12 @@ import {
   type DbQueryRequest,
   type DbRunnerOutput,
 } from '../workers/main/src/db-query-service.js';
+import {
+  SOCKET_CONNECT_TIMEOUT_MS,
+  queryTimeoutError,
+} from '../workers/main/db-query-sandbox-assets/runner/db-query-runner.mjs';
+
+afterEach(() => vi.useRealTimers());
 
 const RELAY = {
   hostname: 'db-relay.example.com',
@@ -63,6 +70,7 @@ function fakeContainer(options: FakeOptions) {
     prepareWarehouseExport: vi.fn(async () => {}),
     publishWarehouseExport: vi.fn(async () => {}),
     destroy: vi.fn(async () => ({ destroyed: true })),
+    recordRelayTransportFailure: vi.fn(async () => ({ destroyed: false, failures: 1 })),
   } satisfies DbQueryContainerStub;
   return { container, runnerEnvs, runnerTimeouts };
 }
@@ -135,8 +143,87 @@ describe('runDbQuery — ship + run', () => {
       DB_EGRESS_RELAY_SOCKS_USERNAME: RELAY.socksUsername,
       DB_EGRESS_RELAY_SOCKS_PASSWORD: RELAY.socksPassword,
     });
-    // The default 30s query budget plus the runner's startup overhead.
-    expect(fake.runnerTimeouts[0]).toBe(45_000);
+    // Initial socket connect is outside the 30s query timer; allow both plus startup.
+    expect(fake.runnerTimeouts[0]).toBe(65_000);
+  });
+
+  it('keeps the initial socket allowance in sync with the runner', () => {
+    expect(DB_QUERY_SOCKET_CONNECT_TIMEOUT_MS).toBe(SOCKET_CONNECT_TIMEOUT_MS);
+  });
+
+  it.each([1_000, 10_000, 30_000, 120_000])('includes the socket allowance without changing a %ims query timeout', async (timeoutMs) => {
+    const fake = fakeContainer({ ready: [true] });
+    await runDbQuery(deps(fake.container), { ...REQUEST, timeoutMs });
+    expect(fake.runnerTimeouts[0]).toBe(timeoutMs + Math.min(timeoutMs, SOCKET_CONNECT_TIMEOUT_MS) + 15_000);
+    expect(JSON.parse(fake.runnerEnvs[0]!.DB_QUERY_REQUEST).timeoutMs).toBe(timeoutMs);
+  });
+
+  it('lets 20 concurrent slow-connect runners complete beyond the old 45s process deadline', async () => {
+    vi.useFakeTimers();
+    const fake = fakeContainer({ ready: [true] });
+    const queryResults: boolean[] = [];
+    let active = 0;
+    let peakActive = 0;
+    fake.container.runRunner.mockImplementation(async (env, timeoutMs) => {
+      // Model 10s startup/import + 19s initial SOCKS connect + 20s query.
+      // With the old 45s bound, the process would be killed before returning.
+      expect(JSON.parse(env.DB_QUERY_REQUEST).timeoutMs).toBe(30_000);
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      return new Promise<DbRunnerOutput>((resolve) => {
+        const finishes = 49_000 < timeoutMs;
+        setTimeout(() => {
+          active -= 1;
+          resolve(finishes ? runnerOutput(QUERY_OK) : runnerOutput('', '', 124, true));
+        }, Math.min(49_000, timeoutMs));
+      });
+    });
+    const requests = Array.from({ length: 20 }, () => runDbQuery(deps(fake.container), { ...REQUEST, timeoutMs: 30_000 })
+      .then((result) => { queryResults.push(result.ok); return result; }));
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(peakActive).toBe(20);
+    expect(queryResults).toEqual([]);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect((await Promise.all(requests)).every((result) => result.ok)).toBe(true);
+    expect(fake.container.destroy).not.toHaveBeenCalled();
+  });
+
+  it('still surfaces the 30s operation timeout after a slow initial socket connect', async () => {
+    vi.useFakeTimers();
+    const fake = fakeContainer({ ready: [true] });
+    fake.container.runRunner.mockImplementation(async (env, timeoutMs) => {
+      const queryMs = JSON.parse(env.DB_QUERY_REQUEST).timeoutMs;
+      const resultAfterMs = 19_000 + queryMs;
+      return new Promise<DbRunnerOutput>((resolve) => setTimeout(() => {
+        const error = queryTimeoutError(queryMs, 7_035);
+        resolve(resultAfterMs < timeoutMs
+          ? runnerOutput(JSON.stringify({ ok: false, error: { message: error.message, code: error.code, status: error.status } }))
+          : runnerOutput('', '', 124, true));
+      }, Math.min(resultAfterMs, timeoutMs)));
+    });
+    const pending = runDbQuery(deps(fake.container), { ...REQUEST, timeoutMs: 30_000 });
+    await vi.advanceTimersByTimeAsync(49_000);
+    await expect(pending).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'ETIMEOUT', status: 504, message: expect.stringContaining('Query timed out after 30000ms') },
+    });
+  });
+
+  it('abandons a runner that never answers at the 65s process budget plus 15s transport grace', async () => {
+    vi.useFakeTimers();
+    const fake = fakeContainer({ ready: [true] });
+    fake.container.runRunner.mockImplementation(() => new Promise<DbRunnerOutput>(() => {}));
+    const onDeadlineExceeded = vi.fn();
+    let settled = false;
+    const pending = runDbQuery(deps(fake.container, { onDeadlineExceeded }), REQUEST)
+      .catch((error: unknown) => { settled = true; return error; });
+    await vi.advanceTimersByTimeAsync(79_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ name: 'SandboxDeadlineExceededError', budgetMs: 80_000 });
+    expect(onDeadlineExceeded).toHaveBeenCalledWith(expect.objectContaining({ operation: 'db_query', budgetMs: 80_000 }));
+    expect(fake.container.runRunner).toHaveBeenCalledTimes(1);
+    expect(fake.container.destroy).not.toHaveBeenCalled();
   });
 
   it('direct mode (relay null): dials without a forwarder or SOCKS env', async () => {
@@ -184,6 +271,49 @@ describe('runDbQuery — ship + run', () => {
     });
   });
 
+  it('reports relay transport failures to the container, and nothing else', async () => {
+    const proxy = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: 'Proxy connection timed out', status: 502 } }),
+    });
+    await expect(runDbQuery(deps(proxy.container), REQUEST)).resolves.toMatchObject({ ok: false });
+    expect(proxy.container.recordRelayTransportFailure).toHaveBeenCalledWith({
+      operation: 'db_query',
+      error: 'Proxy connection timed out',
+    });
+
+    const sqlError = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: "Table 'x' doesn't exist", status: 400 } }),
+    });
+    await runDbQuery(deps(sqlError.container), REQUEST);
+    expect(sqlError.container.recordRelayTransportFailure).not.toHaveBeenCalled();
+
+    const ok = fakeContainer({ ready: [true] });
+    await runDbQuery(deps(ok.container), REQUEST);
+    expect(ok.container.recordRelayTransportFailure).not.toHaveBeenCalled();
+
+    // Direct mode never went through the relay.
+    const direct = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: 'read ECONNRESET', status: 502 } }),
+    });
+    await runDbQuery(deps(direct.container, { relay: null }), REQUEST);
+    expect(direct.container.recordRelayTransportFailure).not.toHaveBeenCalled();
+  });
+
+  it('returns the query result even when the failure report itself fails', async () => {
+    const fake = fakeContainer({
+      ready: [true],
+      runnerStdout: JSON.stringify({ ok: false, error: { message: 'read ECONNRESET', status: 502 } }),
+    });
+    fake.container.recordRelayTransportFailure.mockRejectedValueOnce(new Error('DO unavailable'));
+    await expect(runDbQuery(deps(fake.container), REQUEST)).resolves.toMatchObject({
+      ok: false,
+      error: { message: 'read ECONNRESET' },
+    });
+  });
+
   it('handles empty runner output without throwing', async () => {
     const fake = fakeContainer({ ready: [true], runnerStdout: '', runnerStderr: 'node crashed', runnerExitCode: 1 });
     const result = await runDbQuery(deps(fake.container), REQUEST);
@@ -194,7 +324,7 @@ describe('runDbQuery — ship + run', () => {
   it('reports a runner the container timed out as a 504', async () => {
     const fake = fakeContainer({ ready: [true], runnerStdout: '', runnerExitCode: 124, runnerTimedOut: true });
     const result = await runDbQuery(deps(fake.container), REQUEST);
-    expect(result).toMatchObject({ ok: false, error: { status: 504, message: 'runner timed out after 45000ms' } });
+    expect(result).toMatchObject({ ok: false, error: { status: 504, message: 'runner timed out after 65000ms' } });
   });
 
   it('handles non-JSON runner output without throwing', async () => {

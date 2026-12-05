@@ -432,6 +432,7 @@ function dbContainer(overrides: Record<string, unknown> = {}) {
     prepareWarehouseExport: vi.fn(async () => {}),
     publishWarehouseExport: vi.fn(async () => {}),
     destroy: vi.fn(async () => ({ destroyed: true })),
+    recordRelayTransportFailure: vi.fn(async () => ({ destroyed: false, failures: 1 })),
     ...overrides,
   };
 }
@@ -477,14 +478,14 @@ describe('db-query under a client-side deadline', () => {
       timeoutMs: 30_000,
     } as unknown as DbQueryRequest);
     const assertion = expect(promise).rejects.toThrow(/db_query did not return within/);
-    // 30s query + 15s runner overhead + 15s marshalling grace.
-    await vi.advanceTimersByTimeAsync(60_001);
+    // 20s initial socket + 30s query + 15s runner overhead + 15s marshalling grace.
+    await vi.advanceTimersByTimeAsync(80_001);
     await assertion;
 
     expect(onDeadlineExceeded).toHaveBeenCalledTimes(1);
     expect(onDeadlineExceeded.mock.calls[0][0]).toMatchObject({
       operation: 'db_query',
-      budgetMs: 60_000,
+      budgetMs: 80_000,
     });
   });
 
@@ -588,7 +589,7 @@ describe('db-query wedged-container recovery', () => {
       timeoutMs: 30_000,
     } as DbQueryRequest);
     const queryAssertion = expect(queryPromise).rejects.toThrow(/db_query did not return within/);
-    await vi.advanceTimersByTimeAsync(60_001);
+    await vi.advanceTimersByTimeAsync(80_001);
     await queryAssertion;
     expect(slowQuery.container.destroy).not.toHaveBeenCalled();
 

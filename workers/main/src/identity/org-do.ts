@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { readOrgExportManifest, readOrgExportPage, readExportRecord, ORG_EXPORT_SETS, type OrgExportSet } from "../org-export.js";
-import { syncOrgKeyScope, syncV2OrgKeyScope, type KeyScopeEnv } from "../agent-runtime/key-scopes";
+import { syncOrgKeyScope, syncV2OrgKeyScopesOnProviderChange, type KeyScopeEnv } from "../agent-runtime/key-scopes";
 import { RuntimeApiError, runtimeApi } from "../agent-runtime/runtime-api";
 import { v2AgentPath, v2Fetch } from "../agent-runtime/runtime-v2";
 import type { ChatEnv } from "../chat-thread/types";
@@ -2658,6 +2658,9 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec("ALTER TABLE thread_runtime ADD COLUMN runtime_version TEXT NOT NULL DEFAULT 'v1'");
     }
 
+    // workspace_browser_sessions viewport/engine columns. Keyed on the columns.
+    this.ensureBrowserSessionsReconnectColumns();
+
     const CURRENT_SCHEMA_VERSION = 55;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
@@ -2743,6 +2746,30 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_workspace_browser_sessions_workspace ON workspace_browser_sessions(workspace_id)",
     );
+  }
+
+  /**
+   * What a browser-session reconnect must restore: the viewport the session
+   * was launched with (a reconnect otherwise resets it) and the engine it runs
+   * on. Keyed on the columns, not the schema version, because the table was
+   * created at V39 and every existing org is past that.
+   */
+  private ensureBrowserSessionsReconnectColumns(): void {
+    const columns = new Set(
+      this.sql.exec<{ name: string }>("PRAGMA table_info(workspace_browser_sessions)")
+        .toArray()
+        .map((row) => row.name),
+    );
+    if (columns.size === 0) return;
+    for (const [name, type] of [
+      ["viewport_width", "INTEGER"],
+      ["viewport_height", "INTEGER"],
+      ["engine", "TEXT"],
+    ] as const) {
+      if (!columns.has(name)) {
+        this.sql.exec(`ALTER TABLE workspace_browser_sessions ADD COLUMN ${name} ${type}`);
+      }
+    }
   }
 
   private ensureWorkspaceMembershipSchema(): void {
@@ -6604,22 +6631,42 @@ export class OrgDO extends DurableObject<DOEnv> {
   async recordBrowserSession(
     workspaceId: string,
     sessionId: string,
+    details: { viewportWidth?: number | null; viewportHeight?: number | null; engine?: string | null } = {},
   ): Promise<void> {
     if (!workspaceId || !sessionId) return;
+    const dimension = (value: number | null | undefined) =>
+      typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
     this.sql.exec(
-      "INSERT OR REPLACE INTO workspace_browser_sessions (session_id, workspace_id, created_at) VALUES (?, ?, ?)",
+      "INSERT OR REPLACE INTO workspace_browser_sessions (session_id, workspace_id, created_at, viewport_width, viewport_height, engine) VALUES (?, ?, ?, ?, ?, ?)",
       sessionId,
       workspaceId,
       Date.now(),
+      dimension(details.viewportWidth),
+      dimension(details.viewportHeight),
+      typeof details.engine === "string" && details.engine ? details.engine : null,
     );
   }
 
   hasBrowserSession(workspaceId: string, sessionId: string): boolean {
-    return this.sql.exec(
-      "SELECT 1 FROM workspace_browser_sessions WHERE session_id = ? AND workspace_id = ?",
+    return this.getBrowserSession(workspaceId, sessionId) !== null;
+  }
+
+  /** A recorded session of this workspace, with what a reconnect restores; null when it is not this workspace's. */
+  getBrowserSession(
+    workspaceId: string,
+    sessionId: string,
+  ): { viewportWidth: number | null; viewportHeight: number | null; engine: string | null } | null {
+    const row = this.sql.exec<{ viewport_width: number | null; viewport_height: number | null; engine: string | null }>(
+      "SELECT viewport_width, viewport_height, engine FROM workspace_browser_sessions WHERE session_id = ? AND workspace_id = ?",
       sessionId,
       workspaceId,
-    ).toArray().length > 0;
+    ).toArray()[0];
+    if (!row) return null;
+    return {
+      viewportWidth: row.viewport_width ?? null,
+      viewportHeight: row.viewport_height ?? null,
+      engine: row.engine ?? null,
+    };
   }
 
   /** Drop a browser session from the registry (best-effort, on session close). */
@@ -10257,7 +10304,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
     if (orgId && chatEnv.AGENT_RUNTIME_V2_API_TOKEN) {
       this.ctx.waitUntil(
-        syncV2OrgKeyScope(chatEnv, orgId, providerConfig).catch((error) => {
+        syncV2OrgKeyScopesOnProviderChange(chatEnv, orgId, providerConfig).catch((error) => {
           console.error("[OrgDO] agent runtime v2 key scope sync failed", {
             orgId,
             error: error instanceof Error ? error.message : String(error),

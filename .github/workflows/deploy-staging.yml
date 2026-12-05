@@ -22,7 +22,7 @@ jobs:
       worker_only: ${{ steps.check.outputs.worker_only }}
     steps:
       - if: github.event_name == 'push'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 

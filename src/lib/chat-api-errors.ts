@@ -2,6 +2,11 @@ import type { LlmModel, LlmProvider } from "@/types";
 import { isLlmModelCoveredByByokProvider } from "./llm-provider-config";
 import { isBillingPlan } from "./billing-plans";
 import {
+  isRuntimeFundingError,
+  RUNTIME_FUNDING_TITLE,
+  RUNTIME_FUNDING_USER_MESSAGE,
+} from "./runtime-funding-errors";
+import {
   camelCodeDailyLimitMessage,
   type CamelCodeAllowanceRecovery,
   type CamelCodeAllowanceSnapshot,
@@ -241,10 +246,16 @@ function isHostedCreditExhaustedMessage(lowerMessage: string): boolean {
   return lowerMessage.includes("credits are used up");
 }
 
-const RUNTIME_BALANCE_ERROR = "tenant credit balance is exhausted";
+/**
+ * camelRun refusing camelAI's own runtime tenant (its monthly cap or balance), or camelAI's message for it. It is
+ * never the user's billing: no top-up action, and never camelRun's own words ("Monthly spending cap of $5 reached.").
+ */
+function isRuntimeTenantFundingMessage(message: string): boolean {
+  return message.trim().toLowerCase() === RUNTIME_FUNDING_USER_MESSAGE.toLowerCase() || isRuntimeFundingError(null, message);
+}
 
 function isBillingOrCreditError(lowerMessage: string): boolean {
-  if (lowerMessage === RUNTIME_BALANCE_ERROR) return false;
+  if (isRuntimeTenantFundingMessage(lowerMessage)) return false;
   return (
     lowerMessage.includes("credit") ||
     lowerMessage.includes("billing") ||
@@ -358,11 +369,11 @@ export function getChatApiErrorPresentation(
     };
   }
 
-  if (lowerMessage === RUNTIME_BALANCE_ERROR) {
+  if (isRuntimeTenantFundingMessage(message)) {
     return {
       kind: "generic",
-      title: "Couldn’t complete your turn",
-      message: "The chat service is temporarily unavailable. Try sending your message again.",
+      title: RUNTIME_FUNDING_TITLE,
+      message: RUNTIME_FUNDING_USER_MESSAGE,
     };
   }
 

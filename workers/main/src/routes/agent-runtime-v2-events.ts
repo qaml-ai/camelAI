@@ -1,5 +1,6 @@
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
 import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
+import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import { v2AgentPath, v2Json, type V2Run } from "../agent-runtime/runtime-v2.js";
 import { runtimeThreadMetadata } from "../agent-runtime/thread-metadata.js";
 import { recordRuntimeUsage } from "../agent-runtime/usage.js";
@@ -50,7 +51,7 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
       input?: unknown;
       output?: unknown;
       text?: unknown;
-      error?: { message?: unknown };
+      error?: { message?: unknown; code?: unknown };
       cost?: { usd?: unknown; source?: unknown };
       context?: { org?: unknown; workspace?: unknown; thread?: unknown };
     };
@@ -99,7 +100,8 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
       if (unattendedInput) {
         await declineUnattendedInput(env, path, run, actor);
       } else if (run.idempotencyKey && env.WORKSPACE_CRON) {
-        const error = event.type === "run.failed" ? text(usage?.error?.message) || "The scheduled run failed"
+        const error = event.type === "run.failed"
+          ? userFacingRunError(env, usage?.error, "The scheduled run failed", { operation: "v2_scheduled_run_failed", orgId, workspaceId, threadId }, false)
           : event.type === "run.cancelled" ? "The scheduled run was cancelled" : null;
         const cron = env.WORKSPACE_CRON.get(env.WORKSPACE_CRON.idFromName(workspaceId));
         await cron.finishScheduledRun({ workspaceId, threadId, runId: run.idempotencyKey, error, completedAt: event.createdAt });
@@ -116,7 +118,7 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     } else if (event.type === "run.completed" || event.type === "run.failed") {
       if (event.type === "run.failed") {
         await org.recordThreadError(threadId, {
-          message: text(usage?.error?.message) || "The v2 run failed",
+          message: userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }),
           source: "agent_runtime", errorKind: "run_failed", createdAt: event.createdAt,
         });
       }

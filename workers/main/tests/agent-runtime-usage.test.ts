@@ -146,6 +146,11 @@ describe("usageRowFor", () => {
     expect(row({ kind: undefined })).toMatchObject({ usage_kind: "llm", usage_surface: "agent" });
     expect(row({ keyScope: "org_org1", provider: "amazon-bedrock", model: "us.anthropic.claude-sonnet-5" }))
       .toMatchObject({ provider: "bedrock", model: "us.anthropic.claude-sonnet-5", billing_source: "byok" });
+    // v2's Bedrock Claude on the org's second-generation scope: inference-profile ids, the org's own key.
+    for (const model of ["us.anthropic.claude-opus-5-5", "global.anthropic.claude-sonnet-5-5", "global.anthropic.claude-haiku-5-5", "us.anthropic.claude-fable-5-1"]) {
+      expect(row({ keyScope: "org_org1.g2", provider: "amazon-bedrock", model, cost: { usd: 0.01, source: "catalog" } }))
+        .toMatchObject({ provider: "bedrock", model, billing_source: "byok", credit_chargeable: false, estimated_cost_usd: 0.01 });
+    }
     // An org scope's model providers are the org's own: BYOK, never credit, priced as the in-DO loop estimates.
     expect(row({ keyScope: "org_org1", provider: "bedrock-openai-us-east-1", model: "openai.gpt-5.6-terra", cost: { usd: 0.02, source: "catalog" } }))
       .toMatchObject({ provider: "bedrock", model: "openai.gpt-5.6-terra", billing_source: "byok", credit_chargeable: false, estimated_cost_usd: 0.02 });

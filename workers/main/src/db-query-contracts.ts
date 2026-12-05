@@ -53,6 +53,35 @@ export interface DbQueryContainerStub {
   publishWarehouseExport(prefix: string, exportPath: string): Promise<void>;
   /** Stops the container so the next call starts a fresh one. */
   destroy(reason?: { operation: string; error?: string }): Promise<{ destroyed: boolean }>;
+  /**
+   * Counts one relay transport failure (the runner could not reach or lost the
+   * relay: SOCKS connect timeout, reset). Destroys the container once
+   * DB_QUERY_RELAY_FAILURE_THRESHOLD of them land within
+   * DB_QUERY_RELAY_FAILURE_WINDOW_MS, so the next call starts a fresh one.
+   */
+  recordRelayTransportFailure(reason: { operation: string; error: string }): Promise<{ destroyed: boolean; failures: number }>;
+}
+
+/**
+ * A container whose relay path breaks stays broken until it is replaced. On
+ * 2026-12-03 one workspace's container answered "Proxy connection timed out" /
+ * ECONNRESET and 24–40s queries for 13 minutes while the relay VM, the same
+ * org's other workspaces and the next fresh container were all fine; healthy
+ * containers logged zero proxy timeouts in the 48h before. Three in five
+ * minutes is far outside normal, and a fresh container costs seconds.
+ */
+export const DB_QUERY_RELAY_FAILURE_THRESHOLD = 3;
+export const DB_QUERY_RELAY_FAILURE_WINDOW_MS = 5 * 60_000;
+
+/**
+ * Runner errors that mean the container's path to the relay failed, not the
+ * database or the SQL. `socks` reports "Proxy connection timed out" / "Socket
+ * closed"; a dropped forwarder or tunnel surfaces as ECONNRESET/ECONNREFUSED.
+ */
+const RELAY_TRANSPORT_FAILURE = /Proxy connection timed out|Proxy connection failed|Socket closed|\bECONNRESET\b|\bECONNREFUSED\b/;
+
+export function isRelayTransportFailure(message: string | undefined): boolean {
+  return typeof message === "string" && RELAY_TRANSPORT_FAILURE.test(message);
 }
 
 /**

@@ -14,6 +14,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
+import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
 import {
   dynamicDoAliasKey,
   type AppQuotaTier,
@@ -56,9 +57,12 @@ import {
   type TierQuotaTripInput,
 } from './quota-policy';
 import type { AppQuotaDO } from './app-quota-do';
+import { dynamicWorkerCpuMs } from './cpu-policy';
 import { hasPersistedNameLookupMarker, lookupImportedNameHex, type PersistedNameLookupEnv } from './persisted-name-lookup';
 
 const META_IDENTITY_KEY = '__chiridion_meta:identity';
+const META_TENANT_SERVED_KEY = '__chiridion_meta:tenant_served';
+const META_TENANT_ACTIVITY_KEY = '__chiridion_meta:tenant_activity';
 // Completed imports may have placed their main facet at a different physical
 // address. These immutable records are data-format compatibility, not migration
 // control: no new aliases are discovered, claimed, or written here.
@@ -102,7 +106,7 @@ export interface SupervisorIdentity {
   envVersion?: number;
 }
 
-export interface SupervisorEnv extends AppTierQuotaEnv, PersistedNameLookupEnv {
+export interface SupervisorEnv extends AppTierQuotaEnv, PersistedNameLookupEnv, UserAppCostControlsEnv {
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_KV: KVNamespace;
   R2_BUCKET?: R2Bucket;
@@ -159,8 +163,13 @@ function suspendedByUsageGuardResponse(): Response {
 }
 
 export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
+  private static readonly ACTIVITY_PERSIST_INTERVAL_MS = 60_000;
   private identityCache: SupervisorIdentity | null = null;
   private quotaCache: PersistedShardQuotaState | null = null;
+  private lastTenantServedAt?: number;
+  private lastTenantWriteAt?: number;
+  private lastServedPersistedAt?: number;
+  private lastWritePersistedAt?: number;
   private lastQuotaPersistAt = 0;
   private unsavedQuotaRowsRead = 0;
   private unsavedQuotaRowsWritten = 0;
@@ -588,6 +597,28 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
   }
 
+  private recordTenantAdmission(): void {
+    if (this.ctx.storage.kv.get(META_TENANT_SERVED_KEY) !== true) {
+      this.ctx.storage.kv.put(META_TENANT_SERVED_KEY, true);
+    }
+    const now = Date.now();
+    this.lastTenantServedAt = now;
+    if (this.lastServedPersistedAt === undefined) {
+      const existing = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY);
+      if (typeof existing?.lastTenantServedAt === 'number') this.lastServedPersistedAt = existing.lastTenantServedAt;
+      if (typeof existing?.lastTenantWriteAt === 'number') this.lastWritePersistedAt = Math.max(this.lastWritePersistedAt ?? 0, existing.lastTenantWriteAt);
+    }
+    if (this.lastServedPersistedAt === undefined || now - this.lastServedPersistedAt >= TenantObjectSupervisorDO.ACTIVITY_PERSIST_INTERVAL_MS) {
+      const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
+      this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, {
+        ...activity,
+        lastTenantServedAt: now,
+        ...(this.lastTenantWriteAt ? { lastTenantWriteAt: Math.max(activity.lastTenantWriteAt ?? 0, this.lastTenantWriteAt) } : {}),
+      });
+      this.lastServedPersistedAt = now;
+    }
+  }
+
   private async withMainFacet<T>(
     identity: SupervisorIdentity,
     accessInfo: WorkerAccessInfo,
@@ -606,9 +637,11 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 
-    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${enableLogsTail ? '1' : '0'}`;
+    const cpuMs = dynamicWorkerCpuMs(this.env, identity.dispatchScriptName);
+    const cpuSuffix = cpuMs === undefined ? '' : `:cpu${cpuMs}`;
+    const nextFacetBundleKey = `${bundleMeta.bundleR2Key}:${bundleMeta.bundleSha}:${envHash}:${quotaPolicyKey(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug)}:${enableLogsTail ? '1' : '0'}${cpuSuffix}`;
     if (this.activeFacetConfig && this.activeFacetConfig.key !== nextFacetBundleKey) {
-      this.abortMainFacet('Bundle or env version updated');
+      this.abortMainFacet('Bundle, env or runtime policy updated');
     }
     const facetConfig = this.activeFacetConfig ??= { key: nextFacetBundleKey };
 
@@ -635,6 +668,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           managedOverlay: vars,
           envHash,
           quotaTier,
+          cpuMs,
           quotaLimits: quotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),
           observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),
           dailyQuotaDay: quotaState.dayBucket,
@@ -680,6 +714,24 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const state = await this.loadQuotaState();
       state.rowsRead += metrics.rowsRead;
       state.rowsWritten += metrics.rowsWritten;
+      if (metrics.rowsWritten > 0) {
+        const now = Date.now();
+        this.lastTenantWriteAt = now;
+        if (this.lastWritePersistedAt === undefined) {
+          const existing = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY);
+          if (typeof existing?.lastTenantWriteAt === 'number') this.lastWritePersistedAt = existing.lastTenantWriteAt;
+          if (typeof existing?.lastTenantServedAt === 'number') this.lastServedPersistedAt = Math.max(this.lastServedPersistedAt ?? 0, existing.lastTenantServedAt);
+        }
+        if (this.lastWritePersistedAt === undefined || now - this.lastWritePersistedAt >= TenantObjectSupervisorDO.ACTIVITY_PERSIST_INTERVAL_MS) {
+          const activity = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY) ?? {};
+          this.ctx.storage.kv.put(META_TENANT_ACTIVITY_KEY, {
+            ...activity,
+            lastTenantWriteAt: now,
+            ...(this.lastTenantServedAt ? { lastTenantServedAt: Math.max(activity.lastTenantServedAt ?? 0, this.lastTenantServedAt) } : {}),
+          });
+          this.lastWritePersistedAt = now;
+        }
+      }
       this.noteAppQuotaUsage(identity, orgId, quotaTier, metrics.rowsRead, metrics.rowsWritten);
       if (metrics.trips > 0) {
         state.trips += metrics.trips;
@@ -787,6 +839,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         forwardedInit.body = request.body;
       }
 
+      this.recordTenantAdmission();
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
           const response = await facet.fetch(new Request(request.url, forwardedInit));
@@ -851,6 +904,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     method: string,
     args: unknown[],
   ): Promise<unknown> {
+    if (typeof method !== 'string' || method.startsWith('__chiridion')) {
+      throw new Error('Disallowed Durable Object RPC method');
+    }
     const startedAt = Date.now();
     const identity = await this.ensureIdentity(identityInput);
     if (!identity) throw new Error('Missing Durable Object supervisor identity');
@@ -876,6 +932,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       const appTrip = await this.enforceAppLimit(identity, accessInfo.org_id, quotaTier);
       if (appTrip) throw new Error(quotaExceededMessage(quotaTier, appTrip.reason));
 
+      this.recordTenantAdmission();
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
           const result = await forwardRpcResult(this.ctx, facet.__chiridionCallMethod(method, args));
@@ -960,6 +1017,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       quotaState.alarmsFired += 1;
       await this.saveQuotaState(quotaState);
 
+      this.recordTenantAdmission();
       return this.withMainFacet(identity, accessInfo, bundleMeta, quotaTier, quotaState, async (facet) => {
         try {
           await facet.__chiridionRunAlarm();
@@ -1092,6 +1150,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     this.identityCache = null;
     this.quotaCache = null;
+    this.lastTenantServedAt = undefined;
+    this.lastTenantWriteAt = undefined;
+    this.lastServedPersistedAt = undefined;
+    this.lastWritePersistedAt = undefined;
+    this.lastQuotaPersistAt = 0;
+    this.unsavedQuotaRowsRead = 0;
+    this.unsavedQuotaRowsWritten = 0;
+    this.appQuotaLocal = undefined;
     this.activeBundleMeta = null;
     this.bundleReads = undefined;
     this.bundleLoads = undefined;

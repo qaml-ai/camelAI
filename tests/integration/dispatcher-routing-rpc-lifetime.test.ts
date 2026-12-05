@@ -198,7 +198,9 @@ describe('real Dynamic Worker RPC routing lifetime', () => {
         hasResource: false,
       });
     }
-    expect(f.runtimeOutput.join('')).not.toMatch(/code had hung/i);
+    const output = f.runtimeOutput.join('');
+    expect(output).not.toContain('tenant_router_diagnostic');
+    expect(output).not.toMatch(/code had hung/i);
   });
 
   it('keeps dynamic names working through router and direct supervisor RPC', async () => {

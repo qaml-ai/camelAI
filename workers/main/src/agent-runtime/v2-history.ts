@@ -11,6 +11,7 @@ import type { AgentMessage } from "../../../../src/lib/agent-messages.js";
 import type { ChatEnv } from "../chat-thread/types.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import { ARCHIVE_PATH } from "./thread-migration.js";
+import { RuntimeApiError } from "./runtime-api.js";
 import { v2AgentPath, v2Json } from "./runtime-v2.js";
 
 /** camelRun v2's stored message (v2/worker/src/types.ts StoredMessage), the import's input. */
@@ -143,16 +144,46 @@ export async function v2AgentMessageCount(env: ChatEnv, agentId: string): Promis
 }
 
 /**
- * The v2 key the thread's agent was made under (what PUT /v2/agents/:key
- * reconfigures). A new or moved thread's is `chiridion-thread-<id>`; one
- * promoted from a v1 agent took `-v2` so the two never shared a key. The row
- * records it (`configured.agentKey`); rows promoted before that record it
- * by their `migratedFromV1AgentId`.
+ * The v2 key a new or moved thread's agent is made under:
+ * `chiridion-thread-<id>`. A v1 thread promoted to v2 took `-v2`, and a
+ * recovered one `-v1rec[-<ms>]`; neither is derivable from the thread, so an
+ * existing agent is reconfigured under the key it records or camelRun
+ * reports (pinnedV2AgentKey), never under one guessed here.
  */
-export function v2ThreadAgentKey(threadId: string, row?: Pick<ThreadRuntimeRecord, "configured"> | null): string {
-  const recorded = row?.configured?.agentKey;
-  if (typeof recorded === "string" && recorded) return recorded;
-  return row?.configured?.migratedFromV1AgentId ? `chiridion-thread-${threadId}-v2` : `chiridion-thread-${threadId}`;
+export function v2ThreadAgentKey(threadId: string): string {
+  return `chiridion-thread-${threadId}`;
+}
+
+/**
+ * The key a thread's pinned v2 agent was made under (what PUT
+ * /v2/agents/:key reconfigures), from the row's `configured.agentKey`, else
+ * from camelRun: rows promoted or recovered before rows recorded the key
+ * cannot say it (a recovery's agent is under `-v1rec-<ms>`), and a PUT under
+ * a guessed key makes a second, empty agent there. A pinned agent camelRun
+ * no longer has (404), or one that reports another id or no key, fails with
+ * a specific error: nothing here makes or adopts another agent.
+ */
+export async function pinnedV2AgentKey(
+  env: ChatEnv,
+  row: Pick<ThreadRuntimeRecord, "agentId" | "configured">,
+): Promise<{ key: string; source: "recorded" | "runtime" }> {
+  const recorded = row.configured?.agentKey;
+  if (typeof recorded === "string" && recorded) return { key: recorded, source: "recorded" };
+  const agentId = row.agentId;
+  if (!agentId) throw new RuntimeApiError("The thread has no pinned v2 agent", 409, "v2_agent_missing");
+  let agent: { id?: unknown; key?: unknown };
+  try {
+    agent = await v2Json<{ id?: unknown; key?: unknown }>(env, v2AgentPath(agentId));
+  } catch (error) {
+    if (error instanceof RuntimeApiError && error.status === 404) {
+      throw new RuntimeApiError(`Chiridion's pinned v2 agent ${agentId} no longer exists on camelRun`, 409, "v2_agent_missing");
+    }
+    throw error;
+  }
+  if (agent.id !== agentId || typeof agent.key !== "string" || !agent.key) {
+    throw new RuntimeApiError(`camelRun v2 did not report the key of pinned agent ${agentId}`, 502, "v2_agent_key_unknown");
+  }
+  return { key: agent.key, source: "runtime" };
 }
 
 /** What a v2 agent's history was seeded with, recorded on the thread's row (`configured.historySeed`). */

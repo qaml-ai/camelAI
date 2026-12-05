@@ -16,7 +16,7 @@ function identity(objectId: string): SupervisorIdentity {
 
 function cluster(
   records: Record<string, Record<string, unknown>>,
-  options: { marker?: boolean; sourceFetch?: (request: Request) => Promise<Response> } = {},
+  options: { marker?: boolean; rowsWritten?: number; sourceFetch?: (request: Request) => Promise<Response> } = {},
 ) {
   const nodes = new Map<string, TenantObjectSupervisorDO>();
   const stores = new Map<string, Map<string, unknown>>();
@@ -26,6 +26,8 @@ function cluster(
   const setAlarm = vi.fn();
   const deleteAlarm = vi.fn();
   const sourceFetch = vi.fn(options.sourceFetch ?? (async () => Response.json({ ok: true, hexId })));
+  const markerRead = vi.fn(async (_key: string) => options.marker ? {} : null);
+  const kvPut = vi.fn((id: string, key: string, value: unknown) => stores.get(id)!.set(key, value));
   const namespace: { idFromName(key: string): string; get(key: string): TenantObjectSupervisorDO } = {
     idFromName: (key: string) => key,
     get: (key: string) => {
@@ -38,7 +40,10 @@ function cluster(
         const ctx = {
           waitUntil: () => {},
           storage: {
-            kv: { get: (key: string) => store.get(key) },
+            kv: {
+              get: (key: string) => store.get(key),
+              put: (key: string, value: unknown) => { kvPut(objectId, key, value); },
+            },
             get: async (key: string) => store.get(key),
             put: async (key: string, value: unknown) => { store.set(key, value); },
             setAlarm,
@@ -50,7 +55,7 @@ function cluster(
           env: { value: {
             TENANT_DO_SUPERVISOR: namespace,
             APP_KV: { get: async () => null },
-            R2_BUCKET: { get: async () => options.marker ? {} : null },
+            R2_BUCKET: { get: markerRead },
             DISPATCHER: { get: () => ({ fetch: sourceFetch }) },
             MIGRATION_HMAC_SECRET: 'read-only-lookup-secret',
           } },
@@ -64,7 +69,7 @@ function cluster(
             fetch: async () => { fetched.push(objectId); return Response.json({ objectId }); },
             __chiridionCallMethod: async () => { called.push(objectId); return { objectId }; },
             __chiridionRunAlarm: async () => { alarmed.push(objectId); },
-            __chiridionFlushMetrics: async () => ({ rowsRead: 0, rowsWritten: 0, dbSizeBytes: 0, trips: 0 }),
+            __chiridionFlushMetrics: async () => ({ rowsRead: 0, rowsWritten: options.rowsWritten ?? 0, dbSizeBytes: 0, trips: 0 }),
           }) },
         }) as TenantObjectSupervisorDO;
         nodes.set(objectId, node);
@@ -72,7 +77,10 @@ function cluster(
       return node;
     },
   };
-  return { node: (id: string) => namespace.get(identity(id).supervisorKey), fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch, namespace };
+  return {
+    node: (id: string) => namespace.get(identity(id).supervisorKey),
+    fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch, markerRead, kvPut, namespace,
+  };
 }
 
 function request(objectId: string): Request {
@@ -146,6 +154,45 @@ describe('persisted Dynamic Worker facet addresses', () => {
     expect(await crypto.subtle.verify('HMAC', key, bytes, new TextEncoder().encode(`${timestamp}:/__migrate/resolve-id`))).toBe(true);
     expect(c.stores.get(namedId)?.has(routeKey)).toBe(false);
     expect(c.stores.get(namedId)?.has('__chiridion_meta:migration')).toBe(false);
+  });
+
+  it('retries a transient marker read failure before serving the completed facet', async () => {
+    const c = cluster({ [hexId]: { '__chiridion_meta:migration': { status: 'migrated' } } }, { marker: true });
+    c.markerRead.mockRejectedValueOnce(new Error('get: We encountered an internal error. Please try again. (10001)'));
+
+    await expect(c.node(namedId).rpcCall(identity(namedId), 'read', [])).resolves.toEqual({ objectId: hexId });
+    const markerKey = `dynamic-bundles/${appId}/hex-routing.json`;
+    expect(c.markerRead.mock.calls).toEqual([[markerKey], [markerKey]]);
+    expect(c.sourceFetch).toHaveBeenCalledOnce();
+    expect(c.called).toEqual([hexId]);
+  });
+
+  it('writes the served flag once and throttles activity writes on the serving facet', async () => {
+    const c = cluster({ [namedId]: { [routeKey]: { objectId: hexId } } }, { rowsWritten: 1 });
+    const servedKey = '__chiridion_meta:tenant_served';
+    const activityKey = '__chiridion_meta:tenant_activity';
+    const first = Date.UTC(2026, 11, 5, 12);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(first);
+    try {
+      expect((await c.node(namedId).fetch(request(namedId))).status).toBe(200);
+      expect(c.stores.get(hexId)?.get(activityKey)).toEqual({ lastTenantServedAt: first, lastTenantWriteAt: first });
+      const firstWrites = c.kvPut.mock.calls.length;
+
+      clock.mockReturnValue(first + 59_999);
+      await expect(c.node(namedId).rpcCall(identity(namedId), 'read', [])).resolves.toEqual({ objectId: hexId });
+      expect(c.kvPut).toHaveBeenCalledTimes(firstWrites);
+
+      clock.mockReturnValue(first + 60_000);
+      await c.node(hexId).alarm();
+      expect(c.alarmed).toEqual([hexId]);
+      expect(c.stores.get(hexId)?.get(activityKey)).toEqual({
+        lastTenantServedAt: first + 60_000, lastTenantWriteAt: first + 60_000,
+      });
+      expect(c.kvPut.mock.calls.filter(([, key]) => key === servedKey)).toEqual([[hexId, servedKey, true]]);
+      expect(c.stores.get(namedId)?.has(activityKey)).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it.each(['unavailable', 'malformed', 'incomplete'])('refuses %s name lookup without booting an empty facet', async (failure) => {

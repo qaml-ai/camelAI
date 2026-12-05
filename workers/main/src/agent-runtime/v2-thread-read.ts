@@ -1,6 +1,7 @@
 import type { AgentInput, Message } from "@camelai/run";
 import type { ChatEnv } from "../chat-thread/types";
 import { v2AgentPath, v2Fetch, v2Json, type V2Agent, type V2Input, type V2Run } from "./runtime-v2";
+import { userFacingRunError } from "./runtime-funding";
 
 interface V2Message {
   seq: number;
@@ -158,7 +159,7 @@ function translateEvents(env: ChatEnv, agentId: string, viewer: string, signal: 
       ];
     }
     return [snapshot, { type: "response", id, outcome: {
-      ...(type === "run_failed" ? { error: run.error?.message } : {}),
+      ...(type === "run_failed" ? { error: run.error ? userFacingRunError(env, run.error, run.error.message, { operation: "v2_thread_read" }, false) : undefined } : {}),
       ...(type === "run_cancelled" ? { stopped: "aborted" } : {}),
     } }];
   };

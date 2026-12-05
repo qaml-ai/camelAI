@@ -116,6 +116,20 @@ describe("calculateUsageCostUsd", () => {
     }
   });
 
+  it("prices v2's Bedrock inference-profile ids as their bare Bedrock ids", () => {
+    for (const [profile, bare] of [
+      ["us.anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5"],
+      ["eu.anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5"],
+      ["global.anthropic.claude-sonnet-5-5", "anthropic.claude-sonnet-5-5"],
+      ["global.anthropic.claude-haiku-5-5", "anthropic.claude-haiku-5-5"],
+      ["us.anthropic.claude-fable-5-1", "anthropic.claude-fable-5-1"],
+      ["global.anthropic.claude-fable-5-1", "anthropic.claude-fable-5-1"],
+    ]) {
+      expect(lookupPricingOrNull(profile)).not.toBeNull();
+      expect(lookupPricingOrNull(profile)).toEqual(lookupPricingOrNull(bare));
+    }
+  });
+
   it("prices GLM 5.3 aliases while retaining historical GLM 5.2 pricing", () => {
     const usage = {
       inputTokens: 1_000_000,

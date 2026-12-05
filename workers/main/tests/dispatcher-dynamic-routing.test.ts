@@ -125,6 +125,18 @@ describe('dispatcher Dynamic Worker routing', () => {
     expect(app.dynamicFetch).not.toHaveBeenCalled();
   });
 
+  it('routes to the Dynamic Worker after a transient bundle read error', async () => {
+    const app = setup();
+    app.getR2.mockRejectedValueOnce(new Error('get: We encountered an internal error. Please try again. (10001)'));
+
+    const response = await app.dispatcher.fetchWorkspaceApp(new Request(appUrl));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('dynamic');
+    expect(app.getR2.mock.calls).toEqual([[bundleKey], [bundleKey]]);
+    expect(app.dynamicFetch).toHaveBeenCalledOnce();
+    expect(app.getLegacyWorker).not.toHaveBeenCalled();
+  });
+
   it('does not fall back to WfP when the bundle is absent', async () => {
     const app = setup();
     app.getR2.mockResolvedValue(null);

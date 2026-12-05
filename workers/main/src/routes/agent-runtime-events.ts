@@ -25,6 +25,7 @@
  * started it (runtimeMessageMetadata), else from the agent's remembered thread.
  */
 import { runtimeSpendLimitError } from "../../../../src/lib/agent-runtime-shared";
+import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import type { Env, RouteContext } from "../types.js";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
@@ -182,7 +183,8 @@ export async function handleRuntimeEvent(
   // queued behind it "cancelled".
   const code = event.type === "run.failed" ? text(data.code) : "";
   const stopped = code === "aborted" || code === "cancelled";
-  const runError = event.type === "run.failed" ? text(data.error) || "The agent run failed"
+  const runError = event.type === "run.failed"
+    ? userFacingRunError(env, { code, message: text(data.error) }, "The agent run failed", { operation: "v1_run_failed", workspaceId: ref.workspace, threadId: ref.thread })
     : runtimeSpendLimitError(text(data.stopped) || text(data.stoppedReason));
   if (runError && !stopped) {
     await org.recordThreadError(ref.thread, {

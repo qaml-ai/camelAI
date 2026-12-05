@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
+import { parseUserAppCpuMsOverrides } from '../workers/main/src/user-app-cost-controls-policy';
 
 const DISPATCHER_CONFIGS = [
   'wrangler.jsonc',
@@ -13,6 +14,22 @@ const DISPATCHER_CONFIGS = [
 ];
 
 describe('dispatcher build configuration', () => {
+  it('keeps production Dynamic Worker CPU overrides aligned with WfP uploads', () => {
+    const readOverrides = (configPath: string) => {
+      const source = readFileSync(path.resolve(configPath), 'utf8');
+      const value = source.match(/"USER_APP_CPU_MS_OVERRIDES"\s*:\s*("(?:\\.|[^"\\])*")/);
+      expect(value, `${configPath} must configure the per-app CPU overrides`).not.toBeNull();
+      return parseUserAppCpuMsOverrides(JSON.parse(value![1]!) as string);
+    };
+    const uploadPolicy = readOverrides('wrangler.prod.jsonc');
+    const dynamicPolicy = readOverrides('workers/dispatcher/wrangler.prod.jsonc');
+
+    expect(dynamicPolicy).toEqual(uploadPolicy);
+    for (const script of ['freight-analyzer--gmie6a', 'freight-terms-analyzer--gmie6a', 'freight-cost-drivers--gmie6a']) {
+      expect(dynamicPolicy.get(script)).toBe(0);
+    }
+  });
+
   for (const configName of DISPATCHER_CONFIGS) {
     it(`${configName} loads the database runner as text`, () => {
       const config = readFileSync(

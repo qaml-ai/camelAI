@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
-import { LLM_MODEL_OPTIONS } from "../../../src/lib/llm-provider-config";
+import { LLM_MODEL_OPTIONS, isAnthropicLlmModel } from "../../../src/lib/llm-provider-config";
+import { BEDROCK_CLAUDE_MODEL_IDS } from "../src/bedrock-inference-profiles";
 import { PiModelMapping } from "../src/pi-model-resolution";
 import { runtimeModelRoute } from "../src/agent-runtime/model-routes";
 import type { PiResolvedModelConfig } from "../src/chat-thread/pi-model-config";
-import { customEndpointRunsOnRuntime, hostedModelHeaders, hostedScopeProviders, orgScopeProviders, selfhostOperatorEndpointOrigin, syncKeyScope, syncOrgKeyScope, syncV2OrgKeyScope, type KeyScopeEnv } from "../src/agent-runtime/key-scopes";
+import { customEndpointRunsOnRuntime, hostedModelHeaders, hostedScopeProviders, orgScopeProviders, selfhostOperatorEndpointOrigin, syncKeyScope, syncOrgKeyScope, syncV2OrgKeyScope, syncV2OrgKeyScopesOnProviderChange, type KeyScopeEnv } from "../src/agent-runtime/key-scopes";
 
 const SECRET = "test-integration-secret-key-for-key-scope-tests";
 
@@ -356,50 +357,94 @@ describe("self-host key scopes", () => {
   });
 });
 
-describe("syncV2OrgKeyScope", () => {
-  it("syncs Bedrock Mantle, custom bearer Anthropic, and Codex credentials to v2 key scopes", async () => {
-    const { kv } = memoryKv();
-    const calls: Array<{ method: string; path: string; body?: unknown; auth: string | null }> = [];
-    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = new URL(String(input));
-      calls.push({
-        method: init?.method ?? "GET",
-        path: url.pathname,
-        body: init?.body ? JSON.parse(String(init.body)) : undefined,
-        auth: new Headers(init?.headers).get("authorization"),
-      });
-      return Response.json({ ok: true });
-    });
-    try {
-      const v2Env = {
-        ...env(kv),
-        AGENT_RUNTIME_V2_URL: "https://v2.runtime.test",
-        AGENT_RUNTIME_V2_API_TOKEN: "v2-token",
-      } as never;
+/** camelRun v2's key scopes as the sync leaves them: scope -> provider -> record. */
+function fakeV2Runtime() {
+  const scopes = new Map<string, Map<string, Record<string, unknown>>>();
+  const calls: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method, path, ...(body ? { body } : {}) });
+    const [, , , scope, , provider] = path.split("/").map(decodeURIComponent);
+    if (method === "PUT" && provider) {
+      if (!scopes.has(scope)) scopes.set(scope, new Map());
+      scopes.get(scope)!.set(provider, body);
+    } else if (method === "DELETE" && provider) {
+      scopes.get(scope)?.delete(provider);
+    } else if (method === "DELETE") {
+      scopes.delete(scope);
+    }
+    return Response.json({ ok: true });
+  });
+  const providers = (scope: string) => [...(scopes.get(scope)?.keys() ?? [])].sort();
+  return { scopes, calls, providers, restore: () => spy.mockRestore() };
+}
 
-      await syncV2OrgKeyScope(v2Env, "v2org_bedrock", await record("bedrock", { bearer_token: "bedrock-key" }, { aws_region: "eu-west-1" }));
-      expect(calls).toEqual([
+const v2EnvOf = (kv: KVNamespace) => ({
+  ...env(kv),
+  AGENT_RUNTIME_V2_URL: "https://v2.runtime.test",
+  AGENT_RUNTIME_V2_API_TOKEN: "v2-token",
+}) as never;
+
+/** What v2 is told about Bedrock's GPT: its catalog has no `bedrock-openai-<region>/…` id. */
+const GPT_TERRA_V2 = { "openai.gpt-5.6-terra": { contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"], reasoning: true } };
+const CLAUDE_1M = { contextWindow: 1_000_000, maxTokens: 128_000, input: ["text", "image"], reasoning: true };
+const HAIKU_4_5 = { contextWindow: 200_000, maxTokens: 64_000, input: ["text", "image"], reasoning: true };
+/** Bedrock Claude's declarations on `org_<id>.g2`, by the inference-profile ids of a region. */
+const bedrockClaudeV2 = (geo: (id: string) => string) => ({
+  [geo("anthropic.claude-opus-5-5")]: CLAUDE_1M,
+  [geo("anthropic.claude-sonnet-5-5")]: CLAUDE_1M,
+  [geo("anthropic.claude-haiku-5-5")]: CLAUDE_1M,
+  [geo("anthropic.claude-haiku-4-5-20251001-v1:0")]: HAIKU_4_5,
+  [geo("anthropic.claude-fable-5-1")]: CLAUDE_1M,
+});
+const EU_WEST_1_CLAUDE = bedrockClaudeV2((id) => (/opus|haiku-4-5/.test(id) ? `eu.${id}` : `global.${id}`));
+
+describe("syncV2OrgKeyScope", () => {
+  it("syncs an org's v2 scope exactly as before, and Bedrock Claude's own scope with bedrock-runtime's record", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    try {
+      const v2Env = v2EnvOf(kv);
+      const bedrock = await record("bedrock", { bearer_token: "bedrock-key" }, { aws_region: "eu-west-1" });
+      // `org_<id>`: the records earlier releases wrote, bedrock-mantle's included.
+      await syncV2OrgKeyScope(v2Env, "v2org_bedrock", bedrock);
+      expect(runtime.calls).toEqual([
         {
           method: "PUT",
           path: "/v2/key-scopes/org_v2org_bedrock/providers/amazon-bedrock",
           body: { apiKey: "bedrock-key", baseUrl: "https://bedrock-mantle.eu-west-1.api.aws/anthropic", apiStyle: "anthropic" },
-          auth: "Bearer v2-token",
         },
         {
           method: "PUT",
           path: "/v2/key-scopes/org_v2org_bedrock/providers/bedrock-openai-us-east-1",
-          body: { apiKey: "bedrock-key", baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1", apiStyle: "openai-responses" },
-          auth: "Bearer v2-token",
+          body: { apiKey: "bedrock-key", baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1", apiStyle: "openai-responses", models: GPT_TERRA_V2 },
         },
       ]);
 
-      calls.length = 0;
+      runtime.calls.length = 0;
+      await syncV2OrgKeyScope(v2Env, "v2org_bedrock", bedrock, undefined, { keyScope: "org_v2org_bedrock.g2" });
+      expect(runtime.calls).toEqual([
+        {
+          method: "PUT",
+          path: "/v2/key-scopes/org_v2org_bedrock.g2/providers/amazon-bedrock",
+          body: { apiKey: "bedrock-key", baseUrl: "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic", apiStyle: "anthropic", models: EU_WEST_1_CLAUDE },
+        },
+        {
+          method: "PUT",
+          path: "/v2/key-scopes/org_v2org_bedrock.g2/providers/bedrock-openai-us-east-1",
+          body: { apiKey: "bedrock-key", baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1", apiStyle: "openai-responses", models: GPT_TERRA_V2 },
+        },
+      ]);
+
+      runtime.calls.length = 0;
       await syncV2OrgKeyScope(v2Env, "v2org_custom", await record("custom", { api_key: "sk-custom" }, {
         custom_api: "anthropic-messages",
         custom_base_url: "https://llm.acme.example",
         custom_auth_type: "bearer",
       }));
-      expect(calls).toEqual([{
+      expect(runtime.calls).toEqual([{
         method: "PUT",
         path: "/v2/key-scopes/org_v2org_custom/providers/custom",
         body: {
@@ -407,18 +452,19 @@ describe("syncV2OrgKeyScope", () => {
           baseUrl: "https://llm.acme.example",
           apiStyle: "anthropic",
           headers: { Authorization: "Bearer sk-custom" },
+          // Every Claude a thread of the org can run on its endpoint, by the id the endpoint is sent.
+          models: expect.objectContaining({ "claude-opus-5-5": CLAUDE_1M, "claude-sonnet-5-5": CLAUDE_1M }),
         },
-        auth: "Bearer v2-token",
       }]);
 
-      calls.length = 0;
+      runtime.calls.length = 0;
       await syncV2OrgKeyScope(v2Env, "v2org_codex", null, {
         credential: "eyJ.codex.jwt",
         accountId: "acct_123",
         upstreamBase: "https://chatgpt.com/backend-api/codex",
         headers: { "x-extra": "1" },
       });
-      expect(calls).toEqual([{
+      expect(runtime.calls).toEqual([{
         method: "PUT",
         path: "/v2/key-scopes/org_v2org_codex/providers/openai-codex",
         body: {
@@ -427,10 +473,151 @@ describe("syncV2OrgKeyScope", () => {
           apiStyle: "openai-codex",
           headers: { "x-extra": "1", "chatgpt-account-id": "acct_123" },
         },
-        auth: "Bearer v2-token",
       }]);
     } finally {
-      spy.mockRestore();
+      runtime.restore();
+    }
+  });
+
+  it("runs a Bedrock org that never set a region in us-east-1, and refuses a malformed region by name", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    try {
+      const v2Env = v2EnvOf(kv);
+      for (const config of [{}, { aws_region: "" }, { aws_region: "  " }]) {
+        expect(await orgScopeProviders(env(kv), await record("bedrock", { bearer_token: "k" }, config)))
+          .toMatchObject({ providers: { "amazon-bedrock": { apiKey: "k", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com" } } });
+      }
+      await syncV2OrgKeyScope(v2Env, "noregion", await record("bedrock", { bearer_token: "k" }), undefined, { keyScope: "org_noregion.g2" });
+      expect(runtime.scopes.get("org_noregion.g2")?.get("amazon-bedrock"))
+        .toMatchObject({ apiKey: "k", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic", apiStyle: "anthropic" });
+      await expect(syncV2OrgKeyScope(v2Env, "badregion", await record("bedrock", { bearer_token: "k" }, { aws_region: "us-east-1/../x" }), undefined, { keyScope: "org_badregion.g2" }))
+        .rejects.toThrow(/region "us-east-1\/\.\.\/x" is not a valid AWS region/);
+      expect(runtime.scopes.has("org_badregion.g2")).toBe(false);
+      await expect(syncV2OrgKeyScope(v2Env, "o1", null, undefined, { keyScope: "org_other.g2" })).rejects.toThrow(/not one of the org's v2 key scopes/);
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it.each([
+    ["anthropic", { api_key: "sk-ant" }],
+    ["openai", { api_key: "sk-oa" }],
+    ["openrouter", { api_key: "sk-or" }],
+  ])("leaves a %s org's v2 scope as earlier releases synced it: no new PUT, no other scope", async (provider, creds) => {
+    const { kv, data } = memoryKv();
+    const runtime = fakeV2Runtime();
+    try {
+      const v2Env = v2EnvOf(kv);
+      const org = `nb_${provider}`;
+      const rec = await record(provider, creds);
+      await syncV2OrgKeyScope(v2Env, org, rec);
+      expect(runtime.providers(`org_${org}`)).toEqual([provider]);
+      // What an earlier release left in KV is this release's fingerprint: a later sync, in another isolate, sends nothing.
+      runtime.calls.length = 0;
+      const synced = data.get(`agent_runtime_v2_key_scope:org_${org}`)!;
+      const { kv: otherKv, data: otherData } = memoryKv();
+      otherData.set(`agent_runtime_v2_key_scope:org_${org}`, synced);
+      await syncV2OrgKeyScope(v2EnvOf(otherKv), org, rec);
+      await syncV2OrgKeyScopesOnProviderChange(v2EnvOf(otherKv), org, rec);
+      expect(runtime.calls).toEqual([]);
+      expect([...runtime.scopes.keys()]).toEqual([`org_${org}`]);
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("keeps every provider of a Bedrock org on both scopes through the move, never deleting one from `org_<id>`", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    const codex = { credential: "eyJ.codex.jwt", accountId: "acct_1", upstreamBase: "https://chatgpt.com/backend-api/codex", headers: {} };
+    try {
+      const v2Env = v2EnvOf(kv);
+      const bedrock = await record("bedrock", { bearer_token: "bedrock-key" }, { aws_region: "us-east-1" });
+      // An earlier release synced `org_<id>` for a ChatGPT-subscription thread (and Bedrock's GPT).
+      await syncV2OrgKeyScope(v2Env, "mv", bedrock, codex);
+      const before = runtime.providers("org_mv");
+      expect(before).toEqual(["amazon-bedrock", "bedrock-openai-us-east-1", "openai-codex"]);
+      const firstGeneration = structuredClone(Object.fromEntries(runtime.scopes.get("org_mv")!));
+      runtime.calls.length = 0;
+      // This release: the Bedrock Claude thread syncs its own scope; codex and GPT threads sync `org_<id>` as before.
+      await syncV2OrgKeyScope(v2Env, "mv", bedrock, undefined, { keyScope: "org_mv.g2" });
+      expect(runtime.providers("org_mv")).toEqual(before);
+      await syncV2OrgKeyScope(v2Env, "mv", bedrock, codex);
+      expect(Object.fromEntries(runtime.scopes.get("org_mv")!)).toEqual(firstGeneration);
+      expect(runtime.calls.every((call) => call.method === "PUT" && call.path.startsWith("/v2/key-scopes/org_mv.g2/"))).toBe(true);
+      expect(runtime.providers("org_mv.g2")).toEqual(["amazon-bedrock", "bedrock-openai-us-east-1"]);
+      expect(runtime.scopes.get("org_mv.g2")!.get("amazon-bedrock")!.baseUrl).toBe("https://bedrock-runtime.us-east-1.amazonaws.com/anthropic");
+      expect(runtime.scopes.get("org_mv")!.get("amazon-bedrock")!.baseUrl).toBe("https://bedrock-mantle.us-east-1.api.aws/anthropic");
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("updates both scopes when a Bedrock org changes its key, and drops Bedrock Claude's when it leaves Bedrock", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    try {
+      const v2Env = v2EnvOf(kv);
+      await syncV2OrgKeyScopesOnProviderChange(v2Env, "chg", await record("bedrock", { bearer_token: "k1" }, { aws_region: "us-west-2" }));
+      await syncV2OrgKeyScopesOnProviderChange(v2Env, "chg", await record("bedrock", { bearer_token: "k2" }, { aws_region: "us-west-2" }));
+      expect(runtime.scopes.get("org_chg")!.get("amazon-bedrock")!.apiKey).toBe("k2");
+      expect(runtime.scopes.get("org_chg.g2")!.get("amazon-bedrock")).toMatchObject({ apiKey: "k2", baseUrl: "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic", apiStyle: "anthropic" });
+      await syncV2OrgKeyScopesOnProviderChange(v2Env, "chg", await record("anthropic", { api_key: "sk-ant" }));
+      expect(runtime.providers("org_chg")).toEqual(["anthropic"]);
+      expect(runtime.scopes.has("org_chg.g2")).toBe(false);
+      expect(runtime.calls.at(-1)).toEqual({ method: "DELETE", path: "/v2/key-scopes/org_chg.g2" });
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("declares a custom endpoint's models to v2, which knows no `custom/<id>`", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    try {
+      await syncV2OrgKeyScope(v2EnvOf(kv), "v2decl", await record("custom", { api_key: "sk-acme" }, {
+        custom_api: "openai-responses",
+        custom_base_url: "https://llm.acme.example/v1",
+        custom_model_id: "acme-70b",
+      }));
+      const body = runtime.scopes.get("org_v2decl")!.get("custom")!;
+      const models = body.models as Record<string, { contextWindow: number; maxTokens: number }>;
+      expect(Object.keys(models)).toContain("acme-70b");
+      // As camelRun v2 validates them: positive integers, the output limit within the window.
+      for (const [id, model] of Object.entries(models)) {
+        expect(id).toMatch(/^\S{1,200}$/);
+        expect(Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0).toBe(true);
+        expect(Number.isSafeInteger(model.maxTokens) && model.maxTokens > 0 && model.maxTokens <= model.contextWindow).toBe(true);
+      }
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("declares a GovCloud org's Bedrock Claude by its `us-gov.` ids, which no catalog lists", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    try {
+      const gov = await record("bedrock", { bearer_token: "gov-key" }, { aws_region: "us-gov-west-1" });
+      await syncV2OrgKeyScope(v2EnvOf(kv), "gov", gov, undefined, { keyScope: "org_gov.g2" });
+      expect(runtime.scopes.get("org_gov.g2")!.get("amazon-bedrock")).toEqual({
+        apiKey: "gov-key",
+        baseUrl: "https://bedrock-runtime.us-gov-west-1.amazonaws.com/anthropic",
+        apiStyle: "anthropic",
+        models: bedrockClaudeV2((id) => `us-gov.${id}`),
+      });
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("declares every Claude a Bedrock org's thread can pick", () => {
+    const mapping = new PiModelMapping();
+    const picked = LLM_MODEL_OPTIONS.filter(({ value }) => isAnthropicLlmModel(value));
+    expect(picked.length).toBeGreaterThan(0);
+    for (const { value } of picked) {
+      expect(BEDROCK_CLAUDE_MODEL_IDS).toContain(mapping.bedrockClaudeModel(mapping.resolvePiModelReference(value).modelId));
     }
   });
 });

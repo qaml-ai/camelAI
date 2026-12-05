@@ -5,6 +5,7 @@ import {
   isChatBillingOrCreditError,
   parseChatApiError,
 } from '@/lib/chat-api-errors';
+import { isRuntimeFundingError, RUNTIME_FUNDING_USER_MESSAGE } from '@/lib/runtime-funding-errors';
 
 const ANTHROPIC_2B_RATE_LIMIT =
   '429 {"error":{"type":"rate_limit_error","message":"Type 2b rate limited. Please try again later."}}';
@@ -103,15 +104,32 @@ describe('chat API error classification', () => {
   it.each([
     'Tenant credit balance is exhausted',
     '402 {"error":{"code":"insufficient_credits","message":"Tenant credit balance is exhausted"}}',
-  ])('shows a service error for an exhausted shared runtime balance', (error) => {
-    const presentation = getChatApiErrorPresentation(error, { billingSource: 'hosted' });
+    // camelRun's refusal of camelAI's own tenant on 2026-12-01, shown verbatim to users for two hours.
+    'Monthly spending cap of $5 reached.',
+    '{"error":{"code":"monthly_cap_exceeded","message":"Monthly spending cap of $5 reached."}}',
+    'Tenant balance is exhausted. Add credits or configure a BYOK provider key.',
+    'Tenant balance and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.',
+    'Insufficient platform credit or monthly headroom for this tool',
+    RUNTIME_FUNDING_USER_MESSAGE,
+  ])('shows a camelAI problem, not the user\'s billing, for camelRun tenant funding: %s', (error) => {
+    for (const billingSource of ['hosted', 'byok'] as const) {
+      const presentation = getChatApiErrorPresentation(error, { billingSource });
 
-    expect(presentation).toEqual({
-      kind: 'generic',
-      title: 'Couldn’t complete your turn',
-      message: 'The chat service is temporarily unavailable. Try sending your message again.',
-    });
+      expect(presentation).toEqual({
+        kind: 'generic',
+        title: 'camelAI is having a temporary problem',
+        message: RUNTIME_FUNDING_USER_MESSAGE,
+      });
+    }
     expect(isChatBillingOrCreditError(error)).toBe(false);
+  });
+
+  it('keeps the user\'s own spend limit and run limits distinct from camelRun tenant funding', () => {
+    expect(isRuntimeFundingError('spend_limit_exceeded', 'Run spend limit exceeded ($0.50 >= $0.50)')).toBe(false);
+    expect(isRuntimeFundingError('run_spend_limit_exceeded', 'Run spend limit exceeded')).toBe(false);
+    expect(isRuntimeFundingError(null, 'The run reached its spend limit')).toBe(false);
+    expect(isRuntimeFundingError('monthly_cap_exceeded', 'anything')).toBe(true);
+    expect(getChatApiErrorPresentation('The run reached its spend limit', { billingSource: 'hosted' }).kind).toBe('billing_action');
   });
 
   it('classifies hosted credit exhaustion with a top-up action', () => {

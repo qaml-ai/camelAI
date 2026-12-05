@@ -10,6 +10,9 @@ import { env } from "cloudflare:test";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
 import { runtimeAgentThreadKey } from "../src/agent-runtime/thread-runtime";
+import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
+import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-funding";
+import { v2Json } from "../src/agent-runtime/runtime-v2";
 import type { Env } from "../src/types";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
@@ -142,6 +145,35 @@ describe("POST /agent-runtime/events/v2", () => {
       output_tokens: 20,
       source_id: `v2:${event.id}`,
     }]);
+  });
+
+  it("maps a v2 run's tenant-funding failure for the thread and its scheduled run", async () => {
+    const { orgStub, runEnv, agentId, metadata, userId, threadId } = await setup({ source: "scheduled", v2: true });
+    const fixture = {
+      id: eventId(), tenantId: tenant, type: "run.failed", createdAt: Date.now(),
+      data: { agentId, runId: "native_run", actor: userId, context: metadata,
+        error: { code: "insufficient_credits", message: "Tenant balance is exhausted. Add credits or configure a BYOK provider key." } },
+    };
+    const finish = vi.fn(async () => true);
+    const configured = {
+      ...runEnv,
+      AGENT_RUNTIME_V2_TENANT: tenant,
+      AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret,
+      AGENT_RUNTIME_V2_API_TOKEN: "v2-tenant-test",
+      WORKSPACE_CRON: { idFromName: (name: string) => name, get: () => ({ finishScheduledRun: finish }) },
+    } as unknown as Env;
+    const original = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) !== `https://run.camelai.com/v2/agents/${agentId}/runs/native_run`) return original(input, init);
+      return Response.json({ id: "native_run", actor: userId, idempotencyKey: "scheduler_request" });
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await handleAgentRuntimeV2Events({ req: await signedRequest(fixture), env: configured })).status).toBe(204);
+    const alerts = logged.mock.calls.filter(([line]) => String(line).includes("runtime_tenant_funding_blocked"));
+    logged.mockRestore();
+    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ runId: "scheduler_request", error: RUNTIME_FUNDING_USER_MESSAGE }));
+    expect((await orgStub.getThread(threadId))?.last_chat_error_message).toBe(RUNTIME_FUNDING_USER_MESSAGE);
+    expect(alerts).toHaveLength(1);
   });
 
   it("settles the matching scheduled run even when a newer completion is already indexed", async () => {
@@ -375,6 +407,44 @@ describe("POST /agent-runtime/events", () => {
     const thread = await orgStub.getThread(threadId);
     expect(thread?.last_chat_error_message).toBe("Provider unavailable");
     expect(thread?.chat_error_count).toBe(1);
+  });
+
+  it("shows camelRun's refusal of camelAI's own tenant as a camelAI problem, and alerts", async () => {
+    const { runEnv, agentId, metadata, threadId, orgStub } = await setup();
+    const alerts: string[] = [];
+    const logged = vi.spyOn(console, "error").mockImplementation((line: unknown) => { alerts.push(String(line)); });
+    await deliver(runEnv, {
+      id: eventId(), type: "run.failed", created: Math.floor(Date.now() / 1000),
+      data: { agentId, requestId: "r-cap", method: "prompt", metadata, code: "monthly_cap_exceeded", error: "Monthly spending cap of $5 reached.", usage: null },
+    });
+    logged.mockRestore();
+    const thread = await orgStub.getThread(threadId);
+    expect(thread?.last_chat_error_message).toBe(RUNTIME_FUNDING_USER_MESSAGE);
+    expect(thread?.last_chat_error_message).not.toContain("$5");
+    expect(alerts.some((line) => line.includes('"event":"ops_alert"') && line.includes("runtime_tenant_funding_blocked"))).toBe(true);
+  });
+
+  it("refuses a v2 send that camelRun refused for tenant funding with camelAI's message", async () => {
+    const original = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).startsWith("https://run.camelai.com/v2/agents/a1/runs")) return original(input, init);
+      return Response.json({ error: { code: "monthly_cap_exceeded", message: "Monthly spending cap of $5 reached." } }, { status: 402 });
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refused = await v2Json(
+      { ...env, AGENT_RUNTIME_V2_API_TOKEN: "v2-tenant-test" } as never, "/agents/a1/runs", { method: "POST", body: { prompt: "hi" } },
+    ).catch((error: unknown) => error);
+    logged.mockRestore();
+    expect(refused).toBeInstanceOf(RuntimeApiError);
+    expect((refused as RuntimeApiError).message).toBe(RUNTIME_FUNDING_USER_MESSAGE);
+    expect((refused as RuntimeApiError).status).toBe(402);
+    expect((refused as RuntimeApiError).code).toBe("runtime_funding_unavailable");
+    // A run's own spend limit is the user's and keeps its words.
+    vi.mocked(globalThis.fetch).mockImplementation(async () =>
+      Response.json({ error: { code: "spend_limit_exceeded", message: "Run spend limit exceeded" } }, { status: 402 }));
+    const limited = await v2Json({ ...env, AGENT_RUNTIME_V2_API_TOKEN: "v2-tenant-test" } as never, "/agents/a1/runs", { method: "POST", body: {} })
+      .catch((error: unknown) => error);
+    expect((limited as RuntimeApiError).message).toBe("Run spend limit exceeded");
   });
 
   it.each(["turn_limit", "agent_loop_limit"])("does not record a %s completion as an error or fail its scheduled run", async (stopped) => {

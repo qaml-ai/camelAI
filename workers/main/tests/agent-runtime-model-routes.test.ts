@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { runtimeModelRoute, v2RuntimeRouteTarget, v2WireKeyScope } from "../src/agent-runtime/model-routes";
+import {
+  CAMEL_CODE_COMPACT_THRESHOLD_TOKENS,
+  CAMEL_CODE_CONTEXT_TOKENS,
+  CAMEL_CODE_RUNTIME_MODEL,
+  runtimeModelRoute,
+  runtimeRunLimits,
+  v2CompactThresholdTokens,
+  v2RuntimeRouteTarget,
+  v2WireKeyScope,
+} from "../src/agent-runtime/model-routes";
+import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import { PiModelMapping } from "../src/pi-model-resolution";
 import type { PiResolvedModelConfig } from "../src/chat-thread/pi-model-config";
 import { resolveThreadRuntimeRoute, runtimeAgentModel, syncV2RouteKeyScope } from "../src/agent-runtime/run-gates";
@@ -44,6 +54,45 @@ describe("runtimeModelRoute", () => {
     expect(route).toEqual({ kind: "scope", model: "azure/gpt-6.1-terra", keyScope: "hosted" });
     expect(runtimeAgentModel(context, route!, threadModel)).toMatchObject({ thinkingLevel: "low" });
     expect(runtimeAgentModel(context, route!, threadModel, "v2")).toMatchObject({ model: "azure/gpt-6.1-terra", thinkingLevel: "low" });
+  });
+
+  // camelCode's in-DO resolution is GPT-5.6 Luna over the gateway's
+  // dynamic/luna-muse-fallback route, which has no context cap and a 272K
+  // long-context price tier. That config is never a request: the in-DO loop is
+  // gone (#137) and every camelCode thread, including one that falls back to
+  // camelCode when its hosted credits run out, runs the capped runtime route.
+  it.each([
+    ["a camelCode thread", "deepseek-v4-auto", 1_000],
+    ["a free-tier camelCode thread", "deepseek-v4-auto", 0],
+    ["a hosted thread out of credits, falling back to camelCode", "sonnet", 0],
+  ])("never sends %s at the in-DO route's uncapped context: every request stays within 262,144 input tokens", async (_name, storedModel, creditCents) => {
+    const orgStub = {
+      getThread: async () => ({ model: storedModel, workspace_id: "ws1" }),
+      getInfo: async () => ({
+        billing_status: creditCents ? "active" : "inactive", billing_plan: "payg",
+        billing_credit_purchase_total_cents: creditCents, billing_credit_grant_total_cents: 0,
+      }),
+      getLlmProviderConfig: async () => null,
+      getCreditChargeableSpendUsd: async () => 0,
+      updateThreadModel: async () => true,
+    };
+    const env = {
+      CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "token",
+      ORG: { idFromName: (id: string) => id, get: () => orgStub },
+    } as unknown as Parameters<typeof resolveThreadRuntimeRoute>[0];
+    const context = { orgId: "org1", workspaceId: "ws1", threadId: "t1" } as Parameters<typeof resolveThreadRuntimeRoute>[1];
+    const { config: resolved, route, threadModel } = await resolveThreadRuntimeRoute(env, context);
+
+    expect(threadModel).toBe(CAMEL_CODE_LLM_MODEL);
+    expect(resolved.model.id).toBe("dynamic/luna-muse-fallback");
+    expect(route).toEqual({ kind: "scope", model: CAMEL_CODE_RUNTIME_MODEL, keyScope: "hosted" });
+    // v1 refuses any request above the cap; v2 compacts a round of tool results below it.
+    expect(runtimeRunLimits(route!.model)).toEqual({ contextTokens: CAMEL_CODE_CONTEXT_TOKENS });
+    expect(v2CompactThresholdTokens(route!.model)).toBe(CAMEL_CODE_COMPACT_THRESHOLD_TOKENS);
+    expect(CAMEL_CODE_CONTEXT_TOKENS).toBe(262_144);
+    expect(CAMEL_CODE_COMPACT_THRESHOLD_TOKENS).toBeLessThan(CAMEL_CODE_CONTEXT_TOKENS);
+    // Both stay below Azure's and OpenAI's 272K long-context tier.
+    expect(CAMEL_CODE_CONTEXT_TOKENS).toBeLessThan(272_000);
   });
 
   it("runs hosted models with the hosted key scope and their OpenRouter id", () => {

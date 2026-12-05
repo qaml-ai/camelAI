@@ -18,6 +18,7 @@
  */
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
+import { verifyAppAgentToolCall, type AppAgentToolCall } from './agent-runtime/app-agent-tool-verifier';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { needsIntegrationTokenRefresh } from './integration-token-refresh.js';
 import { buildIntegrationEnvVars, getIntegrationEnvVarPrefix } from './legacy-integration-env.js';
@@ -257,6 +258,11 @@ export async function invokeBrokeredVirtualService(
 }
 
 export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
+  // Only the dispatcher can supply the app and org resolved from its registry.
+  async verifyAppAgentToolCall(call: AppAgentToolCall) {
+    return verifyAppAgentToolCall(this.env, call);
+  }
+
   // Trusted dispatcher hydration, outside the virtual service invoke allowlist.
   async resolveLegacyIntegrationEnvVars(
     orgId: string,

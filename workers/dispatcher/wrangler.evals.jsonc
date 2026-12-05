@@ -27,6 +27,7 @@
 	],
 	"analytics_engine_datasets": [
 		{ "binding": "APP_USAGE_AE", "dataset": "chiridion_app_usage_evals" },
+		{ "binding": "OBSERVABILITY_EVENTS", "dataset": "chiridion_observability_staging" },
 		{ "binding": "ERROR_ANALYTICS", "dataset": "chiridion_errors_staging" }
 	],
 	"services": [

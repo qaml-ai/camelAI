@@ -82,11 +82,6 @@ describe("defaultProjectScaffoldFiles", () => {
     expect(vanilla.map((file) => file.path)).not.toContain("/app/root.tsx");
     expect(vanilla.map((file) => file.path)).not.toContain("/components.json");
 
-    const ai = defaultProjectScaffoldFiles("AI App", "ai-chat", "ai-app");
-    expect(JSON.parse(scaffoldFile(ai, "/wrangler.jsonc")).ai).toEqual({ binding: "AI" });
-    expect(scaffoldFile(ai, "/workers/app.ts")).toContain("CAMELAI: CamelAiBinding");
-    expect(scaffoldFile(ai, "/app/routes/home.tsx")).toContain('AI.run("auto"');
-
     const integrations = defaultProjectScaffoldFiles("Connected App", "integration-dashboard", "connected-app");
     expect(scaffoldFile(integrations, "/workers/app.ts")).toContain("CAMELAI: CamelAiBinding");
     expect(scaffoldFile(integrations, "/workers/app.ts")).toContain("CONNECTIONS: ConnectionsBinding");
@@ -105,6 +100,26 @@ describe("defaultProjectScaffoldFiles", () => {
     expect(scaffoldFile(dashboard, "/workers/app.ts")).toContain("CAMELAI: CamelAiBinding");
     expect(scaffoldFile(dashboard, "/app/components/ui/chart.tsx")).toContain("ChartContainer");
     expect(scaffoldFile(dashboard, "/app/routes/home.tsx")).toContain("<BarChart");
+  });
+
+  it("generates a streaming ai-chat app with auto-provisioned bindings", () => {
+    const files = defaultProjectScaffoldFiles("AI App", "ai-chat", "ai-app");
+    const config = JSON.parse(scaffoldFile(files, "/wrangler.jsonc"));
+    expect(config).not.toHaveProperty("ai");
+    expect(config).not.toHaveProperty("services");
+    expect(JSON.parse(scaffoldFile(files, "/package.json")).dependencies["@camelai/run"]).toBe("2.0.1");
+    const worker = scaffoldFile(files, "/workers/app.ts");
+    expect(worker).toContain("CAMELAI: CamelAiBinding");
+    expect(worker).toContain("CAMELRUN: CamelRunBinding");
+    expect(worker).toContain('pathname === "/__camelai/agent-tools"');
+    for (const name of ["camelrun.server", "agent.server", "agent-tools.server", "agent-tool-labels", "use-agent-chat"]) {
+      expect(scaffoldFile(files, "/app/lib/" + name + ".ts").length).toBeGreaterThan(0);
+    }
+    const routes = scaffoldFile(files, "/app/routes.ts");
+    for (const path of ["state", "messages", "events", "stop", "inputs/:inputId", "new"]) {
+      expect(routes).toContain('"api/chat/' + path + '"');
+    }
+    expect(scaffoldFile(files, "/app/routes/home.tsx")).toContain("useAgentChat()");
   });
 
   it("generates the shared React Router Tailwind/shadcn foundation", () => {

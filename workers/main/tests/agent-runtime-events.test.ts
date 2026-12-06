@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
+import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
 import { runtimeAgentThreadKey } from "../src/agent-runtime/thread-runtime";
 import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
 import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-funding";
@@ -104,6 +105,108 @@ describe("POST /agent-runtime/events/v2", () => {
       body,
     });
   }
+
+  async function setupToolUsage() {
+    const fixture = await setup({ v2: true });
+    const env = { ...fixture.runEnv, AGENT_RUNTIME_V2_TENANT: tenant, AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret };
+    const send = async (body: object) => handleAgentRuntimeV2Events({ req: await signedRequest(body), env });
+    const event = {
+      id: eventId(), tenantId: tenant, type: "usage.tool_recorded", createdAt: Date.now(),
+      data: {
+        agentId: fixture.agentId, actor: fixture.userId, context: fixture.metadata, runId: "run_search", callId: "call_search",
+        kind: "search", model: "web_search:cloudflare-ceramic", provider: "cloudflare-ceramic", searches: 1,
+        billingMode: "platform", costUsd: 0.00025, cost: { usd: 0.00025, source: "catalog" },
+      },
+    };
+    return { ...fixture, event, send };
+  }
+
+  it("records a hosted search fee once without renewing the thread lease", async () => {
+    const { event, send, orgStub, streaming, threadId, workspaceId, userId } = await setupToolUsage();
+    const before = await orgStub.getCreditChargeableSpendUsd();
+    expect((await send(event)).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+      usage_kind: "capability", usage_surface: "agent", model: "web_search:cloudflare-ceramic", provider: "cloudflare-ceramic",
+      cost_usd: 0.00025, credit_chargeable: 1, billing_source: "hosted", thread_id: threadId, workspace_id: workspaceId,
+      user_id: userId, input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+      duration_ms: 0, created_at_ms: event.createdAt, source: "agent_runtime", source_id: `v2:${event.id}`,
+    }]);
+    expect((await send(event)).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toHaveLength(1);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(before + 0.00025);
+    expect(streaming).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed tool fees before recording usage", async () => {
+    const { event, send, orgStub } = await setupToolUsage();
+    for (const change of [{ costUsd: undefined }, { costUsd: -1 }, { costUsd: "0" }, { billingMode: "free" },
+      { model: " " }, { kind: "" }, { provider: " " }]) {
+      const response = await send({ ...event, id: eventId(), data: { ...event.data, ...change } });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Invalid v2 tool usage event" });
+    }
+    expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+  });
+
+  it.each([
+    { reason: "org key scope", orgScope: true },
+    { reason: "free camelCode model", model: CAMEL_CODE_RUNTIME_MODEL },
+    // An earlier camelCode model, stored with its `:nitro` route suffix.
+    { reason: "previous camelCode model", model: PREVIOUS_CAMEL_CODE_RUNTIME_MODEL },
+    { reason: "BYOK tool", toolByok: true },
+    { reason: "enterprise org", enterprise: true },
+  ])("records the tool cost without charging credits for a $reason", async ({ orgScope, model, toolByok, enterprise }) => {
+    expect(PREVIOUS_CAMEL_CODE_RUNTIME_MODEL).toMatch(/:nitro$/);
+    const { event, send, orgStub, agentId, orgId, threadId } = await setupToolUsage();
+    if (orgScope || model) {
+      await orgStub.setThreadRuntimeAgent(threadId, {
+        agentId, model: model ?? "openrouter/openai/gpt-4.1", keyScope: orgScope ? `org_${orgId}` : "hosted",
+      });
+    }
+    if (enterprise) await orgStub.updateBillingState({ billing_status: "enterprise" });
+    // The platform fee (or, for the BYOK tool, the org's own key at $0).
+    expect(event.data.billingMode).toBe("platform");
+    const data = toolByok ? { ...event.data, billingMode: "byok", costUsd: 0, cost: { usd: 0, source: "catalog" } } : event.data;
+    // A redelivery of the same event id inserts nothing.
+    expect((await send({ ...event, data })).status).toBe(204);
+    expect((await send({ ...event, data })).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+      source_id: `v2:${event.id}`, usage_kind: "capability", usage_surface: "agent",
+      cost_usd: toolByok ? 0 : 0.00025, credit_chargeable: 0, billing_source: toolByok ? "byok" : "hosted",
+    }]);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+  });
+
+  it("checks app ownership and records browser fees under the app's billing context", async () => {
+    const { event, send, orgStub, orgId, userId, workspaceId } = await setupToolUsage();
+    const script = "customer-chat";
+    const app = `${script}--${(await orgStub.getInfo())!.slug}`;
+    await orgStub.registerWorkerScript(script, workspaceId, userId);
+    const context = { org: orgId, workspace: workspaceId, app, key: "visitor", billing: "hosted" };
+    const data = {
+      agentId: "agt_app", actor: "visitor", context, runId: "run_browser", callId: "call_browser",
+      kind: "browser", model: "browser:chromium", provider: "cloudflare", engine: "chromium", browserMs: 500,
+      billingMode: "platform", costUsd: 0.001, cost: { usd: 0.001, source: "catalog" },
+    };
+    const other = await createOrg(testEnv, "Other App Org", userId);
+    expect((await send({ ...event, data: { ...data, context: { ...context, org: other.org.id, workspace: other.defaultWorkspaceId } } })).status).toBe(409);
+    const otherOrg = testEnv.ORG.get(testEnv.ORG.idFromName(other.org.id));
+    expect((await otherOrg.getUsageLog()).entries).toHaveLength(0);
+    expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+    for (const billing of ["hosted", "byok"]) {
+      const id = eventId();
+      // A redelivery of the same event id inserts nothing.
+      expect((await send({ ...event, id, data: { ...data, context: { ...context, billing } } })).status).toBe(204);
+      expect((await send({ ...event, id, data: { ...data, context: { ...context, billing } } })).status).toBe(204);
+      const rows = (await orgStub.getUsageLog()).entries.filter((entry) => entry.source_id === `v2:${id}`);
+      expect(rows).toMatchObject([{
+        usage_kind: "capability", usage_surface: "app_agent", thread_id: `app:${app}`,
+        model: "browser:chromium", cost_usd: 0.001, credit_chargeable: billing === "hosted" ? 1 : 0, billing_source: "hosted",
+      }]);
+    }
+    // Only the hosted app's fee is charged.
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0.001);
+  });
 
   it("checks app ownership and bills each app event once without touching the thread", async () => {
     const { orgStub, metadata, runEnv, streaming, userId, workspaceId } = await setup({ v2: true });

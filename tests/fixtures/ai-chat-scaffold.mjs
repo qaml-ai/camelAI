@@ -5,6 +5,8 @@ import worker from "./build/server/worker.js";
 import { fromSnapshot } from "./app/lib/chat-state";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { AgentChat } from "./app/components/chat/agent-chat";
 import { useAgentChat, reduceChatEvent } from "./app/lib/use-agent-chat";
 import { handleAgentToolsRequest } from "./app/lib/agent-tools.server";
 
@@ -214,13 +216,9 @@ test("the built resource routes use one visitor agent, restore history, forward 
   assert.equal(seen.length, before);
 });
 
-test("the browser hook hydrates, streams, answers, stops, changes conversations and closes its source", async (t) => {
+async function mountChat(t, onRender) {
   const dom = new JSDOM("<div id='root'></div>", { url: origin });
   const streams = [];
-  const posts = [];
-  const requests = [];
-  let snapshot = empty;
-  let accept;
   class Source extends EventTarget {
     static OPEN = 1;
     static CLOSED = 2;
@@ -232,6 +230,102 @@ test("the browser hook hydrates, streams, answers, stops, changes conversations 
     }
   }
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true, EventSource: Source });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  function Chat() { onRender(useAgentChat({ endpoint: "/demo" })); return null; }
+  t.after(async () => {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "EventSource"]) delete globalThis[key];
+    assert.ok(streams.every((stream) => stream.readyState === Source.CLOSED));
+  });
+  await act(async () => { root.render(createElement(Chat)); });
+  return streams;
+}
+
+test("a fresh visitor stays idle until the first send and sees only the friendly live failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const requests = [];
+  let accept;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(url);
+    if (url === "/demo/state") return Response.json({ ...empty, cursor: 0 });
+    assert.equal(url, "/demo/messages");
+    return new Promise((resolve) => { accept = () => resolve(Response.json({ runId: "r" })); });
+  });
+  let chat;
+  const renders = [];
+  const streams = await mountChat(t, (current) => {
+    chat = current;
+    renders.push({ status: chat.status, firstMessage: chat.messages[0]?.text });
+  });
+  assert.equal(chat.status, "idle");
+  assert.equal(streams.length, 0);
+  await act(async () => { t.mock.timers.tick(60_000); });
+  assert.equal(streams.length, 0);
+  assert.deepEqual(requests, ["/demo/state"]);
+
+  renders.length = 0;
+  let sending;
+  await act(async () => { sending = chat.send("Hi"); });
+  assert.partialDeepStrictEqual(chat.messages[0], { role: "user", text: "Hi", pending: true });
+  assert.equal(streams.length, 0);
+  await act(async () => { accept(); await sending; });
+  assert.deepEqual(chat.messages, [{ role: "user", id: "user-r", text: "Hi" }]);
+  assert.equal(chat.status, "thinking");
+  assert.deepEqual(streams.map((stream) => stream.url), ["/demo/events?after=0&conversation=c"]);
+  const [stream] = streams;
+  await act(async () => {
+    stream.frame(1, "run_started", { prompt: "Hi" });
+    stream.frame(2, "text_delta", { delta: "Hello" });
+  });
+  assert.equal(chat.status, "streaming");
+  assert.deepEqual(chat.messages.map((message) => message.text), ["Hi", "Hello"]);
+  assert.ok(renders.every((render) => render.status !== "loading" && render.firstMessage === "Hi"));
+  assert.deepEqual(requests, ["/demo/state", "/demo/messages"]);
+
+  const raw = { code: "mcp_error", message: `MCP server 'app' HTTP 503: {"jsonrpc":"2.0"}` };
+  const log = t.mock.method(console, "error", () => {});
+  await act(async () => { stream.frame(3, "run_failed", { error: raw }); });
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [["Assistant reply failed:", raw]]);
+  assert.equal(chat.messages.at(-1).error, raw.message);
+  const view = JSDOM.fragment(renderToStaticMarkup(createElement(AgentChat, { chat })));
+  assert.equal(view.querySelector('[role="alert"]').textContent, "The assistant couldn't finish this reply. Please try again.");
+  assert.ok(!view.textContent.includes(raw.message));
+});
+
+test("a send recovers a failed state read and restores failed replies without logging history", async (t) => {
+  const requests = [];
+  const requestError = "The assistant is unavailable right now. Please try again later.";
+  const history = [{ id: "r", role: "assistant", text: "", tools: [], streaming: false, error: "Internal failure" }];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(url);
+    if (url === "/demo/new") return Response.json({ conversationId: "next" });
+    if (url === "/demo/messages") return Response.json({ runId: "r" });
+    assert.equal(url, "/demo/state");
+    if (requests.length === 1) return Response.json({ ...empty, cursor: 0 });
+    if (!requests.includes("/demo/messages")) return Response.json({ error: requestError }, { status: 503 });
+    return Response.json({ ...empty, conversationId: "next", messages: history });
+  });
+  let chat;
+  const streams = await mountChat(t, (current) => { chat = current; });
+  await act(async () => { await chat.newConversation(); });
+  assert.equal(streams.length, 0);
+  const view = JSDOM.fragment(renderToStaticMarkup(createElement(AgentChat, { chat })));
+  assert.equal(view.querySelector('form [role="alert"]').textContent, requestError);
+  const log = t.mock.method(console, "error", () => {});
+  await act(async () => { await chat.send("Hi"); });
+  assert.deepEqual(requests, ["/demo/state", "/demo/new", "/demo/state", "/demo/messages", "/demo/state"]);
+  assert.deepEqual(chat.messages, history);
+  assert.deepEqual(streams.map((stream) => stream.url), ["/demo/events?after=4&conversation=next"]);
+  assert.equal(log.mock.callCount(), 0);
+});
+
+test("the browser hook hydrates, streams, answers, stops, changes conversations and closes its source", async (t) => {
+  const posts = [];
+  const requests = [];
+  let snapshot = { ...empty, messages: [{ id: "old", role: "user", text: "Earlier" }] };
+  let accept;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const id = init.headers.get("X-Conversation-Id");
     requests.push({ url, id });
@@ -254,88 +348,85 @@ test("the browser hook hydrates, streams, answers, stops, changes conversations 
     }
     return Response.json({});
   });
-  const { createRoot } = await import("react-dom/client");
-  const root = createRoot(document.getElementById("root"));
   let chat;
-  function Chat() { chat = useAgentChat({ endpoint: "/demo" }); return null; }
-  try {
-    await act(async () => { root.render(createElement(Chat)); });
-    assert.equal(chat.status, "idle");
-    const stream = streams[0];
-    assert.equal(stream.url, "/demo/events?after=4&conversation=c");
-    assert.deepEqual(requests, [{ url: "/demo/state", id: null }]);
-    let sending;
-    await act(async () => { sending = chat.send("Hi"); });
-    assert.equal(chat.status, "submitting");
-    assert.deepEqual(requests.at(-1), { url: "/demo/messages", id: "c" });
-    assert.equal(chat.messages[0].pending, true);
-    assert.match(posts[0].clientMessageId, /^[0-9a-f-]{36}$/);
-    await act(async () => { accept(); await sending; });
-    assert.equal(chat.status, "thinking");
-    assert.equal(chat.busy, true);
-    assert.ok(!chat.messages[0].pending);
-    await act(async () => { stream.frame(5, "run_started", { prompt: "Hi" }); stream.frame(6, "text_delta", { delta: "Where" }); });
-    assert.equal(chat.messages.length, 2);
-    assert.equal(chat.status, "streaming");
-    await act(async () => { stream.frame(7, "input_required", { inputId: "q", kind: "question", prompt: { question: "Where?" } }); });
-    assert.equal(chat.status, "waiting_for_input");
-    await act(async () => { await chat.answer({ answer: "Paris" }); });
-    assert.deepEqual(posts.at(-1), { answer: "Paris" });
-    assert.deepEqual(requests.at(-1), { url: "/demo/inputs/q", id: "c" });
-    await act(async () => { stream.frame(8, "input_resolved", { id: "q", status: "answered" }); await chat.stop(); });
-    assert.deepEqual(requests.at(-1), { url: "/demo/stop", id: "c" });
-    await act(async () => { stream.frame(9, "run_cancelled", {}); });
-    assert.equal(chat.busy, false);
-    assert.equal(chat.messages.at(-1).stopped, true);
-    await act(async () => { await chat.newConversation(); stream.frame(10, "text_delta", { delta: "stale" }); });
-    assert.equal(stream.readyState, Source.CLOSED);
-    assert.deepEqual(requests.at(-1), { url: "/demo/new", id: "c" });
-    const nextStream = streams.at(-1);
-    assert.equal(nextStream.url, "/demo/events?after=0&conversation=next");
-    assert.deepEqual(chat.messages, []);
+  const streams = await mountChat(t, (current) => { chat = current; });
+  assert.equal(chat.status, "idle");
+  assert.deepEqual(chat.messages, snapshot.messages);
+  const stream = streams[0];
+  assert.equal(stream.url, "/demo/events?after=4&conversation=c");
+  assert.deepEqual(requests, [{ url: "/demo/state", id: null }]);
+  let sending;
+  await act(async () => { sending = chat.send("Hi"); });
+  assert.equal(chat.status, "submitting");
+  assert.deepEqual(requests.at(-1), { url: "/demo/messages", id: "c" });
+  assert.equal(chat.messages.at(-1).pending, true);
+  assert.match(posts[0].clientMessageId, /^[0-9a-f-]{36}$/);
+  await act(async () => { accept(); await sending; });
+  assert.equal(chat.status, "thinking");
+  assert.equal(chat.busy, true);
+  assert.ok(!chat.messages.at(-1).pending);
+  await act(async () => { stream.frame(5, "run_started", { prompt: "Hi" }); stream.frame(6, "text_delta", { delta: "Where" }); });
+  assert.deepEqual(chat.messages.map((message) => message.text), ["Earlier", "Hi", "Where"]);
+  assert.equal(chat.status, "streaming");
+  await act(async () => { stream.frame(7, "input_required", { inputId: "q", kind: "question", prompt: { question: "Where?" } }); });
+  assert.equal(chat.status, "waiting_for_input");
+  await act(async () => { await chat.answer({ answer: "Paris" }); });
+  assert.deepEqual(posts.at(-1), { answer: "Paris" });
+  assert.deepEqual(requests.at(-1), { url: "/demo/inputs/q", id: "c" });
+  await act(async () => { stream.frame(8, "input_resolved", { id: "q", status: "answered" }); await chat.stop(); });
+  assert.deepEqual(requests.at(-1), { url: "/demo/stop", id: "c" });
+  await act(async () => { stream.frame(9, "run_cancelled", {}); });
+  assert.equal(chat.busy, false);
+  assert.equal(chat.messages.at(-1).stopped, true);
+  await act(async () => { await chat.newConversation(); stream.frame(10, "text_delta", { delta: "stale" }); });
+  assert.equal(stream.readyState, EventSource.CLOSED);
+  assert.deepEqual(requests.slice(-2), [{ url: "/demo/new", id: "c" }, { url: "/demo/state", id: "next" }]);
+  assert.equal(streams.length, 1);
+  assert.deepEqual(chat.messages, []);
+  await act(async () => { sending = chat.send("Hello again"); });
+  await act(async () => { accept(); await sending; });
+  const nextStream = streams.at(-1);
+  assert.equal(nextStream.url, "/demo/events?after=0&conversation=next");
+  await act(async () => { nextStream.frame(1, "run_completed", { text: "Welcome back" }); });
 
-    // The visitor can start another draft while their first send is in flight.
-    await act(async () => { chat.setDraft("  Still here?  "); });
-    await act(async () => { sending = chat.send(chat.draft); });
-    assert.equal(chat.draft, "");
-    await act(async () => { chat.setDraft("One more thing"); });
-    snapshot = { ...empty, conversationId: "other-tab", cursor: 2,
-      messages: [{ id: "new-user", role: "user", text: "In the other tab" }] };
-    await act(async () => { accept(); await sending; });
-    assert.equal(chat.draft, "  Still here?  \nOne more thing");
-    assert.equal(chat.error, null);
-    assert.equal(chat.status, "idle");
-    assert.deepEqual(chat.messages, snapshot.messages);
-    assert.deepEqual(requests.slice(-2), [{ url: "/demo/messages", id: "next" }, { url: "/demo/state", id: "other-tab" }]);
-    assert.equal(nextStream.readyState, Source.CLOSED);
-    const otherStream = streams.at(-1);
-    assert.equal(otherStream.url, "/demo/events?after=2&conversation=other-tab");
+  // The visitor can start another draft while a send is in flight.
+  await act(async () => { chat.setDraft("  Still here?  "); });
+  await act(async () => { sending = chat.send(chat.draft); });
+  assert.equal(chat.draft, "");
+  await act(async () => { chat.setDraft("One more thing"); });
+  snapshot = { ...empty, conversationId: "other-tab", cursor: 2,
+    messages: [{ id: "new-user", role: "user", text: "In the other tab" }] };
+  await act(async () => { accept(); await sending; });
+  assert.equal(chat.draft, "  Still here?  \nOne more thing");
+  assert.equal(chat.error, null);
+  assert.equal(chat.status, "idle");
+  assert.deepEqual(chat.messages, snapshot.messages);
+  assert.deepEqual(requests.slice(-2), [{ url: "/demo/messages", id: "next" }, { url: "/demo/state", id: "other-tab" }]);
+  assert.equal(nextStream.readyState, EventSource.CLOSED);
+  const otherStream = streams.at(-1);
+  assert.equal(otherStream.url, "/demo/events?after=2&conversation=other-tab");
 
-    // EventSource exposes no HTTP status. Its state probe detects a second rotation.
-    await act(async () => { otherStream.frame(80, "text_delta", { delta: "earlier" }); });
-    snapshot = { ...empty, conversationId: "latest", cursor: 1 };
-    otherStream.readyState = Source.CLOSED;
-    await act(async () => { await Promise.all([otherStream.onerror(), otherStream.onerror()]); });
-    assert.deepEqual(requests.slice(-2), [{ url: "/demo/state", id: "other-tab" }, { url: "/demo/state", id: "latest" }]);
-    assert.equal(streams.at(-1).url, "/demo/events?after=1&conversation=latest");
-    await act(async () => {
-      otherStream.frame(81, "text_delta", { delta: "stale" });
-      streams.at(-1).frame(2, "text_delta", { delta: "fresh" });
-    });
-    assert.equal(chat.messages.at(-1).text, "fresh");
-    assert.equal(chat.draft, "  Still here?  \nOne more thing");
-    assert.equal(chat.error, null);
+  // EventSource exposes no HTTP status. Its state probe detects a second rotation.
+  await act(async () => { otherStream.frame(80, "text_delta", { delta: "earlier" }); });
+  snapshot = { ...empty, conversationId: "latest", cursor: 1 };
+  otherStream.readyState = EventSource.CLOSED;
+  await act(async () => { await Promise.all([otherStream.onerror(), otherStream.onerror()]); });
+  assert.deepEqual(requests.slice(-2), [{ url: "/demo/state", id: "other-tab" }, { url: "/demo/state", id: "latest" }]);
+  assert.equal(streams.at(-1).url, "/demo/events?after=1&conversation=latest");
+  await act(async () => {
+    otherStream.frame(81, "text_delta", { delta: "stale" });
+    streams.at(-1).frame(2, "text_delta", { delta: "fresh" });
+  });
+  assert.equal(chat.messages.at(-1).text, "fresh");
+  assert.equal(chat.draft, "  Still here?  \nOne more thing");
+  assert.equal(chat.error, null);
 
-    snapshot = null;
-    await act(async () => { await streams.at(-1).onerror(); });
-    assert.deepEqual(requests.slice(-2), [{ url: "/demo/state", id: "latest" }, { url: "/demo/state", id: null }]);
-    assert.equal(streams.at(-1).url, "/demo/events?after=0&conversation=after-clear");
-    assert.equal(chat.status, "idle");
-    assert.equal(chat.error, null);
-  } finally {
-    await act(async () => root.unmount());
-    assert.equal(streams.at(-1).readyState, Source.CLOSED);
-    dom.window.close();
-    for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "EventSource"]) delete globalThis[key];
-  }
+  const streamsBeforeClear = streams.length;
+  snapshot = null;
+  await act(async () => { await streams.at(-1).onerror(); });
+  assert.deepEqual(requests.slice(-2), [{ url: "/demo/state", id: "latest" }, { url: "/demo/state", id: null }]);
+  assert.equal(streams.length, streamsBeforeClear);
+  assert.equal(streams.at(-1).readyState, EventSource.CLOSED);
+  assert.equal(chat.status, "idle");
+  assert.equal(chat.error, null);
 });

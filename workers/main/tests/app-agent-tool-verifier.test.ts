@@ -2,10 +2,10 @@ import { testRuntime } from '@camelai/run/testing';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_AGENT_TOOLS_PATH, decodeAgentToolIdentity } from '../src/app-agent-tools';
 import { createAppAgentToolVerifier } from '../src/agent-runtime/app-agent-tool-verifier';
-import { v2RuntimeUrl } from '../src/agent-runtime/runtime-api';
 
 const env = { AGENT_RUNTIME_V2_TENANT: 'tenant', WORKER_BASE_URL: 'https://staging.camelai.dev' };
-const issuer = v2RuntimeUrl(env);
+// Staging shares production camelRun (its own tenant), so the issuer is the prod URL.
+const issuer = 'https://run.camelai.com/v2';
 const audience = 'https://orders.example.test' + APP_AGENT_TOOLS_PATH;
 const call = { appId: 'orders--acme', orgId: 'org-1', url: audience + '?session=test' };
 const context = {

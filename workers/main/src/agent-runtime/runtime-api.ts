@@ -39,10 +39,12 @@ export function runtimeUrl(env: RuntimeApiEnv): string {
   return url.replace(/\/+$/, "");
 }
 
-export function v2RuntimeUrl(env: { WORKER_BASE_URL?: string }): string {
-  return env.WORKER_BASE_URL === "https://staging.camelai.dev"
-    ? "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev/v2"
-    : "https://run.camelai.com/v2";
+/**
+ * camelRun's v2 API. Staging and production both use production camelRun;
+ * staging is kept apart by its own dedicated tenant (`AGENT_RUNTIME_V2_TENANT`).
+ */
+export function v2RuntimeUrl(_env?: { WORKER_BASE_URL?: string }): string {
+  return "https://run.camelai.com/v2";
 }
 
 /**

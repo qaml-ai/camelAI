@@ -19,7 +19,8 @@ beforeAll(async () => { runtime = await testRuntime({ url: issuer }); });
 let verify: ReturnType<typeof createAppAgentToolVerifier>;
 let fetcher: ReturnType<typeof vi.fn<typeof fetch>>;
 beforeEach(() => {
-  fetcher = vi.fn(runtime.fetch);
+  // Build a real Request first so workerd rejects fetch options it does not implement, as production fetch does.
+  fetcher = vi.fn<typeof fetch>((input, init) => runtime.fetch(new Request(input, init)));
   verify = createAppAgentToolVerifier(fetcher);
 });
 
@@ -157,6 +158,21 @@ describe('app agent tool JWT verification', () => {
       expect(fetcher).toHaveBeenCalledTimes(2);
     } finally {
       clock.mockRestore();
+    }
+  });
+
+  it('refuses redirected keys and logs why the keys are unreadable', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      fetcher.mockResolvedValueOnce(Response.redirect('https://keys.example.test/jwks.json', 302));
+      const input = { ...call, token: await runtime.token(identity, audience) };
+      expect(await verify(env, input)).toEqual({ ok: false, reason: 'jwks_unavailable' });
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith(issuer + '/.well-known/jwks.json',
+        expect.objectContaining({ redirect: 'manual' }));
+      expect(log).toHaveBeenCalledWith('[app-agent-tools] Could not read camelRun keys:',
+        expect.objectContaining({ message: 'JWKS request failed: HTTP 302' }));
+    } finally {
+      log.mockRestore();
     }
   });
 });

@@ -46,9 +46,10 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     const url = input instanceof Request ? input.url : String(input);
     if (lastAttempt?.url === url && now - lastAttempt.at < 10_000) throw new Error('JWKS request failed');
     lastAttempt = { url, at: now };
-    const response = await fetcher(input, { ...init, cache: 'no-store', redirect: 'error' });
+    // Workers' fetch throws on redirect: 'error'. With 'manual', a redirect is a 3xx, which the check below refuses.
+    const response = await fetcher(input, { ...init, cache: 'no-store', redirect: 'manual' });
     // Treat an HTTP failure like a network error without depending on SDK error messages.
-    if (!response.ok) throw new Error('JWKS request failed');
+    if (!response.ok) throw new Error(`JWKS request failed: HTTP ${response.status}`);
     return response;
   };
 
@@ -74,7 +75,10 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
         runtime, issuer: runtime, tenant, audience, clockTolerance: CLOCK_SKEW_SECONDS, fetch: fetchKeys,
       }));
     } catch (error) {
-      return { ok: false, reason: error instanceof RuntimeTokenError ? 'invalid_token' : 'jwks_unavailable' };
+      if (error instanceof RuntimeTokenError) return { ok: false, reason: 'invalid_token' };
+      // Every app tool call fails while the keys are unreadable, so say why. The URL and status are public.
+      console.error('[app-agent-tools] Could not read camelRun keys:', error);
+      return { ok: false, reason: 'jwks_unavailable' };
     }
 
     // Keep this route's exact audience and time bounds where the SDK is more permissive.

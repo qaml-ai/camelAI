@@ -12,11 +12,9 @@ describe("PlanPicker BYOK state", () => {
     expect(screen.getByText("Starter")).toBeInTheDocument();
     expect(screen.getByText("Pro")).toBeInTheDocument();
     expect(screen.getByText("Everything in Free, plus:")).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "5× daily web search and research allowances",
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByText("30 deployed apps")).toBeInTheDocument();
+    // Web search is billed to credits at cost; no plan sells daily allowances.
+    expect(screen.queryByText(/daily web search/)).not.toBeInTheDocument();
     expect(
       screen.getAllByText("Priority over free traffic on camelCode"),
     ).not.toHaveLength(0);

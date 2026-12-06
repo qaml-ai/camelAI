@@ -54,6 +54,7 @@ import {
 } from "@/lib/hydration-safe-datetime";
 import { buildPublicLlmProviderConfig } from "@/lib/llm-provider-config";
 import { getSelfhostAiProviderPublicConfig } from "@/lib/selfhost-ai-provider";
+import { usageLogLabel } from "@/lib/usage-log-labels";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -82,6 +83,7 @@ interface UsageLogEntry {
   cost_usd: number;
   duration_ms: number;
   created_at_ms: number;
+  usage_kind?: string | null;
 }
 
 export function meta() {
@@ -375,14 +377,14 @@ export default function OrganizationUsagePage() {
               {renewalLabel ? ` Resets ${renewalLabel}.` : ""}
             </p>
             <p className="text-sm text-muted-foreground">
-              Credits cover hosted LLM calls. Built-in capabilities use separate daily allowances.
-              Bringing your own LLM key only avoids the LLM cost.
+              Credits pay for hosted LLM calls and the web searches they make.
+              Turns that run on your own LLM key use no credits.
             </p>
             {llmProviderConfig ? (
               <p className="text-sm text-muted-foreground">
                 Using your{" "}
                 {getByokProviderLabel(llmProviderConfig.provider)} key for LLM
-                turns. Built-in capabilities use the same plan allowances.{" "}
+                turns.{" "}
                 <Link
                   to="/settings/organization/ai-provider"
                   className="text-primary hover:underline"
@@ -561,7 +563,7 @@ export default function OrganizationUsagePage() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Model</TableHead>
+                  <TableHead>Model or tool</TableHead>
                   <TableHead>Input</TableHead>
                   <TableHead>Output</TableHead>
                   <TableHead>Credits</TableHead>
@@ -569,27 +571,28 @@ export default function OrganizationUsagePage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {log.entries.map((entry) => (
-                  <TableRow key={entry.id}>
-                    <TableCell className="font-mono text-xs">
-                      {entry.model
-                        .replace("claude-", "")
-                        .replace(/-\d{8}$/, "")}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {formatInteger(entry.input_tokens)}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {formatInteger(entry.output_tokens)}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {formatCreditsFromUsd(entry.cost_usd)}
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                      {formatDateTime(entry.created_at_ms, timeZone)}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {log.entries.map((entry) => {
+                  const { label, tool } = usageLogLabel(entry);
+                  return (
+                    <TableRow key={entry.id}>
+                      <TableCell className={tool ? "text-xs" : "font-mono text-xs"}>
+                        {label}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {tool ? "—" : formatInteger(entry.input_tokens)}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {tool ? "—" : formatInteger(entry.output_tokens)}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {formatCreditsFromUsd(entry.cost_usd)}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {formatDateTime(entry.created_at_ms, timeZone)}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </section>

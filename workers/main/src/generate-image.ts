@@ -108,8 +108,7 @@ export function parseGenerateImageResponse(
 /**
  * Generate images via `auto_image` using only `ai.run()`.
  * Use via `env.CAMELAI.generateImage(prompt)` (service binding; see
- * `workers/camelai-service.ts` in the starter). Keep the virtual `AI` binding as
- * `run()` only.
+ * `camelai-service.ts`). Keep the virtual `AI` binding as `run()` only.
  */
 export async function generateImage(
   ai: AiRunBinding,

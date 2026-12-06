@@ -97,8 +97,9 @@ export function createCamelAiService(
 /**
  * Virtual service binding for camelAI helpers (image generation).
  *
- * User workers bind `CAMELAI` as a service; cf-api-proxy rewrites the starter
- * `LocalCamelAiService` entrypoint to this class with workspace/org props.
+ * User workers bind `CAMELAI` as a service; cf-api-proxy rewrites the
+ * `LocalCamelAiService` entrypoint (declared by apps scaffolded from the
+ * retired create-worker starter) to this class with workspace/org props.
  */
 export class CamelAiService extends WorkerEntrypoint<
   AIVirtualBindingEnv,

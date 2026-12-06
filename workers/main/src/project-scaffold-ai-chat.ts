@@ -637,6 +637,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
   const lifecycle = useRef<AbortController | null>(null);
   const cursor = useRef(0);
   const source = useRef<EventSource | null>(null);
+  const idle = useRef(false);
   const reconnect = useRef<(() => void) | null>(null);
   const rehydrate = useRef<((id: string | null) => Promise<void>) | null>(null);
   const action = useRef<Promise<void> | null>(null);
@@ -650,6 +651,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
     const connect = () => {
       const id = conversationId.current;
       if (ctrl.signal.aborted || id === null) return;
+      idle.current = false;
       clearTimeout(retry);
       source.current?.close();
       const stream = new EventSource(endpoint + "/events?after=" + cursor.current + "&conversation=" + encodeURIComponent(id));
@@ -663,6 +665,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
             event.seq = Number(frame.lastEventId || event.seq);
             if (!Number.isSafeInteger(event.seq) || event.seq <= cursor.current) return;
             cursor.current = event.seq;
+            if (event.type === "run_failed") console.error("Assistant reply failed:", object(event.data).error);
             setChat((prev) => reduceChatEvent(prev, event));
           } catch (error) {
             setChat((prev) => ({ ...prev, error: describe(error) }));
@@ -692,6 +695,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
       clearTimeout(retry);
       source.current?.close();
       source.current = null;
+      idle.current = false;
       conversationId.current = id;
       cursor.current = 0;
       setChat(empty());
@@ -702,7 +706,9 @@ export function useAgentChat(options?: { endpoint?: string }) {
         conversationId.current = snapshot.conversationId;
         cursor.current = snapshot.cursor;
         setChat(fromSnapshot(snapshot));
-        connect();
+        idle.current = snapshot.cursor === 0 && snapshot.messages.length === 0 &&
+          snapshot.activeRun === null && snapshot.pendingInput === null;
+        if (!idle.current) connect();
       } catch (err) {
         if (ctrl.signal.aborted) return;
         if (err instanceof ConversationChanged) return hydrate(err.conversationId);
@@ -770,7 +776,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
       const { runId } = await json<{ runId: string }>(endpoint + "/messages", signal, visitor, { text, clientMessageId: id });
       if (signal.aborted || visitor !== conversationId.current) return;
       // Recover history too if the last state read failed before opening a stream.
-      if (!source.current) return rehydrate.current?.(visitor);
+      if (!source.current && !idle.current) return rehydrate.current?.(visitor);
       setChat((prev) => {
         const known = prev.messages.some((m) => m.id === "user-" + runId);
         const messages = known ? prev.messages.filter((m) => m.id !== id) : prev.messages.map((m) =>
@@ -799,10 +805,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
     await mutate(async (signal, visitor) => {
       const next = await json<{ conversationId: string }>(endpoint + "/new", signal, visitor, {});
       if (signal.aborted || visitor !== conversationId.current) return;
-      conversationId.current = next.conversationId;
-      cursor.current = 0;
-      setChat(empty());
-      reconnect.current?.();
+      await rehydrate.current?.(next.conversationId);
     });
   }
 
@@ -1115,7 +1118,7 @@ export const CHAT_COPY = {
   placeholder: "Message the assistant",
   thinking: "Thinking",
   stopped: "Stopped",
-  failed: "The assistant couldn't finish this reply.",
+  failed: "The assistant couldn't finish this reply. Please try again.",
   approvalTitle: "Approval needed",
   questionTitle: "The assistant has a question",
   approve: "Approve",
@@ -1178,7 +1181,7 @@ export function AgentChat({ chat, copy = CHAT_COPY, className }: { chat: Chat; c
       <Composer
         chat={chat}
         copy={copy}
-        // A failed reply shows its error on the message itself.
+        // The failed-reply bubble already covers the latest run error.
         error={chat.error && !(last?.role === "assistant" && last.error === chat.error) ? chat.error : null}
       />
     </div>
@@ -1248,9 +1251,7 @@ function AssistantMessage({ message, copy }: { message: Extract<ChatMessage, { r
           <Bubble variant="destructive" role="alert">
             <BubbleContent className="flex items-start gap-2 px-4 py-2.5">
               <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span>
-                {copy.failed} {message.error}
-              </span>
+              <span>{copy.failed}</span>
             </BubbleContent>
           </Bubble>
         ) : null}

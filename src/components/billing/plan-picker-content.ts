@@ -53,7 +53,6 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     features: [
       "$10 of model credits / mo (at cost)",
       formatCamelCodePlanAllowance("starter"),
-      "5× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "30 deployed apps",
       "1 GB app database & 5× app usage limits",
@@ -71,7 +70,6 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     features: [
       "$40 of model credits / mo (at cost)",
       formatCamelCodePlanAllowance("pro"),
-      "20× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "Unlimited deployed apps",
       "4 GB app database & 20× app usage limits",
@@ -88,7 +86,6 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
     features: [
       "$50 of model credits / seat / mo",
       formatCamelCodePlanAllowance("team"),
-      "20× daily web search and research allowances",
       "Priority over free traffic on camelCode",
       "2 shared workspaces",
       "Role-based access (admin / member)",

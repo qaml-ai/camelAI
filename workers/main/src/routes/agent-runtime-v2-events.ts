@@ -4,7 +4,7 @@ import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import { v2AgentPath, v2Json, type V2Run } from "../agent-runtime/runtime-v2.js";
 import { runtimeThreadMetadata } from "../agent-runtime/thread-metadata.js";
 import { recordObservabilityEvent } from "../observability.js";
-import { recordRuntimeUsage, type AppUsageSource } from "../agent-runtime/usage.js";
+import { recordRuntimeToolUsage, recordRuntimeUsage, type AppUsageSource, type ToolUsagePayer } from "../agent-runtime/usage.js";
 import { verifyV2Webhook } from "../agent-runtime/webhooks.js";
 import { recordWorkspaceThreadStreaming } from "../thread-status.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
@@ -39,7 +39,10 @@ interface RuntimeEvent {
     runId?: unknown;
     actor?: unknown;
     model?: unknown;
+    provider?: unknown;
     kind?: unknown;
+    billingMode?: unknown;
+    costUsd?: unknown;
     cacheRead?: unknown;
     input?: unknown;
     output?: unknown;
@@ -51,7 +54,7 @@ interface RuntimeEvent {
 }
 
 async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
-  if (event.type !== "usage.recorded") return new Response(null, { status: 204 });
+  if (event.type !== "usage.recorded" && event.type !== "usage.tool_recorded") return new Response(null, { status: 204 });
   const data = event.data;
   const appId = text(data?.context?.app);
   const orgId = text(data?.context?.org);
@@ -69,10 +72,27 @@ async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
     ? await org.getWorkerScript(appId.slice(0, -suffix.length)) : null;
   if (!script || script.workspace_id !== workspaceId) {
     recordObservabilityEvent(env, { event: "app_agent_usage_mismatch", component: "app_agents",
-      operation: "usage.recorded", status: "refused", severity: "warn", orgId, workspaceId, statusCode: 409 });
+      operation: event.type, status: "refused", severity: "warn", orgId, workspaceId, statusCode: 409 });
     return Response.json({ error: "Event does not match an app in this organization and workspace" }, { status: 409 });
   }
-  return recordUsageEvent(env, event, null, { appId, billing });
+  const app = { appId, billing } satisfies AppUsageSource;
+  return event.type === "usage.tool_recorded" ? recordToolUsageEvent(env, event, { app }) : recordUsageEvent(env, event, null, app);
+}
+
+async function recordToolUsageEvent(env: RouteContext["env"], event: RuntimeEvent, payer: ToolUsagePayer) {
+  const data = event.data;
+  const kind = text(data?.kind);
+  const model = text(data?.model);
+  const provider = text(data?.provider);
+  if (!kind || !model || !provider || (data?.billingMode !== "platform" && data?.billingMode !== "byok") ||
+      typeof data.costUsd !== "number" || !Number.isFinite(data.costUsd) || data.costUsd < 0) {
+    return Response.json({ error: "Invalid v2 tool usage event" }, { status: 400 });
+  }
+  await recordRuntimeToolUsage(env, `v2:${text(event.id)}`, {
+    agentId: text(data.agentId), actor: text(data.actor), context: data.context,
+    kind, model, provider, billingMode: data.billingMode, costUsd: data.costUsd, at: Number(event.createdAt),
+  }, payer);
+  return new Response(null, { status: 204 });
 }
 
 async function recordUsageEvent(env: RouteContext["env"], event: RuntimeEvent, keyScope: string | null, app?: AppUsageSource) {
@@ -105,7 +125,7 @@ async function recordUsageEvent(env: RouteContext["env"], event: RuntimeEvent, k
   return new Response(null, { status: 204 });
 }
 
-/** Receives usage and run lifecycle events from Chiridion's dedicated hosted v2 tenant. */
+/** Receives model usage, tool fees and run lifecycle events from Chiridion's dedicated hosted v2 tenant. */
 export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteContext, "req" | "env"> & Partial<Pick<RouteContext, "ctx">>): Promise<Response> {
   const secret = env.AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET?.trim();
   const tenant = env.AGENT_RUNTIME_V2_TENANT?.trim();
@@ -145,6 +165,9 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
   if (thread?.workspace_id !== workspaceId || runtime?.agentId !== agentId ||
       runtime.runtimeVersion !== "v2") {
     return Response.json({ error: "Event does not match a v2 thread" }, { status: 409 });
+  }
+  if (event.type === "usage.tool_recorded") {
+    return recordToolUsageEvent(env, event, { thread: { keyScope: runtime.keyScope ?? HOSTED_KEY_SCOPE, model: runtime.model } });
   }
   if (event.type !== "usage.recorded") {
     const scheduled = thread.source === "scheduled";

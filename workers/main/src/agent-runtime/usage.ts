@@ -8,6 +8,11 @@
  * org's own (BYOK), its model providers (custom endpoint, Bedrock's OpenAI
  * models) included: their declared price is only the estimate the in-DO loop
  * records too.
+ *
+ * v2 also reports a tool's own fee in its own event (`usage.tool_recorded`,
+ * opt-in: one per answered web search, at its provider's catalog price). Each
+ * becomes a `capability` row at that price, charged when the run's model
+ * usage would be (toolUsageRowFor).
  */
 import type { UsageRecordInput } from "../identity/org-do";
 import type { Env } from "../types.js";
@@ -48,6 +53,19 @@ export interface RuntimeUsageRecorded {
   at?: number;
 }
 
+/** One per tool fee camelRun reports (`usage.tool_recorded`), never part of `usage.recorded`. */
+export interface RuntimeToolUsageRecorded {
+  agentId: string;
+  actor: string;
+  context?: Record<string, unknown>;
+  kind: string;
+  model: string;
+  provider: string;
+  billingMode: "platform" | "byok";
+  costUsd: number;
+  at: number;
+}
+
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
 
@@ -62,6 +80,17 @@ function usageKindOf(kind: string | undefined): "llm" | "audio" | "image" | "unk
 export interface AppUsageSource {
   appId: string;
   billing: "hosted" | "byok";
+}
+
+export type ToolUsagePayer =
+  | { thread: { keyScope: string | null; model: string | null } }
+  | { app: AppUsageSource };
+
+/** camelCode's free model, or an earlier one (its usage can arrive late): never charged to credits. */
+export function isCreditFreeRuntimeModel(runtimeModel: string): boolean {
+  const model = runtimeModel.replace(/:nitro$/, "");
+  return [CAMEL_CODE_RUNTIME_MODEL, ...PREVIOUS_CAMEL_CODE_RUNTIME_MODELS]
+    .some((free) => model === free.replace(/:nitro$/, ""));
 }
 
 /** The usage_log row an event becomes (the provider and model as chiridion names them). */
@@ -79,12 +108,7 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
   // chiridion's usage and pricing name Bedrock `bedrock`, its OpenAI models'
   // scope model providers (`bedrock-openai-<region>`) included.
   if (provider === "amazon-bedrock" || provider.startsWith("bedrock-openai-")) provider = "bedrock";
-  const runtimeModel = `${provider}/${model}`.replace(/:nitro$/, "");
-  // Delayed usage from earlier camelCode models also stays credit-free.
-  const freeTier = [
-    CAMEL_CODE_RUNTIME_MODEL,
-    ...PREVIOUS_CAMEL_CODE_RUNTIME_MODELS,
-  ].some((free) => runtimeModel === free.replace(/:nitro$/, ""));
+  const freeTier = isCreditFreeRuntimeModel(`${provider}/${model}`);
   const context = data.context ?? {};
   return {
     workspace_id: text(context.workspace),
@@ -117,6 +141,55 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     source: "agent_runtime",
     source_id: eventId,
   } satisfies UsageRecordInput;
+}
+
+/**
+ * The usage_log row a tool fee becomes, at camelRun's price (never repriced).
+ * `billing_source` says who paid the tool's provider: camelAI's tenant on the
+ * platform key (`hosted`) or the org's own key (`byok`, at $0). It is charged
+ * to credits only when the run's model usage is: a hosted thread not on
+ * camelCode's free model, or a hosted app, and never for enterprise. A BYOK
+ * run's platform fee is camelAI's cost, recorded but not charged: BYOK never
+ * consumes credits, and nothing would stop its balance from going negative.
+ */
+export function toolUsageRowFor(eventId: string, data: RuntimeToolUsageRecorded, org: { billing_status?: unknown } | null, payer: ToolUsagePayer) {
+  const isApp = "app" in payer;
+  const chargeableRun = isApp ? payer.app.billing === "hosted"
+    : payer.thread.keyScope === HOSTED_KEY_SCOPE && !isCreditFreeRuntimeModel(payer.thread.model ?? "");
+  const context = data.context ?? {};
+  return {
+    workspace_id: text(context.workspace),
+    user_id: text(data.actor),
+    thread_id: isApp ? `app:${payer.app.appId}` : text(context.thread),
+    model: text(data.model) || "unknown",
+    provider: text(data.provider) || "unknown",
+    billing_source: data.billingMode === "byok" ? "byok" : "hosted",
+    credit_chargeable: data.billingMode === "platform" && chargeableRun && org?.billing_status !== "enterprise",
+    usage_kind: "capability",
+    usage_surface: isApp ? "app_agent" : "agent",
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    cost_usd: data.costUsd,
+    duration_ms: 0,
+    created_at_ms: data.at,
+    source: "agent_runtime",
+    source_id: eventId,
+  } satisfies UsageRecordInput;
+}
+
+/**
+ * Record one tool fee; false when it names no org (acknowledged all the same).
+ * Unlike a model response it leaves the thread's running lease alone.
+ */
+export async function recordRuntimeToolUsage(env: Env, eventId: string, data: RuntimeToolUsageRecorded, payer: ToolUsagePayer): Promise<boolean> {
+  const orgId = text(data.context?.org);
+  if (!orgId) return false;
+  const org = env.ORG.get(env.ORG.idFromName(orgId));
+  const info = await org.getInfo();
+  await org.recordUsage(toolUsageRowFor(eventId, data, info, payer));
+  return true;
 }
 
 /** Record one event's usage; false when it names no org chiridion can bill (acknowledged all the same). */

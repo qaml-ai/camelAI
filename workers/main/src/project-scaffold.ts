@@ -19,12 +19,12 @@ export const PROJECT_SCAFFOLD_TEMPLATES: readonly ProjectScaffoldTemplate[] = [
   "data-analysis",
 ];
 
-// Keep this runtime facade aligned with
-// sandbox/create-worker/templates/starter/app/lib/connections.ts. The deployed
-// CONNECTIONS binding is a WorkerEntrypoint RPC stub: dynamic property access
-// such as env.CONNECTIONS[alias] is interpreted as an RPC method named after
-// the alias. Apps must route method-style calls through invoke(), which this
-// helper does while preserving normal fetch(input, init) ergonomics.
+// tests/project-connections-helper.test.ts exercises this source as seeded.
+// The deployed CONNECTIONS binding is a WorkerEntrypoint RPC stub: dynamic
+// property access such as env.CONNECTIONS[alias] is interpreted as an RPC
+// method named after the alias. Apps must route method-style calls through
+// invoke(), which this helper does while preserving normal fetch(input, init)
+// ergonomics.
 const PROJECT_CONNECTIONS_HELPER_SOURCE = `type ConnectionMethodCatalogEntry = {
   alias: string;
   connection: {

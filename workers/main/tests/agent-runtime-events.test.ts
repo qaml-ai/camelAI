@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
-import { CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
+import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
 import { runtimeAgentThreadKey } from "../src/agent-runtime/thread-runtime";
 import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
 import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-funding";
@@ -151,9 +151,12 @@ describe("POST /agent-runtime/events/v2", () => {
   it.each([
     { reason: "org key scope", orgScope: true },
     { reason: "free camelCode model", model: CAMEL_CODE_RUNTIME_MODEL },
+    // An earlier camelCode model, stored with its `:nitro` route suffix.
+    { reason: "previous camelCode model", model: PREVIOUS_CAMEL_CODE_RUNTIME_MODEL },
     { reason: "BYOK tool", toolByok: true },
     { reason: "enterprise org", enterprise: true },
   ])("records the tool cost without charging credits for a $reason", async ({ orgScope, model, toolByok, enterprise }) => {
+    expect(PREVIOUS_CAMEL_CODE_RUNTIME_MODEL).toMatch(/:nitro$/);
     const { event, send, orgStub, agentId, orgId, threadId } = await setupToolUsage();
     if (orgScope || model) {
       await orgStub.setThreadRuntimeAgent(threadId, {
@@ -161,10 +164,15 @@ describe("POST /agent-runtime/events/v2", () => {
       });
     }
     if (enterprise) await orgStub.updateBillingState({ billing_status: "enterprise" });
+    // The platform fee (or, for the BYOK tool, the org's own key at $0).
+    expect(event.data.billingMode).toBe("platform");
     const data = toolByok ? { ...event.data, billingMode: "byok", costUsd: 0, cost: { usd: 0, source: "catalog" } } : event.data;
+    // A redelivery of the same event id inserts nothing.
+    expect((await send({ ...event, data })).status).toBe(204);
     expect((await send({ ...event, data })).status).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toMatchObject([{
-      source_id: `v2:${event.id}`, cost_usd: toolByok ? 0 : 0.00025, credit_chargeable: 0, billing_source: toolByok ? "byok" : "hosted",
+      source_id: `v2:${event.id}`, usage_kind: "capability", usage_surface: "agent",
+      cost_usd: toolByok ? 0 : 0.00025, credit_chargeable: 0, billing_source: toolByok ? "byok" : "hosted",
     }]);
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
   });
@@ -187,12 +195,17 @@ describe("POST /agent-runtime/events/v2", () => {
     expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
     for (const billing of ["hosted", "byok"]) {
       const id = eventId();
+      // A redelivery of the same event id inserts nothing.
       expect((await send({ ...event, id, data: { ...data, context: { ...context, billing } } })).status).toBe(204);
-      expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
-        source_id: `v2:${id}`, usage_kind: "capability", usage_surface: "app_agent", thread_id: `app:${app}`,
+      expect((await send({ ...event, id, data: { ...data, context: { ...context, billing } } })).status).toBe(204);
+      const rows = (await orgStub.getUsageLog()).entries.filter((entry) => entry.source_id === `v2:${id}`);
+      expect(rows).toMatchObject([{
+        usage_kind: "capability", usage_surface: "app_agent", thread_id: `app:${app}`,
         model: "browser:chromium", cost_usd: 0.001, credit_chargeable: billing === "hosted" ? 1 : 0, billing_source: "hosted",
-      }));
+      }]);
     }
+    // Only the hosted app's fee is charged.
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0.001);
   });
 
   it("checks app ownership and bills each app event once without touching the thread", async () => {

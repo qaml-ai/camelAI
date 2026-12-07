@@ -20,6 +20,11 @@ export interface DynamicAppUsageSummary {
   maxDbSizeBytes: number;
   /** Actual enforced quota trips; advisory would_block records are excluded. */
   quotaTrips: number;
+  /** The most recent enforced limit (e.g. `active_hours`, `daily_rows_written`, `usage_guard`), '' when none. */
+  lastLimit: string;
+  /** Usage and cap recorded with that limit (same units as the limit). */
+  lastLimitObserved: number;
+  lastLimitCap: number;
   lazyMigrationHits: number;
 }
 
@@ -98,6 +103,9 @@ export function buildDynamicAppUsageSql(input: {
     "  sum(if(blob3 != 'quota_trip', double3 * _sample_interval, 0)) AS totalDurationMs,",
     "  max(if(blob3 != 'quota_trip', double4, 0)) AS maxDbSizeBytes,",
     "  sum(if(blob3 = 'quota_trip' AND blob6 = 'enforced', _sample_interval, 0)) AS quotaTrips,",
+    "  argMax(if(blob3 = 'quota_trip' AND blob6 = 'enforced', blob7, ''), if(blob3 = 'quota_trip' AND blob6 = 'enforced', toUnixTimestamp(timestamp), 0)) AS lastLimit,",
+    "  argMax(if(blob3 = 'quota_trip' AND blob6 = 'enforced', double7, 0.0), if(blob3 = 'quota_trip' AND blob6 = 'enforced', toUnixTimestamp(timestamp), 0)) AS lastLimitObserved,",
+    "  argMax(if(blob3 = 'quota_trip' AND blob6 = 'enforced', double8, 0.0), if(blob3 = 'quota_trip' AND blob6 = 'enforced', toUnixTimestamp(timestamp), 0)) AS lastLimitCap,",
     "  sum(if(blob3 = 'lazy_migration_hit', _sample_interval, 0)) AS lazyMigrationHits",
     `FROM ${dataset}`,
     `WHERE ${filters.join(' AND ')}`,
@@ -146,6 +154,9 @@ export async function queryDynamicAppUsage(
     totalDurationMs: Number(row.totalDurationMs ?? 0),
     maxDbSizeBytes: Number(row.maxDbSizeBytes ?? 0),
     quotaTrips: Number(row.quotaTrips ?? 0),
+    lastLimit: String(row.lastLimit ?? ''),
+    lastLimitObserved: Number(row.lastLimitObserved ?? 0),
+    lastLimitCap: Number(row.lastLimitCap ?? 0),
     lazyMigrationHits: Number(row.lazyMigrationHits ?? 0),
   }));
 }

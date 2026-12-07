@@ -5,6 +5,13 @@ import {
   type UsageGuardStatus,
 } from "../../main/src/usage-guard-state.js";
 import { resolveUsageGuardQuotaTier } from "./quota-tier.js";
+import {
+  emitAppUsageMetric,
+  isProtectedQuotaApp,
+  orgQuotaOverride,
+  PROTECTED_CEILING_FACTOR,
+  type AppTierQuotaEnv,
+} from "../../dispatcher/src/dynamic/quota-policy.js";
 import type { AppQuotaTier } from "../../main/src/dynamic-worker-registry.js";
 import { evaluateUsage, estimatedSqliteCostUsd, USAGE_GUARD_POLICY_VERSION, type UsageWindow } from "./policy.js";
 import { isDynamicRuntimeMode } from "../../main/src/dynamic-worker-registry.js";
@@ -19,7 +26,11 @@ import {
   type NamespaceOwnerResolver,
 } from "./telemetry.js";
 
-interface Env {
+interface Env extends Pick<AppTierQuotaEnv, "APP_QUOTA_PROTECTED_ORG_SLUGS" | "APP_QUOTA_ORG_OVERRIDES"> {
+  /** Owner-visible app logs (WorkerLogsDO in chiridion-app): the suspension notice is written there. */
+  WORKER_LOGS?: DurableObjectNamespace;
+  /** Same dataset the dispatcher meters into: guard suspensions become enforced quota_trip records (dashboard alert + metrics). */
+  APP_USAGE_AE?: AnalyticsEngineDataset;
   APP_DB: D1Database;
   APP_KV: KVNamespace;
   CF_ACCOUNT_ID: string;
@@ -236,6 +247,7 @@ async function suspendApp(env: Env, state: GuardStateRow, reason: string, decisi
       } catch (error) {
         console.error("Failed to append usage guard suspension event", error);
       }
+      await noticeSuspension(env, state, reason, decision, now);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       const retryDelay = Math.min(30 * 60_000, 60_000 * 2 ** Math.min(attempt - 1, 5));
@@ -272,6 +284,51 @@ async function suspendApp(env: Env, state: GuardStateRow, reason: string, decisi
   }
 }
 
+/** Owner-facing explanation of a usage guard suspension. */
+export function suspensionNotice(reason: string, decision: unknown): string {
+  const window = (decision as { window?: { windowMinutes?: number; estimatedCostUsd?: number; rowsRead?: number; rowsWritten?: number } } | null)?.window;
+  const span = window?.windowMinutes === 1440 ? "24 hours" : window?.windowMinutes === 60 ? "hour" : "15 minutes";
+  const usage = window
+    ? ` In the last ${span} it read ${Math.round(window.rowsRead ?? 0).toLocaleString("en-US")} and wrote ${Math.round(window.rowsWritten ?? 0).toLocaleString("en-US")} database rows (about $${(window.estimatedCostUsd ?? 0).toFixed(2)} of database usage).`
+    : "";
+  const severity = reason === "catastrophic_sqlite_usage" ? "far above" : "above";
+  return `[camelAI limit] This app was paused because its database usage was ${severity} its plan's safety limit.${usage} Its data is kept. Redeploy the app to resume it (it then runs on a one-hour probation), and reduce how often it reads or writes; upgrade the plan in Settings > Organization > Billing for higher limits.`;
+}
+
+async function noticeSuspension(env: Env, state: GuardStateRow, reason: string, decision: unknown, now: number): Promise<void> {
+  const window = (decision as { window?: { estimatedCostUsd?: number } } | null)?.window;
+  // The dashboard alert compares this record's tier with the app's current tier, so use the real one.
+  let quotaTier: AppQuotaTier = "free";
+  try {
+    const raw = await env.APP_KV.get(`script:${state.dispatch_script_name}`);
+    if (raw) quotaTier = resolveUsageGuardQuotaTier((JSON.parse(raw) as { quota_tier?: string }).quota_tier);
+  } catch {}
+  console.warn("[usage-guard] app_limit_enforced", {
+    event: "app_limit_enforced", app: state.dispatch_script_name, limit: "usage_guard", reason,
+  });
+  emitAppUsageMetric(env.APP_USAGE_AE, {
+    dispatchScriptName: state.dispatch_script_name,
+    orgId: state.org_id,
+    eventKind: "quota_trip",
+    quotaMode: "enforced",
+    quotaTier,
+    scope: "app",
+    reason: "usage_guard",
+    quotaObserved: window?.estimatedCostUsd ?? 0,
+  });
+  if (!env.WORKER_LOGS) return;
+  try {
+    const stub = env.WORKER_LOGS.get(env.WORKER_LOGS.idFromName(state.dispatch_script_name)) as unknown as {
+      ingestLogs(events: Array<{ timestamp: number; level: string; message: string | null; exception: string | null; scriptVersion: string | null }>): Promise<void>;
+    };
+    await stub.ingestLogs([{ timestamp: now, level: "error", message: suspensionNotice(reason, decision), exception: null, scriptVersion: null }]);
+  } catch (error) {
+    console.error("[usage-guard] failed to write the suspension notice to the app logs", {
+      app: state.dispatch_script_name, error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 async function storeEvaluations(db: D1Database, appId: string, windows: UsageWindow[], now: number): Promise<void> {
   const nonZeroWindows = windows.filter((window) => window.rowsRead > 0 || window.rowsWritten > 0);
   if (nonZeroWindows.length === 0) return;
@@ -304,25 +361,61 @@ export interface RunUsageGuardDeps {
  * `quota_tier` field the dispatcher reads. One bulk KV read per run (100 keys
  * per call), never per app per request. Missing/unparseable/unknown -> free.
  */
-export async function resolveQuotaTiers(kv: KVNamespace, scriptNames: string[]): Promise<Map<string, AppQuotaTier>> {
-  const tiers = new Map<string, AppQuotaTier>();
+export async function resolveQuotaTiers(kv: KVNamespace, scriptNames: string[], policyEnv: GuardPolicyEnv = {}): Promise<Map<string, AppQuotaTier>> {
+  const policies = await resolveGuardPolicies(kv, scriptNames, policyEnv);
+  return new Map([...policies].map(([name, policy]) => [name, policy.tier]));
+}
+
+type GuardPolicyEnv = Pick<AppTierQuotaEnv, "APP_QUOTA_PROTECTED_ORG_SLUGS" | "APP_QUOTA_ORG_OVERRIDES">;
+
+export interface GuardTierPolicy {
+  tier: AppQuotaTier;
+  /** Threshold multiplier: PROTECTED_CEILING_FACTOR for protected orgs, N for an `Nx` org override, else 1. */
+  factor: number;
+  protectedOrg: boolean;
+}
+
+/**
+ * Tier and threshold multiplier per script. Protected orgs are no longer exempt:
+ * they get a ceiling of PROTECTED_CEILING_FACTOR x their tier's thresholds. An
+ * `exempt` org override is the only way to skip the guard entirely.
+ */
+export async function resolveGuardPolicies(kv: KVNamespace, scriptNames: string[], policyEnv: GuardPolicyEnv = {}): Promise<Map<string, GuardTierPolicy>> {
+  const policies = new Map<string, GuardTierPolicy>();
   for (let i = 0; i < scriptNames.length; i += 100) {
     const chunk = scriptNames.slice(i, i + 100);
     const records = await kv.get(chunk.map((name) => `script:${name}`), "text");
     for (const name of chunk) {
       const raw = records.get(`script:${name}`);
       let tier: string | undefined;
+      let orgSlug: string | undefined;
       if (raw) {
         try {
-          tier = (JSON.parse(raw) as { quota_tier?: string }).quota_tier;
+          const parsed = JSON.parse(raw) as { quota_tier?: string; org_slug?: string };
+          tier = parsed.quota_tier;
+          orgSlug = parsed.org_slug;
         } catch {
           console.error("[usage-guard] unparseable registry record; treating as free tier", { app: name });
         }
       }
-      tiers.set(name, resolveUsageGuardQuotaTier(tier));
+      const resolved = resolveUsageGuardQuotaTier(tier);
+      const override = orgQuotaOverride(policyEnv, name, orgSlug);
+      const protectedOrg = isProtectedQuotaApp(policyEnv, name, orgSlug);
+      if (override?.kind === "exempt") {
+        policies.set(name, { tier: "exempt", factor: 1, protectedOrg });
+        continue;
+      }
+      const multiplier = override?.kind === "multiplier" ? override.factor : 1;
+      // A registry "exempt" tier on a protected app still gets the ceiling, on the Enterprise base.
+      const baseTier: AppQuotaTier = protectedOrg && resolved === "exempt" ? "enterprise" : resolved;
+      policies.set(name, {
+        tier: baseTier,
+        factor: (protectedOrg ? PROTECTED_CEILING_FACTOR : 1) * multiplier,
+        protectedOrg,
+      });
     }
   }
-  return tiers;
+  return policies;
 }
 
 /** One app's outcome this run, for the run summary. */
@@ -454,7 +547,7 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
       });
     }
 
-    const quotaTiers = await resolveQuotaTiers(env.APP_KV, statesResult.results.map((state) => state.dispatch_script_name));
+    const quotaPolicies = await resolveGuardPolicies(env.APP_KV, statesResult.results.map((state) => state.dispatch_script_name), env);
     const sourceCounts = { durableObjects: 0, analyticsEngine: 0, both: 0 };
     for (const state of statesResult.results) {
       if (state.status === "suspended") continue;
@@ -483,8 +576,9 @@ export async function runUsageGuard(env: Env, now = Date.now(), deps: RunUsageGu
         });
       }
       await storeEvaluations(env.APP_DB, state.app_id, windows, now);
-      const tier = quotaTiers.get(state.dispatch_script_name) ?? "free";
-      const decision = evaluateUsage(windows, tier);
+      const policy = quotaPolicies.get(state.dispatch_script_name) ?? { tier: "free" as AppQuotaTier, factor: 1, protectedOrg: false };
+      const tier = policy.tier;
+      const decision = evaluateUsage(windows, tier, policy.factor);
       const probation = state.status === "probation" && (state.probation_until ?? 0) > now;
       decisions.push(decisionLine(state, tier, windows, decision.action, decision.action === "none" ? null : decision.reason));
 

@@ -3,7 +3,7 @@ import { QUOTA_LIMITS_BY_TIER } from "../../dispatcher/src/dynamic/quota-policy.
 import { resolveUsageGuardQuotaTier } from "./quota-tier.js";
 import type { ScriptUsage } from "./telemetry.js";
 
-export const USAGE_GUARD_POLICY_VERSION = "2026-11-29-v2-tiers";
+export const USAGE_GUARD_POLICY_VERSION = "2026-12-07-v3-protected-ceiling";
 
 export interface UsageWindow extends ScriptUsage {
   windowMinutes: 15 | 60 | 1440;
@@ -59,8 +59,18 @@ export interface Thresholds {
  *
  * `exempt` has no thresholds (null): never warned or suspended.
  */
-export function thresholdsFor(tier: AppQuotaTier, windowMinutes: 15 | 60 | 1440): Thresholds | null {
+export function thresholdsFor(tier: AppQuotaTier, windowMinutes: 15 | 60 | 1440, factor = 1): Thresholds | null {
   if (tier === "exempt") return null;
+  if (factor !== 1) {
+    // Protected orgs (ceiling) and per-org `Nx` overrides scale every threshold.
+    const base = thresholdsFor(tier, windowMinutes)!;
+    return {
+      warn: base.warn * factor,
+      suspend: base.suspend * factor,
+      catastrophic: base.catastrophic * factor,
+      rawWriteLimit: base.rawWriteLimit * factor,
+    };
+  }
   const limits = QUOTA_LIMITS_BY_TIER[resolveUsageGuardQuotaTier(tier) as Exclude<AppQuotaTier, "exempt">];
   const dailyUsd = limits.maxRowsWrittenPerDay / 1_000_000 + limits.maxRowsReadPerDay / 1_000_000 * 0.001;
   const free24 = BASE_THRESHOLDS[1440];
@@ -85,14 +95,14 @@ export function estimatedSqliteCostUsd(usage: Pick<ScriptUsage, "rowsRead" | "ro
   return usage.rowsWritten / 1_000_000 + usage.rowsRead / 1_000_000 * 0.001;
 }
 
-export function evaluateUsage(windows: UsageWindow[], tier: AppQuotaTier = "free"): PolicyDecision {
+export function evaluateUsage(windows: UsageWindow[], tier: AppQuotaTier = "free", factor = 1): PolicyDecision {
   if (tier === "exempt") return { action: "none" };
   let warning: UsageWindow | null = null;
   let suspension: UsageWindow | null = null;
   let catastrophic: UsageWindow | null = null;
 
   for (const window of windows) {
-    const thresholds = thresholdsFor(tier, window.windowMinutes)!;
+    const thresholds = thresholdsFor(tier, window.windowMinutes, factor)!;
     if (window.estimatedCostUsd >= thresholds.warn && (!warning || window.estimatedCostUsd > warning.estimatedCostUsd)) {
       warning = window;
     }

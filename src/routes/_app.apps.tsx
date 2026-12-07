@@ -23,6 +23,7 @@ import {
   type DynamicAppUsageSummary,
 } from '../../workers/main/src/dynamic-usage-analytics';
 import { orgBillingToQuotaTier } from '../../workers/main/src/dynamic-worker-registry';
+import { describeEnforcedLimit } from '../../workers/main/src/app-quota-alert-types';
 
 function resolveAppUsageDataset(env: CloudflareEnv): string | null {
   const ns = env.CF_DISPATCH_NAMESPACE?.trim().toLowerCase();
@@ -68,6 +69,9 @@ async function loadOrgAppUsageMap(
         quotaTrips: row.quotaTrips,
         rowsRead: row.rowsRead,
         rowsWritten: row.rowsWritten,
+        ...(row.quotaTrips > 0 && row.lastLimit
+          ? { limitSummary: describeEnforcedLimit(row.lastLimit, row.lastLimitObserved, row.lastLimitCap) }
+          : {}),
       });
     }
     return usageMap;

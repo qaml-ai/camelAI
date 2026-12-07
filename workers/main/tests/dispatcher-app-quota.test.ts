@@ -364,10 +364,12 @@ describe('per-app daily quota', () => {
       expect(checkAppRunawayQuota(input, { APP_TIER_QUOTA_MODE: 'enforce' })).toBeUndefined();
     });
 
-    it('keeps protected apps exempt even when their stored tier is Free', async () => {
+    it('exempts protected apps from their tier and the runaway cap, but holds them to the 10x Enterprise ceiling', async () => {
       const env = { APP_TIER_QUOTA_MODE: 'enforce', APP_TIER_QUOTA_ENFORCE_LIMITS: 'daily_rows_written', APP_QUOTA_PROTECTED_ORG_SLUGS: 'seclock' };
+      const under = { tier: 'free' as const, day: 1, rowsRead: 0, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN * 2, dispatchScriptName: 'inventory--seclock' };
+      expect(checkAppQuota(under, env)).toMatchObject({ over: false });
       const input = { tier: 'free' as const, day: 1, rowsRead: RUNAWAY_DAILY_ROWS_READ * 100, rowsWritten: RUNAWAY_DAILY_ROWS_WRITTEN * 100, dispatchScriptName: 'inventory--seclock' };
-      expect(checkAppQuota(input, env)).toMatchObject({ over: false });
+      expect(checkAppQuota(input, env)).toMatchObject({ over: true, reason: 'app_daily_rows_written', limit: 100_000_000 });
       expect(checkAppQuota(input, env).runaway).toBeUndefined();
       const { ns, env: sharedEnv } = makeAppQuotaNamespace({ mode: 'observe' });
       sharedEnv.APP_QUOTA_PROTECTED_ORG_SLUGS = 'acme';

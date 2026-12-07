@@ -2,7 +2,7 @@
 
 Hosted apps (Dynamic Workers served by `chiridion-dispatcher`) run under three kinds of limit.
 
-**Production state: observe-only.** Only the daily row limits (rows written and read per day) block, as they did before these limits were added. Every other limit, the always-on cap, the protected ceiling and the usage guard record what they *would* block (`would_block` metrics, guard `observe_*` decisions) and change nothing. "Turning it on" below lists the switches.
+**Production state (after the turn-on change): enforced.** Before it: Only the daily row limits (rows written and read per day) block, as they did before these limits were added. Every other limit, the always-on cap, the protected ceiling and the usage guard record what they *would* block (`would_block` metrics, guard `observe_*` decisions) and change nothing. "Turning it on" below lists the switches.
 
 | | What | Who | Where |
 |---|---|---|---|

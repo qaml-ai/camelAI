@@ -35,9 +35,11 @@
 		"BEDROCK_REGION": "us-west-2",
 			"EMAIL_FROM_ADDRESS": "no-reply@mail.camelai.com",
 			"WORKSPACE_EMAIL_DOMAIN": "camelai.dev",
+			"AUTOCOMPLETE_WEBSITE_ORIGIN": "http://localhost:3001",
 			"DISCORD_CHANNEL_ENABLED": "false",
 			"DISCORD_CLIENT_ID": "SET_IN_DISCORD_DEVELOPER_PORTAL"
 			// CF_GATEWAY_TOKEN and optional CF_GATEWAY_BASE_URL are set via .dev.vars for local dev
+			// AUTOCOMPLETE_API_KEY is set privately in .env.local for local dev (never committed)
 		},
 	"assets": {
 		"binding": "ASSETS",

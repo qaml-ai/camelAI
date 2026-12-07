@@ -53,6 +53,7 @@
     "CF_GATEWAY_NAME": "chiridion",
     "CF_DISPATCH_NAMESPACE": "chiridion-platform-staging",
     "WORKER_BASE_URL": "https://staging.camelai.dev",
+    "AUTOCOMPLETE_WEBSITE_ORIGIN": "https://staging.camelai.dev",
     "EMAIL_FROM_ADDRESS": "agent-staging@camelai.dev",
     "WORKSPACE_EMAIL_DOMAIN": "camelai.dev",
     "DISCORD_CHANNEL_ENABLED": "true",

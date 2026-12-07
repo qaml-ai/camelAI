@@ -59,6 +59,7 @@
     "CF_GATEWAY_NAME": "chiridion",
     "CF_DISPATCH_NAMESPACE": "chiridion-platform",
     "WORKER_BASE_URL": "https://camelai.dev",
+    "AUTOCOMPLETE_WEBSITE_ORIGIN": "https://camelai.dev",
     "EMAIL_FROM_ADDRESS": "no-reply@mail.camelai.com",
     "WORKSPACE_EMAIL_DOMAIN": "camelai.dev",
     "DISCORD_CHANNEL_ENABLED": "true",

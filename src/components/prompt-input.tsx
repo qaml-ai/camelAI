@@ -1,6 +1,12 @@
 'use client';
 
 import { memo, useMemo, useRef, useState, useCallback, useEffect } from 'react';
+import type {
+  AvailabilityProvider,
+  ChatMessage,
+  CompletionProvider,
+} from '@hyperwrite/autocomplete';
+import { Autocomplete } from '@hyperwrite/autocomplete/react';
 import { ArrowUp, Square, Loader2, Plus, Mic } from 'lucide-react';
 import {
   InputGroup,
@@ -34,6 +40,16 @@ import {
   slugForMentionable,
   filterMentionables,
 } from '@/lib/mentions';
+
+export interface PromptInputAutocompleteConfig {
+  enabled: boolean;
+  contextKey: string;
+  messages?: readonly ChatMessage[];
+  systemPrompt?: string;
+  additionalContext?: string;
+  getSuggestions: CompletionProvider;
+  getAvailability?: AvailabilityProvider;
+}
 
 interface PromptInputProps {
   value: string;
@@ -77,6 +93,8 @@ interface PromptInputProps {
   onMentionAddNewClick?: () => void;
   mentionMenuSide?: 'top' | 'bottom';
   onMentionMenuOpenChange?: (open: boolean) => void;
+  // Predictive text inline autocomplete (wraps textarea only)
+  autocomplete?: PromptInputAutocompleteConfig | null;
 }
 
 interface SendButtonProps {
@@ -154,6 +172,7 @@ export function PromptInput({
   onMentionAddNewClick,
   mentionMenuSide = 'top',
   onMentionMenuOpenChange,
+  autocomplete = null,
 }: PromptInputProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -255,6 +274,13 @@ export function PromptInput({
     setCaretPos(ta.selectionStart ?? 0);
   }, [effectiveTextareaRef]);
 
+  const handleAutocompleteValueChange = useCallback((nextValue: string) => {
+    onChange(nextValue);
+    requestAnimationFrame(updateCaretPos);
+    mentionLockoutValueRef.current = null;
+    mentionLockoutCaretRef.current = -1;
+  }, [onChange, updateCaretPos]);
+
   // Track latest value for voice recording callback
   const valueRef = useRef(value);
   valueRef.current = value;
@@ -291,6 +317,13 @@ export function PromptInput({
   const effectivePlaceholder = animatedPlaceholder ?? placeholder;
   const hasUploadingAttachments = attachments.some(a => a.status === 'uploading');
   const hasCompletedAttachments = attachments.some(a => a.status === 'complete');
+  const isAutocompleteEnabled = Boolean(
+    autocomplete?.enabled
+    && !disabled
+    && !isActiveRecording
+    && !isTranscribing
+    && !effectiveMenuOpen
+  );
 
   function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     if (!onFilesSelected || disabled) return;
@@ -538,54 +571,78 @@ export function PromptInput({
               scrollLeft={textareaScroll.left}
               onTextareaSelectionChange={updateCaretPos}
             />
-            <InputGroupTextarea
-              ref={effectiveTextareaRef}
-              value={value}
-              onChange={(e) => {
-                onChange(e.target.value);
-                // Caret state needs to track value changes — onChange fires before selectionStart settles.
-                requestAnimationFrame(updateCaretPos);
-                // Any text edit clears the lockout from a previous Escape.
-                mentionLockoutValueRef.current = null;
-                mentionLockoutCaretRef.current = -1;
-              }}
-              onScroll={(e) => {
-                const nextTop = e.currentTarget.scrollTop;
-                const nextLeft = e.currentTarget.scrollLeft;
-                setTextareaScroll((current) => (
-                  current.top === nextTop && current.left === nextLeft
-                    ? current
-                    : { top: nextTop, left: nextLeft }
-                ));
-              }}
-              onKeyDown={handleKeyDown}
-              onKeyUp={updateCaretPos}
-              onClick={updateCaretPos}
-              onSelect={updateCaretPos}
-              onCompositionStart={() => setIsComposing(true)}
-              onCompositionEnd={() => setIsComposing(false)}
-              onPaste={handlePaste}
-              placeholder={effectivePlaceholder}
-              disabled={disabled || isActiveRecording}
-              autoFocus={autoFocus}
-              onFocus={() => {
-                setIsFocused(true);
-                onFocus?.();
-              }}
-              onBlur={() => {
-                setIsFocused(false);
-                onBlur?.();
-              }}
-              className={cn(
-                'relative z-10 bg-transparent text-base md:text-base p-3.5 max-h-96 overflow-y-auto',
-                'selection:bg-primary/30',
-                isActiveRecording && 'opacity-50',
-              )}
-              style={{
-                minHeight,
-                caretColor: 'var(--foreground)',
-              }}
-            />
+            {(() => {
+              const textareaElement = (
+                <InputGroupTextarea
+                  ref={effectiveTextareaRef}
+                  value={value}
+                  onChange={(e) => {
+                    onChange(e.target.value);
+                    // Caret state needs to track value changes — onChange fires before selectionStart settles.
+                    requestAnimationFrame(updateCaretPos);
+                    // Any text edit clears the lockout from a previous Escape.
+                    mentionLockoutValueRef.current = null;
+                    mentionLockoutCaretRef.current = -1;
+                  }}
+                  onScroll={(e) => {
+                    const nextTop = e.currentTarget.scrollTop;
+                    const nextLeft = e.currentTarget.scrollLeft;
+                    setTextareaScroll((current) => (
+                      current.top === nextTop && current.left === nextLeft
+                        ? current
+                        : { top: nextTop, left: nextLeft }
+                    ));
+                  }}
+                  onKeyDown={handleKeyDown}
+                  onKeyUp={updateCaretPos}
+                  onClick={updateCaretPos}
+                  onSelect={updateCaretPos}
+                  onCompositionStart={() => setIsComposing(true)}
+                  onCompositionEnd={() => setIsComposing(false)}
+                  onPaste={handlePaste}
+                  placeholder={effectivePlaceholder}
+                  disabled={disabled || isActiveRecording}
+                  autoFocus={autoFocus}
+                  onFocus={() => {
+                    setIsFocused(true);
+                    onFocus?.();
+                  }}
+                  onBlur={() => {
+                    setIsFocused(false);
+                    onBlur?.();
+                  }}
+                  className={cn(
+                    'relative z-10 bg-transparent text-base md:text-base p-3.5 max-h-96 overflow-y-auto',
+                    'selection:bg-primary/30',
+                    isActiveRecording && 'opacity-50',
+                  )}
+                  style={{
+                    minHeight,
+                    caretColor: 'var(--foreground)',
+                  }}
+                />
+              );
+
+              if (!autocomplete) {
+                return textareaElement;
+              }
+
+              return (
+                <Autocomplete
+                  value={value}
+                  onValueChange={handleAutocompleteValueChange}
+                  messages={autocomplete.messages}
+                  systemPrompt={autocomplete.systemPrompt}
+                  additionalContext={autocomplete.additionalContext}
+                  contextKey={autocomplete.contextKey}
+                  getSuggestions={autocomplete.getSuggestions}
+                  getAvailability={autocomplete.getAvailability}
+                  enabled={isAutocompleteEnabled}
+                >
+                  {textareaElement}
+                </Autocomplete>
+              );
+            })()}
           </div>
 
           <InputGroupAddon align="block-end" className="justify-between pb-3 px-3">

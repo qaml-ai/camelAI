@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react';
 import { useNavigate, useRevalidator } from 'react-router';
+import { resetAllAutocompleteSessions } from '@/hooks/use-chat-autocomplete';
 
 type AuthActionResponse = {
   success?: boolean;
@@ -55,8 +56,10 @@ export function useLogout() {
   const logout = useCallback(async () => {
     setIsLoggingOut(true);
     setError(undefined);
+    resetAllAutocompleteSessions();
     try {
       const data = await postJsonAction('/api/auth/logout');
+      resetAllAutocompleteSessions();
       if (data.accessLogoutUrl) {
         window.location.assign(data.accessLogoutUrl);
         return;

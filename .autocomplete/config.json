@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "sdk": "@hyperwrite/autocomplete",
+  "sdk_version": "0.5.6",
+  "api_origin": "https://autocomplete.dev",
+  "env_file": ".env.local",
+  "integration_status": "needs_agent",
+  "app_validation": "unverified"
+}

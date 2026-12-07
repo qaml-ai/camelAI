@@ -1,7 +1,7 @@
 import { reactRouter } from '@react-router/dev/vite';
 import { cloudflare, type WorkerConfig } from '@cloudflare/vite-plugin';
 import path from 'node:path';
-import { defineConfig, type DepOptimizationOptions, type Plugin } from 'vite';
+import { defineConfig, loadEnv, type DepOptimizationOptions, type Plugin } from 'vite';
 
 const camelaiBuildId =
   process.env.CAMELAI_BUILD_ID ||
@@ -52,7 +52,10 @@ function suppressUndiciTerminatedErrors(): Plugin {
   };
 }
 
-function withLocalDevVars(config: WorkerConfig): Partial<WorkerConfig> | void {
+function withLocalDevVars(
+  config: WorkerConfig,
+  extraDevVars: Record<string, string> = {},
+): Partial<WorkerConfig> | void {
   const isLocalE2E = process.env.E2E_LOCAL === '1';
   const localAuthBypass = process.env.LOCAL_AUTH_BYPASS;
   const localAuthBypassHosts = process.env.LOCAL_AUTH_BYPASS_HOSTS;
@@ -67,6 +70,8 @@ function withLocalDevVars(config: WorkerConfig): Partial<WorkerConfig> | void {
   const localAppIframeDomain = process.env.LOCAL_APP_IFRAME_DOMAIN;
   // E2E deterministic LLM: route model calls to the local replay stub.
   const testLlmReplayUrl = process.env.TEST_LLM_REPLAY_URL;
+  const autocompleteApiKey = extraDevVars.AUTOCOMPLETE_API_KEY;
+  const autocompleteWebsiteOrigin = extraDevVars.AUTOCOMPLETE_WEBSITE_ORIGIN;
 
   if (
     !localAuthBypass &&
@@ -80,7 +85,9 @@ function withLocalDevVars(config: WorkerConfig): Partial<WorkerConfig> | void {
     !cfWorkerName &&
     !localAppVanityDomain &&
     !localAppIframeDomain &&
-    !testLlmReplayUrl
+    !testLlmReplayUrl &&
+    !autocompleteApiKey &&
+    !autocompleteWebsiteOrigin
   ) {
     return;
   }
@@ -107,11 +114,30 @@ function withLocalDevVars(config: WorkerConfig): Partial<WorkerConfig> | void {
       ...(cfWorkerName ? { CF_WORKER_NAME: cfWorkerName } : {}),
       ...(localAppVanityDomain ? { LOCAL_APP_VANITY_DOMAIN: localAppVanityDomain } : {}),
       ...(localAppIframeDomain ? { LOCAL_APP_IFRAME_DOMAIN: localAppIframeDomain } : {}),
+      ...(autocompleteWebsiteOrigin
+        ? { AUTOCOMPLETE_WEBSITE_ORIGIN: autocompleteWebsiteOrigin }
+        : {}),
+      ...(autocompleteApiKey
+        ? { AUTOCOMPLETE_API_KEY: autocompleteApiKey }
+        : {}),
     },
   };
 }
 
-export default defineConfig(({ command }) => {
+export default defineConfig(({ command, mode }) => {
+  // Load server-only autocomplete local dev vars from .env.local ONLY during
+  // local dev (`serve`), never during production builds.
+  const localAutocompleteVars: Record<string, string> = {};
+  if (command === 'serve') {
+    const loaded = loadEnv(mode, process.cwd(), '');
+    if (loaded.AUTOCOMPLETE_API_KEY?.trim()) {
+      localAutocompleteVars.AUTOCOMPLETE_API_KEY = loaded.AUTOCOMPLETE_API_KEY.trim();
+    }
+    if (loaded.AUTOCOMPLETE_WEBSITE_ORIGIN?.trim()) {
+      localAutocompleteVars.AUTOCOMPLETE_WEBSITE_ORIGIN =
+        loaded.AUTOCOMPLETE_WEBSITE_ORIGIN.trim();
+    }
+  }
   const smithyCoreConfigNodeEntry = path.resolve(
     'node_modules/@smithy/core/dist-es/submodules/config/index.js',
   );
@@ -163,7 +189,8 @@ export default defineConfig(({ command }) => {
     suppressUndiciTerminatedErrors(),
     cloudflare({
       configPath: './wrangler.jsonc',
-      config: withLocalDevVars,
+      config: (workerConfig) =>
+        withLocalDevVars(workerConfig, localAutocompleteVars),
       viteEnvironment: { name: 'ssr' },
       // E2E (E2E_LOCAL=1) runs fully local: disable remote bindings so wrangler
       // dev doesn't open a remote proxy session (which needs a Cloudflare login

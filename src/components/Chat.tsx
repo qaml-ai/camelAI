@@ -56,7 +56,13 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useCamelCodeAllowance } from "@/hooks/use-camel-code-allowance";
 import { APP_BUILD_ID } from "@/lib/app-build-id";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { PromptInput } from "@/components/prompt-input";
+import { PromptInput, type PromptInputAutocompleteConfig } from "@/components/prompt-input";
+import { useChatAutocomplete } from "@/hooks/use-chat-autocomplete";
+import {
+  buildAutocompleteAdditionalContext,
+  CAMELAI_AUTOCOMPLETE_SYSTEM_PROMPT,
+} from "@/lib/autocomplete-context";
+import { buildAutocompleteMessages } from "@/lib/autocomplete-messages";
 import { FloatingTodoList, type TodoItem } from "@/components/floating-todo";
 import {
   AskUserQuestion,
@@ -428,6 +434,10 @@ const EMPTY_WORKER_APPS: WorkerScriptWithCreator[] = [];
 const EMPTY_INTEGRATIONS: Integration[] = [];
 const EMPTY_MENTION_PROJECTS: MentionableProject[] = [];
 const EMPTY_RECENT_THREADS: Thread[] = [];
+const EMPTY_AUTOCOMPLETE_MESSAGES: ReadonlyArray<{
+  role: "user" | "assistant";
+  content: string;
+}> = [];
 
 export function resolveSelectedThreadModel(args: {
   threadId?: string;
@@ -1280,6 +1290,22 @@ export default function Chat({
   const [welcomeInput, setWelcomeInput] = useState(
     () => initialWelcomeInput ?? "",
   );
+  const autocompleteUserId = !readOnly
+    ? (user?.id ?? welcomeData?.userId ?? null)
+    : null;
+  const previousAutocompleteUserIdRef = useRef<string | null>(autocompleteUserId);
+  useEffect(() => {
+    const previousUserId = previousAutocompleteUserIdRef.current;
+    previousAutocompleteUserIdRef.current = autocompleteUserId;
+    if (previousUserId && previousUserId !== autocompleteUserId) {
+      setInput("");
+      setWelcomeInput("");
+    }
+  }, [autocompleteUserId]);
+  const autocompleteMessages = useMemo(
+    () => buildAutocompleteMessages(displayMessages),
+    [displayMessages],
+  );
   const appliedRecentModelScopeRef = useRef<string | null>(null);
   const optimisticThreadModelRef = useRef<{
     threadId: string;
@@ -1993,6 +2019,13 @@ export default function Chat({
     renderedAt: fallbackRenderedAtRef.current,
     group: undefined,
   };
+  const autocompleteEligible = Boolean(
+    autocompleteUserId && !readOnly && !noModelsMessage,
+  );
+  const autocompleteClient = useChatAutocomplete({
+    userId: autocompleteUserId,
+    enabled: autocompleteEligible,
+  });
   const rawMentionConnections = connections ?? resolvedWelcomeData.connections;
   const rawMentionProjects = projects ?? resolvedWelcomeData.projects;
   const [resolvedMentionConnections, setResolvedMentionConnections] = useState<
@@ -2047,6 +2080,64 @@ export default function Chat({
       cancelled = true;
     };
   }, [rawMentionProjects]);
+  const autocompleteAdditionalContext = useMemo(
+    () =>
+      buildAutocompleteAdditionalContext({
+        workspaceName: currentWorkspace?.name,
+        groupName: resolvedWelcomeData.group?.name,
+        connections: resolvedMentionConnections,
+        projects: resolvedMentionProjects,
+      }),
+    [
+      currentWorkspace?.name,
+      resolvedMentionConnections,
+      resolvedMentionProjects,
+      resolvedWelcomeData.group?.name,
+    ],
+  );
+  const activeComposerAutocomplete = useMemo<PromptInputAutocompleteConfig | null>(() => {
+    if (!autocompleteClient || !autocompleteUserId) return null;
+    return {
+      enabled: autocompleteEligible && !isLoadingMessages,
+      contextKey: `${autocompleteUserId}:${currentOrg?.id ?? "org"}:${resolvedWorkspaceId}:${threadId ?? "new"}`,
+      messages: autocompleteMessages,
+      systemPrompt: CAMELAI_AUTOCOMPLETE_SYSTEM_PROMPT,
+      additionalContext: autocompleteAdditionalContext,
+      getSuggestions: autocompleteClient.getSuggestions,
+      getAvailability: autocompleteClient.getAvailability,
+    };
+  }, [
+    autocompleteAdditionalContext,
+    autocompleteClient,
+    autocompleteEligible,
+    autocompleteMessages,
+    autocompleteUserId,
+    currentOrg?.id,
+    isLoadingMessages,
+    resolvedWorkspaceId,
+    threadId,
+  ]);
+  const welcomeComposerAutocomplete = useMemo<PromptInputAutocompleteConfig | null>(() => {
+    if (!autocompleteClient || !autocompleteUserId) return null;
+    return {
+      enabled: autocompleteEligible && !isSubmittingNewThread,
+      contextKey: `${autocompleteUserId}:${currentOrg?.id ?? "org"}:${resolvedWorkspaceId}:welcome:${resolvedWelcomeData.group?.id ?? "root"}`,
+      messages: EMPTY_AUTOCOMPLETE_MESSAGES,
+      systemPrompt: CAMELAI_AUTOCOMPLETE_SYSTEM_PROMPT,
+      additionalContext: autocompleteAdditionalContext,
+      getSuggestions: autocompleteClient.getSuggestions,
+      getAvailability: autocompleteClient.getAvailability,
+    };
+  }, [
+    autocompleteAdditionalContext,
+    autocompleteClient,
+    autocompleteEligible,
+    autocompleteUserId,
+    currentOrg?.id,
+    isSubmittingNewThread,
+    resolvedWelcomeData.group?.id,
+    resolvedWorkspaceId,
+  ]);
   const mentionEntities = useMemo<AtMentionEntity[]>(
     () => [
       ...resolvedMentionConnections.map((connection) => ({
@@ -4828,6 +4919,7 @@ export default function Chat({
                   mentionables={mentionEntities}
                   onMentionAddNewClick={() => navigate("/connections")}
                   onMentionMenuOpenChange={handleMentionMenuOpenChange}
+                  autocomplete={activeComposerAutocomplete}
                 />
               </div>
             </div>
@@ -5005,6 +5097,7 @@ export default function Chat({
                       />
                     ) : null
                   }
+                  autocomplete={welcomeComposerAutocomplete}
                 />
               </div>
             </>

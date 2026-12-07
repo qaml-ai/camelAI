@@ -589,6 +589,56 @@ describe("useRuntimeThread", () => {
     expect(fetchCalls.some((call) => call.url.startsWith("/api/threads/t1/preview") && call.method === "GET")).toBe(true);
   });
 
+  it("opens a preview target reported by a completed nested call inside codemode immediately", async () => {
+    const file = { kind: "file", source: "project", workspaceId: "w1", project: "shop", path: "app/routes/home.tsx" };
+    const { callbacks } = mount();
+    await waitFor(() => expect(watchers).toHaveLength(1));
+    const base = seed.page!.entries.map((entry) => entry.message);
+    act(() => watchers[0].emit({
+      messages: [
+        ...base,
+        {
+          role: "toolResult",
+          toolCallId: "cm_1",
+          toolName: "codemode",
+          content: [{ type: "text", text: "Script completed\nWall time 0.2 seconds\nOutput:\nok" }],
+          isError: false,
+          timestamp: 9,
+          details: {
+            nestedCalls: [
+              {
+                id: "sub_err",
+                seq: 1,
+                name: "camel__set_preview",
+                args: { path: "broken.tsx" },
+                status: "done",
+                isError: true,
+                text: JSON.stringify({ target: { kind: "file", source: "workspace", workspaceId: "w1", path: "broken.tsx" } }),
+                createdAt: 5,
+                finishedAt: 6,
+              },
+              {
+                id: "sub_ok",
+                seq: 2,
+                name: "camel__set_preview",
+                args: { location: "project", project: "shop", path: "app/routes/home.tsx" },
+                status: "done",
+                text: JSON.stringify({ target: file }),
+                createdAt: 7,
+                finishedAt: 8,
+              },
+            ],
+          },
+        },
+      ],
+      indexes: [0, 1, 2],
+    }));
+    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
+      previewTabs: [file],
+      previewActiveTabId: "file:w1:project:shop:app/routes/home.tsx",
+    })));
+  });
+
   describe("a run whose end the watcher missed", () => {
     const reply = { role: "assistant", content: [{ type: "text", text: "pong" }], stopReason: "stop", timestamp: 4 };
     const prompt = { role: "user", content: [{ type: "text", text: "ping" }], timestamp: 3 };

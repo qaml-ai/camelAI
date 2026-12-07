@@ -533,3 +533,47 @@ it("keeps the browser watcher's run running across tool calls while its reads ar
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 });
+
+it("preserves nestedCalls on codemode assistant toolCalls and toolResult details in v2 history", async () => {
+  const nestedCalls = [{
+    id: "sub_1",
+    seq: 1,
+    name: "camel__read",
+    args: { location: "project", project: "demo", path: "app/page.tsx" },
+    status: "done" as const,
+    text: "\"hello\"",
+    createdAt: 100,
+    finishedAt: 120,
+  }];
+  vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+    messages: [
+      {
+        seq: 10,
+        role: "assistant",
+        createdAt: 100,
+        content: {
+          toolCalls: [{ id: "cm_1", name: "codemode", args: { code: "await tools.camel__read({})" }, nestedCalls }],
+        },
+      },
+      {
+        seq: 11,
+        role: "tool",
+        createdAt: 130,
+        content: {
+          toolCallId: "cm_1",
+          toolName: "codemode",
+          text: "Script completed\nWall time 0.1 seconds\nOutput:\n\"done\"",
+          nestedCalls,
+          isError: false,
+        },
+      },
+    ],
+    nextBefore: null,
+  }));
+  const history = await readV2Thread(env, agentId, "viewer", "history", request("history"));
+  const body = await history.json() as { entries: Array<{ message: { content: unknown; details?: unknown } }> };
+  expect(body.entries[0].message.content).toEqual([
+    { type: "toolCall", id: "cm_1", name: "codemode", arguments: { code: "await tools.camel__read({})" }, nestedCalls },
+  ]);
+  expect(body.entries[1].message.details).toEqual({ nestedCalls });
+});

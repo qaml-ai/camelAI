@@ -280,6 +280,29 @@ describe("piRender and cut tool results", () => {
     const result = (messages[1].content as ContentBlock[]).find((block) => block.type === "tool_result") as ToolResultBlock;
     expect(result.details?.fullResult).toBeUndefined();
   });
+
+  it("projects nestedCalls onto codemode ToolUseBlock and ToolResultBlock", () => {
+    const nestedCalls = [{
+      id: "sub_1",
+      seq: 1,
+      name: "camel__list_projects",
+      args: {},
+      status: "done" as const,
+      text: '{"projects":["demo"]}',
+      createdAt: 1000,
+      finishedAt: 1120,
+    }];
+    const { messages } = render([
+      user("list apps", 1),
+      assistant([{ type: "toolCall", id: "cm_1", name: "codemode", arguments: { code: "await tools.camel__list_projects({})" }, nestedCalls }], 2, { stopReason: "toolUse" }),
+      toolResult("cm_1", "codemode", "Script completed\nWall time 0.1 seconds\nOutput:\nok", 3, {
+        details: { nestedCalls },
+      }),
+    ]);
+    const content = blocks(messages[1].content);
+    expect((content[0] as ToolUseBlock).nestedCalls).toEqual(nestedCalls);
+    expect((content[1] as ToolResultBlock).nestedCalls).toEqual(nestedCalls);
+  });
 });
 
 describe("runtime thread derivations", () => {
@@ -290,5 +313,27 @@ describe("runtime thread derivations", () => {
       assistant([{ type: "toolCall", id: "t2", name: "camel__TodoWrite", arguments: { todos: [{ content: "Ship", status: "inProgress", activeForm: "Shipping" }, { content: "" }] } }], 2),
     ]);
     expect(todos).toEqual([{ content: "Ship", status: "in_progress", activeForm: "Shipping" }]);
+  });
+
+  it("reads the latest todo list when TodoWrite was called inside codemode nestedCalls", () => {
+    const todos = latestRuntimeTodos([
+      assistant([{ type: "toolCall", id: "t1", name: "camel__TodoWrite", arguments: { todos: [{ content: "old", status: "pending" }] } }], 1),
+      assistant([{
+        type: "toolCall",
+        id: "cm_1",
+        name: "codemode",
+        arguments: { code: "await tools.camel__TodoWrite(...)" },
+        nestedCalls: [{
+          id: "sub_1",
+          seq: 1,
+          name: "camel__TodoWrite",
+          args: { todos: [{ content: "Deploy", status: "inProgress", activeForm: "Deploying" }] },
+          status: "done" as const,
+          createdAt: 2,
+          finishedAt: 3,
+        }],
+      }], 2),
+    ]);
+    expect(todos).toEqual([{ content: "Deploy", status: "in_progress", activeForm: "Deploying" }]);
   });
 });

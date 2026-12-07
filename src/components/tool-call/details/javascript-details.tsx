@@ -7,11 +7,14 @@ import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useChatPreviewContext } from '@/components/chat-preview/preview-context';
+import { localToolName } from '@/lib/agent-runtime-shared';
+import { canonicalizeDynamicToolName } from '@/lib/pi-tool-builders';
 import type { RuntimeCallArtifact } from '@/lib/runtime-artifacts';
+import { getToolSummary } from '@/lib/tool-activity-summary';
 import { cn } from '@/lib/utils';
-import type { ToolResultBlock, ToolUseBlock } from '@/types';
+import type { NestedToolCall, ToolResultBlock, ToolUseBlock } from '@/types';
 import { DetailRow, OutputBlock } from './shared';
-import { getResultText } from '../tool-utils';
+import { getResultText, safeJsonStringify } from '../tool-utils';
 
 interface JavaScriptDetailsProps {
   tool?: ToolUseBlock;
@@ -244,6 +247,108 @@ function RuntimeArtifactToolRow({ artifact }: { artifact: RuntimeCallArtifact })
   );
 }
 
+function formatNestedDuration(createdAt: number, finishedAt?: number | null): string | null {
+  if (typeof finishedAt !== 'number' || typeof createdAt !== 'number') return null;
+  const elapsedMs = Math.max(0, finishedAt - createdAt);
+  return elapsedMs < 1000 ? `${elapsedMs}ms` : `${(elapsedMs / 1000).toFixed(elapsedMs < 10000 ? 1 : 0)}s`;
+}
+
+function NestedToolCallRow({ call }: { call: NestedToolCall }) {
+  const [isExpanded, setIsExpanded] = useState(false);
+  const isRunning = call.status === 'running';
+  const rawName = localToolName(call.name) || call.name;
+  const displayName = canonicalizeDynamicToolName(rawName);
+  const nestedTool: ToolUseBlock = {
+    type: 'tool_use',
+    id: call.id,
+    name: displayName,
+    input: call.args ?? {},
+  };
+  const nestedResult: ToolResultBlock | undefined = call.status === 'done'
+    ? { type: 'tool_result', tool_use_id: call.id, content: call.text ?? '', is_error: call.isError }
+    : undefined;
+  const nestedStatus = isRunning ? 'running' : call.isError ? 'error' : 'complete';
+  const label = getToolSummary(nestedTool, nestedResult, nestedStatus, isRunning) || displayName;
+  const duration = formatNestedDuration(call.createdAt, call.finishedAt);
+  const argsJson = Object.keys(call.args ?? {}).length > 0 ? safeJsonStringify(call.args) : '';
+  const hasOutput = typeof call.text === 'string' && call.text.length > 0;
+
+  return (
+    <Collapsible open={isExpanded} onOpenChange={setIsExpanded}>
+      <CollapsibleTrigger asChild>
+        <div
+          role="button"
+          tabIndex={0}
+          className={cn(
+            "tool-call group/toolcall flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm text-muted-foreground",
+            "transition-colors duration-150 hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring/50"
+          )}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              setIsExpanded((prev) => !prev);
+            }
+          }}
+        >
+          {isRunning ? (
+            <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500 animate-pulse" aria-label="Running" />
+          ) : call.isError ? (
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-destructive" aria-label="Error" />
+          ) : (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" aria-label="Done" />
+          )}
+          <span className="tool-call__text min-w-0 flex-1 truncate">{label}</span>
+          {duration ? (
+            <Badge variant="secondary" className="h-4 px-1.5 text-[0.6rem]">
+              {duration}
+            </Badge>
+          ) : isRunning ? (
+            <Badge variant="secondary" className="h-4 px-1.5 text-[0.6rem]">
+              running
+            </Badge>
+          ) : null}
+          <ChevronRight
+            className={cn(
+              "tool-call__chevron h-4 w-4 text-muted-foreground/50 opacity-0 transition-all duration-150",
+              "group-hover/toolcall:opacity-100",
+              isExpanded && "rotate-90 opacity-100"
+            )}
+          />
+        </div>
+      </CollapsibleTrigger>
+      <CollapsibleContent
+        className={cn(
+          "group/details overflow-hidden data-[state=open]:animate-collapsible-down data-[state=closed]:animate-collapsible-up",
+          "motion-reduce:animate-none"
+        )}
+      >
+        <div className="ml-3 mt-1 space-y-1.5 border-l border-border/50 pl-4">
+          {argsJson ? <OutputBlock value={argsJson} label="Arguments" copyValue={argsJson} /> : null}
+          {hasOutput ? (
+            <OutputBlock value={call.text!} label={call.isError ? 'Error' : 'Output'} copyValue={call.text!} />
+          ) : null}
+          {!argsJson && !hasOutput ? <DetailRow label="Status:" value={isRunning ? 'Running' : 'Completed'} /> : null}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function NestedToolCallsSection({ calls }: { calls?: NestedToolCall[] }) {
+  if (!calls?.length) return null;
+
+  return (
+    <div className="mt-2 space-y-1">
+      <div className="text-[0.7rem] text-muted-foreground/60">Tool calls ({calls.length})</div>
+      <div className="space-y-0.5">
+        {calls.map((call) => (
+          <NestedToolCallRow key={call.id || `${call.seq}-${call.name}`} call={call} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function RuntimeArtifactToolCalls({ artifacts }: { artifacts?: RuntimeCallArtifact[] }) {
   if (!artifacts?.length) return null;
 
@@ -290,6 +395,7 @@ export function JavaScriptDetails({ tool, result }: JavaScriptDetailsProps) {
     typeof input.maxOutputCharacters === 'number' ? input.maxOutputCharacters : undefined;
   const { wallTime, output } = splitScriptResult(getResultText(result));
   const tablePreview = parseTablePreview(output);
+  const nestedCalls = result?.nestedCalls?.length ? result.nestedCalls : tool?.nestedCalls;
   const artifacts = result?.artifacts;
 
   return (
@@ -305,10 +411,11 @@ export function JavaScriptDetails({ tool, result }: JavaScriptDetailsProps) {
       ) : null}
       {wallTime ? <DetailRow label="Wall time:" value={wallTime} /> : null}
       <OutputBlock value={code} label="Code" copyValue={code} />
+      <NestedToolCallsSection calls={nestedCalls} />
       <RuntimeArtifactToolCalls artifacts={artifacts} />
       {tablePreview ? <ResultTablePreview preview={tablePreview} /> : null}
       <OutputBlock value={output} label="Output" copyValue={output} />
-      {!code && !output ? <DetailRow label="Details:" value="No additional data" /> : null}
+      {!code && !output && !nestedCalls?.length ? <DetailRow label="Details:" value="No additional data" /> : null}
     </div>
   );
 }

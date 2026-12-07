@@ -85,6 +85,13 @@ export const APP_QUOTA_VERDICT_TTL_MS = 30_000;
 export const APP_QUOTA_FLUSH_ROWS_WRITTEN = 1_000;
 export const APP_QUOTA_FLUSH_ROWS_READ = 500_000;
 const APP_QUOTA_FAIL_OPEN_TTL_MS = 10_000;
+/**
+ * Awake time is batched per object: it rides along on a counter report only
+ * once this much has accumulated, so an always-on app adds at most one report
+ * (and no extra counter writes) per object every 5 minutes. The daily cap can
+ * therefore trip up to this late.
+ */
+export const ACTIVE_REPORT_BATCH_MS = 5 * 60_000;
 
 interface AppQuotaLocal {
   day: number;
@@ -336,10 +343,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const reportedAt = Date.now();
     const rowsRead = local.unflushedRead;
     const rowsWritten = local.unflushedWritten;
-    const activeMs = local.unflushedActiveMs;
+    // Below the batch size, awake time stays local; apps without an app-level
+    // limit (Enterprise, exempt) never report it at all.
+    const activeMs = local.unflushedActiveMs >= ACTIVE_REPORT_BATCH_MS ? local.unflushedActiveMs : 0;
+    if (activeMs > 0 || !appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)) local.unflushedActiveMs = 0;
     local.unflushedRead = 0;
     local.unflushedWritten = 0;
-    local.unflushedActiveMs = 0;
     const run = (async () => {
       try {
         const stub = ns.get(ns.idFromName(identity.dispatchScriptName));
@@ -411,9 +420,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!this.env.APP_QUOTA || !appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)) return null;
     const local = this.appQuotaState();
     if (isProtectedQuotaApp(this.env, identity.dispatchScriptName) && !protectedCeilingEnforced(this.env)) {
-      // Ceiling observe-only: keep counting (would_block metrics) without ever
-      // putting the counter on the request path or blocking.
-      if (local.expiresAt <= Date.now()) this.ctx.waitUntil(this.flushAppQuota(identity, orgId, tier));
+      // Ceiling observe-only: never on the request path and never blocking. Usage
+      // still reaches the counter through noteAppQuotaUsage's batched flushes,
+      // which record the would_block observations.
       return null;
     }
     const day = currentUtcDayBucket();
@@ -500,7 +509,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const due =
       local.unflushedRead >= APP_QUOTA_FLUSH_ROWS_READ ||
       local.unflushedWritten >= APP_QUOTA_FLUSH_ROWS_WRITTEN ||
-      (local.unflushedRead + local.unflushedWritten + local.unflushedActiveMs > 0 && Date.now() - local.lastFlushAt >= APP_QUOTA_VERDICT_TTL_MS);
+      (local.unflushedRead + local.unflushedWritten > 0 && Date.now() - local.lastFlushAt >= APP_QUOTA_VERDICT_TTL_MS) ||
+      (local.unflushedActiveMs >= ACTIVE_REPORT_BATCH_MS && Boolean(appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)));
     if (due) {
       this.ctx.waitUntil(this.flushAppQuota(identity, orgId, tier));
     }

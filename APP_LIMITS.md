@@ -27,7 +27,7 @@ The numbers live in `QUOTA_LIMITS_BY_TIER` (`workers/dispatcher/src/dynamic/quot
 
 ### How awake time is measured
 
-Durable Objects are billed for the time they stay in memory. The supervisor counts the gap between two admissions (an HTTP request, an RPC or an alarm reaching the app's object) as awake time when the gap is at most two minutes (`ACTIVE_GAP_MAX_MS`). An alarm loop or a gateway kept alive with alarms every minute is therefore awake 24 hours a day, while a poller every five minutes counts almost nothing. Awake time is summed over the app's objects in `AppQuotaDO` and resets at 00:00 UTC.
+Durable Objects are billed for the time they stay in memory. The supervisor counts the gap between two admissions (an HTTP request, an RPC or an alarm reaching the app's object) as awake time when the gap is at most two minutes (`ACTIVE_GAP_MAX_MS`). An alarm loop or a gateway kept alive with alarms every minute is therefore awake 24 hours a day, while a poller every five minutes counts almost nothing. Awake time is summed over the app's objects in `AppQuotaDO` and resets at 00:00 UTC. Each object batches it locally and reports it at most once per 5 minutes of awake time (`ACTIVE_REPORT_BATCH_MS`), on a counter report it would make anyway or as one extra report, so an always-on app adds at most one counter request per object every 5 minutes; the cap can trip up to 5 minutes late. Enterprise and exempt apps never report it.
 
 ## What the owner sees
 

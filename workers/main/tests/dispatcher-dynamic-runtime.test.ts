@@ -906,18 +906,36 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
       return { ns, reports };
     }
 
-    it('counts gaps of at most two minutes between admissions as awake time and nothing for longer sleeps', async () => {
+    it('counts gaps of at most two minutes as awake time, nothing for longer sleeps, and reports it in batches of at least 5 minutes', async () => {
       const { ns, reports } = appQuotaRecorder(() => ({ over: false, day: currentUtcDayBucket(epoch) }));
-      const { supervisor, setAppAccessInfo } = setup(undefined, { appQuota: ns, quotaMode: 'enforce', quotaEnforceLimits: 'active_hours' });
+      const { supervisor, setAppAccessInfo, settled } = setup(undefined, { appQuota: ns, quotaMode: 'enforce', quotaEnforceLimits: 'active_hours' });
       setAppAccessInfo(dynamicAccess);
       const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
       await supervisor.fetch(doRequest());
-      for (const minute of [1, 2, 3, 13]) {
+      // An alarm every minute for 12 minutes, then a 20-minute sleep.
+      for (const minute of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 32]) {
         clock.mockReturnValue(epoch + minute * 60_000);
         await supervisor.alarm();
+        await settled();
       }
-      // Three one-minute gaps are awake; the ten-minute gap before minute 13 slept.
-      expect(reports.reduce((sum, input) => sum + (input.activeMs ?? 0), 0)).toBe(180_000);
+      const active = reports.map((input) => input.activeMs ?? 0).filter((ms) => ms > 0);
+      // Two 5-minute batches (minutes 0-5 and 5-10); minutes 10-12 wait locally
+      // and the 20-minute sleep before minute 32 counts nothing.
+      expect(active).toEqual([300_000, 300_000]);
+    });
+
+    it('never reports awake time for an app without an app-level limit (Enterprise)', async () => {
+      const { ns, reports } = appQuotaRecorder(() => ({ over: false, day: currentUtcDayBucket(epoch) }));
+      const { supervisor, setAppAccessInfo, settled } = setup(undefined, { appQuota: ns, quotaMode: 'enforce', quotaEnforceLimits: 'active_hours' });
+      setAppAccessInfo({ ...dynamicAccess, quota_tier: 'enterprise' });
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      await supervisor.fetch(doRequest());
+      for (let minute = 1; minute <= 12; minute++) {
+        clock.mockReturnValue(epoch + minute * 60_000);
+        await supervisor.alarm();
+        await settled();
+      }
+      expect(reports.filter((input) => (input.activeMs ?? 0) > 0)).toEqual([]);
     });
 
     it('pauses the app once the cap trips: alarm deferred to the next UTC day, running instance aborted, DO requests answered with the limit message', async () => {

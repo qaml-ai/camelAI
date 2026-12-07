@@ -1490,7 +1490,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "browser_launch",
-    "Open an interactive browser session on a deployed workspace app (including access-controlled apps), navigated to path. Opt-in: use it when the user or task calls for testing the running UI, not after every deploy. Runs on Kitesurf (fast, light) unless engine is \"chromium\": choose chromium for apps that use WebGL, video, or need pixel-exact rendering, or when a Kitesurf launch or page fails. Returns { sessionId, scriptName, engine }; drive it with browser_action and always close it (sessions auto-close after 5 minutes). A codemode script that drives a session needs a longer timeout (// @options: {\"timeout_ms\": 300000}, at most 15 minutes); screenshots taken in a script are attached to its result. Arguments: { script_name, path?, width?, height?, engine? }.",
+    "Open an interactive browser session on a deployed workspace app (including access-controlled apps), navigated to path. Opt-in: use it when the user or task calls for testing the running UI, not after every deploy. Runs on Kitesurf (fast, light) unless engine is \"chromium\": choose chromium for apps that use WebGL, video, or need pixel-exact rendering, or when a Kitesurf launch or page fails. Returns { sessionId, scriptName, engine }; drive it with browser_action and always close it (sessions auto-close after 5 minutes). Screenshots taken in a script are attached to its result. Arguments: { script_name, path?, width?, height?, engine? }.",
     Type.Object({
       script_name: Type.String({ description: "Deployed app script name (see list_apps)." }),
       path: Type.Optional(Type.String({ description: "Path to open. Defaults to /." })),

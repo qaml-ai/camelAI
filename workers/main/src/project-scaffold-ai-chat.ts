@@ -150,6 +150,7 @@ export function ensureAgent(env: Env, request: Request, conversationId: string) 
   file("/app/lib/agent-tool-labels.ts", `// Use the qualified MCP name (<server>__<tool>) for app tool labels.
 export const toolLabels = {
   app__get_current_time: "Checking the time",
+  codemode: "Running tools",
   web_search: "Searching the web",
   web_fetch: "Reading a web page",
 } satisfies Record<string, string>;
@@ -285,7 +286,7 @@ export async function handleAgentToolsRequest(request: Request, env: Env) {
   file("/app/lib/chat-state.ts", `import type { AgentEvent, HumanInput, RunRecord } from "@camelai/run";
 import { toolLabel } from "./agent-tool-labels";
 
-export type ToolActivity = { id: string; name: string; label: string; status: "running" | "done" | "error" };
+export type ToolActivity = { id: string; name: string; label: string; status: "running" | "done" | "error"; parentId?: string };
 export type ChatMessage =
   | { id: string; role: "user"; text: string; pending?: boolean }
   | { id: string; role: "assistant"; text: string; streaming: boolean; tools: ToolActivity[]; error?: string; stopped?: boolean };
@@ -334,9 +335,11 @@ export function assistantMessage(id: string): Extract<ChatMessage, { role: "assi
   return { id, role: "assistant", text: "", streaming: true, tools: [] };
 }
 
-export function updateTool(tools: ToolActivity[], id: string, name: string, status: ToolActivity["status"]) {
-  const activity = { id, name, label: toolLabel(name), status };
-  return tools.some((t) => t.id === id) ? tools.map((t) => t.id === id ? activity : t) : [...tools, activity];
+export function updateTool(tools: ToolActivity[], id: string, name: string, status: ToolActivity["status"], parentId?: string) {
+  const existing = tools.find((t) => t.id === id);
+  const resolvedParent = parentId ?? existing?.parentId;
+  const activity: ToolActivity = { id, name, label: toolLabel(name), status, ...(resolvedParent ? { parentId: resolvedParent } : {}) };
+  return existing ? tools.map((t) => t.id === id ? activity : t) : [...tools, activity];
 }
 
 export function fromSnapshot(snapshot: ChatSnapshot): LiveChat {
@@ -379,7 +382,19 @@ export function reduceChatEvent(state: LiveChat, event: AgentEvent): LiveChat {
     case "tool_call_start":
     case "tool_call_end":
       if (typeof data.callId === "string" && typeof data.name === "string") {
-        message.tools = updateTool(message.tools, data.callId, data.name, event.type === "tool_call_start" ? "running" : data.ok === false || data.isError ? "error" : "done");
+        const parentId = typeof data.parentCallId === "string" && data.parentCallId ? data.parentCallId : undefined;
+        if (parentId) {
+          message.tools = message.tools.filter((t) => t.id !== parentId);
+        } else if (data.name === "codemode" && message.tools.some((t) => t.parentId === data.callId)) {
+          break;
+        }
+        message.tools = updateTool(
+          message.tools,
+          data.callId,
+          data.name,
+          event.type === "tool_call_start" ? "running" : data.ok === false || data.isError ? "error" : "done",
+          parentId,
+        );
       }
       break;
     case "input_required": {
@@ -484,9 +499,28 @@ export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false
 
 const isOpen = (run: RunRecord) => ["queued", "running", "input_required"].includes(run.status);
 
+function applyNestedCalls(
+  assistant: Extract<ChatMessage, { role: "assistant" }>,
+  parentId: string,
+  rawNested: unknown,
+  expandedCodemodeIds: Set<string>,
+) {
+  if (!Array.isArray(rawNested) || rawNested.length === 0) return false;
+  expandedCodemodeIds.add(parentId);
+  assistant.tools = assistant.tools.filter((t) => t.id !== parentId);
+  for (const raw of rawNested) {
+    const nested = object(raw);
+    if (typeof nested.id !== "string" || typeof nested.name !== "string") continue;
+    const status = nested.status === "running" ? "running" : nested.isError ? "error" : "done";
+    assistant.tools = updateTool(assistant.tools, nested.id, nested.name, status, parentId);
+  }
+  return true;
+}
+
 function historyMessages(rows: HistoryMessage[], runs: RunRecord[]) {
   const messages: ChatMessage[] = [];
   const assistants = new Map<string, Extract<ChatMessage, { role: "assistant" }>>();
+  const expandedCodemodeIds = new Set<string>();
   const addAssistant = (id: string) => {
     const message = assistantMessage(id);
     message.streaming = false;
@@ -504,11 +538,16 @@ function historyMessages(rows: HistoryMessage[], runs: RunRecord[]) {
       if (typeof content.text === "string") assistant.text += content.text;
       for (const raw of Array.isArray(content.toolCalls) ? content.toolCalls : []) {
         const tool = object(raw);
-        if (typeof tool.id === "string" && typeof tool.name === "string") assistant.tools = updateTool(assistant.tools, tool.id, tool.name, "running");
+        if (typeof tool.id !== "string" || typeof tool.name !== "string") continue;
+        if (tool.name === "codemode" && applyNestedCalls(assistant, tool.id, tool.nestedCalls, expandedCodemodeIds)) continue;
+        assistant.tools = updateTool(assistant.tools, tool.id, tool.name, "running");
       }
     } else if (row.role === "tool" && typeof content.toolCallId === "string" && typeof content.toolName === "string") {
       const assistant = assistants.get(id) ?? addAssistant(id);
-      assistant.tools = updateTool(assistant.tools, content.toolCallId, content.toolName, content.isError ? "error" : "done");
+      if (content.toolName === "codemode" && applyNestedCalls(assistant, content.toolCallId, content.nestedCalls, expandedCodemodeIds)) continue;
+      if (!expandedCodemodeIds.has(content.toolCallId)) {
+        assistant.tools = updateTool(assistant.tools, content.toolCallId, content.toolName, content.isError ? "error" : "done");
+      }
     }
   }
   // A terminal run's final text and a running agent's partial text are authoritative.
@@ -521,7 +560,10 @@ function historyMessages(rows: HistoryMessage[], runs: RunRecord[]) {
     if (assistant.streaming || run.status === "completed" || run.text) assistant.text = run.text;
     if (run.status === "failed") assistant.error = failureMessage(run.error);
     if (run.status === "cancelled") assistant.stopped = true;
-    for (const tool of run.toolCalls) assistant.tools = updateTool(assistant.tools, tool.id, tool.name, tool.ok ? "done" : "error");
+    for (const tool of run.toolCalls) {
+      if (expandedCodemodeIds.has(tool.id) || assistant.tools.some((t) => t.parentId === tool.id)) continue;
+      assistant.tools = updateTool(assistant.tools, tool.id, tool.name, tool.ok ? "done" : "error");
+    }
   }
   return messages;
 }

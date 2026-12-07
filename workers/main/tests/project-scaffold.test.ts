@@ -120,6 +120,11 @@ describe("defaultProjectScaffoldFiles", () => {
       expect(routes).toContain('"api/chat/' + path + '"');
     }
     expect(scaffoldFile(files, "/app/routes/home.tsx")).toContain("useAgentChat()");
+    expect(scaffoldFile(files, "/app/lib/agent-tool-labels.ts")).toContain('codemode: "Running tools"');
+    const chatState = scaffoldFile(files, "/app/lib/chat-state.ts");
+    expect(chatState).toContain("parentCallId");
+    expect(chatState).toContain("parentId");
+    expect(scaffoldFile(files, "/app/lib/chat-api.server.ts")).toContain("nestedCalls");
   });
 
   it("generates the shared React Router Tailwind/shadcn foundation", () => {

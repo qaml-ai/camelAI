@@ -14,7 +14,7 @@ import { RUNTIME_TOOL_PREFIX as TOOL_PREFIX } from "../../../../src/lib/agent-ru
 export const RUNTIME_PROMPT_PREAMBLE = [
   "# camelAI tools on this runtime",
   "Your code tool is `codemode` (`js_exec` on older runtimes). Where the instructions, skills, tool descriptions or messages below say js_exec, use your code tool.",
-  `camelAI's tools are named ${TOOL_PREFIX}<tool> (for example ${TOOL_PREFIX}read, ${TOOL_PREFIX}deploy_project, ${TOOL_PREFIX}set_preview). Where the instructions below name a tool, use its ${TOOL_PREFIX} form; from your code tool call it as tools.${TOOL_PREFIX}<tool>(args).`,
+  `camelAI's tools are named ${TOOL_PREFIX}<tool> (for example ${TOOL_PREFIX}read, ${TOOL_PREFIX}deploy_project, ${TOOL_PREFIX}set_preview). Most ${TOOL_PREFIX}* tools and web_fetch run inside \`codemode\` (\`await tools.${TOOL_PREFIX}<tool>(args)\` / \`await tools.web_fetch(args)\`); web_search, ask_human, and human-interactive tools (${TOOL_PREFIX}prompt_app_secrets, ${TOOL_PREFIX}prompt_connection_setup, ${TOOL_PREFIX}delete_app, ${TOOL_PREFIX}delete_project, ${TOOL_PREFIX}delete_connection) are direct top-level tools.`,
   `Your code tool has no env bindings, connections object or network here: query or call a connection with ${TOOL_PREFIX}connections_query / ${TOOL_PREFIX}connections_invoke, drive a browser with ${TOOL_PREFIX}browser_launch / ${TOOL_PREFIX}browser_action, generate images or transcribe audio with ${TOOL_PREFIX}generate_image / ${TOOL_PREFIX}transcribe_audio, call a deployed app with ${TOOL_PREFIX}http_request, and read the web with web_fetch / web_search.`,
   [
     "There are two filesystems.",
@@ -23,7 +23,7 @@ export const RUNTIME_PROMPT_PREAMBLE = [
     "A tool result that was too long is cut, and its whole text saved under /workspace/tool-results/: read that file in parts from your code tool (tools.read with offset and length in codemode, fs.readFile in js_exec), not with the camel__ file tools.",
     "Where the instructions below name a camelAI file path (such as /workspace/AGENTS.md, or a project VM's /workspace for shell commands), that is the camelAI workspace or the project, not the scratch space.",
   ].join(" "),
-  `Browser testing: a codemode script stops after 30 seconds by default, tool calls included, so a script that drives ${TOOL_PREFIX}browser_launch / ${TOOL_PREFIX}browser_action must start with \`// @options: {"timeout_ms": 300000}\` (at most 900000, 15 minutes), or call those tools directly one step at a time. Screenshots reach you either way: ${TOOL_PREFIX}browser_action with method "screenshot" (or ${TOOL_PREFIX}take_screenshot with include_image_data_url) called from a script attaches the image to the script's result. Always close the session when done.`,
+  `Browser testing: \`codemode\` has no default 30-second timeout (explicit \`// @options: {"timeout_ms": ...}\` is optional and capped at 900000 ms, 15 minutes). Drive ${TOOL_PREFIX}browser_launch and ${TOOL_PREFIX}browser_action from \`codemode\`; screenshots from ${TOOL_PREFIX}browser_action with method "screenshot" (or ${TOOL_PREFIX}take_screenshot with include_image_data_url) are attached to the script's result automatically. Always close the browser session when done.`,
   `In your code tool, await tools.${TOOL_PREFIX}<tool>(args) returns the tool's data itself (for example ${TOOL_PREFIX}list_apps gives { total, count, apps: [...] }; a file read gives its text, or { text, ...details }): use it directly, without JSON.parse or unwrapping.`,
 ].join("\n\n");
 
@@ -32,7 +32,7 @@ export const RUNTIME_PROMPT_PREAMBLE = [
  * (RUNTIME_PROMPT_PREAMBLE and the prompt after it). Bump it when they change
  * in a way existing threads must get: their next send re-sends them.
  */
-export const RUNTIME_PROMPT_VERSION = 6;
+export const RUNTIME_PROMPT_VERSION = 7;
 
 /** A run's configuration: a Pi model id (or the Codex forwarder's), its key scope, and its spend limit. */
 export interface RuntimeRunConfig {

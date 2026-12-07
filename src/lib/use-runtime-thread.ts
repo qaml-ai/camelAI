@@ -155,20 +155,40 @@ async function postJson(url: string, body?: unknown): Promise<{ ok: boolean; sta
   return { ok: response.ok, status: response.status, data };
 }
 
+function extractPreviewTarget(toolName: string | undefined, payload: unknown): PreviewTarget | null {
+  if (!isRecord(payload)) return null;
+  const opened = localToolName(toolName) === "set_preview"
+    ? payload
+    : isRecord(payload.preview) && payload.preview.success !== false ? payload.preview : null;
+  const target = opened?.target;
+  return isRecord(target) && typeof target.kind === "string" ? target as unknown as PreviewTarget : null;
+}
+
 /**
  * A preview target a tool result opened, for results that arrive while the
- * page watches: set_preview's `target`, or the `preview` a tool that previews
- * what it made reports (run_notebook, deploy_project, …: `preview.target`).
+ * page watches: set_preview's `target`, the `preview` a tool that previews
+ * what it made reports (run_notebook, deploy_project, …: `preview.target`),
+ * or a completed nested call inside `codemode`.
  * The tool already saved it to the thread (thread_ui_state).
  */
 function previewTargetOf(message: AgentMessage): PreviewTarget | null {
   const result = message as { role?: string; toolName?: string; details?: unknown; isError?: boolean };
   if (result.role !== "toolResult" || result.isError || !isRecord(result.details)) return null;
-  const opened = localToolName(result.toolName) === "set_preview"
-    ? result.details
-    : isRecord(result.details.preview) && result.details.preview.success !== false ? result.details.preview : null;
-  const target = opened?.target;
-  return isRecord(target) && typeof target.kind === "string" ? target as unknown as PreviewTarget : null;
+  if (localToolName(result.toolName) === "codemode" && Array.isArray(result.details.nestedCalls)) {
+    let nestedTarget: PreviewTarget | null = null;
+    for (const call of result.details.nestedCalls) {
+      if (!isRecord(call) || call.status !== "done" || call.isError === true || typeof call.text !== "string") continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(call.text);
+      } catch {
+        continue;
+      }
+      nestedTarget = extractPreviewTarget(typeof call.name === "string" ? call.name : undefined, parsed) ?? nestedTarget;
+    }
+    if (nestedTarget) return nestedTarget;
+  }
+  return extractPreviewTarget(result.toolName, result.details);
 }
 
 export function useRuntimeThread(options: {

@@ -182,12 +182,25 @@ export interface TextBlock {
   itemKind?: string;
 }
 
+export interface NestedToolCall {
+  id: string;
+  seq: number;
+  name: string;
+  args: Record<string, unknown>;
+  status: "running" | "done";
+  text?: string;
+  isError?: boolean;
+  createdAt: number;
+  finishedAt?: number | null;
+}
+
 export interface ToolUseBlock {
   type: "tool_use";
   id: string;
   name: string;
   input: Record<string, unknown>;
   itemKind?: string;
+  nestedCalls?: NestedToolCall[];
 }
 
 export interface ToolResultBlock {
@@ -203,6 +216,7 @@ export interface ToolResultBlock {
   itemId?: string;
   itemKind?: string;
   artifacts?: RuntimeCallArtifact[];
+  nestedCalls?: NestedToolCall[];
   /** Structured tool metadata such as an edit diff or unified patch. */
   details?: Record<string, unknown>;
 }

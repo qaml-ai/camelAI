@@ -98,4 +98,66 @@ describe('JavaScriptDetails', () => {
     expect(screen.getByText('messageId:')).toBeInTheDocument();
     expect(screen.getByText('email_1')).toBeInTheDocument();
   });
+
+  it('renders nestedCalls for codemode executions and expands arguments and output', () => {
+    const tool: ToolUseBlock = {
+      type: 'tool_use',
+      id: 'tool_codemode_nested',
+      name: 'JavaScript',
+      input: {
+        code: 'await tools.camel__read({ path: "README.md" });',
+      },
+    };
+    const result: ToolResultBlock = {
+      type: 'tool_result',
+      tool_use_id: 'tool_codemode_nested',
+      content: 'Script completed\nWall time 0.3 seconds\nOutput:\nok',
+      nestedCalls: [
+        {
+          id: 'sub_1',
+          seq: 1,
+          name: 'camel__read',
+          args: { location: 'workspace', path: 'README.md' },
+          status: 'done',
+          text: '{"text":"hello world"}',
+          createdAt: 1000,
+          finishedAt: 1250,
+        },
+        {
+          id: 'sub_2',
+          seq: 2,
+          name: 'camel__deploy_project',
+          args: { project: 'demo' },
+          status: 'done',
+          isError: true,
+          text: 'Build failed',
+          createdAt: 1300,
+          finishedAt: 2500,
+        },
+        {
+          id: 'sub_3',
+          seq: 3,
+          name: 'camel__list_apps',
+          args: {},
+          status: 'running',
+          createdAt: 2600,
+        },
+      ],
+    };
+
+    render(<JavaScriptDetails tool={tool} result={result} />);
+
+    expect(screen.getByText('Tool calls (3)')).toBeInTheDocument();
+    expect(screen.getByText(/Read/)).toBeInTheDocument();
+    expect(screen.getByText('250ms')).toBeInTheDocument();
+    expect(screen.getByText('1.2s')).toBeInTheDocument();
+    expect(screen.getByLabelText('Running')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Read/i }));
+
+    expect(screen.getByText('Arguments')).toBeInTheDocument();
+    expect(screen.getByText(/"location": "workspace"/)).toBeInTheDocument();
+    expect(screen.getAllByText('Output').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('{"text":"hello world"}')).toBeInTheDocument();
+  });
 });

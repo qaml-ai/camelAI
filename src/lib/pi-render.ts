@@ -14,7 +14,7 @@
  *   error block.
  */
 import type { AgentMessage, AssistantMessage } from "@/lib/agent-messages";
-import type { ContentBlock, ErrorBlock, FileBlock, Message, ToolResultBlock } from "@/types";
+import type { ContentBlock, ErrorBlock, FileBlock, Message, NestedToolCall, ToolResultBlock } from "@/types";
 import { localToolName, readableProviderError } from "@/lib/agent-runtime-shared";
 import { parseUploadRefs } from "@/lib/chat-attachment-refs";
 import {
@@ -69,6 +69,7 @@ const STOPPED_BY_USER_TEXT = "Stopped by user";
 type Part = {
   type?: string; text?: string; thinking?: string; redacted?: boolean; thinkingSignature?: string;
   id?: string; name?: string; arguments?: unknown;
+  nestedCalls?: NestedToolCall[];
   /** A file reference (`type: "file"`): the path as the agent sees it, its size and type. */
   path?: string; size?: number; contentType?: string;
   /** An inline image (`type: "image"`): its base64 bytes and type. */
@@ -221,12 +222,16 @@ function toolResultBlock(id: string, item: PiThreadItem, result: PiToolResult, t
   const fullResult = cut ? { path: cut[1], href: scratchFileHref(threadId, cut[1]) } : undefined;
   const found = built?.details ?? (isRecord(result.details) ? result.details : undefined);
   const details = fullResult ? { ...found, fullResult } : found;
+  const nestedCalls = isRecord(result.details) && Array.isArray(result.details.nestedCalls) && result.details.nestedCalls.length > 0
+    ? (result.details.nestedCalls as NestedToolCall[])
+    : undefined;
   return {
     type: "tool_result",
     tool_use_id: id,
     content: built?.content ?? "",
     ...(isError ? { is_error: true, status: "failed" as const } : { status: "succeeded" as const }),
     itemId: id,
+    ...(nestedCalls ? { nestedCalls } : {}),
     ...(details ? { details } : {}),
   };
 }
@@ -262,7 +267,14 @@ function assistantBlocks(message: AssistantMessage, results: ReadonlyMap<string,
       const settled = result && !isInputPlaceholder(result) ? result : undefined;
       const item = toolItem(part.id, part.name, part.arguments, settled);
       const use = buildToolUseFromPiItem(item);
-      blocks.push({ type: "tool_use", id: part.id, name: use?.name ?? String(item.tool), input: use?.input ?? {} });
+      const nestedCalls = Array.isArray(part.nestedCalls) && part.nestedCalls.length > 0 ? part.nestedCalls : undefined;
+      blocks.push({
+        type: "tool_use",
+        id: part.id,
+        name: use?.name ?? String(item.tool),
+        input: use?.input ?? {},
+        ...(nestedCalls ? { nestedCalls } : {}),
+      });
       if (settled) blocks.push(toolResultBlock(part.id, item, settled, threadId));
       // A file the agent handed over (present_file) shows after its call, as output.
       if (settled && !settled.isError && item.tool === "present_file") {
@@ -454,6 +466,22 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
   return { messages: view, streamingMessageId };
 }
 
+function extractTodosFromArgs(args: Record<string, unknown>): Array<{ content: string; status: string; activeForm: string }> {
+  const list = Array.isArray(args.todos) ? args.todos : Array.isArray(args.items) ? args.items : [];
+  return list.flatMap((item: unknown) => {
+    if (!isRecord(item)) return [];
+    const content = String(item.content ?? item.text ?? "").trim();
+    if (!content) return [];
+    const status = item.status === "completed" || item.status === "in_progress" ? item.status : item.status === "inProgress" ? "in_progress" : "pending";
+    return [{ content, status, activeForm: String(item.activeForm ?? item.active_form ?? content) }];
+  });
+}
+
+function isTodoToolName(name: string | undefined): boolean {
+  const local = String(localToolName(name));
+  return local === "TodoWrite" || local === "todo_write" || local === "update_todo";
+}
+
 /** The todo list of the thread's latest TodoWrite call, or null when it has none. */
 export function latestRuntimeTodos(messages: readonly AgentMessage[]): Array<{ content: string; status: string; activeForm: string }> | null {
   for (let at = messages.length - 1; at >= 0; at--) {
@@ -461,17 +489,17 @@ export function latestRuntimeTodos(messages: readonly AgentMessage[]): Array<{ c
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (let part = message.content.length - 1; part >= 0; part--) {
       const block = message.content[part];
-      if (block?.type !== "toolCall" || !isRecord(block.arguments)) continue;
-      const name = String(localToolName(block.name));
-      if (name !== "TodoWrite" && name !== "todo_write" && name !== "update_todo") continue;
-      const list = Array.isArray(block.arguments.todos) ? block.arguments.todos : Array.isArray(block.arguments.items) ? block.arguments.items : [];
-      return list.flatMap((item: unknown) => {
-        if (!isRecord(item)) return [];
-        const content = String(item.content ?? item.text ?? "").trim();
-        if (!content) return [];
-        const status = item.status === "completed" || item.status === "in_progress" ? item.status : item.status === "inProgress" ? "in_progress" : "pending";
-        return [{ content, status, activeForm: String(item.activeForm ?? item.active_form ?? content) }];
-      });
+      if (block?.type !== "toolCall") continue;
+      if (Array.isArray(block.nestedCalls) && block.nestedCalls.length > 0) {
+        for (let nestedAt = block.nestedCalls.length - 1; nestedAt >= 0; nestedAt--) {
+          const nested = block.nestedCalls[nestedAt];
+          if (nested && isTodoToolName(nested.name) && isRecord(nested.args)) {
+            return extractTodosFromArgs(nested.args);
+          }
+        }
+      }
+      if (!isRecord(block.arguments) || !isTodoToolName(block.name)) continue;
+      return extractTodosFromArgs(block.arguments);
     }
   }
   return null;

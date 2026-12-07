@@ -3,15 +3,28 @@ import type { ChatEnv } from "../chat-thread/types";
 import { v2AgentPath, v2Fetch, v2Json, type V2Agent, type V2Input, type V2Run } from "./runtime-v2";
 import { userFacingRunError } from "./runtime-funding";
 
+interface V2NestedCall {
+  id: string;
+  seq: number;
+  name: string;
+  args: Record<string, unknown>;
+  status: "running" | "done";
+  text?: string;
+  isError?: boolean;
+  createdAt: number;
+  finishedAt?: number | null;
+}
+
 interface V2Message {
   seq: number;
   createdAt: number;
   role: "user" | "assistant" | "system" | "tool";
   content: {
     text?: string;
-    toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown> }>;
+    toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown>; nestedCalls?: V2NestedCall[] }>;
     toolCallId?: string;
     toolName?: string;
+    nestedCalls?: V2NestedCall[];
     isError?: boolean;
     meta?: { requestId?: string | null; v1?: Message };
   };
@@ -37,6 +50,11 @@ function message({ role, content, createdAt: timestamp }: V2Message): Message {
   if (role === "tool") {
     let details: unknown;
     try { details = JSON.parse(text); } catch { details = undefined; }
+    if (Array.isArray(content.nestedCalls) && content.nestedCalls.length > 0) {
+      details = details && typeof details === "object" && !Array.isArray(details)
+        ? { ...(details as Record<string, unknown>), nestedCalls: content.nestedCalls }
+        : { nestedCalls: content.nestedCalls };
+    }
     return {
       role: "toolResult", timestamp, content: [{ type: "text", text }],
       toolCallId: content.toolCallId ?? "", toolName: content.toolName ?? "",
@@ -45,7 +63,14 @@ function message({ role, content, createdAt: timestamp }: V2Message): Message {
   }
   const blocks: Extract<Message, { role: "assistant" }>["content"] = text ? [{ type: "text", text }] : [];
   for (const tool of content.toolCalls ?? []) {
-    blocks.push({ type: "toolCall", id: tool.id, name: tool.name, arguments: tool.args });
+    const toolCall: Extract<Message, { role: "assistant" }>["content"][number] & { nestedCalls?: V2NestedCall[] } = {
+      type: "toolCall",
+      id: tool.id,
+      name: tool.name,
+      arguments: tool.args,
+      ...(Array.isArray(tool.nestedCalls) && tool.nestedCalls.length > 0 ? { nestedCalls: tool.nestedCalls } : {}),
+    };
+    blocks.push(toolCall);
   }
   return { ...assistant(timestamp, blocks), stopReason: content.toolCalls?.length ? "toolUse" : "stop" };
 }

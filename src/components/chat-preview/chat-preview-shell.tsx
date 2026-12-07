@@ -13,6 +13,7 @@ import {
 } from "@/components/preview-panel/preview-toolbar";
 import { getPreviewTabId } from "@/components/preview-panel/preview-utils";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Button } from "@/components/ui/button";
 
 export const DEFAULT_NOTEBOOK_PREVIEW_STATE: NotebookPreviewLoadState = {
   notebook: null,
@@ -271,6 +272,12 @@ export type TabRenderState = {
   notebookViewMode: "report" | "notebook";
   fileViewMode: "preview" | "source";
   isNotebookPreview: boolean;
+  /**
+   * A PDF tab restored from an earlier visit waits for a click before it
+   * loads: a browser set to download PDFs downloads one an iframe loads, so
+   * loading it on open downloaded the file every time the chat was opened.
+   */
+  deferFileLoad?: boolean;
 };
 
 interface PreviewPanelShellProps {
@@ -390,6 +397,13 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
                 title="Deployed App Preview"
               />
             )
+          ) : activeTabState.deferFileLoad ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
+              <span>{activeTabState.previewFileName}</span>
+              <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
+                Show PDF preview
+              </Button>
+            </div>
           ) : (
             <div className="h-full">
               <FilePreviewContent

@@ -1588,6 +1588,12 @@ export default function Chat({
     );
   }, [newChatActionError, readOnly, resolvedWorkspaceId, threadId]);
 
+  // The tabs the chat opened with: a restored PDF waits for a click (see
+  // TabRenderState.deferFileLoad).
+  const restoredPreviewTabIds = useMemo(
+    () => new Set(initialPreviewSession.tabs.map((tab) => tab.id)),
+    [initialPreviewSession.tabs],
+  );
   const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>(
     () => initialPreviewSession.tabs,
   );
@@ -4500,6 +4506,7 @@ export default function Chat({
     tabFilePreviewKeys,
     tabNotebookViewModes,
     tabFileViewModes,
+    restoredTabIds: restoredPreviewTabIds,
     hostname,
     orgSlug: resolvedOrgSlug,
   });

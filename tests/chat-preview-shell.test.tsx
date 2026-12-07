@@ -193,4 +193,29 @@ describe("PreviewPanelShell", () => {
       "/api/workspaces/workspace_1/file-preview/text?source=workspace&path=index.html&mode=initial&maxLines=1000&v=0",
     );
   });
+
+  it("shows a restored PDF only when asked, so opening the chat downloads nothing", () => {
+    const pdfTarget: PreviewTarget = { kind: "file", source: "output", workspaceId: "workspace_1", path: "report.pdf", filename: "report.pdf" };
+    const tabId = "file:workspace_1:output:report.pdf";
+    const onRefresh = vi.fn();
+    const state: TabRenderState = {
+      ...tabRenderStates[1], tabId, target: pdfTarget, previewFileName: "report.pdf", fileViewMode: "preview",
+      filePreviewUrl: "/api/workspaces/workspace_1/outputs/report.pdf?v=0", deferFileLoad: true,
+    };
+    const props = {
+      previewTabs: [{ id: tabId, target: pdfTarget }], activeTabId: tabId, previewTarget: pdfTarget,
+      onTabSelect: vi.fn(), onTabClose: vi.fn(), onRefresh, openElsewhereKind: null, onOpenElsewhere: vi.fn(),
+      notebookViewMode: "report" as const, onNotebookViewModeChange: vi.fn(), fileViewMode: "preview" as const,
+      onFileViewModeChange: vi.fn(), filePreviewOpenUrl: "", activeNotebookState: DEFAULT_NOTEBOOK_PREVIEW_STATE,
+      isNotebookPdfExporting: false, onNotebookStateChange: vi.fn(), onNotebookReportPdfDownload: vi.fn(),
+      iframeRef: createRef<HTMLIFrameElement>(), vanityUrl: "", vanityHost: "",
+    };
+    const view = render(<PreviewPanelShell {...props} tabRenderStates={[state]} />);
+    expect(view.container.querySelector("iframe")).toBeNull();
+    view.getByRole("button", { name: "Show PDF preview" }).click();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    view.rerender(<PreviewPanelShell {...props} tabRenderStates={[{ ...state, deferFileLoad: false }]} />);
+    expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe("/api/workspaces/workspace_1/outputs/report.pdf?v=0");
+  });
 });

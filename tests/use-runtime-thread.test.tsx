@@ -45,7 +45,7 @@ vi.mock("@/lib/chat-sse-telemetry", async (importOriginal) => ({
   trackRuntimeWatchLifecycle: watchLifecycle,
 }));
 
-import { useRuntimeThread, type RuntimeThreadSeed } from "@/lib/use-runtime-thread";
+import { MAX_OLDER_PAGES_PER_LOAD, olderPageHasPrompt, useRuntimeThread, type RuntimeThreadSeed } from "@/lib/use-runtime-thread";
 import { V2_BROWSER_SESSION } from "@/lib/agent-runtime-shared";
 
 const fetchCalls: Array<{ url: string; method: string; body: any }> = [];
@@ -703,5 +703,62 @@ describe("useRuntimeThread", () => {
       expect(watchLifecycle).toHaveBeenCalledTimes(1);
       expect(watchLifecycle).toHaveBeenCalledWith("t1", "open", expect.objectContaining({ agentId: "agt_1", generation: 1 }));
     });
+  });
+
+  describe("older history", () => {
+    const tool = (index: number) => ({ index, message: { role: "toolResult", toolCallId: `c${index}`, toolName: "web_search", content: [], isError: false, timestamp: index } });
+    const user = (index: number) => ({ index, message: { role: "user", content: [{ type: "text", text: "earlier" }], timestamp: index } });
+    // Pages from newest to oldest: two pages of tool results, then one with the prompt.
+    function pagedWatcher(watcher: (typeof watchers)[number], pages: Array<Array<{ index: number; message: unknown }>>) {
+      watcher.loadOlder.mockImplementation(async () => {
+        const page = pages.shift();
+        if (!page) return false;
+        const entries = [...page, ...watcher.state.indexes.map((index, position) => ({ index, message: watcher.state.messages[position] }))];
+        watcher.emit({ messages: entries.map((entry) => entry.message), indexes: entries.map((entry) => entry.index), hasOlder: pages.length > 0 });
+        return true;
+      });
+    }
+
+    it("reads back past pages of tool calls to the prompt on one click", async () => {
+      const { result } = mount({ ...seed, page: { entries: [user(200), tool(201)], next: 200 } });
+      await waitFor(() => expect(watchers).toHaveLength(1));
+      act(() => watchers[0].emit({ messages: [user(200).message, tool(201).message], indexes: [200, 201], hasOlder: true }));
+      pagedWatcher(watchers[0], [[tool(150), tool(151)], [tool(100)], [user(50), tool(51)], [user(0)]]);
+      await act(async () => { await expect(result.current.loadOlder()).resolves.toBe(true); });
+      expect(watchers[0].loadOlder).toHaveBeenCalledTimes(3);
+      expect(watchers[0].state.indexes[0]).toBe(50);
+    });
+
+    it("reads back to the prompt by itself when the newest page is all tool calls", async () => {
+      mount({ ...seed, page: { entries: [tool(150), tool(151)], next: 150 } });
+      await waitFor(() => expect(watchers).toHaveLength(1));
+      pagedWatcher(watchers[0], [[tool(100)], [user(50), tool(51)]]);
+      act(() => watchers[0].emit({ messages: [tool(150).message, tool(151).message], indexes: [150, 151], hasOlder: true }));
+      await waitFor(() => expect(watchers[0].loadOlder).toHaveBeenCalledTimes(2));
+      expect(watchers[0].state.indexes[0]).toBe(50);
+    });
+
+    it("stops at the page cap when no prompt turns up", async () => {
+      const { result } = mount();
+      await waitFor(() => expect(watchers).toHaveLength(1));
+      act(() => watchers[0].emit({ messages: [user(500).message], indexes: [500], hasOlder: true }));
+      pagedWatcher(watchers[0], Array.from({ length: 20 }, (_, n) => [tool(400 - n)]));
+      await act(async () => { await result.current.loadOlder(); });
+      expect(watchers[0].loadOlder).toHaveBeenCalledTimes(MAX_OLDER_PAGES_PER_LOAD);
+    });
+
+    it("says so, rather than doing nothing, before the watcher has read history", async () => {
+      const { result } = mount({ ...seed, page: { entries: [user(150)], next: 150 } });
+      await waitFor(() => expect(watchers).toHaveLength(1));
+      watchers[0].state.loaded = false;
+      await expect(result.current.loadOlder()).rejects.toThrow("still loading");
+      expect(watchers[0].loadOlder).not.toHaveBeenCalled();
+    });
+  });
+
+  it("olderPageHasPrompt looks only at messages older than the previous oldest", () => {
+    expect(olderPageHasPrompt([{ role: "toolResult" }, { role: "user" }], [10, 20], 20)).toBe(false);
+    expect(olderPageHasPrompt([{ role: "user" }, { role: "user" }], [10, 20], 20)).toBe(true);
+    expect(olderPageHasPrompt([{ role: "user" }], [10], undefined)).toBe(true);
   });
 });

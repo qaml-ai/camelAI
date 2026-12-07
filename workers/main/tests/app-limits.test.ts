@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AppQuotaDO } from '../../dispatcher/src/dynamic/app-quota-do';
 import {
   appLevelQuotaLimits,
+  appTripEnforced,
   checkAppQuota,
   nextUtcDayStartMs,
   observedQuotaLimitsForTier,
@@ -70,6 +71,12 @@ describe('protected org ceiling', () => {
     const verdict = checkAppQuota({ tier: 'exempt', day: 1, rowsRead: 0, rowsWritten: 100_000_000, dispatchScriptName: 'tool--acme' }, env);
     expect(verdict).toMatchObject({ over: true, reason: 'app_daily_rows_written', limit: 100_000_000 });
     expect(quotaExceededMessage('exempt', 'daily_rows_written')).toContain("platform's safety ceiling");
+  });
+
+  it('only blocks protected apps when APP_PROTECTED_CEILING_MODE=enforce', () => {
+    expect(appTripEnforced('app_daily_rows_written', env, 'tool--acme')).toBe(false);
+    expect(appTripEnforced('app_daily_rows_written', env, 'tool--plain')).toBe(true);
+    expect(appTripEnforced('app_daily_rows_written', { ...env, APP_PROTECTED_CEILING_MODE: 'enforce' }, 'tool--acme')).toBe(true);
   });
 });
 

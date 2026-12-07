@@ -1,12 +1,14 @@
 # Hosted app limits
 
-Hosted apps (Dynamic Workers served by `chiridion-dispatcher`) run under three kinds of limit. All three are enforced in production.
+Hosted apps (Dynamic Workers served by `chiridion-dispatcher`) run under three kinds of limit.
+
+**Production state: observe-only.** Only the daily row limits (rows written and read per day) block, as they did before these limits were added. Every other limit, the always-on cap, the protected ceiling and the usage guard record what they *would* block (`would_block` metrics, guard `observe_*` decisions) and change nothing. "Turning it on" below lists the switches.
 
 | | What | Who | Where |
 |---|---|---|---|
 | (a) Tier quotas | Database rows read and written per day, database size, outbound requests per request; the usage guard's $ thresholds | Free, Starter and Pro apps | Dispatcher (`quota-policy.ts`, `AppQuotaDO`) and the usage guard (`workers/app-usage-guard`) |
 | (b) Always-on cap | Durable Object awake hours per app per UTC day | Free, Starter and Pro apps | Dispatcher (`TenantObjectSupervisorDO` meters, `AppQuotaDO` sums) |
-| (c) Protected ceiling | 10x the Enterprise daily limits, 10x the usage guard thresholds | Apps of orgs in `APP_QUOTA_PROTECTED_ORG_SLUGS` | Both |
+| (c) Protected ceiling | 10x the Enterprise daily limits, 10x the usage guard thresholds (separate switch, `APP_PROTECTED_CEILING_MODE`) | Apps of orgs in `APP_QUOTA_PROTECTED_ORG_SLUGS` | Both |
 
 Enterprise apps and apps whose registry record has no plan tier stay unlimited by (a) and (b). The usage guard still applies to Enterprise apps at their own thresholds.
 
@@ -29,7 +31,7 @@ Durable Objects are billed for the time they stay in memory. The supervisor coun
 
 ## What the owner sees
 
-When a limit is enforced:
+Once a limit is switched to enforce and an app hits it:
 
 - **Daily limits (rows, always-on):** the app's Durable Objects pause until 00:00 UTC. Requests to them get `429` with the limit message, alarms are re-armed for just after midnight (so alarm loops resume on their own), and for the always-on cap the running instance is stopped, closing any gateway socket it holds. The app's other routes keep working.
 - **Per-request limits (database size, outbound requests):** that request fails with `429` and the limit message.
@@ -54,12 +56,19 @@ The owner is told in three places:
 
 - Worker logs: `[app-quota] limit_enforced` (dispatcher, first hit per app, limit and day) and `[usage-guard] app_limit_enforced` (guard suspension); the guard also logs a `[usage-guard] run` summary every five minutes.
 
-## Rollback switch
+## Turning it on (and off again)
 
-Both switches are plain Worker variables, so they can be flipped in the Cloudflare dashboard (Workers > the Worker > Settings > Variables, which deploys a new version immediately) and then committed to the wrangler config so the next deploy keeps them:
+All switches are plain Worker variables. They can be flipped in the Cloudflare dashboard (Workers > the Worker > Settings > Variables, which deploys a new version immediately) and should then be committed to the wrangler config so the next deploy keeps them.
 
-- `chiridion-dispatcher`: `APP_TIER_QUOTA_MODE=observe` turns off every tier limit, the always-on cap and the protected ceiling at once (crossings are still recorded as `would_block`). The pre-existing runaway caps (25M rows written or 25B rows read per app per day) stay on. To turn off a single limit, remove it from `APP_TIER_QUOTA_ENFORCE_LIMITS` instead.
-- `chiridion-app-usage-guard`: `USAGE_GUARD_MODE=observe` stops new suspensions (decisions are still logged). Apps already suspended stay suspended until they are redeployed or exempted.
+| Switch | Worker | Observe (current) | Enforce |
+|---|---|---|---|
+| (a) extra tier limits, (b) always-on cap | `chiridion-dispatcher` | `APP_TIER_QUOTA_ENFORCE_LIMITS=daily_rows_written,daily_rows_read` | `APP_TIER_QUOTA_ENFORCE_LIMITS=daily_rows_written,daily_rows_read,db_size_bytes,subrequests,active_hours` |
+| (c) protected ceiling | `chiridion-dispatcher` | `APP_PROTECTED_CEILING_MODE=observe` | `APP_PROTECTED_CEILING_MODE=enforce` |
+| (a) usage guard | `chiridion-app-usage-guard` | `USAGE_GUARD_MODE=observe` | `USAGE_GUARD_MODE=enforce` |
+
+Each limit can be turned on separately by adding only its name to `APP_TIER_QUOTA_ENFORCE_LIMITS`.
+
+To roll back, set the value in the Observe column. `APP_TIER_QUOTA_MODE=observe` on the dispatcher is the big switch: it stops every tier limit, including the daily row limits that are enforced today; the runaway caps (25M rows written or 25B rows read per app per day) stay on. Apps the guard already suspended stay suspended until they are redeployed or exempted.
 
 ## Per-org override
 
@@ -72,7 +81,7 @@ The slug is matched against the app's org slug and the suffix after the last `--
 
 ## Deploy
 
-The dispatcher and the usage guard are not part of the production workflow; deploy them from the merged `main`:
+The dispatcher and the usage guard are not part of the production workflow; deploy them from the merged `main` (with the switches above still on observe, a deploy changes no enforcement):
 
 ```bash
 bun run deploy:dispatcher:prod

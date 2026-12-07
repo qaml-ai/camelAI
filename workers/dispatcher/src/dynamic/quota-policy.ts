@@ -119,6 +119,12 @@ export interface AppTierQuotaEnv {
    * guard's thresholds multiplied by N). See APP_LIMITS.md.
    */
   APP_QUOTA_ORG_OVERRIDES?: string;
+  /**
+   * `enforce` blocks protected apps at the ceiling; anything else (the default)
+   * only records would_block observations for them. Independent of
+   * APP_TIER_QUOTA_MODE so turning the ceiling on is its own decision.
+   */
+  APP_PROTECTED_CEILING_MODE?: string;
   APP_QUOTA?: DurableObjectNamespace<AppQuotaDO>;
   APP_USAGE_AE?: AnalyticsEngineDataset;
 }
@@ -257,6 +263,17 @@ export interface TierQuotaTripInput {
   limit?: number;
   observed?: number;
   scope?: 'shard' | 'app';
+}
+
+/** Protected apps are only blocked at the ceiling when APP_PROTECTED_CEILING_MODE=enforce. */
+export function protectedCeilingEnforced(env: AppTierQuotaEnv = {}): boolean {
+  return env.APP_PROTECTED_CEILING_MODE === 'enforce';
+}
+
+/** Whether an app-scope trip blocks: the limit is selected, and a protected app's ceiling is switched on. */
+export function appTripEnforced(reason: string, env: AppTierQuotaEnv = {}, dispatchScriptName?: string, orgSlug?: string): boolean {
+  if (!quotaLimitEnforced(reason, env)) return false;
+  return !isProtectedQuotaApp(env, dispatchScriptName, orgSlug) || protectedCeilingEnforced(env);
 }
 
 /** App-scope trips (daily rows, always-on) are judged against the app-level limits, which include the protected ceiling. */

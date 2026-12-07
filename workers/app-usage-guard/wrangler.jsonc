@@ -14,8 +14,8 @@
         "CF_ACCOUNT_ID": "85bbd288051330fb51ee1c86031a299b",
         "CF_DISPATCH_NAMESPACE": "chiridion-platform",
         "APP_USAGE_AE_DATASET": "chiridion_app_usage_prod",
-        // Rollback switch: "observe" (decisions logged, nothing suspended). See APP_LIMITS.md.
-        "USAGE_GUARD_MODE": "enforce",
+        // "observe": decisions logged, nothing suspended. "enforce" suspends. See APP_LIMITS.md.
+        "USAGE_GUARD_MODE": "observe",
         "USAGE_GUARD_INGESTION_LAG_MINUTES": "5",
         // Must match workers/dispatcher/wrangler.prod.jsonc (a test checks).
         "APP_QUOTA_PROTECTED_ORG_SLUGS": "gmie6a,seclock,qn5nuk,brandrankai-bc3,rubicon9-c7c,rubicon9-e75,r17qk2,sanjay-05a,6itpbw",

@@ -379,6 +379,21 @@ describe('per-app daily quota', () => {
       await expect(shard.check(1, 'free')).resolves.toBeNull();
     });
 
+    it('never blocks a protected app over the ceiling unless APP_PROTECTED_CEILING_MODE=enforce', async () => {
+      const slug = appId.slice(appId.lastIndexOf('--') + 2);
+      const { ns, env } = makeAppQuotaNamespace({ mode: 'enforce' });
+      env.APP_QUOTA_PROTECTED_ORG_SLUGS = slug;
+      const ae = vi.fn();
+      const tasks: Promise<unknown>[] = [];
+      const shard = makeShard(ns, tasks, { writeDataPoint: ae }, env);
+      shard.note(1, 'exempt', 0, 200_000_000);
+      await shard.drain();
+      await expect(shard.check(1, 'exempt')).resolves.toBeNull();
+      await Promise.allSettled(tasks.splice(0));
+      env.APP_PROTECTED_CEILING_MODE = 'enforce';
+      await expect(shard.check(1, 'exempt')).resolves.toMatchObject({ reason: 'app_daily_rows_written', limit: 100_000_000 });
+    });
+
     it('persists a newly crossed runaway cap even after the lower tier observation was already persisted', async () => {
       const { ns, puts, evict } = makeAppQuotaNamespace({ mode: 'observe' });
       const input = { tier: 'free' as const, rowsRead: 0 };

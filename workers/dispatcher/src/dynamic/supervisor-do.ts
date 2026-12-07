@@ -53,6 +53,8 @@ import {
   APP_USAGE_ALERT_USD_PER_DAY,
   ACTIVE_GAP_MAX_MS,
   appLevelQuotaLimits,
+  appTripEnforced,
+  protectedCeilingEnforced,
   canonicalQuotaLimit as canonicalLimitName,
   rolloverShardQuotaState,
   type PersistedShardQuotaState,
@@ -397,7 +399,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private observeAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier, verdict: AppQuotaVerdict): void {
     const trips = verdict.trips ?? (verdict.reason ? [{ reason: verdict.reason, limit: verdict.limit, observed: verdict.observed }] : []);
     for (const trip of trips) {
-      if (!quotaLimitEnforced(trip.reason, this.env)) this.observeQuotaTrip({
+      if (!appTripEnforced(trip.reason, this.env, identity.dispatchScriptName)) this.observeQuotaTrip({
         dispatchScriptName: identity.dispatchScriptName, orgId, className: identity.className,
         quotaTier: tier, scope: 'app', ...trip,
       });
@@ -408,6 +410,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private async enforceAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<AppQuotaVerdict | null> {
     if (!this.env.APP_QUOTA || !appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)) return null;
     const local = this.appQuotaState();
+    if (isProtectedQuotaApp(this.env, identity.dispatchScriptName) && !protectedCeilingEnforced(this.env)) {
+      // Ceiling observe-only: keep counting (would_block metrics) without ever
+      // putting the counter on the request path or blocking.
+      if (local.expiresAt <= Date.now()) this.ctx.waitUntil(this.flushAppQuota(identity, orgId, tier));
+      return null;
+    }
     const day = currentUtcDayBucket();
     const policyKey = quotaPolicyKey(tier, this.env, identity.dispatchScriptName);
     const fresh = () => local.policyKey === policyKey && local.expiresAt > Date.now() && (local.verdict === undefined || local.verdict.day === day);
@@ -437,12 +445,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     const trips = verdict.trips ?? (verdict.reason ? [{ reason: verdict.reason, limit: verdict.limit, observed: verdict.observed }] : []);
     for (const trip of trips) {
-      if (quotaLimitEnforced(trip.reason, this.env)) await reportTierQuotaTrip(this.env, {
+      if (appTripEnforced(trip.reason, this.env, identity.dispatchScriptName)) await reportTierQuotaTrip(this.env, {
         dispatchScriptName: identity.dispatchScriptName, orgId, className: identity.className,
         quotaTier: tier, scope: 'app', ...trip,
       });
     }
-    const enforced = trips.find((trip) => quotaLimitEnforced(trip.reason, this.env));
+    const enforced = trips.find((trip) => appTripEnforced(trip.reason, this.env, identity.dispatchScriptName));
     if (enforced && canonicalLimitName(enforced.reason) === 'active_hours') {
       // Paused until the UTC day rolls over: stop the running instance too, so a
       // gateway socket or timer it holds cannot keep it awake (and billed).

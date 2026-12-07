@@ -9,7 +9,7 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
-import { APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, QUOTA_LIMIT_FIELDS, emitTierQuotaTrip, canonicalQuotaLimit, quotaLimitDetail, quotaLimitEnforced, tripLimitsFor, type TierQuotaTripInput, type AppTierQuotaEnv, type AppQuotaVerdict } from './quota-policy';
+import { appTripEnforced, APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, QUOTA_LIMIT_FIELDS, emitTierQuotaTrip, canonicalQuotaLimit, quotaLimitDetail, quotaLimitEnforced, tripLimitsFor, type TierQuotaTripInput, type AppTierQuotaEnv, type AppQuotaVerdict } from './quota-policy';
 
 /** The owner-visible app log (WorkerLogsDO in chiridion-app), keyed by dispatch script name. */
 interface AppLogsStub {
@@ -85,7 +85,9 @@ export class AppQuotaDO extends DurableObject<AppQuotaEnv> {
   async recordQuotaTrip(input: TierQuotaTripInput): Promise<void> {
     if (!Object.hasOwn(QUOTA_LIMIT_FIELDS, canonicalQuotaLimit(input.reason)) || input.reason === 'alarm_interval' || !tripLimitsFor(input, this.env)) return;
     const reason = canonicalQuotaLimit(input.reason);
-    const enforced = quotaLimitEnforced(reason, this.env);
+    const enforced = input.scope === 'app'
+      ? appTripEnforced(reason, this.env, input.dispatchScriptName, input.orgSlug)
+      : quotaLimitEnforced(reason, this.env);
     if (enforced) {
       await this.noticeEnforcedLimit(input, reason);
     } else {

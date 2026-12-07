@@ -11,6 +11,7 @@ import {
   buildTextPreviewUrls,
   getFilePreviewUrlDescriptor,
 } from "@/components/chat-file-preview/file-preview-urls";
+import { getPreviewType } from "@/components/chat-file-preview/file-type-utils";
 import type { TabRenderState } from "./chat-preview-shell";
 
 type NotebookViewMode = "report" | "notebook";
@@ -42,6 +43,7 @@ export function useChatPreviewRenderState({
   tabFilePreviewKeys,
   tabNotebookViewModes,
   tabFileViewModes,
+  restoredTabIds,
   hostname,
   orgSlug,
 }: {
@@ -52,6 +54,8 @@ export function useChatPreviewRenderState({
   tabFilePreviewKeys: Record<string, number>;
   tabNotebookViewModes: Record<string, NotebookViewMode>;
   tabFileViewModes: Record<string, FileViewMode>;
+  /** Tabs the chat opened with (restored from an earlier visit), not opened since. */
+  restoredTabIds?: ReadonlySet<string>;
   hostname?: AppUrlInput;
   orgSlug?: string;
 }) {
@@ -125,6 +129,12 @@ export function useChatPreviewRenderState({
         notebookViewMode: tabNotebookViewModes[tabId] ?? "report",
         fileViewMode: tabFileViewModes[tabId] ?? "preview",
         isNotebookPreview: isNotebook,
+        // Until it is shown on purpose (a click, or the agent opening it again
+        // bumps its key), a restored PDF tab does not load the file.
+        deferFileLoad:
+          fileKey === 0 &&
+          (restoredTabIds?.has(tabId) ?? false) &&
+          getPreviewType(filename, target.contentType) === "pdf",
       };
     });
   }, [
@@ -134,6 +144,7 @@ export function useChatPreviewRenderState({
     tabFilePreviewKeys,
     tabNotebookViewModes,
     tabFileViewModes,
+    restoredTabIds,
     hostname,
     orgSlug,
   ]);

@@ -77,3 +77,40 @@ describe('useChatPreviewRenderState file preview routes', () => {
     );
   });
 });
+
+describe('useChatPreviewRenderState restored PDF tabs', () => {
+  const pdf: Extract<PreviewTarget, { kind: 'file' }> = {
+    kind: 'file',
+    source: 'output',
+    workspaceId: 'ws',
+    path: 'report.pdf',
+    filename: 'report.pdf',
+  };
+  const render = (target: Extract<PreviewTarget, { kind: 'file' }>, restored: string[], key: number) =>
+    renderHook(() => useChatPreviewRenderState({
+      previewTabs: [{ id: 'tab-1', target }],
+      previewTarget: target,
+      tabIframeKeys: {},
+      tabAppLoading: {},
+      tabFilePreviewKeys: { 'tab-1': key },
+      tabNotebookViewModes: {},
+      tabFileViewModes: {},
+      restoredTabIds: new Set(restored),
+    })).result.current.tabRenderStates[0].deferFileLoad;
+
+  it('waits for a click before loading a PDF the chat opened with', () => {
+    expect(render(pdf, ['tab-1'], 0)).toBe(true);
+  });
+
+  it('loads it once shown on purpose (its key bumped)', () => {
+    expect(render(pdf, ['tab-1'], 1)).toBe(false);
+  });
+
+  it('loads a PDF the agent opened during this visit', () => {
+    expect(render(pdf, [], 0)).toBe(false);
+  });
+
+  it('loads restored files that are not PDFs', () => {
+    expect(render({ ...pdf, path: 'notes.md', filename: 'notes.md' }, ['tab-1'], 0)).toBe(false);
+  });
+});

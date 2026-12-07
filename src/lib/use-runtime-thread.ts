@@ -111,6 +111,15 @@ function seedView(seed: RuntimeThreadSeed | null | undefined): View {
   };
 }
 
+/** Older pages one "Load earlier messages" reads at most while looking for a prompt. */
+export const MAX_OLDER_PAGES_PER_LOAD = 10;
+
+/** Whether the messages older than `oldest` (those an older page just added) include a user's prompt. */
+export function olderPageHasPrompt(messages: readonly unknown[], indexes: readonly number[], oldest: number | undefined): boolean {
+  return messages.some((message, position) =>
+    (oldest === undefined || indexes[position] < oldest) && (message as { role?: string } | null)?.role === "user");
+}
+
 const maxIndex = (indexes: number[]) => (indexes.length > 0 ? indexes[indexes.length - 1] : -1);
 
 function snapshot(state: AgentView): View {
@@ -761,9 +770,33 @@ export function useRuntimeThread(options: {
 
   const loadOlder = useCallback(async () => {
     const watcher = watcherRef.current;
-    if (!watcher) return false;
-    return await watcher.loadOlder();
+    // The loader's page can say there is older history before the watcher has
+    // read its own first page; until then it has nowhere to page from. Say so
+    // rather than let the click do nothing.
+    if (!watcher || !watcher.state.loaded) throw new Error("The chat's history is still loading");
+    let loaded = false;
+    for (let pages = 0; pages < MAX_OLDER_PAGES_PER_LOAD; pages++) {
+      const oldest = watcher.state.indexes[0];
+      if (!(await watcher.loadOlder())) break;
+      loaded = true;
+      // A page of tool calls and results folds into the work already shown, so
+      // the click would look like it did nothing: read on to a prompt.
+      if (olderPageHasPrompt(watcher.state.messages, watcher.state.indexes, oldest)) break;
+    }
+    return loaded;
   }, []);
+
+  // A long run's tool calls can fill the newest page, leaving the chat with no
+  // prompt on screen: read back to the prompt once, when the chat opens.
+  const autoOlderRef = useRef<string | null>(null);
+  useEffect(() => {
+    // The watcher's own history, not the loader's page it may still be showing.
+    const watched = watcherRef.current?.state;
+    if (!agentId || autoOlderRef.current === agentId || !watched?.loaded || watched.messages.length === 0) return;
+    autoOlderRef.current = agentId;
+    if (!watched.hasOlder || watched.messages.some((message) => (message as { role?: string }).role === "user")) return;
+    loadOlder().catch((error) => console.warn("[runtime-thread] could not read back to the last prompt", error));
+  }, [agentId, view, loadOlder]);
 
   return { client, chat, hasOlder: view.hasOlder, loadOlder, reconnecting };
 }

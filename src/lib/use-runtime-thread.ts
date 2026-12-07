@@ -238,8 +238,8 @@ export function useRuntimeThread(options: {
   const sentRef = useRef<Array<{ clientMessageId: string; text: string; sentAt: number; afterIndex: number }>>([]);
   /** The client message id of each user message this tab matched to its send, by history index. */
   const [clientMessageIds, setClientMessageIds] = useState<ReadonlyMap<number, string>>(() => new Map());
-  /** Indexes already on screen at load: their errors and preview results are history, not news. */
-  const knownIndexesRef = useRef<Set<number> | null>(null);
+  /** The newest index seen: its preview results, and any older ones, are history, not news. */
+  const newestSeenIndexRef = useRef<number | null>(null);
   const cancelledInputsRef = useRef<Set<string>>(new Set());
   const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
   const base = threadId ? `/api/threads/${encodeURIComponent(threadId)}` : "";
@@ -502,21 +502,25 @@ export function useRuntimeThread(options: {
     return () => window.clearTimeout(timer);
   }, [submittedAt, reportMissedReply]);
 
-  // A set_preview the agent runs while the page watches opens its tab.
+  // A set_preview the agent runs while the page watches opens its tab. Only
+  // messages newer than any seen are news: an older page of history (Load
+  // earlier messages) holds past set_preview calls, often nested in codemode,
+  // and reopening those opened old files (and downloaded old PDFs).
   useEffect(() => {
-    if (knownIndexesRef.current === null) {
+    if (newestSeenIndexRef.current === null) {
       if (!view.loaded) return;
-      knownIndexesRef.current = new Set(view.indexes);
+      newestSeenIndexRef.current = maxIndex(view.indexes);
       return;
     }
-    const known = knownIndexesRef.current;
+    let newest = newestSeenIndexRef.current;
     let opened: PreviewTarget | null = null;
     view.messages.forEach((message, position) => {
       const index = view.indexes[position];
-      if (known.has(index)) return;
-      known.add(index);
+      if (index <= newest) return;
+      newest = index;
       opened = previewTargetOf(message) ?? opened;
     });
+    newestSeenIndexRef.current = newest;
     if (!opened) return;
     const target: PreviewTarget = opened;
     const id = getPreviewTabId(target);
@@ -598,14 +602,14 @@ export function useRuntimeThread(options: {
     const appSecretsPrompt = (view.pendingInputs as RuntimeInput[])
       .map((input) => runtimeInputAppSecrets(input))
       .find((entry): entry is RuntimeAppSecretsPrompt => Boolean(entry)) ?? null;
-    const known = knownIndexesRef.current;
+    const newestSeen = newestSeenIndexRef.current;
     let lastError: RuntimeThreadState["lastError"] = null;
     for (let position = view.messages.length - 1; position >= 0; position--) {
       const message = view.messages[position] as { role?: string; stopReason?: string; errorMessage?: string };
       if (message.role === "user") break;
       if (message.role === "assistant" && message.stopReason === "error" && message.errorMessage) {
         const index = view.indexes[position];
-        if (!known || known.has(index)) break;
+        if (newestSeen === null || index <= newestSeen) break;
         lastError = { id: `rt-error:${index}`, error: message.errorMessage, billingSource: null, provider: null, status: null, errorType: null };
         break;
       }

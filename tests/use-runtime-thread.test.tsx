@@ -639,6 +639,23 @@ describe("useRuntimeThread", () => {
     })));
   });
 
+  it("does not reopen previews from an older page of history (Load earlier messages)", async () => {
+    const pdf = { kind: "file", source: "workspace", workspaceId: "w1", path: "report.pdf" };
+    const { callbacks } = mount({ ...seed, page: { entries: seed.page!.entries.map((entry) => ({ ...entry, index: entry.index + 10 })), next: 10 } });
+    await waitFor(() => expect(watchers).toHaveLength(1));
+    const base = seed.page!.entries.map((entry) => entry.message);
+    act(() => watchers[0].emit({ messages: base, indexes: [10, 11], hasOlder: true }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    callbacks.current.onStateUpdate.mockClear();
+    const older = {
+      role: "toolResult", toolCallId: "cm_old", toolName: "codemode", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 1,
+      details: { nestedCalls: [{ id: "n", seq: 1, name: "camel__set_preview", args: {}, status: "done", text: JSON.stringify({ target: pdf }), createdAt: 1 }] },
+    };
+    act(() => watchers[0].emit({ messages: [{ role: "user", content: [{ type: "text", text: "old" }], timestamp: 0 }, older, ...base], indexes: [3, 4, 10, 11], hasOlder: false }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    for (const [state] of callbacks.current.onStateUpdate.mock.calls) expect(state.previewTabs ?? []).not.toContainEqual(pdf);
+  });
+
   describe("a run whose end the watcher missed", () => {
     const reply = { role: "assistant", content: [{ type: "text", text: "pong" }], stopReason: "stop", timestamp: 4 };
     const prompt = { role: "user", content: [{ type: "text", text: "ping" }], timestamp: 3 };

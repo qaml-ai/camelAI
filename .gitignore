@@ -126,3 +126,11 @@ __pycache__/
 
 # local agent runtime for evals (scripts/runtime-eval-harness.mjs)
 .eval-runtime/
+
+# private HyperWrite Autocomplete local CLI/env state
+/.autocomplete/setup-session.json
+/.autocomplete/setup-report.lock
+/.autocomplete/setup-report-staging/
+/.autocomplete/setup-queue.json
+/.env.local
+/.env.local.autocomplete-pending

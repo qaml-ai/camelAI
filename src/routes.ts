@@ -271,6 +271,9 @@ export default [
   // Speech API routes
   route("api/speech/transcribe", "routes/api/speech.transcribe.ts"),
 
+  // Autocomplete browser session broker (authenticated, server-only key)
+  route("api/autocomplete-session", "routes/api/autocomplete-session.ts"),
+
   // Self-host health/readiness route
   route("api/selfhost/health", "routes/api/selfhost.health.ts"),
 

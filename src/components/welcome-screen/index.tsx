@@ -17,7 +17,7 @@ import type {
 } from '@/types';
 import type { Attachment } from '@/components/attachment-list';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import { PromptInput } from '@/components/prompt-input';
+import { PromptInput, type PromptInputAutocompleteConfig } from '@/components/prompt-input';
 import { ConnectionPicker } from '@/components/connection-picker';
 import { Skeleton } from '@/components/ui/skeleton';
 import { getAllIntegrations } from '@/lib/integration-registry';
@@ -82,6 +82,7 @@ interface WelcomeScreenProps {
   noModelsMessage?: string | null;
   noModelsNotice?: ReactNode;
   composerNotice?: ReactNode;
+  autocomplete?: PromptInputAutocompleteConfig | null;
 }
 
 const EMPTY_INTEGRATIONS: Integration[] = [];
@@ -220,6 +221,7 @@ export function WelcomeScreen({
   noModelsMessage,
   noModelsNotice,
   composerNotice,
+  autocomplete = null,
 }: WelcomeScreenProps) {
   const navigate = useNavigate();
   const [referenceTime] = useState(() => renderedAt ?? Date.now());
@@ -334,6 +336,7 @@ export function WelcomeScreen({
             mentionables={mentionEntities}
             mentionMenuSide="top"
             onMentionAddNewClick={() => navigate('/connections')}
+            autocomplete={autocomplete}
           />
         )}
       </AnimatedPlaceholder>

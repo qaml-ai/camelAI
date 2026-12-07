@@ -124,6 +124,8 @@ export interface CloudflareEnv {
   LOCAL_AUTH_BYPASS_HOSTS?: string;
   LOCAL_AUTH_USER_EMAIL?: string;
   LOCAL_AUTH_USER_NAME?: string;
+  AUTOCOMPLETE_API_KEY?: string;
+  AUTOCOMPLETE_WEBSITE_ORIGIN?: string;
   /** Comma/whitespace-separated bootstrap superuser emails (prefer wrangler secret). */
   SUPERUSER_EMAILS?: string;
 }

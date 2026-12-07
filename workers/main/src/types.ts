@@ -155,6 +155,8 @@ export interface Env
   LOCAL_AUTH_BYPASS_HOSTS?: string;
   LOCAL_AUTH_USER_EMAIL?: string;
   LOCAL_AUTH_USER_NAME?: string;
+  AUTOCOMPLETE_API_KEY?: string;
+  AUTOCOMPLETE_WEBSITE_ORIGIN?: string;
   RUN_AGENT_EVALS?: string;
   // Within agent eval runs, deploys go for real to the testing-grounds namespace by
   // default whenever CF_API_TOKEN is set. Set to "0"/"false" to disable real deploys

@@ -40,7 +40,7 @@ describe("scan login account lifecycle", () => {
       profile: { id: account.id, email, is_superuser: false },
       orgs: [{ org_id: account.orgId, role: "member", last_workspace_id: account.workspaceId }],
     });
-    await expect(user.getPasswordHash()).resolves.toBeNull();
+    await expect(user.hasPassword()).resolves.toBe(false);
     await expect(user.getOAuthProviders()).resolves.toEqual([]);
     await expect(authEnv.EMAIL_TO_USER.get(`email:${email}`)).resolves.toBeNull();
     // getMembers normally repairs a missing owner.

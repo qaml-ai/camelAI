@@ -46,8 +46,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     const userStub = authEnv.USER.get(
       authEnv.USER.idFromName(userResult.userId),
     );
-    const passwordHash = await userStub.getPasswordHash();
-    if (!passwordHash) {
+    if (!(await userStub.hasPassword())) {
       // OAuth-only accounts have no password to reset.
       return respondSuccess();
     }

@@ -37,13 +37,13 @@ const { action } = await import("@/routes/api/auth.forgot-password");
 
 describe("auth forgot-password route", () => {
   const setPasswordResetNonce = vi.fn().mockResolvedValue(undefined);
-  const getPasswordHash = vi.fn();
+  const hasPassword = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
 
     const userStub = {
-      getPasswordHash,
+      hasPassword,
       setPasswordResetNonce,
     };
 
@@ -59,7 +59,7 @@ describe("auth forgot-password route", () => {
     getEnvMock.mockReturnValue(env);
     getAuthEnvMock.mockReturnValue(env);
     getBanForEmailMock.mockResolvedValue(null);
-    getPasswordHash.mockResolvedValue("hash");
+    hasPassword.mockResolvedValue(true);
     sendUserPasswordResetEmailMock.mockResolvedValue({ status: "sent" });
   });
 
@@ -117,7 +117,7 @@ describe("auth forgot-password route", () => {
       userId: "user-123",
       user: { email: "oauth@example.com", name: "OAuth" },
     });
-    getPasswordHash.mockResolvedValue(null);
+    hasPassword.mockResolvedValue(false);
 
     const response = await action({
       request: new Request("https://camelai.dev/api/auth/forgot-password", {

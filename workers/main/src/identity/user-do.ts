@@ -814,7 +814,7 @@ export class UserDO extends DurableObject<DOEnv> {
       this.getProfile(),
       this.getOnboarding(),
       this.getOrgs(),
-      this.getPasswordHash(),
+      this.#passwordHash(),
     ]);
     const emailVerification = {
       required: Boolean(passwordHash),
@@ -973,7 +973,14 @@ export class UserDO extends DurableObject<DOEnv> {
     );
   }
 
-  async getPasswordHash(): Promise<string | null> {
+  /** Whether the account has a password (the hash itself never leaves this DO). */
+  async hasPassword(): Promise<boolean> {
+    return Boolean(await this.#passwordHash());
+  }
+
+  // JS-private: any Worker bound to the USER namespace can call public
+  // methods over RPC, and a password hash enables offline cracking.
+  async #passwordHash(): Promise<string | null> {
     const rows = this.sql
       .exec("SELECT value FROM profile WHERE key = ?", "password_hash")
       .toArray();
@@ -990,7 +997,7 @@ export class UserDO extends DurableObject<DOEnv> {
   }
 
   async verifyPassword(password: string): Promise<boolean> {
-    const hash = await this.getPasswordHash();
+    const hash = await this.#passwordHash();
     if (!hash) return false;
     return verifyPassword(password, hash);
   }
@@ -1015,7 +1022,8 @@ export class UserDO extends DurableObject<DOEnv> {
     this.ctx.storage.kv.put(PASSWORD_RESET_NONCE_KEY, normalized);
   }
 
-  getPasswordResetNonce(): string | null {
+  // JS-private: the reset nonce is an account-takeover credential.
+  #passwordResetNonce(): string | null {
     return this.ctx.storage.kv.get<string>(PASSWORD_RESET_NONCE_KEY) ?? null;
   }
 
@@ -1031,7 +1039,7 @@ export class UserDO extends DurableObject<DOEnv> {
     const profile = await this.getProfile();
     if (!profile) return false;
 
-    const expectedNonce = this.getPasswordResetNonce();
+    const expectedNonce = this.#passwordResetNonce();
     if (!expectedNonce || expectedNonce !== nonce.trim()) {
       return false;
     }
@@ -1075,7 +1083,7 @@ export class UserDO extends DurableObject<DOEnv> {
         throw new Error("signup_user_conflict");
       }
 
-      const passwordHash = await this.getPasswordHash();
+      const passwordHash = await this.#passwordHash();
       if (passwordHash) {
         if (!(await verifyPassword(password, passwordHash))) {
           throw new Error("signup_attempt_conflict");
@@ -1144,7 +1152,7 @@ export class UserDO extends DurableObject<DOEnv> {
     }
 
     // Password-based accounts require verification. OAuth-only accounts do not.
-    const hasPassword = Boolean(await this.getPasswordHash());
+    const hasPassword = Boolean(await this.#passwordHash());
     const verified = profile.email_verified_at !== null;
     return {
       required: hasPassword,

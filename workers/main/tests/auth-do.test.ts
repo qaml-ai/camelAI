@@ -8,7 +8,8 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { env } from 'cloudflare:test';
+import { env, runInDurableObject } from 'cloudflare:test';
+import { UserDO } from '../src/identity/user-do';
 import { createNewSession, type SessionData } from '../src/session-kv';
 import { getAppIndexDatabase } from '../src/app-index-db';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
@@ -134,11 +135,16 @@ describe('Auth flow (full-stack with DOs)', () => {
       const userStub = testEnv.USER.get(testEnv.USER.idFromName(userId));
 
       await userStub.setPasswordResetNonce('nonce-reset-1');
-      expect(await userStub.getPasswordResetNonce()).toBe('nonce-reset-1');
+      const storedNonce = () =>
+        runInDurableObject(userStub, (_instance, state) => state.storage.kv.get<string>('password_reset_nonce') ?? null);
+      expect(await storedNonce()).toBe('nonce-reset-1');
+      // The nonce is an account-takeover credential: not readable over RPC.
+      expect(Object.getOwnPropertyNames(UserDO.prototype)).not.toContain('getPasswordResetNonce');
+      expect(Object.getOwnPropertyNames(UserDO.prototype)).not.toContain('getPasswordHash');
 
       const reset = await userStub.resetPassword('newPassword1', 'nonce-reset-1');
       expect(reset).toBe(true);
-      expect(await userStub.getPasswordResetNonce()).toBeNull();
+      expect(await storedNonce()).toBeNull();
       expect(await verifyUserPassword(testEnv, userId, 'newPassword1')).toBe(true);
       expect(await verifyUserPassword(testEnv, userId, 'oldPassword1')).toBe(false);
       expect(await userStub.getSessionInvalidatedAt()).toBeTypeOf('number');

@@ -6,7 +6,6 @@ import type {
   ChatMessage,
   CompletionProvider,
 } from '@hyperwrite/autocomplete';
-import { Autocomplete } from '@hyperwrite/autocomplete/react';
 import { ArrowUp, Square, Loader2, Plus, Mic } from 'lucide-react';
 import {
   InputGroup,
@@ -15,6 +14,7 @@ import {
   InputGroupTextarea,
 } from '@/components/ui/input-group';
 import { AttachmentList, type Attachment } from '@/components/attachment-list';
+import { ComposerAutocomplete } from '@/components/composer-autocomplete';
 import { ContextIndicator } from '@/components/context-indicator';
 import { VoiceRecorderBar } from '@/components/voice-recorder';
 import { cn } from '@/lib/utils';
@@ -189,6 +189,8 @@ export function PromptInput({
   const [activeMentionValue, setActiveMentionValue] = useState<string | null>(null);
   const textareaWrapperRef = useRef<HTMLDivElement | null>(null);
   const [textareaScroll, setTextareaScroll] = useState({ top: 0, left: 0 });
+  // Touch-only autocomplete accept pill renders here, out of the toolbar's flow.
+  const [autocompleteAcceptSlot, setAutocompleteAcceptSlot] = useState<HTMLSpanElement | null>(null);
 
   const mentionableItems = useMemo(
     () => filterMentionables(mentionables ?? []),
@@ -628,7 +630,7 @@ export function PromptInput({
               }
 
               return (
-                <Autocomplete
+                <ComposerAutocomplete
                   value={value}
                   onValueChange={handleAutocompleteValueChange}
                   messages={autocomplete.messages}
@@ -638,9 +640,10 @@ export function PromptInput({
                   getSuggestions={autocomplete.getSuggestions}
                   getAvailability={autocomplete.getAvailability}
                   enabled={isAutocompleteEnabled}
+                  acceptControlContainer={autocompleteAcceptSlot}
                 >
                   {textareaElement}
-                </Autocomplete>
+                </ComposerAutocomplete>
               );
             })()}
           </div>
@@ -698,7 +701,13 @@ export function PromptInput({
                   )}
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className="relative flex items-center gap-1">
+                  {autocomplete && (
+                    <span
+                      ref={setAutocompleteAcceptSlot}
+                      className="absolute right-full top-1/2 mr-1.5 flex -translate-y-1/2"
+                    />
+                  )}
                   {/* Microphone button for voice recording */}
                   {showVoiceButton && (
                     <Tooltip>

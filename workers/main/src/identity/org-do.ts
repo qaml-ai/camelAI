@@ -11,6 +11,7 @@ import {
   type WorkspaceIntegrationRecord,
 } from "../workspace";
 import { decryptCredentials, encryptCredentials } from "../../../../src/lib/integration-crypto";
+import { assertDoRpcCapability, mintDoRpcCapability, type DoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import {
   type OpenAiSubscriptionCredentials,
   refreshOpenAiSubscriptionCredentials,
@@ -218,6 +219,23 @@ export interface AppEnvVarInput {
   key: string;
   value: string;
   isSecret?: boolean;
+}
+
+export interface LlmProviderConfigRow {
+  provider: string;
+  credentials_encrypted: string;
+  config: string;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface OpenAiSubscriptionRecord {
+  credentials_encrypted: string;
+  account_email: string | null;
+  plan_type: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface AppEnvVarForDeploy {
@@ -1072,7 +1090,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       Number(this.sql.exec<{ count: number }>(query).toArray()[0]?.count ?? 0);
     switch (kind) {
       case "org": {
-        const llmProvider = this.getLlmProviderConfig();
+        const llmProvider = this.#readLlmProviderConfig();
         return [
           {
             type: "org_upsert",
@@ -3896,7 +3914,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   getModelPickerConfig(): OrgModelPickerConfig {
-    const llmProviderConfig = this.getLlmProviderConfig();
+    const llmProviderConfig = this.#readLlmProviderConfig();
     const customApi = getStoredCustomLlmProviderApi(llmProviderConfig);
     const customModelId = getStoredCustomLlmProviderModelId(llmProviderConfig);
     const rows = this.sql
@@ -3926,7 +3944,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     },
   ): OrgModelPickerConfig {
     const previous = this.getModelPickerConfig();
-    const llmProviderConfig = this.getLlmProviderConfig();
+    const llmProviderConfig = this.#readLlmProviderConfig();
     const customApi = getStoredCustomLlmProviderApi(llmProviderConfig);
     const customModelId = getStoredCustomLlmProviderModelId(llmProviderConfig);
     const next = parseOrgModelPickerConfig(
@@ -5359,7 +5377,16 @@ export class OrgDO extends DurableObject<DOEnv> {
     return acceptedInvitation;
   }
 
+  /** Returns encrypted credential blobs: capability-gated (src/lib/do-rpc-capability.ts). */
   async getWorkspaceIntegrations(
+    workspaceId: string,
+    capability: DoRpcCapability,
+  ): Promise<WorkspaceIntegrationRecord[]> {
+    await assertDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegrations", capability);
+    return this.#readWorkspaceIntegrations(workspaceId);
+  }
+
+  async #readWorkspaceIntegrations(
     workspaceId: string,
   ): Promise<WorkspaceIntegrationRecord[]> {
     await this.ensureWorkspaceIntegrationsMigrated(workspaceId);
@@ -5382,7 +5409,17 @@ export class OrgDO extends DurableObject<DOEnv> {
       .toArray();
   }
 
+  /** Returns an encrypted credential blob: capability-gated. */
   async getWorkspaceIntegration(
+    workspaceId: string,
+    id: string,
+    capability: DoRpcCapability,
+  ): Promise<WorkspaceIntegrationRecord | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegration", capability);
+    return this.#readWorkspaceIntegration(workspaceId, id);
+  }
+
+  async #readWorkspaceIntegration(
     workspaceId: string,
     id: string,
   ): Promise<WorkspaceIntegrationRecord | null> {
@@ -5408,18 +5445,21 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
+  /** Returns an encrypted credential blob: capability-gated. */
   async ensureFreshWorkspaceIntegration(
     workspaceId: string,
     integrationId: string,
+    capability: DoRpcCapability,
   ): Promise<WorkspaceIntegrationRecord | null> {
-    const integration = await this.getWorkspaceIntegration(workspaceId, integrationId);
+    await assertDoRpcCapability(this.env, "OrgDO.ensureFreshWorkspaceIntegration", capability);
+    const integration = await this.#readWorkspaceIntegration(workspaceId, integrationId);
     if (!integration) return null;
 
     try {
       let needsRefresh = needsIntegrationTokenRefresh(integration);
       if (!needsRefresh && integration.integration_type === BIGQUERY_INTEGRATION_TYPE) {
         const credentials = integration.credentials_encrypted
-          ? await decryptCredentials(integration.credentials_encrypted, this.getIntegrationSecretKey())
+          ? await decryptCredentials(integration.credentials_encrypted, this.#integrationSecretKey())
           : {};
         needsRefresh = needsIntegrationTokenRefresh(integration, credentials);
       }
@@ -5441,7 +5481,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         await this.scheduleNextTokenRefresh();
       }
     }
-    return this.getWorkspaceIntegration(workspaceId, integrationId);
+    return this.#readWorkspaceIntegration(workspaceId, integrationId);
   }
 
   /**
@@ -5486,9 +5526,11 @@ export class OrgDO extends DurableObject<DOEnv> {
       const workspaceStub = this.env.WORKSPACE.get(
         this.env.WORKSPACE.idFromName(workspaceId),
       ) as unknown as {
-        getIntegrations(): Promise<WorkspaceIntegrationRecord[]>;
+        getIntegrations(capability: DoRpcCapability): Promise<WorkspaceIntegrationRecord[]>;
       };
-      const records = await workspaceStub.getIntegrations();
+      const records = await workspaceStub.getIntegrations(
+        await mintDoRpcCapability(this.env, "WorkspaceDO.getIntegrations"),
+      );
       if (records.length === 0) return 0;
 
       let copiedExpiringToken = false;
@@ -5564,7 +5606,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.markWorkspaceIntegrationsMigrated(workspaceId);
   }
 
-  private getIntegrationSecretKey(): string {
+  // JS-private (#): TS `private` is still callable over DO RPC, and this returns the master key.
+  #integrationSecretKey(): string {
     const secret = this.env.INTEGRATION_SECRET_KEY;
     if (!secret) {
       throw new Error("INTEGRATION_SECRET_KEY binding is not configured");
@@ -5572,12 +5615,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     return secret;
   }
 
-  private async hydrateBigQueryCredentials(
+  async #hydrateBigQueryCredentials(
     credentialsEncrypted: string,
   ): Promise<{ credentialsEncrypted: string; tokenExpiresAt: number }> {
     const credentials = await decryptCredentials(
       credentialsEncrypted,
-      this.getIntegrationSecretKey(),
+      this.#integrationSecretKey(),
     );
     const serviceAccountJson = credentials.service_account_json;
     if (typeof serviceAccountJson !== "string" || serviceAccountJson.trim().length === 0) {
@@ -5593,7 +5636,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return {
       credentialsEncrypted: await encryptCredentials(
         hydratedCredentials,
-        this.getIntegrationSecretKey(),
+        this.#integrationSecretKey(),
       ),
       tokenExpiresAt: token.expiresAt,
     };
@@ -5621,7 +5664,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     let resolvedCredentialsEncrypted = credentialsEncrypted;
     let resolvedTokenExpiresAt = tokenExpiresAt ?? null;
     if (integrationType === BIGQUERY_INTEGRATION_TYPE) {
-      const hydrated = await this.hydrateBigQueryCredentials(credentialsEncrypted);
+      const hydrated = await this.#hydrateBigQueryCredentials(credentialsEncrypted);
       resolvedCredentialsEncrypted = hydrated.credentialsEncrypted;
       resolvedTokenExpiresAt = hydrated.tokenExpiresAt;
     }
@@ -5741,7 +5784,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     },
     actorId: string,
   ): Promise<void> {
-    const existing = await this.getWorkspaceIntegration(workspaceId, id);
+    const existing = await this.#readWorkspaceIntegration(workspaceId, id);
     if (
       updates.name !== undefined &&
       existing &&
@@ -5761,7 +5804,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       updates.credentialsEncrypted !== undefined &&
       existing?.integration_type === BIGQUERY_INTEGRATION_TYPE
     ) {
-      const hydrated = await this.hydrateBigQueryCredentials(updates.credentialsEncrypted);
+      const hydrated = await this.#hydrateBigQueryCredentials(updates.credentialsEncrypted);
       updates.credentialsEncrypted = hydrated.credentialsEncrypted;
       updates.tokenExpiresAt = hydrated.tokenExpiresAt;
     }
@@ -6038,7 +6081,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   ): Promise<void> {
     const credentials = await decryptCredentials(
       integration.credentials_encrypted,
-      this.getIntegrationSecretKey(),
+      this.#integrationSecretKey(),
     );
     if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) return;
 
@@ -6053,7 +6096,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           );
         }
         ({ credentials: newCredentials, expiresAt: newExpiresAt } =
-          await this.refreshNotionToken(refreshToken));
+          await this.#refreshNotionToken(refreshToken));
         break;
       }
       case "google_analytics": {
@@ -6064,7 +6107,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           );
         }
         ({ credentials: newCredentials, expiresAt: newExpiresAt } =
-          await this.refreshGoogleAnalyticsToken(refreshToken, credentials));
+          await this.#refreshGoogleAnalyticsToken(refreshToken, credentials));
         break;
       }
       case BIGQUERY_INTEGRATION_TYPE: {
@@ -6140,7 +6183,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         return;
     }
 
-    const encrypted = await encryptCredentials(newCredentials, this.getIntegrationSecretKey());
+    const encrypted = await encryptCredentials(newCredentials, this.#integrationSecretKey());
     if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) return;
     const now = Date.now();
     this.sql.exec(
@@ -6252,7 +6295,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     });
   }
 
-  private async refreshNotionToken(refreshToken: string): Promise<{
+  async #refreshNotionToken(refreshToken: string): Promise<{
     credentials: Record<string, unknown>;
     expiresAt: number;
   }> {
@@ -6326,7 +6369,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
   }
 
-  private async refreshGoogleAnalyticsToken(
+  async #refreshGoogleAnalyticsToken(
     refreshToken: string,
     previous: Record<string, unknown>,
   ): Promise<{ credentials: Record<string, unknown>; expiresAt: number }> {
@@ -6379,31 +6422,6 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   // Integration methods
-  /** @deprecated Integrations are workspace-scoped; migrate to WorkspaceDO. */
-  async getIntegrations(): Promise<OrgIntegrationRecord[]> {
-    return this.sql
-      .exec(
-        `SELECT id, integration_type, name, category, auth_method, config,
-                credentials_encrypted, created_by, created_at, updated_at
-         FROM integrations
-         ORDER BY created_at DESC`,
-      )
-      .toArray() as unknown as OrgIntegrationRecord[];
-  }
-
-  /** @deprecated Integrations are workspace-scoped; migrate to WorkspaceDO. */
-  async getIntegration(id: string): Promise<OrgIntegrationRecord | null> {
-    const rows = this.sql
-      .exec(
-        `SELECT id, integration_type, name, category, auth_method, config,
-                credentials_encrypted, created_by, created_at, updated_at
-         FROM integrations WHERE id = ?`,
-        id,
-      )
-      .toArray() as unknown as OrgIntegrationRecord[];
-    return rows[0] || null;
-  }
-
   /** @deprecated Integrations are workspace-scoped; migrate to WorkspaceDO. */
   async createIntegration(
     id: string,
@@ -7313,7 +7331,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     if (rows.length === 0) return [];
     const hasPlainVars = rows.some((row) => row.is_secret === 0);
-    const secretKey = hasPlainVars ? this.getIntegrationSecretKey() : "";
+    const secretKey = hasPlainVars ? this.#integrationSecretKey() : "";
 
     const results: AppEnvVarMetadata[] = [];
     for (const row of rows) {
@@ -7390,7 +7408,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       throw new Error(`Apps can have at most ${APP_ENV_VAR_MAX_COUNT} environment variables`);
     }
 
-    const secretKey = this.getIntegrationSecretKey();
+    const secretKey = this.#integrationSecretKey();
     const now = Date.now();
     const encryptedRows: Array<{
       key: string;
@@ -7477,7 +7495,13 @@ export class OrgDO extends DurableObject<DOEnv> {
    * decrypted per-app secrets and env vars into Dynamic Worker isolates and
    * Durable Object facets on every request without resetting DO storage.
    */
-  async getAppEnvVarsForDeploy(scriptName: string): Promise<AppEnvVarForDeploy[]> {
+  async getAppEnvVarsForDeploy(
+    scriptName: string,
+    capability: DoRpcCapability,
+  ): Promise<AppEnvVarForDeploy[]> {
+    // Returns PLAINTEXT secrets: only the dispatcher (which holds
+    // DO_RPC_CAPABILITY_KEY) may call this.
+    await assertDoRpcCapability(this.env, "OrgDO.getAppEnvVarsForDeploy", capability);
     this.ensureWorkerScriptEnvVarsTable();
     const rows = this.sql
       .exec<{ key: string; value_encrypted: string; is_secret: number }>(
@@ -7490,7 +7514,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       .toArray();
 
     if (rows.length === 0) return [];
-    const secretKey = this.getIntegrationSecretKey();
+    const secretKey = this.#integrationSecretKey();
     const result: AppEnvVarForDeploy[] = [];
     for (const row of rows) {
       const decrypted = await decryptCredentials<{ value?: unknown }>(
@@ -8433,12 +8457,15 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   async getAuthContextBootstrap(
     userId: string,
+    capability: DoRpcCapability,
   ): Promise<OrgAuthContextBootstrap> {
+    // Carries llmProviderConfig.credentials_encrypted: capability-gated.
+    await assertDoRpcCapability(this.env, "OrgDO.getAuthContextBootstrap", capability);
     const [info, member, workspaces, llmProviderConfig] = await Promise.all([
       this.getInfo(),
       this.getMember(userId),
       this.listUserWorkspaces(userId),
-      this.getLlmProviderConfig(),
+      this.#readLlmProviderConfig(),
     ]);
     return {
       info,
@@ -8448,24 +8475,33 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
   }
 
-  async getProviderContext(): Promise<OrgProviderContext> {
+  /** Carries llmProviderConfig.credentials_encrypted: capability-gated. */
+  async getProviderContext(capability: DoRpcCapability): Promise<OrgProviderContext> {
+    await assertDoRpcCapability(this.env, "OrgDO.getProviderContext", capability);
+    return this.#providerContext();
+  }
+
+  async #providerContext(): Promise<OrgProviderContext> {
     const [info, llmProviderConfig] = await Promise.all([
       this.getInfo(),
-      this.getLlmProviderConfig(),
+      this.#readLlmProviderConfig(),
     ]);
     return { info, llmProviderConfig };
   }
 
   async getOnboardingWelcomeContext(
     workspaceId: string | null,
+    capability: DoRpcCapability,
   ): Promise<OrgOnboardingWelcomeContext> {
+    // Carries llmProviderConfig.credentials_encrypted: capability-gated.
+    await assertDoRpcCapability(this.env, "OrgDO.getOnboardingWelcomeContext", capability);
     const [providerContext, memberCount, scripts, integrations] =
       await Promise.all([
-        this.getProviderContext(),
+        this.#providerContext(),
         this.getMemberCount(),
         this.listWorkerScripts(),
         workspaceId
-          ? this.getWorkspaceIntegrations(workspaceId)
+          ? this.#readWorkspaceIntegrations(workspaceId)
               .then((rows) => rows.map((row) => row.name).slice(0, 4))
               .catch(() => [] as string[])
           : Promise.resolve([] as string[]),
@@ -9099,7 +9135,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const msg = normalizedUserMessage;
     const lastUserMessage = normalizedUserMessage;
     const lastUserMessageAt = lastUserMessage ? now : null;
-    const normalizedModel = normalizeThreadModelForStorage(model, this.getLlmProviderConfig());
+    const normalizedModel = normalizeThreadModelForStorage(model, this.#readLlmProviderConfig());
     const source = options.source?.trim() || "web";
     const channelKind = options.channelKind?.trim() || null;
     const normalizedChannelKind = normalizeChannelIndicatorKind(channelKind);
@@ -9455,7 +9491,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     ) {
       return null;
     }
-    const normalizedModel = normalizeThreadModelForStorage(model, this.getLlmProviderConfig());
+    const normalizedModel = normalizeThreadModelForStorage(model, this.#readLlmProviderConfig());
     if (normalizedModel === existing.model) {
       return existing;
     }
@@ -9544,8 +9580,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!existing) return null;
     const normalizedModel =
       updates.model !== undefined
-        ? normalizeThreadModelForStorage(updates.model, this.getLlmProviderConfig())
-        : normalizeThreadModelForStorage(existing.model, this.getLlmProviderConfig());
+        ? normalizeThreadModelForStorage(updates.model, this.#readLlmProviderConfig())
+        : normalizeThreadModelForStorage(existing.model, this.#readLlmProviderConfig());
     const shouldPersistModel =
       updates.model !== undefined || normalizedModel !== existing.model;
     const now = Date.now();
@@ -10280,13 +10316,13 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   // ─── LLM Provider BYOK Config ─────────────────────────────────
 
-  getOpenAiSubscription(): {
-    credentials_encrypted: string;
-    account_email: string | null;
-    plan_type: string | null;
-    created_at: number;
-    updated_at: number;
-  } | null {
+  /** Returns the encrypted OpenAI subscription credentials: capability-gated. */
+  async getOpenAiSubscription(capability: DoRpcCapability): Promise<OpenAiSubscriptionRecord | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.getOpenAiSubscription", capability);
+    return this.#readOpenAiSubscription();
+  }
+
+  #readOpenAiSubscription(): OpenAiSubscriptionRecord | null {
     return this.sql.exec<{
       credentials_encrypted: string;
       account_email: string | null;
@@ -10299,8 +10335,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     ).toArray()[0] ?? null;
   }
 
-  async getFreshOpenAiSubscription(): Promise<ReturnType<OrgDO["getOpenAiSubscription"]>> {
-    const initial = this.getOpenAiSubscription();
+  async getFreshOpenAiSubscription(capability: DoRpcCapability): Promise<OpenAiSubscriptionRecord | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.getFreshOpenAiSubscription", capability);
+    const initial = this.#readOpenAiSubscription();
     if (!initial) return null;
     const secret = this.env.INTEGRATION_SECRET_KEY;
     if (!secret) {
@@ -10313,7 +10350,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (Number(initialCredentials.expires_at) > Date.now() + 5 * 60 * 1000) return initial;
 
     await this.ctx.blockConcurrencyWhile(async () => {
-      const current = this.getOpenAiSubscription();
+      const current = this.#readOpenAiSubscription();
       if (!current) return;
       const credentials = await decryptCredentials<Record<string, string>>(
         current.credentials_encrypted,
@@ -10337,7 +10374,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         refreshed.identity.planType ?? current.plan_type,
       );
     });
-    return this.getOpenAiSubscription();
+    return this.#readOpenAiSubscription();
   }
 
   setOpenAiSubscription(
@@ -10367,14 +10404,13 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec("DELETE FROM openai_subscription WHERE id = 'active'");
   }
 
-  getLlmProviderConfig(): {
-    provider: string;
-    credentials_encrypted: string;
-    config: string;
-    created_by: string;
-    created_at: number;
-    updated_at: number;
-  } | null {
+  /** Returns the encrypted BYOK provider key: capability-gated. */
+  async getLlmProviderConfig(capability: DoRpcCapability): Promise<LlmProviderConfigRow | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.getLlmProviderConfig", capability);
+    return this.#readLlmProviderConfig();
+  }
+
+  #readLlmProviderConfig(): LlmProviderConfigRow | null {
     const rows = this.sql
       .exec<{
         provider: string;
@@ -10427,7 +10463,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const env = this.env as unknown as KeyScopeEnv;
     const chatEnv = this.env as unknown as ChatEnv;
     const orgId = this.getInfoSync()?.id;
-    const providerConfig = this.getLlmProviderConfig();
+    const providerConfig = this.#readLlmProviderConfig();
     if (orgId && env.AGENT_RUNTIME_API_TOKEN && env.AGENT_RUNTIME_URL) {
       this.ctx.waitUntil(
         syncOrgKeyScope(env, orgId, providerConfig).catch((error) => {
@@ -11085,7 +11121,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       recovery: {
         kind,
         canManageBilling: member?.role === "owner" || member?.role === "admin",
-        hasByok: Boolean(this.getLlmProviderConfig() || this.getOpenAiSubscription()),
+        hasByok: Boolean(this.#readLlmProviderConfig() || this.#readOpenAiSubscription()),
       },
     };
   }

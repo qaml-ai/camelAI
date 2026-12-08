@@ -1,3 +1,4 @@
+import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
 import { redirect, type AppLoadContext } from "react-router";
 import { getEnv } from "./cloudflare.server";
 import { getSignedSessionFromRequest } from "./cookies.server";
@@ -437,19 +438,21 @@ async function getLocalAuthBypassSession(
 }
 
 async function getOrgAuthContextBootstrap(
+  env: DoRpcCapabilityEnv,
   orgStub: ReturnType<AuthEnv["ORG"]["get"]>,
   userId: string,
 ): Promise<OrgAuthContextBootstrap> {
   return retryTransientDurableObjectRead(
     "OrgDO.getAuthContextBootstrap",
-    () =>
+    async () =>
       (
         orgStub as unknown as {
           getAuthContextBootstrap(
             userId: string,
+            capability: string,
           ): Promise<OrgAuthContextBootstrap>;
         }
-      ).getAuthContextBootstrap(userId),
+      ).getAuthContextBootstrap(userId, await mintDoRpcCapability(env, "OrgDO.getAuthContextBootstrap")),
   );
 }
 
@@ -681,6 +684,7 @@ async function getAuthContextUncached(
       userStub.getAuthBootstrap(),
     ),
     getOrgAuthContextBootstrap(
+      env,
       currentOrgStub,
       sessionContext.session.user_id,
     ),

@@ -2,6 +2,9 @@
 # Replace both values with independent random secrets before starting the app.
 TOKEN_SIGNING_SECRET=replace-with-a-random-signing-secret
 INTEGRATION_SECRET_KEY=replace-with-a-random-encryption-secret
+# Required: gates sensitive OrgDO/WorkspaceDO RPC methods (src/lib/do-rpc-capability.ts).
+# Must be independent of INTEGRATION_SECRET_KEY; the dispatcher needs the same value.
+DO_RPC_CAPABILITY_KEY=replace-with-a-random-capability-secret
 
 # Optional: enables hosted model requests through the development AI Gateway.
 # The account id and gateway name have local defaults in wrangler.jsonc.

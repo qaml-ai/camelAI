@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from '../../lib/do-rpc-capability';
 import type { Route } from './+types/orgs.$id.llm-provider';
 import { requireOrgAdmin, getAuthEnv } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
@@ -61,7 +62,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   }
 
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-  const record = await orgStub.getLlmProviderConfig();
+  const record = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
 
   if (!record) {
     return Response.json({ config: null });
@@ -217,7 +218,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     }
 
     const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    const existing = await orgStub.getLlmProviderConfig();
+    const existing = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
     const notifyByokChanged = () => {
       waitUntil(
         orgStub.notifyByokChanged().catch((error: unknown) => {
@@ -395,7 +396,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
   if (intent === 'deleteProvider') {
     const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    const existing = await orgStub.getLlmProviderConfig();
+    const existing = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
     await orgStub.deleteLlmProviderConfig();
     if (!existing?.provider) {
       return Response.json({ success: true });
@@ -410,7 +411,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
   if (intent === 'testProvider') {
     const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    const record = await orgStub.getLlmProviderConfig();
+    const record = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
     if (!record) {
       return Response.json({ error: 'No provider configured' }, { status: 404 });
     }

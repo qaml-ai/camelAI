@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
 import {
@@ -15,6 +16,7 @@ import type { Env } from '../src/types';
 const orgId = 'org-1';
 const workspaceId = 'workspace-1';
 const secretKey = 'integration-test-key';
+const capabilityKey = 'broker-test-capability-key';
 
 interface IntegrationRow {
   id: string;
@@ -41,15 +43,24 @@ function createBroker(records: IntegrationRow[] = [], ownerOrgId: string | null 
   const env = {
     ORG: { get, idFromName },
     INTEGRATION_SECRET_KEY: secretKey,
+    DO_RPC_CAPABILITY_KEY: capabilityKey,
     OBSERVABILITY_EVENTS: { writeDataPoint: observabilityWrites },
     ERROR_ANALYTICS: { writeDataPoint: errorWrites },
   } as unknown as Env;
   // Call the methods on an explicit receiver; no platform class is constructed.
   const receiver = { env } as unknown as DynamicServiceBroker;
+  const resolveWithCapability = DynamicServiceBroker.prototype.resolveLegacyIntegrationEnvVars.bind(receiver);
   const broker = {
     invoke: DynamicServiceBroker.prototype.invoke.bind(receiver),
-    resolveLegacyIntegrationEnvVars:
-      DynamicServiceBroker.prototype.resolveLegacyIntegrationEnvVars.bind(receiver),
+    // The dispatcher (the only legitimate caller) always mints the capability.
+    resolveLegacyIntegrationEnvVars: async (org: string, workspace: string, keys: string[]) =>
+      resolveWithCapability(
+        org,
+        workspace,
+        keys,
+        await mintDoRpcCapability({ DO_RPC_CAPABILITY_KEY: capabilityKey }, 'DynamicServiceBroker.resolveLegacyIntegrationEnvVars'),
+      ),
+    resolveWithCapability,
   };
   const tasks: Promise<unknown>[] = [];
   const scope = {
@@ -359,7 +370,7 @@ describe('DynamicServiceBroker.resolveLegacyIntegrationEnvVars', () => {
     ])).resolves.toEqual([{ key, value: 'stripe-fixture', isSecret: true }]);
     expect(idFromName).toHaveBeenCalledWith(orgId);
     expect(getWorkspaceRecord).toHaveBeenCalledWith(workspaceId);
-    expect(getWorkspaceIntegrations).toHaveBeenCalledWith(workspaceId);
+    expect(getWorkspaceIntegrations).toHaveBeenCalledWith(workspaceId, expect.any(String));
   });
 
   it.each([
@@ -370,6 +381,16 @@ describe('DynamicServiceBroker.resolveLegacyIntegrationEnvVars', () => {
   ] as const)('skips OrgDO for invalid inputs (%s, %s, %j)', async (org, workspace, keys) => {
     const { broker, idFromName } = createBroker();
     await expect(broker.resolveLegacyIntegrationEnvVars(org, workspace, [...keys])).resolves.toEqual([]);
+    expect(idFromName).not.toHaveBeenCalled();
+  });
+
+  it('rejects a caller without the dispatcher capability before touching OrgDO', async () => {
+    const { broker, idFromName } = createBroker();
+    for (const forged of [undefined, '', 'forged', secretKey]) {
+      await expect(
+        broker.resolveWithCapability(orgId, workspaceId, ['INT_STRIPE_TEST_API_KEY'], forged as string),
+      ).rejects.toThrow(/DO RPC capability check failed/);
+    }
     expect(idFromName).not.toHaveBeenCalled();
   });
 
@@ -434,7 +455,7 @@ describe('DynamicServiceBroker.resolveLegacyIntegrationEnvVars', () => {
     const key = 'INT_BIGQUERY_ERP_ACCESS_TOKEN';
     await expect(broker.resolveLegacyIntegrationEnvVars(orgId, workspaceId, [key]))
       .resolves.toEqual([{ key, value: 'fresh-token', isSecret: true }]);
-    expect(ensureFreshWorkspaceIntegration).toHaveBeenCalledExactlyOnceWith(workspaceId, 'bigquery-erp');
+    expect(ensureFreshWorkspaceIntegration).toHaveBeenCalledExactlyOnceWith(workspaceId, 'bigquery-erp', expect.any(String));
   });
 
   it('refreshes matching OAuth integrations with an expiring token', async () => {
@@ -453,7 +474,7 @@ describe('DynamicServiceBroker.resolveLegacyIntegrationEnvVars', () => {
     ];
     await expect(broker.resolveLegacyIntegrationEnvVars(orgId, workspaceId, keys))
       .resolves.toEqual(keys.map((key) => ({ key, value: 'stored-token', isSecret: true })));
-    expect(ensureFreshWorkspaceIntegration.mock.calls).toEqual([
+    expect(ensureFreshWorkspaceIntegration.mock.calls.map((call) => call.slice(0, 2))).toEqual([
       [workspaceId, 'notion-oauth'],
       [workspaceId, 'salesforce-oauth'],
     ]);

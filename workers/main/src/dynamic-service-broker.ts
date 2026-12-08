@@ -17,6 +17,7 @@
  *   R2 bucket and `APP_KV` namespace with zero extra hop.
  */
 
+import { assertDoRpcCapability, mintDoRpcCapability, type DoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { verifyAppAgentToolCall, type AppAgentToolCall } from './agent-runtime/app-agent-tool-verifier';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
@@ -277,11 +278,15 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
   }
 
   // Trusted dispatcher hydration, outside the virtual service invoke allowlist.
+  // Returns DECRYPTED integration secrets, and any Worker in the account can
+  // service-bind this entrypoint: capability-gated (src/lib/do-rpc-capability.ts).
   async resolveLegacyIntegrationEnvVars(
     orgId: string,
     workspaceId: string,
     neededKeys: string[],
+    capability: DoRpcCapability,
   ): Promise<Array<{ key: string; value: string; isSecret: true }>> {
+    await assertDoRpcCapability(this.env, 'DynamicServiceBroker.resolveLegacyIntegrationEnvVars', capability);
     if (
       typeof orgId !== 'string' || !orgId.trim() ||
       typeof workspaceId !== 'string' || !workspaceId.trim() ||
@@ -298,7 +303,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     // Verify ownership before that read so it can only migrate this org's rows.
     const workspace = materializeRpcResult(await org.getWorkspaceRecord(workspaceId));
     if (workspace?.org_id !== orgId) return [];
-    const records = materializeRpcResult(await org.getWorkspaceIntegrations(workspaceId));
+    const records = materializeRpcResult(await org.getWorkspaceIntegrations(workspaceId, await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegrations")));
     const resolved = new Map<string, string>();
     for (let record of records) {
       const prefix = getIntegrationEnvVarPrefix(record.name, record.integration_type);
@@ -310,7 +315,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
         if (needsIntegrationTokenRefresh(record, credentials)) {
           try {
             const refreshed = materializeRpcResult(
-              await org.ensureFreshWorkspaceIntegration(workspaceId, record.id),
+              await org.ensureFreshWorkspaceIntegration(workspaceId, record.id, await mintDoRpcCapability(this.env, "OrgDO.ensureFreshWorkspaceIntegration")),
             );
             if (!refreshed) continue;
             if (refreshed.credentials_encrypted !== record.credentials_encrypted) {

@@ -16,6 +16,7 @@ import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import { retryDynamicR2Read } from './r2-read';
+import { mintDoRpcCapability } from '../../../../src/lib/do-rpc-capability';
 import {
   decryptSecretsPayload,
   dynamicSecretsR2Key,
@@ -54,6 +55,8 @@ export interface BundleStoreEnv extends ObservabilityEnv {
   APP_KV?: KVNamespace;
   R2_BUCKET?: R2Bucket;
   ORG?: DurableObjectNamespace<OrgDO>;
+  /** Mints the capability OrgDO.getAppEnvVarsForDeploy requires. */
+  DO_RPC_CAPABILITY_KEY?: string;
   USER_APP_LOADER?: WorkerLoader;
   MAIN_APP_BROKER?: Pick<Service<DynamicServiceBroker>, 'resolveLegacyIntegrationEnvVars'>;
   /** Read compatibility for existing encrypted app-secret envelopes. */
@@ -356,12 +359,15 @@ export async function loadManagedEnvOverlay(
 
   const read = async () => {
     const stub = env.ORG!.get(env.ORG!.idFromName(orgId)) as unknown as {
-      getAppEnvVarsForDeploy?: (name: string) => Promise<ManagedAppEnvVar[]>;
+      getAppEnvVarsForDeploy?: (name: string, capability: string) => Promise<ManagedAppEnvVar[]>;
     };
     if (typeof stub.getAppEnvVarsForDeploy !== 'function') {
       return { vars: [] as ManagedAppEnvVar[], envHash: '0' };
     }
-    const vars = await stub.getAppEnvVarsForDeploy(scriptName);
+    const vars = await stub.getAppEnvVarsForDeploy(
+      scriptName,
+      await mintDoRpcCapability(env, 'OrgDO.getAppEnvVarsForDeploy'),
+    );
     const envHash = await computeEnvHash(vars);
     setMetadataCacheEntry(envVarCache, cacheKey, { expiresAt: now + ENV_CACHE_TTL_MS, vars, envHash });
     return { vars, envHash };
@@ -421,7 +427,12 @@ async function loadLegacyIntegrationEnvOverlay(
   if (cached && cached.expiresAt > now) return cached;
 
   try {
-    const resolved = await broker.resolveLegacyIntegrationEnvVars(orgId, workspaceId, sortedKeys);
+    const resolved = await broker.resolveLegacyIntegrationEnvVars(
+      orgId,
+      workspaceId,
+      sortedKeys,
+      await mintDoRpcCapability(env, 'DynamicServiceBroker.resolveLegacyIntegrationEnvVars'),
+    );
     const vars = resolved.filter(({ key }) => missingKeys.has(key));
     const envHash = await computeEnvHash(vars);
     setMetadataCacheEntry(legacyIntegrationEnvCache, cacheKey, {

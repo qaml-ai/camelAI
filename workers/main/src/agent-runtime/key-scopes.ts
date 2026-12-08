@@ -8,6 +8,7 @@
  * isolate once seen, so an unchanged scope costs nothing after its isolate's
  * first send.
  */
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import type { Model } from "@earendil-works/pi-ai";
 import { decryptCredentials } from "../../../../src/lib/integration-crypto";
 import {
@@ -75,6 +76,7 @@ export interface KeyScopeEnv extends RuntimeApiEnv, SelfhostAiProviderEnv {
   APP_KV: KVNamespace;
   ORG: DurableObjectNamespace;
   INTEGRATION_SECRET_KEY: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   CF_ACCOUNT_ID?: string;
   CF_GATEWAY_NAME?: string;
   CF_GATEWAY_BASE_URL?: string;
@@ -487,8 +489,8 @@ export async function syncOrgKeyScope(
   }
   const current = record !== undefined
     ? record
-    : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(): Promise<ProviderRecord> })
-        .getLlmProviderConfig();
+    : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(capability: string): Promise<ProviderRecord> })
+        .getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
   await syncKeyScope(env, orgKeyScope(orgId), await orgScopeProviders(env, current), fetcher);
 }
 
@@ -736,8 +738,8 @@ async function v2OrgScopeEntries(
   if (selfhost) return selfhost;
   const current = record !== undefined
     ? record
-    : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(): Promise<ProviderRecord> })
-        .getLlmProviderConfig();
+    : await (env.ORG.get(env.ORG.idFromName(orgId)) as unknown as { getLlmProviderConfig(capability: string): Promise<ProviderRecord> })
+        .getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
   const entries = await orgScopeProviders(env, current);
   if (current?.provider === "bedrock" && !entries.providers["amazon-bedrock"]) {
     const region = bedrockScopeRegion(parseStoredLlmProviderConfig(current.config));

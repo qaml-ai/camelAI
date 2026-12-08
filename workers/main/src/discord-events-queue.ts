@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { isOrgBanned } from "./ban-list.js";
 import {
   enqueueChannelMessage,
@@ -304,7 +305,7 @@ async function validateDelivery(
   const orgStub = getOrgStub(env, payload.orgId) as unknown as OrgDO;
   const [workspace, integration] = await Promise.all([
     orgStub.getWorkspaceRecord(payload.workspaceId),
-    orgStub.getWorkspaceIntegration(payload.workspaceId, payload.integrationId),
+    orgStub.getWorkspaceIntegration(payload.workspaceId, payload.integrationId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration")),
   ]);
   if (!workspace || workspace.archived) return null;
   if (!integration || integration.integration_type !== "discord_channel") return null;
@@ -378,6 +379,7 @@ async function handleLifecycleDelivery(
   const integration = await validated.orgStub.getWorkspaceIntegration(
     payload.workspaceId,
     payload.integrationId,
+    await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
   );
   if (!integration) return;
   const config = {

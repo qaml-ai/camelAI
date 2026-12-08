@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import { encryptCredentials } from "../../../../src/lib/integration-crypto.js";
 import type { OrgDO } from "../auth.js";
 import {
@@ -317,7 +318,7 @@ export async function handleDiscordOAuthCallback({
     const orgStub = getOrgStub(env, access.orgId) as unknown as OrgDO;
     const requestedId = stateString(stateData.extra_config?.reauth_integration_id);
     const existing = requestedId
-      ? await orgStub.getWorkspaceIntegration(stateData.workspace_id, requestedId)
+      ? await orgStub.getWorkspaceIntegration(stateData.workspace_id, requestedId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"))
       : null;
     if (requestedId && existing?.integration_type !== "discord_channel") {
       return oauthFailureRedirect(env, url, "reauth_integration_not_found", {

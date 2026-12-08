@@ -63,6 +63,7 @@ jobs:
           {
             echo "TOKEN_SIGNING_SECRET=ci-e2e-local-dummy-token-signing-secret"
             echo "INTEGRATION_SECRET_KEY=ci-e2e-local-dummy-integration-secret-key"
+            echo "DO_RPC_CAPABILITY_KEY=ci-e2e-local-dummy-do-rpc-capability-key"
           } > .dev.vars
       - name: Run local E2E
         run: bun run test:e2e

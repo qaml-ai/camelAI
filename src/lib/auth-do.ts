@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "./do-rpc-capability";
 import type {
   User,
   Organization,
@@ -666,12 +667,12 @@ export async function getOrgProviderContext(
   orgId: string,
 ): Promise<OrgProviderContext> {
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  return retryTransientDurableObjectRead("OrgDO.getProviderContext", () =>
+  return retryTransientDurableObjectRead("OrgDO.getProviderContext", async () =>
     (
       stub as unknown as {
-        getProviderContext(): Promise<OrgProviderContext>;
+        getProviderContext(capability: string): Promise<OrgProviderContext>;
       }
-    ).getProviderContext(),
+    ).getProviderContext(await mintDoRpcCapability(env, "OrgDO.getProviderContext")),
   );
 }
 
@@ -683,14 +684,15 @@ export async function getOrgOnboardingWelcomeContext(
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
   return retryTransientDurableObjectRead(
     "OrgDO.getOnboardingWelcomeContext",
-    () =>
+    async () =>
       (
         stub as unknown as {
           getOnboardingWelcomeContext(
             workspaceId: string | null,
+            capability: string,
           ): Promise<OrgOnboardingWelcomeContext>;
         }
-      ).getOnboardingWelcomeContext(workspaceId),
+      ).getOnboardingWelcomeContext(workspaceId, await mintDoRpcCapability(env, "OrgDO.getOnboardingWelcomeContext")),
   );
 }
 
@@ -1306,9 +1308,10 @@ export async function listWorkspaceIntegrationRecords(
     stub as unknown as {
       getWorkspaceIntegrations(
         workspaceId: string,
+        capability: string,
       ): Promise<WorkspaceIntegrationRecord[]>;
     }
-  ).getWorkspaceIntegrations(workspaceId);
+  ).getWorkspaceIntegrations(workspaceId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegrations"));
 }
 
 export async function getWorkspaceIntegrationRecord(
@@ -1323,9 +1326,10 @@ export async function getWorkspaceIntegrationRecord(
       getWorkspaceIntegration(
         workspaceId: string,
         integrationId: string,
+        capability: string,
       ): Promise<WorkspaceIntegrationRecord | null>;
     }
-  ).getWorkspaceIntegration(workspaceId, integrationId);
+  ).getWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"));
 }
 
 export async function workspaceIntegrationNameExists(

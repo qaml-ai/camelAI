@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, expect, it, vi } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { createOrg, createUser, type TestEnv } from './test-helpers';
@@ -58,7 +59,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
     });
 
     // getAppEnvVarsForDeploy decrypts all vars for chiridion-dispatcher overlay.
-    const forDeploy = await orgStub.getAppEnvVarsForDeploy('inventreetracker');
+    const forDeploy = await orgStub.getAppEnvVarsForDeploy('inventreetracker', await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy'));
     expect(forDeploy).toEqual([
       { key: 'ADMIN_API_KEY', value: 'admin-key-123', isSecret: true },
       { key: 'PUBLIC_APP_LABEL', value: 'InvTree Prod', isSecret: false },
@@ -76,7 +77,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
       userId,
     );
     expect(rotated.envVersion).toBe(4);
-    const forDeployAfterRotate = await orgStub.getAppEnvVarsForDeploy('inventreetracker');
+    const forDeployAfterRotate = await orgStub.getAppEnvVarsForDeploy('inventreetracker', await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy'));
     expect(forDeployAfterRotate.find((v) => v.key === 'SESSION_SECRET')?.value).toBe('rotated-secret-value');
 
     // Delete ADMIN_API_KEY and verify removal + KV bump.
@@ -88,7 +89,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
     // Deleting the worker script purges its env vars.
     expect(await orgStub.deleteWorkerScript('inventreetracker', userId)).toBe(true);
     await expect(testEnv.APP_KV.get(kvKey)).resolves.toBeNull();
-    expect(await orgStub.getAppEnvVarsForDeploy('inventreetracker')).toEqual([]);
+    expect(await orgStub.getAppEnvVarsForDeploy('inventreetracker', await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy'))).toEqual([]);
   });
 
   it('rejects invalid variable names and unknown apps', async () => {

@@ -24,6 +24,7 @@
 		"CF_GATEWAY_NAME": "chiridion",
 		"TOKEN_SIGNING_SECRET": "test-signing-secret-for-unit-tests-only",
 		"INTEGRATION_SECRET_KEY": "test-secret-key-for-integration-tests",
+		"DO_RPC_CAPABILITY_KEY": "test-do-rpc-capability-key-for-tests-only",
 		// Real-deploy evals (on by default when CF_API_TOKEN is set; opt out with
 		// EVAL_REAL_DEPLOY=0) target this testing-grounds dispatch namespace, served by the
 		// evals dispatcher at *.evals.camelai.app. CF_WORKER_NAME is the deployed worker that

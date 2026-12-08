@@ -86,6 +86,7 @@ describe("self-host release restore", () => {
     expect(Object.isFrozen(SELFHOST_SECRET_DEFAULTS)).toBe(true);
     expect(SELFHOST_SECRET_DEFAULTS.map(([key]) => key)).toEqual([
       "ADMIN_API_KEY",
+      "DO_RPC_CAPABILITY_KEY",
       ...AGENT_RUNTIME_ENV_DEFAULTS.map(([key]) => key),
     ]);
     expect(await readSelfhostEnv(true, envPath)).toEqual({

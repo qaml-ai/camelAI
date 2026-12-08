@@ -116,6 +116,7 @@ export interface ChatEnv extends WorkspaceFilesystemEnv {
   OPENAI_CODEX_PROXY_BASE_URL?: string;
   OPENAI_CODEX_PROXY_TOKEN?: string;
   INTEGRATION_SECRET_KEY: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   TOKEN_SIGNING_SECRET: string;
   AI_GATEWAY_AUTH_TOKEN?: string;
   // E2E determinism: when set, hosted/provider LLM calls are routed to the local

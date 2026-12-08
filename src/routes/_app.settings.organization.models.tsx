@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect } from "react";
 import {
   redirect,
@@ -235,7 +236,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const [orgConfig, workspaces, openAiSubscription] = await Promise.all([
     orgStub.getModelPickerConfig(),
     listOrgWorkspaces(authEnv, orgId),
-    orgStub.getOpenAiSubscription(),
+    orgStub.getOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getOpenAiSubscription")),
   ]);
   const allowOpenAiSubscription = openAiSubscription !== null;
   const effectiveLlmProviderConfig = getEffectiveLlmProviderConfig(
@@ -360,7 +361,7 @@ async function loadActionTarget(args: {
     authContext.currentOrgLlmProviderConfig,
   );
   const allowOpenAiSubscription =
-    (await orgStub.getOpenAiSubscription()) !== null;
+    (await orgStub.getOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getOpenAiSubscription"))) !== null;
   const visibleModelIds = getVisibleModelIdsForSettings(
     effectiveLlmProviderConfig?.provider,
     getStoredCustomLlmProviderApi(effectiveLlmProviderConfig),

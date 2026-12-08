@@ -5,6 +5,7 @@
  * Run with: npm run test:workers
  */
 
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
 import type { OrgDO } from '../src/identity/org-do';
@@ -83,9 +84,12 @@ describe('OAuth Token Refresh', () => {
     integrationId: string
   ): Promise<WorkspaceIntegrationRecord | null> {
     const workspaceStub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspaceId)) as DurableObjectStub<{
-      getIntegration: (id: string) => Promise<WorkspaceIntegrationRecord | null>;
+      getIntegration: (id: string, capability: string) => Promise<WorkspaceIntegrationRecord | null>;
     }>;
-    return workspaceStub.getIntegration(integrationId);
+    return workspaceStub.getIntegration(
+      integrationId,
+      await mintDoRpcCapability(testEnv, "WorkspaceDO.getIntegration"),
+    );
   }
 
   describe('OrgDO on-demand refresh', () => {
@@ -694,7 +698,7 @@ describe('OAuth Token Refresh', () => {
       // Any OrgDO integration read copies the WorkspaceDO rows across and
       // marks the workspace migrated; OrgDO's alarm refreshes from then on.
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-      const copied = await orgStub.getWorkspaceIntegrations(workspace.id);
+      const copied = await orgStub.getWorkspaceIntegrations(workspace.id, await mintDoRpcCapability(testEnv, "OrgDO.getWorkspaceIntegrations"));
       expect(copied.map((row) => row.id)).toContain(integrationId);
 
       const stub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace.id));

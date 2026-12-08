@@ -23,6 +23,8 @@ export interface DOEnv {
   WORKSPACE_CRON?: DurableObjectNamespace<WorkspaceCronDO>;
   WORKER_BASE_URL?: string;
   INTEGRATION_SECRET_KEY?: string;
+  /** Mints/verifies capabilities for sensitive DO RPC methods (src/lib/do-rpc-capability.ts). */
+  DO_RPC_CAPABILITY_KEY?: string;
   NOTION_CLIENT_ID?: string;
   NOTION_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;

@@ -16,6 +16,15 @@ const testEmail = () => `dorpc-${Date.now()}-${Math.random().toString(36).slice(
 
 const CAPABILITY_REJECTED = /DO RPC capability check failed/;
 
+/**
+ * Hand expect() a native promise, never the RPC stub's RpcPromise: probing
+ * properties on an RpcPromise pipelines new RPC calls whose rejections would
+ * surface as unhandled.
+ */
+async function settled<T>(rpc: Promise<T>): Promise<T> {
+  return await rpc;
+}
+
 /** Every token a foreign Worker could plausibly forge without DO_RPC_CAPABILITY_KEY. */
 async function forgedCapabilities(method: DoRpcCapabilityMethod): Promise<unknown[]> {
   const otherMethod: DoRpcCapabilityMethod =
@@ -148,9 +157,9 @@ describe('sensitive DO RPC methods require a capability', () => {
 
     for (const [method, call] of calls) {
       for (const forged of await forgedCapabilities(method)) {
-        await expect(call(forged), `${method} with forged capability`).rejects.toThrow(CAPABILITY_REJECTED);
+        await expect(settled(call(forged)), `${method} with forged capability`).rejects.toThrow(CAPABILITY_REJECTED);
       }
-      await expect(call(await mintDoRpcCapability(testEnv, method)), `${method} with capability`).resolves.not.toThrow();
+      await expect(settled(call(await mintDoRpcCapability(testEnv, method))), `${method} with capability`).resolves.not.toThrow();
     }
 
     // The legitimate path still returns what our own workers need.
@@ -185,7 +194,7 @@ describe('sensitive DO RPC methods require a capability', () => {
     ];
     for (const [method, call] of calls) {
       for (const forged of await forgedCapabilities(method)) {
-        await expect(call(forged), `${method} with forged capability`).rejects.toThrow(CAPABILITY_REJECTED);
+        await expect(settled(call(forged)), `${method} with forged capability`).rejects.toThrow(CAPABILITY_REJECTED);
       }
     }
     const row = (await stub.getIntegration(
@@ -233,7 +242,7 @@ describe('app env var secrets at rest', () => {
     expect(JSON.stringify(listed)).not.toContain('sk_live_plaintext_must_not_be_stored');
 
     // Deploy decrypts, but only with the capability.
-    await expect(orgStub.getAppEnvVarsForDeploy('rest-app', '')).rejects.toThrow(CAPABILITY_REJECTED);
+    await expect(settled(orgStub.getAppEnvVarsForDeploy('rest-app', ''))).rejects.toThrow(CAPABILITY_REJECTED);
     await expect(
       orgStub.getAppEnvVarsForDeploy('rest-app', await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy')),
     ).resolves.toEqual([

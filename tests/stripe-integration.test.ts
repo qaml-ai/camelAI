@@ -592,6 +592,7 @@ function makeEnv(args: {
       idFromName: (id: string) => id,
       get: () => orgStub,
     } as unknown as StripeBillingEnv["ORG"],
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     STRIPE_MODE: "test",
     STRIPE_SECRET_KEY: requireStripeKey(),
     STRIPE_STARTER_PRICE_ID: testPrices.starter,

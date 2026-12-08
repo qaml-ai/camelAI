@@ -5,6 +5,22 @@ import { mintDoRpcCapability } from "@/lib/do-rpc-capability";
 // DO_RPC_CAPABILITY_KEY, so the now capability-gated
 // OrgDO.setWorkerScriptPublic threw and every public/private toggle failed.
 
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {},
+  WorkerEntrypoint: class {},
+  RpcTarget: class {},
+  env: {},
+  waitUntil: () => {},
+}));
+// Keep the route's unrelated server-only dependencies out of jsdom.
+vi.mock("@/lib/deployed-app-delete.server", () => ({ deleteDeployedAppRuntime: vi.fn() }));
+vi.mock("@/lib/chat-do.server", () => ({ getThread: vi.fn(), setThreadPreviewAppVisibility: vi.fn() }));
+vi.mock("@/lib/custom-domain.server", () => ({ refreshWorkerScriptCustomDomainStates: vi.fn() }));
+vi.mock("@/lib/app-url.server", () => ({ getAppUrlContext: vi.fn() }));
+vi.mock("@/lib/user-profiles.server", () => ({ loadUserProfileSummaries: vi.fn() }));
+vi.mock("../workers/main/src/dynamic-usage-analytics", () => ({ queryDynamicAppUsage: vi.fn() }));
+vi.mock("../workers/main/src/dynamic-worker-registry", () => ({ orgBillingToQuotaTier: vi.fn() }));
+
 const requireAuthContextMock = vi.fn();
 const getEnvMock = vi.fn();
 

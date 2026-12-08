@@ -166,7 +166,7 @@ export function sanitizeWorkerAuthReturnPath(
 ): string | null {
   if (!value || value.length > MAX_RETURN_PATH_LENGTH) return null;
   if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
-  if (/[\u0000-\u001f]/.test(value)) return null;
+  for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) < 0x20) return null;
   let parsed: URL;
   try {
     parsed = new URL(value, 'https://return.invalid');

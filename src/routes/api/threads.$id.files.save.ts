@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import type { ActionFunctionArgs } from "react-router";
 import { requestWorkspaceId, requireRuntimeThread } from "@/lib/runtime-threads.server";
 import { scratchVolumePath } from "@/lib/agent-runtime-shared";
@@ -46,6 +47,7 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
       workspaceId: threadContext.workspaceId,
       threadId: threadContext.threadId,
       userId: threadContext.userId ?? undefined,
+      capability: await mintDoRpcCapability(env, "CodeModeToolsBinding.props"),
     },
   });
   const saved = await tools.callToolEnvelope("import_file", {

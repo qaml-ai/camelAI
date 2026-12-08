@@ -74,6 +74,7 @@ function makeEnv(
     }),
   };
   return {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     ORG: {
       idFromName: vi.fn((id: string) => id),
       get: vi.fn(() => orgStub),
@@ -553,7 +554,8 @@ describe("billing settings plan changes", () => {
       billing_seat_count: 1,
       billing_subscription_id: null,
       billing_subscription_status: null,
-    });
+    },
+    expect.any(String),);
     expect(createBillingPortalSessionMock).not.toHaveBeenCalled();
     expect(createSubscriptionCheckoutSessionMock).not.toHaveBeenCalled();
   });

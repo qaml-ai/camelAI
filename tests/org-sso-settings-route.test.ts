@@ -31,6 +31,7 @@ describe("organization SSO settings authorization", () => {
   };
   const env = {
     WORKER_BASE_URL: "https://camelai.test",
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     ORG: {
       idFromName: vi.fn((id: string) => id),
       get: vi.fn(() => orgStub),

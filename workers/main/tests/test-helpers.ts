@@ -10,8 +10,8 @@
  * remain as shadow logic here.
  */
 
-import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
-import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
+import { mintDoRpcCapability, type DoRpcCapability, type DoRpcCapabilityEnv, type DoRpcCapabilityMethod } from '../../../src/lib/do-rpc-capability';
+import { env as testWorkerEnv, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import type { UserDO, OrgDO, OrgRole, User } from '../src/auth';
 import type { WorkspaceDO, Workspace, WorkspaceAccessLevel as WorkspaceAccessLevelDO } from '../src/workspace';
 import type { AuthEnv } from '../../../src/lib/auth-helpers';
@@ -52,6 +52,14 @@ export interface TestEnv {
   DO_RPC_CAPABILITY_KEY?: string;
 }
 
+/**
+ * Mint the DO RPC capability our own Workers pass to a gated method
+ * (src/lib/do-rpc-capability.ts), using the test Worker's DO_RPC_CAPABILITY_KEY.
+ */
+export function doCap(method: DoRpcCapabilityMethod): Promise<DoRpcCapability> {
+  return mintDoRpcCapability(testWorkerEnv as DoRpcCapabilityEnv, method);
+}
+
 // Helper to generate unique IDs
 function generateId(): string {
   return crypto.randomUUID();
@@ -69,7 +77,7 @@ export async function createUser(
   const userId = generateId();
   const userStub = env.USER.get(env.USER.idFromName(userId));
 
-  const user = await userStub.createUser(userId, email, password, name, signupIp);
+  const user = await userStub.createUser(userId, email, password, name, signupIp, await doCap("UserDO.createUser"));
 
   // Store email -> userId mapping
   await env.EMAIL_TO_USER.put(email.toLowerCase(), userId);
@@ -105,7 +113,7 @@ export async function verifyUserPassword(
   password: string
 ): Promise<boolean> {
   const userStub = env.USER.get(env.USER.idFromName(userId));
-  return userStub.verifyPassword(password);
+  return userStub.verifyPassword(password, await doCap("UserDO.verifyPassword"));
 }
 
 export async function updateUserProfile(
@@ -114,9 +122,9 @@ export async function updateUserProfile(
   updates: { name?: string | null; avatar?: { color?: string; content?: string }; is_superuser?: boolean }
 ): Promise<User | null> {
   const userStub = env.USER.get(env.USER.idFromName(userId));
-  const profile = await userStub.updateProfile(updates);
+  const profile = await userStub.updateProfile(updates, await doCap("UserDO.updateProfile"));
   if (updates.is_superuser === true) {
-    await userStub.markEmailVerified();
+    await userStub.markEmailVerified(await doCap("UserDO.markEmailVerified"));
     return userStub.getProfile();
   }
   return profile;
@@ -230,7 +238,8 @@ export async function createOrg(
     await orgStub.updateBillingState({
       billing_plan: billingPlan,
       billing_status: billingStatus,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
   }
 
   // Add org to user's orgs
@@ -420,7 +429,7 @@ export async function createInvitation(
   actorId: string
 ): Promise<{ id: string; expires_at: number }> {
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
-  const invitation = await orgStub.createInvitation(email, role, actorId);
+  const invitation = await orgStub.createInvitation(email, role, actorId, undefined, await doCap("OrgDO.createInvitation"));
   return { id: invitation.id, expires_at: invitation.expires_at };
 }
 
@@ -667,7 +676,10 @@ export async function createWorkspaceIntegration(
     data.auth_method ?? 'api_key',
     JSON.stringify(data.config),
     credentialsEncrypted ?? '',
-    actorId
+    actorId,
+    undefined,
+    undefined,
+    await doCap("OrgDO.createWorkspaceIntegration"),
   );
 
   return { id: integrationId, has_credentials: !!credentialsEncrypted };
@@ -683,7 +695,7 @@ export async function updateWorkspaceIntegration(
   const workspace = await prodGetWorkspace(env as unknown as AuthEnv, workspaceId);
   if (!workspace) throw new Error('Workspace not found');
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
-  await orgStub.updateWorkspaceIntegration(workspaceId, integrationId, data, actorId);
+  await orgStub.updateWorkspaceIntegration(workspaceId, integrationId, data, actorId, await doCap("OrgDO.updateWorkspaceIntegration"));
   // Fetch the updated integration to return the new values
   const updated = await orgStub.getWorkspaceIntegration(
     workspaceId,
@@ -703,7 +715,7 @@ export async function deleteWorkspaceIntegration(
   const workspace = await prodGetWorkspace(env as unknown as AuthEnv, workspaceId);
   if (!workspace) throw new Error('Workspace not found');
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
-  await orgStub.deleteWorkspaceIntegration(workspaceId, integrationId, actorId);
+  await orgStub.deleteWorkspaceIntegration(workspaceId, integrationId, actorId, await doCap("OrgDO.deleteWorkspaceIntegration"));
 }
 
 export async function getWorkspaceIntegrations(

@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import type { Route } from './+types/workspaces.$id.apps.$scriptName.env-vars';
 import { getEnv } from '@/lib/cloudflare.server';
 import type { AuthEnv } from '@/lib/auth-helpers';
@@ -97,7 +98,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
       }
       const entries = parseEnvVarInputs(body);
-      const result = await orgStub.setAppEnvVars(scriptName, entries, auth.userId);
+      const result = await orgStub.setAppEnvVars(scriptName, entries, auth.userId, await mintDoRpcCapability(env, "OrgDO.setAppEnvVars"));
       return Response.json({
         ok: true,
         scriptName: script.script_name,
@@ -120,7 +121,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       if (!key) {
         return Response.json({ error: 'Variable name is required' }, { status: 400 });
       }
-      const result = await orgStub.deleteAppEnvVar(scriptName, key, auth.userId);
+      const result = await orgStub.deleteAppEnvVar(scriptName, key, auth.userId, await mintDoRpcCapability(env, "OrgDO.deleteAppEnvVar"));
       return Response.json({
         ok: true,
         scriptName: script.script_name,

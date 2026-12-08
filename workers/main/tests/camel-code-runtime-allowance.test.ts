@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 import type { BillingPlan } from "../../../src/types";
@@ -211,7 +212,7 @@ describe("camelCode runtime allowance admission", () => {
 
   it("lets a paid org with usable credits switch to a hosted credit-billed model", async () => {
     const setup = await fixture("starter");
-    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 });
+    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 }, await doCap("OrgDO.updateBillingState"));
     const calls = fakeRuntime();
     await exhaust(setup);
     expect(await send(setup, "refused")).toMatchObject({
@@ -226,7 +227,7 @@ describe("camelCode runtime allowance admission", () => {
 
   it.each(["v1", "v2"] as const)("preserves the chosen model after a %s fallback is refused", async (version) => {
     const setup = await fixture("starter", version);
-    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 });
+    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 }, await doCap("OrgDO.updateBillingState"));
     await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
     await exhaust(setup);
     const calls = fakeRuntime();
@@ -241,7 +242,7 @@ describe("camelCode runtime allowance admission", () => {
 
   it.each(["v1", "v2"] as const)("returns the accepted %s fallback banner and persists only on v1", async (version) => {
     const setup = await fixture("starter", version);
-    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 });
+    await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 }, await doCap("OrgDO.updateBillingState"));
     await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
     fakeRuntime();
     expect(await send(setup, "accepted-fallback", version === "v2" ? v2Env : runtimeEnv)).toMatchObject({
@@ -250,7 +251,7 @@ describe("camelCode runtime allowance admission", () => {
     expect((await setup.orgStub.getThread(setup.context.threadId))?.model)
       .toBe(version === "v2" ? "sonnet" : CAMEL_CODE_LLM_MODEL);
     if (version === "v2") {
-      await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 });
+      await setup.orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 }, await doCap("OrgDO.updateBillingState"));
       expect(await send(setup, "credits-restored", v2Env)).toMatchObject({ status: "accepted", fallback: null });
       expect((await setup.orgStub.getCamelCodeDailyAllowance()).count).toBe(1);
     }
@@ -258,7 +259,7 @@ describe("camelCode runtime allowance admission", () => {
 
   it.each(["past_due", "canceled"] as const)("uses the Free allowance and payment recovery for %s billing", async (billingStatus) => {
     const setup = await fixture("pro");
-    await setup.orgStub.updateBillingState({ billing_status: billingStatus, billing_credit_grant_total_cents: 1000 });
+    await setup.orgStub.updateBillingState({ billing_status: billingStatus, billing_credit_grant_total_cents: 1000 }, await doCap("OrgDO.updateBillingState"));
     const model = billingStatus === "canceled" ? CAMEL_CODE_LLM_MODEL : "sonnet";
     await setup.orgStub.updateThreadModel(setup.context.threadId, model);
     await exhaust(setup);
@@ -269,7 +270,7 @@ describe("camelCode runtime allowance admission", () => {
       error: expect.stringContaining("Update your payment method"),
     });
     expect((await setup.orgStub.getThread(setup.context.threadId))?.model).toBe(model);
-    await setup.orgStub.updateBillingState({ billing_status: "active", billing_plan: "pro" });
+    await setup.orgStub.updateBillingState({ billing_status: "active", billing_plan: "pro" }, await doCap("OrgDO.updateBillingState"));
     await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
     expect(await send(setup, "payment-recovered")).toMatchObject({ status: "accepted" });
   });
@@ -277,9 +278,9 @@ describe("camelCode runtime allowance admission", () => {
   it("reports a member's existing own-key model without exposing billing actions", async () => {
     const setup = await fixture("team");
     const { userId } = await createUser(testEnv, `allowance-member-${crypto.randomUUID()}@example.test`, "password123", "Member");
-    await setup.orgStub.addMember(userId, "member", setup.context.userId);
+    await setup.orgStub.addMember(userId, "member", setup.context.userId, undefined, await doCap("OrgDO.addMember"));
     const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
-    await setup.orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), setup.context.userId);
+    await setup.orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), setup.context.userId, await doCap("OrgDO.setLlmProviderConfig"));
     setup.context.userId = userId;
     await exhaust(setup);
     fakeRuntime();
@@ -293,7 +294,7 @@ describe("camelCode runtime allowance admission", () => {
   it("never counts or blocks BYOK turns at the camelCode limit", async () => {
     const setup = await fixture();
     const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
-    await setup.orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), setup.context.userId);
+    await setup.orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), setup.context.userId, await doCap("OrgDO.setLlmProviderConfig"));
     await setup.orgStub.updateThreadModel(setup.context.threadId, "sonnet");
     await exhaust(setup);
     fakeRuntime();
@@ -322,7 +323,7 @@ describe("camelCode runtime allowance admission", () => {
     const setup = await fixture("team");
     const creatorId = setup.context.userId;
     const { userId } = await createUser(testEnv, `customer-member-${crypto.randomUUID()}@example.test`, "password123", "Member");
-    await setup.orgStub.addMember(userId, "member", creatorId);
+    await setup.orgStub.addMember(userId, "member", creatorId, undefined, await doCap("OrgDO.addMember"));
     setup.context.userId = userId;
     await updateUserProfile(testEnv, exemption === "acting_superuser" ? userId : creatorId, { is_superuser: true });
     await exhaust(setup);

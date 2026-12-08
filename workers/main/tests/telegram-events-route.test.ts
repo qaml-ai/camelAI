@@ -160,6 +160,7 @@ describe('handleTelegramWebhook', () => {
         config: expect.stringContaining('"status":"active"'),
       },
       'user-1',
+      expect.any(String),
     );
     const updatedConfig = JSON.parse(updateIntegration.mock.calls[0][2].config);
     expect(updatedConfig).toMatchObject({

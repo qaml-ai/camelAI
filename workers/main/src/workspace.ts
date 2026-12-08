@@ -265,11 +265,11 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     this.sql = ctx.storage.sql;
 
     ctx.blockConcurrencyWhile(async () => {
-      await this.migrate();
+      await this.#migrate();
     });
   }
 
-  private async migrate() {
+  async #migrate() {
     // Read version from sync KV, falling back to legacy SQL table for existing DOs.
     let version = this.ctx.storage.kv.get<number>('schemaVersion') ?? null;
     if (version === null) {
@@ -408,7 +408,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
   }
 
-  private pruneStaleStreamingRows(now = Date.now()): void {
+  #pruneStaleStreamingRows(now = Date.now()): void {
     const staleRows = this.sql
       .exec<{ thread_id: string; updated_at: number }>(
         'SELECT thread_id, updated_at FROM thread_streaming_status WHERE updated_at < ?',
@@ -500,7 +500,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
           ? Math.floor(options.activityAt)
           : now
         : null;
-    this.pruneStaleStreamingRows(now);
+    this.#pruneStaleStreamingRows(now);
     if (isStreaming) {
       if (options?.refresh === true) {
         // Liveness-lease heartbeat from ChatThreadDO while a turn executes.
@@ -590,7 +590,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         // A running row now exists; make sure the lease-sweep alarm is armed
         // so the row cannot outlive its lease if the owning turn dies without
         // a terminal transition.
-        await this.scheduleNextAlarm();
+        await this.#scheduleNextAlarm();
       }
     } else {
       const currentRunning = this.sql
@@ -666,7 +666,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   }
 
   listStreamingThreadStatuses(): WorkspaceRunningThreadStatus[] {
-    this.pruneStaleStreamingRows();
+    this.#pruneStaleStreamingRows();
     return this.sql
       .exec<{
         thread_id: string;
@@ -698,6 +698,8 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     return this.listStreamingThreadStatuses().map((row) => row.threadId);
   }
 
+  // TS-private (not #): tests spy on it; only fans status out to this
+  // workspace's own status streams.
   private broadcastThreadStatus(
     threadId: string,
     status: BroadcastThreadStatus,
@@ -736,8 +738,8 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       runningActivityAt,
       runningStartedAt,
     });
-    this.publishThreadStatusEvent(`data: ${payload}\n\n`);
-    this.retireLegacyStatusSockets();
+    this.#publishThreadStatusEvent(`data: ${payload}\n\n`);
+    this.#retireLegacyStatusSockets();
   }
 
   /**
@@ -754,7 +756,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
    * shortly after), and a per-instance boolean would silently skip sockets
    * restored after the first call.
    */
-  private retireLegacyStatusSockets(): void {
+  #retireLegacyStatusSockets(): void {
     for (const socket of this.ctx.getWebSockets(WORKSPACE_STATUS_SOCKET_TAG)) {
       if (socket.readyState !== WebSocket.OPEN) continue;
       let bridge = false;
@@ -789,7 +791,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     try { socket.close(1011, 'Status transport failed'); } catch {}
   }
 
-  private threadStatusSnapshotPayload(): string {
+  #threadStatusSnapshotPayload(): string {
     const runningThreads = this.listStreamingThreadStatuses();
     return JSON.stringify({
       type: 'thread_status_snapshot',
@@ -806,10 +808,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     });
   }
 
-  private publishThreadStatusEvent(event: string): void {
+  #publishThreadStatusEvent(event: string): void {
     if (this.statusStreams.size > 0) {
       const chunk = workspaceStatusEncoder.encode(event);
-      for (const stream of this.statusStreams) this.writeThreadStatusEvent(stream, chunk);
+      for (const stream of this.statusStreams) this.#writeThreadStatusEvent(stream, chunk);
     }
     // The runtime restores these sockets after hibernation; an in-memory
     // subscriber registry would lose the still-connected sidebar viewers.
@@ -823,7 +825,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
   }
 
-  private writeThreadStatusEvent(
+  #writeThreadStatusEvent(
     stream: WorkspaceStatusStream,
     chunk: Uint8Array,
   ): void {
@@ -838,15 +840,15 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
           if (stream.pending === 0) stream.pendingSince = 0;
         },
         () => {
-          this.removeThreadStatusStream(stream);
+          this.#removeThreadStatusStream(stream);
         },
       );
     } catch {
-      this.removeThreadStatusStream(stream);
+      this.#removeThreadStatusStream(stream);
     }
   }
 
-  private removeThreadStatusStream(stream: WorkspaceStatusStream): void {
+  #removeThreadStatusStream(stream: WorkspaceStatusStream): void {
     if (!this.statusStreams.delete(stream)) return;
     try {
       void stream.writer.close().catch(() => {});
@@ -857,20 +859,20 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
   }
 
-  private sweepStalledThreadStatusStreams(): void {
+  #sweepStalledThreadStatusStreams(): void {
     const now = Date.now();
     for (const stream of this.statusStreams) {
       if (
         stream.pending > 0 &&
         now - stream.pendingSince >= WORKSPACE_STATUS_STREAM_STALL_MS
       ) {
-        this.removeThreadStatusStream(stream);
+        this.#removeThreadStatusStream(stream);
       }
     }
   }
 
-  private openThreadStatusStream(): Response {
-    const snapshot = this.threadStatusSnapshotPayload();
+  #openThreadStatusStream(): Response {
+    const snapshot = this.#threadStatusSnapshotPayload();
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const stream: WorkspaceStatusStream = {
       writer: writable.getWriter(),
@@ -879,12 +881,12 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     };
     this.statusStreams.add(stream);
     stream.writer.closed.catch(() => {
-      this.removeThreadStatusStream(stream);
+      this.#removeThreadStatusStream(stream);
     });
     // The snapshot is the only resync mechanism on this seam: it has to be
     // queued before the response escapes, never deferred to a later task, or an
     // incremental frame can land ahead of it.
-    this.writeThreadStatusEvent(
+    this.#writeThreadStatusEvent(
       stream,
       workspaceStatusEncoder.encode(`data: ${snapshot}\n\n`),
     );
@@ -893,19 +895,19 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         // A viewer that disappears without cancelling the body leaves its
         // writes pending forever (the runtime does not always propagate the
         // cancel into the DO), so the heartbeat doubles as the liveness probe.
-        this.sweepStalledThreadStatusStreams();
+        this.#sweepStalledThreadStatusStreams();
         const heartbeat = workspaceStatusEncoder.encode(':hb\n\n');
-        for (const stream of this.statusStreams) this.writeThreadStatusEvent(stream, heartbeat);
+        for (const stream of this.statusStreams) this.#writeThreadStatusEvent(stream, heartbeat);
       }, WORKSPACE_STATUS_HEARTBEAT_MS);
     }
     return new Response(readable, { headers: WORKSPACE_STATUS_SSE_HEADERS });
   }
 
-  private openThreadStatusSocket(): Response {
+  #openThreadStatusSocket(): Response {
     // Reading the snapshot can prune an expired lease and broadcast idle to
     // existing viewers. Do that before attaching this viewer, so its first
     // frame remains the authoritative snapshot even on that cleanup path.
-    const snapshot = this.threadStatusSnapshotPayload();
+    const snapshot = this.#threadStatusSnapshotPayload();
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [WORKSPACE_STATUS_BRIDGE_TAG, WORKSPACE_STATUS_SOCKET_TAG]);
     server.serializeAttachment({ transport: WORKSPACE_STATUS_BRIDGE_ATTACHMENT });
@@ -918,20 +920,20 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    this.retireLegacyStatusSockets();
+    this.#retireLegacyStatusSockets();
     if (url.pathname === '/status/stream' && request.method === 'GET') {
       // Older Workers forward browser headers to the fixed queryless URL.
       // Only our current bridge chooses this internal transport explicitly.
       return url.searchParams.get('transport') === 'socket' &&
         request.headers.get('Upgrade')?.toLowerCase() === 'websocket'
-        ? this.openThreadStatusSocket()
-        : this.openThreadStatusStream();
+        ? this.#openThreadStatusSocket()
+        : this.#openThreadStatusStream();
     }
     // The retired public '/status' WebSocket route remains absent.
     return new Response('Not found', { status: 404 });
   }
 
-  private log(
+  #log(
     action: string,
     actorId: string,
     targetId?: string,
@@ -950,7 +952,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     );
   }
 
-  private async disableScheduledPromptsForWorkspace(workspaceId: string, reason: string): Promise<void> {
+  async #disableScheduledPromptsForWorkspace(workspaceId: string, reason: string): Promise<void> {
     if (!this.env.WORKSPACE_CRON) return;
     try {
       const schedulerStub = this.env.WORKSPACE_CRON.get(
@@ -966,10 +968,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
   }
   async getInfo(): Promise<Workspace | null> {
-    return await this.getStoredInfo();
+    return await this.#getStoredInfo();
   }
 
-  private async getStoredInfo(): Promise<Workspace | null> {
+  async #getStoredInfo(): Promise<Workspace | null> {
     const rows = this.sql.exec('SELECT value FROM workspace_info WHERE key = ?', 'data').toArray();
     if (rows.length === 0) return null;
     const info = JSON.parse((rows[0] as { value: string }).value) as Workspace;
@@ -987,17 +989,17 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
     // Lazy migration: generate email handle if missing
     if (!info.email_handle) {
-      info.email_handle = await this.claimEmailHandle(info.id);
+      info.email_handle = await this.#claimEmailHandle(info.id);
       changed = true;
     }
 
     if (changed) {
-      await this.setInfo(info);
+      await this.#setInfo(info);
     }
     return info;
   }
 
-  private async claimEmailHandle(workspaceId: string): Promise<string> {
+  async #claimEmailHandle(workspaceId: string): Promise<string> {
     const registry = this.env.EMAIL_HANDLE;
     for (let attempt = 0; attempt < 20; attempt++) {
       const handle = generateEmailHandle();
@@ -1018,7 +1020,8 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     return handle;
   }
 
-  async setInfo(info: Workspace): Promise<void> {
+  // JS-private: a raw info write would bypass the gated billing/ownership writers.
+  async #setInfo(info: Workspace): Promise<void> {
     this.sql.exec(
       'INSERT OR REPLACE INTO workspace_info (key, value) VALUES (?, ?)',
       'data',
@@ -1063,7 +1066,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     this.ctx.storage.kv.put(WORKSPACE_MODEL_PICKER_CONFIG_KEY, next);
 
     if (audit?.actorId) {
-      this.log(audit.action ?? 'model_picker_config_updated', audit.actorId, undefined, {
+      this.#log(audit.action ?? 'model_picker_config_updated', audit.actorId, undefined, {
         ...audit.details,
         previous_use_org_defaults: previous.use_org_defaults,
         next_use_org_defaults: next.use_org_defaults,
@@ -1106,10 +1109,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       archived_at: null,
       archived_by: null,
       compute_tier: 'standard',
-      email_handle: await this.claimEmailHandle(id),
+      email_handle: await this.#claimEmailHandle(id),
     };
-    await this.setInfo(info);
-    this.log('workspace_created', createdBy, undefined, { workspace_id: id, name });
+    await this.#setInfo(info);
+    this.#log('workspace_created', createdBy, undefined, { workspace_id: id, name });
 
     return info;
   }
@@ -1152,9 +1155,9 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       info.avatar.content = updates.avatar.content;
     }
 
-    await this.setInfo(info);
+    await this.#setInfo(info);
     if (Object.keys(changes).length > 0) {
-      this.log('workspace_updated', actorId, undefined, { changes });
+      this.#log('workspace_updated', actorId, undefined, { changes });
     }
     return info;
   }
@@ -1166,9 +1169,9 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     info.archived = true;
     info.archived_at = Date.now();
     info.archived_by = archivedBy;
-    await this.setInfo(info);
-    await this.disableScheduledPromptsForWorkspace(info.id, 'workspace_archived');
-    this.log('workspace_archived', archivedBy, undefined, { workspace_id: info.id, name: info.name });
+    await this.#setInfo(info);
+    await this.#disableScheduledPromptsForWorkspace(info.id, 'workspace_archived');
+    this.#log('workspace_archived', archivedBy, undefined, { workspace_id: info.id, name: info.name });
     return info;
   }
 
@@ -1180,7 +1183,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     const info = await this.getInfo();
 
     if (info) {
-      await this.disableScheduledPromptsForWorkspace(info.id, 'workspace_deleted');
+      await this.#disableScheduledPromptsForWorkspace(info.id, 'workspace_deleted');
     }
 
     // Stop any pending token refresh alarms before clearing tables.
@@ -1288,8 +1291,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   async setMemberAccess(
     userId: string,
     accessLevel: WorkspaceAccessLevel,
-    actorId: string
+    actorId: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "WorkspaceDO.setMemberAccess", capability);
     const existing = await this.getMemberAccess(userId);
     const now = Date.now();
 
@@ -1301,7 +1306,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         actorId,
         now
       );
-      this.log('access_granted', actorId, userId, { access_level: accessLevel });
+      this.#log('access_granted', actorId, userId, { access_level: accessLevel });
       return;
     }
 
@@ -1313,18 +1318,19 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         now,
         userId
       );
-      this.log('access_changed', actorId, userId, {
+      this.#log('access_changed', actorId, userId, {
         old_level: existing.access_level,
         new_level: accessLevel,
       });
     }
   }
 
-  async removeMember(userId: string, actorId: string): Promise<void> {
+  async removeMember(userId: string, actorId: string, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "WorkspaceDO.removeMember", capability);
     const existing = await this.getMemberAccess(userId);
     if (existing) {
       this.sql.exec('DELETE FROM members WHERE user_id = ?', userId);
-      this.log('member_removed', actorId, userId, { previous_level: existing.access_level });
+      this.#log('member_removed', actorId, userId, { previous_level: existing.access_level });
     }
   }
 
@@ -1437,8 +1443,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     config: string,
     credentialsEncrypted: string,
     createdBy: string,
-    tokenExpiresAt?: number | null
+    tokenExpiresAt: number | null | undefined,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "WorkspaceDO.createIntegration", capability);
     // Check for duplicate name within the same integration type
     if (await this.integrationNameExists(integrationType, name)) {
       throw new Error(`An integration named "${name}" already exists for type "${integrationType}". Please choose a different name.`);
@@ -1485,11 +1493,11 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       now,
       initialAuthStatus === 'connected' ? null : now
     );
-    this.log('integration_created', createdBy, id, { integration_type: integrationType, name });
+    this.#log('integration_created', createdBy, id, { integration_type: integrationType, name });
 
     // Schedule token refresh alarm when this integration has token expiry.
     if (resolvedTokenExpiresAt) {
-      await this.scheduleNextAlarm();
+      await this.#scheduleNextAlarm();
     }
   }
 
@@ -1501,8 +1509,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       credentialsEncrypted?: string;
       tokenExpiresAt?: number | null;
     },
-    actorId: string
+    actorId: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "WorkspaceDO.updateIntegration", capability);
     const existing = await this.#readIntegration(id);
 
     // If renaming, check for duplicate name within the same integration type
@@ -1552,21 +1562,23 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
 
     params.push(id);
     this.sql.exec(`UPDATE integrations SET ${setClauses.join(', ')} WHERE id = ?`, ...params);
-    this.log('integration_updated', actorId, id, { changes: Object.keys(updates) });
+    this.#log('integration_updated', actorId, id, { changes: Object.keys(updates) });
 
     // Reschedule token refresh alarm if expiry changed
     if (updates.tokenExpiresAt !== undefined) {
-      await this.scheduleNextAlarm();
+      await this.#scheduleNextAlarm();
     }
   }
 
   async updateIntegrationAuthStatus(
     id: string,
     authStatus: WorkspaceIntegrationAuthStatus,
-    errorCode?: string | null,
-    errorMessage?: string | null,
-    actorId = 'system'
+    errorCode: string | null | undefined,
+    errorMessage: string | null | undefined,
+    actorId = 'system',
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "WorkspaceDO.updateIntegrationAuthStatus", capability);
     const now = Date.now();
     const requiresReauth = authStatus === 'needs_reauth'
       || authStatus === 'missing_scopes'
@@ -1588,16 +1600,17 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       now,
       id
     );
-    this.log('integration_auth_status_updated', actorId, id, {
+    this.#log('integration_auth_status_updated', actorId, id, {
       auth_status: authStatus,
       error_code: authStatus === 'connected' ? null : (errorCode ?? null),
     });
   }
 
-  async deleteIntegration(id: string, actorId: string): Promise<void> {
+  async deleteIntegration(id: string, actorId: string, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "WorkspaceDO.deleteIntegration", capability);
     const now = Date.now();
     this.sql.exec('UPDATE integrations SET deleted_at = ?, updated_at = ? WHERE id = ?', now, now, id);
-    this.log('integration_deleted', actorId, id);
+    this.#log('integration_deleted', actorId, id);
   }
 
   async getAuditLog(limit = 100, offset = 0): Promise<WorkspaceAuditLogEntry[]> {
@@ -1618,7 +1631,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
    * When the next managed integration token needs refreshing, or null when no
    * managed token has an expiry.
    */
-  private getNextTokenRefreshAlarmTime(): number | null {
+  #getNextTokenRefreshAlarmTime(): number | null {
     // Find the earliest expiring managed integration token
     const rows = this.sql.exec(
       `SELECT MIN(token_expires_at) as token_expires_at
@@ -1642,7 +1655,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
    * (heartbeats stopped, no terminal transition) gets pruned and broadcast
    * idle even if nothing else ever touches this DO.
    */
-  private getNextStreamingLeaseAlarmTime(): number | null {
+  #getNextStreamingLeaseAlarmTime(): number | null {
     const rows = this.sql
       .exec<{ oldest: number | null }>(
         'SELECT MIN(updated_at) AS oldest FROM thread_streaming_status',
@@ -1658,10 +1671,10 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
    * running-turn lease sweep, so every (re)schedule computes the earliest of
    * both concerns. The alarm handler runs whatever is due and reschedules.
    */
-  private async scheduleNextAlarm(): Promise<void> {
+  async #scheduleNextAlarm(): Promise<void> {
     const candidates = [
-      this.getNextTokenRefreshAlarmTime(),
-      this.getNextStreamingLeaseAlarmTime(),
+      this.#getNextTokenRefreshAlarmTime(),
+      this.#getNextStreamingLeaseAlarmTime(),
     ].filter((time): time is number => time !== null);
 
     if (candidates.length === 0) {
@@ -1693,7 +1706,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     // Sweep expired running-turn leases first: it is cheap local SQL plus a
     // socket broadcast, and it must not be starved by token-refresh failures.
     try {
-      this.pruneStaleStreamingRows(now);
+      this.#pruneStaleStreamingRows(now);
     } catch (err) {
       console.error('[WorkspaceDO] Streaming lease sweep failed:', err);
     }
@@ -1715,7 +1728,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
         BIGQUERY_INTEGRATION_TYPE
       ).toArray() as unknown as WorkspaceIntegrationRecord[];
 
-      if (expiringIntegrations.length > 0 && await this.releaseTokenRefreshToOrg()) {
+      if (expiringIntegrations.length > 0 && await this.#releaseTokenRefreshToOrg()) {
         // OrgDO owns these integrations now (see releaseTokenRefreshToOrg);
         // nothing is due here any more.
       } else if (expiringIntegrations.length > 0) {
@@ -1723,7 +1736,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
 
         for (const integration of expiringIntegrations) {
           try {
-            await this.refreshIntegrationToken(integration);
+            await this.refreshIntegrationToken(integration.id);
           } catch (err) {
             console.error(`[WorkspaceDO] Failed to refresh token for ${integration.integration_type}:`, err);
             recordErrorEvent(this.env, {
@@ -1783,7 +1796,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       // In the finally so a token-refresh failure cannot delay the next lease
       // sweep to the 1h fallback while turns are running.
       try {
-        await this.scheduleNextAlarm();
+        await this.#scheduleNextAlarm();
       } catch (err) {
         console.error('[WorkspaceDO] Failed to reschedule alarm:', err);
       }
@@ -1801,8 +1814,8 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
    * nothing to do) and returns true when OrgDO owns them. If OrgDO cannot be
    * asked, the refresh proceeds as before and the failure is recorded.
    */
-  private async releaseTokenRefreshToOrg(): Promise<boolean> {
-    const info = await this.getStoredInfo();
+  async #releaseTokenRefreshToOrg(): Promise<boolean> {
+    const info = await this.#getStoredInfo();
     if (!info?.org_id) return false;
     let owned: boolean;
     try {
@@ -1826,7 +1839,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
        WHERE token_expires_at IS NOT NULL AND deleted_at IS NULL`,
       Date.now(),
     ).rowsWritten;
-    this.log('token_refresh_released_to_org', 'system', undefined, { released });
+    this.#log('token_refresh_released_to_org', 'system', undefined, { released });
     recordObservabilityEvent(this.env, {
       event: 'integration_token_refresh_released',
       component: 'WorkspaceDO',
@@ -1840,9 +1853,20 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   }
 
   /**
+   * Alarm seam (tests spy on it). TS-private methods are still reachable over
+   * DO RPC, so it takes only an id and re-reads the stored record: a foreign
+   * caller cannot hand in a crafted record and have it written back.
+   */
+  private async refreshIntegrationToken(integrationId: string): Promise<void> {
+    const integration = await this.#readIntegration(integrationId);
+    if (!integration) return;
+    await this.#refreshIntegrationTokenRecord(integration);
+  }
+
+  /**
    * Refresh managed token for a specific integration
    */
-  private async refreshIntegrationToken(integration: WorkspaceIntegrationRecord): Promise<void> {
+  async #refreshIntegrationTokenRecord(integration: WorkspaceIntegrationRecord): Promise<void> {
     const credentials = await decryptCredentials(
       integration.credentials_encrypted,
       this.env
@@ -1957,7 +1981,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       integration.id
     );
 
-    this.log('token_refreshed', 'system', integration.id, { integration_type: integration.integration_type });
+    this.#log('token_refreshed', 'system', integration.id, { integration_type: integration.integration_type });
     console.log(`[WorkspaceDO] Refreshed token for ${integration.integration_type} integration ${integration.id}`);
   }
 

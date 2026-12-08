@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
 import type { OrgDO } from '../src/auth';
@@ -597,7 +598,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     await orgStub.updateBillingState({
       billing_plan: 'payg',
       billing_status: 'inactive',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const pausedPrompt = await cronStub.updateScheduledPrompt({
       workspaceId: workspaceId!,
@@ -640,7 +642,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     await orgStub.updateBillingState({
       billing_plan: 'payg',
       billing_status: 'inactive',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     vi.setSystemTime(new Date(created.next_run_at!));
     await cronStub.runDueAutomationsForTest(workspaceId!);
@@ -698,7 +701,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     await orgStub.updateBillingState({
       billing_plan: 'payg',
       billing_status: 'inactive',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     vi.setSystemTime(new Date(created.next_run_at!));
     await cronStub.runDueAutomationsForTest(workspaceId!);
@@ -766,7 +770,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     await orgStub.updateBillingState({
       billing_plan: 'payg',
       billing_status: 'inactive',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     vi.setSystemTime(new Date(first.next_run_at!));
     await cronStub.runDueAutomationsForTest(workspaceId!);
@@ -829,7 +834,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     await orgStub.updateBillingState({
       billing_plan: 'payg',
       billing_status: 'inactive',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     vi.setSystemTime(new Date(created.next_run_at!));
     const run = await cronStub.runScheduledPromptNow(workspaceId!, created.id);
@@ -900,7 +906,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
     await orgStub.updateBillingState({
       billing_plan: 'payg',
       billing_status: 'inactive',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     vi.setSystemTime(new Date(created.next_run_at!));
     const run = await cronStub.runDeterministicAutomationNow(workspaceId!, created.id);

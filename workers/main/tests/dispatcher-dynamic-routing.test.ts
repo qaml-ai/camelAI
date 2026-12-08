@@ -120,7 +120,7 @@ describe('dispatcher app agent tools', () => {
     const app = setupCustomDomain();
     const url = customOrigin + APP_AGENT_TOOLS_PATH + '?session=private';
     const response = await app.dispatcher.fetch(new Request(url, { headers: { Authorization: 'Bearer secret' } }));
-    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id });
+    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id }, undefined);
     expect(response.status).toBe(401);
     expect(app.dynamicFetch).not.toHaveBeenCalled();
     expect(app.recordEvent).toHaveBeenCalledOnce();

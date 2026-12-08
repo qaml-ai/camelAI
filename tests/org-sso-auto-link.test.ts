@@ -24,6 +24,7 @@ function user(overrides: Partial<User> = {}): User {
 function authEnv(profile: User): AuthEnv {
   const userStub = { getProfile: vi.fn().mockResolvedValue(profile) };
   return {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     EMAIL_TO_USER: {
       get: vi.fn().mockResolvedValue(profile.id),
     },
@@ -115,6 +116,7 @@ describe("enterprise SSO first-login linking", () => {
       createUserFromEnterpriseSso: createTenantUser,
     };
     const invitedEnv = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       EMAIL_TO_USER: {
         get: vi.fn().mockResolvedValue(null),
       },
@@ -159,6 +161,7 @@ describe("enterprise SSO first-login linking", () => {
       "https://accounts.google.com",
       googleIdentity.subject,
       googleIdentity.email,
+      expect.any(String),
     );
     expect(claimSsoJitIdentity).not.toHaveBeenCalled();
     expect(createTenantUser).toHaveBeenCalledTimes(1);
@@ -177,6 +180,7 @@ describe("enterprise SSO first-login linking", () => {
       createUserFromEnterpriseSso: createTenantUser,
     };
     const invitedEnv = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       EMAIL_TO_USER: {
         get: vi.fn().mockResolvedValue(null),
       },
@@ -222,6 +226,7 @@ describe("enterprise SSO first-login linking", () => {
       createUserFromEnterpriseSso: createTenantUser,
     };
     const invitedEnv = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       EMAIL_TO_USER: {
         get: vi.fn().mockResolvedValue(null),
       },
@@ -269,6 +274,7 @@ describe("enterprise SSO first-login linking", () => {
       createUserFromEnterpriseSso: vi.fn().mockResolvedValue(profile),
     };
     const invitedEnv = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       EMAIL_TO_USER: {
         get: vi.fn().mockResolvedValue(null),
       },
@@ -340,6 +346,7 @@ describe("enterprise SSO first-login linking", () => {
       ),
     };
     const tenantEnv = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       EMAIL_TO_USER: {
         get: emailGet,
         put: emailPut,
@@ -414,6 +421,7 @@ describe("enterprise SSO first-login linking", () => {
         authEnv: {
           ...authEnv(user()),
           SUPERUSER_EMAILS: "ops@camelai.test",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
           EMAIL_TO_USER: {
             get: vi.fn().mockResolvedValue(null),
           },

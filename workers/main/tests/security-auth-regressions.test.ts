@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 import {
@@ -35,7 +36,8 @@ async function createOrg(
   await orgStub.updateBillingState({
     billing_status: "enterprise",
     billing_plan: "enterprise",
-  });
+  },
+  await doCap("OrgDO.updateBillingState"),);
   return result;
 }
 
@@ -116,7 +118,8 @@ describe("Cross-org workspace authorization regressions", () => {
         instance.setWorkspaceAccess(victimWsId, attackerId, "full", attackerId, {
           expectedOrgId: victimOrg.id,
           requireAdminActor: true,
-        }),
+        },
+        await doCap("OrgDO.setWorkspaceAccess"),),
       ).rejects.toThrow("Only organization admins can update workspace access");
     });
 
@@ -138,6 +141,7 @@ describe("Cross-org workspace authorization regressions", () => {
             expectedOrgId: victimOrg.id,
             requireAdminActor: true,
           },
+          await doCap("OrgDO.setWorkspaceAccess"),
         ),
       ).rejects.toThrow("User is not a member of this organization");
     });
@@ -246,6 +250,7 @@ describe("Owner demotion protection in OrgDO", () => {
       "member",
       ownerId,
       { [defaultWorkspaceId]: "none" },
+      await doCap("OrgDO.createInvitation"),
     );
 
     const accepted = await acceptInvitation(
@@ -279,7 +284,7 @@ describe("Owner demotion protection in OrgDO", () => {
     const { org } = await createOrg(testEnv, "AddMember Owner Org", ownerId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
-    await orgStub.addMember(ownerId, "member", "enterprise-sso-jit");
+    await orgStub.addMember(ownerId, "member", "enterprise-sso-jit", undefined, await doCap("OrgDO.addMember"));
 
     const member = await orgStub.getMember(ownerId);
     expect(member?.role).toBe("owner");

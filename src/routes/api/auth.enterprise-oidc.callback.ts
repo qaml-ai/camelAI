@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import { redirect } from "react-router";
 import type { Route } from "./+types/auth.enterprise-oidc.callback";
 import { getEnv } from "@/lib/cloudflare.server";
@@ -148,7 +149,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   const [org, config] = await Promise.all([
     orgStub.getInfo(),
-    orgStub.getSsoConfig(),
+    orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig")),
   ]);
   if (
     !org ||

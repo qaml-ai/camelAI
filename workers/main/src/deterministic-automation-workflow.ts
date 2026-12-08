@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import {
   dispatchWorkflow,
   DynamicWorkflowBinding,
@@ -28,6 +29,7 @@ interface DeterministicAutomationMetadata {
 }
 
 interface DeterministicAutomationWorkflowEnv {
+  DO_RPC_CAPABILITY_KEY?: string;
   WORKSPACE_CRON?: DurableObjectNamespace<WorkspaceCronDO>;
   CODE_MODE_LOADER?: WorkerLoader;
 }
@@ -1308,6 +1310,8 @@ export function createDeterministicAutomationRuntimeBindings(input: {
   workspaceId: string;
   userId?: string;
   invocationId?: string;
+  /** "CodeModeToolsBinding.props" capability, minted by the caller. */
+  toolsCapability?: string;
 }): Record<string, unknown> {
   const scopedProps = {
     orgId: input.orgId,
@@ -1343,7 +1347,7 @@ export function createDeterministicAutomationRuntimeBindings(input: {
     throw new Error("Automation runtime bindings are not exported");
   }
   return {
-    TOOLS: CodeModeToolsBinding({ props: scopedProps }),
+    TOOLS: CodeModeToolsBinding({ props: { ...scopedProps, capability: input.toolsCapability } }),
     AI: AIVirtualBinding({ props: scopedProps }),
     CAMELAI: CamelAiService({ props: scopedProps }),
     SECURE_FETCH: SecureFetchBinding({
@@ -1404,6 +1408,7 @@ async function loadDeterministicAutomationRunner(
       workspaceId,
       userId: snapshot.created_by,
       invocationId: input.runtimeInvocationId,
+      toolsCapability: await mintDoRpcCapability(input.env, "CodeModeToolsBinding.props"),
     }),
   });
 

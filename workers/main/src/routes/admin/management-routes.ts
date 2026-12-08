@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../../src/lib/do-rpc-capability";
 /**
  * Admin API: entity detail + management endpoints.
  *
@@ -206,7 +207,7 @@ managementRoutes.patch(
       await orgStub.updateName(body.name, ACTOR_ID);
     }
     if (body.billing_status !== undefined) {
-      await orgStub.updateBillingState({ billing_status: body.billing_status });
+      await orgStub.updateBillingState({ billing_status: body.billing_status }, await mintDoRpcCapability(c.env, "OrgDO.updateBillingState"));
     }
     return c.json({ ok: true as const });
   },

@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * Integration tests for team/org feature remediation
  *
@@ -46,7 +47,8 @@ async function createOrg(
   await orgStub.updateBillingState({
     billing_status: 'enterprise',
     billing_plan: 'enterprise',
-  });
+  },
+  await doCap("OrgDO.updateBillingState"),);
   return result;
 }
 
@@ -371,15 +373,15 @@ describe('Billing status from OrgDO', () => {
     const { org } = await createBaseOrg(testEnv, 'Credit Checkout Org', ownerId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
-    const first = await orgStub.applyCreditCheckout('cs_test_credit_1', 2500, 'cus_test_1');
+    const first = await orgStub.applyCreditCheckout('cs_test_credit_1', 2500, 'cus_test_1', await doCap("OrgDO.applyCreditCheckout"));
     expect(first?.applied).toBe(true);
     expect(first?.org.billing_credit_purchase_total_cents).toBe(2500);
 
-    const duplicate = await orgStub.applyCreditCheckout('cs_test_credit_1', 2500, 'cus_test_1');
+    const duplicate = await orgStub.applyCreditCheckout('cs_test_credit_1', 2500, 'cus_test_1', await doCap("OrgDO.applyCreditCheckout"));
     expect(duplicate?.applied).toBe(false);
     expect(duplicate?.org.billing_credit_purchase_total_cents).toBe(2500);
 
-    const second = await orgStub.applyCreditCheckout('cs_test_credit_2', 1000, 'cus_test_1');
+    const second = await orgStub.applyCreditCheckout('cs_test_credit_2', 1000, 'cus_test_1', await doCap("OrgDO.applyCreditCheckout"));
     expect(second?.applied).toBe(true);
     expect(second?.org.billing_credit_purchase_total_cents).toBe(3500);
   });
@@ -395,7 +397,8 @@ describe('Billing status from OrgDO', () => {
       billing_seat_count: 3,
       billing_subscription_id: 'sub_team',
       billing_subscription_status: 'active',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const memberOneEmail = testEmail();
     const { userId: memberOneId } = await createUser(testEnv, memberOneEmail, 'password', 'Member One');
@@ -439,7 +442,8 @@ describe('Billing status from OrgDO', () => {
       billing_seat_count: 3,
       billing_subscription_id: 'sub_team',
       billing_subscription_status: 'active',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const invitedEmail = testEmail();
     const { id: invitationId } = await createInvitation(
@@ -474,7 +478,8 @@ describe('Billing status from OrgDO', () => {
       billing_seat_count: 3,
       billing_subscription_id: 'sub_team',
       billing_subscription_status: 'active',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const acceptedEmail = testEmail();
     const { userId: acceptedUserId } = await createUser(
@@ -511,7 +516,8 @@ describe('Billing status from OrgDO', () => {
       billing_seat_count: 3,
       billing_subscription_id: 'sub_team',
       billing_subscription_status: 'canceled',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     await createInvitation(testEnv, org.id, testEmail(), 'member', ownerId);
     await createInvitation(testEnv, org.id, testEmail(), 'member', ownerId);
@@ -532,7 +538,8 @@ describe('Billing status from OrgDO', () => {
       billing_seat_count: 3,
       billing_subscription_id: 'sub_team',
       billing_subscription_status: 'active',
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     await createInvitation(testEnv, org.id, testEmail(), 'member', ownerId);
     await createInvitation(testEnv, org.id, testEmail(), 'member', ownerId);

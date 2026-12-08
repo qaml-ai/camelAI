@@ -400,6 +400,7 @@ async function handleLifecycleDelivery(
     payload.integrationId,
     { config: JSON.stringify(config) },
     integration.created_by,
+    await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
   );
 }
 

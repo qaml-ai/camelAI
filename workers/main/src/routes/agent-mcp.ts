@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 /**
  * MCP server for the hosted agent runtime.
  *
@@ -489,5 +490,12 @@ export async function handleAgentMcp({ req, env, ctx }: RouteContext, version?: 
   const exports = (ctx as unknown as {
     exports: { CodeModeToolsBinding(init: { props: CodeModeToolsProps }): ToolsBinding };
   }).exports;
-  return agentMcpHandler(env, (props) => exports.CodeModeToolsBinding({ props }), { version })(req);
+  // Loopback props are forgeable by any Worker that binds the entrypoint by
+  // name; the capability proves this binding came from our own Worker.
+  const capability = await mintDoRpcCapability(env, "CodeModeToolsBinding.props");
+  return agentMcpHandler(
+    env,
+    (props) => exports.CodeModeToolsBinding({ props: { ...props, capability } }),
+    { version },
+  )(req);
 }

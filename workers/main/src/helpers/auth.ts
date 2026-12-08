@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 /**
  * Authentication and authorization helpers
  */
@@ -198,6 +199,8 @@ async function getLocalAuthBypassSession(
       name,
       "github",
       "local-dev",
+      null,
+      await mintDoRpcCapability(env, "UserDO.createUserFromOAuth"),
     );
   }
 
@@ -222,7 +225,7 @@ async function getLocalAuthBypassSession(
       workspaces.find((workspace) => !workspace.archived)?.id ?? null;
 
     if (!(await orgStub.isMember(LOCAL_AUTH_USER_ID))) {
-      await orgStub.addMember(LOCAL_AUTH_USER_ID, "owner", LOCAL_AUTH_USER_ID);
+      await orgStub.addMember(LOCAL_AUTH_USER_ID, "owner", LOCAL_AUTH_USER_ID, undefined, await mintDoRpcCapability(env, "OrgDO.addMember"));
     }
     if (!(await userStub.hasOrg(LOCAL_AUTH_ORG_ID))) {
       await userStub.addOrg(LOCAL_AUTH_ORG_ID, "owner", workspaceId);
@@ -236,11 +239,14 @@ async function getLocalAuthBypassSession(
       LOCAL_AUTH_USER_ID,
       "full",
       LOCAL_AUTH_USER_ID,
+      undefined,
+      await mintDoRpcCapability(env, "OrgDO.setWorkspaceAccess"),
     );
     await workspaceStub.setMemberAccess(
       LOCAL_AUTH_USER_ID,
       "full",
       LOCAL_AUTH_USER_ID,
+      await mintDoRpcCapability(env, "WorkspaceDO.setMemberAccess"),
     );
     await userStub.setOrgLastWorkspace(LOCAL_AUTH_ORG_ID, workspaceId);
   }
@@ -250,7 +256,7 @@ async function getLocalAuthBypassSession(
       billing_status: "enterprise",
       billing_plan: "enterprise",
       billing_seat_count: Math.max(orgInfo.billing_seat_count ?? 1, 1),
-    });
+    }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
     if (!updatedOrgInfo) {
       return null;
     }

@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * Tests for auth context building with parallel DO calls.
  *
@@ -509,7 +510,7 @@ describe('Auth context building (parallel DO calls)', () => {
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
       await orgStub.registerWorkerScript('visibility-app', defaultWorkspaceId, userId);
-      await orgStub.setWorkerScriptPublic('visibility-app', false, userId);
+      await orgStub.setWorkerScriptPublic('visibility-app', false, userId, await doCap("OrgDO.setWorkerScriptPublic"));
 
       const orgInfo = await orgStub.getInfo();
       const indexKey = `script:visibility-app--${orgInfo?.slug}`;
@@ -519,7 +520,7 @@ describe('Auth context building (parallel DO calls)', () => {
         is_public: false,
       });
 
-      await orgStub.setWorkerScriptPublic('visibility-app', true, userId);
+      await orgStub.setWorkerScriptPublic('visibility-app', true, userId, await doCap("OrgDO.setWorkerScriptPublic"));
       await expect(testEnv.APP_KV.get(indexKey, 'json')).resolves.toEqual({
         org_id: org.id,
         org_slug: orgInfo?.slug,
@@ -536,7 +537,7 @@ describe('Auth context building (parallel DO calls)', () => {
       const workspace = await createWorkspace(testEnv, org.id, 'Legacy Restricted Workspace', ownerId);
 
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-      await orgStub.addMember(memberId, 'member', ownerId);
+      await orgStub.addMember(memberId, 'member', ownerId, undefined, await doCap("OrgDO.addMember"));
 
       const workspaceStub = testEnv.WORKSPACE.get(
         testEnv.WORKSPACE.idFromName(workspace.id),
@@ -547,7 +548,7 @@ describe('Auth context building (parallel DO calls)', () => {
           actorId: string,
         ): Promise<void>;
       }>;
-      await workspaceStub.setMemberAccess(memberId, 'none', ownerId);
+      await workspaceStub.setMemberAccess(memberId, 'none', ownerId, await doCap("WorkspaceDO.setMemberAccess"));
       await orgStub.clearWorkspaceTenantMigrationMarkersForTest(workspace.id);
 
       const counts = await orgStub.getWorkspaceSummaryCounts([workspace.id]);
@@ -580,7 +581,7 @@ describe('Auth context building (parallel DO calls)', () => {
           actorId: string,
         ): Promise<void>;
       }>;
-      await workspaceStub.setMemberAccess(memberId, 'none', ownerId);
+      await workspaceStub.setMemberAccess(memberId, 'none', ownerId, await doCap("WorkspaceDO.setMemberAccess"));
 
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
       const counts = await orgStub.getWorkspaceSummaryCounts([workspace.id]);
@@ -730,7 +731,7 @@ describe('Auth context building (parallel DO calls)', () => {
 
       // Introduce drift: promote role in OrgDO only (skip UserDO update on purpose).
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-      await orgStub.updateMemberRole(memberId, 'admin', ownerId);
+      await orgStub.updateMemberRole(memberId, 'admin', ownerId, await doCap("OrgDO.updateMemberRole"));
 
       // Verify mismatch exists.
       const userStub = testEnv.USER.get(testEnv.USER.idFromName(memberId));

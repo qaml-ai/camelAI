@@ -1,3 +1,4 @@
+import { doCap } from '../test-helpers';
 import { encryptCredentials } from "../../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../../src/lib/llm-provider-config";
 
@@ -53,6 +54,7 @@ export async function configureEvalModel(
       custom_model_id: env.EVAL_CUSTOM_MODEL_ID,
     }),
     userId,
+    await doCap("OrgDO.setLlmProviderConfig"),
   );
 }
 

@@ -170,6 +170,7 @@ describe("billing helpers", () => {
       }),
     };
     const env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -842,6 +843,7 @@ describe("billing helpers", () => {
     await expect(
       createBillingPortalSession({
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
           ORG: {} as never,
           STRIPE_MODE: "test",
           STRIPE_SECRET_KEY: "sk_test_123",
@@ -917,7 +919,8 @@ describe("billing helpers", () => {
 
     expect(orgStub.updateBillingState).toHaveBeenCalledWith({
       billing_customer_id: "cus_verified",
-    });
+    },
+    expect.any(String),);
     expect(org.billing_customer_id).toBe("cus_verified");
   });
 
@@ -1024,6 +1027,7 @@ describe("billing helpers", () => {
     await expect(
       createBillingPortalSession({
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
           ORG: {} as never,
           STRIPE_MODE: "test",
           STRIPE_SECRET_KEY: "sk_test_123",
@@ -1091,6 +1095,7 @@ describe("billing helpers", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {} as never,
       STRIPE_MODE: "test",
       STRIPE_SECRET_KEY: "sk_test_123",
@@ -1197,6 +1202,7 @@ describe("billing helpers", () => {
       }),
       4000,
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -1422,7 +1428,8 @@ describe("billing helpers", () => {
     ).toBe("https://camelai.dev/settings/organization/billing?cancelled=1");
     expect(orgStub.updateBillingState).toHaveBeenCalledWith({
       billing_customer_id: "cus_subscription",
-    });
+    },
+    expect.any(String),);
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/customers/"))).toBe(true);
   });
 
@@ -1865,6 +1872,7 @@ describe("billing helpers", () => {
       }),
       expect.any(Number),
       expect.any(Object),
+      expect.any(String),
     );
     expect(
       fetchMock.mock.calls.some(([url]) =>
@@ -1998,6 +2006,7 @@ describe("billing helpers", () => {
       }),
       1000,
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2064,6 +2073,7 @@ describe("billing helpers", () => {
       }),
       1000,
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2167,6 +2177,7 @@ describe("billing helpers", () => {
       }),
       expect.any(Number),
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2243,6 +2254,7 @@ describe("billing helpers", () => {
       }),
       expect.any(Number),
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2331,6 +2343,7 @@ describe("billing helpers", () => {
       }),
       1000,
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2391,6 +2404,7 @@ describe("billing helpers", () => {
       }),
       1000,
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2468,6 +2482,7 @@ describe("billing helpers", () => {
       }),
       1000,
       expect.any(Object),
+      expect.any(String),
     );
   });
 
@@ -2501,6 +2516,7 @@ describe("billing helpers", () => {
     await expect(
       createSubscriptionCheckoutSession({
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
           ORG: {} as never,
           STRIPE_MODE: "test",
           STRIPE_SECRET_KEY: "sk_test_123",
@@ -2555,6 +2571,7 @@ describe("billing helpers", () => {
     await expect(
       createSubscriptionCheckoutSession({
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
           ORG: {} as never,
           STRIPE_MODE: "test",
           STRIPE_SECRET_KEY: "sk_test_123",
@@ -2606,6 +2623,7 @@ describe("billing helpers", () => {
 
     await createSubscriptionCheckoutSession({
       env: {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {} as never,
         STRIPE_MODE: "test",
         STRIPE_SECRET_KEY: "sk_test_123",
@@ -2679,6 +2697,7 @@ describe("billing helpers", () => {
 
     await createSubscriptionCheckoutSession({
       env: {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {} as never,
         STRIPE_MODE: "test",
         STRIPE_SECRET_KEY: "sk_test_123",
@@ -2738,6 +2757,7 @@ describe("billing helpers", () => {
 
     await createSubscriptionCheckoutSession({
       env: {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {} as never,
         STRIPE_MODE: "test",
         STRIPE_SECRET_KEY: "sk_test_123",
@@ -2800,6 +2820,7 @@ describe("billing helpers", () => {
     await expect(
       createSubscriptionCheckoutSession({
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
           ORG: {} as never,
           STRIPE_MODE: "test",
           STRIPE_SECRET_KEY: "sk_test_123",
@@ -2849,6 +2870,7 @@ describe("billing helpers", () => {
 
     await expect(
       loadCanonicalPaidPlanCatalog({
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {} as never,
         STRIPE_MODE: "test",
         STRIPE_SECRET_KEY: "sk_test_123",
@@ -2888,6 +2910,7 @@ describe("billing helpers", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {} as never,
       STRIPE_MODE: "test",
       STRIPE_SECRET_KEY: "sk_test_123",
@@ -2973,6 +2996,7 @@ describe("billing helpers", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     const env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {} as never,
       STRIPE_MODE: "test",
       STRIPE_SECRET_KEY: "sk_test_123",
@@ -4302,6 +4326,7 @@ describe("billing helpers", () => {
     expect(orgStub.applySubscriptionInvoiceGrant).toHaveBeenCalledWith(
       expect.objectContaining({ invoiceId: "in_process", grantCents: 1500 }),
       { legacyProcessed: false },
+      expect.any(String),
     );
   });
 
@@ -4615,6 +4640,7 @@ describe("billing helpers", () => {
 
     await createSubscriptionCheckoutSession({
       env: {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {} as never,
         STRIPE_MODE: "test",
         STRIPE_SECRET_KEY: "sk_test_123",

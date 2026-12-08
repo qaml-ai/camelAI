@@ -1,3 +1,4 @@
+import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
 import type { BillingPlan, BillingStatus, Organization } from "@/types";
 import type {
   ApplySubscriptionInvoiceGrantResult,
@@ -44,7 +45,7 @@ type SubscriptionBillingPlan = Exclude<
   "free" | "payg" | "enterprise"
 >;
 
-export interface StripeBillingEnv extends ObservabilityEnv {
+export interface StripeBillingEnv extends ObservabilityEnv, DoRpcCapabilityEnv {
   ORG: DurableObjectNamespace<OrgDO>;
   APP_KV?: KVNamespace;
   STRIPE_MODE?: string;
@@ -813,7 +814,7 @@ export async function deleteStripeTestCustomerForOrg(
     billing_subscription_canceled: false,
     billing_trial_started_at: null,
     billing_trial_ends_at: null,
-  });
+  }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
   if (!updated) {
     throw new Error("Organization not found");
   }
@@ -1319,7 +1320,7 @@ export async function ensureStripeCustomerForOrg(
 
   await getOrgStub(env, org.id).updateBillingState({
     billing_customer_id: customer.id,
-  });
+  }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
 
   return customer.id;
 }
@@ -1547,7 +1548,7 @@ export async function activatePayAsYouGoPlan(args: {
     billing_subscription_canceled: false,
     billing_trial_started_at: latestOrg.billing_trial_started_at ?? null,
     billing_trial_ends_at: latestOrg.billing_trial_ends_at ?? null,
-  });
+  }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
   if (!updated) {
     throw new Error("Organization not found");
   }
@@ -1730,7 +1731,7 @@ async function verifySubscriptionCustomerOwnership(args: {
   if (cachedCustomerId !== customerId) {
     await getOrgStub(args.env, args.org.id).updateBillingState({
       billing_customer_id: customerId,
-    });
+    }, await mintDoRpcCapability(args.env, "OrgDO.updateBillingState"));
   }
   return customerId;
 }
@@ -2184,7 +2185,7 @@ export async function updateTrialingStripeSubscriptionPlan(args: {
     billing_trial_ends_at: updatedSubscription.trial_end
       ? updatedSubscription.trial_end * 1000
       : latestOrg.billing_trial_ends_at,
-  });
+  }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
   if (!updatedOrg) {
     throw new Error("Failed to update organization billing state.");
   }
@@ -2788,6 +2789,7 @@ async function syncOrgSubscriptionState(
     },
     trialCreditCents,
     expectedSubscription,
+    await mintDoRpcCapability(env, "OrgDO.syncSubscriptionBillingState"),
   );
   if (result?.capacityInvariantError) {
     throw new Error(result.capacityInvariantError);
@@ -3516,6 +3518,7 @@ async function applyEligibleInvoiceGrant(
     {
       legacyProcessed: grant.oldKvMarker,
     },
+    await mintDoRpcCapability(env, "OrgDO.applySubscriptionInvoiceGrant"),
   );
   if (!grantResult) throw new Error(`Organization ${grant.orgId} disappeared.`);
   if (grantResult.invariantError) throw new Error(grantResult.invariantError);
@@ -3651,6 +3654,7 @@ export async function applyCreditsCheckoutCompleted(
     session.id,
     amountCents,
     session.customer ?? null,
+    await mintDoRpcCapability(env, "OrgDO.applyCreditCheckout"),
   );
   return result?.org ?? null;
 }

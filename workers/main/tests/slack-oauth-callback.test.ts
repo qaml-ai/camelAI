@@ -559,6 +559,7 @@ describe("handleSlackOAuthCallback", () => {
       "int_existing",
       expect.objectContaining({ name: "Acme" }),
       "user_1",
+      expect.any(String),
     );
 
     const finalRecords = await realRegistry.listInstallations();

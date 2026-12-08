@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import {
@@ -150,7 +151,7 @@ describe("private-app constrained sessions", () => {
     const { userId } = await createUser(testEnv, email, "password", "Dispatcher SSO");
     const { org } = await createOrg(testEnv, "Dispatcher SSO Org", userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    await orgStub.setInfo({ ...org, billing_status: "enterprise" });
+    await orgStub.updateBillingState({ billing_status: "enterprise" }, await doCap("OrgDO.updateBillingState"));
     const config: OrgSsoConfig = {
       enabled: true,
       connection_id: "connection-1",
@@ -167,7 +168,7 @@ describe("private-app constrained sessions", () => {
       updated_at: Date.now(),
       updated_by: userId,
     };
-    await orgStub.setSsoConfig(config, userId);
+    await orgStub.setSsoConfig(config, userId, await doCap("OrgDO.setSsoConfig"));
     const session = {
       user_id: userId,
       org_id: org.id,
@@ -175,7 +176,7 @@ describe("private-app constrained sessions", () => {
       user_email: email,
     };
     await expect(validateWorkerSessionForOrg(testEnv, session, org.id)).resolves.toBe(true);
-    await orgStub.disableSsoConfig(userId);
+    await orgStub.disableSsoConfig(userId, await doCap("OrgDO.disableSsoConfig"));
     await expect(validateWorkerSessionForOrg(testEnv, session, org.id)).resolves.toBe(false);
   });
 

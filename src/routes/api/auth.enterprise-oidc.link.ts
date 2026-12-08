@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import { redirect } from "react-router";
 import type { Route } from "./+types/auth.enterprise-oidc.link";
 import { requireAuthContext } from "@/lib/auth.server";
@@ -28,7 +29,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
   const [org, config, member] = await Promise.all([
     orgStub.getInfo(),
-    orgStub.getSsoConfig(),
+    orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig")),
     orgStub.getMember(auth.user.id),
   ]);
   if (!org || org.billing_status !== "enterprise" || !config?.enabled || !member) {

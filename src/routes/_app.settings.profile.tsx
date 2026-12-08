@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { Form, redirect, useLoaderData } from 'react-router';
 import { parseWithZod } from '@conform-to/zod/v4';
 import type { Route } from './+types/_app.settings.profile';
@@ -83,7 +84,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const authContext = await requireAuthContext(request, context);
   const env = getEnv(context);
   const orgStub = env.ORG.get(env.ORG.idFromName(authContext.currentOrg.id));
-  const ssoConfig = await orgStub.getSsoConfig();
+  const ssoConfig = await orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig"));
   return {
     user: authContext.user,
     canUseSuperuser: canUseSuperuserAccess(authContext),

@@ -273,7 +273,11 @@ export async function invokeBrokeredVirtualService(
 
 export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
   // Only the dispatcher can supply the app and org resolved from its registry.
-  async verifyAppAgentToolCall(call: AppAgentToolCall) {
+  async verifyAppAgentToolCall(call: AppAgentToolCall, capability?: DoRpcCapability) {
+    // The app/org in `call` are caller-supplied; only our dispatcher may ask.
+    // Missing capability is accepted+logged until the dispatcher ships (see
+    // OBSERVE_WHEN_MISSING in src/lib/do-rpc-capability.ts).
+    await assertDoRpcCapability(this.env, 'DynamicServiceBroker.verifyAppAgentToolCall', capability);
     return verifyAppAgentToolCall(this.env, call);
   }
 
@@ -361,6 +365,11 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
     args: unknown[],
     options?: BrokerInvokeOptions,
   ): Promise<unknown> {
+    // `props` (orgId/workspaceId/userId) is caller-supplied tenant scope, and
+    // any Worker in the account can service-bind this entrypoint. Rejecting
+    // here (instead of a brokered failure value) is deliberate: a forged call
+    // gets no tenant work at all.
+    await assertDoRpcCapability(this.env, 'DynamicServiceBroker.invoke', options?.capability);
     return invokeBrokeredVirtualService(
       { env: this.env, props, waitUntil: (promise) => this.ctx.waitUntil(promise) },
       serviceName,

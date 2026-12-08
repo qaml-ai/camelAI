@@ -268,7 +268,7 @@ export async function updateUser(
   const profile = await stub.updateProfile({
     name: updates.name,
     avatar: updates.avatar,
-  });
+  }, await mintDoRpcCapability(env, "UserDO.updateProfile"));
   if (!profile) return null;
   return profile;
 }
@@ -311,6 +311,7 @@ export async function createUser(
       password,
       name,
       signupIp,
+      await mintDoRpcCapability(env, "UserDO.createUser"),
     );
     return { userId, user };
   } catch (error) {
@@ -434,6 +435,8 @@ export async function createUserFromOAuth(
       name,
       provider,
       providerId,
+      null,
+      await mintDoRpcCapability(env, "UserDO.createUserFromOAuth"),
     );
     return { userId, user };
   } catch (error) {
@@ -465,7 +468,7 @@ export async function createTenantScopedUserFromEnterpriseSso(
   const normalizedEmail = email.toLowerCase();
   const user = await env.USER.get(
     env.USER.idFromName(userId),
-  ).createUserFromEnterpriseSso(userId, normalizedEmail, name);
+  ).createUserFromEnterpriseSso(userId, normalizedEmail, name, await mintDoRpcCapability(env, "UserDO.createUserFromEnterpriseSso"));
   return { userId, user };
 }
 
@@ -486,7 +489,7 @@ export async function linkOAuthProvider(
   // Link in KV and DO
   await env.EMAIL_TO_USER.put(oauthKvKey, userId);
   const stub = env.USER.get(env.USER.idFromName(userId));
-  await stub.linkOAuthProvider(provider, providerId);
+  await stub.linkOAuthProvider(provider, providerId, await mintDoRpcCapability(env, "UserDO.linkOAuthProvider"));
 }
 
 export async function getUserOrgs(
@@ -591,7 +594,7 @@ export async function adminUpdateUser(
     name: updates.name,
     avatar: updates.avatar,
     is_superuser: updates.is_superuser,
-  });
+  }, await mintDoRpcCapability(env, "UserDO.updateProfile"));
   if (!profile) return null;
   return profile;
 }
@@ -612,7 +615,7 @@ export async function adminTransferOrgOwnership(
     return;
   }
 
-  await orgStub.adminTransferOwnership(actorId, newOwnerId);
+  await orgStub.adminTransferOwnership(actorId, newOwnerId, await mintDoRpcCapability(env, "OrgDO.adminTransferOwnership"));
 
   const newOwnerStub = env.USER.get(env.USER.idFromName(newOwnerId));
   await newOwnerStub.updateOrgRole(orgId, "owner");
@@ -631,7 +634,7 @@ export async function adminForceOrphanUser(
   // Remove from all orgs
   for (const org of orgs) {
     const orgStub = env.ORG.get(env.ORG.idFromName(org.org_id));
-    await orgStub.removeMember(userId, userId);
+    await orgStub.removeMember(userId, userId, await mintDoRpcCapability(env, "OrgDO.removeMember"));
     await userStub.removeOrg(org.org_id);
   }
   await userStub.setOrphaned(true);
@@ -721,7 +724,7 @@ export async function archiveOrg(
   await Promise.all(
     members.map(async (member) => {
       if (member.role !== "owner") {
-        await orgStub.removeMember(member.user_id, actorId);
+        await orgStub.removeMember(member.user_id, actorId, await mintDoRpcCapability(env, "OrgDO.removeMember"));
       }
       const userStub = env.USER.get(env.USER.idFromName(member.user_id));
       await userStub.removeOrg(orgId);
@@ -926,11 +929,11 @@ export async function removeOrgMember(
       .filter((ws) => !ws.archived)
       .map(async (ws) => {
         const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(ws.id));
-        await wsStub.removeMember(userId, actorId);
+        await wsStub.removeMember(userId, actorId, await mintDoRpcCapability(env, "WorkspaceDO.removeMember"));
       }),
   );
 
-  await stub.removeMember(userId, actorId);
+  await stub.removeMember(userId, actorId, await mintDoRpcCapability(env, "OrgDO.removeMember"));
 
   // Remove from user's org list
   const userStub = env.USER.get(env.USER.idFromName(userId));
@@ -948,7 +951,7 @@ export async function updateOrgMemberRole(
   actorId: string,
 ): Promise<void> {
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
-  await orgStub.updateMemberRole(userId, role, actorId);
+  await orgStub.updateMemberRole(userId, role, actorId, await mintDoRpcCapability(env, "OrgDO.updateMemberRole"));
 
   const userStub = env.USER.get(env.USER.idFromName(userId));
   await userStub.updateOrgRole(orgId, role);
@@ -964,7 +967,7 @@ export async function transferOrgOwnership(
     throw new Error("Cannot transfer ownership to yourself");
   }
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  await stub.transferOwnership(actorId, newOwnerId);
+  await stub.transferOwnership(actorId, newOwnerId, await mintDoRpcCapability(env, "OrgDO.transferOwnership"));
   // Update user roles
   const newOwnerStub = env.USER.get(env.USER.idFromName(newOwnerId));
   await newOwnerStub.updateOrgRole(orgId, "owner");
@@ -1122,9 +1125,11 @@ export async function createWorkspace(
             userId: string,
             accessLevel: WorkspaceAccessLevel,
             actorId: string,
+            options: SetWorkspaceAccessOptions | undefined,
+            capability: string,
           ): Promise<void>;
         }
-      ).setWorkspaceAccess(workspaceId, member.user_id, "full", createdBy);
+      ).setWorkspaceAccess(workspaceId, member.user_id, "full", createdBy, undefined, await mintDoRpcCapability(env, "OrgDO.setWorkspaceAccess"));
     }),
   );
 
@@ -1264,6 +1269,7 @@ export async function setWorkspaceAccess(
     throw new Error("Workspace does not belong to this organization");
   }
   const orgStub = env.ORG.get(env.ORG.idFromName(info.org_id));
+  const capability = await mintDoRpcCapability(env, "OrgDO.setWorkspaceAccess");
   await retryTransientDurableObjectRead("OrgDO.setWorkspaceAccess", () =>
     (
       orgStub as unknown as {
@@ -1272,10 +1278,11 @@ export async function setWorkspaceAccess(
           userId: string,
           accessLevel: WorkspaceAccessLevel,
           actorId: string,
-          options?: SetWorkspaceAccessOptions,
+          options: SetWorkspaceAccessOptions | undefined,
+          capability: string,
         ): Promise<void>;
       }
-    ).setWorkspaceAccess(workspaceId, userId, accessLevel, actorId, options),
+    ).setWorkspaceAccess(workspaceId, userId, accessLevel, actorId, options, capability),
   );
 }
 
@@ -1381,8 +1388,9 @@ export async function createWorkspaceIntegrationRecord(
         config: string,
         credentialsEncrypted: string,
         createdBy: string,
-        tokenExpiresAt?: number | null,
-        definitionId?: string | null,
+        tokenExpiresAt: number | null | undefined,
+        definitionId: string | null | undefined,
+        capability: string,
       ): Promise<void>;
     }
   ).createWorkspaceIntegration(
@@ -1397,6 +1405,7 @@ export async function createWorkspaceIntegrationRecord(
     createdBy,
     tokenExpiresAt,
     definitionId,
+    await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegration"),
   );
 }
 
@@ -1422,6 +1431,7 @@ export async function createWorkspaceIntegrationDefinitionRecord(
         source: string,
         sourceUrl: string | null,
         createdBy: string,
+        capability: string,
       ): Promise<void>;
     }
   ).createWorkspaceIntegrationDefinition(
@@ -1432,6 +1442,7 @@ export async function createWorkspaceIntegrationDefinitionRecord(
     source,
     sourceUrl,
     createdBy,
+    await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegrationDefinition"),
   );
 }
 
@@ -1478,9 +1489,10 @@ export async function updateWorkspaceIntegrationRecord(
           tokenExpiresAt?: number | null;
         },
         actorId: string,
+        capability: string,
       ): Promise<void>;
     }
-  ).updateWorkspaceIntegration(workspaceId, integrationId, updates, actorId);
+  ).updateWorkspaceIntegration(workspaceId, integrationId, updates, actorId, await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"));
 }
 
 export async function deleteWorkspaceIntegrationRecord(
@@ -1502,9 +1514,10 @@ export async function deleteWorkspaceIntegrationRecord(
         workspaceId: string,
         integrationId: string,
         actorId: string,
+        capability: string,
       ): Promise<void>;
     }
-  ).deleteWorkspaceIntegration(workspaceId, integrationId, actorId);
+  ).deleteWorkspaceIntegration(workspaceId, integrationId, actorId, await mintDoRpcCapability(env, "OrgDO.deleteWorkspaceIntegration"));
 }
 
 export async function checkUserOrphaned(
@@ -1633,7 +1646,7 @@ export async function createInvitation(
     throw new Error("Cannot invite as owner");
   }
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const invitation = await stub.createInvitation(email, role, invitedBy);
+  const invitation = await stub.createInvitation(email, role, invitedBy, undefined, await mintDoRpcCapability(env, "OrgDO.createInvitation"));
   return { id: invitation.id, expires_at: invitation.expires_at };
 }
 
@@ -1648,7 +1661,7 @@ export async function createInvitations(
     throw new Error("Cannot invite as owner");
   }
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const invitations = await stub.createInvitations(emails, role, invitedBy);
+  const invitations = await stub.createInvitations(emails, role, invitedBy, undefined, await mintDoRpcCapability(env, "OrgDO.createInvitations"));
   return invitations.map((invitation) => ({
     id: invitation.id,
     email: invitation.email,
@@ -1700,6 +1713,7 @@ export async function acceptInvitation(
   const acceptedInvitation = await orgStub.acceptInvitation(
     invitationId,
     userId,
+    await mintDoRpcCapability(env, "OrgDO.acceptInvitation"),
   );
   if (!acceptedInvitation) return false;
 
@@ -1721,10 +1735,12 @@ export async function acceptInvitation(
               userId: string,
               accessLevel: WorkspaceAccessLevel,
               actorId: string,
+              options: SetWorkspaceAccessOptions | undefined,
+              capability: string,
             ): Promise<void>;
           }
-        ).setWorkspaceAccess(ws.id, userId, access, userId);
-        await wsStub.setMemberAccess(userId, access, userId);
+        ).setWorkspaceAccess(ws.id, userId, access, userId, undefined, await mintDoRpcCapability(env, "OrgDO.setWorkspaceAccess"));
+        await wsStub.setMemberAccess(userId, access, userId, await mintDoRpcCapability(env, "WorkspaceDO.setMemberAccess"));
       }),
     );
   }
@@ -1912,5 +1928,6 @@ export async function setWorkerScriptPublic(
     scriptName,
     isPublic,
     actorId,
+    await mintDoRpcCapability(env, "OrgDO.setWorkerScriptPublic"),
   );
 }

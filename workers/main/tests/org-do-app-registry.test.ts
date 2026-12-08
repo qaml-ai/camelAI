@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { DynamicWorkerRegistryFields } from "../src/dynamic-worker-registry";
@@ -64,7 +65,7 @@ describe("OrgDO app registry writes", () => {
         }));
         const operations = {
           deploy: () => instance.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle }),
-          toggle: () => instance.setWorkerScriptPublic(scriptName, false, userId),
+          toggle: async () => instance.setWorkerScriptPublic(scriptName, false, userId, await doCap("OrgDO.setWorkerScriptPublic")),
         };
         const sqlVisibility = () => state.storage.sql.exec<{ is_public: number }>(
           "SELECT is_public FROM worker_scripts WHERE script_name = ?", scriptName,
@@ -133,7 +134,7 @@ describe("OrgDO app registry writes", () => {
         put: kv.put.bind(kv),
       }));
       try {
-        await instance.setWorkerScriptPublic(scriptName, false, userId);
+        await instance.setWorkerScriptPublic(scriptName, false, userId, await doCap("OrgDO.setWorkerScriptPublic"));
       } finally {
         restore();
       }

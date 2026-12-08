@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { isOrgBanned, isUserBanned } from "./ban-list";
 import { getAppIndexDatabase } from "./app-index-db";
 import type { DOEnv } from "./identity/env";
@@ -13,7 +14,7 @@ export const SCAN_LOGIN_REGISTRY_NAME = "scan-login-account-registry";
 export const SCAN_LOGIN_USER_ID_PREFIX = "scan_";
 
 const REGISTRY_KEY = "scanLoginAccount";
-type AccountEnv = Pick<DOEnv, "ORG" | "USER" | "APP_DB">;
+type AccountEnv = Pick<DOEnv, "ORG" | "USER" | "APP_DB" | "DO_RPC_CAPABILITY_KEY">;
 type RegistryStorage = Pick<DurableObjectStorage, "kv">;
 type RegistryState = {
   account: ScanLoginAccount;
@@ -104,7 +105,7 @@ export async function changeScanLoginAccountRegistry(
     storage.kv.put(REGISTRY_KEY, { account, status: "provisioning" } satisfies RegistryState);
   }
   await env.ORG.get(env.ORG.idFromName(account.orgId)).provisionScanLoginOrganization(account);
-  await env.USER.get(env.USER.idFromName(account.id)).provisionScanLoginAccount(account);
+  await env.USER.get(env.USER.idFromName(account.id)).provisionScanLoginAccount(account, await mintDoRpcCapability(env, "UserDO.provisionScanLoginAccount"));
   storage.kv.put(REGISTRY_KEY, { account, status: "active" } satisfies RegistryState);
   return { account, changed: true };
 }

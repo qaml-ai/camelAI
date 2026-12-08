@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from 'vitest';
 import { env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { getAppIndexDatabase, type AppIndexDatabase } from '../src/app-index-db';
@@ -228,7 +229,7 @@ describe('D1 mirror outbox (OrgDO)', () => {
   it('mirrors org, membership, workspace and thread state on the alarm', async () => {
     const { userId, org, defaultWorkspaceId, orgStub } = await setupOrg();
     const { userId: memberId } = await createUser(testEnv, `${uid('member')}@example.com`, 'password123', 'Member');
-    await orgStub.addMember(memberId, 'member', userId);
+    await orgStub.addMember(memberId, 'member', userId, undefined, await doCap("OrgDO.addMember"));
     const thread = await orgStub.createThread(defaultWorkspaceId, 'Mirrored thread', userId);
     await flushD1Mirror(orgStub);
 
@@ -241,7 +242,7 @@ describe('D1 mirror outbox (OrgDO)', () => {
     expect(await db.prepare('SELECT title FROM threads WHERE id = ?').bind(thread.id).first())
       .toMatchObject({ title: 'Mirrored thread' });
 
-    await orgStub.removeMember(memberId, userId);
+    await orgStub.removeMember(memberId, userId, await doCap("OrgDO.removeMember"));
     await orgStub.deleteThread(thread.id, userId);
     await flushD1Mirror(orgStub);
     expect(await membershipExists(org.id, memberId)).toBe(false);

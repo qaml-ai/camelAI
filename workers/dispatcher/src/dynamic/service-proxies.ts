@@ -9,6 +9,7 @@
  */
 
 import { WorkerEntrypoint } from 'cloudflare:workers';
+import { mintDoRpcCapabilityIfConfigured, type DoRpcCapabilityEnv } from '../../../../src/lib/do-rpc-capability';
 import { camelRunUnavailableResponse, matchCamelRunAppRoute } from '../../../main/src/camelrun-app-routes';
 import { recordObservabilityEvent, type ObservabilityEnv } from '../../../main/src/observability';
 import type {
@@ -23,7 +24,7 @@ import {
   materializeRpcResult,
 } from '../../../main/src/rpc-result';
 
-export interface ServiceProxyEnv extends ObservabilityEnv {
+export interface ServiceProxyEnv extends ObservabilityEnv, DoRpcCapabilityEnv {
   MAIN_APP_BROKER?: Service<DynamicServiceBroker>;
 }
 
@@ -60,6 +61,7 @@ async function callDynamicBroker(
   };
   const call = env.MAIN_APP_BROKER.invoke(serviceName, props, method, args, {
     errorsAsValues: true,
+    capability: await mintDoRpcCapabilityIfConfigured(env, 'DynamicServiceBroker.invoke'),
   });
   let releaseCall = true;
   try {

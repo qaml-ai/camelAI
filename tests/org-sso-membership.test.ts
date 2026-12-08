@@ -35,6 +35,7 @@ function authEnvWithWorkspaces(
   });
   return {
     env: {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: namespace(orgStub),
       USER: namespace(userStub),
       WORKSPACE: {
@@ -81,12 +82,14 @@ describe("enterprise SSO membership reconciliation", () => {
       "user-1",
       "full",
       "enterprise-sso-jit",
+      expect.any(String),
     );
     expect(fixture.setMemberAccess).toHaveBeenNthCalledWith(
       2,
       "user-1",
       "none",
       "enterprise-sso-jit",
+      expect.any(String),
     );
     expect(fixture.userStub.updateOrgRole).toHaveBeenCalledWith(
       "org-1",
@@ -125,6 +128,7 @@ describe("enterprise SSO membership reconciliation", () => {
       get: () => stub,
     });
     const authEnv = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: namespace(orgStub),
       USER: namespace(userStub),
       WORKSPACE: namespace(workspaceStub),
@@ -143,6 +147,7 @@ describe("enterprise SSO membership reconciliation", () => {
         workspaceAccessDefault: "none",
         initialWorkspaceId: "default",
       },
+      expect.any(String),
     );
     expect(userStub.addOrg).toHaveBeenCalledWith("org-1", "member", "default");
     expect(setWorkspaceAccess).not.toHaveBeenCalled();
@@ -150,6 +155,7 @@ describe("enterprise SSO membership reconciliation", () => {
       "user-1",
       "full",
       "enterprise-sso-jit",
+      expect.any(String),
     );
   });
 });

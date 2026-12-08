@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * The resumable integration key reseal backfill (integration-key-reseal.ts):
  * phase progression (KV orgs -> KV workspaces -> D1 orgs -> D1 workspaces),
@@ -101,10 +102,10 @@ describe('integration key reseal backfill', () => {
     const { userId } = await createUser(testEnv, email(), 'password123', 'Backfill Owner');
     const { org: orgA, defaultWorkspaceId: wsA } = await createOrg(testEnv, 'Backfill A', userId);
     const orgAStub = testEnv.ORG.get(testEnv.ORG.idFromName(orgA.id));
-    await orgAStub.setLlmProviderConfig('anthropic', await encryptCredentials({ api_key: 'a' }, testEnv), '{}', userId);
+    await orgAStub.setLlmProviderConfig('anthropic', await encryptCredentials({ api_key: 'a' }, testEnv), '{}', userId, await doCap("OrgDO.setLlmProviderConfig"));
     await testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(wsA)).createIntegration(
       crypto.randomUUID(), 'airtable', 'A legacy', 'saas', 'api_key', '{}',
-      await encryptCredentials({ api_key: 'ws-a' }, testEnv), userId,
+      await encryptCredentials({ api_key: 'ws-a' }, testEnv), userId, undefined, await doCap('WorkspaceDO.createIntegration'),
     );
     await runInDurableObject(orgAStub, (_instance, state) => {
       state.storage.kv.delete(`workspaceTenantDataMigrated:integrations:${wsA}`);
@@ -113,7 +114,7 @@ describe('integration key reseal backfill', () => {
     // Org B: known to D1 only (its org_index: key is gone) — the orphan phase must find it.
     const { org: orgB, defaultWorkspaceId: wsB } = await createOrg(testEnv, 'Backfill B', userId);
     const orgBStub = testEnv.ORG.get(testEnv.ORG.idFromName(orgB.id));
-    await orgBStub.setLlmProviderConfig('openai', await encryptCredentials({ api_key: 'b' }, testEnv), '{}', userId);
+    await orgBStub.setLlmProviderConfig('openai', await encryptCredentials({ api_key: 'b' }, testEnv), '{}', userId, await doCap("OrgDO.setLlmProviderConfig"));
     await testEnv.APP_KV.delete(`org_index:${orgB.id}`);
     await testEnv.APP_DB!.prepare('INSERT OR IGNORE INTO orgs (id, name, created_at) VALUES (?, ?, ?)')
       .bind(orgB.id, 'Backfill B', Date.now()).run();
@@ -122,7 +123,7 @@ describe('integration key reseal backfill', () => {
     const wsC = crypto.randomUUID();
     await testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(wsC)).createIntegration(
       crypto.randomUUID(), 'airtable', 'C legacy', 'saas', 'api_key', '{}',
-      await encryptCredentials({ api_key: 'ws-c' }, testEnv), userId,
+      await encryptCredentials({ api_key: 'ws-c' }, testEnv), userId, undefined, await doCap('WorkspaceDO.createIntegration'),
     );
     await testEnv.APP_DB!.prepare('INSERT OR IGNORE INTO workspaces (id, name, org_id, created_at) VALUES (?, ?, ?, ?)')
       .bind(wsC, 'C', `gone-${crypto.randomUUID()}`, Date.now()).run();
@@ -218,7 +219,7 @@ describe('integration key reseal backfill', () => {
     const { userId } = await createUser(testEnv, email(), 'password123', 'Broken Owner');
     const { org } = await createOrg(testEnv, 'Broken Org', userId);
     const stub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    await stub.setLlmProviderConfig('anthropic', await encryptCredentials({ api_key: 'x' }, 'not-the-legacy-key'), '{}', userId);
+    await stub.setLlmProviderConfig('anthropic', await encryptCredentials({ api_key: 'x' }, 'not-the-legacy-key'), '{}', userId, await doCap("OrgDO.setLlmProviderConfig"));
 
     const writeEnv = envWith({ INTEGRATION_KEY_RESEAL_ENABLED: '1', INTEGRATION_KEY_PRIMARY: 't1' });
     await primeAll('t1');

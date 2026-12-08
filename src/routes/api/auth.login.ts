@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import type { Route } from "./+types/auth.login";
 import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
 import { createSessionCookieHeader } from "@/lib/cookies.server";
@@ -64,7 +65,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
     const isValid = await authEnv.USER.get(
       authEnv.USER.idFromName(userResult.userId),
-    ).verifyPassword(password);
+    ).verifyPassword(password, await mintDoRpcCapability(env, "UserDO.verifyPassword"));
     if (!isValid) {
       return Response.json({ error: "Invalid credentials" }, { status: 401 });
     }

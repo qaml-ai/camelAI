@@ -47,6 +47,7 @@ describe("auth verify-email route", () => {
 
     getEnvMock.mockReturnValue({
       TOKEN_SIGNING_SECRET: "secret",
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       EMAIL_TO_USER: {},
       APP_KV: {},
       ORG: {},

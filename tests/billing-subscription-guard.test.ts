@@ -22,6 +22,7 @@ function fixture() {
     syncSubscriptionBillingState: vi.fn(),
   };
   const env = {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     ORG: {
       idFromName: vi.fn((id: string) => id),
       get: vi.fn(() => stub),
@@ -155,6 +156,7 @@ describe("Stripe subscription selection guard", () => {
       expect.objectContaining({ billing_subscription_id: "sub_current" }),
       expect.any(Number),
       { id: "sub_current", status: "active", subscriptionId: "sub_current" },
+      expect.any(String),
     );
   });
 
@@ -177,6 +179,7 @@ describe("Stripe subscription selection guard", () => {
       expect.objectContaining({ billing_status: "active" }),
       expect.any(Number),
       { id: "sub_current", status: "active", subscriptionId: "sub_current" },
+      expect.any(String),
     );
   });
 

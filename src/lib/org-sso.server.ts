@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "./do-rpc-capability";
 import * as oidc from "openid-client";
 import type { Organization, User } from "@/types";
 import type { AuthEnv, SessionData } from "./auth-helpers";
@@ -46,12 +47,14 @@ interface OrgSsoIdentityLookup {
     issuer: string,
     subject: string,
     email: string,
+    capability: string,
   ): Promise<OrgSsoIdentityMapping | null>;
   claimSsoJitIdentity?(
     connectionId: string,
     issuer: string,
     subject: string,
     email: string,
+    capability: string,
   ): Promise<OrgSsoIdentityMapping | null>;
 }
 
@@ -515,6 +518,7 @@ export async function resolveOrgSsoUser(input: {
         input.issuer,
         identity.subject,
         identity.email,
+        await mintDoRpcCapability(authEnv, "OrgDO.claimSsoInvitedIdentity"),
       );
     }
     if (!invitedIdentity) {
@@ -597,6 +601,7 @@ export async function resolveOrgSsoUser(input: {
       input.issuer,
       identity.subject,
       identity.email,
+      await mintDoRpcCapability(authEnv, "OrgDO.claimSsoInvitedIdentity"),
     );
     if (claim) {
       if (claim.tenantScoped) {
@@ -625,6 +630,7 @@ export async function resolveOrgSsoUser(input: {
     input.issuer,
     identity.subject,
     identity.email,
+    await mintDoRpcCapability(authEnv, "OrgDO.claimSsoJitIdentity"),
   );
   if (!claim) {
     throw new Response(
@@ -759,6 +765,7 @@ export async function completeOrgSsoLogin(input: {
     userId,
     email,
     input.transaction.link_user_id === userId,
+    await mintDoRpcCapability(authEnv, "OrgDO.bindSsoIdentity"),
   );
   if (boundUserId !== userId) {
     throw new Response(
@@ -827,7 +834,7 @@ export async function ensureOrgMembership(
     await orgStub.addMember(userId, "member", "enterprise-sso-jit", {
       workspaceAccessDefault: "none",
       initialWorkspaceId: workspaceId,
-    });
+    }, await mintDoRpcCapability(authEnv, "OrgDO.addMember"));
     member = await orgStub.getMember(userId);
     if (!member) {
       throw new Error("Enterprise SSO membership provisioning failed");
@@ -842,7 +849,7 @@ export async function ensureOrgMembership(
       const workspaceStub = authEnv.WORKSPACE.get(
         authEnv.WORKSPACE.idFromName(workspaceId),
       );
-      await workspaceStub.setMemberAccess(userId, "full", "enterprise-sso-jit");
+      await workspaceStub.setMemberAccess(userId, "full", "enterprise-sso-jit", await mintDoRpcCapability(authEnv, "WorkspaceDO.setMemberAccess"));
       await userStub.setOrgLastWorkspace(org.id, workspaceId);
     }
     return workspaceId;
@@ -882,6 +889,7 @@ export async function ensureOrgMembership(
           userId,
           accessLevel,
           "enterprise-sso-jit",
+          await mintDoRpcCapability(authEnv, "WorkspaceDO.setMemberAccess"),
         );
       }),
   );

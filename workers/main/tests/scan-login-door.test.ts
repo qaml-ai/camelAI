@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { createExecutionContext, env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSessionCookieHeader } from "../../../src/lib/cookies.server";
@@ -181,11 +182,13 @@ describe("scan login door", () => {
     if (!profile) throw new Error("Expected the provisioned profile");
     const privileged = { ...profile, is_superuser: true };
     await runInDurableObject(user, async (instance, state) => {
-      await expect(instance.setProfile(privileged)).rejects.toThrow("Scan accounts cannot become superusers");
+      await expect(instance.updateProfile({ is_superuser: true }, await doCap("UserDO.updateProfile"))).rejects.toThrow("Scan accounts cannot become superusers");
       state.storage.sql.exec("UPDATE profile SET value = ? WHERE key = 'data'", JSON.stringify(privileged));
     });
     expect((await redeem(config, token)).status).toBe(403);
-    await user.setProfile(profile);
+    await runInDurableObject(user, (_instance, state) => {
+      state.storage.sql.exec("UPDATE profile SET value = ? WHERE key = 'data'", JSON.stringify(profile));
+    });
     expect((await redeem(config, token)).status).toBe(303);
   });
 

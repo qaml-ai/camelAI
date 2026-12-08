@@ -359,6 +359,9 @@ export class CodeModeIntegrations {
       JSON.stringify(config),
       credentialsEncrypted,
       this.options.userId || "system",
+      undefined,
+      undefined,
+      await mintDoRpcCapability(this.options.env, "OrgDO.createWorkspaceIntegration"),
     );
     return {
       success: true,
@@ -459,6 +462,7 @@ export class CodeModeIntegrations {
       integrationId,
       updates,
       this.options.userId || "system",
+      await mintDoRpcCapability(this.options.env, "OrgDO.updateWorkspaceIntegration"),
     );
 
     return {

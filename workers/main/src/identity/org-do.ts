@@ -1078,7 +1078,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.mirror = new D1MirrorOutbox(ctx.storage);
 
     ctx.blockConcurrencyWhile(async () => {
-      this.migrate();
+      this.#migrate();
       this.mirror.ensureSchema();
     });
   }
@@ -1094,7 +1094,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   /** Current state of one mirrored entity this org owns, as D1 admin events. */
   private readonly mirrorSnapshot = (kind: MirrorKind, id: string): AdminEventType[] => {
-    const info = this.getInfoSync();
+    const info = this.#getInfoSync();
     if (!info) return [];
     const orgId = info.id;
     const count = (query: string): number =>
@@ -1162,7 +1162,7 @@ export class OrgDO extends DurableObject<DOEnv> {
                   org_id: orgId,
                   workspace_id: workspaceId,
                   user_id: userId,
-                  access_level: this.normalizeWorkspaceAccess(row.access_level),
+                  access_level: this.#normalizeWorkspaceAccess(row.access_level),
                   granted_by: row.granted_by ?? null,
                   granted_at: row.granted_at,
                 },
@@ -1204,15 +1204,15 @@ export class OrgDO extends DurableObject<DOEnv> {
               {
                 type: "workspace_upsert",
                 payload: {
-                  ...this.workspaceFromRow(row),
-                  integration_count: this.getActiveWorkspaceIntegrationCount(id),
+                  ...this.#workspaceFromRow(row),
+                  integration_count: this.#getActiveWorkspaceIntegrationCount(id),
                 },
               },
             ]
           : [{ type: "workspace_delete", payload: { id } }];
       }
       case "app": {
-        const [row] = this.execWorkerScriptsQuery(
+        const [row] = this.#execWorkerScriptsQuery(
           `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
                   preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                   custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
@@ -1226,7 +1226,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           [id],
         );
         return row
-          ? [{ type: "app_upsert", payload: { ...this.toWorkerScript(row), org_id: orgId } }]
+          ? [{ type: "app_upsert", payload: { ...this.#toWorkerScript(row), org_id: orgId } }]
           : [{ type: "app_delete", payload: { script_name: id, org_id: orgId } }];
       }
       case "thread": {
@@ -1285,7 +1285,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   async getMirrorReconcileSnapshot(
     options: { threadIds?: string[]; threadSample?: number } = {},
   ): Promise<{ orgId: string | null; entities: Array<{ key: string; events: AdminEventType[] }>; pending: string[] }> {
-    const info = this.getInfoSync();
+    const info = this.#getInfoSync();
     if (!info) return { orgId: null, entities: [], pending: [] };
     const entities: Array<{ key: string; events: AdminEventType[] }> = [];
     const add = (kind: MirrorKind, id: string) =>
@@ -1314,7 +1314,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   /** Orphan cleanup: whether this OrgDO still holds an org (read-only). */
   mirrorOrgExists(): boolean {
-    return this.getInfoSync() !== null;
+    return this.#getInfoSync() !== null;
   }
 
   async getMirrorOutboxStats() {
@@ -1329,21 +1329,21 @@ export class OrgDO extends DurableObject<DOEnv> {
     });
   }
 
-  private get usageControls(): OrgUsageControls {
+  get #usageControls(): OrgUsageControls {
     return (this.usageControlsInstance ??= new OrgUsageControls({
       sql: this.sql,
-      orgId: () => this.getInfoSync()?.id ?? "",
+      orgId: () => this.#getInfoSync()?.id ?? "",
       isCurrentMember: (userId) =>
         this.sql.exec("SELECT 1 FROM members WHERE user_id = ?", userId).toArray().length > 0,
       transactionSync: (callback) => this.ctx.storage.transactionSync(callback),
     }));
   }
 
-  private get camelCodeAllowance(): OrgCamelCodeAllowance {
+  get #camelCodeAllowance(): OrgCamelCodeAllowance {
     return new OrgCamelCodeAllowance({
       sql: this.sql,
       org: () => {
-        const org = this.getInfoSync();
+        const org = this.#getInfoSync();
         if (!org) throw new Error("Organization not found");
         return org;
       },
@@ -1351,37 +1351,37 @@ export class OrgDO extends DurableObject<DOEnv> {
     });
   }
 
-  private getOrgIndexKey(orgId: string): string {
+  #getOrgIndexKey(orgId: string): string {
     return `${ORG_INDEX_PREFIX}${orgId}`;
   }
 
-  private getWorkspaceOrgIndexKey(workspaceId: string): string {
+  #getWorkspaceOrgIndexKey(workspaceId: string): string {
     return `${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`;
   }
 
-  private async indexOrg(orgId: string): Promise<void> {
-    await this.env.APP_KV.put(this.getOrgIndexKey(orgId), "1");
+  async #indexOrg(orgId: string): Promise<void> {
+    await this.env.APP_KV.put(this.#getOrgIndexKey(orgId), "1");
   }
 
-  private async unindexOrg(orgId: string): Promise<void> {
-    await this.env.APP_KV.delete(this.getOrgIndexKey(orgId));
+  async #unindexOrg(orgId: string): Promise<void> {
+    await this.env.APP_KV.delete(this.#getOrgIndexKey(orgId));
   }
 
   async indexWorkspace(workspaceId: string): Promise<void> {
-    const orgId = this.getInfoSync()?.id;
+    const orgId = this.#getInfoSync()?.id;
     if (!orgId) return;
-    await this.env.APP_KV.put(this.getWorkspaceOrgIndexKey(workspaceId), orgId);
+    await this.env.APP_KV.put(this.#getWorkspaceOrgIndexKey(workspaceId), orgId);
   }
 
   async unindexWorkspace(workspaceId: string): Promise<void> {
-    await this.env.APP_KV.delete(this.getWorkspaceOrgIndexKey(workspaceId));
+    await this.env.APP_KV.delete(this.#getWorkspaceOrgIndexKey(workspaceId));
   }
 
   static workspaceOrgIndexKey(workspaceId: string): string {
     return `${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`;
   }
 
-  private getActiveWorkspaceIntegrationCount(workspaceId: string): number {
+  #getActiveWorkspaceIntegrationCount(workspaceId: string): number {
     try {
       const rawCount = this.sql
         .exec<{ count: number }>(
@@ -1396,7 +1396,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private async syncWorkspaceInfoToWorkspaceDO(info: Workspace): Promise<void> {
+  async #syncWorkspaceInfoToWorkspaceDO(info: Workspace): Promise<void> {
     try {
       const workspaceStub = this.env.WORKSPACE.get(
         this.env.WORKSPACE.idFromName(info.id),
@@ -1412,7 +1412,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private async disableScheduledPromptsForWorkspace(
+  async #disableScheduledPromptsForWorkspace(
     workspaceId: string,
     reason: string,
   ): Promise<void> {
@@ -1436,7 +1436,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private migrate() {
+  #migrate() {
     // Read version from sync KV, falling back to legacy SQL table for existing DOs.
     let version = this.ctx.storage.kv.get<number>("schemaVersion") ?? null;
     if (version === null) {
@@ -1454,7 +1454,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     // Repair columns before version-gated migrations read from them. Some
     // legacy objects were stamped at a newer version despite missing columns.
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
 
     if (version < 1) {
       // V1: Fresh start
@@ -2136,18 +2136,18 @@ export class OrgDO extends DurableObject<DOEnv> {
       // V25: Merge-convergence migration after main and this branch both used
       // OrgDO V23 for different schema changes. Keep this idempotent so DOs
       // that saw either parent history converge without reusing migration ids.
-      this.ensureColumn("workspaces", "description", "TEXT");
-      this.ensureColumn("workspaces", "created_by", "TEXT");
-      this.ensureColumn("workspaces", "avatar_color", "TEXT");
-      this.ensureColumn("workspaces", "avatar_content", "TEXT");
-      this.ensureColumn("workspaces", "archived_at", "INTEGER");
-      this.ensureColumn("workspaces", "archived_by", "TEXT");
-      this.ensureColumn(
+      this.#ensureColumn("workspaces", "description", "TEXT");
+      this.#ensureColumn("workspaces", "created_by", "TEXT");
+      this.#ensureColumn("workspaces", "avatar_color", "TEXT");
+      this.#ensureColumn("workspaces", "avatar_content", "TEXT");
+      this.#ensureColumn("workspaces", "archived_at", "INTEGER");
+      this.#ensureColumn("workspaces", "archived_by", "TEXT");
+      this.#ensureColumn(
         "workspaces",
         "compute_tier",
         "TEXT NOT NULL DEFAULT 'standard'",
       );
-      this.ensureColumn("workspaces", "email_handle", "TEXT");
+      this.#ensureColumn("workspaces", "email_handle", "TEXT");
 
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS usage_log (
@@ -2191,12 +2191,12 @@ export class OrgDO extends DurableObject<DOEnv> {
         )
       `);
       this.sql.exec("INSERT OR IGNORE INTO usage_spend (id) VALUES (1)");
-      this.ensureColumn(
+      this.#ensureColumn(
         "usage_log",
         "source",
         "TEXT NOT NULL DEFAULT ''",
       );
-      this.ensureColumn(
+      this.#ensureColumn(
         "usage_log",
         "source_id",
         "TEXT NOT NULL DEFAULT ''",
@@ -2208,33 +2208,33 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     if (version < 26) {
       // V26: Thread hover metadata for chat group summaries.
-      this.ensureColumn("threads", "last_user_message", "TEXT");
-      this.ensureColumn("threads", "last_assistant_completed_at", "INTEGER");
-      this.ensureColumn("threads", "last_assistant_summary", "TEXT");
+      this.#ensureColumn("threads", "last_user_message", "TEXT");
+      this.#ensureColumn("threads", "last_assistant_completed_at", "INTEGER");
+      this.#ensureColumn("threads", "last_assistant_summary", "TEXT");
     }
 
     if (version < 27) {
       // V27: Explicit completion-summary lifecycle state.
-      this.ensureColumn("threads", "last_assistant_summary_status", "TEXT");
+      this.#ensureColumn("threads", "last_assistant_summary_status", "TEXT");
     }
 
     if (version < 28) {
       // V28: Stable latest user-message timestamp for chat group ordering.
-      this.ensureColumn("threads", "last_user_message_at", "INTEGER");
+      this.#ensureColumn("threads", "last_user_message_at", "INTEGER");
     }
 
     if (version < 29) {
       // V29: External channel metadata for Slack/email-originated threads.
-      this.ensureColumn("threads", "channel_kind", "TEXT");
-      this.ensureColumn("threads", "channel_connection_id", "TEXT");
-      this.ensureColumn("threads", "channel_conversation_id", "TEXT");
-      this.ensureColumn("threads", "channel_message_id", "TEXT");
+      this.#ensureColumn("threads", "channel_kind", "TEXT");
+      this.#ensureColumn("threads", "channel_connection_id", "TEXT");
+      this.#ensureColumn("threads", "channel_conversation_id", "TEXT");
+      this.#ensureColumn("threads", "channel_message_id", "TEXT");
     }
 
     if (version < 31) {
       // V31: Aggregate external channel kinds that have participated in a thread.
       // V30 was consumed by a staging deployment of this feature; do not reuse it.
-      this.ensureColumn("threads", "channel_kinds", "TEXT");
+      this.#ensureColumn("threads", "channel_kinds", "TEXT");
 
       const rows = this.sql
         .exec<{ id: string; channel_kind: string | null }>(
@@ -2255,20 +2255,20 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     if (version < 32) {
       // V32: Track which project VM an app deploy came from.
-      this.ensureColumn("worker_scripts", "project_id", "TEXT");
+      this.#ensureColumn("worker_scripts", "project_id", "TEXT");
     }
 
     if (version < 33) {
       // V33: Thread metadata for admin chat explorer error badges and model history.
-      this.ensureColumn("threads", "chat_error_count", "INTEGER NOT NULL DEFAULT 0");
-      this.ensureColumn("threads", "last_chat_error_at", "INTEGER");
-      this.ensureColumn("threads", "last_chat_error_message", "TEXT");
-      this.ensureColumn("threads", "last_chat_error_source", "TEXT");
-      this.ensureColumn("threads", "last_chat_error_status", "INTEGER");
-      this.ensureColumn("threads", "last_chat_error_provider", "TEXT");
-      this.ensureColumn("threads", "last_chat_error_model", "TEXT");
-      this.ensureColumn("threads", "model_history", "TEXT");
-      this.ensureColumn("threads", "last_model_changed_at", "INTEGER");
+      this.#ensureColumn("threads", "chat_error_count", "INTEGER NOT NULL DEFAULT 0");
+      this.#ensureColumn("threads", "last_chat_error_at", "INTEGER");
+      this.#ensureColumn("threads", "last_chat_error_message", "TEXT");
+      this.#ensureColumn("threads", "last_chat_error_source", "TEXT");
+      this.#ensureColumn("threads", "last_chat_error_status", "INTEGER");
+      this.#ensureColumn("threads", "last_chat_error_provider", "TEXT");
+      this.#ensureColumn("threads", "last_chat_error_model", "TEXT");
+      this.#ensureColumn("threads", "model_history", "TEXT");
+      this.#ensureColumn("threads", "last_model_changed_at", "INTEGER");
 
       const rows = this.sql
         .exec<{ id: string; model: string | null; model_history: string | null; created_at: number }>(
@@ -2289,24 +2289,24 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     if (version < 34) {
       // V34: Idempotency keys for user-visible chat error recording.
-      this.ensureThreadErrorEventSchema();
+      this.#ensureThreadErrorEventSchema();
     }
 
     if (version < 35) {
       // V35: Tenant-local workspace access lives in OrgDO alongside workspace rows.
-      this.ensureWorkspaceMembershipSchema();
+      this.#ensureWorkspaceMembershipSchema();
     }
 
     if (version < 36) {
       // V36: Workspace-scoped integrations move from WorkspaceDO into OrgDO.
-      this.ensureColumn("integrations", "workspace_id", "TEXT NOT NULL DEFAULT ''");
-      this.ensureColumn("integrations", "deleted_at", "INTEGER");
-      this.ensureColumn("integrations", "token_expires_at", "INTEGER");
-      this.ensureColumn("integrations", "auth_status", "TEXT DEFAULT 'connected'");
-      this.ensureColumn("integrations", "auth_error_code", "TEXT");
-      this.ensureColumn("integrations", "auth_error_message", "TEXT");
-      this.ensureColumn("integrations", "auth_checked_at", "INTEGER");
-      this.ensureColumn("integrations", "reauth_required_at", "INTEGER");
+      this.#ensureColumn("integrations", "workspace_id", "TEXT NOT NULL DEFAULT ''");
+      this.#ensureColumn("integrations", "deleted_at", "INTEGER");
+      this.#ensureColumn("integrations", "token_expires_at", "INTEGER");
+      this.#ensureColumn("integrations", "auth_status", "TEXT DEFAULT 'connected'");
+      this.#ensureColumn("integrations", "auth_error_code", "TEXT");
+      this.#ensureColumn("integrations", "auth_error_message", "TEXT");
+      this.#ensureColumn("integrations", "auth_checked_at", "INTEGER");
+      this.#ensureColumn("integrations", "reauth_required_at", "INTEGER");
       this.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_integrations_workspace_active ON integrations(workspace_id, deleted_at)",
       );
@@ -2317,19 +2317,19 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     if (version < 37) {
       // V37: Deploy history metadata for platform-built project versions.
-      this.ensureColumn("worker_scripts", "commit_sha", "TEXT");
-      this.ensureColumn("worker_scripts", "artifact_cache_key", "TEXT");
+      this.#ensureColumn("worker_scripts", "commit_sha", "TEXT");
+      this.#ensureColumn("worker_scripts", "artifact_cache_key", "TEXT");
     }
 
     if (version < 38) {
       // V38: Append-only deploy history for rollback/version discovery.
-      this.ensureWorkerScriptDeploysSchema();
+      this.#ensureWorkerScriptDeploysSchema();
     }
 
     if (version < 39) {
       // V39: Per-workspace registry of active Browser Rendering sessions, used
       // to cap concurrent browser tests per workspace (see app-browser-binding).
-      this.ensureBrowserSessionsSchema();
+      this.#ensureBrowserSessionsSchema();
     }
 
     if (version < 40) {
@@ -2347,7 +2347,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     if (version < 41) {
-      this.ensureStripeSubscriptionInvoiceGrantsTable();
+      this.#ensureStripeSubscriptionInvoiceGrantsTable();
     }
 
     if (version < 42) {
@@ -2396,7 +2396,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_integration_definitions_workspace ON integration_definitions(workspace_id, updated_at)",
       );
-      this.ensureColumn("integrations", "definition_id", "TEXT");
+      this.#ensureColumn("integrations", "definition_id", "TEXT");
       this.sql.exec(
         "CREATE INDEX IF NOT EXISTS idx_integrations_definition ON integrations(definition_id) WHERE definition_id IS NOT NULL",
       );
@@ -2406,11 +2406,11 @@ export class OrgDO extends DurableObject<DOEnv> {
       // V44: Persist the latest normalized connection verification separately
       // from auth health. A valid credential is not proof that an endpoint is
       // reachable, and configuration-only adapters cannot be live-checked.
-      this.ensureColumn("integrations", "verification_status", "TEXT");
-      this.ensureColumn("integrations", "verification_message", "TEXT");
-      this.ensureColumn("integrations", "verification_checked_at", "INTEGER");
-      this.ensureColumn("integrations", "verification_live", "INTEGER");
-      this.ensureColumn("integrations", "verification_strategy", "TEXT");
+      this.#ensureColumn("integrations", "verification_status", "TEXT");
+      this.#ensureColumn("integrations", "verification_message", "TEXT");
+      this.#ensureColumn("integrations", "verification_checked_at", "INTEGER");
+      this.#ensureColumn("integrations", "verification_live", "INTEGER");
+      this.#ensureColumn("integrations", "verification_strategy", "TEXT");
     }
 
     if (version < 45) {
@@ -2432,7 +2432,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       // Population is intentionally lazy and checkpointed. Loading every
       // thread here would block OrgDO startup before the schema marker can be
       // persisted, causing large orgs to retry the same unbounded work.
-      this.resetThreadSearchBackfillCheckpoint();
+      this.#resetThreadSearchBackfillCheckpoint();
     }
 
     if (version < 47) {
@@ -2469,7 +2469,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     if (version < 48) {
-      this.ensureColumn(
+      this.#ensureColumn(
         "enterprise_sso_identities",
         "tenant_scoped",
         "INTEGER NOT NULL DEFAULT 0",
@@ -2481,7 +2481,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     if (version < 49) {
-      this.ensureColumn(
+      this.#ensureColumn(
         "enterprise_sso_identities",
         "membership_revoked",
         "INTEGER NOT NULL DEFAULT 0",
@@ -2489,7 +2489,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     if (version < 50) {
-      this.ensureColumn(
+      this.#ensureColumn(
         "members",
         "workspace_access_default",
         "TEXT NOT NULL DEFAULT 'full'",
@@ -2526,18 +2526,18 @@ export class OrgDO extends DurableObject<DOEnv> {
       !usageControlTables.has("user_llm_usage_limits") ||
       !usageControlTables.has("llm_model_pricing_overrides");
     if (version < 52 || usageControlsSchemaIncomplete) {
-      this.ensureColumn(
+      this.#ensureColumn(
         "usage_log",
         "usage_kind",
         "TEXT NOT NULL DEFAULT 'unknown'",
       );
-      this.ensureColumn(
+      this.#ensureColumn(
         "usage_log",
         "usage_surface",
         "TEXT NOT NULL DEFAULT 'unknown'",
       );
-      this.ensureColumn("usage_log", "metered_cost_microusd", "INTEGER");
-      this.ensureColumn(
+      this.#ensureColumn("usage_log", "metered_cost_microusd", "INTEGER");
+      this.#ensureColumn(
         "usage_log",
         "cost_source",
         "TEXT NOT NULL DEFAULT 'legacy_estimate'",
@@ -2643,7 +2643,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (version < 54) {
       // V54: consecutive token-refresh failures, for backoff and the
       // needs_reauth cap (integration-token-refresh.ts).
-      this.ensureColumn("integrations", "refresh_failures", "INTEGER NOT NULL DEFAULT 0");
+      this.#ensureColumn("integrations", "refresh_failures", "INTEGER NOT NULL DEFAULT 0");
     }
 
     let camelCodeSchemaReady = true;
@@ -2702,11 +2702,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     // workspace_browser_sessions viewport/engine columns. Keyed on the columns.
-    this.ensureBrowserSessionsReconnectColumns();
+    this.#ensureBrowserSessionsReconnectColumns();
 
     if (version < 56) {
       // V56: Keep the last app registry record written by this OrgDO.
-      this.ensureColumn("worker_scripts", "registry_json", "TEXT");
+      this.#ensureColumn("worker_scripts", "registry_json", "TEXT");
     }
 
     const CURRENT_SCHEMA_VERSION = 56;
@@ -2716,7 +2716,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     this.workerScriptsHasPreviewColumns =
-      this.detectWorkerScriptPreviewColumns();
+      this.#detectWorkerScriptPreviewColumns();
     if (!this.workerScriptsHasPreviewColumns) {
       console.warn(
         "[OrgDO] worker_scripts missing preview columns - preview updates will be skipped",
@@ -2724,7 +2724,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private detectWorkerScriptPreviewColumns(): boolean {
+  #detectWorkerScriptPreviewColumns(): boolean {
     try {
       const rows = this.sql
         .exec<{ name: string }>("PRAGMA table_info(worker_scripts)")
@@ -2747,7 +2747,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private ensureColumn(
+  #ensureColumn(
     tableName: string,
     columnName: string,
     columnDef: string,
@@ -2761,7 +2761,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
   }
 
-  private ensureWorkerScriptDeploysSchema(): void {
+  #ensureWorkerScriptDeploysSchema(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS worker_script_deploys (
         id TEXT PRIMARY KEY,
@@ -2783,7 +2783,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private ensureBrowserSessionsSchema(): void {
+  #ensureBrowserSessionsSchema(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS workspace_browser_sessions (
         session_id TEXT PRIMARY KEY,
@@ -2802,7 +2802,7 @@ export class OrgDO extends DurableObject<DOEnv> {
    * on. Keyed on the columns, not the schema version, because the table was
    * created at V39 and every existing org is past that.
    */
-  private ensureBrowserSessionsReconnectColumns(): void {
+  #ensureBrowserSessionsReconnectColumns(): void {
     const columns = new Set(
       this.sql.exec<{ name: string }>("PRAGMA table_info(workspace_browser_sessions)")
         .toArray()
@@ -2820,7 +2820,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private ensureWorkspaceMembershipSchema(): void {
+  #ensureWorkspaceMembershipSchema(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS workspace_memberships (
         workspace_id TEXT NOT NULL,
@@ -2836,12 +2836,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private resetThreadSearchBackfillCheckpoint(): void {
+  #resetThreadSearchBackfillCheckpoint(): void {
     this.ctx.storage.kv.delete(THREAD_SEARCH_BACKFILL_CURSOR_KEY);
     this.ctx.storage.kv.delete(THREAD_SEARCH_BACKFILL_COMPLETE_KEY);
   }
 
-  private backfillThreadSearchMetadataBatch(
+  #backfillThreadSearchMetadataBatch(
     requestedBatchSize = THREAD_SEARCH_BACKFILL_BATCH_SIZE,
   ): { processed: number; complete: boolean } {
     if (
@@ -2926,7 +2926,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return { processed: rows.length, complete: !hasMore };
   }
 
-  private ensureThreadSchemaColumns(): void {
+  #ensureThreadSchemaColumns(): void {
     try {
       const rows = this.sql
         .exec<{ name: string }>("PRAGMA table_info(threads)")
@@ -2967,14 +2967,14 @@ export class OrgDO extends DurableObject<DOEnv> {
       if (!names.has("user_ask_log")) {
         try {
           this.sql.exec("ALTER TABLE threads ADD COLUMN user_ask_log TEXT");
-          this.resetThreadSearchBackfillCheckpoint();
+          this.#resetThreadSearchBackfillCheckpoint();
         } catch {}
       }
 
       if (!names.has("title_search")) {
         try {
           this.sql.exec("ALTER TABLE threads ADD COLUMN title_search TEXT");
-          this.resetThreadSearchBackfillCheckpoint();
+          this.#resetThreadSearchBackfillCheckpoint();
         } catch {}
       }
 
@@ -3121,7 +3121,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private ensureThreadErrorEventSchema(): void {
+  #ensureThreadErrorEventSchema(): void {
     try {
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS thread_error_events (
@@ -3139,7 +3139,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private execWorkerScriptsQuery(
+  #execWorkerScriptsQuery(
     queryWithPreview: string,
     queryBase: string,
     params: Array<string | number>,
@@ -3156,7 +3156,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.sql.exec<WorkerScriptRow>(queryBase, ...params).toArray();
   }
 
-  private toWorkerScript(row: WorkerScriptRow): WorkerScript {
+  #toWorkerScript(row: WorkerScriptRow): WorkerScript {
     return {
       script_name: row.script_name,
       workspace_id: row.workspace_id,
@@ -3182,7 +3182,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   // Org info methods
-  private getInfoSync(): Organization | null {
+  #getInfoSync(): Organization | null {
     const rows = this.sql
       .exec("SELECT value FROM org_info WHERE key = ?", "data")
       .toArray();
@@ -3322,7 +3322,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       changed = true;
     }
     if (changed) {
-      await this.setInfo(info);
+      await this.#setInfo(info);
     }
     return info;
   }
@@ -3344,7 +3344,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     return info.slug;
   }
 
-  async setInfo(info: Organization): Promise<void> {
+  // JS-private: a raw info write would bypass the gated billing/ownership writers.
+  async #setInfo(info: Organization): Promise<void> {
     this.sql.exec(
       "INSERT OR REPLACE INTO org_info (key, value) VALUES (?, ?)",
       "data",
@@ -3369,7 +3370,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  getSsoConfig(): OrgSsoConfig | null {
+  async getSsoConfig(capability: DoRpcCapability): Promise<OrgSsoConfig | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.getSsoConfig", capability);
+    return this.#getSsoConfig();
+  }
+
+  #getSsoConfig(): OrgSsoConfig | null {
     const row = this.sql
       .exec<{ value: string }>(
         "SELECT value FROM org_info WHERE key = ?",
@@ -3394,13 +3400,18 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  setSsoConfig(config: OrgSsoConfig, actorId: string): OrgSsoConfig {
+  async setSsoConfig(config: OrgSsoConfig, actorId: string, capability: DoRpcCapability): Promise<OrgSsoConfig> {
+    await assertDoRpcCapability(this.env, "OrgDO.setSsoConfig", capability);
+    return this.#setSsoConfig(config, actorId);
+  }
+
+  #setSsoConfig(config: OrgSsoConfig, actorId: string): OrgSsoConfig {
     this.sql.exec(
       "INSERT OR REPLACE INTO org_info (key, value) VALUES (?, ?)",
       ORG_SSO_CONFIG_KEY,
       JSON.stringify(config),
     );
-    this.log("sso_config_updated", actorId, undefined, {
+    this.#log("sso_config_updated", actorId, undefined, {
       connection_id: config.connection_id,
       issuer: config.issuer,
       email_domains: config.email_domains,
@@ -3411,8 +3422,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     return config;
   }
 
-  disableSsoConfig(actorId: string): OrgSsoConfig | null {
-    const previous = this.getSsoConfig();
+  async disableSsoConfig(actorId: string, capability: DoRpcCapability): Promise<OrgSsoConfig | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.disableSsoConfig", capability);
+    const previous = this.#getSsoConfig();
     if (!previous) return null;
     const next = {
       ...previous,
@@ -3421,9 +3433,9 @@ export class OrgDO extends DurableObject<DOEnv> {
       updated_at: Date.now(),
       updated_by: actorId,
     };
-    this.setSsoConfig(next, actorId);
+    this.#setSsoConfig(next, actorId);
     this.sql.exec("DELETE FROM enterprise_sso_transactions");
-    this.log("sso_config_disabled", actorId, undefined, {
+    this.#log("sso_config_disabled", actorId, undefined, {
       connection_id: next.connection_id,
       config_version: next.config_version,
     });
@@ -3606,12 +3618,14 @@ export class OrgDO extends DurableObject<DOEnv> {
       : null;
   }
 
-  claimSsoJitIdentity(
+  async claimSsoJitIdentity(
     connectionId: string,
     issuer: string,
     subject: string,
     email: string,
-  ): OrgSsoIdentityRecord | null {
+    capability: DoRpcCapability,
+  ): Promise<OrgSsoIdentityRecord | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.claimSsoJitIdentity", capability);
     const normalizedEmail = email.trim().toLowerCase();
     return this.ctx.storage.transactionSync(() => {
       const bySubject = this.getSsoIdentity(connectionId, issuer, subject);
@@ -3658,7 +3672,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     issuer: string,
     subject: string,
     email: string,
+    capability: DoRpcCapability,
   ): Promise<OrgSsoIdentityRecord | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.claimSsoInvitedIdentity", capability);
     const normalizedEmail = email.trim().toLowerCase();
     const workspaceIds = this.sql
       .exec<{ id: string }>(
@@ -3672,7 +3688,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       );
       await Promise.all(
         workspaceIds.map((workspaceId) =>
-          this.ensureWorkspaceAccessMigrated(workspaceId, memberIds),
+          this.#ensureWorkspaceAccessMigrated(workspaceId, memberIds),
         ),
       );
     }
@@ -3796,7 +3812,7 @@ export class OrgDO extends DurableObject<DOEnv> {
               now,
             )
             .next().value?.count ?? 0;
-        this.assertSeatCapacityForAdditionalMembers(
+        this.#assertSeatCapacityForAdditionalMembers(
           1,
           Math.max(0, activeInvitations - 1),
         );
@@ -3812,7 +3828,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         now,
         workspaceAccessDefault,
       );
-      this.markWorkspaceMembershipsDirty(claimedIdentity.userId);
+      this.#markWorkspaceMembershipsDirty(claimedIdentity.userId);
       this.sql.exec(
         "DELETE FROM workspace_memberships WHERE user_id = ?",
         claimedIdentity.userId,
@@ -3824,7 +3840,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         .toArray()
         .map((workspace) => workspace.id);
       for (const workspaceId of activeWorkspaceIds) {
-        const accessLevel = this.normalizeWorkspaceAccess(
+        const accessLevel = this.#normalizeWorkspaceAccess(
           workspaceAccess?.[workspaceId] ?? "full",
         );
         if (accessLevel === workspaceAccessDefault) continue;
@@ -3845,7 +3861,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       );
       this.sql.exec("DELETE FROM invitations WHERE id = ?", invitationRow.id);
       this.markMirrorDirty("invitation", invitationRow.id);
-      this.markMembershipDirty(claimedIdentity.userId);
+      this.#markMembershipDirty(claimedIdentity.userId);
 
       return { ...claimedIdentity, membershipRevoked: false };
     });
@@ -3854,7 +3870,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!identity || (!invitation && !reusedActiveIdentity)) return null;
     if (!invitation) return identity;
     if (addedMember) {
-      this.log("member_added", identity.userId, identity.userId, {
+      this.#log("member_added", identity.userId, identity.userId, {
         role: invitation.role,
         source: "enterprise-sso-invitation",
       });
@@ -3862,14 +3878,16 @@ export class OrgDO extends DurableObject<DOEnv> {
     return identity;
   }
 
-  bindSsoIdentity(
+  async bindSsoIdentity(
     connectionId: string,
     issuer: string,
     subject: string,
     userId: string,
     email: string,
     allowCrossConnectionRebind = false,
-  ): string | null {
+    capability: DoRpcCapability,
+  ): Promise<string | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.bindSsoIdentity", capability);
     const normalizedEmail = email.trim().toLowerCase();
     return this.ctx.storage.transactionSync(() => {
       const existing = this.getSsoIdentity(connectionId, issuer, subject);
@@ -3971,7 +3989,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
 
     if (audit?.actorId) {
-      this.log(audit.action ?? "model_picker_config_updated", audit.actorId, undefined, {
+      this.#log(audit.action ?? "model_picker_config_updated", audit.actorId, undefined, {
         ...audit.details,
         previous_default_model: previous.default_model,
         next_default_model: next.default_model,
@@ -3984,30 +4002,30 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   listScanLoginAccounts() {
-    this.assertScanLoginRegistry();
+    this.#assertScanLoginRegistry();
     return readScanLoginAccountRegistry(this.ctx.storage);
   }
 
   async changeScanLoginAccount(action: "create" | "remove", name: string) {
-    this.assertScanLoginRegistry();
+    this.#assertScanLoginRegistry();
     return this.ctx.blockConcurrencyWhile(() =>
       changeScanLoginAccountRegistry(this.ctx.storage, this.env, action, name),
     );
   }
 
-  private assertScanLoginRegistry(): void {
+  #assertScanLoginRegistry(): void {
     if (!this.ctx.id.equals(this.env.ORG.idFromName(SCAN_LOGIN_REGISTRY_NAME))) {
       throw new Error("Invalid scan account registry");
     }
   }
 
-  private getScanLoginOrganization(): ScanLoginAccount | undefined {
+  #getScanLoginOrganization(): ScanLoginAccount | undefined {
     return this.ctx.storage.kv.get<ScanLoginAccount>(OrgDO.SCAN_LOGIN_ORG_KEY);
   }
 
   async provisionScanLoginOrganization(account: ScanLoginAccount): Promise<void> {
-    const stored = this.getScanLoginOrganization();
-    const org = this.getInfoSync();
+    const stored = this.#getScanLoginOrganization();
+    const org = this.#getInfoSync();
     if (
       !this.ctx.id.equals(this.env.ORG.idFromName(account.orgId)) ||
       (stored ? !sameScanLoginAccount(stored, account) : org !== null) ||
@@ -4022,11 +4040,11 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   getEligibleScanLoginOrgSlug(account: ScanLoginAccount): string | null {
-    if (!sameScanLoginAccount(this.getScanLoginOrganization(), account)) return null;
-    const org = this.getInfoSync();
+    if (!sameScanLoginAccount(this.#getScanLoginOrganization(), account)) return null;
+    const org = this.#getInfoSync();
     if (
       !org || org.id !== account.orgId || org.created_by !== account.id ||
-      org.archived || org.billing_status === "enterprise" || this.getSsoConfig()?.enabled
+      org.archived || org.billing_status === "enterprise" || this.#getSsoConfig()?.enabled
     ) {
       return null;
     }
@@ -4041,7 +4059,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (
       member?.role !== "member" || member.workspace_access_default !== "none" ||
       workspace?.archived !== 0 ||
-      this.getStoredWorkspaceAccess(account.workspaceId, account.id) !== "full"
+      this.#getStoredWorkspaceAccess(account.workspaceId, account.id) !== "full"
     ) {
       return null;
     }
@@ -4049,10 +4067,10 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async archiveScanLoginOrganization(account: ScanLoginAccount): Promise<void> {
-    const org = this.getInfoSync();
+    const org = this.#getInfoSync();
     if (!org) return;
     if (
-      !sameScanLoginAccount(this.getScanLoginOrganization(), account) ||
+      !sameScanLoginAccount(this.#getScanLoginOrganization(), account) ||
       org.id !== account.orgId || org.created_by !== account.id
     ) {
       throw new Error("Invalid scan organization");
@@ -4061,7 +4079,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (this.sql.exec("SELECT 1 FROM workspaces WHERE id = ?", account.workspaceId).next().value) {
       await this.archiveWorkspaceRecord(account.workspaceId, actor);
     }
-    await this.removeMember(account.id, actor);
+    await this.#removeMember(account.id, actor);
     await this.archiveOrg(actor);
   }
 
@@ -4104,7 +4122,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         archived_at: null,
         archived_by: null,
       };
-      await this.setInfo(info);
+      await this.#setInfo(info);
       created = true;
     } else if (info.id !== id || info.created_by !== createdBy) {
       throw new Error("signup_org_conflict");
@@ -4114,10 +4132,10 @@ export class OrgDO extends DurableObject<DOEnv> {
       // Add creator with the role chosen by the auth flow. Normal app-created
       // orgs use the default owner role; SSO-created orgs may start as members.
       if (!(await this.getMember(createdBy))) {
-        await this.addMember(createdBy, initialRole, createdBy, { workspaceAccessDefault });
+        await this.#addMember(createdBy, initialRole, createdBy, { workspaceAccessDefault });
       }
       if (created) {
-        this.log("org_created", createdBy, id, { name });
+        this.#log("org_created", createdBy, id, { name });
       }
 
       const workspaceExists = (await this.getWorkspaces()).some(
@@ -4131,10 +4149,10 @@ export class OrgDO extends DurableObject<DOEnv> {
           null,
         );
       }
-      await this.setWorkspaceAccess(workspaceId, createdBy, "full", createdBy);
+      await this.#setWorkspaceAccess(workspaceId, createdBy, "full", createdBy);
 
       try {
-        await this.indexOrg(id);
+        await this.#indexOrg(id);
       } catch {
         // Best-effort indexing; do not fail org creation on APP_KV hiccups.
       }
@@ -4142,7 +4160,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       return { org: info, defaultWorkspaceId: workspaceId };
     } catch (error) {
       try {
-        await this.unindexOrg(id);
+        await this.#unindexOrg(id);
       } catch {
         // Best-effort rollback for org index.
       }
@@ -4210,9 +4228,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (info) {
       const previousName = info.name;
       info.name = name;
-      await this.setInfo(info);
+      await this.#setInfo(info);
       if (previousName !== name) {
-        this.log("org_updated", actorId, info.id, {
+        this.#log("org_updated", actorId, info.id, {
           previous_name: previousName,
           name,
         });
@@ -4220,7 +4238,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private async syncDeployedAppsQuotaTier(org: Organization): Promise<void> {
+  async #syncDeployedAppsQuotaTier(org: Organization): Promise<void> {
     if (!org.slug || !this.env.APP_KV) return;
     const nextTier = orgBillingToQuotaTier(org.billing_plan, org.billing_status);
     const rows = this.sql
@@ -4231,17 +4249,17 @@ export class OrgDO extends DurableObject<DOEnv> {
       if (!scriptName) continue;
       const kvKey = `${SCRIPT_PREFIX}${scriptName}--${org.slug}`;
       try {
-        await this.withAppRegistryLock(scriptName, async () => {
+        await this.#withAppRegistryLock(scriptName, async () => {
           const script = await this.getWorkerScript(scriptName);
           if (!script) return;
-          const record = await this.readAppRegistry(scriptName, kvKey);
+          const record = await this.#readAppRegistry(scriptName, kvKey);
           if (!record || record.quota_tier === "exempt") return;
           const isDynamicOrTiered =
             record.runtime_mode === "dynamic" ||
             record.runtime_mode === "dynamic_migrating" ||
             typeof record.quota_tier === "string";
           if (!isDynamicOrTiered || record.quota_tier === nextTier) return;
-          await this.putAppRegistry(scriptName, kvKey, {
+          await this.#putAppRegistry(scriptName, kvKey, {
             ...record,
             is_public: script.is_public,
             quota_tier: nextTier,
@@ -4265,7 +4283,9 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   async updateBillingState(
     updates: OrgBillingStateUpdate,
+    capability: DoRpcCapability,
   ): Promise<Organization | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.updateBillingState", capability);
     const info = await this.getInfo();
     if (!info) return null;
 
@@ -4276,24 +4296,26 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
     normalizeOrgBillingFields(nextInfo);
 
-    await this.setInfo(nextInfo);
+    await this.#setInfo(nextInfo);
     const nextTier = orgBillingToQuotaTier(nextInfo.billing_plan, nextInfo.billing_status);
     if (prevTier !== nextTier) {
-      await this.syncDeployedAppsQuotaTier(nextInfo);
+      await this.#syncDeployedAppsQuotaTier(nextInfo);
     }
     return nextInfo;
   }
 
-  syncSubscriptionBillingState(
+  async syncSubscriptionBillingState(
     updates: OrgBillingStateUpdate,
     trialCreditGrantCents: number,
-    expectedSubscription?: {
+    expectedSubscription: {
       id: string | null;
       status: string | null;
       /** Original incoming id, including when a terminal update clears it. */
       subscriptionId?: string;
-    },
-  ): SyncSubscriptionBillingStateResult | null {
+    } | undefined,
+    capability: DoRpcCapability,
+  ): Promise<SyncSubscriptionBillingStateResult | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.syncSubscriptionBillingState", capability);
     const normalizedTrialCreditGrantCents = Math.max(
       0,
       Math.floor(trialCreditGrantCents),
@@ -4301,7 +4323,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     let prevTier: AppQuotaTier | null = null;
 
     const result = this.ctx.storage.transactionSync(() => {
-      const existingOrg = this.getInfoSync();
+      const existingOrg = this.#getInfoSync();
       if (!existingOrg) return null;
       const actualId = existingOrg.billing_subscription_id?.trim() || null;
       const expectedId = expectedSubscription?.id?.trim() || null;
@@ -4368,7 +4390,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
       normalizeOrgBillingFields(nextInfo);
       const capacityInvariantError =
-        this.getBillingStateCapacityInvariantError(nextInfo);
+        this.#getBillingStateCapacityInvariantError(nextInfo);
       if (capacityInvariantError) {
         return {
           org: existingOrg,
@@ -4396,17 +4418,19 @@ export class OrgDO extends DurableObject<DOEnv> {
       prevTier !== null &&
       orgBillingToQuotaTier(result.org.billing_plan, result.org.billing_status) !== prevTier
     ) {
-      this.ctx.waitUntil(this.syncDeployedAppsQuotaTier(result.org));
+      this.ctx.waitUntil(this.#syncDeployedAppsQuotaTier(result.org));
     }
 
     return result;
   }
 
-  applyCreditCheckout(
+  async applyCreditCheckout(
     sessionId: string,
     amountCents: number,
     customerId: string | null,
-  ): ApplyCreditCheckoutResult | null {
+    capability: DoRpcCapability,
+  ): Promise<ApplyCreditCheckoutResult | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.applyCreditCheckout", capability);
     const trimmedSessionId = sessionId.trim();
     const normalizedAmountCents = Math.max(0, Math.floor(amountCents));
     if (!trimmedSessionId || normalizedAmountCents <= 0) return null;
@@ -4428,11 +4452,11 @@ export class OrgDO extends DurableObject<DOEnv> {
         )
         .toArray();
       if (existingCheckout.length > 0) {
-        const existingOrg = this.getInfoSync();
+        const existingOrg = this.#getInfoSync();
         return existingOrg ? { org: existingOrg, applied: false } : null;
       }
 
-      const existingOrg = this.getInfoSync();
+      const existingOrg = this.#getInfoSync();
       if (!existingOrg) return null;
 
       const nextInfo: Organization = {
@@ -4468,7 +4492,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return result;
   }
 
-  private ensureStripeSubscriptionInvoiceGrantsTable(): void {
+  #ensureStripeSubscriptionInvoiceGrantsTable(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS stripe_subscription_invoice_grants (
         invoice_id TEXT PRIMARY KEY,
@@ -4484,10 +4508,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     `);
   }
 
-  applySubscriptionInvoiceGrant(
+  async applySubscriptionInvoiceGrant(
     command: SubscriptionInvoiceGrantCommand,
     options: { legacyProcessed?: boolean } = {},
-  ): ApplySubscriptionInvoiceGrantResult | null {
+    capability: DoRpcCapability,
+  ): Promise<ApplySubscriptionInvoiceGrantResult | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.applySubscriptionInvoiceGrant", capability);
     const normalized: SubscriptionInvoiceGrantCommand = {
       invoiceId: command.invoiceId.trim(),
       subscriptionId: command.subscriptionId.trim(),
@@ -4511,8 +4537,8 @@ export class OrgDO extends DurableObject<DOEnv> {
       throw new Error("Invalid Stripe subscription invoice grant command.");
     }
 
-    this.ensureStripeSubscriptionInvoiceGrantsTable();
-    this.ensureAdminCreditGrantsTable();
+    this.#ensureStripeSubscriptionInvoiceGrantsTable();
+    this.#ensureAdminCreditGrantsTable();
     const result = this.ctx.storage.transactionSync(() => {
       const existingRow = this.sql
         .exec<SubscriptionInvoiceGrantRow>(
@@ -4523,7 +4549,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         )
         .toArray()[0];
       if (existingRow) {
-        const existingOrg = this.getInfoSync();
+        const existingOrg = this.#getInfoSync();
         if (!existingOrg) return null;
         const legacy = existingRow.source === "legacy_processed";
         const matches =
@@ -4545,7 +4571,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         };
       }
 
-      const existingOrg = this.getInfoSync();
+      const existingOrg = this.#getInfoSync();
       if (!existingOrg) return null;
       const legacyGrantId = `legacy-migration:${existingOrg.id}:${normalized.subscriptionId}:${normalized.plan}:current-period-included-credits`;
       const hasLegacyManualGrant =
@@ -4610,7 +4636,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   getSubscriptionInvoiceGrant(invoiceId: string): SubscriptionInvoiceGrantRow | null {
-    this.ensureStripeSubscriptionInvoiceGrantsTable();
+    this.#ensureStripeSubscriptionInvoiceGrantsTable();
     return (
       this.sql
         .exec<SubscriptionInvoiceGrantRow>(
@@ -4623,15 +4649,17 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  applyManualCreditGrant(
+  async applyManualCreditGrant(
     amountCents: number,
-    reason?: string | null,
-    idempotencyKey?: string | null,
+    reason: string | null | undefined,
+    idempotencyKey: string | null | undefined,
     options: {
       createdBy?: string | null;
       source?: string | null;
     } = {},
-  ): ApplyManualCreditGrantResult | null {
+    capability: DoRpcCapability,
+  ): Promise<ApplyManualCreditGrantResult | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.applyManualCreditGrant", capability);
     const normalizedAmountCents = Math.floor(amountCents);
     if (!Number.isFinite(normalizedAmountCents)) return null;
     if (normalizedAmountCents <= 0) return null;
@@ -4649,7 +4677,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       ? options.source.trim().slice(0, 100)
       : null;
 
-    this.ensureAdminCreditGrantsTable();
+    this.#ensureAdminCreditGrantsTable();
 
     const result = this.ctx.storage.transactionSync(() => {
       const existingGrant = this.sql
@@ -4664,7 +4692,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         .toArray();
       if (existingGrant.length > 0) {
         const existing = existingGrant[0];
-        const existingOrg = this.getInfoSync();
+        const existingOrg = this.#getInfoSync();
         return existingOrg
           ? {
               org: existingOrg,
@@ -4688,7 +4716,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           : null;
       }
 
-      const existingOrg = this.getInfoSync();
+      const existingOrg = this.#getInfoSync();
       if (!existingOrg) return null;
 
       const createdAt = Date.now();
@@ -4721,7 +4749,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         JSON.stringify(nextInfo),
       );
       this.markMirrorDirty("org", "");
-      this.log(
+      this.#log(
         "usage_credit_granted",
         normalizedCreatedBy ?? normalizedSource ?? "system-admin",
         existingOrg.id,
@@ -4748,7 +4776,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return result;
   }
 
-  private ensureAdminCreditGrantsTable(): void {
+  #ensureAdminCreditGrantsTable(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS admin_credit_grants (
         grant_id TEXT PRIMARY KEY,
@@ -4776,7 +4804,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   listManualCreditGrants(limit = 25): ManualCreditGrantRecord[] {
-    this.ensureAdminCreditGrantsTable();
+    this.#ensureAdminCreditGrantsTable();
     const resolvedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     return this.sql
       .exec<ManualCreditGrantRow>(
@@ -4801,7 +4829,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   // Member methods
   async getMembers(): Promise<OrgMember[]> {
-    this.ensureOwnerExists("system");
+    this.#ensureOwnerExists("system");
     return this.sql
       .exec(
         "SELECT user_id, role, joined_at, workspace_access_default FROM members ORDER BY joined_at ASC",
@@ -4820,14 +4848,14 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   /** A member row changed (added, removed, role): mirror it and the org's member count. */
-  private markMembershipDirty(userId: string): void {
+  #markMembershipDirty(userId: string): void {
     this.markMirrorDirty("org_membership", userId);
     this.markMirrorDirty("org", "");
-    this.markWorkspaceMembershipsDirty(userId);
+    this.#markWorkspaceMembershipsDirty(userId);
   }
 
   /** Mark every workspace access override `userId` currently has (call before deleting them too). */
-  private markWorkspaceMembershipsDirty(userId: string): void {
+  #markWorkspaceMembershipsDirty(userId: string): void {
     for (const { workspace_id } of this.sql
       .exec<{ workspace_id: string }>(
         "SELECT workspace_id FROM workspace_memberships WHERE user_id = ?",
@@ -4850,8 +4878,26 @@ export class OrgDO extends DurableObject<DOEnv> {
         accessLevel: WorkspaceAccessLevel;
       }>;
     } = {},
+    capability: DoRpcCapability,
   ): Promise<void> {
-    this.assertScanLoginMember(userId, role);
+    await assertDoRpcCapability(this.env, "OrgDO.addMember", capability);
+    return this.#addMember(userId, role, actorId, options);
+  }
+
+  async #addMember(
+    userId: string,
+    role: OrgRole,
+    actorId: string,
+    options: {
+      workspaceAccessDefault?: WorkspaceAccessLevel;
+      initialWorkspaceId?: string | null;
+      workspaceAccessRows?: Array<{
+        workspaceId: string;
+        accessLevel: WorkspaceAccessLevel;
+      }>;
+    } = {},
+  ): Promise<void> {
+    this.#assertScanLoginMember(userId, role);
     const now = Date.now();
     const workspaceAccessDefault =
       options.workspaceAccessDefault === "none" ? "none" : "full";
@@ -4865,7 +4911,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           )
           .next().value as OrgMember | undefined) ?? null;
       if (!existing) {
-        this.assertSeatCapacityForNewMember();
+        this.#assertSeatCapacityForNewMember();
       }
       if (options.initialWorkspaceId) {
         const workspace = this.sql
@@ -4902,7 +4948,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         );
       }
       if (options.workspaceAccessRows) {
-        this.markWorkspaceMembershipsDirty(userId);
+        this.#markWorkspaceMembershipsDirty(userId);
         this.sql.exec(
           "DELETE FROM workspace_memberships WHERE user_id = ?",
           userId,
@@ -4914,7 +4960,7 @@ export class OrgDO extends DurableObject<DOEnv> {
             ) VALUES (?, ?, ?, ?, ?)`,
             access.workspaceId,
             userId,
-            this.normalizeWorkspaceAccess(access.accessLevel),
+            this.#normalizeWorkspaceAccess(access.accessLevel),
             actorId,
             now,
           );
@@ -4924,18 +4970,18 @@ export class OrgDO extends DurableObject<DOEnv> {
         "UPDATE enterprise_sso_identities SET membership_revoked = 0 WHERE user_id = ?",
         userId,
       );
-      this.markMembershipDirty(userId);
+      this.#markMembershipDirty(userId);
     });
     if (!existing) {
-      this.log("member_added", actorId, userId, { role });
+      this.#log("member_added", actorId, userId, { role });
     }
   }
 
-  private assertSeatCapacityForNewMember(): void {
-    this.assertSeatCapacityForAdditionalMembers(1);
+  #assertSeatCapacityForNewMember(): void {
+    this.#assertSeatCapacityForAdditionalMembers(1);
   }
 
-  private getBillingStateCapacityInvariantError(
+  #getBillingStateCapacityInvariantError(
     info: Organization,
   ): string | null {
     if (
@@ -4965,11 +5011,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     return null;
   }
 
-  private assertSeatCapacityForAdditionalMembers(
+  #assertSeatCapacityForAdditionalMembers(
     additionalSeatCount: number,
     reservedInvitations?: number,
   ): void {
-    const info = this.getInfoSync();
+    const info = this.#getInfoSync();
     if (!info) return;
 
     const seatLimit = getOrgSeatLimit(info);
@@ -4995,7 +5041,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  async removeMember(userId: string, actorId: string): Promise<void> {
+  async removeMember(userId: string, actorId: string, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.removeMember", capability);
+    return this.#removeMember(userId, actorId);
+  }
+
+  async #removeMember(userId: string, actorId: string): Promise<void> {
     const existing = await this.getMember(userId);
     if (existing?.role === "owner") {
       throw new Error(
@@ -5004,27 +5055,29 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM members WHERE user_id = ?", userId);
-      this.markWorkspaceMembershipsDirty(userId);
+      this.#markWorkspaceMembershipsDirty(userId);
       this.sql.exec("DELETE FROM workspace_memberships WHERE user_id = ?", userId);
       this.sql.exec("DELETE FROM user_llm_usage_limits WHERE user_id = ?", userId);
       this.sql.exec(
         "UPDATE enterprise_sso_identities SET membership_revoked = 1 WHERE user_id = ?",
         userId,
       );
-      this.markMembershipDirty(userId);
+      this.#markMembershipDirty(userId);
     });
     if (existing) {
-      this.log("member_removed", actorId, userId, { role: existing.role });
+      this.#log("member_removed", actorId, userId, { role: existing.role });
     }
-    this.ensureOwnerExists(actorId);
+    this.#ensureOwnerExists(actorId);
   }
 
   async updateMemberRole(
     userId: string,
     role: OrgRole,
     actorId: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
-    this.assertScanLoginMember(userId, role);
+    await assertDoRpcCapability(this.env, "OrgDO.updateMemberRole", capability);
+    this.#assertScanLoginMember(userId, role);
     const existing = await this.getMember(userId);
     if (role === "owner") {
       throw new Error("Use transferOwnership to assign owner role");
@@ -5041,12 +5094,12 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
     this.markMirrorDirty("org_membership", userId);
     if (existing && existing.role !== role) {
-      this.log("member_role_changed", actorId, userId, {
+      this.#log("member_role_changed", actorId, userId, {
         old_role: existing.role,
         new_role: role,
       });
     }
-    this.ensureOwnerExists(actorId);
+    this.#ensureOwnerExists(actorId);
   }
 
   async isMember(userId: string): Promise<boolean> {
@@ -5086,14 +5139,14 @@ export class OrgDO extends DurableObject<DOEnv> {
     return (rows[0] as { count: number }).count;
   }
 
-  private ensureOwnerExists(actorId: string): void {
+  #ensureOwnerExists(actorId: string): void {
     const ownerRows = this.sql
       .exec("SELECT user_id FROM members WHERE role = ? LIMIT 1", "owner")
       .toArray() as Array<{ user_id: string }>;
     if (ownerRows.length > 0) return;
     // The dedicated scanner is a member in a single-seat org. This org is
     // administered through the separate scan operator endpoint.
-    if (this.getScanLoginOrganization()) return;
+    if (this.#getScanLoginOrganization()) return;
 
     const fallbackRows = this.sql
       .exec(
@@ -5111,11 +5164,11 @@ export class OrgDO extends DurableObject<DOEnv> {
       fallback.user_id,
     );
     this.markMirrorDirty("org_membership", fallback.user_id);
-    this.log("owner_recovered", actorId, fallback.user_id);
+    this.#log("owner_recovered", actorId, fallback.user_id);
   }
 
-  private assertScanLoginMember(userId: string, role: OrgRole): void {
-    const scanAccount = this.getScanLoginOrganization();
+  #assertScanLoginMember(userId: string, role: OrgRole): void {
+    const scanAccount = this.#getScanLoginOrganization();
     if ((scanAccount || userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX)) &&
         (scanAccount?.id !== userId || role !== "member")) {
       throw new Error("Scan organizations only permit their designated member");
@@ -5189,15 +5242,30 @@ export class OrgDO extends DurableObject<DOEnv> {
     email: string,
     role: OrgRole,
     invitedBy: string,
-    workspaceAccess?: Record<string, "full" | "none"> | null,
+    workspaceAccess: Record<string, "full" | "none"> | null | undefined,
+    capability: DoRpcCapability,
   ): Promise<OrgInvitation> {
-    const [invitation] = await this.createInvitations([email], role, invitedBy, {
+    await assertDoRpcCapability(this.env, "OrgDO.createInvitation", capability);
+    const [invitation] = await this.#createInvitations([email], role, invitedBy, {
       workspaceAccess,
     });
     return invitation;
   }
 
   async createInvitations(
+    emails: string[],
+    role: OrgRole,
+    invitedBy: string,
+    options: {
+      workspaceAccess?: Record<string, "full" | "none"> | null;
+    } = {},
+    capability: DoRpcCapability,
+  ): Promise<OrgInvitation[]> {
+    await assertDoRpcCapability(this.env, "OrgDO.createInvitations", capability);
+    return this.#createInvitations(emails, role, invitedBy, options);
+  }
+
+  async #createInvitations(
     emails: string[],
     role: OrgRole,
     invitedBy: string,
@@ -5239,7 +5307,7 @@ export class OrgDO extends DurableObject<DOEnv> {
             now,
           )
           .next().value?.count ?? 0;
-      this.assertSeatCapacityForAdditionalMembers(
+      this.#assertSeatCapacityForAdditionalMembers(
         normalizedEmails.length,
         activeInvitations,
       );
@@ -5297,7 +5365,9 @@ export class OrgDO extends DurableObject<DOEnv> {
   async acceptInvitation(
     invitationId: string,
     userId: string,
+    capability: DoRpcCapability,
   ): Promise<OrgInvitation | null> {
+    await assertDoRpcCapability(this.env, "OrgDO.acceptInvitation", capability);
     const now = Date.now();
     let invitation: OrgInvitation | null = null;
     let existingMember: OrgMember | null = null;
@@ -5318,7 +5388,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         )
         .next().value;
       if (!row) return;
-      this.assertScanLoginMember(userId, row.role);
+      this.#assertScanLoginMember(userId, row.role);
 
       invitation = {
         ...row,
@@ -5341,7 +5411,7 @@ export class OrgDO extends DurableObject<DOEnv> {
               now,
             )
             .next().value?.count ?? 0;
-        this.assertSeatCapacityForAdditionalMembers(
+        this.#assertSeatCapacityForAdditionalMembers(
           1,
           Math.max(0, activeInvitations - 1),
         );
@@ -5375,13 +5445,13 @@ export class OrgDO extends DurableObject<DOEnv> {
       );
       this.sql.exec("DELETE FROM invitations WHERE id = ?", invitationId);
       this.markMirrorDirty("invitation", invitationId);
-      this.markMembershipDirty(userId);
+      this.#markMembershipDirty(userId);
     });
 
     const acceptedInvitation = invitation as OrgInvitation | null;
     if (!acceptedInvitation) return null;
     if (!existingMember) {
-      this.log("member_added", userId, userId, {
+      this.#log("member_added", userId, userId, {
         role: acceptedInvitation.role,
       });
     }
@@ -5400,7 +5470,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   async #readWorkspaceIntegrations(
     workspaceId: string,
   ): Promise<WorkspaceIntegrationRecord[]> {
-    await this.ensureWorkspaceIntegrationsMigrated(workspaceId);
+    await this.#ensureWorkspaceIntegrationsMigrated(workspaceId);
     return this.sql
       .exec<WorkspaceIntegrationRecord & Record<string, SqlStorageValue>>(
         `SELECT i.id, i.integration_type, i.name, i.category, i.auth_method, i.config,
@@ -5434,7 +5504,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     workspaceId: string,
     id: string,
   ): Promise<WorkspaceIntegrationRecord | null> {
-    await this.ensureWorkspaceIntegrationsMigrated(workspaceId);
+    await this.#ensureWorkspaceIntegrationsMigrated(workspaceId);
     return (
       this.sql
         .exec<WorkspaceIntegrationRecord & Record<string, SqlStorageValue>>(
@@ -5476,7 +5546,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       }
       if (!needsRefresh) return integration;
 
-      await this.refreshIntegrationToken(workspaceId, integration);
+      await this.#refreshIntegrationToken(workspaceId, integration);
       await this.scheduleNextTokenRefresh();
     } catch (error) {
       console.error("[OrgDO] On-demand integration token refresh failed", {
@@ -5487,8 +5557,8 @@ export class OrgDO extends DurableObject<DOEnv> {
       });
       // Same bookkeeping as the alarm: without it every app request retried
       // the provider immediately, since nothing moved the expiry.
-      if (this.isIntegrationRefreshCurrent(workspaceId, integration)) {
-        this.noteIntegrationRefreshFailure(workspaceId, integration, error, Date.now(), "on_demand");
+      if (this.#isIntegrationRefreshCurrent(workspaceId, integration)) {
+        this.#noteIntegrationRefreshFailure(workspaceId, integration, error, Date.now(), "on_demand");
         await this.scheduleNextTokenRefresh();
       }
     }
@@ -5502,7 +5572,7 @@ export class OrgDO extends DurableObject<DOEnv> {
    * posting the same refresh token guarantees the second one `invalid_grant`.
    */
   async ownsWorkspaceIntegrations(workspaceId: string): Promise<boolean> {
-    return this.isWorkspaceIntegrationsMigrated(workspaceId);
+    return this.#isWorkspaceIntegrationsMigrated(workspaceId);
   }
 
   async workspaceIntegrationNameExists(
@@ -5511,7 +5581,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     name: string,
     excludeId?: string,
   ): Promise<boolean> {
-    await this.ensureWorkspaceIntegrationsMigrated(workspaceId);
+    await this.#ensureWorkspaceIntegrationsMigrated(workspaceId);
     const query = excludeId
       ? `SELECT 1 FROM integrations WHERE workspace_id = ? AND integration_type = ? AND name = ? AND deleted_at IS NULL AND id != ? LIMIT 1`
       : `SELECT 1 FROM integrations WHERE workspace_id = ? AND integration_type = ? AND name = ? AND deleted_at IS NULL LIMIT 1`;
@@ -5521,7 +5591,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.sql.exec(query, ...args).toArray().length > 0;
   }
 
-  private async hydrateWorkspaceIntegrationsFromWorkspaceDO(
+  async #hydrateWorkspaceIntegrationsFromWorkspaceDO(
     workspaceId: string,
   ): Promise<number> {
     try {
@@ -5595,26 +5665,26 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private workspaceIntegrationsMigrationKey(workspaceId: string): string {
+  #workspaceIntegrationsMigrationKey(workspaceId: string): string {
     return `${OrgDO.WORKSPACE_INTEGRATIONS_MIGRATION_PREFIX}${workspaceId}`;
   }
 
-  private isWorkspaceIntegrationsMigrated(workspaceId: string): boolean {
+  #isWorkspaceIntegrationsMigrated(workspaceId: string): boolean {
     return this.ctx.storage.kv.get<number>(
-      this.workspaceIntegrationsMigrationKey(workspaceId),
+      this.#workspaceIntegrationsMigrationKey(workspaceId),
     ) === 1;
   }
 
-  private markWorkspaceIntegrationsMigrated(workspaceId: string): void {
-    this.ctx.storage.kv.put(this.workspaceIntegrationsMigrationKey(workspaceId), 1);
+  #markWorkspaceIntegrationsMigrated(workspaceId: string): void {
+    this.ctx.storage.kv.put(this.#workspaceIntegrationsMigrationKey(workspaceId), 1);
   }
 
-  private async ensureWorkspaceIntegrationsMigrated(
+  async #ensureWorkspaceIntegrationsMigrated(
     workspaceId: string,
   ): Promise<void> {
-    if (this.isWorkspaceIntegrationsMigrated(workspaceId)) return;
-    await this.hydrateWorkspaceIntegrationsFromWorkspaceDO(workspaceId);
-    this.markWorkspaceIntegrationsMigrated(workspaceId);
+    if (this.#isWorkspaceIntegrationsMigrated(workspaceId)) return;
+    await this.#hydrateWorkspaceIntegrationsFromWorkspaceDO(workspaceId);
+    this.#markWorkspaceIntegrationsMigrated(workspaceId);
   }
 
   /**
@@ -5642,8 +5712,8 @@ export class OrgDO extends DurableObject<DOEnv> {
         .exec<{ id: string }>("SELECT id FROM workspaces ORDER BY id")
         .toArray()
         .map((row) => row.id),
-      isWorkspaceMigrated: (workspaceId) => this.isWorkspaceIntegrationsMigrated(workspaceId),
-      ensureWorkspaceMigrated: (workspaceId) => this.ensureWorkspaceIntegrationsMigrated(workspaceId),
+      isWorkspaceMigrated: (workspaceId) => this.#isWorkspaceIntegrationsMigrated(workspaceId),
+      ensureWorkspaceMigrated: (workspaceId) => this.#ensureWorkspaceIntegrationsMigrated(workspaceId),
       isRefreshInFlight: (integrationId) => this.integrationRefreshes.has(integrationId),
       blockConcurrencyWhile: (fn) => this.ctx.blockConcurrencyWhile(fn),
     });
@@ -5698,9 +5768,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     config: string,
     credentialsEncrypted: string,
     createdBy: string,
-    tokenExpiresAt?: number | null,
-    definitionId?: string | null,
+    tokenExpiresAt: number | null | undefined,
+    definitionId: string | null | undefined,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.createWorkspaceIntegration", capability);
     if (await this.workspaceIntegrationNameExists(workspaceId, integrationType, name)) {
       throw new Error(
         `An integration named "${name}" already exists for type "${integrationType}". Please choose a different name.`,
@@ -5760,7 +5832,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       initialAuthStatus === "connected" ? null : now,
       definitionId ?? null,
     );
-    this.log("integration_created", createdBy, id, {
+    this.#log("integration_created", createdBy, id, {
       workspace_id: workspaceId,
       integration_type: integrationType,
       name,
@@ -5779,7 +5851,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     source: string,
     sourceUrl: string | null,
     createdBy: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.createWorkspaceIntegrationDefinition", capability);
     JSON.parse(payload);
     const now = Date.now();
     this.sql.exec(
@@ -5796,7 +5870,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       now,
       now,
     );
-    this.log("integration_definition_created", createdBy, id, {
+    this.#log("integration_definition_created", createdBy, id, {
       workspace_id: workspaceId,
       slug,
       source,
@@ -5829,7 +5903,9 @@ export class OrgDO extends DurableObject<DOEnv> {
       tokenExpiresAt?: number | null;
     },
     actorId: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.updateWorkspaceIntegration", capability);
     const existing = await this.#readWorkspaceIntegration(workspaceId, id);
     if (
       updates.name !== undefined &&
@@ -5896,7 +5972,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       `UPDATE integrations SET ${setClauses.join(", ")} WHERE workspace_id = ? AND id = ?`,
       ...params,
     );
-    this.log("integration_updated", actorId, id, {
+    this.#log("integration_updated", actorId, id, {
       workspace_id: workspaceId,
       changes: Object.keys(updates),
     });
@@ -5942,7 +6018,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       ...(expected ? [expected.config, expected.credentialsEncrypted] : []),
     );
     if (result.rowsWritten === 0) return false;
-    this.log("integration_auth_status_updated", actorId, id, {
+    this.#log("integration_auth_status_updated", actorId, id, {
       workspace_id: workspaceId,
       auth_status: authStatus,
       error_code: authStatus === "connected" ? null : errorCode ?? null,
@@ -5983,7 +6059,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       expected.credentialsEncrypted,
     );
     if (result.rowsWritten === 0) return false;
-    this.log("integration_verified", actorId, id, {
+    this.#log("integration_verified", actorId, id, {
       workspace_id: workspaceId,
       status: verification.status,
       live: verification.live,
@@ -5996,7 +6072,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     workspaceId: string,
     id: string,
     actorId: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.deleteWorkspaceIntegration", capability);
     const now = Date.now();
     this.sql.exec(
       "UPDATE integrations SET deleted_at = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
@@ -6005,7 +6083,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       workspaceId,
       id,
     );
-    this.log("integration_deleted", actorId, id, { workspace_id: workspaceId });
+    this.#log("integration_deleted", actorId, id, { workspace_id: workspaceId });
     this.markMirrorDirty("workspace", workspaceId);
     await this.scheduleNextTokenRefresh();
   }
@@ -6072,15 +6150,15 @@ export class OrgDO extends DurableObject<DOEnv> {
       for (const integration of expiringIntegrations) {
         const workspaceId = integration.workspace_id;
         try {
-          await this.refreshIntegrationToken(workspaceId, integration);
+          await this.#refreshIntegrationToken(workspaceId, integration);
         } catch (error) {
           console.error("[OrgDO] Failed to refresh integration token", {
             integrationId: integration.id,
             integrationType: integration.integration_type,
             error,
           });
-          if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) continue;
-          this.noteIntegrationRefreshFailure(workspaceId, integration, error, now, "alarm");
+          if (!this.#isIntegrationRefreshCurrent(workspaceId, integration)) continue;
+          this.#noteIntegrationRefreshFailure(workspaceId, integration, error, now, "alarm");
         }
       }
 
@@ -6090,7 +6168,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private async refreshIntegrationToken(
+  async #refreshIntegrationToken(
     workspaceId: string,
     integration: WorkspaceIntegrationRecord,
   ): Promise<void> {
@@ -6098,7 +6176,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (inFlight) return inFlight;
 
     // Alarm and app requests can interleave while the provider request is pending.
-    const refresh = this.performIntegrationTokenRefresh(workspaceId, integration);
+    const refresh = this.#performIntegrationTokenRefresh(workspaceId, integration);
     this.integrationRefreshes.set(integration.id, refresh);
     try {
       await refresh;
@@ -6107,7 +6185,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private isIntegrationRefreshCurrent(
+  #isIntegrationRefreshCurrent(
     workspaceId: string,
     integration: WorkspaceIntegrationRecord,
   ): boolean {
@@ -6121,7 +6199,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     ).toArray().length > 0;
   }
 
-  private async performIntegrationTokenRefresh(
+  async #performIntegrationTokenRefresh(
     workspaceId: string,
     integration: WorkspaceIntegrationRecord,
   ): Promise<void> {
@@ -6129,7 +6207,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const credentials = await decryptCredentials(integration.credentials_encrypted, keys, {
       store: "integrations",
     });
-    if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) return;
+    if (!this.#isIntegrationRefreshCurrent(workspaceId, integration)) return;
 
     let newCredentials: Record<string, unknown>;
     let newExpiresAt: number;
@@ -6230,7 +6308,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     const encrypted = await encryptCredentials(newCredentials, keys);
-    if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) return;
+    if (!this.#isIntegrationRefreshCurrent(workspaceId, integration)) return;
     const now = Date.now();
     this.sql.exec(
       `UPDATE integrations
@@ -6251,7 +6329,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       workspaceId,
       integration.id,
     );
-    this.log("token_refreshed", "system", integration.id, {
+    this.#log("token_refreshed", "system", integration.id, {
       workspace_id: workspaceId,
       integration_type: integration.integration_type,
     });
@@ -6269,7 +6347,7 @@ export class OrgDO extends DurableObject<DOEnv> {
    * time rather than ten minutes early. Every failure reaches ERROR_ANALYTICS
    * as `integration_token_refresh_failed`.
    */
-  private noteIntegrationRefreshFailure(
+  #noteIntegrationRefreshFailure(
     workspaceId: string,
     integration: WorkspaceIntegrationRecord,
     error: unknown,
@@ -6478,7 +6556,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     config: string,
     credentialsEncrypted: string,
     createdBy: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.createIntegration", capability);
     const now = Date.now();
     this.sql.exec(
       `INSERT INTO integrations
@@ -6505,7 +6585,9 @@ export class OrgDO extends DurableObject<DOEnv> {
       config?: string;
       credentialsEncrypted?: string;
     },
+    capability: DoRpcCapability,
   ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.updateIntegration", capability);
     const now = Date.now();
     const setClauses: string[] = ["updated_at = ?"];
     const params: (string | number)[] = [now];
@@ -6531,7 +6613,8 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   /** @deprecated Integrations are workspace-scoped; migrate to WorkspaceDO. */
-  async deleteIntegration(id: string): Promise<void> {
+  async deleteIntegration(id: string, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.deleteIntegration", capability);
     this.sql.exec("DELETE FROM integrations WHERE id = ?", id);
   }
 
@@ -6574,14 +6657,14 @@ export class OrgDO extends DurableObject<DOEnv> {
         scriptName,
       );
       this.markMirrorDirty("app", scriptName);
-      this.log("worker_script_updated", createdBy, scriptName, {
+      this.#log("worker_script_updated", createdBy, scriptName, {
         workspace_id: workspaceId,
         config_path: configPath,
         project_id: projectId,
         commit_sha: commitSha,
         artifact_cache_key: artifactCacheKey,
       });
-      this.recordWorkerScriptDeployVersion({
+      this.#recordWorkerScriptDeployVersion({
         scriptName,
         workspaceId,
         createdBy,
@@ -6617,14 +6700,14 @@ export class OrgDO extends DurableObject<DOEnv> {
       artifactCacheKey ?? null,
     );
     this.markMirrorDirty("app", scriptName);
-    this.log("worker_script_registered", createdBy, scriptName, {
+    this.#log("worker_script_registered", createdBy, scriptName, {
       workspace_id: workspaceId,
       config_path: configPath,
       project_id: projectId,
       commit_sha: commitSha,
       artifact_cache_key: artifactCacheKey,
     });
-    this.recordWorkerScriptDeployVersion({
+    this.#recordWorkerScriptDeployVersion({
       scriptName,
       workspaceId,
       createdBy,
@@ -6659,7 +6742,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return newScript;
   }
 
-  private recordWorkerScriptDeployVersion(input: {
+  #recordWorkerScriptDeployVersion(input: {
     scriptName: string;
     workspaceId: string;
     createdBy: string;
@@ -6670,7 +6753,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     artifactCacheKey?: string;
   }): void {
     if (!input.commitSha && !input.artifactCacheKey) return;
-    this.ensureWorkerScriptDeploysSchema();
+    this.#ensureWorkerScriptDeploysSchema();
     const id = crypto.randomUUID();
     this.sql.exec(
       `INSERT INTO worker_script_deploys (id, script_name, workspace_id, created_at, created_by, config_path, project_id, commit_sha, artifact_cache_key)
@@ -6688,7 +6771,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async listWorkerScriptDeployVersions(scriptName: string, workspaceId: string, limit = 20, offset = 0): Promise<WorkerScriptDeployVersion[]> {
-    this.ensureWorkerScriptDeploysSchema();
+    this.#ensureWorkerScriptDeploysSchema();
     // A page of up to 100, plus one to tell whether another page follows.
     const safeLimit = Math.max(1, Math.min(101, Math.floor(limit)));
     const safeOffset = Math.max(0, Math.floor(offset) || 0);
@@ -6808,11 +6891,11 @@ export class OrgDO extends DurableObject<DOEnv> {
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
                        FROM worker_scripts WHERE script_name = ?`;
-    const rows = this.execWorkerScriptsQuery(queryWithPreview, queryBase, [
+    const rows = this.#execWorkerScriptsQuery(queryWithPreview, queryBase, [
       scriptName,
     ]);
     if (rows.length === 0) return null;
-    return this.toWorkerScript(rows[0]);
+    return this.#toWorkerScript(rows[0]);
   }
 
   async listWorkerScripts(): Promise<WorkerScript[]> {
@@ -6826,8 +6909,8 @@ export class OrgDO extends DurableObject<DOEnv> {
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
                        FROM worker_scripts ORDER BY updated_at DESC`;
-    const rows = this.execWorkerScriptsQuery(queryWithPreview, queryBase, []);
-    return rows.map((row) => this.toWorkerScript(row));
+    const rows = this.#execWorkerScriptsQuery(queryWithPreview, queryBase, []);
+    return rows.map((row) => this.#toWorkerScript(row));
   }
 
   async listWorkerScriptsPaginated(
@@ -6860,13 +6943,13 @@ export class OrgDO extends DurableObject<DOEnv> {
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
                        FROM worker_scripts ${whereClause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`;
-    const items = this.execWorkerScriptsQuery(queryWithPreview, queryBase, [
+    const items = this.#execWorkerScriptsQuery(queryWithPreview, queryBase, [
       ...params,
       limit,
       offset,
     ]);
     return {
-      items: items.map((row) => this.toWorkerScript(row)),
+      items: items.map((row) => this.#toWorkerScript(row)),
       total,
     };
   }
@@ -6884,10 +6967,10 @@ export class OrgDO extends DurableObject<DOEnv> {
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
                        FROM worker_scripts WHERE workspace_id = ? ORDER BY updated_at DESC`;
-    const rows = this.execWorkerScriptsQuery(queryWithPreview, queryBase, [
+    const rows = this.#execWorkerScriptsQuery(queryWithPreview, queryBase, [
       workspaceId,
     ]);
-    return rows.map((row) => this.toWorkerScript(row));
+    return rows.map((row) => this.#toWorkerScript(row));
   }
 
   async updateWorkerScript(
@@ -6903,7 +6986,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.markMirrorDirty("app", scriptName);
     const script = await this.getWorkerScript(scriptName);
     if (script) {
-      this.log("worker_script_touched", actorId, scriptName);
+      this.#log("worker_script_touched", actorId, scriptName);
     }
     return script;
   }
@@ -6926,14 +7009,14 @@ export class OrgDO extends DurableObject<DOEnv> {
       workspaceId,
     );
     this.markMirrorDirty("app", scriptName);
-    this.log("worker_script_project_updated", actorId, scriptName, {
+    this.#log("worker_script_project_updated", actorId, scriptName, {
       workspace_id: workspaceId,
       project_id: projectId,
     });
     return this.getWorkerScript(scriptName);
   }
 
-  private withAppRegistryLock<T>(scriptName: string, write: () => Promise<T>): Promise<T> {
+  #withAppRegistryLock<T>(scriptName: string, write: () => Promise<T>): Promise<T> {
     const previous = this.appRegistryWrites.get(scriptName) ?? Promise.resolve();
     const result = previous.then(write);
     const tail = result.then(() => {}, () => {});
@@ -6947,7 +7030,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   // Call under withAppRegistryLock. Only legacy apps without a SQL snapshot
   // use KV as the base record.
-  private async readAppRegistry(scriptName: string, kvKey: string): Promise<AppRegistryRecord | null> {
+  async #readAppRegistry(scriptName: string, kvKey: string): Promise<AppRegistryRecord | null> {
     const saved = this.sql.exec<{ registry_json: string | null }>(
       "SELECT registry_json FROM worker_scripts WHERE script_name = ?",
       scriptName,
@@ -6980,7 +7063,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     return record;
   }
 
-  private async putAppRegistry(
+  async #putAppRegistry(
     scriptName: string,
     kvKey: string,
     record: AppRegistryRecord,
@@ -6998,7 +7081,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     scriptName: string,
     { artifactCacheKey, scriptVersion, dynamicBundle }: AppRegistryDeployFields,
   ): Promise<void> {
-    await this.withAppRegistryLock(scriptName, async () => {
+    await this.#withAppRegistryLock(scriptName, async () => {
       const script = await this.getWorkerScript(scriptName);
       const org = await this.getInfo();
       if (!script || !org?.slug) {
@@ -7006,7 +7089,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       }
       const dispatchScriptName = `${scriptName}--${org.slug}`;
       const kvKey = `${SCRIPT_PREFIX}${dispatchScriptName}`;
-      const existing = await this.readAppRegistry(scriptName, kvKey);
+      const existing = await this.#readAppRegistry(scriptName, kvKey);
       let usageGuardFields: UsageGuardRegistryFields = existing?.usage_guard_status
         ? {
             usage_guard_status: existing.usage_guard_status,
@@ -7053,7 +7136,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       const definedBundleFields = Object.fromEntries(
         Object.entries(dynamicBundle ?? {}).filter(([, value]) => value !== undefined),
       );
-      await this.putAppRegistry(scriptName, kvKey, {
+      await this.#putAppRegistry(scriptName, kvKey, {
         ...usageGuardFields,
         ...existingDynamicFields,
         ...definedBundleFields,
@@ -7069,14 +7152,16 @@ export class OrgDO extends DurableObject<DOEnv> {
     scriptName: string,
     isPublic: boolean,
     actorId: string,
+    capability: DoRpcCapability,
   ): Promise<WorkerScript | null> {
-    return this.withAppRegistryLock(scriptName, async () => {
+    await assertDoRpcCapability(this.env, "OrgDO.setWorkerScriptPublic", capability);
+    return this.#withAppRegistryLock(scriptName, async () => {
       const existing = await this.getWorkerScript(scriptName);
       if (!existing) return null;
       const org = await this.getInfo();
       if (!org?.slug) throw new Error("Organization slug is required to change app visibility");
       const kvKey = `${SCRIPT_PREFIX}${scriptName}--${org.slug}`;
-      const existingRegistry = await this.readAppRegistry(scriptName, kvKey);
+      const existingRegistry = await this.#readAppRegistry(scriptName, kvKey);
       const record = {
         ...existingRegistry,
         org_id: org.id,
@@ -7086,7 +7171,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
       // Keep visibility changes fail-closed across the OrgDO + KV boundary:
       // remove public access in KV first, and grant it only after SQL commits.
-      if (!isPublic) await this.putAppRegistry(scriptName, kvKey, record);
+      if (!isPublic) await this.#putAppRegistry(scriptName, kvKey, record);
       const now = Date.now();
       this.sql.exec(
         "UPDATE worker_scripts SET is_public = ?, updated_at = ? WHERE script_name = ?",
@@ -7095,10 +7180,10 @@ export class OrgDO extends DurableObject<DOEnv> {
         scriptName,
       );
       this.markMirrorDirty("app", scriptName);
-      this.log("worker_script_visibility_changed", actorId, scriptName, {
+      this.#log("worker_script_visibility_changed", actorId, scriptName, {
         is_public: isPublic,
       });
-      if (isPublic) await this.putAppRegistry(scriptName, kvKey, record);
+      if (isPublic) await this.#putAppRegistry(scriptName, kvKey, record);
       return { ...existing, is_public: isPublic, updated_at: now };
     });
   }
@@ -7280,7 +7365,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     scriptName: string,
     actorId: string,
   ): Promise<boolean> {
-    return this.withAppRegistryLock(scriptName, async () => {
+    return this.#withAppRegistryLock(scriptName, async () => {
       const existing = await this.getWorkerScript(scriptName);
       if (!existing) return false;
       if (existing.custom_domain_hostname) {
@@ -7296,13 +7381,13 @@ export class OrgDO extends DurableObject<DOEnv> {
         "DELETE FROM worker_scripts WHERE script_name = ?",
         scriptName,
       );
-      this.ensureWorkerScriptEnvVarsTable();
+      this.#ensureWorkerScriptEnvVarsTable();
       this.sql.exec(
         "DELETE FROM worker_script_env_vars WHERE script_name = ?",
         scriptName,
       );
       this.markMirrorDirty("app", scriptName);
-      this.log("worker_script_deleted", actorId, scriptName, {
+      this.#log("worker_script_deleted", actorId, scriptName, {
         workspace_id: existing.workspace_id,
       });
       return true;
@@ -7311,7 +7396,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   // ── App Runtime Environment Variables & Secrets ──────────────────────
 
-  private ensureWorkerScriptEnvVarsTable(): void {
+  #ensureWorkerScriptEnvVarsTable(): void {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS worker_script_env_vars (
         script_name TEXT NOT NULL,
@@ -7329,22 +7414,22 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private async bumpScriptEnvVersionInKv(scriptName: string): Promise<number> {
-    return this.withAppRegistryLock(scriptName, async () => {
+  async #bumpScriptEnvVersionInKv(scriptName: string): Promise<number> {
+    return this.#withAppRegistryLock(scriptName, async () => {
       const info = await this.getInfo();
       if (!info?.slug || !this.env.APP_KV) return Date.now();
       const kvKey = `${SCRIPT_PREFIX}${scriptName}--${info.slug}`;
       try {
         const script = await this.getWorkerScript(scriptName);
         if (!script) return Date.now();
-        const record = await this.readAppRegistry(scriptName, kvKey);
+        const record = await this.#readAppRegistry(scriptName, kvKey);
         if (!record) return Date.now();
         const prevVersion =
           typeof record.env_version === "number" && Number.isFinite(record.env_version)
             ? record.env_version
             : 0;
         const nextVersion = prevVersion + 1;
-        await this.putAppRegistry(scriptName, kvKey, {
+        await this.#putAppRegistry(scriptName, kvKey, {
           ...record,
           is_public: script.is_public,
           env_version: nextVersion,
@@ -7357,7 +7442,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async listAppEnvVars(scriptName: string): Promise<AppEnvVarMetadata[]> {
-    this.ensureWorkerScriptEnvVarsTable();
+    this.#ensureWorkerScriptEnvVarsTable();
     const rows = this.sql
       .exec<{
         key: string;
@@ -7405,7 +7490,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     scriptName: string,
     entries: AppEnvVarInput[],
     actorId: string,
+    capability: DoRpcCapability,
   ): Promise<{ envVersion: number; vars: AppEnvVarMetadata[] }> {
+    await assertDoRpcCapability(this.env, "OrgDO.setAppEnvVars", capability);
     const script = await this.getWorkerScript(scriptName);
     if (!script) {
       throw new Error(`App not found: ${scriptName}`);
@@ -7414,7 +7501,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       throw new Error("At least one environment variable is required");
     }
 
-    this.ensureWorkerScriptEnvVarsTable();
+    this.#ensureWorkerScriptEnvVarsTable();
     const existingKeys = new Set(
       this.sql
         .exec<{ key: string }>(
@@ -7489,10 +7576,10 @@ export class OrgDO extends DurableObject<DOEnv> {
       );
     }
 
-    this.log("worker_script_env_vars_updated", actorId, scriptName, {
+    this.#log("worker_script_env_vars_updated", actorId, scriptName, {
       keys: [...normalized.keys()].sort(),
     });
-    const envVersion = await this.bumpScriptEnvVersionInKv(scriptName);
+    const envVersion = await this.#bumpScriptEnvVersionInKv(scriptName);
     const vars = await this.listAppEnvVars(scriptName);
     return { envVersion, vars };
   }
@@ -7501,12 +7588,14 @@ export class OrgDO extends DurableObject<DOEnv> {
     scriptName: string,
     key: string,
     actorId: string,
+    capability: DoRpcCapability,
   ): Promise<{ deleted: boolean; envVersion: number; vars: AppEnvVarMetadata[] }> {
+    await assertDoRpcCapability(this.env, "OrgDO.deleteAppEnvVar", capability);
     const trimmedKey = typeof key === "string" ? key.trim() : "";
     if (!trimmedKey) {
       throw new Error("Variable name is required");
     }
-    this.ensureWorkerScriptEnvVarsTable();
+    this.#ensureWorkerScriptEnvVarsTable();
     const existing = this.sql
       .exec<{ key: string }>(
         "SELECT key FROM worker_script_env_vars WHERE script_name = ? AND key = ?",
@@ -7527,10 +7616,10 @@ export class OrgDO extends DurableObject<DOEnv> {
       scriptName,
       trimmedKey,
     );
-    this.log("worker_script_env_var_deleted", actorId, scriptName, {
+    this.#log("worker_script_env_var_deleted", actorId, scriptName, {
       key: trimmedKey,
     });
-    const envVersion = await this.bumpScriptEnvVersionInKv(scriptName);
+    const envVersion = await this.#bumpScriptEnvVersionInKv(scriptName);
     const vars = await this.listAppEnvVars(scriptName);
     return { deleted: true, envVersion, vars };
   }
@@ -7547,7 +7636,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     // Returns PLAINTEXT secrets: only the dispatcher (which holds
     // DO_RPC_CAPABILITY_KEY) may call this.
     await assertDoRpcCapability(this.env, "OrgDO.getAppEnvVarsForDeploy", capability);
-    this.ensureWorkerScriptEnvVarsTable();
+    this.#ensureWorkerScriptEnvVarsTable();
     const rows = this.sql
       .exec<{ key: string; value_encrypted: string; is_secret: number }>(
         `SELECT key, value_encrypted, is_secret
@@ -7580,15 +7669,15 @@ export class OrgDO extends DurableObject<DOEnv> {
     domain: string,
     actorId: string,
   ): Promise<CustomDomain> {
-    return setOrgCustomDomain(this.customDomainContext(), domain, actorId);
+    return setOrgCustomDomain(this.#customDomainContext(), domain, actorId);
   }
 
   async removeCustomDomain(actorId: string): Promise<CustomDomain | null> {
-    return removeOrgCustomDomain(this.customDomainContext(), actorId);
+    return removeOrgCustomDomain(this.#customDomainContext(), actorId);
   }
 
   getCustomDomain(): CustomDomain | null {
-    return getOrgCustomDomain(this.customDomainContext());
+    return getOrgCustomDomain(this.#customDomainContext());
   }
 
   async updateCustomDomainStatus(
@@ -7598,7 +7687,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     cfHostnameId?: string,
   ): Promise<CustomDomain | null> {
     return updateOrgCustomDomainStatus(
-      this.customDomainContext(),
+      this.#customDomainContext(),
       domain,
       status,
       sslStatus,
@@ -7606,15 +7695,15 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private customDomainContext() {
+  #customDomainContext() {
     return {
       sql: this.sql,
       log: (action: string, actorId: string, targetId?: string) =>
-        this.log(action, actorId, targetId),
+        this.#log(action, actorId, targetId),
     };
   }
 
-  private log(
+  #log(
     action: string,
     actorId: string,
     targetId?: string,
@@ -7633,7 +7722,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private recordThreadCreateStage(
+  #recordThreadCreateStage(
     operation: string,
     startedAt: number,
     ids: {
@@ -7666,7 +7755,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     });
   }
 
-  private recordThreadCreateError(
+  #recordThreadCreateError(
     operation: string,
     startedAt: number,
     error: unknown,
@@ -7692,7 +7781,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     });
   }
 
-  private scheduleThreadCreateSideEffects(
+  #scheduleThreadCreateSideEffects(
     thread: OrgThread,
     actorId: string,
     auditDetails: Record<string, unknown>,
@@ -7702,15 +7791,15 @@ export class OrgDO extends DurableObject<DOEnv> {
         .then(async () => {
           const auditStartedAt = Date.now();
           try {
-            this.log("thread_created", actorId, thread.id, auditDetails);
-            this.recordThreadCreateStage("audit_log_inserted", auditStartedAt, {
+            this.#log("thread_created", actorId, thread.id, auditDetails);
+            this.#recordThreadCreateStage("audit_log_inserted", auditStartedAt, {
               threadId: thread.id,
               workspaceId: thread.workspace_id,
               userId: actorId,
             });
           } catch (error) {
             console.error("[OrgDO] failed to write thread_created audit log", error);
-            this.recordThreadCreateError("audit_log_insert", auditStartedAt, error, {
+            this.#recordThreadCreateError("audit_log_insert", auditStartedAt, error, {
               threadId: thread.id,
               workspaceId: thread.workspace_id,
               userId: actorId,
@@ -7719,7 +7808,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         })
         .catch((error) => {
           console.error("[OrgDO] failed to run thread create side effects", error);
-          this.recordThreadCreateError("side_effects", Date.now(), error, {
+          this.#recordThreadCreateError("side_effects", Date.now(), error, {
             threadId: thread.id,
             workspaceId: thread.workspace_id,
             userId: actorId,
@@ -7797,11 +7886,11 @@ export class OrgDO extends DurableObject<DOEnv> {
       avatar.content,
     );
     this.markMirrorDirty("workspace", workspaceId);
-    this.log("workspace_created", actorId, workspaceId, { name });
+    this.#log("workspace_created", actorId, workspaceId, { name });
     await this.indexWorkspace(workspaceId);
   }
 
-  private async claimWorkspaceEmailHandle(workspaceId: string): Promise<string> {
+  async #claimWorkspaceEmailHandle(workspaceId: string): Promise<string> {
     const registry = this.env.EMAIL_HANDLE;
     for (let attempt = 0; attempt < 20; attempt++) {
       const handle = generateEmailHandle();
@@ -7838,7 +7927,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         `A workspace named "${name}" already exists in this organization`,
       );
     }
-    const orgId = this.getInfoSync()?.id;
+    const orgId = this.#getInfoSync()?.id;
     if (!orgId) {
       throw new Error("Organization not found");
     }
@@ -7855,11 +7944,11 @@ export class OrgDO extends DurableObject<DOEnv> {
       archived_at: null,
       archived_by: null,
       compute_tier: "standard",
-      email_handle: await this.claimWorkspaceEmailHandle(workspaceId),
+      email_handle: await this.#claimWorkspaceEmailHandle(workspaceId),
     };
     await this.upsertWorkspaceInfo(info);
-    await this.syncWorkspaceInfoToWorkspaceDO(info);
-    this.log("workspace_created", createdBy, workspaceId, { name });
+    await this.#syncWorkspaceInfoToWorkspaceDO(info);
+    this.#log("workspace_created", createdBy, workspaceId, { name });
     return info;
   }
 
@@ -7934,7 +8023,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     },
     actorId: string,
   ): Promise<Workspace | null> {
-    const info = await this.getWorkspaceInfo(workspaceId);
+    const info = await this.#getWorkspaceInfo(workspaceId);
     if (!info) return null;
 
     const changes: Record<string, [unknown, unknown]> = {};
@@ -7970,9 +8059,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     await this.upsertWorkspaceInfo(info);
-    await this.syncWorkspaceInfoToWorkspaceDO(info);
+    await this.#syncWorkspaceInfoToWorkspaceDO(info);
     if (Object.keys(changes).length > 0) {
-      this.log("workspace_updated", actorId, workspaceId, { changes });
+      this.#log("workspace_updated", actorId, workspaceId, { changes });
     }
     return info;
   }
@@ -7989,7 +8078,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     workspaceId: string,
     archivedBy: string,
   ): Promise<Workspace | null> {
-    const info = await this.getWorkspaceInfo(workspaceId);
+    const info = await this.#getWorkspaceInfo(workspaceId);
     if (!info) return null;
     if (info.archived) return info;
 
@@ -8000,17 +8089,17 @@ export class OrgDO extends DurableObject<DOEnv> {
       archived_by: archivedBy,
     };
     await this.upsertWorkspaceInfo(archived);
-    await this.syncWorkspaceInfoToWorkspaceDO(archived);
-    await this.disableScheduledPromptsForWorkspace(workspaceId, "workspace_archived");
-    this.log("workspace_archived", archivedBy, workspaceId, {
+    await this.#syncWorkspaceInfoToWorkspaceDO(archived);
+    await this.#disableScheduledPromptsForWorkspace(workspaceId, "workspace_archived");
+    this.#log("workspace_archived", archivedBy, workspaceId, {
       workspace_id: workspaceId,
       name: info.name,
     });
     return archived;
   }
 
-  private workspaceFromRow(row: OrgWorkspaceInfoRow): Workspace {
-    const orgId = this.getInfoSync()?.id ?? "";
+  #workspaceFromRow(row: OrgWorkspaceInfoRow): Workspace {
+    const orgId = this.#getInfoSync()?.id ?? "";
     const avatar =
       row.avatar_color && row.avatar_content
         ? { color: row.avatar_color, content: row.avatar_content }
@@ -8031,7 +8120,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
   }
 
-  private shouldHydrateWorkspaceRow(row: OrgWorkspaceInfoRow): boolean {
+  #shouldHydrateWorkspaceRow(row: OrgWorkspaceInfoRow): boolean {
     return (
       !row.created_by ||
       !row.avatar_color ||
@@ -8040,11 +8129,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private async hydrateWorkspaceRow(
+  async #hydrateWorkspaceRow(
     row: OrgWorkspaceInfoRow,
   ): Promise<Workspace | null> {
-    if (!this.shouldHydrateWorkspaceRow(row)) {
-      return this.workspaceFromRow(row);
+    if (!this.#shouldHydrateWorkspaceRow(row)) {
+      return this.#workspaceFromRow(row);
     }
     try {
       const workspaceStub = this.env.WORKSPACE.get(
@@ -8062,7 +8151,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    return this.workspaceFromRow(row);
+    return this.#workspaceFromRow(row);
   }
 
   async getWorkspaceInfos(includeArchived = false): Promise<Workspace[]> {
@@ -8080,7 +8169,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           ORDER BY created_at ASC`;
     const rows = this.sql.exec<OrgWorkspaceInfoRow>(query).toArray();
     const workspaces = await Promise.all(
-      rows.map((row) => this.hydrateWorkspaceRow(row)),
+      rows.map((row) => this.#hydrateWorkspaceRow(row)),
     );
     return workspaces.filter(
       (workspace): workspace is Workspace =>
@@ -8088,7 +8177,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  private async getWorkspaceInfo(workspaceId: string): Promise<Workspace | null> {
+  async #getWorkspaceInfo(workspaceId: string): Promise<Workspace | null> {
     const row = this.sql
       .exec<OrgWorkspaceInfoRow>(
         `SELECT id, name, created_at, archived, description, created_by,
@@ -8099,11 +8188,11 @@ export class OrgDO extends DurableObject<DOEnv> {
         workspaceId,
       )
       .toArray()[0];
-    return row ? this.hydrateWorkspaceRow(row) : null;
+    return row ? this.#hydrateWorkspaceRow(row) : null;
   }
 
   async getWorkspaceRecord(workspaceId: string): Promise<Workspace | null> {
-    return this.getWorkspaceInfo(workspaceId);
+    return this.#getWorkspaceInfo(workspaceId);
   }
 
   async migrateWorkspaceTenantDataFromWorkspaceDO(
@@ -8117,7 +8206,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     integrations_copied: number;
     integrations_total: number;
   }> {
-    const orgId = this.getInfoSync()?.id;
+    const orgId = this.#getInfoSync()?.id;
     if (!orgId) {
       throw new Error("Organization not found");
     }
@@ -8137,29 +8226,29 @@ export class OrgDO extends DurableObject<DOEnv> {
       metadataMigrated = true;
     }
 
-    const workspace = await this.getWorkspaceInfo(workspaceId);
+    const workspace = await this.#getWorkspaceInfo(workspaceId);
     let accessRowsMigrated = 0;
     if (workspace) {
       const members = await this.getMembers();
       for (const member of members) {
         const legacyAccess = await workspaceStub.getMemberAccess(member.user_id);
         if (!legacyAccess) continue;
-        await this.setWorkspaceAccess(
+        await this.#setWorkspaceAccess(
           workspaceId,
           member.user_id,
-          this.normalizeWorkspaceAccess(legacyAccess.access_level),
+          this.#normalizeWorkspaceAccess(legacyAccess.access_level),
           legacyAccess.granted_by || "admin-workspace-do-migration",
         );
         accessRowsMigrated++;
       }
-      this.markWorkspaceAccessMigrated(workspaceId);
+      this.#markWorkspaceAccessMigrated(workspaceId);
     }
 
-    const integrationsCopied = await this.hydrateWorkspaceIntegrationsFromWorkspaceDO(
+    const integrationsCopied = await this.#hydrateWorkspaceIntegrationsFromWorkspaceDO(
       workspaceId,
     );
-    this.markWorkspaceIntegrationsMigrated(workspaceId);
-    const integrationsTotal = this.getActiveWorkspaceIntegrationCount(workspaceId);
+    this.#markWorkspaceIntegrationsMigrated(workspaceId);
+    const integrationsTotal = this.#getActiveWorkspaceIntegrationCount(workspaceId);
 
     return {
       workspace_id: workspaceId,
@@ -8172,19 +8261,19 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
   }
 
-  private normalizeWorkspaceAccess(
+  #normalizeWorkspaceAccess(
     accessLevel: WorkspaceAccessLevel | string | null | undefined,
   ): WorkspaceAccessLevel {
     return accessLevel === "none" ? "none" : "full";
   }
 
-  private getMemberWorkspaceAccessDefault(
+  #getMemberWorkspaceAccessDefault(
     member: Pick<OrgMember, "workspace_access_default">,
   ): WorkspaceAccessLevel {
     return member.workspace_access_default === "none" ? "none" : "full";
   }
 
-  private getStoredWorkspaceAccess(
+  #getStoredWorkspaceAccess(
     workspaceId: string,
     userId: string,
   ): WorkspaceAccessLevel | null {
@@ -8195,39 +8284,39 @@ export class OrgDO extends DurableObject<DOEnv> {
         userId,
       )
       .toArray()[0];
-    return row ? this.normalizeWorkspaceAccess(row.access_level) : null;
+    return row ? this.#normalizeWorkspaceAccess(row.access_level) : null;
   }
 
-  private workspaceAccessMigrationKey(workspaceId: string): string {
+  #workspaceAccessMigrationKey(workspaceId: string): string {
     return `${OrgDO.WORKSPACE_ACCESS_MIGRATION_PREFIX}${workspaceId}`;
   }
 
-  private isWorkspaceAccessMigrated(workspaceId: string): boolean {
+  #isWorkspaceAccessMigrated(workspaceId: string): boolean {
     return this.ctx.storage.kv.get<number>(
-      this.workspaceAccessMigrationKey(workspaceId),
+      this.#workspaceAccessMigrationKey(workspaceId),
     ) === 1;
   }
 
-  private markWorkspaceAccessMigrated(workspaceId: string): void {
-    this.ctx.storage.kv.put(this.workspaceAccessMigrationKey(workspaceId), 1);
+  #markWorkspaceAccessMigrated(workspaceId: string): void {
+    this.ctx.storage.kv.put(this.#workspaceAccessMigrationKey(workspaceId), 1);
   }
 
-  private async ensureWorkspaceAccessMigrated(
+  async #ensureWorkspaceAccessMigrated(
     workspaceId: string,
     orgMemberIds?: Set<string>,
   ): Promise<void> {
-    if (this.isWorkspaceAccessMigrated(workspaceId)) return;
+    if (this.#isWorkspaceAccessMigrated(workspaceId)) return;
     const memberIds =
       orgMemberIds ??
       new Set((await this.getMembers()).map((member) => member.user_id));
-    await this.hydrateWorkspaceRestrictedMembersFromWorkspaceDO(
+    await this.#hydrateWorkspaceRestrictedMembersFromWorkspaceDO(
       workspaceId,
       memberIds,
     );
-    this.markWorkspaceAccessMigrated(workspaceId);
+    this.#markWorkspaceAccessMigrated(workspaceId);
   }
 
-  private async hydrateWorkspaceRestrictedMembersFromWorkspaceDO(
+  async #hydrateWorkspaceRestrictedMembersFromWorkspaceDO(
     workspaceId: string,
     orgMemberIds: Set<string>,
   ): Promise<void> {
@@ -8238,7 +8327,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       const restrictedMembers = await workspaceStub.listRestrictedMembers();
       for (const member of restrictedMembers) {
         if (!orgMemberIds.has(member.user_id)) continue;
-        const accessLevel = this.normalizeWorkspaceAccess(member.access_level);
+        const accessLevel = this.#normalizeWorkspaceAccess(member.access_level);
         if (accessLevel !== "none") continue;
         this.sql.exec(
           `INSERT INTO workspace_memberships (
@@ -8267,18 +8356,18 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  private async resolveMemberWorkspaceAccess(
+  async #resolveMemberWorkspaceAccess(
     workspaceId: string,
     userId: string,
     member: Pick<OrgMember, "workspace_access_default">,
   ): Promise<WorkspaceAccessLevel> {
-    const storedAccess = this.getStoredWorkspaceAccess(workspaceId, userId);
+    const storedAccess = this.#getStoredWorkspaceAccess(workspaceId, userId);
     if (storedAccess) return storedAccess;
 
-    await this.ensureWorkspaceAccessMigrated(workspaceId);
+    await this.#ensureWorkspaceAccessMigrated(workspaceId);
     return (
-      this.getStoredWorkspaceAccess(workspaceId, userId) ??
-      this.getMemberWorkspaceAccessDefault(member)
+      this.#getStoredWorkspaceAccess(workspaceId, userId) ??
+      this.#getMemberWorkspaceAccessDefault(member)
     );
   }
 
@@ -8288,14 +8377,29 @@ export class OrgDO extends DurableObject<DOEnv> {
   ): Promise<WorkspaceAccessLevel> {
     const [member, workspace] = await Promise.all([
       this.getMember(userId),
-      this.getWorkspaceInfo(workspaceId),
+      this.#getWorkspaceInfo(workspaceId),
     ]);
     if (!member || !workspace || workspace.archived) return "none";
 
-    return this.resolveMemberWorkspaceAccess(workspaceId, userId, member);
+    return this.#resolveMemberWorkspaceAccess(workspaceId, userId, member);
   }
 
   async setWorkspaceAccess(
+    workspaceId: string,
+    userId: string,
+    accessLevel: WorkspaceAccessLevel,
+    actorId: string,
+    options: {
+      expectedOrgId?: string;
+      requireAdminActor?: boolean;
+    } | undefined,
+    capability: DoRpcCapability,
+  ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.setWorkspaceAccess", capability);
+    return this.#setWorkspaceAccess(workspaceId, userId, accessLevel, actorId, options);
+  }
+
+  async #setWorkspaceAccess(
     workspaceId: string,
     userId: string,
     accessLevel: WorkspaceAccessLevel,
@@ -8305,7 +8409,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       requireAdminActor?: boolean;
     },
   ): Promise<void> {
-    const workspace = await this.getWorkspaceInfo(workspaceId);
+    const workspace = await this.#getWorkspaceInfo(workspaceId);
     if (!workspace) {
       throw new Error("Workspace not found");
     }
@@ -8323,13 +8427,13 @@ export class OrgDO extends DurableObject<DOEnv> {
       throw new Error("User is not a member of this organization");
     }
 
-    const normalizedAccess = this.normalizeWorkspaceAccess(accessLevel);
+    const normalizedAccess = this.#normalizeWorkspaceAccess(accessLevel);
     if (normalizedAccess === "full") {
-      await this.ensureWorkspaceAccessMigrated(workspaceId);
-      const storedAccess = this.getStoredWorkspaceAccess(workspaceId, userId);
+      await this.#ensureWorkspaceAccessMigrated(workspaceId);
+      const storedAccess = this.#getStoredWorkspaceAccess(workspaceId, userId);
       const shouldStoreFullOverride =
         storedAccess !== null ||
-        this.getMemberWorkspaceAccessDefault(member) === "none";
+        this.#getMemberWorkspaceAccessDefault(member) === "none";
       if (!shouldStoreFullOverride) {
         this.sql.exec(
           "DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?",
@@ -8337,7 +8441,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           userId,
         );
         this.markMirrorDirty("workspace_member", workspaceMemberMirrorKey(workspaceId, userId));
-        this.log("workspace_access_changed", actorId, userId, {
+        this.#log("workspace_access_changed", actorId, userId, {
           workspace_id: workspaceId,
           access_level: "full",
         });
@@ -8366,7 +8470,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       now,
     );
     this.markMirrorDirty("workspace_member", workspaceMemberMirrorKey(workspaceId, userId));
-    this.log("workspace_access_changed", actorId, userId, {
+    this.#log("workspace_access_changed", actorId, userId, {
       workspace_id: workspaceId,
       access_level: normalizedAccess,
     });
@@ -8388,17 +8492,17 @@ export class OrgDO extends DurableObject<DOEnv> {
       .toArray()
       .map((row) => ({
         ...row,
-        access_level: this.normalizeWorkspaceAccess(row.access_level),
+        access_level: this.#normalizeWorkspaceAccess(row.access_level),
       }));
   }
 
   async listWorkspaceMembers(
     workspaceId: string,
   ): Promise<Array<{ user_id: string; access_level: WorkspaceAccessLevel }>> {
-    const workspace = await this.getWorkspaceInfo(workspaceId);
+    const workspace = await this.#getWorkspaceInfo(workspaceId);
     if (!workspace || workspace.archived) return [];
 
-    await this.ensureWorkspaceAccessMigrated(workspaceId);
+    await this.#ensureWorkspaceAccessMigrated(workspaceId);
 
     const rows = this.sql
       .exec<{
@@ -8421,7 +8525,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const members: Array<{ user_id: string; access_level: WorkspaceAccessLevel }> = [];
     for (const row of rows) {
       const storedAccess = row.access_level
-        ? this.normalizeWorkspaceAccess(row.access_level)
+        ? this.#normalizeWorkspaceAccess(row.access_level)
         : null;
       members.push({
         user_id: row.user_id,
@@ -8451,7 +8555,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     const workspaces = await this.getWorkspaceInfos(includeArchived);
     const workspacesNeedingAccessMigration = workspaces.filter(
-      (workspace) => !this.isWorkspaceAccessMigrated(workspace.id),
+      (workspace) => !this.#isWorkspaceAccessMigrated(workspace.id),
     );
     if (workspacesNeedingAccessMigration.length > 0) {
       const orgMemberIds = new Set(
@@ -8459,7 +8563,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       );
       await Promise.all(
         workspacesNeedingAccessMigration.map((workspace) =>
-          this.ensureWorkspaceAccessMigrated(workspace.id, orgMemberIds),
+          this.#ensureWorkspaceAccessMigrated(workspace.id, orgMemberIds),
         ),
       );
     }
@@ -8472,7 +8576,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const accessByWorkspace = new Map(
       accessRows.map((row) => [
         row.workspace_id,
-        this.normalizeWorkspaceAccess(row.access_level),
+        this.#normalizeWorkspaceAccess(row.access_level),
       ]),
     );
 
@@ -8480,7 +8584,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     for (const workspace of workspaces) {
       const accessLevel = accessByWorkspace.get(workspace.id) ?? null;
       const effectiveAccess =
-        accessLevel ?? this.getMemberWorkspaceAccessDefault(member);
+        accessLevel ?? this.#getMemberWorkspaceAccessDefault(member);
       if (effectiveAccess === "none") continue;
       result.push({ ...workspace, access_level: effectiveAccess });
     }
@@ -8491,7 +8595,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     workspaceId: string,
     userId: string,
   ): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }> {
-    const workspace = await this.getWorkspaceInfo(workspaceId);
+    const workspace = await this.#getWorkspaceInfo(workspaceId);
     if (!workspace || workspace.archived) {
       return { workspace: workspace ?? null, access: "none" };
     }
@@ -8563,7 +8667,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const info = await this.getInfo();
     if (!info) return null;
 
-    this.ensureOwnerExists("system");
+    this.#ensureOwnerExists("system");
     const memberCount =
       this.sql
         .exec<{ count: number }>("SELECT COUNT(*) AS count FROM members")
@@ -8598,7 +8702,7 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     await Promise.all(
       uniqueWorkspaceIds.map((workspaceId) =>
-        this.ensureWorkspaceAccessMigrated(workspaceId, orgMemberIds),
+        this.#ensureWorkspaceAccessMigrated(workspaceId, orgMemberIds),
       ),
     );
 
@@ -8624,7 +8728,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const accessByWorkspaceAndUser = new Map(
       accessRows.map((row) => [
         `${row.workspace_id}:${row.user_id}`,
-        this.normalizeWorkspaceAccess(row.access_level),
+        this.#normalizeWorkspaceAccess(row.access_level),
       ]),
     );
 
@@ -8635,7 +8739,7 @@ export class OrgDO extends DurableObject<DOEnv> {
           `${workspaceId}:${member.user_id}`,
         );
         return (
-          stored ?? this.getMemberWorkspaceAccessDefault(member)
+          stored ?? this.#getMemberWorkspaceAccessDefault(member)
         ) !== "none";
       }).length,
       publishedApps: appCountByWorkspace.get(workspaceId) ?? 0,
@@ -8695,8 +8799,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  async transferOwnership(actorId: string, newOwnerId: string): Promise<void> {
-    this.assertScanLoginMember(newOwnerId, "owner");
+  async transferOwnership(actorId: string, newOwnerId: string, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.transferOwnership", capability);
+    this.#assertScanLoginMember(newOwnerId, "owner");
     const currentOwnerRows = this.sql
       .exec(
         "SELECT user_id, joined_at FROM members WHERE role = ? LIMIT 1",
@@ -8731,7 +8836,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       "admin",
       currentOwner,
     );
-    this.log("ownership_transferred", actorId, newOwnerId, {
+    this.#log("ownership_transferred", actorId, newOwnerId, {
       from_user_id: currentOwner,
     });
     this.markMirrorDirty("org_membership", newOwnerId);
@@ -8741,8 +8846,10 @@ export class OrgDO extends DurableObject<DOEnv> {
   async adminTransferOwnership(
     actorId: string,
     newOwnerId: string,
+    capability: DoRpcCapability,
   ): Promise<void> {
-    this.assertScanLoginMember(newOwnerId, "owner");
+    await assertDoRpcCapability(this.env, "OrgDO.adminTransferOwnership", capability);
+    this.#assertScanLoginMember(newOwnerId, "owner");
     const currentOwnerRows = this.sql
       .exec(
         "SELECT user_id, joined_at FROM members WHERE role = ? LIMIT 1",
@@ -8775,7 +8882,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       "admin",
       currentOwner,
     );
-    this.log("ownership_transferred", actorId, newOwnerId, {
+    this.#log("ownership_transferred", actorId, newOwnerId, {
       from_user_id: currentOwner,
     });
     this.markMirrorDirty("org_membership", newOwnerId);
@@ -8791,15 +8898,16 @@ export class OrgDO extends DurableObject<DOEnv> {
     info.archived = true;
     info.archived_at = Date.now();
     info.archived_by = actorId;
-    await this.setInfo(info);
-    this.log("org_archived", actorId);
+    await this.#setInfo(info);
+    this.#log("org_archived", actorId);
   }
 
   /**
    * Permanently delete all organization data from this Durable Object.
    * This is intended for superuser-only test account resets.
    */
-  async hardDeleteOrg(actorId: string): Promise<void> {
+  async hardDeleteOrg(actorId: string, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.hardDeleteOrg", capability);
     const info = await this.getInfo();
     if (!info) {
       return;
@@ -8812,7 +8920,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       // Best-effort slug cleanup.
     }
     try {
-      await this.unindexOrg(info.id);
+      await this.#unindexOrg(info.id);
     } catch {
       // Best-effort cleanup; stale index only affects enumeration.
     }
@@ -8833,7 +8941,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_message_receipts"));
     ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_daily_usage"));
     ignoreMissingAllowanceTable(() => this.sql.exec("DELETE FROM camel_code_limit_notices"));
-    this.deleteRuntimeAgents(
+    this.#deleteRuntimeAgents(
       this.sql.exec<{ agent_id: string; runtime_version: "v1" | "v2" | null }>(
         "SELECT agent_id, runtime_version FROM thread_runtime WHERE agent_id IS NOT NULL",
       ).toArray().map((row) => ({ agentId: row.agent_id, runtimeVersion: row.runtime_version })),
@@ -8937,7 +9045,7 @@ export class OrgDO extends DurableObject<DOEnv> {
    * Get all threads across all workspaces in this org
    */
   getThreads(): OrgThread[] {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
     return this.sql
       .exec(
         `SELECT ${THREAD_LIST_SELECT_COLUMNS} FROM threads ORDER BY updated_at DESC`,
@@ -8949,7 +9057,7 @@ export class OrgDO extends DurableObject<DOEnv> {
    * Get threads for a specific workspace
    */
   getThreadsByWorkspace(workspaceId: string): OrgThread[] {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
     return this.sql
       .exec(
         `SELECT ${THREAD_LIST_SELECT_COLUMNS} FROM threads WHERE workspace_id = ? ORDER BY updated_at DESC`,
@@ -8968,7 +9076,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     createdBy?: string,
     searchQuery?: string,
   ): { items: OrgThread[]; total: number; offset: number; limit: number } {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
     const resolvedOffset = Math.max(0, Math.floor(offset));
     const resolvedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
 
@@ -8989,7 +9097,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       searchQuery,
     );
     if (includeAskLog) {
-      this.backfillThreadSearchMetadataBatch();
+      this.#backfillThreadSearchMetadataBatch();
     }
 
     const whereSql =
@@ -9030,7 +9138,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     createdBy?: string,
     searchQuery?: string,
   ): { items: OrgThread[]; total: number; offset: number; limit: number } {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
     const resolvedOffset = Math.max(0, Math.floor(offset));
     const resolvedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
 
@@ -9057,7 +9165,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       searchQuery,
     );
     if (includeAskLog) {
-      this.backfillThreadSearchMetadataBatch();
+      this.#backfillThreadSearchMetadataBatch();
     }
 
     const whereSql = whereClauses.join(" AND ");
@@ -9095,7 +9203,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     thread_count: number;
     latest_updated_at: number;
   }> {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
 
     const whereClauses: string[] = [];
     const params: string[] = [];
@@ -9128,7 +9236,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     thread_count: number;
     latest_updated_at: number;
   }> {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
 
     if (workspaceIds.length === 0) {
       return [];
@@ -9190,7 +9298,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const channelConversationId = options.channelConversationId?.trim() || null;
     const channelMessageId = options.channelMessageId?.trim() || null;
     const modelHistory = JSON.stringify([normalizedModel]);
-    this.recordThreadCreateStage("prepared", startedAt, ids, {
+    this.#recordThreadCreateStage("prepared", startedAt, ids, {
       size: msg?.length ?? 0,
     });
 
@@ -9239,12 +9347,12 @@ export class OrgDO extends DurableObject<DOEnv> {
         now,
       );
       this.markMirrorDirty("thread", id);
-      this.recordThreadCreateStage("thread_inserted", insertStartedAt, ids, {
+      this.#recordThreadCreateStage("thread_inserted", insertStartedAt, ids, {
         size: msg?.length ?? 0,
       });
     } catch (error) {
       console.error("[OrgDO] failed to insert thread", error);
-      this.recordThreadCreateError("thread_insert", insertStartedAt, error, ids);
+      this.#recordThreadCreateError("thread_insert", insertStartedAt, error, ids);
       throw error;
     }
 
@@ -9281,13 +9389,13 @@ export class OrgDO extends DurableObject<DOEnv> {
     };
 
     const scheduleStartedAt = Date.now();
-    this.scheduleThreadCreateSideEffects(thread, creator, {
+    this.#scheduleThreadCreateSideEffects(thread, creator, {
       workspace_id: workspaceId,
       title: t,
       source,
       channel_kind: channelKind,
     });
-    this.recordThreadCreateStage("side_effects_scheduled", scheduleStartedAt, ids);
+    this.#recordThreadCreateStage("side_effects_scheduled", scheduleStartedAt, ids);
     return thread;
   }
 
@@ -9295,11 +9403,11 @@ export class OrgDO extends DurableObject<DOEnv> {
    * Get a thread by ID
    */
   getThread(id: string): OrgThread | null {
-    return this.selectThreadById(id, false);
+    return this.#selectThreadById(id, false);
   }
 
-  private selectThreadById(id: string, includeAskLog: boolean): OrgThread | null {
-    this.ensureThreadSchemaColumns();
+  #selectThreadById(id: string, includeAskLog: boolean): OrgThread | null {
+    this.#ensureThreadSchemaColumns();
     const selectColumns = includeAskLog
       ? THREAD_INTERNAL_ASK_LOG_SELECT_COLUMNS
       : THREAD_LIST_SELECT_COLUMNS;
@@ -9321,7 +9429,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   getThreadsByIds(workspaceId: string, ids: string[]): OrgThread[] {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
     const normalizedWorkspaceId = workspaceId.trim();
     const uniqueIds = Array.from(
       new Set(ids.map((id) => id.trim()).filter(Boolean)),
@@ -9474,15 +9582,15 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   // Test helper RPC: simulate constructor migration path on an existing OrgDO.
   async remigrate(): Promise<void> {
-    this.migrate();
+    this.#migrate();
   }
 
   // Test helper RPC: advance the lazy V46 data migration by one bounded batch.
   async runThreadSearchBackfillBatchForTest(
     batchSize = THREAD_SEARCH_BACKFILL_BATCH_SIZE,
   ): Promise<{ processed: number; complete: boolean }> {
-    this.ensureThreadSchemaColumns();
-    return this.backfillThreadSearchMetadataBatch(batchSize);
+    this.#ensureThreadSchemaColumns();
+    return this.#backfillThreadSearchMetadataBatch(batchSize);
   }
 
   // Test helper RPC: simulate a workspace that has not crossed the tenant-data
@@ -9490,8 +9598,8 @@ export class OrgDO extends DurableObject<DOEnv> {
   async clearWorkspaceTenantMigrationMarkersForTest(
     workspaceId: string,
   ): Promise<void> {
-    this.ctx.storage.kv.delete(this.workspaceAccessMigrationKey(workspaceId));
-    this.ctx.storage.kv.delete(this.workspaceIntegrationsMigrationKey(workspaceId));
+    this.ctx.storage.kv.delete(this.#workspaceAccessMigrationKey(workspaceId));
+    this.ctx.storage.kv.delete(this.#workspaceIntegrationsMigrationKey(workspaceId));
   }
 
   /**
@@ -9509,7 +9617,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       id,
     );
     if (actorId) {
-      this.log("thread_updated", actorId, id, { title });
+      this.#log("thread_updated", actorId, id, { title });
     }
     const updated = {
       ...existing,
@@ -9550,7 +9658,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       id,
     );
     if (actorId) {
-      this.log("thread_model_updated", actorId, id, {
+      this.#log("thread_model_updated", actorId, id, {
         model: normalizedModel,
       });
     }
@@ -9662,7 +9770,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
 
     if (actorId) {
-      this.log("thread_admin_updated", actorId, id, updates);
+      this.#log("thread_admin_updated", actorId, id, updates);
     }
 
     const updated = {
@@ -9701,23 +9809,23 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!existing) return false;
     const runtime = this.getThreadRuntime(id);
     const agentId = runtime?.agentId;
-    this.camelCodeAllowance.deleteThread(id);
+    this.#camelCodeAllowance.deleteThread(id);
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     this.markMirrorDirty("thread", id);
     this.sql.exec("DELETE FROM thread_runtime WHERE thread_id = ?", id);
     this.sql.exec("DELETE FROM thread_ui_state WHERE thread_id = ?", id);
     if (actorId) {
-      this.log("thread_deleted", actorId, id, {
+      this.#log("thread_deleted", actorId, id, {
         workspace_id: existing.workspace_id,
       });
     }
     // A runtime thread's transcript lives only on its agent: delete it too.
-    if (agentId) this.deleteRuntimeAgents([{ agentId, runtimeVersion: runtime?.runtimeVersion }]);
+    if (agentId) this.#deleteRuntimeAgents([{ agentId, runtimeVersion: runtime?.runtimeVersion }]);
     return true;
   }
 
   /** Delete deleted threads' agents on the runtime, in the background (a 404 is fine). */
-  private deleteRuntimeAgents(agents: Array<{ agentId: string; runtimeVersion?: "v1" | "v2" | null }>): void {
+  #deleteRuntimeAgents(agents: Array<{ agentId: string; runtimeVersion?: "v1" | "v2" | null }>): void {
     const runtimeEnv = this.env as unknown as KeyScopeEnv;
     const chatEnv = this.env as unknown as ChatEnv;
     if (agents.length === 0) return;
@@ -10032,7 +10140,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     message: string,
     source?: string | null,
   ): OrgThread | null {
-    const existing = this.selectThreadById(id, true);
+    const existing = this.#selectThreadById(id, true);
     if (!existing) return null;
     const now = Date.now();
     const lastUserMessage = normalizeThreadUserMessageText(message);
@@ -10101,7 +10209,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       createdAt: input.createdAt,
     });
     const now = event.created_at;
-    this.ensureThreadErrorEventSchema();
+    this.#ensureThreadErrorEventSchema();
     const inserted = this.sql.exec(
       "INSERT OR IGNORE INTO thread_error_events (id, thread_id, fingerprint, created_at) VALUES (?, ?, ?, ?)",
       event.id,
@@ -10156,7 +10264,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       last_chat_error_model: event.model,
     };
 
-    this.log("thread_chat_error_recorded", input.userId ?? "system", id, {
+    this.#log("thread_chat_error_recorded", input.userId ?? "system", id, {
       source: event.source,
       status: event.status,
       provider: event.provider,
@@ -10261,7 +10369,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     workspaceId: string,
     threadId: string,
   ): Promise<OrgChatWebSocketAccessResult> {
-    const info = this.getInfoSync();
+    const info = this.#getInfoSync();
     if (!info || info.archived) {
       return { ok: false, reason: "org_not_found" };
     }
@@ -10288,7 +10396,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       return { ok: false, reason: "forbidden" };
     }
 
-    const workspaceAccess = await this.resolveMemberWorkspaceAccess(
+    const workspaceAccess = await this.#resolveMemberWorkspaceAccess(
       workspaceId,
       userId,
       {
@@ -10346,7 +10454,7 @@ export class OrgDO extends DurableObject<DOEnv> {
    * Search threads by title across all workspaces in this org
    */
   searchThreads(query: string, limit = 50): OrgThread[] {
-    this.ensureThreadSchemaColumns();
+    this.#ensureThreadSchemaColumns();
     const resolvedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const searchPattern = `%${query}%`;
     return this.sql
@@ -10411,7 +10519,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         expires_at: Number(credentials.expires_at) || 0,
       } satisfies OpenAiSubscriptionCredentials);
       const encrypted = await encryptCredentials({ ...refreshed.credentials }, keys);
-      this.setOpenAiSubscription(
+      this.#setOpenAiSubscription(
         encrypted,
         refreshed.identity.email ?? current.account_email,
         refreshed.identity.planType ?? current.plan_type,
@@ -10420,7 +10528,17 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.#readOpenAiSubscription();
   }
 
-  setOpenAiSubscription(
+  async setOpenAiSubscription(
+    credentialsEncrypted: string,
+    accountEmail: string | null,
+    planType: string | null,
+    capability: DoRpcCapability,
+  ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.setOpenAiSubscription", capability);
+    return this.#setOpenAiSubscription(credentialsEncrypted, accountEmail, planType);
+  }
+
+  #setOpenAiSubscription(
     credentialsEncrypted: string,
     accountEmail: string | null,
     planType: string | null,
@@ -10443,7 +10561,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     );
   }
 
-  deleteOpenAiSubscription(): void {
+  async deleteOpenAiSubscription(capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.deleteOpenAiSubscription", capability);
     this.sql.exec("DELETE FROM openai_subscription WHERE id = 'active'");
   }
 
@@ -10469,12 +10588,14 @@ export class OrgDO extends DurableObject<DOEnv> {
     return rows.length > 0 ? rows[0] : null;
   }
 
-  setLlmProviderConfig(
+  async setLlmProviderConfig(
     provider: string,
     credentialsEncrypted: string,
     config: string,
     createdBy: string,
-  ): void {
+    capability: DoRpcCapability,
+  ): Promise<void> {
+    await assertDoRpcCapability(this.env, "OrgDO.setLlmProviderConfig", capability);
     const now = Date.now();
     this.sql.exec(
       `INSERT INTO llm_provider_config (id, provider, credentials_encrypted, config, created_by, created_at, updated_at)
@@ -10495,7 +10616,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.markMirrorDirty("org", "");
   }
 
-  deleteLlmProviderConfig(): boolean {
+  async deleteLlmProviderConfig(capability: DoRpcCapability): Promise<boolean> {
+    await assertDoRpcCapability(this.env, "OrgDO.deleteLlmProviderConfig", capability);
     this.sql.exec("DELETE FROM llm_provider_config WHERE id = 'active'");
     this.markMirrorDirty("org", "");
     return true;
@@ -10505,7 +10627,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   async notifyByokChanged(): Promise<number> {
     const env = this.env as unknown as KeyScopeEnv;
     const chatEnv = this.env as unknown as ChatEnv;
-    const orgId = this.getInfoSync()?.id;
+    const orgId = this.#getInfoSync()?.id;
     const providerConfig = this.#readLlmProviderConfig();
     if (orgId && env.AGENT_RUNTIME_API_TOKEN && env.AGENT_RUNTIME_URL) {
       this.ctx.waitUntil(
@@ -10619,7 +10741,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const resetAtMs = nextUtcDayStart(now);
     const userId = usageText(input.user_id) || "org";
     const idempotencyKey = usageText(input.idempotency_key);
-    const info = this.getInfoSync();
+    const info = this.#getInfoSync();
     const policy = getCapabilityAllowancePolicy(
       input.capability,
       info?.billing_plan,
@@ -10776,7 +10898,7 @@ export class OrgDO extends DurableObject<DOEnv> {
             cacheReadInputTokens: cacheReadTokens,
           }));
     const strictCost = usageKind === "llm"
-      ? this.usageControls.resolveStrictCost({
+      ? this.#usageControls.resolveStrictCost({
           provider,
           model,
           input_tokens: inputTokens,
@@ -10923,7 +11045,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       )
       .one();
     return {
-      org_id: this.getInfoSync()?.id ?? "",
+      org_id: this.#getInfoSync()?.id ?? "",
       total_cost_usd: Number(row?.total_cost_usd ?? 0),
       total_requests: Number(row?.total_requests ?? 0),
       total_input_tokens: Number(row?.total_input_tokens ?? 0),
@@ -11064,7 +11186,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }));
     const hasMore = rows.length > limit;
     return {
-      org_id: this.getInfoSync()?.id ?? "",
+      org_id: this.#getInfoSync()?.id ?? "",
       entries,
       count: entries.length,
       has_more: hasMore,
@@ -11111,7 +11233,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       )
       .one();
     return {
-      org_id: this.getInfoSync()?.id ?? "",
+      org_id: this.#getInfoSync()?.id ?? "",
       total_cost_usd: Number(row?.total_cost_usd ?? 0),
       total_requests: Number(row?.total_requests ?? 0),
       total_input_tokens: Number(row?.total_input_tokens ?? 0),
@@ -11126,17 +11248,17 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   getUsageLogAggregate(query: UsageAggregateQuery = {}): UsageAggregateResult {
-    return this.usageControls.getAggregate(query);
+    return this.#usageControls.getAggregate(query);
   }
 
   checkUserLlmUsageAccess(
     input: CheckUserLlmUsageAccessInput,
   ): UserLlmUsageAccessResult {
-    return this.usageControls.checkAccess(input);
+    return this.#usageControls.checkAccess(input);
   }
 
-  private camelCodeAllowanceState(input: CamelCodeDailyAllowanceInput): CamelCodeAllowanceState {
-    const org = input.orgInfo ?? this.getInfoSync();
+  #camelCodeAllowanceState(input: CamelCodeDailyAllowanceInput): CamelCodeAllowanceState {
+    const org = input.orgInfo ?? this.#getInfoSync();
     if (!org) throw new Error("Organization not found");
     // A caller supplies the snapshot already fetched by turn preparation. This
     // method remains the sole RPC for allowance, recovery and exemption state.
@@ -11171,13 +11293,13 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   getCamelCodeDailyAllowance(input: number | CamelCodeDailyAllowanceInput = {}) {
     const options = typeof input === "number" ? { nowMs: input } : input;
-    const state = this.camelCodeAllowanceState(options);
-    const snapshot = this.camelCodeAllowance.get(options.nowMs ?? Date.now(), state);
+    const state = this.#camelCodeAllowanceState(options);
+    const snapshot = this.#camelCodeAllowance.get(options.nowMs ?? Date.now(), state);
     return options.observe ? { ...snapshot, limit: null, remaining: null } : snapshot;
   }
 
   reserveCamelCodeDailyMessage(input: ReserveCamelCodeDailyMessageInput) {
-    const state = this.camelCodeAllowanceState(input);
+    const state = this.#camelCodeAllowanceState(input);
     if (state.exempt) {
       recordObservabilityEvent(this.env, {
         event: "camel_code_daily_limit_exemption",
@@ -11191,40 +11313,42 @@ export class OrgDO extends DurableObject<DOEnv> {
         count: 1,
       });
     }
-    return this.camelCodeAllowance.reserve(input, state);
+    return this.#camelCodeAllowance.reserve(input, state);
   }
 
   hasCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
-    return this.camelCodeAllowance.hasLimitNotice(input);
+    return this.#camelCodeAllowance.hasLimitNotice(input);
   }
 
   claimCamelCodeLimitNotice(input: ClaimCamelCodeLimitNoticeInput): boolean {
-    return this.camelCodeAllowance.claimLimitNotice(input);
+    return this.#camelCodeAllowance.claimLimitNotice(input);
   }
 
   settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput): void {
-    this.camelCodeAllowance.settle(input);
+    this.#camelCodeAllowance.settle(input);
   }
 
   getUserLlmUsageReport(query: UserLlmUsageReportQuery): UserLlmUsageReport {
-    return this.usageControls.getUserReport(query);
+    return this.#usageControls.getUserReport(query);
   }
 
   getUserLlmUsageLimits(userId: string, nowMs = Date.now()) {
     return {
-      org_id: this.getInfoSync()?.id ?? "",
+      org_id: this.#getInfoSync()?.id ?? "",
       user_id: usageText(userId),
-      limits: this.usageControls.getUserLimits(userId),
-      status: this.usageControls.getLimitStatus(userId, nowMs),
+      limits: this.#usageControls.getUserLimits(userId),
+      status: this.#usageControls.getLimitStatus(userId, nowMs),
     };
   }
 
-  setUserLlmUsageLimits(
+  async setUserLlmUsageLimits(
     userId: string,
     limits: UserLlmUsageLimitInput[],
-    updatedBy = "admin_api_key",
+    updatedBy: string,
+    capability: DoRpcCapability,
   ) {
-    this.usageControls.replaceUserLimits(userId, limits, updatedBy);
+    await assertDoRpcCapability(this.env, "OrgDO.setUserLlmUsageLimits", capability);
+    this.#usageControls.replaceUserLimits(userId, limits, updatedBy);
     const response = this.getUserLlmUsageLimits(userId);
     recordObservabilityEvent(this.env, {
       event: "user_llm_usage_limit_updated",
@@ -11239,14 +11363,16 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   getLlmUsagePricing(): LlmPricingResponse {
-    return this.usageControls.getPricing();
+    return this.#usageControls.getPricing();
   }
 
-  setLlmUsagePricing(
+  async setLlmUsagePricing(
     prices: LlmModelPricingInput[],
     updatedBy = "admin_api_key",
-  ): LlmPricingResponse {
-    const response = this.usageControls.replacePricing(prices, updatedBy);
+    capability: DoRpcCapability,
+  ): Promise<LlmPricingResponse> {
+    await assertDoRpcCapability(this.env, "OrgDO.setLlmUsagePricing", capability);
+    const response = this.#usageControls.replacePricing(prices, updatedBy);
     recordObservabilityEvent(this.env, {
       event: "llm_usage_pricing_updated",
       component: "org_do",
@@ -11266,12 +11392,13 @@ export class OrgDO extends DurableObject<DOEnv> {
       .one();
     const parsed = row?.limits_json ? JSON.parse(row.limits_json) : [];
     return {
-      org_id: this.getInfoSync()?.id ?? "",
+      org_id: this.#getInfoSync()?.id ?? "",
       limits: Array.isArray(parsed) ? parsed : [],
     };
   }
 
-  setUsageLimits(limits: OrgUsageLimits["limits"]): OrgUsageLimits {
+  async setUsageLimits(limits: OrgUsageLimits["limits"], capability: DoRpcCapability): Promise<OrgUsageLimits> {
+    await assertDoRpcCapability(this.env, "OrgDO.setUsageLimits", capability);
     const normalized = Array.isArray(limits)
       ? limits.flatMap((limit) => {
           const windowHours = Number(limit.window_hours);
@@ -11305,7 +11432,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       Date.now(),
     );
     return {
-      org_id: this.getInfoSync()?.id ?? "",
+      org_id: this.#getInfoSync()?.id ?? "",
       limits: normalized,
     };
   }

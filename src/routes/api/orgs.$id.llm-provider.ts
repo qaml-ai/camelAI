@@ -176,6 +176,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         encrypted,
         result.identity.email,
         result.identity.planType,
+        await mintDoRpcCapability(env, "OrgDO.setOpenAiSubscription"),
       );
       waitUntil(
         orgStub.notifyByokChanged().catch((error: unknown) => {
@@ -199,7 +200,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
   if (intent === 'deleteOpenAiSubscription') {
     const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    await orgStub.deleteOpenAiSubscription();
+    await orgStub.deleteOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.deleteOpenAiSubscription"));
     waitUntil(
       orgStub.notifyByokChanged().catch((error: unknown) => {
         console.error('[llm-provider] Failed to notify threads after OpenAI subscription disconnect:', error);
@@ -240,7 +241,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
       if (apiKey) {
         const encrypted = await encryptCredentials({ api_key: apiKey }, env);
-        await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id);
+        await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id, await mintDoRpcCapability(env, "OrgDO.setLlmProviderConfig"));
         notifyByokChanged();
         return Response.json({ success: true, key_hint: keyHint(apiKey) });
       }
@@ -253,7 +254,8 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         provider,
         existing.credentials_encrypted,
         config,
-        authContext.user.id
+        authContext.user.id,
+        await mintDoRpcCapability(env, "OrgDO.setLlmProviderConfig"),
       );
       notifyByokChanged();
       return Response.json({ success: true });
@@ -278,7 +280,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           { bearer_token: bearerToken },
           env
         );
-        await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id);
+        await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id, await mintDoRpcCapability(env, "OrgDO.setLlmProviderConfig"));
         notifyByokChanged();
         return Response.json({ success: true, key_hint: keyHint(bearerToken) });
       }
@@ -292,7 +294,8 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         provider,
         existing.credentials_encrypted,
         config,
-        authContext.user.id
+        authContext.user.id,
+        await mintDoRpcCapability(env, "OrgDO.setLlmProviderConfig"),
       );
       notifyByokChanged();
       return Response.json({ success: true });
@@ -356,7 +359,8 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           custom_auth_type: customAuthType as 'bearer' | 'x-api-key',
           custom_api: customApi as 'openai-completions' | 'openai-responses' | 'anthropic-messages',
         }),
-        authContext.user.id
+        authContext.user.id,
+        await mintDoRpcCapability(env, "OrgDO.setLlmProviderConfig"),
       );
       notifyByokChanged();
       return Response.json({ success: true, key_hint: keyHint(apiKey) });
@@ -385,7 +389,8 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         provider,
         encrypted,
         stringifyStoredLlmProviderConfig({}),
-        authContext.user.id
+        authContext.user.id,
+        await mintDoRpcCapability(env, "OrgDO.setLlmProviderConfig"),
       );
       notifyByokChanged();
       return Response.json({ success: true, key_hint: keyHint(apiKey) });
@@ -397,7 +402,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   if (intent === 'deleteProvider') {
     const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
     const existing = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
-    await orgStub.deleteLlmProviderConfig();
+    await orgStub.deleteLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.deleteLlmProviderConfig"));
     if (!existing?.provider) {
       return Response.json({ success: true });
     }

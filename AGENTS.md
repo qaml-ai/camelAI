@@ -245,6 +245,8 @@ this.ctx.storage.kv.put("key", value);
 const value = this.ctx.storage.kv.get("key");
 ```
 
+Every prototype method of a DO or exported `WorkerEntrypoint` is RPC-callable by any Worker in the Cloudflare account (TS `private` is not a boundary). Keep internals `#private`; gate secret-returning or security-sensitive writes with `src/lib/do-rpc-capability.ts` (callers mint per method; loopback entrypoints carry it in `ctx.props` via `gateEntrypointMethods`). `workers/main/tests/do-rpc-capability.test.ts` fails on any unclassified UserDO/OrgDO/WorkspaceDO method.
+
 Do not use legacy async DO storage (`await ctx.storage.get/put`) in new code. Do not use module-level mutable `Map`, `Set`, or singleton instance caches in Worker code; isolate reuse can leak stale state across requests.
 
 For background work in Workers, import `waitUntil` from `cloudflare:workers` and catch/log failures:

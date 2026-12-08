@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import { randomBytes } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { createSessionCookieHeader } from "../../../../src/lib/cookies.server";
@@ -89,7 +90,7 @@ export async function mintScanLoginToken(env: Env) {
   const token = randomBytes(32).toString("base64url");
   const hash = await scanLoginTokenHash(config.secret, token);
   const user = env.USER.get(env.USER.idFromName(account.id));
-  if (!await user.storeScanLoginToken(account, hash)) return null;
+  if (!await user.storeScanLoginToken(account, hash, await mintDoRpcCapability(env, "UserDO.storeScanLoginToken"))) return null;
   return { token, hashPrefix: hash.slice(0, 12), expiresInSeconds: SCAN_LOGIN_TTL_SECONDS };
 }
 

@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import type { Route } from "./+types/auth.forgot-password";
 import { getEnv } from "@/lib/cloudflare.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
@@ -52,7 +53,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     }
 
     const nonce = crypto.randomUUID();
-    await userStub.setPasswordResetNonce(nonce);
+    await userStub.setPasswordResetNonce(nonce, await mintDoRpcCapability(env, "UserDO.setPasswordResetNonce"));
 
     waitUntil(
       sendUserPasswordResetEmail({

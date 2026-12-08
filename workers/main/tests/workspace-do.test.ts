@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * Workspace Durable Object tests using Cloudflare Vitest pool
  *
@@ -113,7 +114,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
         actorId: string,
       ): Promise<void>;
     }>;
-    await workspaceStub.setMemberAccess(memberId, 'none', ownerId);
+    await workspaceStub.setMemberAccess(memberId, 'none', ownerId, await doCap("WorkspaceDO.setMemberAccess"));
 
     const audit = await getWorkspaceAuditLog(testEnv, workspace.id);
     expect(audit).toContainEqual({
@@ -348,7 +349,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     expect(workspace).toBeDefined();
 
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    await orgStub.setWorkspaceAccess(workspace.id, memberId, 'none', ownerId);
+    await orgStub.setWorkspaceAccess(workspace.id, memberId, 'none', ownerId, undefined, await doCap("OrgDO.setWorkspaceAccess"));
 
     const access = await getWorkspaceAccess(testEnv, workspace.id, memberId);
     expect(access).toBe('none');
@@ -372,7 +373,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     await orgStub.clearWorkspaceTenantMigrationMarkersForTest(workspace.id);
 
     const workspaceStub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace.id));
-    await workspaceStub.setMemberAccess(memberId, 'none', ownerId);
+    await workspaceStub.setMemberAccess(memberId, 'none', ownerId, await doCap("WorkspaceDO.setMemberAccess"));
 
     const memberWorkspaces = await listUserWorkspaces(testEnv, memberId, org.id);
     expect(memberWorkspaces.some((entry) => entry.id === workspace.id)).toBe(false);
@@ -401,7 +402,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
       ]),
     );
 
-    await workspaceStub.setMemberAccess(memberId, 'none', ownerId);
+    await workspaceStub.setMemberAccess(memberId, 'none', ownerId, await doCap("WorkspaceDO.setMemberAccess"));
     await expect(getWorkspaceAccess(testEnv, workspace.id, memberId)).resolves.toBe('full');
   });
 
@@ -419,7 +420,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     expect(workspace).toBeDefined();
 
     const workspaceStub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace.id));
-    await workspaceStub.setMemberAccess(memberId, 'none', ownerId);
+    await workspaceStub.setMemberAccess(memberId, 'none', ownerId, await doCap("WorkspaceDO.setMemberAccess"));
 
     const memberWorkspaces = await listUserWorkspaces(testEnv, memberId, org.id);
     expect(memberWorkspaces.some((entry) => entry.id === workspace.id)).toBe(true);
@@ -443,6 +444,8 @@ describe('Workspace DO (full-stack with DOs)', () => {
       JSON.stringify({ base_id: 'app123' }),
       'encrypted-secret',
       userId,
+      undefined,
+      await doCap('WorkspaceDO.createIntegration'),
     );
 
     const integrations = await getWorkspaceIntegrations(testEnv, workspace.id);
@@ -473,6 +476,8 @@ describe('Workspace DO (full-stack with DOs)', () => {
       JSON.stringify({ base_id: 'app456' }),
       'encrypted-secret',
       userId,
+      undefined,
+      await doCap('WorkspaceDO.createIntegration'),
     );
 
     await expect(

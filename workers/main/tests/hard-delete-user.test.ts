@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
 import { hardDeleteAdminUserWithEnv } from '../../../src/lib/auth-do.server';
@@ -79,7 +80,7 @@ describe('hardDeleteAdminUserWithEnv', () => {
     const tenantUserId = crypto.randomUUID();
     await testEnv.USER.get(
       testEnv.USER.idFromName(tenantUserId),
-    ).createUserFromEnterpriseSso(tenantUserId, email, 'Tenant User');
+    ).createUserFromEnterpriseSso(tenantUserId, email, 'Tenant User', await doCap("UserDO.createUserFromEnterpriseSso"));
     // The legacy worker-test helper stores the unprefixed compatibility key;
     // production auth uses the namespaced email key.
     await testEnv.EMAIL_TO_USER.put(`email:${email}`, globalUserId);

@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it, vi } from 'vitest';
 import { env } from 'cloudflare:test';
 import { createUser, type TestEnv } from './test-helpers';
@@ -55,7 +56,7 @@ it.each(['https://user:password@example.com/callback', 'https://example.com/call
 it('does not replace a linked provider subject during concurrent linking', async () => {
   const { user } = await createUser(testEnv, `${crypto.randomUUID()}@example.com`, 'Password123!', 'OAuth Test');
   const stub = testEnv.USER.get(testEnv.USER.idFromName(user.id));
-  const outcomes = await Promise.allSettled([stub.linkOAuthProvider('google', 'first'), stub.linkOAuthProvider('google', 'second')]);
+  const outcomes = await Promise.allSettled([stub.linkOAuthProvider('google', 'first', await doCap("UserDO.linkOAuthProvider")), stub.linkOAuthProvider('google', 'second')]);
   expect(outcomes.filter(result => result.status === 'fulfilled')).toHaveLength(1);
   const linked = await stub.getOAuthProvider('google');
   expect(['first', 'second']).toContain(linked?.provider_id);

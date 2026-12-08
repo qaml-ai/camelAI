@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
@@ -17,6 +18,7 @@ describe("OrgDO OpenAI subscription", () => {
       "encrypted-credentials",
       "person@example.com",
       "plus",
+      await doCap("OrgDO.setOpenAiSubscription"),
     );
 
     expect(await orgStub.getOpenAiSubscription(await mintDoRpcCapability(testEnv, 'OrgDO.getOpenAiSubscription'))).toMatchObject({
@@ -25,7 +27,7 @@ describe("OrgDO OpenAI subscription", () => {
       plan_type: "plus",
     });
 
-    await orgStub.deleteOpenAiSubscription();
+    await orgStub.deleteOpenAiSubscription(await doCap("OrgDO.deleteOpenAiSubscription"));
     expect(await orgStub.getOpenAiSubscription(await mintDoRpcCapability(testEnv, 'OrgDO.getOpenAiSubscription'))).toBeNull();
   });
 });

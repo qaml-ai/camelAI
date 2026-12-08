@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect, useRef, useState } from "react";
 import {
   redirect,
@@ -474,7 +475,7 @@ export async function action({ request, context }: Route.ActionArgs) {
             billing_seat_count: 1,
             billing_subscription_id: null,
             billing_subscription_status: null,
-          });
+          }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
           return { planChanged: true };
         }
         return { error: "You are already on Pay as you go." };

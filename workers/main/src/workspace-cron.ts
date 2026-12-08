@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { DurableObject } from "cloudflare:workers";
 import { readExportSqlPage } from "./org-export.js";
 import { wrapWorkflowBinding } from "@cloudflare/dynamic-workflows";
@@ -341,6 +342,7 @@ export interface ValidateDeterministicAutomationResult {
 
 export interface WorkspaceCronEnv {
   ORG: DurableObjectNamespace<OrgDO>;
+  DO_RPC_CAPABILITY_KEY?: string;
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
   WORKSPACE_FS: DurableObjectNamespace<WorkspaceFilesystemDO>;
   R2_BUCKET: R2Bucket;
@@ -1009,8 +1011,8 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
       orgPickerConfig,
       workspacePickerConfig,
     ] = await Promise.all([
-      retryTransientDurableObjectRead("OrgDO.getLlmProviderConfig", () =>
-        Promise.resolve(orgStub.getLlmProviderConfig()),
+      retryTransientDurableObjectRead("OrgDO.getLlmProviderConfig", async () =>
+        orgStub.getLlmProviderConfig(await mintDoRpcCapability(this.env, "OrgDO.getLlmProviderConfig")),
       ),
       readOrgModelPickerConfig(orgStub),
       readWorkspaceModelPickerConfig(workspaceStub),

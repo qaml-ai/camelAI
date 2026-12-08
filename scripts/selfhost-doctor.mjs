@@ -61,13 +61,14 @@ await check("env file", async () => {
   for (const key of [
     "TOKEN_SIGNING_SECRET",
     "INTEGRATION_SECRET_KEY",
+    "DO_RPC_CAPABILITY_KEY",
     "LOCAL_ARTIFACTS_SECRET",
     "ADMIN_API_KEY",
   ]) {
     if (!env[key]) {
       fail(
-        key === "ADMIN_API_KEY"
-          ? "missing ADMIN_API_KEY; run `bun run selfhost:migrate-secrets`"
+        key === "ADMIN_API_KEY" || key === "DO_RPC_CAPABILITY_KEY"
+          ? `missing ${key}; run \`bun run selfhost:migrate-secrets\``
           : `missing ${key}`,
       );
     }

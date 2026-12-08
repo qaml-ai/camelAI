@@ -158,6 +158,7 @@ function setup(
     R2_BUCKET: { get: r2Get },
     USER_APP_LOADER: { get: loadWorker },
     ORG: getAppEnvVarsForDeploy && { idFromName: (name: string) => name, get: () => ({ getAppEnvVarsForDeploy }) },
+    DO_RPC_CAPABILITY_KEY: "dispatcher-runtime-test-capability-key",
     MAIN_APP_BROKER: broker,
     APP_QUOTA: appQuota,
     APP_TIER_QUOTA_MODE: quotaMode,

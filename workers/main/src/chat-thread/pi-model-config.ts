@@ -4,6 +4,7 @@
 // gateway) and catalog lookups. Sibling steps arrive as injected
 // callbacks so ChatThreadDO's thin delegates keep routing through `this`
 // (preserving the DO-internal call surface and its test seams).
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import type { Model } from "@earendil-works/pi-ai";
 import type {
   ChatContextState,
@@ -42,9 +43,7 @@ export function primaryPiThinkingLevel(
     : "medium";
 }
 
-export type LlmProviderConfigRecord = ReturnType<
-  import("../identity/org-do").OrgDO["getLlmProviderConfig"]
->;
+export type LlmProviderConfigRecord = import("../identity/org-do").LlmProviderConfigRow | null;
 
 export interface PiRequestConfig {
   apiKey: string;
@@ -595,7 +594,7 @@ export async function resolveCurrentByokCredentials(
     | undefined;
   if (options.includeOpenAiSubscription) {
     const orgStub = env.ORG.get(env.ORG.idFromName(context.orgId));
-    const storedSubscription = await orgStub.getFreshOpenAiSubscription();
+    const storedSubscription = await orgStub.getFreshOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getFreshOpenAiSubscription"));
     if (storedSubscription) {
       const creds = await decryptCredentials<Record<string, string>>(
         storedSubscription.credentials_encrypted,

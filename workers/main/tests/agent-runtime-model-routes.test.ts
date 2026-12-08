@@ -42,6 +42,7 @@ describe("runtimeModelRoute", () => {
     };
     const env = {
       CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "token",
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: { idFromName: (id: string) => id, get: () => orgStub },
     } as unknown as Parameters<typeof resolveThreadRuntimeRoute>[0];
     const context = { orgId: "org1", workspaceId: "ws1", threadId: "t1" } as Parameters<typeof resolveThreadRuntimeRoute>[1];
@@ -78,6 +79,7 @@ describe("runtimeModelRoute", () => {
     };
     const env = {
       CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "token",
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: { idFromName: (id: string) => id, get: () => orgStub },
     } as unknown as Parameters<typeof resolveThreadRuntimeRoute>[0];
     const context = { orgId: "org1", workspaceId: "ws1", threadId: "t1" } as Parameters<typeof resolveThreadRuntimeRoute>[1];

@@ -6,6 +6,7 @@
  * the run may use. ChatThreadDO's `prepareRuntimeRun` does the same for
  * runtime threads it still hosts; the thread-model choice is shared.
  */
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import type { Model } from "@earendil-works/pi-ai";
 import {
   CAMEL_CODE_LLM_MODEL,
@@ -114,7 +115,7 @@ export interface ThreadRuntimeRoute {
 
 type OrgStub = {
   getThread(id: string): Promise<{ model?: unknown; workspace_id?: unknown } | null>;
-  getLlmProviderConfig(): Promise<LlmProviderConfigRecord>;
+  getLlmProviderConfig(capability: string): Promise<LlmProviderConfigRecord>;
   getInfo(): Promise<Organization | null>;
   updateThreadModel(id: string, model: LlmModel, actorId?: string, expectedModel?: LlmModel): Promise<{ model: string } | null>;
   getCreditChargeableSpendUsd(): Promise<number>;
@@ -140,7 +141,7 @@ export async function resolveThreadRuntimeRoute(
   const org = orgStub(env, context.orgId);
   const [thread, llmProviderRecord, orgInfo] = await Promise.all([
     options.selectedModel ? null : org.getThread(context.threadId),
-    org.getLlmProviderConfig(),
+    org.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig")),
     org.getInfo(),
   ]);
   let threadModel = options.selectedModel ?? storedThreadModel(env, { thread, workspaceId: context.workspaceId, llmProviderRecord, orgInfo });

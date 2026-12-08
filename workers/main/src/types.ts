@@ -118,6 +118,7 @@ export interface Env
   SALESFORCE_CLIENT_ID?: string;
   SALESFORCE_CLIENT_SECRET?: string;
   INTEGRATION_SECRET_KEY: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   // Hosted agent runtime (routes/agent-mcp.ts): the tenant its identity tokens
   // must name, and the audience to expect when sitting behind a proxy.
   // AGENT_RUNTIME_URL (its JWKS) is on ChatEnv.

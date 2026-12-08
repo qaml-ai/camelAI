@@ -115,6 +115,7 @@ function baseEnv(args: {
         values.delete(key);
       }),
     },
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
     ORG: {
       idFromName: vi.fn((id: string) => id),
       get: vi.fn(() => orgStub),

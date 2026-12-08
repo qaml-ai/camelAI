@@ -120,6 +120,7 @@ describe("Discord proactive outbound idempotency", () => {
     fake.markThreadChannelUsedBestEffort = vi.fn(async () => undefined);
     fake.env = {
       DISCORD_BRIDGE: { fetch: bridgeFetch },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: (id: string) => id,
         get: () => ({

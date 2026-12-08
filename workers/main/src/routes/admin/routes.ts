@@ -12,6 +12,7 @@
  * in index.ts — they only handle routing and business logic.
  */
 
+import { mintDoRpcCapability } from "../../../../../src/lib/do-rpc-capability";
 import { Hono } from "hono";
 import { openApi } from "hono-zod-openapi";
 import { z } from "zod";
@@ -440,7 +441,7 @@ function toDashboardTopOrgItem(
 
 async function getAdminOrgLlmProvider(env: Env, orgId: string) {
   const orgStub = getOrgStub(env, orgId);
-  const record = await orgStub.getLlmProviderConfig();
+  const record = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
   if (!record) return null;
 
   return buildPublicLlmProviderConfig(record, env.INTEGRATION_SECRET_KEY);

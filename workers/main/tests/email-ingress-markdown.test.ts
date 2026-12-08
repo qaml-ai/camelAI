@@ -152,7 +152,7 @@ describe('handleWorkspaceEmailIngress channel enqueue', () => {
       rawBody: 'Can you summarize this?',
     });
 
-    const env = {
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       WORKSPACE_EMAIL_DOMAIN: 'mail.camelai.com',
       EMAIL_TO_USER: {
         get: vi.fn().mockResolvedValue('user-1'),

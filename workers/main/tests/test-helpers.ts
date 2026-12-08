@@ -10,6 +10,7 @@
  * remain as shadow logic here.
  */
 
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import type { UserDO, OrgDO, OrgRole, User } from '../src/auth';
 import type { WorkspaceDO, Workspace, WorkspaceAccessLevel as WorkspaceAccessLevelDO } from '../src/workspace';
@@ -48,6 +49,7 @@ export interface TestEnv {
   SESSIONS: KVNamespace;
   APP_KV: KVNamespace;
   INTEGRATION_SECRET_KEY?: string;
+  DO_RPC_CAPABILITY_KEY?: string;
 }
 
 // Helper to generate unique IDs
@@ -683,7 +685,11 @@ export async function updateWorkspaceIntegration(
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
   await orgStub.updateWorkspaceIntegration(workspaceId, integrationId, data, actorId);
   // Fetch the updated integration to return the new values
-  const updated = await orgStub.getWorkspaceIntegration(workspaceId, integrationId);
+  const updated = await orgStub.getWorkspaceIntegration(
+    workspaceId,
+    integrationId,
+    await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
+  );
   if (!updated) return null;
   return { name: updated.name };
 }
@@ -707,7 +713,10 @@ export async function getWorkspaceIntegrations(
   const workspace = await prodGetWorkspace(env as unknown as AuthEnv, workspaceId);
   if (!workspace) return [];
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
-  const integrations = await orgStub.getWorkspaceIntegrations(workspaceId);
+  const integrations = await orgStub.getWorkspaceIntegrations(
+    workspaceId,
+    await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegrations"),
+  );
   return integrations.map((i) => ({ id: i.id, name: i.name }));
 }
 

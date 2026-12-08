@@ -7,6 +7,7 @@ import type {
 } from '../../../src/types';
 import type { OrgDO } from './auth';
 import { decryptCredentials, encryptCredentials } from '../../../src/lib/integration-crypto';
+import { assertDoRpcCapability, type DoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { mintBigQueryAccessTokenFromServiceAccount, ServiceAccountTokenError } from './google-service-account';
 import type { WorkspaceCronDO } from './workspace-cron';
 import { generateEmailHandle } from '../../../src/lib/workspace-email';
@@ -217,6 +218,7 @@ export interface WorkspaceEnv {
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
   ORG: DurableObjectNamespace<OrgDO>;
   INTEGRATION_SECRET_KEY: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   // OAuth credentials for token refresh
   NOTION_CLIENT_ID?: string;
   NOTION_CLIENT_SECRET?: string;
@@ -1316,7 +1318,9 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
   }
 
-  async getIntegrations(): Promise<WorkspaceIntegrationRecord[]> {
+  /** Returns encrypted credential blobs: capability-gated (src/lib/do-rpc-capability.ts). */
+  async getIntegrations(capability: DoRpcCapability): Promise<WorkspaceIntegrationRecord[]> {
+    await assertDoRpcCapability(this.env, 'WorkspaceDO.getIntegrations', capability);
     return this.sql
       .exec(
         `SELECT id, integration_type, name, category, auth_method, config,
@@ -1329,7 +1333,13 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       .toArray() as unknown as WorkspaceIntegrationRecord[];
   }
 
-  async getIntegration(id: string): Promise<WorkspaceIntegrationRecord | null> {
+  /** Returns an encrypted credential blob: capability-gated. */
+  async getIntegration(id: string, capability: DoRpcCapability): Promise<WorkspaceIntegrationRecord | null> {
+    await assertDoRpcCapability(this.env, 'WorkspaceDO.getIntegration', capability);
+    return this.#readIntegration(id);
+  }
+
+  async #readIntegration(id: string): Promise<WorkspaceIntegrationRecord | null> {
     const rows = this.sql
       .exec(
         `SELECT id, integration_type, name, category, auth_method, config,
@@ -1359,7 +1369,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
    * BigQuery integrations are configured with service account JSON, but runtime
    * should receive short-lived access tokens instead of raw private key JSON.
    */
-  private async hydrateBigQueryCredentials(
+  async #hydrateBigQueryCredentials(
     credentialsEncrypted: string
   ): Promise<{ credentialsEncrypted: string; tokenExpiresAt: number }> {
     const credentials = await decryptCredentials(credentialsEncrypted, this.env.INTEGRATION_SECRET_KEY);
@@ -1400,7 +1410,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     let resolvedTokenExpiresAt = tokenExpiresAt ?? null;
 
     if (integrationType === BIGQUERY_INTEGRATION_TYPE) {
-      const hydrated = await this.hydrateBigQueryCredentials(credentialsEncrypted);
+      const hydrated = await this.#hydrateBigQueryCredentials(credentialsEncrypted);
       resolvedCredentialsEncrypted = hydrated.credentialsEncrypted;
       resolvedTokenExpiresAt = hydrated.tokenExpiresAt;
     }
@@ -1455,7 +1465,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     },
     actorId: string
   ): Promise<void> {
-    const existing = await this.getIntegration(id);
+    const existing = await this.#readIntegration(id);
 
     // If renaming, check for duplicate name within the same integration type
     if (updates.name !== undefined) {
@@ -1468,7 +1478,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       updates.credentialsEncrypted !== undefined &&
       existing?.integration_type === BIGQUERY_INTEGRATION_TYPE
     ) {
-      const hydrated = await this.hydrateBigQueryCredentials(updates.credentialsEncrypted);
+      const hydrated = await this.#hydrateBigQueryCredentials(updates.credentialsEncrypted);
       updates.credentialsEncrypted = hydrated.credentialsEncrypted;
       updates.tokenExpiresAt = hydrated.tokenExpiresAt;
     }
@@ -1811,7 +1821,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
             `No refresh token for Notion integration ${integration.id}`
           );
         }
-        ({ credentials: newCredentials, expiresAt: newExpiresAt } = await this.refreshNotionToken(refreshToken));
+        ({ credentials: newCredentials, expiresAt: newExpiresAt } = await this.#refreshNotionToken(refreshToken));
         break;
       }
 
@@ -1916,7 +1926,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   /**
    * Refresh Notion OAuth token
    */
-  private async refreshNotionToken(refreshToken: string): Promise<{
+  async #refreshNotionToken(refreshToken: string): Promise<{
     credentials: Record<string, unknown>;
     expiresAt: number;
   }> {

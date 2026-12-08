@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "./do-rpc-capability";
 import type { AppLoadContext } from "react-router";
 import { getEnv, type CloudflareEnv } from "./cloudflare.server";
 import type {
@@ -425,7 +426,7 @@ export async function getWorkspaceModelPickerState(
 }
 
 export async function getWorkspaceModelPickerStateForOrg(
-  env: Pick<CloudflareEnv, "ORG" | "WORKSPACE"> & Parameters<typeof getEffectiveLlmProviderConfig>[0],
+  env: Pick<CloudflareEnv, "ORG" | "WORKSPACE" | "DO_RPC_CAPABILITY_KEY"> & Parameters<typeof getEffectiveLlmProviderConfig>[0],
   orgId: string,
   workspaceId: string,
   options: ModelPickerStateOptions = {},
@@ -445,11 +446,11 @@ export async function getWorkspaceModelPickerStateForOrg(
   const [llmProviderConfig, openAiSubscription, orgInfo] = await Promise.all([
     options.llmProviderConfig !== undefined
       ? Promise.resolve(options.llmProviderConfig)
-      : retryTransientDurableObjectRead("OrgDO.getLlmProviderConfig", () =>
-          Promise.resolve(orgStub.getLlmProviderConfig()),
+      : retryTransientDurableObjectRead("OrgDO.getLlmProviderConfig", async () =>
+          orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig")),
         ),
     typeof orgStub.getOpenAiSubscription === "function"
-      ? Promise.resolve(orgStub.getOpenAiSubscription())
+      ? Promise.resolve(orgStub.getOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getOpenAiSubscription")))
       : Promise.resolve(null),
     orgInfoPromise,
   ]);

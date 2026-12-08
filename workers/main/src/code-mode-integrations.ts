@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import type { OrgDO } from "./auth";
 import type { IntegrationCategory } from "../../../src/types";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
@@ -37,6 +38,7 @@ export interface ConnectionSetupResponse {
 
 interface CodeModeIntegrationsEnv {
   INTEGRATION_SECRET_KEY: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   DISCORD_CHANNEL_ENABLED?: string;
   DISCORD_CLIENT_ID?: string;
   DISCORD_CLIENT_SECRET?: string;
@@ -168,6 +170,7 @@ export class CodeModeIntegrations {
     const category = typeof args.category === "string" ? args.category : "";
     const rawIntegrations = await this.options.orgStub.getWorkspaceIntegrations(
       this.options.workspaceId,
+      await mintDoRpcCapability(this.options.env, "OrgDO.getWorkspaceIntegrations"),
     );
     const integrations = rawIntegrations.map((record) => {
       let parsedConfig: Record<string, unknown> = {};
@@ -390,6 +393,7 @@ export class CodeModeIntegrations {
     const existing = await this.options.orgStub.getWorkspaceIntegration(
       this.options.workspaceId,
       integrationId,
+      await mintDoRpcCapability(this.options.env, "OrgDO.getWorkspaceIntegration"),
     );
     if (!existing) {
       return { success: false, error: `Connection not found: ${integrationId}` };
@@ -488,6 +492,7 @@ export class CodeModeIntegrations {
       ? await this.options.orgStub.getWorkspaceIntegration(
           this.options.workspaceId,
           integrationId,
+          await mintDoRpcCapability(this.options.env, "OrgDO.getWorkspaceIntegration"),
         )
       : null;
     if (integrationId && !existing) {

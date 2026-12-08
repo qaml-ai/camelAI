@@ -95,7 +95,7 @@ describe("channels", () => {
       result: { status: "error" as const, code: "camel_code_daily_limit", error: "Today's limit reached." },
       kind, workspaceId: "ws-1", orgId: "org-1", messageId: "stable-id", reply,
     };
-    const env = { WORKER_BASE_URL: "https://staging.camelai.dev" } as never;
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only", WORKER_BASE_URL: "https://staging.camelai.dev" } as never;
     expect(await handleTerminalChannelRefusal(env, input)).toBe(true);
     expect(await handleTerminalChannelRefusal(env, input)).toBe(true);
     expect(claim).toHaveBeenCalledWith({ kind, workspaceId: "ws-1", messageId: "stable-id" });
@@ -161,7 +161,7 @@ describe("channels", () => {
       getModelPickerConfig: vi.fn().mockResolvedValue(defaultWorkspaceModelPickerConfig()),
     });
     const getIntegration = vi.fn(async () => ({ id: "int-1", created_by: "owner-1" }));
-    const env = {
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       APP_KV: kv,
       WORKSPACE: { idFromName: (id: string) => id, get: () => ({ getIntegration }) },
     } as never;
@@ -197,7 +197,7 @@ describe("channels", () => {
       const nextIds = [`${kind}:message-2`, `${kind}:message-3`];
       expect(await Promise.all(nextIds.map(sendToExistingThread)))
         .toEqual([{ status: "accepted" }, { status: "accepted" }]);
-      expect(getIntegration.mock.calls).toEqual([[input.connectionId], [input.connectionId], [input.connectionId], [input.connectionId]]);
+      expect(getIntegration.mock.calls.map((call) => call.slice(0, 1))).toEqual([[input.connectionId], [input.connectionId], [input.connectionId], [input.connectionId]]);
       const requests = startChannelRuntimeTurnMock.mock.calls
         .map((call) => (call as unknown[])[1] as { clientMessageId: string; threadId: string; userId: string });
       expect(requests.map((request) => request.clientMessageId).sort()).toEqual([requestId, requestId, ...nextIds]);
@@ -352,7 +352,7 @@ describe("channels", () => {
     getOrgStubMock.mockReturnValue(orgStub);
 
     const result = await getOrCreateChannelThread(
-      { APP_KV: kv } as never,
+      { APP_KV: kv, DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only" } as never,
       {
         kind: "slack",
         workspaceId: "workspace-1",
@@ -389,7 +389,7 @@ describe("channels", () => {
     });
 
     const result = await getOrCreateChannelThread(
-      { APP_KV: kv } as never,
+      { APP_KV: kv, DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only" } as never,
       {
         kind: "slack",
         workspaceId: "workspace-1",
@@ -427,7 +427,7 @@ describe("channels", () => {
     getWorkspaceStubMock.mockReturnValue(workspaceStub);
 
     const result = await getOrCreateChannelThread(
-      { APP_KV: kv } as never,
+      { APP_KV: kv, DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only" } as never,
       {
         kind: "telegram",
         workspaceId: "workspace-1",
@@ -484,7 +484,7 @@ describe("channels", () => {
     });
 
     await getOrCreateChannelThread(
-      { APP_KV: kv } as never,
+      { APP_KV: kv, DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only" } as never,
       {
         kind: "slack",
         workspaceId: "workspace-1",
@@ -512,7 +512,7 @@ describe("channels", () => {
   it("acts as the member who connected the channel when the sender is no member", async () => {
     startChannelRuntimeTurnMock.mockResolvedValue({ status: "accepted" });
     const getIntegration = vi.fn(async (id: string) => (id === "int-1" ? { id, created_by: "owner-1" } : null));
-    const env = {
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       WORKSPACE: {
         idFromName: (workspaceId: string) => workspaceId,
         get: () => ({ getIntegration }),
@@ -528,7 +528,7 @@ describe("channels", () => {
       userName: "discord-author",
       message: "hi",
     });
-    expect(getIntegration).toHaveBeenCalledWith("int-1");
+    expect(getIntegration).toHaveBeenCalledWith("int-1", expect.any(String));
     expect((startChannelRuntimeTurnMock.mock.calls.at(-1) as unknown[] | undefined)?.[1]).toMatchObject({
       userId: "owner-1",
       userName: "discord-author",
@@ -592,7 +592,7 @@ describe("channels", () => {
     startChannelRuntimeTurnMock
       .mockResolvedValueOnce({ status: "unmovable", reason: "too_large" } as never)
       .mockResolvedValue({ status: "accepted" } as never);
-    const env = { APP_KV: kv } as never;
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only", APP_KV: kv } as never;
     const request = { channelKind: "slack", threadId: "thread-old", workspaceId: "workspace-1", orgId: "org-1", userId: "owner-1", message: "hello" };
 
     expect(await enqueueChannelMessage(env, request)).toEqual({ status: "accepted" });
@@ -625,7 +625,7 @@ describe("channels", () => {
       getWorkspaceIntegration,
     });
     startChannelRuntimeTurnMock.mockResolvedValue({ status: "accepted" } as never);
-    const env = {} as never;
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",} as never;
 
     const result = await enqueueChannelMessage(env, {
       channelKind: "telegram",
@@ -640,7 +640,7 @@ describe("channels", () => {
     });
 
     expect(result).toEqual({ status: "accepted" });
-    expect(getWorkspaceIntegration).toHaveBeenCalledWith("workspace-1", "int-tg-1");
+    expect(getWorkspaceIntegration).toHaveBeenCalledWith("workspace-1", "int-tg-1", expect.any(String));
     expect(startChannelRuntimeTurnMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       threadId: "thread-tg-1",
       workspaceId: "workspace-1",
@@ -657,7 +657,7 @@ describe("channels", () => {
     const getIntegration = vi.fn(async () => ({ id: "int-slack-legacy", created_by: "user-legacy-owner" }));
     const errorPoints: Array<{ blobs?: unknown[] }> = [];
     const eventPoints: Array<{ blobs?: unknown[] }> = [];
-    const env = {
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       WORKSPACE: { idFromName: (name: string) => name, get: () => ({ getIntegration }) },
       ERROR_ANALYTICS: { writeDataPoint: (point: { blobs?: unknown[] }) => { errorPoints.push(point); } },
       OBSERVABILITY_EVENTS: { writeDataPoint: (point: { blobs?: unknown[] }) => { eventPoints.push(point); } },
@@ -677,7 +677,7 @@ describe("channels", () => {
     });
 
     expect(result).toEqual({ status: "accepted" });
-    expect(getIntegration).toHaveBeenCalledWith("int-slack-legacy");
+    expect(getIntegration).toHaveBeenCalledWith("int-slack-legacy", expect.any(String));
     expect(startChannelRuntimeTurnMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: "user-legacy-owner" }));
     expect(errorPoints.map((point) => point.blobs?.[0])).toEqual(["channel_connection_owner_lookup_failed"]);
     expect(errorPoints[0]?.blobs?.[2]).toBe("org_integration");
@@ -687,7 +687,7 @@ describe("channels", () => {
   it("records a missing owner when neither OrgDO nor WorkspaceDO knows the connection", async () => {
     getOrgStubMock.mockReturnValue({ getWorkspaceIntegration: vi.fn(async () => null) });
     const eventPoints: Array<{ blobs?: unknown[] }> = [];
-    const env = {
+    const env = { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       WORKSPACE: { idFromName: (name: string) => name, get: () => ({ getIntegration: vi.fn(async () => null) }) },
       OBSERVABILITY_EVENTS: { writeDataPoint: (point: { blobs?: unknown[] }) => { eventPoints.push(point); } },
     } as never;

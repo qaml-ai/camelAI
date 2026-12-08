@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import { env } from "cloudflare:test";
 import { describe, it } from "vitest";
 
@@ -98,7 +99,7 @@ describe("integration create agent eval", () => {
 
       // Verify the integration actually persisted on the workspace, independent of
       // the agent's reply.
-      const integrations = await orgStub.getWorkspaceIntegrations(defaultWorkspaceId);
+      const integrations = await orgStub.getWorkspaceIntegrations(defaultWorkspaceId, await mintDoRpcCapability(testEnv, "OrgDO.getWorkspaceIntegrations"));
       const match = integrations.find((integration) => integration.name === INTEGRATION_NAME);
       let persistedConfig: Record<string, unknown> = {};
       try {

@@ -83,7 +83,13 @@ export async function ensureSelfhostEnvValues(envPath, defaults, { beforeCreate 
 }
 
 const ADMIN_API_KEY_DEFAULT = ["ADMIN_API_KEY", () => randomBytes(32).toString("base64url")];
-export const SELFHOST_SECRET_DEFAULTS = Object.freeze([ADMIN_API_KEY_DEFAULT, ...AGENT_RUNTIME_ENV_DEFAULTS]);
+// Gates sensitive OrgDO/WorkspaceDO RPC methods (src/lib/do-rpc-capability.ts).
+const DO_RPC_CAPABILITY_KEY_DEFAULT = ["DO_RPC_CAPABILITY_KEY", () => randomBytes(32).toString("base64url")];
+export const SELFHOST_SECRET_DEFAULTS = Object.freeze([
+  ADMIN_API_KEY_DEFAULT,
+  DO_RPC_CAPABILITY_KEY_DEFAULT,
+  ...AGENT_RUNTIME_ENV_DEFAULTS,
+]);
 
 /** The bundled agent runtime's settings: AGENT_RUNTIME_* and SELFHOST_AGENT_RUNTIME_*. */
 const AGENT_RUNTIME_SETTING = /^(?:SELFHOST_)?AGENT_RUNTIME_[A-Z0-9_]+$/;

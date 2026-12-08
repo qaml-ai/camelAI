@@ -79,6 +79,7 @@ function createEnv() {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => workspaceStub),
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -405,6 +406,7 @@ describe("handleSlackOAuthCallback", () => {
       SLACK_CLIENT_ID: "slack-client-id",
       SLACK_CLIENT_SECRET: "slack-client-secret",
       INTEGRATION_SECRET_KEY: "integration-secret",
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn((id: string) => {

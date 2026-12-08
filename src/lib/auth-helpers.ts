@@ -28,6 +28,8 @@ export interface AuthEnv {
   EMAIL_TO_USER: KVNamespace;
   APP_KV: KVNamespace;
   TOKEN_SIGNING_SECRET: string;
+  /** Mints capabilities for sensitive OrgDO/WorkspaceDO RPC methods (do-rpc-capability.ts). */
+  DO_RPC_CAPABILITY_KEY?: string;
   CF_ACCOUNT_ID?: string;
   CF_DISPATCH_NAMESPACE?: string;
   /** Comma/whitespace-separated bootstrap superuser emails (optional secret). */
@@ -53,6 +55,7 @@ export function getAuthEnv(env: CloudflareEnv): AuthEnv {
     EMAIL_TO_USER: env.EMAIL_TO_USER,
     APP_KV: env.APP_KV,
     TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
+    DO_RPC_CAPABILITY_KEY: env.DO_RPC_CAPABILITY_KEY,
     CF_ACCOUNT_ID: env.CF_ACCOUNT_ID,
     CF_DISPATCH_NAMESPACE: env.CF_DISPATCH_NAMESPACE,
     SUPERUSER_EMAILS: env.SUPERUSER_EMAILS,

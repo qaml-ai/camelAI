@@ -70,6 +70,7 @@ function virtualAiTestScope(envOverrides: Partial<AIVirtualBindingEnv> = {}) {
       CF_GATEWAY_NAME: "gateway",
       CF_GATEWAY_TOKEN: "hosted-token",
       INTEGRATION_SECRET_KEY: "secret",
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -672,6 +673,7 @@ describe("resolveRouting", () => {
     const routing = await resolveRouting(
       {
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -696,6 +698,7 @@ describe("resolveRouting", () => {
     const routing = await resolveRouting(
       {
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -719,6 +722,7 @@ describe("resolveRouting", () => {
     const routing = await resolveRouting(
       {
         env: {
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -745,6 +749,7 @@ describe("resolveRouting", () => {
       {
         env: {
           INTEGRATION_SECRET_KEY: "secret",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -775,6 +780,7 @@ describe("resolveRouting", () => {
       {
         env: {
           INTEGRATION_SECRET_KEY: "secret",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -802,6 +808,7 @@ describe("resolveRouting", () => {
       {
         env: {
           INTEGRATION_SECRET_KEY: "secret",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -829,6 +836,7 @@ describe("resolveRouting", () => {
       {
         env: {
           INTEGRATION_SECRET_KEY: "secret",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -857,6 +865,7 @@ describe("resolveRouting", () => {
       {
         env: {
           INTEGRATION_SECRET_KEY: "secret",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -882,6 +891,7 @@ describe("resolveRouting", () => {
 describe("resolveRouting tier defaults", () => {
   const hostedScope = () => ({
     env: {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => ({
@@ -914,6 +924,7 @@ describe("resolveRouting tier defaults", () => {
       {
         env: {
           INTEGRATION_SECRET_KEY: "secret",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -962,6 +973,7 @@ describe("executeVirtualAiRun", () => {
             CF_ACCOUNT_ID: "acct_1",
             CF_GATEWAY_NAME: "gw_1",
             CF_GATEWAY_TOKEN: "tok_1",
+            DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
             ORG: {
               idFromName: vi.fn((id: string) => id),
               get: vi.fn(() => ({
@@ -1025,6 +1037,7 @@ describe("executeVirtualAiRun", () => {
             CF_ACCOUNT_ID: "acct_1",
             CF_GATEWAY_NAME: "gw_1",
             CF_GATEWAY_TOKEN: "tok_1",
+            DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
             ORG: {
               idFromName: vi.fn((id: string) => id),
               get: vi.fn(() => ({
@@ -1110,6 +1123,7 @@ describe("executeVirtualAiRun", () => {
           CF_ACCOUNT_ID: "acct_1",
           CF_GATEWAY_NAME: "gw_1",
           CF_GATEWAY_TOKEN: "tok_1",
+          DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
@@ -1179,6 +1193,7 @@ describe("executeVirtualAiRun", () => {
         CF_ACCOUNT_ID: "acct_1",
         CF_GATEWAY_NAME: "gw_1",
         CF_GATEWAY_TOKEN: "tok_1",
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: {
           idFromName: vi.fn((id: string) => id),
           get: vi.fn(() => ({
@@ -1229,6 +1244,7 @@ describe("executeVirtualAiRun", () => {
           {
             env: {
               INTEGRATION_SECRET_KEY: "secret",
+              DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
               ORG: {
                 idFromName: vi.fn((id: string) => id),
                 get: vi.fn(() => ({
@@ -1281,6 +1297,7 @@ describe("executeVirtualAiRun", () => {
     await expect(executeVirtualAiRun({
       env: {
         INTEGRATION_SECRET_KEY: "secret",
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: {
           idFromName: vi.fn((id: string) => id),
           get: vi.fn(() => ({

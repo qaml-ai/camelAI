@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import type {
   InitialUserMessageRequest,
   InitialUserMessageResult,
@@ -289,8 +290,8 @@ export async function resolveDefaultChannelThreadModel(
     orgPickerConfig,
     workspacePickerConfig,
   ] = await Promise.all([
-    retryTransientDurableObjectRead("OrgDO.getLlmProviderConfig", () =>
-      Promise.resolve(orgStub.getLlmProviderConfig()),
+    retryTransientDurableObjectRead("OrgDO.getLlmProviderConfig", async () =>
+      orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig")),
     ),
     readOrgModelPickerConfig(orgStub),
     readWorkspaceModelPickerConfig(workspaceStub),
@@ -414,7 +415,7 @@ async function channelConnectionOwner(
   // (getWorkspaceIntegration); that is where a current connection lives.
   if (orgId) {
     try {
-      const integration = await getOrgStub(env, orgId).getWorkspaceIntegration(workspaceId, connectionId);
+      const integration = await getOrgStub(env, orgId).getWorkspaceIntegration(workspaceId, connectionId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"));
       const owner = integration?.created_by?.trim();
       if (owner) return owner;
     } catch (error) {
@@ -425,7 +426,7 @@ async function channelConnectionOwner(
   // integrations has only a WorkspaceDO row.
   if (env.WORKSPACE) {
     try {
-      const integration = await env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId)).getIntegration(connectionId);
+      const integration = await env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId)).getIntegration(connectionId, await mintDoRpcCapability(env, "WorkspaceDO.getIntegration"));
       const owner = integration?.created_by?.trim();
       if (owner) return owner;
     } catch (error) {

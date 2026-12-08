@@ -28,6 +28,7 @@ function fixture() {
   };
   const observe = vi.fn();
   const env = {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
     ORG: { idFromName: (id: string) => id, get: () => org },
     WORKSPACE: {
       idFromName: (id: string) => id,

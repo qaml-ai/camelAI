@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect, useState } from "react";
 import { useFetcher, useLoaderData } from "react-router";
 import { toast } from "sonner";
@@ -70,7 +71,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   const authEnv = getAuthEnv(env);
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(authContext.currentOrg.id));
-  const storedOpenAiSubscription = await orgStub.getOpenAiSubscription();
+  const storedOpenAiSubscription = await orgStub.getOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getOpenAiSubscription"));
   const openAiSubscription = storedOpenAiSubscription
     ? {
         accountEmail: storedOpenAiSubscription.account_email,

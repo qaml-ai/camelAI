@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { stripAuthScheme } from '../../../src/lib/integration-token';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { getIntegrationDefinition } from '../../../src/lib/integration-registry';
@@ -62,6 +63,7 @@ type JsonValue =
 
 export interface ConnectionsRuntimeEnv extends DataProxyEnv, ObservabilityEnv {
   INTEGRATION_SECRET_KEY: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   ORG: DurableObjectNamespace<OrgDO>;
   /** Auto-expiring R2 staging bucket for warehouse exports (connection `export` method). */
   WAREHOUSE_EXPORT_BUCKET?: R2Bucket;
@@ -1061,7 +1063,7 @@ export async function getWorkspaceIntegrations(
   context: ConnectionsContext
 ): Promise<WorkspaceIntegrationRecord[]> {
   const orgStub = env.ORG.get(env.ORG.idFromName(context.orgId)) as unknown as OrgDO;
-  return orgStub.getWorkspaceIntegrations(context.workspaceId);
+  return orgStub.getWorkspaceIntegrations(context.workspaceId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegrations"));
 }
 
 export async function listConnections(

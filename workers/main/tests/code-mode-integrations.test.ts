@@ -46,7 +46,7 @@ function integrationsHarness(overrides: Partial<ConstructorParameters<typeof Cod
   }));
 
   const options = {
-    env: { INTEGRATION_SECRET_KEY: 'test-secret' },
+    env: { INTEGRATION_SECRET_KEY: 'test-secret', DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only" },
     orgStub,
     workspaceId: 'workspace_1',
     userId: 'user_1',
@@ -213,6 +213,7 @@ describe('CodeModeIntegrations', () => {
     const enabled = integrationsHarness({
       env: {
         INTEGRATION_SECRET_KEY: 'test-secret',
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         DISCORD_CHANNEL_ENABLED: 'true',
         DISCORD_CLIENT_ID: '123456789012345678',
         DISCORD_CLIENT_SECRET: 'test-discord-client-secret-value',

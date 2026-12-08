@@ -123,6 +123,7 @@ const values = {
   SELFHOST_AGENT_SKILLS_JSON: "",
   TOKEN_SIGNING_SECRET: secret(),
   INTEGRATION_SECRET_KEY: secret(),
+  DO_RPC_CAPABILITY_KEY: secret(),
   LOCAL_ARTIFACTS_SECRET: secret(),
   ADMIN_API_KEY: secret(),
   // Deployed apps get a CONNECTIONS service binding that can list/invoke

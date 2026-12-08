@@ -3,6 +3,7 @@
  * Supports: Slack, Notion
  */
 
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import type { RouteContext } from "../types.js";
 import {
   createIntegrationOAuthState,
@@ -113,7 +114,7 @@ async function getWorkspaceIntegration(
 ): Promise<WorkspaceIntegrationRecord | null> {
   const owner = await getWorkspaceOrgStub(env, workspaceId);
   if (!owner) return null;
-  return owner.orgStub.getWorkspaceIntegration(workspaceId, integrationId);
+  return owner.orgStub.getWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"));
 }
 
 export class SlackChannelBusyError extends Error {
@@ -588,6 +589,7 @@ export async function handleRemoteMcpOAuthCallback({
     const integration = await owner.orgStub.getWorkspaceIntegration(
       stateData.workspace_id,
       integrationId,
+      await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
     );
     if (!integration || integration.integration_type !== "remote_mcp") {
       return redirect(`${url.origin}/connections?error=reauth_integration_not_found`);
@@ -753,6 +755,7 @@ async function ensureSlackTeamAvailableForWorkspace(
       candidateOrgStub.getWorkspaceIntegration(
         candidate.workspace_id,
         candidate.integration_id,
+        await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
       ),
     ]);
 
@@ -885,6 +888,7 @@ export async function handleSlackOAuthCallback({
       ? await owner.orgStub.getWorkspaceIntegration(
           stateData.workspace_id,
           requestedReauthId,
+          await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
         )
       : null;
     if (requestedReauthId && existingIntegration?.integration_type !== "slack") {
@@ -1047,7 +1051,7 @@ export async function resolveSlackInstallationForEvent(
     const orgStub = getOrgStub(env, candidate.org_id) as unknown as OrgDO;
     const [wsInfo, integration] = await Promise.all([
       orgStub.getWorkspaceRecord(candidate.workspace_id),
-      orgStub.getWorkspaceIntegration(candidate.workspace_id, candidate.integration_id),
+      orgStub.getWorkspaceIntegration(candidate.workspace_id, candidate.integration_id, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration")),
     ]);
 
     if (!wsInfo || wsInfo.archived) {
@@ -1615,6 +1619,7 @@ async function completeTelegramSetup(
   const integration = await orgStub.getWorkspaceIntegration(
     setup.workspaceId,
     setup.integrationId,
+    await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
   );
   if (!integration || integration.integration_type !== "telegram") {
     return;
@@ -1944,7 +1949,7 @@ async function processTelegramMessage(
   const orgStub = getOrgStub(env, binding.orgId) as unknown as OrgDO;
   const [wsInfo, integration] = await Promise.all([
     orgStub.getWorkspaceRecord(binding.workspaceId),
-    orgStub.getWorkspaceIntegration(binding.workspaceId, binding.integrationId),
+    orgStub.getWorkspaceIntegration(binding.workspaceId, binding.integrationId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration")),
   ]);
   if (!wsInfo || wsInfo.archived) return;
   if (!integration || integration.integration_type !== "telegram") return;
@@ -2350,6 +2355,7 @@ export async function handleNotionOAuthCallback({
       ? await owner.orgStub.getWorkspaceIntegration(
           stateData.workspace_id,
           requestedReauthId,
+          await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
         )
       : null;
     if (requestedReauthId && existingIntegration?.integration_type !== "notion") {
@@ -2574,7 +2580,7 @@ export async function handleGoogleAnalyticsOAuthCallback({
     });
     const requestedReauthId = reauthIntegrationId(stateData);
     const existing = requestedReauthId
-      ? await owner.orgStub.getWorkspaceIntegration(stateData.workspace_id, requestedReauthId)
+      ? await owner.orgStub.getWorkspaceIntegration(stateData.workspace_id, requestedReauthId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"))
       : null;
     if (requestedReauthId && existing?.integration_type !== 'google_analytics') {
       return redirect(`${url.origin}/connections?error=reauth_integration_not_found`);
@@ -2780,6 +2786,7 @@ export async function handleSalesforceOAuthCallback({
       ? await owner.orgStub.getWorkspaceIntegration(
           stateData.workspace_id,
           requestedReauthId,
+          await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
         )
       : null;
     if (requestedReauthId && existingIntegration?.integration_type !== "salesforce") {

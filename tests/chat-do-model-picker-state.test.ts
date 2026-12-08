@@ -63,6 +63,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -107,6 +108,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -157,6 +159,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -211,6 +214,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -278,6 +282,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -345,6 +350,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -387,6 +393,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -449,6 +456,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
           idFromName: (id: string) => id,
           get: () => workspaceStub,
         },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {
           idFromName: (id: string) => id,
           get: () => orgStub,
@@ -723,6 +731,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
           idFromName: (id: string) => id,
           get: () => workspaceStub,
         },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {
           idFromName: (id: string) => id,
           get: () => orgStub,
@@ -803,6 +812,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -848,6 +858,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -892,6 +903,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -918,6 +930,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
     const env = {
       AI: { run: vi.fn() },
       WORKSPACE: { idFromName: (id: string) => id, get: () => ({ getInfo: vi.fn().mockResolvedValue({ org_id: 'org_123' }) }) },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: { idFromName: (id: string) => id, get: () => orgStub },
       USER: { idFromName: (id: string) => id, get: () => userStub },
       CHAT_THREAD: { idFromName: (id: string) => id, get: () => threadStub },
@@ -962,6 +975,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1027,6 +1041,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1092,6 +1107,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1161,6 +1177,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1196,6 +1213,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1234,6 +1252,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1279,6 +1298,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1324,6 +1344,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1404,6 +1425,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1462,6 +1484,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,
@@ -1504,6 +1527,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
         idFromName: (id: string) => id,
         get: () => workspaceStub,
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: (id: string) => id,
         get: () => orgStub,

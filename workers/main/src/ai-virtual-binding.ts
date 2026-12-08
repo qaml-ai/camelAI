@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { OrgDO } from "./auth";
 import { decryptCredentials } from "../../../src/lib/integration-crypto";
@@ -36,6 +37,7 @@ export interface AIVirtualBindingEnv extends SelfhostAiProviderEnv {
   AI_GATEWAY_AUTH_TOKEN?: string;
   TEST_LLM_REPLAY_URL?: string;
   INTEGRATION_SECRET_KEY?: string;
+  DO_RPC_CAPABILITY_KEY?: string;
   OBSERVABILITY_EVENTS?: AnalyticsEngineDataset;
 }
 
@@ -336,7 +338,7 @@ async function readOrgByok(
   props: AIVirtualBindingProps,
 ): Promise<{ provider: ProviderKind; apiKey: string; awsRegion?: string } | null> {
   const orgStub = env.ORG.get(env.ORG.idFromName(props.orgId));
-  const record = materializeRpcResult(await awaitRpc(orgStub.getLlmProviderConfig()));
+  const record = materializeRpcResult(await awaitRpc(orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"))));
   if (!record) return null;
 
   // Org has BYOK configured but the worker can't decrypt it (missing secret,

@@ -5,6 +5,7 @@
  * Run with: npm run test:workers
  */
 
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
 import type { OrgDO } from '../src/identity/org-do';
@@ -83,9 +84,12 @@ describe('OAuth Token Refresh', () => {
     integrationId: string
   ): Promise<WorkspaceIntegrationRecord | null> {
     const workspaceStub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspaceId)) as DurableObjectStub<{
-      getIntegration: (id: string) => Promise<WorkspaceIntegrationRecord | null>;
+      getIntegration: (id: string, capability: string) => Promise<WorkspaceIntegrationRecord | null>;
     }>;
-    return workspaceStub.getIntegration(integrationId);
+    return workspaceStub.getIntegration(
+      integrationId,
+      await mintDoRpcCapability(testEnv, "WorkspaceDO.getIntegration"),
+    );
   }
 
   describe('OrgDO on-demand refresh', () => {
@@ -141,8 +145,8 @@ describe('OAuth Token Refresh', () => {
         );
         try {
           const [first, second] = await Promise.all([
-            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId),
-            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId),
+            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration')),
+            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration')),
           ]);
           expect(first).toEqual(second);
           expect(first!.token_expires_at).toBeGreaterThan(Date.now() + TOKEN_REFRESH_BUFFER_MS);
@@ -151,7 +155,7 @@ describe('OAuth Token Refresh', () => {
             service_account_json: serviceAccountJson,
           });
           await expect(state.storage.getAlarm()).resolves.toBe(first!.token_expires_at! - TOKEN_REFRESH_BUFFER_MS);
-          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId)).resolves.toEqual(first);
+          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'))).resolves.toEqual(first);
           expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(tokenUrl, expect.objectContaining({ method: 'POST' }));
         } finally {
           fetchSpy.mockRestore();
@@ -168,7 +172,7 @@ describe('OAuth Token Refresh', () => {
         const logSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         try {
           const now = Date.now();
-          const after = await org.ensureFreshWorkspaceIntegration(workspaceId, integrationId);
+          const after = await org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'));
           expect(after).toMatchObject({ credentials_encrypted: credentials, auth_status: 'connected' });
           // The failure is bookkept like the alarm's: the next attempt is the
           // first backoff step (15 min) AWAY, stored so the alarm fires then —
@@ -176,7 +180,7 @@ describe('OAuth Token Refresh', () => {
           const retryAt = after!.token_expires_at! - TOKEN_REFRESH_BUFFER_MS;
           expect(retryAt - now).toBeGreaterThanOrEqual(15 * 60_000 - 5_000);
           expect(retryAt - now).toBeLessThanOrEqual(15 * 60_000 + 5_000);
-          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId)).resolves.toEqual(after);
+          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'))).resolves.toEqual(after);
           expect(fetchSpy).toHaveBeenCalledOnce();
           expect(logSpy).toHaveBeenCalledWith(
             '[OrgDO] On-demand integration token refresh failed',
@@ -694,7 +698,7 @@ describe('OAuth Token Refresh', () => {
       // Any OrgDO integration read copies the WorkspaceDO rows across and
       // marks the workspace migrated; OrgDO's alarm refreshes from then on.
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-      const copied = await orgStub.getWorkspaceIntegrations(workspace.id);
+      const copied = await orgStub.getWorkspaceIntegrations(workspace.id, await mintDoRpcCapability(testEnv, "OrgDO.getWorkspaceIntegrations"));
       expect(copied.map((row) => row.id)).toContain(integrationId);
 
       const stub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace.id));
@@ -712,7 +716,7 @@ describe('OAuth Token Refresh', () => {
       expect(released?.token_expires_at).toBeNull();
       expect(await getAlarmTime(workspace.id)).toBeNull();
       // OrgDO's copy keeps its expiry: it is the one refresher left.
-      const owned = await orgStub.getWorkspaceIntegration(workspace.id, integrationId);
+      const owned = await orgStub.getWorkspaceIntegration(workspace.id, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
       expect(owned?.token_expires_at).toBe(tokenExpiresAt);
     });
 

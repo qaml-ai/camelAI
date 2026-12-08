@@ -14,6 +14,7 @@
  * a history over the runtime's cap) is shortened, and the full original
  * transcript is saved to the agent's workspace; the import says where.
  */
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import type { AgentMessage } from "../../../../src/lib/agent-messages.js";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import type { OrgMember, OrgThread, ThreadRuntimeRecord } from "../identity/org-do.js";
@@ -367,7 +368,7 @@ function orgStub(env: ChatEnv, orgId: string) {
     }): Promise<ThreadRuntimeRecord | null>;
     getMember(userId: string): Promise<OrgMember | null>;
     getMembers(): Promise<OrgMember[]>;
-    getWorkspaceIntegration(workspaceId: string, integrationId: string): Promise<{ created_by?: string | null } | null>;
+    getWorkspaceIntegration(workspaceId: string, integrationId: string, capability: string): Promise<{ created_by?: string | null } | null>;
   };
 }
 
@@ -407,14 +408,14 @@ async function channelConnectionOwner(
 ): Promise<string | null> {
   const scope = { component: "thread_migration", orgId: context.orgId, workspaceId: context.workspaceId, threadId: context.threadId, sampleIndex: connectionId };
   try {
-    const owner = (await org.getWorkspaceIntegration(context.workspaceId, connectionId))?.created_by?.trim();
+    const owner = (await org.getWorkspaceIntegration(context.workspaceId, connectionId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration")))?.created_by?.trim();
     if (owner) return owner;
   } catch (error) {
     recordErrorEvent(env, { ...scope, event: "channel_connection_owner_lookup_failed", operation: "org_integration", status: "failed", error });
   }
   if (!env.WORKSPACE) return null;
   try {
-    const owner = (await env.WORKSPACE.get(env.WORKSPACE.idFromName(context.workspaceId)).getIntegration(connectionId))?.created_by?.trim();
+    const owner = (await env.WORKSPACE.get(env.WORKSPACE.idFromName(context.workspaceId)).getIntegration(connectionId, await mintDoRpcCapability(env, "WorkspaceDO.getIntegration")))?.created_by?.trim();
     if (owner) return owner;
   } catch (error) {
     recordErrorEvent(env, { ...scope, event: "channel_connection_owner_lookup_failed", operation: "workspace_integration", status: "failed", error });

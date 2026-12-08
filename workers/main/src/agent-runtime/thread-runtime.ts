@@ -7,6 +7,7 @@
  * functions, which call the runtime's tenant API with chiridion's operator
  * token after the caller checked access.
  */
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import { resolveMessageAuthorDisplayName } from "../../../../src/lib/message-author";
 import {
   SCRATCH_MOUNT,
@@ -249,7 +250,7 @@ function orgStub(env: ChatEnv, orgId: string) {
       keyScope: string | null;
       configured?: Record<string, unknown> | null;
     }): Promise<ThreadRuntimeRecord | null>;
-    getWorkspaceIntegrations(workspaceId: string): Promise<Parameters<typeof applyMentionContext>[1]["integrations"]>;
+    getWorkspaceIntegrations(workspaceId: string, capability: string): Promise<Parameters<typeof applyMentionContext>[1]["integrations"]>;
   };
 }
 
@@ -313,7 +314,7 @@ async function modelText(env: ChatEnv, context: ChatContextState, text: string):
   const safe = injectFileSafetyMessage(text);
   if (!safe.includes("@")) return safe;
   const [integrations, projects] = await Promise.all([
-    onceMore("mention_integrations", () => orgStub(env, context.orgId).getWorkspaceIntegrations(context.workspaceId)).catch((error) => {
+    onceMore("mention_integrations", async () => orgStub(env, context.orgId).getWorkspaceIntegrations(context.workspaceId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegrations"))).catch((error) => {
       console.error("[runtime-thread] getWorkspaceIntegrations for mentions failed", error);
       return [];
     }),

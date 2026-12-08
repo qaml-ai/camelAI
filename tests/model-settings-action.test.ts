@@ -76,7 +76,7 @@ describe('organization model settings actions', () => {
     vi.clearAllMocks();
     mockAuthContext();
     requireOrgAdminMock.mockResolvedValue(undefined);
-    getEnvMock.mockReturnValue({});
+    getEnvMock.mockReturnValue({ DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key" });
     getAuthEnvMock.mockReturnValue({
       ORG: {
         idFromName: (id: string) => id,
@@ -715,7 +715,7 @@ describe('organization model settings loader', () => {
       currentOrgLlmProviderConfig: providerRecord('openai'),
     });
     requireOrgAdminMock.mockResolvedValue(undefined);
-    getEnvMock.mockReturnValue({});
+    getEnvMock.mockReturnValue({ DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key" });
     getAuthEnvMock.mockReturnValue({
       ORG: {
         idFromName: (id: string) => id,

@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -21,6 +22,14 @@ import type { DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
 import { observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from "../../dispatcher/src/dynamic/quota-policy";
 
 const SCRIPT = "demo--acme85";
+const TEST_DO_RPC_CAPABILITY_KEY = "bundle-store-test-capability-key";
+const brokerCapability = () =>
+  mintDoRpcCapability(
+    { DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY },
+    "DynamicServiceBroker.resolveLegacyIntegrationEnvVars",
+  );
+const deployCapability = () =>
+  mintDoRpcCapability({ DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY }, "OrgDO.getAppEnvVarsForDeploy");
 const WORKSPACE = "ws-1";
 const ORG = "org-1";
 const KEY = "INT_STRIPE_BILLING_SECRET_KEY";
@@ -183,6 +192,7 @@ describe("dispatcher metadata cache bounds", () => {
         idFromName: (id: string) => id,
         get: () => ({ getAppEnvVarsForDeploy }),
       } as unknown as BundleStoreEnv["ORG"],
+      DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY,
       MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars },
       APP_KV: { get: getTailFlag } as unknown as KVNamespace,
     };
@@ -202,9 +212,9 @@ describe("dispatcher metadata cache bounds", () => {
     await loadMetadata(1);
     for (const lookup of lookups) expect(lookup).not.toHaveBeenCalled();
     await loadMetadata(0);
-    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(`${SCRIPT}-0`);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(`${SCRIPT}-0`, await deployCapability());
     expect(getMigratedSecrets).toHaveBeenCalledExactlyOnceWith(missingSecretsKey);
-    expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledExactlyOnceWith(ORG, WORKSPACE, [KEY]);
+    expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledExactlyOnceWith(ORG, WORKSPACE, [KEY], await brokerCapability());
     expect(getTailFlag).toHaveBeenCalledExactlyOnceWith(`${DYNAMIC_LOGS_TAIL_KV_PREFIX}${SCRIPT}-0`);
   });
 });
@@ -292,6 +302,7 @@ describe("dispatcher env overlay read failures", () => {
     const writeDataPoint = vi.fn();
     const env: BundleStoreEnv = {
       ORG: { idFromName: (id: string) => id, get: () => ({ getAppEnvVarsForDeploy }) } as unknown as BundleStoreEnv["ORG"],
+      DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY,
       ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
     };
     return { env, writeDataPoint };
@@ -451,7 +462,7 @@ describe("dispatcher legacy integration env overlay", () => {
 
   it("skips the broker unless a legacy integration secret is redacted", async () => {
     const resolveLegacyIntegrationEnvVars = vi.fn();
-    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars } };
+    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars }, DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY };
     const record = makeRecord([
       { name: "INT_PLAIN", type: "plain_text" },
       { ...redacted("INT_INLINE_TEXT"), text: "inline-text" },
@@ -471,7 +482,7 @@ describe("dispatcher legacy integration env overlay", () => {
       secret(KEY, "restored-secret"),
       secret("INT_UNREQUESTED", "unrelated-secret"),
     ]);
-    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars } };
+    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars }, DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY };
     const record = makeRecord([
       { ...redacted(KEY), text: null, value: 12 },
       redacted(KEY),
@@ -484,7 +495,7 @@ describe("dispatcher legacy integration env overlay", () => {
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledExactlyOnceWith(ORG, WORKSPACE, [
       SECOND_KEY,
       KEY,
-    ]);
+    ], await brokerCapability());
     expect(overlay.vars).toEqual([secret(KEY, "restored-secret")]);
     expect(overlay.envHash).not.toBe("0");
     const { code } = captureWorkerConfig(record, overlay);
@@ -525,6 +536,7 @@ describe("dispatcher legacy integration env overlay", () => {
         idFromName: (id: string) => id,
         get: () => ({ getAppEnvVarsForDeploy }),
       } as unknown as BundleStoreEnv["ORG"],
+      DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY,
       MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars },
     };
     const record = makeRecord([
@@ -539,14 +551,14 @@ describe("dispatcher legacy integration env overlay", () => {
 
     const overlay = await loadDynamicEnvOverlay(env, record);
     const { code } = captureWorkerConfig(record, overlay);
-    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(record.scriptName);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(record.scriptName, await deployCapability());
     expect(get).toHaveBeenCalledExactlyOnceWith(dynamicSecretsR2Key(SCRIPT));
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledExactlyOnceWith(ORG, WORKSPACE, [
       bigQueryKey,
       deletedKey,
       unresolvedKey,
       SECOND_KEY,
-    ]);
+    ], await brokerCapability());
     expect(code.env).toMatchObject({
       [KEY]: "",
       [bigQueryKey]: "fresh-token",
@@ -565,7 +577,7 @@ describe("dispatcher legacy integration env overlay", () => {
 
   it("shares cached results across key order and partitions them by app, org, workspace, and keys", async () => {
     const resolveLegacyIntegrationEnvVars = vi.fn(async () => [secret(KEY, "restored-secret")]);
-    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars } };
+    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars }, DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY };
     const record = makeRecord([redacted(KEY), redacted(SECOND_KEY)]);
 
     const original = await loadDynamicEnvOverlay(env, record);
@@ -586,7 +598,7 @@ describe("dispatcher legacy integration env overlay", () => {
     const epoch = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
     const resolveLegacyIntegrationEnvVars = vi.fn(async () => [secret(KEY, "old-value")]);
-    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars } };
+    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars }, DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY };
     const record = makeRecord([redacted(KEY)]);
 
     const oldOverlay = await loadDynamicEnvOverlay(env, record);
@@ -610,7 +622,7 @@ describe("dispatcher legacy integration env overlay", () => {
 
   it("caches a successful empty response and drops it when bundle caches are cleared", async () => {
     const resolveLegacyIntegrationEnvVars = vi.fn(async () => [] as ReturnType<typeof secret>[]);
-    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars } };
+    const env = { MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars }, DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY };
     const record = makeRecord([redacted(KEY)]);
 
     const empty = await loadDynamicEnvOverlay(env, record);
@@ -634,6 +646,7 @@ describe("dispatcher legacy integration env overlay", () => {
     const writeDataPoint = vi.fn();
     const env = {
       MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars },
+      DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY,
       ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
     };
 
@@ -661,6 +674,7 @@ describe("dispatcher legacy integration env overlay", () => {
     const writeDataPoint = vi.fn();
     const env = {
       MAIN_APP_BROKER: { resolveLegacyIntegrationEnvVars },
+      DO_RPC_CAPABILITY_KEY: TEST_DO_RPC_CAPABILITY_KEY,
       ERROR_ANALYTICS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
     };
 

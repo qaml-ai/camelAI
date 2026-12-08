@@ -1,6 +1,7 @@
 // Outbound channel tooling (email / Slack / Telegram / Discord): a small
 // ChannelTools class constructed with the worker env, which
 // CodeModeToolsBinding uses to send on a channel.
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import type { AgentToolResult } from "../../../src/lib/agent-messages";
 import type { OrgDO, OrgThread } from "./auth";
 import { decryptCredentials } from "../../../src/lib/integration-crypto";
@@ -499,7 +500,7 @@ export class ChannelTools {
     const orgStub = this.getOrgStub(context.orgId);
     const integrations = integrationId
       ? []
-      : await orgStub.getWorkspaceIntegrations(context.workspaceId);
+      : await orgStub.getWorkspaceIntegrations(context.workspaceId, await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegrations"));
     const slackIntegrations = integrations.filter((candidate) => candidate.integration_type === "slack");
     if (!integrationId && slackIntegrations.length === 0) {
       throw new Error("Slack integration_id is required because no Slack connection is available");
@@ -509,7 +510,7 @@ export class ChannelTools {
     }
 
     const candidates = integrationId
-      ? [await orgStub.getWorkspaceIntegration(context.workspaceId, integrationId)]
+      ? [await orgStub.getWorkspaceIntegration(context.workspaceId, integrationId, await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegration"))]
       : slackIntegrations;
     let selected: {
       integration: Awaited<ReturnType<OrgDO["getWorkspaceIntegration"]>>;
@@ -629,6 +630,7 @@ export class ChannelTools {
       if (!integrationId) {
         const integrations = await orgStub.getWorkspaceIntegrations(
           context.workspaceId,
+          await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegrations"),
         );
         const connectedTelegramIntegrations = integrations.filter((candidate) => {
           if (candidate.integration_type !== "telegram") return false;
@@ -657,6 +659,7 @@ export class ChannelTools {
       const integration = await orgStub.getWorkspaceIntegration(
         context.workspaceId,
         integrationId,
+        await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegration"),
       );
       if (!integration || integration.integration_type !== "telegram") {
         throw new Error("Telegram integration is no longer available");
@@ -785,7 +788,7 @@ export class ChannelTools {
       return discord.binding(candidateId);
     };
     if (!integrationId) {
-      const integrations = await orgStub.getWorkspaceIntegrations(context.workspaceId);
+      const integrations = await orgStub.getWorkspaceIntegrations(context.workspaceId, await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegrations"));
       const discordIntegrations = integrations.filter(
         (candidate) => candidate.integration_type === "discord_channel",
       );
@@ -816,6 +819,7 @@ export class ChannelTools {
     const integration = await orgStub.getWorkspaceIntegration(
       context.workspaceId,
       integrationId,
+      await mintDoRpcCapability(this.env, "OrgDO.getWorkspaceIntegration"),
     );
     if (!integration || integration.integration_type !== "discord_channel") {
       throw new Error("Discord integration is no longer available");

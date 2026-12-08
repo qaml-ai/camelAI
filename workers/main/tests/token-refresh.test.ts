@@ -145,8 +145,8 @@ describe('OAuth Token Refresh', () => {
         );
         try {
           const [first, second] = await Promise.all([
-            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId),
-            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId),
+            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration')),
+            org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration')),
           ]);
           expect(first).toEqual(second);
           expect(first!.token_expires_at).toBeGreaterThan(Date.now() + TOKEN_REFRESH_BUFFER_MS);
@@ -155,7 +155,7 @@ describe('OAuth Token Refresh', () => {
             service_account_json: serviceAccountJson,
           });
           await expect(state.storage.getAlarm()).resolves.toBe(first!.token_expires_at! - TOKEN_REFRESH_BUFFER_MS);
-          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId)).resolves.toEqual(first);
+          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'))).resolves.toEqual(first);
           expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(tokenUrl, expect.objectContaining({ method: 'POST' }));
         } finally {
           fetchSpy.mockRestore();
@@ -172,7 +172,7 @@ describe('OAuth Token Refresh', () => {
         const logSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         try {
           const now = Date.now();
-          const after = await org.ensureFreshWorkspaceIntegration(workspaceId, integrationId);
+          const after = await org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'));
           expect(after).toMatchObject({ credentials_encrypted: credentials, auth_status: 'connected' });
           // The failure is bookkept like the alarm's: the next attempt is the
           // first backoff step (15 min) AWAY, stored so the alarm fires then —
@@ -180,7 +180,7 @@ describe('OAuth Token Refresh', () => {
           const retryAt = after!.token_expires_at! - TOKEN_REFRESH_BUFFER_MS;
           expect(retryAt - now).toBeGreaterThanOrEqual(15 * 60_000 - 5_000);
           expect(retryAt - now).toBeLessThanOrEqual(15 * 60_000 + 5_000);
-          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId)).resolves.toEqual(after);
+          await expect(org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'))).resolves.toEqual(after);
           expect(fetchSpy).toHaveBeenCalledOnce();
           expect(logSpy).toHaveBeenCalledWith(
             '[OrgDO] On-demand integration token refresh failed',
@@ -716,7 +716,7 @@ describe('OAuth Token Refresh', () => {
       expect(released?.token_expires_at).toBeNull();
       expect(await getAlarmTime(workspace.id)).toBeNull();
       // OrgDO's copy keeps its expiry: it is the one refresher left.
-      const owned = await orgStub.getWorkspaceIntegration(workspace.id, integrationId);
+      const owned = await orgStub.getWorkspaceIntegration(workspace.id, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
       expect(owned?.token_expires_at).toBe(tokenExpiresAt);
     });
 

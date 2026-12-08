@@ -37,6 +37,7 @@ function envWith(records: WorkspaceIntegrationRecord[]): ConnectionsRuntimeEnv {
 
   return {
     INTEGRATION_SECRET_KEY: 'test-secret',
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
     ORG: {
       idFromName: (name: string) => name,
       get: () => orgStub,

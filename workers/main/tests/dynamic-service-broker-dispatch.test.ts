@@ -58,6 +58,7 @@ function exhaustedAiEnv() {
     CF_GATEWAY_NAME: 'gateway',
     CF_GATEWAY_TOKEN: 'hosted-token',
     INTEGRATION_SECRET_KEY: 'test-secret',
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
     ORG: orgNamespace({
       getLlmProviderConfig: vi.fn(async () => null),
       getInfo,
@@ -87,6 +88,7 @@ async function connectionFixture() {
     record, db, getWorkspaceIntegrations, updateWorkspaceIntegrationVerification,
     env: {
       INTEGRATION_SECRET_KEY: 'test-secret',
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: orgNamespace({
         getWorkspaceIntegrations,
         getWorkspaceIntegration: vi.fn(async () => record),
@@ -144,7 +146,7 @@ describe('DynamicServiceBroker production in-process dispatch', () => {
       await expect(invoke(method, [{ connection: alias, method: 'query', input: { query: 'SELECT 1 AS ok' } }]))
         .resolves.toBeDefined();
     }
-    expect(connection.getWorkspaceIntegrations).toHaveBeenCalledWith(props.workspaceId);
+    expect(connection.getWorkspaceIntegrations).toHaveBeenCalledWith(props.workspaceId, expect.any(String));
     expect(connection.env.ORG.idFromName).toHaveBeenCalledWith(props.orgId);
     expect(connection.db.calls).toHaveLength(4);
     expect(connection.updateWorkspaceIntegrationVerification).toHaveBeenCalled();
@@ -210,7 +212,7 @@ describe('DynamicServiceBroker production in-process dispatch', () => {
       expect(flushMounts).not.toHaveBeenCalled();
       await expect(fixture.invoke(serviceName, props, 'listConnections', []))
         .resolves.toMatchObject([{ id: connection.record.id, exportable: true, exportFormat: 'parquet' }]);
-      expect(connection.getWorkspaceIntegrations).toHaveBeenCalledWith(props.workspaceId);
+      expect(connection.getWorkspaceIntegrations).toHaveBeenCalledWith(props.workspaceId, expect.any(String));
       await fixture.done();
     },
   );

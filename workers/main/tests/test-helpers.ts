@@ -685,7 +685,11 @@ export async function updateWorkspaceIntegration(
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
   await orgStub.updateWorkspaceIntegration(workspaceId, integrationId, data, actorId);
   // Fetch the updated integration to return the new values
-  const updated = await orgStub.getWorkspaceIntegration(workspaceId, integrationId);
+  const updated = await orgStub.getWorkspaceIntegration(
+    workspaceId,
+    integrationId,
+    await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegration"),
+  );
   if (!updated) return null;
   return { name: updated.name };
 }

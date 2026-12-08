@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
@@ -11,20 +12,20 @@ describe("OrgDO OpenAI subscription", () => {
     const { org } = await createOrg(testEnv, "OpenAI Subscription Org", userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
-    expect(await orgStub.getOpenAiSubscription()).toBeNull();
+    expect(await orgStub.getOpenAiSubscription(await mintDoRpcCapability(testEnv, 'OrgDO.getOpenAiSubscription'))).toBeNull();
     await orgStub.setOpenAiSubscription(
       "encrypted-credentials",
       "person@example.com",
       "plus",
     );
 
-    expect(await orgStub.getOpenAiSubscription()).toMatchObject({
+    expect(await orgStub.getOpenAiSubscription(await mintDoRpcCapability(testEnv, 'OrgDO.getOpenAiSubscription'))).toMatchObject({
       credentials_encrypted: "encrypted-credentials",
       account_email: "person@example.com",
       plan_type: "plus",
     });
 
     await orgStub.deleteOpenAiSubscription();
-    expect(await orgStub.getOpenAiSubscription()).toBeNull();
+    expect(await orgStub.getOpenAiSubscription(await mintDoRpcCapability(testEnv, 'OrgDO.getOpenAiSubscription'))).toBeNull();
   });
 });

@@ -112,6 +112,7 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => userStub),
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn((id: string) => makeOrgStub(id)),
@@ -206,6 +207,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => wsStub),
       },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),

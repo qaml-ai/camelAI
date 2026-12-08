@@ -96,6 +96,7 @@ function createMockEnv(overrides?: Partial<Record<string, unknown>>): any {
   const emailToUser = createMockKvStore();
   const appKv = createMockKvStore();
   return {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
     WORKSPACE_EMAIL_DOMAIN: 'mail.camelai.com',
     EMAIL_TO_USER: emailToUser,
     APP_KV: appKv,

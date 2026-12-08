@@ -146,6 +146,7 @@ describe("Discord OAuth callback", () => {
       INTEGRATION_SECRET_KEY: "integration-secret",
       SESSIONS: sessions,
       USER: { idFromName: (id: string) => id, get: () => ({ consumeOAuthNonce: async () => true }) },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -271,6 +272,7 @@ describe("Discord OAuth callback", () => {
       INTEGRATION_SECRET_KEY: "integration-secret",
       SESSIONS: sessions,
       USER: { idFromName: (id: string) => id, get: () => ({ consumeOAuthNonce: async () => true }) },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -389,6 +391,7 @@ describe("Discord OAuth callback", () => {
       INTEGRATION_SECRET_KEY: "integration-secret",
       SESSIONS: sessions,
       USER: { idFromName: (id: string) => id, get: () => ({ consumeOAuthNonce: async () => true }) },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),

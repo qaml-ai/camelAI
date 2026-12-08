@@ -268,7 +268,7 @@ describe("selfhost secret migrations: agent runtime", () => {
     const envPath = path.join(directory, ".env.selfhost");
     await fs.writeFile(envPath, "TOKEN_SIGNING_SECRET=existing\nADMIN_API_KEY=kept\n", { mode: 0o644 });
     const first = await ensureSelfhostSecrets(envPath, { existingVolumes: async () => [] });
-    expect(first.created).toEqual(AGENT_RUNTIME_ENV_DEFAULTS.map((entry) => entry[0]));
+    expect(first.created).toEqual(["DO_RPC_CAPABILITY_KEY", ...AGENT_RUNTIME_ENV_DEFAULTS.map((entry) => entry[0])]);
     const text = await fs.readFile(envPath, "utf8");
     expect(text).toContain("TOKEN_SIGNING_SECRET=existing\nADMIN_API_KEY=kept\n");
     expect(text).toContain(`SELFHOST_AGENT_RUNTIME_IMAGE=${SELFHOST_AGENT_RUNTIME_IMAGE}`);

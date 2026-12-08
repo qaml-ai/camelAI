@@ -263,6 +263,7 @@ describe('handleSlackEvents', () => {
       SLACK_TEAM_REGISTRY: registry.namespace,
       INTEGRATION_SECRET_KEY: 'secret',
       R2_BUCKET: { put: r2Put },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: createSlackOrgNamespace(encrypted),
       WORKSPACE: {
         idFromName: vi.fn((id: string) => id),
@@ -354,6 +355,7 @@ describe('handleSlackEvents', () => {
         APP_KV: kv,
         SLACK_TEAM_REGISTRY: registry.namespace,
         INTEGRATION_SECRET_KEY: 'secret',
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createSlackOrgNamespace(encrypted),
         WORKSPACE: {
           idFromName: vi.fn((id: string) => id),
@@ -405,6 +407,7 @@ describe('handleSlackEvents', () => {
       SLACK_TEAM_REGISTRY: slackInstallationRegistry().namespace,
       INTEGRATION_SECRET_KEY: 'secret',
       WORKER_BASE_URL: 'https://staging.camelai.dev',
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: createSlackOrgNamespace(encrypted),
       CHAT_THREAD: { idFromName: (id: string) => id, get: () => ({ startInitialUserMessage }) },
     };
@@ -496,6 +499,7 @@ describe('handleSlackEvents', () => {
       ERROR_ANALYTICS: { writeDataPoint },
       SLACK_TEAM_REGISTRY: registry.namespace,
       INTEGRATION_SECRET_KEY: 'secret',
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: createSlackOrgNamespace(encrypted),
     } as never;
 
@@ -540,6 +544,7 @@ describe('handleSlackEvents', () => {
         SLACK_TEAM_REGISTRY: registry.namespace,
         INTEGRATION_SECRET_KEY: 'secret',
         R2_BUCKET: { put: r2Put },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createSlackOrgNamespace(encrypted),
         WORKSPACE: {
           idFromName: vi.fn((id: string) => id),
@@ -635,6 +640,7 @@ describe('handleSlackEvents', () => {
       APP_KV: kv,
       SLACK_TEAM_REGISTRY: registry.namespace,
       INTEGRATION_SECRET_KEY: 'secret',
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: createSlackOrgNamespace(encrypted),
       CHAT_THREAD: {
         idFromName: vi.fn((id: string) => id),
@@ -732,6 +738,7 @@ describe('handleSlackEvents', () => {
         SLACK_TEAM_REGISTRY: registry.namespace,
         INTEGRATION_SECRET_KEY: 'secret',
         R2_BUCKET: { put: r2Put },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createSlackOrgNamespace(encrypted),
         CHAT_THREAD: {
           idFromName: vi.fn((id: string) => id),
@@ -827,6 +834,7 @@ describe('handleSlackEvents', () => {
       SLACK_TEAM_REGISTRY: registry.namespace,
       INTEGRATION_SECRET_KEY: 'secret',
       R2_BUCKET: { put: r2Put },
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: createSlackOrgNamespace(encrypted),
       CHAT_THREAD: {
         idFromName: vi.fn((id: string) => id),

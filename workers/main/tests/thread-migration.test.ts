@@ -255,6 +255,7 @@ describe("reconcileRuntimeMigrationOrphans", () => {
     const holds = vi.fn(async (agentId: string) => (agentId === "agt_unknown_org" ? { holds: false } : { holds: agentId === "agt_moving", orgId: "org1" }));
     const org = { getThreadRuntime: vi.fn(async () => ORG_ROW) };
     const env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: { idFromName: (name: string) => name, get: () => org },
       CHAT_THREAD: { idFromName: (name: string) => name, get: () => ({ runtimeMigrationHolds: holds }) },
     } as unknown as ChatEnv;
@@ -298,6 +299,7 @@ describe("migrateThreadToRuntime", () => {
     const env = {
       ...options.flags,
       ...(options.runtimeEnv ?? V1_ENV),
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       ORG: { idFromName: (name: string) => name, get: () => org },
       CHAT_THREAD: { idFromName: (name: string) => name, get: () => chat },
       WORKSPACE: { idFromName: (name: string) => name, get: () => workspace },
@@ -413,7 +415,7 @@ describe("migrateThreadToRuntime", () => {
     const channel = fakeEnv({ status: "busy", reason: "running" }, { thread: { workspace_id: "ws1", created_by: "slack", channel_connection_id: "conn1" }, connectionOwner: "connector", legacyConnectionOwner: "stale" });
     await migrateThreadToRuntime(channel.env, context);
     expect(channel.chat.migrateToRuntime).toHaveBeenCalledWith(expect.objectContaining({ subject: "connector" }));
-    expect(channel.org.getWorkspaceIntegration).toHaveBeenCalledWith("ws1", "conn1");
+    expect(channel.org.getWorkspaceIntegration).toHaveBeenCalledWith("ws1", "conn1", expect.any(String));
     // A connection installed before OrgDO owned workspace integrations has only its WorkspaceDO row.
     const legacy = fakeEnv({ status: "busy", reason: "running" }, { thread: { workspace_id: "ws1", created_by: "slack", channel_connection_id: "conn1" }, legacyConnectionOwner: "legacy-connector" });
     await migrateThreadToRuntime(legacy.env, context);

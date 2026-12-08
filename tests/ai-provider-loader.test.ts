@@ -32,6 +32,7 @@ describe("AI provider settings loader", () => {
     const getOpenAiSubscription = vi.fn(async () => null);
     getEnvMock.mockReturnValue({
       INTEGRATION_SECRET_KEY: integrationSecret,
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => ({ getLlmProviderConfig, getOpenAiSubscription })),

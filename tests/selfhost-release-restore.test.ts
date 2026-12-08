@@ -146,7 +146,8 @@ describe("self-host release restore", () => {
     await restoreReleaseState(snapshotDir, { envPath, run });
 
     const existingVolumes = async (names: string[]) => names;
-    await expect(ensureSelfhostSecrets(envPath, { existingVolumes })).resolves.toEqual({ created: [] });
+    // An install from before DO_RPC_CAPABILITY_KEY gets it generated once; runtime secrets are kept.
+    await expect(ensureSelfhostSecrets(envPath, { existingVolumes })).resolves.toEqual({ created: ["DO_RPC_CAPABILITY_KEY"] });
 
     const plainCopyPath = path.join(directory, ".env.selfhost-plain-copy");
     await fs.copyFile(path.join(snapshotDir, "env.selfhost"), plainCopyPath);

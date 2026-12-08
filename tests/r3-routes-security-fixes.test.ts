@@ -109,6 +109,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
     };
     getEnvMock.mockReturnValue({
       USER: {},
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -266,6 +267,7 @@ describe("Bug 5: custom LLM provider SSRF validation and redirect safety", () =>
       notifyByokChanged: notifyByokChangedMock,
     };
     getEnvMock.mockReturnValue({
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -369,6 +371,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     };
     getEnvMock.mockReturnValue({
       USER: {},
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),

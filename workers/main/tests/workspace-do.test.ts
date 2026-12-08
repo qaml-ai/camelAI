@@ -4,6 +4,7 @@
  * Run with: npm run test:workers
  */
 
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, it, expect } from 'vitest';
 import { env } from 'cloudflare:test';
 import { createNewSession, type SessionData } from '../src/session-kv';
@@ -456,7 +457,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
 
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
     await expect(
-      orgStub.getWorkspaceIntegration(workspace.id, integrationId),
+      orgStub.getWorkspaceIntegration(workspace.id, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration')),
     ).resolves.toMatchObject({
       id: integrationId,
       name: 'Legacy Airtable',
@@ -475,7 +476,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     );
 
     await expect(
-      orgStub.getWorkspaceIntegration(workspace.id, secondLegacyIntegrationId),
+      orgStub.getWorkspaceIntegration(workspace.id, secondLegacyIntegrationId, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration')),
     ).resolves.toBeNull();
   });
 
@@ -523,7 +524,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     expect(integration.has_credentials).toBe(true);
 
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    const record = await orgStub.getWorkspaceIntegration(workspace.id, integration.id);
+    const record = await orgStub.getWorkspaceIntegration(workspace.id, integration.id, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
     expect(record?.credentials_encrypted).toBeTruthy();
     expect(record?.credentials_encrypted).not.toBe('secret-key');
 
@@ -547,7 +548,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     });
 
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    const record = await orgStub.getWorkspaceIntegration(workspace.id, integration.id);
+    const record = await orgStub.getWorkspaceIntegration(workspace.id, integration.id, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
     expect(record?.credentials_encrypted).toBe('');
     expect(record?.auth_status).toBe('setup_incomplete');
     expect(record?.auth_error_code).toBe('AUTH_SETUP_INCOMPLETE');
@@ -592,7 +593,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
       config: { base_url: 'https://api.example.com/v1', auth_type: 'none' },
     });
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    const sourceRecord = await orgStub.getWorkspaceIntegration(workspace!.id, integration.id);
+    const sourceRecord = await orgStub.getWorkspaceIntegration(workspace!.id, integration.id, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
     expect(sourceRecord).toBeDefined();
     await orgStub.updateWorkspaceIntegrationVerification(workspace!.id, integration.id, {
       status: 'configured',
@@ -604,7 +605,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
       config: sourceRecord!.config,
       credentialsEncrypted: sourceRecord!.credentials_encrypted,
     });
-    const verifiedRecord = await orgStub.getWorkspaceIntegration(workspace!.id, integration.id);
+    const verifiedRecord = await orgStub.getWorkspaceIntegration(workspace!.id, integration.id, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
     expect(verifiedRecord?.updated_at).toBe(sourceRecord!.updated_at);
     await updateWorkspaceIntegration(testEnv, workspace!.id, integration.id, userId, {
       config: { base_url: 'https://api.example.com/v2', auth_type: 'none' },
@@ -622,7 +623,7 @@ describe('Workspace DO (full-stack with DOs)', () => {
     });
     expect(staleWriteApplied).toBe(false);
 
-    const record = await orgStub.getWorkspaceIntegration(workspace!.id, integration.id);
+    const record = await orgStub.getWorkspaceIntegration(workspace!.id, integration.id, await mintDoRpcCapability(testEnv, 'OrgDO.getWorkspaceIntegration'));
     expect(record).toMatchObject({
       verification_status: null,
       verification_message: null,

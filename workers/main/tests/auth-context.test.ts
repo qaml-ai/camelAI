@@ -8,6 +8,7 @@
  * Run with: bun run test:workers
  */
 
+import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, it, expect, vi } from 'vitest';
 import { env } from 'cloudflare:test';
 import { createSignedSession, type SignedSessionData } from '../src/signed-session';
@@ -222,6 +223,7 @@ describe('Auth context building (parallel DO calls)', () => {
         email_handle: null,
       };
       const env = {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: {
           idFromName: (id: string) => id,
           get: () => ({
@@ -266,6 +268,7 @@ describe('Auth context building (parallel DO calls)', () => {
     it('reads workspace info from the org workspace index', async () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const env = {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: {
           idFromName: (id: string) => id,
           get: () => ({
@@ -323,6 +326,7 @@ describe('Auth context building (parallel DO calls)', () => {
         email_handle: null,
       };
       const env = {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: {
           idFromName: (id: string) => id,
           get: (id: string) => ({
@@ -405,7 +409,10 @@ describe('Auth context building (parallel DO calls)', () => {
       const { org, defaultWorkspaceId } = await createOrg(testEnv, 'Bootstrap Org', userId);
 
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-      const bootstrap = await orgStub.getAuthContextBootstrap(userId);
+      const bootstrap = await orgStub.getAuthContextBootstrap(
+        userId,
+        await mintDoRpcCapability(testEnv, "OrgDO.getAuthContextBootstrap"),
+      );
 
       expect(bootstrap.info?.id).toBe(org.id);
       expect(bootstrap.member).toMatchObject({
@@ -608,7 +615,10 @@ describe('Auth context building (parallel DO calls)', () => {
         email_handle: null,
       });
 
-      const bootstrap = await orgStub.getAuthContextBootstrap(userId);
+      const bootstrap = await orgStub.getAuthContextBootstrap(
+        userId,
+        await mintDoRpcCapability(testEnv, "OrgDO.getAuthContextBootstrap"),
+      );
       expect(bootstrap.workspaces.map((workspace) => workspace.id)).toContain(
         activeWorkspace.id,
       );

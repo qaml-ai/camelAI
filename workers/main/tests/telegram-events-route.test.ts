@@ -129,6 +129,7 @@ describe('handleTelegramWebhook', () => {
         TELEGRAM_BOT_TOKEN: 'bot-token',
         TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
         TELEGRAM_REGISTRY: registry.namespace,
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace({
           config: JSON.stringify({ status: 'pending', setup_token: 'setup-token' }),
           updateIntegration,
@@ -217,6 +218,7 @@ describe('handleTelegramWebhook', () => {
             })),
           })),
         },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace(),
         CHAT_THREAD: {
           idFromName: vi.fn((id: string) => id),
@@ -261,7 +263,7 @@ describe('handleTelegramWebhook', () => {
     vi.stubGlobal('fetch', fetchMock);
     const env = {
       APP_KV: kv, TELEGRAM_BOT_TOKEN: 'bot-token', TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
-      TELEGRAM_REGISTRY: registry.namespace, ORG: createTelegramOrgNamespace(),
+      TELEGRAM_REGISTRY: registry.namespace, ORG: createTelegramOrgNamespace(), DO_RPC_CAPABILITY_KEY: 'test-do-rpc-capability-key-for-tests-only',
       WORKER_BASE_URL: 'https://staging.camelai.dev',
       CHAT_THREAD: { idFromName: (id: string) => id, get: () => ({ startInitialUserMessage }) },
     };
@@ -302,6 +304,7 @@ describe('handleTelegramWebhook', () => {
         TELEGRAM_BOT_TOKEN: 'bot-token',
         TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
         TELEGRAM_REGISTRY: registry.namespace,
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace({
           config: JSON.stringify({ status: 'active', chat_id: '67890' }),
         }),
@@ -356,6 +359,7 @@ describe('handleTelegramWebhook', () => {
         TELEGRAM_BOT_TOKEN: 'bot-token',
         TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
         TELEGRAM_REGISTRY: registry.namespace,
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace({ archived: true }),
         WORKSPACE: {
           idFromName: vi.fn((id: string) => id),
@@ -425,6 +429,7 @@ describe('handleTelegramWebhook', () => {
         TELEGRAM_BOT_TOKEN: 'bot-token',
         TELEGRAM_WEBHOOK_SECRET: 'telegram-secret',
         TELEGRAM_REGISTRY: registry.namespace,
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace(),
         WORKSPACE: {
           idFromName: vi.fn((id: string) => id),
@@ -518,6 +523,7 @@ describe('handleTelegramWebhook', () => {
             })),
           })),
         },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace(),
         CHAT_THREAD: {
           idFromName: vi.fn((id: string) => id),
@@ -605,6 +611,7 @@ describe('handleTelegramWebhook', () => {
             })),
           })),
         },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace(),
         CHAT_THREAD: {
           idFromName: vi.fn((id: string) => id),
@@ -699,6 +706,7 @@ describe('handleTelegramWebhook', () => {
             })),
           })),
         },
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
         ORG: createTelegramOrgNamespace(),
         CHAT_THREAD: {
           idFromName: vi.fn((id: string) => id),

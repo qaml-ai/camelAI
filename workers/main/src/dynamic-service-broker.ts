@@ -310,7 +310,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
       if (!keys.some((key) => key.startsWith(prefix))) continue;
       try {
         let credentials = record.credentials_encrypted
-          ? await decryptCredentials(record.credentials_encrypted, this.env.INTEGRATION_SECRET_KEY)
+          ? await decryptCredentials(record.credentials_encrypted, this.env, { store: "integrations" })
           : {};
         if (needsIntegrationTokenRefresh(record, credentials)) {
           try {
@@ -320,7 +320,7 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
             if (!refreshed) continue;
             if (refreshed.credentials_encrypted !== record.credentials_encrypted) {
               credentials = refreshed.credentials_encrypted
-                ? await decryptCredentials(refreshed.credentials_encrypted, this.env.INTEGRATION_SECRET_KEY)
+                ? await decryptCredentials(refreshed.credentials_encrypted, this.env, { store: "integrations" })
                 : {};
             }
             record = refreshed;

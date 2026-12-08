@@ -23,6 +23,9 @@ import type { WorkspaceIntegrationRecord } from './workspace.js';
 
 export interface HostedConnectionAdapterEnv extends DataProxyEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   WAREHOUSE_EXPORT_BUCKET?: R2Bucket;
 }
 

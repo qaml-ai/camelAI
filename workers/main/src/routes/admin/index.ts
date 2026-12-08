@@ -67,6 +67,7 @@
  *   POST  /api/admin/email/test
  *   GET|POST /api/admin/d1-mirror/backfill, GET /api/admin/d1-mirror/outbox,
  *   POST  /api/admin/d1-mirror/resync (DO -> D1 identity mirror ops)
+ *   GET|POST /api/admin/integration-keys/reseal, POST .../reseal/target (INTEGRATION_* key rotation backfill)
  */
 
 import { Hono } from 'hono';
@@ -75,6 +76,7 @@ import type { Env, RouteContext } from '../../types.js';
 import { routes } from './routes.js';
 import { managementRoutes } from './management-routes.js';
 import { d1MirrorRoutes } from './d1-mirror-routes.js';
+import { integrationKeyRoutes } from './integration-key-routes.js';
 import { selfhostSweepRoutes } from './selfhost-sweep-routes.js';
 import { orgExportRoutes } from './org-export-routes.js';
 import { runtimeMigrationRoutes } from './runtime-migration-routes.js';
@@ -91,6 +93,7 @@ const app = new Hono<HonoEnv>().basePath('/api/admin');
 app.route('/', routes);
 app.route('/', managementRoutes);
 app.route('/', d1MirrorRoutes);
+app.route('/', integrationKeyRoutes);
 app.route('/', selfhostSweepRoutes);
 app.route('/', runtimeMigrationRoutes);
 app.route('/', orgExportRoutes);

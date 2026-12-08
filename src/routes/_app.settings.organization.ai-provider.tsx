@@ -92,7 +92,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   const config: LlmProviderConfigPublic = await buildPublicLlmProviderConfig(
     record,
-    env.INTEGRATION_SECRET_KEY,
+    env,
   );
 
   return {

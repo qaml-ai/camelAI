@@ -7,6 +7,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface DatabricksMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface DatabricksClient {
@@ -131,7 +134,7 @@ async function callDatabricksTool(
 async function createDatabricksClient(env: DatabricksMcpEnv, record: WorkspaceIntegrationRecord): Promise<DatabricksClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   return {
     workspaceUrl: validateHttpsBaseUrl(requireString(config.workspace_url, 'workspace_url')),

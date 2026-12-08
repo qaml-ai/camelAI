@@ -444,7 +444,7 @@ async function getAdminOrgLlmProvider(env: Env, orgId: string) {
   const record = await orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"));
   if (!record) return null;
 
-  return buildPublicLlmProviderConfig(record, env.INTEGRATION_SECRET_KEY);
+  return buildPublicLlmProviderConfig(record, env);
 }
 
 async function getAdminOrgLlmProviderMap(env: Env, orgIds: string[]) {

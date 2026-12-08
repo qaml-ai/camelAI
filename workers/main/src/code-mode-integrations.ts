@@ -38,6 +38,9 @@ export interface ConnectionSetupResponse {
 
 interface CodeModeIntegrationsEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   DO_RPC_CAPABILITY_KEY?: string;
   DISCORD_CHANNEL_ENABLED?: string;
   DISCORD_CLIENT_ID?: string;
@@ -343,7 +346,7 @@ export class CodeModeIntegrations {
         ? hasNonEmptyCredentialValue(credentials)
         : shouldStoreIntegrationCredentials(integrationType, credentials);
     const credentialsEncrypted = shouldStoreCredentials
-      ? await encryptCredentials(credentials, this.options.env.INTEGRATION_SECRET_KEY)
+      ? await encryptCredentials(credentials, this.options.env)
       : "";
     const integrationId = crypto.randomUUID();
     await this.options.orgStub.createWorkspaceIntegration(
@@ -447,7 +450,7 @@ export class CodeModeIntegrations {
       updates.credentialsEncrypted = (
         args.type === "remote_mcp" || shouldStoreIntegrationCredentials(args.type, args.credentials)
       )
-        ? await encryptCredentials(args.credentials, this.options.env.INTEGRATION_SECRET_KEY)
+        ? await encryptCredentials(args.credentials, this.options.env)
         : "";
     }
 

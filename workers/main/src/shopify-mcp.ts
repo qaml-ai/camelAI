@@ -7,6 +7,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface ShopifyMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface ShopifyClient {
@@ -145,7 +148,7 @@ async function callShopifyTool(
 async function createShopifyClient(env: ShopifyMcpEnv, record: WorkspaceIntegrationRecord): Promise<ShopifyClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   return {
     shopDomain: normalizeShopDomain(requireString(config.shop_domain, 'shop_domain')),

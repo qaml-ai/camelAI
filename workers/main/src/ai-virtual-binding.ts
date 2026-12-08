@@ -1,7 +1,7 @@
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { OrgDO } from "./auth";
-import { decryptCredentials } from "../../../src/lib/integration-crypto";
+import { decryptCredentials, IntegrationKeyUnavailableError } from "../../../src/lib/integration-crypto";
 import {
   isCreditFreeHostedModel,
   parseStoredLlmProviderConfig,
@@ -37,6 +37,9 @@ export interface AIVirtualBindingEnv extends SelfhostAiProviderEnv {
   AI_GATEWAY_AUTH_TOKEN?: string;
   TEST_LLM_REPLAY_URL?: string;
   INTEGRATION_SECRET_KEY?: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   DO_RPC_CAPABILITY_KEY?: string;
   OBSERVABILITY_EVENTS?: AnalyticsEngineDataset;
 }
@@ -345,19 +348,17 @@ async function readOrgByok(
   // rotated key, corrupted record). Surface this loudly — silently falling
   // back to hosted credits would change both billing and the upstream data
   // path without the user noticing.
-  if (!env.INTEGRATION_SECRET_KEY) {
-    throw new Error(
-      "BYOK credentials are configured but INTEGRATION_SECRET_KEY is unavailable in this worker; cannot decrypt your provider key.",
-    );
-  }
-
   let creds: Record<string, string>;
   try {
-    creds = await decryptCredentials<Record<string, string>>(
-      record.credentials_encrypted,
-      env.INTEGRATION_SECRET_KEY,
-    );
+    creds = await decryptCredentials<Record<string, string>>(record.credentials_encrypted, env, {
+      store: "llm_provider_config",
+    });
   } catch (error) {
+    if (error instanceof IntegrationKeyUnavailableError) {
+      throw new Error(
+        `BYOK credentials are configured but integration key "${error.kid}" is unavailable in this worker; cannot decrypt your provider key.`,
+      );
+    }
     console.error("[AIVirtualBinding] failed to decrypt BYOK creds", error);
     throw new Error(
       "Failed to decrypt your stored AI provider credentials. Re-save your key in Settings -> AI Provider to continue using BYOK.",

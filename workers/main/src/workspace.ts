@@ -6,7 +6,14 @@ import type {
   WorkspaceModelPickerConfig,
 } from '../../../src/types';
 import type { OrgDO } from './auth';
-import { decryptCredentials, encryptCredentials } from '../../../src/lib/integration-crypto';
+import { decryptCredentials, encryptCredentials, prepareIntegrationKeys } from '../../../src/lib/integration-crypto';
+import {
+  assertResealTarget,
+  newResealResult,
+  resealIntegrationsTable,
+  sqlTableExists,
+  type IntegrationResealResult,
+} from './identity/org/integration-reseal';
 import { assertDoRpcCapability, type DoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { mintBigQueryAccessTokenFromServiceAccount, ServiceAccountTokenError } from './google-service-account';
 import type { WorkspaceCronDO } from './workspace-cron';
@@ -218,6 +225,9 @@ export interface WorkspaceEnv {
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
   ORG: DurableObjectNamespace<OrgDO>;
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   DO_RPC_CAPABILITY_KEY?: string;
   // OAuth credentials for token refresh
   NOTION_CLIENT_ID?: string;
@@ -1333,6 +1343,34 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       .toArray() as unknown as WorkspaceIntegrationRecord[];
   }
 
+  /**
+   * Re-seal this WorkspaceDO's legacy `integrations` copies (soft-deleted
+   * included) under INTEGRATION_KEY_PRIMARY. Once OrgDO has hydrated them they
+   * are dead copies; re-sealing instead of deleting keeps this reversible.
+   * CAS on the old blob; nothing else on the row changes. `dryRun` (the
+   * default) only counts. See identity/org/integration-reseal.ts.
+   */
+  async resealLegacyIntegrations(
+    options: { dryRun?: boolean },
+    capability: DoRpcCapability,
+  ): Promise<IntegrationResealResult> {
+    await assertDoRpcCapability(this.env, 'WorkspaceDO.resealLegacyIntegrations', capability);
+    const dryRun = options?.dryRun !== false;
+    const keys = prepareIntegrationKeys(this.env);
+    if (!dryRun) assertResealTarget(keys);
+    const result = newResealResult(dryRun, keys);
+    if (sqlTableExists(this.sql, 'integrations')) {
+      await resealIntegrationsTable({
+        sql: this.sql,
+        result,
+        keys,
+        store: 'workspace_integrations',
+        scopedByWorkspace: false,
+      });
+    }
+    return result;
+  }
+
   /** Returns an encrypted credential blob: capability-gated. */
   async getIntegration(id: string, capability: DoRpcCapability): Promise<WorkspaceIntegrationRecord | null> {
     await assertDoRpcCapability(this.env, 'WorkspaceDO.getIntegration', capability);
@@ -1372,7 +1410,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   async #hydrateBigQueryCredentials(
     credentialsEncrypted: string
   ): Promise<{ credentialsEncrypted: string; tokenExpiresAt: number }> {
-    const credentials = await decryptCredentials(credentialsEncrypted, this.env.INTEGRATION_SECRET_KEY);
+    const credentials = await decryptCredentials(credentialsEncrypted, this.env);
     const serviceAccountJson = credentials.service_account_json;
     if (typeof serviceAccountJson !== 'string' || serviceAccountJson.trim().length === 0) {
       throw new Error('BigQuery integration requires service_account_json');
@@ -1386,7 +1424,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
       expires_at: token.expiresAt,
     };
 
-    const encrypted = await encryptCredentials(hydratedCredentials, this.env.INTEGRATION_SECRET_KEY);
+    const encrypted = await encryptCredentials(hydratedCredentials, this.env);
     return { credentialsEncrypted: encrypted, tokenExpiresAt: token.expiresAt };
   }
 
@@ -1807,7 +1845,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
   private async refreshIntegrationToken(integration: WorkspaceIntegrationRecord): Promise<void> {
     const credentials = await decryptCredentials(
       integration.credentials_encrypted,
-      this.env.INTEGRATION_SECRET_KEY
+      this.env
     );
 
     let newCredentials: Record<string, unknown>;
@@ -1898,7 +1936,7 @@ export class WorkspaceDO extends DurableObject<WorkspaceEnv> {
     }
 
     // Encrypt and save new credentials
-    const encrypted = await encryptCredentials(newCredentials, this.env.INTEGRATION_SECRET_KEY);
+    const encrypted = await encryptCredentials(newCredentials, this.env);
     const now = Date.now();
 
     this.sql.exec(

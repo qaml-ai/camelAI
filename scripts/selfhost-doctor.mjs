@@ -74,6 +74,18 @@ await check("env file", async () => {
     }
     if (env[key].includes("change-me")) fail(`${key} still uses a development default`);
   }
+  // Integration key ring (src/lib/integration-crypto.ts): optional, but a
+  // write kid needs a ring, and the pre-ring public fallback key must be
+  // rotated off (see the migration note in selfhost-workerd-config.mjs).
+  if (env.INTEGRATION_KEY_PRIMARY && !env.INTEGRATION_KEYRING) {
+    fail("INTEGRATION_KEY_PRIMARY is set but INTEGRATION_KEYRING is empty");
+  }
+  if (env.INTEGRATION_SECRET_KEY === "selfhost-integration-secret-32bytes" && !env.INTEGRATION_KEY_PRIMARY) {
+    fail(
+      "INTEGRATION_SECRET_KEY is the public pre-keyring fallback; set INTEGRATION_KEYRING + INTEGRATION_KEY_PRIMARY " +
+        "and run the reseal backfill (POST /api/admin/integration-keys/reseal)",
+    );
+  }
   const missingRuntime = AGENT_RUNTIME_ENV_DEFAULTS.map(([key]) => key).filter((key) => !env[key]);
   if (missingRuntime.length > 0) {
     fail(`missing ${missingRuntime.join(", ")}; run \`bun run selfhost:migrate-secrets\``);

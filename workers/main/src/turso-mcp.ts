@@ -6,6 +6,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface TursoMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface TursoClient {
@@ -101,7 +104,7 @@ async function callTursoTool(
 async function createTursoClient(env: TursoMcpEnv, record: WorkspaceIntegrationRecord): Promise<TursoClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const endpoint = tursoHttpEndpoint(requireString(config.database_url, 'database_url'));
   const token = requireString(credentials.api_key, 'api_key');

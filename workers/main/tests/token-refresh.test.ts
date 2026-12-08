@@ -163,6 +163,41 @@ describe('OAuth Token Refresh', () => {
       });
     });
 
+    it('re-seals refreshed credentials under INTEGRATION_KEY_PRIMARY once it is set', async () => {
+      const { orgStub, workspaceId, integrationId, credentials } = await seedLegacyBigQuery(Date.now() - 60_000, 'old-token');
+      expect(credentials.includes('.')).toBe(false); // seeded legacy
+      await runInDurableObject(orgStub, async (instance) => {
+        const org = instance as unknown as OrgDO;
+        const holder = instance as unknown as { env: Record<string, unknown> };
+        const base = holder.env;
+        let swapped = true;
+        try {
+          Object.defineProperty(instance, 'env', {
+            value: Object.create(base, { INTEGRATION_KEY_PRIMARY: { value: 't2', enumerable: true } }),
+            configurable: true,
+            writable: true,
+          });
+        } catch {
+          swapped = false;
+          base.INTEGRATION_KEY_PRIMARY = 't2';
+        }
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+          Response.json({ access_token: 'ring-token', token_type: 'Bearer', expires_in: 3600 }),
+        );
+        try {
+          const refreshed = await org.ensureFreshWorkspaceIntegration(workspaceId, integrationId, await mintDoRpcCapability(testEnv, 'OrgDO.ensureFreshWorkspaceIntegration'));
+          expect(refreshed!.credentials_encrypted.startsWith('ik2.t2.')).toBe(true);
+          await expect(decryptCredentials(refreshed!.credentials_encrypted, testEnv)).resolves.toMatchObject({
+            access_token: 'ring-token',
+          });
+        } finally {
+          fetchSpy.mockRestore();
+          if (swapped) Object.defineProperty(instance, 'env', { value: base, configurable: true, writable: true });
+          else delete base.INTEGRATION_KEY_PRIMARY;
+        }
+      });
+    });
+
     it('returns the existing record when the provider refresh fails', async () => {
       const expiry = Date.now() - 60_000;
       const { orgStub, workspaceId, integrationId, credentials } = await seedLegacyBigQuery(expiry, 'old-token');

@@ -63,6 +63,9 @@ type JsonValue =
 
 export interface ConnectionsRuntimeEnv extends DataProxyEnv, ObservabilityEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   DO_RPC_CAPABILITY_KEY?: string;
   ORG: DurableObjectNamespace<OrgDO>;
   /** Auto-expiring R2 staging bucket for warehouse exports (connection `export` method). */
@@ -1780,7 +1783,7 @@ async function callAuthenticatedConnectionFetch(
   }
 
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const headers = otherFetchHeaders(request.init.headers);
   const sensitiveHeaders: string[] = [];
@@ -2021,7 +2024,7 @@ async function callSlackConnectionTool(
   }
 
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const token = typeof credentials.access_token === 'string'
     ? credentials.access_token.trim()
@@ -2439,7 +2442,7 @@ export async function invokeConnectionMcpRpc(
   if (hostedAdapter) return hostedAdapter(env, context, record, method, params);
 
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const authHeaders = mcpAuthHeaders(record, config, credentials);
   if (!authHeaders.ok) {

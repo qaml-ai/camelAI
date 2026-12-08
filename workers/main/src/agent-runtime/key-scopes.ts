@@ -76,6 +76,9 @@ export interface KeyScopeEnv extends RuntimeApiEnv, SelfhostAiProviderEnv {
   APP_KV: KVNamespace;
   ORG: DurableObjectNamespace;
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   DO_RPC_CAPABILITY_KEY?: string;
   CF_ACCOUNT_ID?: string;
   CF_GATEWAY_NAME?: string;
@@ -161,7 +164,7 @@ export async function orgScopeProviders(
   record: { provider: string; credentials_encrypted: string; config: string } | null,
 ): Promise<ScopeEntries> {
   if (!record) return { providers: {} };
-  const creds = await decryptCredentials<Record<string, string>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY);
+  const creds = await decryptCredentials<Record<string, string>>(record.credentials_encrypted, env, { store: "llm_provider_config" });
   // An org's own endpoint: https, never loopback, whatever the install.
   return await scopeEntries(record.provider, creds, parseStoredLlmProviderConfig(record.config), { operatorOrigin: null });
 }

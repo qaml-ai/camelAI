@@ -622,7 +622,7 @@ export async function handleRemoteMcpOAuthCallback({
     };
     const encrypted = await encryptCredentials(
       credentials,
-      env.INTEGRATION_SECRET_KEY,
+      env,
     );
 
     await owner.orgStub.updateWorkspaceIntegration(
@@ -875,7 +875,7 @@ export async function handleSlackOAuthCallback({
 
     const encrypted = await encryptCredentials(
       credentials,
-      env.INTEGRATION_SECRET_KEY,
+      env,
     );
     const slackConfig = {
       team_id: teamId ?? null,
@@ -1067,7 +1067,7 @@ export async function resolveSlackInstallationForEvent(
     try {
       credentials = await decryptCredentials<SlackCredentials>(
         integration.credentials_encrypted,
-        env.INTEGRATION_SECRET_KEY,
+        env,
       );
     } catch {
       continue;
@@ -2347,7 +2347,7 @@ export async function handleNotionOAuthCallback({
 
     const encrypted = await encryptCredentials(
       credentials,
-      env.INTEGRATION_SECRET_KEY,
+      env,
     );
     const name = tokenData.workspace_name || "Notion";
     const requestedReauthId = reauthIntegrationId(stateData);
@@ -2572,7 +2572,7 @@ export async function handleGoogleAnalyticsOAuthCallback({
       expires_at: expiresAt,
       token_type: tokenData.token_type ?? 'Bearer',
       scope: tokenData.scope,
-    }, env.INTEGRATION_SECRET_KEY);
+    }, env);
     const config = JSON.stringify({
       property_id: defaultProperty?.id,
       property_name: defaultProperty?.name,
@@ -2769,7 +2769,7 @@ export async function handleSalesforceOAuthCallback({
 
     const encrypted = await encryptCredentials(
       credentials,
-      env.INTEGRATION_SECRET_KEY,
+      env,
     );
 
     // Extract org name from instance URL (e.g., https://myorg.salesforce.com -> myorg)

@@ -150,7 +150,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         if (!record) return null;
         return await buildPublicLlmProviderConfig(
           record,
-          env.INTEGRATION_SECRET_KEY,
+          env,
         );
       } catch {
         return null;

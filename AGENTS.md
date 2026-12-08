@@ -310,6 +310,14 @@ if any of them drift apart.
 - File safety logic lives in `workers/main/src/file-safety.ts` and is applied before agent turns for suspicious uploaded-file/deploy/bridge workflows.
 - The agent system prompt is assembled by `workers/main/src/pi-system-prompt.ts` and appended per run from `agent-runtime/run-gates.ts` (`runtimeSystemPromptAppend`); print it with `bun run print:pi-system-prompt`. Keep security-relevant prompt changes explicit and tested.
 
+### Integration secret key rotation
+
+- Every sealed secret (OrgDO `integrations`, `llm_provider_config`, `openai_subscription`, `worker_script_env_vars`, the SSO `client_secret_encrypted`, legacy WorkspaceDO `integrations`, the OpenAI device-auth `pending_token`) goes through `src/lib/integration-crypto.ts`. Pass `env` (never a raw key string) to `encryptCredentials`/`decryptCredentials`.
+- Formats: legacy unprefixed base64 under `INTEGRATION_SECRET_KEY` (PBKDF2), and `ik2.<kid>.<iv>.<ct>` under `INTEGRATION_KEYRING[kid]` (HKDF). Writes use `INTEGRATION_KEY_PRIMARY` (a wrangler var) when set, legacy otherwise. Unknown kid / malformed ring or blob throws; nothing falls back.
+- Ciphertext doubles as a CAS token (token refresh, auth status, the dynamic broker), so never re-encrypt a row outside its owning DO. Re-sealing is `OrgDO.resealIntegrationCredentials` / `WorkspaceDO.resealLegacyIntegrations` (capability-gated, CAS, skips in-flight refreshes, no `env_version`/SSO `config_version` bump), driven by the resumable backfill in `integration-key-reseal.ts` (`/api/admin/integration-keys/reseal`, cron only while `INTEGRATION_KEY_RESEAL_ENABLED=1`).
+- Telemetry: `integration_secret_legacy_decrypt` (`blob4` = store) must reach zero, and an `audit` must finish `clean`, before `INTEGRATION_SECRET_KEY` is removed. `integration_secret_reseal` per DO: `double4` resealed, `double5` remaining, `double6` skipped_inflight, `double7` conflicts, `double8` errors.
+- Order: `INTEGRATION_KEYRING` secret on every dispatcher, then main; only then set `INTEGRATION_KEY_PRIMARY` (main + dispatchers, staging first). Never drop a kid from the ring while an audit still counts it. Tests: `bun run test:run -- integration-crypto`, `bun run test:workers -- integration-key-reseal`.
+
 ## Proxies And Bindings
 
 - Sandbox containers do not get a generic Worker API proxy or any header-authenticated Worker routes. Container access to Worker services goes through DO-side outbound handlers that attach scope (for example the analysis sandbox's `connections.internal`), and deploys go through the platform's own deploy tools (`deployWorkerModulesDirect` in `direct-dispatch-deploy.ts`), not through the container.

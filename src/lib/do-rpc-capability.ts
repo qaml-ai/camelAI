@@ -9,8 +9,8 @@
  * own Workers (main + dispatcher) hold DO_RPC_CAPABILITY_KEY, so a foreign
  * Worker bound to the namespace cannot mint one.
  *
- * DO_RPC_CAPABILITY_KEY must be independent of INTEGRATION_SECRET_KEY (never
- * derived from it): the whole point is that a party that learned the
+ * DO_RPC_CAPABILITY_KEY must be independent of INTEGRATION_SECRET_KEY and every
+ * INTEGRATION_KEYRING entry (never derived from them): the whole point is that a party that learned the
  * integration key still cannot read credentials over RPC. Both sides fail
  * closed when the key is missing.
  */
@@ -31,8 +31,12 @@ export type DoRpcCapabilityMethod =
   | "OrgDO.getAuthContextBootstrap"
   | "OrgDO.getProviderContext"
   | "OrgDO.getOnboardingWelcomeContext"
+  // Integration key rotation backfill (integration-key-reseal.ts): rewrites
+  // every sealed secret of the DO.
+  | "OrgDO.resealIntegrationCredentials"
   | "WorkspaceDO.getIntegrations"
   | "WorkspaceDO.getIntegration"
+  | "WorkspaceDO.resealLegacyIntegrations"
   // WorkerEntrypoint, not a DO, but any Worker in the account can service-bind
   // to it the same way; it returns decrypted integration secrets.
   | "DynamicServiceBroker.resolveLegacyIntegrationEnvVars";

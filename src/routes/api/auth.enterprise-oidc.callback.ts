@@ -78,7 +78,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     try {
       const oidcConfig = await getOidcConfiguration(
         test.config,
-        env.INTEGRATION_SECRET_KEY,
+        env,
       );
       const claims = await exchangeOidcCode({
         request,
@@ -175,7 +175,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       authEnv,
       org,
       config,
-      encryptionKey: env.INTEGRATION_SECRET_KEY,
+      integrationKeys: env,
     });
   } catch (error) {
     if (error instanceof Response) {

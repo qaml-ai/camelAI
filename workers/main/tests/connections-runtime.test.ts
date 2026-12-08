@@ -1587,7 +1587,7 @@ describe('connections runtime', () => {
       },
     })).rejects.toMatchObject({ status: 400 });
 
-    // The legacy-sealed fixture also emits integration_secret_legacy_decrypt.
+    // A legacy-sealed fixture may also emit integration_secret_legacy_decrypt (once a primary is set).
     const invocationCalls = observabilityWrite.mock.calls.filter(
       (call) => (call[0] as { blobs: string[] }).blobs[0] !== 'integration_secret_legacy_decrypt',
     );

@@ -161,10 +161,17 @@ async function saveState(env: IntegrationKeyResealEnv, state: IntegrationKeyRese
   await requireAppIndex(env).setMetadata(STATE_KEY, JSON.stringify(state));
 }
 
-/** True when a finished audit proves nothing is left on a non-primary key. */
+/**
+ * The contract gate: a FINISHED DRY-RUN AUDIT that found nothing on a
+ * non-primary key, with no errors, no skipped in-flight refreshes and no CAS
+ * conflicts. A real reseal pass is never "clean" by itself: rows it lost a CAS
+ * on may have been rewritten under the legacy key by a newer writer.
+ */
 export function isIntegrationKeyResealClean(state: IntegrationKeyResealState): boolean {
   return (
     state.status === 'done' &&
+    state.dry_run &&
+    state.conflicts === 0 &&
     state.errors === 0 &&
     state.skipped_inflight === 0 &&
     sumResealCounts(state.remaining) === 0

@@ -192,6 +192,9 @@ describe('integration key reseal backfill', () => {
     expect(state.resealed.workspace_integrations).toBeGreaterThanOrEqual(2);
     expect(state.resealed.integrations).toBeGreaterThanOrEqual(1); // the hydrated copy of A's workspace row
     expect(state.workspaces_migrated).toBeGreaterThanOrEqual(1);
+    // A real pass is never the gate, even when it finished with nothing left.
+    expect(isIntegrationKeyResealClean(state)).toBe(false);
+    expect(isIntegrationKeyResealClean({ ...state, dry_run: true, conflicts: 1 })).toBe(false);
 
     // --- Audit again: clean.
     await startIntegrationKeyReseal(writeEnv, { dryRun: true });

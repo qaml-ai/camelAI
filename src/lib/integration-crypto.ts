@@ -107,6 +107,17 @@ function base64UrlDecode(value: string, what: string): Uint8Array<ArrayBuffer> {
   }
 }
 
+/**
+ * Legacy blobs were read with a bare atob(), which tolerates ASCII whitespace
+ * and missing padding (forgiving-base64). Keep exactly that tolerance for
+ * legacy blobs only; ik2 parts stay strict.
+ */
+function base64DecodeLegacy(value: string): Uint8Array<ArrayBuffer> | null {
+  const compact = value.replace(/[\t\n\f\r ]+/g, "");
+  if (compact.length % 4 === 1) return null;
+  return base64DecodeStrict(compact + "=".repeat((4 - (compact.length % 4)) % 4));
+}
+
 function base64DecodeStrict(value: string): Uint8Array<ArrayBuffer> | null {
   if (value.length === 0 || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
   try {
@@ -132,16 +143,22 @@ export function parseIntegrationKeyring(raw: string | undefined): Map<string, Ui
     throw new IntegrationKeyringConfigError("must be a JSON object of kid -> base64 key");
   }
   const ring = new Map<string, Uint8Array<ArrayBuffer>>();
+  // Errors report entry position and lengths only: a JSON mistake can put key
+  // bytes in the kid slot, so neither kids nor keys are ever echoed here.
+  let position = 0;
   for (const [kid, value] of Object.entries(parsed as Record<string, unknown>)) {
+    position += 1;
     if (!KID_RE.test(kid) || kid === LEGACY_INTEGRATION_KID) {
       throw new IntegrationKeyringConfigError(
-        `kid "${kid.slice(0, 40)}" must match ${KID_RE} and must not be "${LEGACY_INTEGRATION_KID}"`,
+        `entry ${position}: kid (length ${kid.length}) must match ${KID_RE} and must not be "${LEGACY_INTEGRATION_KID}"`,
       );
     }
     const bytes = typeof value === "string" ? base64DecodeStrict(value.trim()) : null;
     if (!bytes || bytes.length !== KEYRING_KEY_BYTES) {
       throw new IntegrationKeyringConfigError(
-        `key for kid "${kid}" must be base64 of exactly ${KEYRING_KEY_BYTES} bytes`,
+        `entry ${position}: key must be base64 of exactly ${KEYRING_KEY_BYTES} bytes (got ${
+          typeof value === "string" ? `a string of length ${value.length}` : typeof value
+        })`,
       );
     }
     ring.set(kid, bytes);
@@ -281,7 +298,7 @@ function parseCiphertext(blob: string): ParsedCiphertext {
     throw new MalformedIntegrationCiphertextError("empty or not a string");
   }
   if (!blob.includes(".")) {
-    const combined = base64DecodeStrict(blob);
+    const combined = base64DecodeLegacy(blob);
     if (!combined || combined.length <= IV_LENGTH) {
       throw new MalformedIntegrationCiphertextError("legacy blob is not valid base64");
     }
@@ -351,9 +368,10 @@ export async function decryptCredentials<T = Record<string, unknown>>(
 ): Promise<T> {
   const prepared = normalizeKeys(keys);
   const { kid, plaintext } = await decryptBytes(encryptedData, prepared);
-  if (kid === LEGACY_INTEGRATION_KID) {
-    // Watch legacy reads go to zero before the contract phase. Store label
-    // only: no ids, no ciphertext.
+  if (kid === LEGACY_INTEGRATION_KID && integrationKeyPrimary(prepared)) {
+    // Watch legacy reads go to zero before the contract phase. Only once a
+    // primary is set (before that every read is legacy, so the signal is just
+    // volume). Store label only: no ids, no ciphertext.
     recordObservabilityEvent(prepared.source, {
       event: "integration_secret_legacy_decrypt",
       component: "integration_crypto",

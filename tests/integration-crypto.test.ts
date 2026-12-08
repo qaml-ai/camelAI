@@ -93,15 +93,34 @@ describe("integration-crypto", () => {
       ring({ k1: "c2hvcnQ=" }),
       ring({ "bad.kid": K1 }),
       ring({ legacy: K1 }),
+      // A JSON slip that puts the key where the kid belongs.
+      ring({ [K1]: "k1" }),
     ]) {
       const error = await decryptCredentials(blob, { INTEGRATION_KEYRING: bad }).catch((err: unknown) => err);
       expect(error).toBeInstanceOf(IntegrationKeyringConfigError);
-      expect(String((error as Error).message)).not.toContain(K1);
+      const message = String((error as Error).message);
+      expect(message).not.toContain(K1);
+      expect(message).not.toContain(K1.slice(0, 8));
+      expect(message).not.toContain("c2hvcnQ");
+      expect(message).not.toContain("bad.kid");
     }
     // A malformed ring also fails writes once a primary is set.
     await expect(
       encryptCredentials(creds, { INTEGRATION_KEYRING: "not json", INTEGRATION_KEY_PRIMARY: "k1" }),
     ).rejects.toBeInstanceOf(IntegrationKeyringConfigError);
+  });
+
+  it("reads legacy blobs as leniently as the old atob path (whitespace, missing padding)", async () => {
+    const blob = await encryptCredentials(creds, legacyOnly);
+    const unpadded = blob.replace(/=+$/, "");
+    const wrapped = `${unpadded.slice(0, 10)}\n${unpadded.slice(10, 30)} \r\n${unpadded.slice(30)}\t`;
+    expect(await decryptCredentials(wrapped, legacyOnly)).toEqual(creds);
+    expect(await decryptCredentials(` ${blob} `, legacyOnly)).toEqual(creds);
+    // ik2 stays strict.
+    const v2 = await encryptCredentials(creds, ringK1);
+    const parts = v2.split(".");
+    parts[3] = `${parts[3]!.slice(0, 8)} ${parts[3]!.slice(8)}`;
+    await expect(decryptCredentials(parts.join("."), ringK1)).rejects.toBeInstanceOf(MalformedIntegrationCiphertextError);
   });
 
   it("rejects malformed ciphertext loudly", async () => {
@@ -203,6 +222,10 @@ describe("integration-crypto", () => {
 
     writeDataPoint.mockClear();
     await decryptCredentials(await encryptCredentials(creds, ringK1), env, { store: "integrations" });
+    expect(writeDataPoint).not.toHaveBeenCalled();
+
+    // Before the primary flip every read is legacy: no event (volume, not signal).
+    await decryptCredentials(legacyBlob, { ...ringNoPrimary, OBSERVABILITY_EVENTS: env.OBSERVABILITY_EVENTS });
     expect(writeDataPoint).not.toHaveBeenCalled();
   });
 

@@ -63,7 +63,7 @@ export interface IntegrationResealResult {
   by_kid: Record<string, number>;
   /** Integrations skipped because an OAuth refresh was in flight; the next pass retries. */
   skipped_inflight: number;
-  /** CAS lost (the row changed under us); the newer write already used the write kid. */
+  /** CAS lost (the row changed under us); also counted in `remaining` until an audit re-checks. */
   conflicts: number;
   /** Workspaces whose WorkspaceDO integrations were hydrated into this OrgDO first. */
   workspaces_migrated: number;
@@ -187,10 +187,12 @@ export async function resealOne(input: {
   if (input.write(resealed) > 0) {
     result.resealed[store] += 1;
   } else {
-    // The row changed (or vanished) since we read it. Every writer after the
-    // primary flip seals with the primary kid, so this is not "remaining";
-    // the audit pass re-checks.
+    // The row changed (or vanished) since we read it. The newer writer is not
+    // guaranteed to have used the primary (an old Worker version mid-rollout,
+    // or a rollback that writes an older ciphertext back), so it counts as
+    // remaining until an audit proves otherwise.
     result.conflicts += 1;
+    result.remaining[store] += 1;
   }
 }
 

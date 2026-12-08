@@ -389,7 +389,7 @@ describe('integration key reseal', () => {
         store: 'integrations',
         scopedByWorkspace: true,
       });
-      expect(result).toMatchObject({ conflicts: 1, resealed: { integrations: 0 }, errors: 0 });
+      expect(result).toMatchObject({ conflicts: 1, resealed: { integrations: 0 }, remaining: { integrations: 1 }, errors: 0 });
       const row = realSql
         .exec<{ credentials_encrypted: string }>('SELECT credentials_encrypted FROM integrations WHERE id = ?', integrationId)
         .toArray()[0]!;

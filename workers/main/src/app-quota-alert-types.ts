@@ -21,6 +21,8 @@ export interface OrgAppQuotaAlertApp {
   rowsWrittenCap: number;
   writesPercent: number;
   quotaTrips: number;
+  /** Owner-facing line naming the limit that was enforced, its usage and reset (limit_hit only). */
+  limitSummary?: string;
 }
 
 export interface OrgAppQuotaAlertSummary {
@@ -137,4 +139,25 @@ export function evaluateAppQuotaHealth(
     rowsWrittenCap,
     writesPercent,
   };
+}
+
+/** One line for the dashboard and email: which limit, how far, when it resets. */
+export function describeEnforcedLimit(limit: string, observed: number, cap: number): string {
+  const hours = (ms: number) => `${(ms / 3_600_000).toFixed(1)} h`;
+  switch (limit) {
+    case "active_hours":
+      return `Always-on limit: ${hours(observed)} of ${hours(cap)} Durable Object awake time today. Its Durable Objects are paused until 00:00 UTC.`;
+    case "daily_rows_written":
+      return `Daily database write limit: ${formatCountShort(observed)} of ${formatCountShort(cap)} rows. Resets at 00:00 UTC.`;
+    case "daily_rows_read":
+      return `Daily database read limit: ${formatCountShort(observed)} of ${formatCountShort(cap)} rows. Resets at 00:00 UTC.`;
+    case "db_size_bytes":
+      return `Database storage limit: ${formatBytesShort(observed)} of ${formatBytesShort(cap)}. Free up space to resume writes.`;
+    case "subrequests":
+      return `Outbound request limit: ${formatCountShort(observed)} of ${formatCountShort(cap)} in one request.`;
+    case "usage_guard":
+      return "Paused by the usage guard for very high database usage. Redeploy the app to resume it.";
+    default:
+      return `Limit reached: ${limit}.`;
+  }
 }

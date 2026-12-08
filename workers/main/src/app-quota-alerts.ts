@@ -17,6 +17,7 @@ import {
   type AppQuotaTier,
 } from "./dynamic-worker-registry";
 import {
+  describeEnforcedLimit,
   evaluateAppQuotaHealth,
   extractShortScriptName,
   formatBytesShort,
@@ -35,6 +36,7 @@ import type { AppQuotaAlertEmailItem } from "../../../src/lib/email/templates/ap
 import { isSelfhostRuntime } from "../../../src/lib/selfhost-runtime";
 
 export {
+  describeEnforcedLimit,
   evaluateAppQuotaHealth,
   extractShortScriptName,
   formatBytesShort,
@@ -202,6 +204,9 @@ export async function handleAppQuotaAlertsCron(
           rowsWrittenCap: evalResult.rowsWrittenCap,
           writesPercent: evalResult.writesPercent,
           quotaTrips: adjustedRow.quotaTrips,
+          ...(evalResult.status === "limit_hit" && row.lastLimit
+            ? { limitSummary: describeEnforcedLimit(row.lastLimit, row.lastLimitObserved, row.lastLimitCap) }
+            : {}),
         };
 
         if (evalResult.status === "limit_hit") {
@@ -278,6 +283,7 @@ export async function handleAppQuotaAlertsCron(
         rowsWrittenLabel: formatCountShort(app.rowsWritten),
         rowsWrittenCapLabel: formatCountShort(app.rowsWrittenCap),
         quotaTrips: app.quotaTrips,
+        ...(app.limitSummary ? { limitSummary: app.limitSummary } : {}),
       }));
 
       let orgEmailDelivered = false;

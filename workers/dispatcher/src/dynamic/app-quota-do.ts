@@ -9,7 +9,16 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import type { AppQuotaTier } from '../../../main/src/dynamic-worker-registry';
-import { APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, QUOTA_LIMIT_FIELDS, emitTierQuotaTrip, observedQuotaLimitsForTier, canonicalQuotaLimit, quotaLimitEnforced, type TierQuotaTripInput, type AppTierQuotaEnv, type AppQuotaVerdict } from './quota-policy';
+import { appTripEnforced, APP_USAGE_ALERT_USD_PER_DAY, checkAppQuota, currentUtcDayBucket, QUOTA_LIMIT_FIELDS, emitTierQuotaTrip, canonicalQuotaLimit, quotaLimitDetail, quotaLimitEnforced, tripLimitsFor, type TierQuotaTripInput, type AppTierQuotaEnv, type AppQuotaVerdict } from './quota-policy';
+
+/** The owner-visible app log (WorkerLogsDO in chiridion-app), keyed by dispatch script name. */
+interface AppLogsStub {
+  ingestLogs(events: Array<{ timestamp: number; level: string; message: string | null; exception: string | null; scriptVersion: string | null }>): Promise<void>;
+}
+
+export interface AppQuotaEnv extends AppTierQuotaEnv {
+  WORKER_LOGS?: DurableObjectNamespace;
+}
 
 export const APP_QUOTA_STATE_KEY = 'app_quota:v1';
 export const APP_QUOTA_PERSIST_INTERVAL_MS = 300_000;
@@ -18,17 +27,19 @@ interface AppQuotaState {
   day: number;
   rowsRead: number;
   rowsWritten: number;
+  /** Durable Object awake time today across the app's objects (always-on cap). */
+  activeMs?: number;
   /** UTC day the $ alert already fired for (persisted, so eviction cannot re-fire it). */
   alertedDay?: number;
 }
 
-export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
+export class AppQuotaDO extends DurableObject<AppQuotaEnv> {
   private state?: AppQuotaState;
   private lastPersistAt = 0;
   private wasOver = false;
   private wasRunaway = false;
 
-  async report(input: { tier: AppQuotaTier; rowsRead: number; rowsWritten: number; now?: number; dispatchScriptName?: string; orgSlug?: string }): Promise<AppQuotaVerdict> {
+  async report(input: { tier: AppQuotaTier; rowsRead: number; rowsWritten: number; activeMs?: number; now?: number; dispatchScriptName?: string; orgSlug?: string }): Promise<AppQuotaVerdict> {
     const now = input.now ?? Date.now();
     const day = currentUtcDayBucket(now);
     if (!this.state) {
@@ -47,9 +58,11 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
     }
     const read = Math.max(0, Math.floor(input.rowsRead) || 0);
     const written = Math.max(0, Math.floor(input.rowsWritten) || 0);
-    if (read > 0 || written > 0) {
+    const active = Math.max(0, Math.floor(input.activeMs ?? 0) || 0);
+    if (read > 0 || written > 0 || active > 0) {
       this.state.rowsRead += read;
       this.state.rowsWritten += written;
+      this.state.activeMs = (this.state.activeMs ?? 0) + active;
       dirty = true;
     }
     const verdict = checkAppQuota({ ...input, ...this.state }, this.env);
@@ -70,10 +83,14 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
 
   /** One durable observation per app/limit/day, shared by every shard and caller. */
   async recordQuotaTrip(input: TierQuotaTripInput): Promise<void> {
-    if (!Object.hasOwn(QUOTA_LIMIT_FIELDS, canonicalQuotaLimit(input.reason)) || input.reason === 'alarm_interval' || !observedQuotaLimitsForTier(input.quotaTier, this.env, input.dispatchScriptName, input.orgSlug)) return;
+    if (!Object.hasOwn(QUOTA_LIMIT_FIELDS, canonicalQuotaLimit(input.reason)) || input.reason === 'alarm_interval' || !tripLimitsFor(input, this.env)) return;
     const reason = canonicalQuotaLimit(input.reason);
-    const enforced = quotaLimitEnforced(reason, this.env);
-    if (!enforced) {
+    const enforced = input.scope === 'app'
+      ? appTripEnforced(reason, this.env, input.dispatchScriptName, input.orgSlug)
+      : quotaLimitEnforced(reason, this.env);
+    if (enforced) {
+      await this.noticeEnforcedLimit(input, reason);
+    } else {
       const day = currentUtcDayBucket();
       const key = 'quota_would_block:v1';
       const stored = this.ctx.storage.kv.get<{ day: number; reasons: string[] }>(key);
@@ -84,5 +101,40 @@ export class AppQuotaDO extends DurableObject<AppTierQuotaEnv> {
       this.ctx.storage.kv.put(key, state);
     }
     emitTierQuotaTrip(this.env.APP_USAGE_AE, input, enforced ? 'enforced' : 'would_block');
+  }
+
+  /**
+   * First enforcement of a limit for this app today: one structured log line
+   * (limit-hit metric) and one warning in the app's own logs telling the owner
+   * which limit, the usage, when it resets and how to raise it.
+   */
+  private async noticeEnforcedLimit(input: TierQuotaTripInput, reason: string): Promise<void> {
+    const day = currentUtcDayBucket();
+    const key = 'quota_enforced_notice:v1';
+    const stored = this.ctx.storage.kv.get<{ day: number; reasons: string[] }>(key);
+    const state = stored?.day === day ? stored : { day, reasons: [] };
+    if (state.reasons.includes(reason)) return;
+    state.reasons.push(reason);
+    this.ctx.storage.kv.put(key, state);
+    const message = quotaLimitDetail(input.quotaTier, reason, input.observed, input.limit);
+    console.warn('[app-quota] limit_enforced', {
+      event: 'app_limit_enforced',
+      dispatchScriptName: input.dispatchScriptName,
+      orgId: input.orgId,
+      tier: input.quotaTier,
+      limit: reason,
+      observed: input.observed,
+      cap: input.limit,
+    });
+    const logs = this.env.WORKER_LOGS;
+    if (!logs) return;
+    try {
+      const stub = logs.get(logs.idFromName(input.dispatchScriptName)) as unknown as AppLogsStub;
+      await stub.ingestLogs([{ timestamp: Date.now(), level: 'warn', message, exception: null, scriptVersion: null }]);
+    } catch (error) {
+      console.warn('[app-quota] failed to write the limit notice to the app logs', {
+        dispatchScriptName: input.dispatchScriptName, error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 }

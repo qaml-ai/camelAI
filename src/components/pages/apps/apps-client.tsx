@@ -284,6 +284,11 @@ export default function AppsClient({
                         ? `${trippedApps[0].script_name} hit a hosted app limit in the last 24h`
                         : `${trippedApps.length} apps hit a hosted app limit in the last 24h`}
                     </p>
+                    {trippedApps.map((app) => app.usage?.limitSummary ? (
+                      <p key={app.script_name} className="mt-0.5 text-xs text-foreground">
+                        {trippedApps.length > 1 ? `${app.script_name}: ` : ''}{app.usage.limitSummary}
+                      </p>
+                    ) : null)}
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       Upgrade to Starter (1 GB database, 5× limits) or Pro (4 GB database, 20× limits) — your apps recover automatically with no redeploy required.
                     </p>

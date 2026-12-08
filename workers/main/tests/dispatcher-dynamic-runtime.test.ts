@@ -896,6 +896,81 @@ describe('TenantObjectSupervisorDO alarm budget', () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  describe('always-on cap (active_hours)', () => {
+    function appQuotaRecorder(verdict: () => unknown) {
+      const reports: Array<{ activeMs?: number }> = [];
+      const ns = {
+        idFromName: (name: string) => name,
+        get: () => ({ report: async (input: { activeMs?: number }) => { reports.push(input); return verdict(); }, recordQuotaTrip: async () => {} }),
+      };
+      return { ns, reports };
+    }
+
+    it('counts gaps of at most two minutes as awake time, nothing for longer sleeps, and reports it in batches of at least 5 minutes', async () => {
+      const { ns, reports } = appQuotaRecorder(() => ({ over: false, day: currentUtcDayBucket(epoch) }));
+      const { supervisor, setAppAccessInfo, settled } = setup(undefined, { appQuota: ns, quotaMode: 'enforce', quotaEnforceLimits: 'active_hours' });
+      setAppAccessInfo(dynamicAccess);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      await supervisor.fetch(doRequest());
+      // An alarm every minute for 12 minutes, then a 20-minute sleep.
+      for (const minute of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 32]) {
+        clock.mockReturnValue(epoch + minute * 60_000);
+        await supervisor.alarm();
+        await settled();
+      }
+      const active = reports.map((input) => input.activeMs ?? 0).filter((ms) => ms > 0);
+      // Two 5-minute batches (minutes 0-5 and 5-10); minutes 10-12 wait locally
+      // and the 20-minute sleep before minute 32 counts nothing.
+      expect(active).toEqual([300_000, 300_000]);
+    });
+
+    it('never reports awake time for an app without an app-level limit (Enterprise)', async () => {
+      const { ns, reports } = appQuotaRecorder(() => ({ over: false, day: currentUtcDayBucket(epoch) }));
+      const { supervisor, setAppAccessInfo, settled } = setup(undefined, { appQuota: ns, quotaMode: 'enforce', quotaEnforceLimits: 'active_hours' });
+      setAppAccessInfo({ ...dynamicAccess, quota_tier: 'enterprise' });
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      await supervisor.fetch(doRequest());
+      for (let minute = 1; minute <= 12; minute++) {
+        clock.mockReturnValue(epoch + minute * 60_000);
+        await supervisor.alarm();
+        await settled();
+      }
+      expect(reports.filter((input) => (input.activeMs ?? 0) > 0)).toEqual([]);
+    });
+
+    it('pauses the app once the cap trips: alarm deferred to the next UTC day, running instance aborted, DO requests answered with the limit message', async () => {
+      const limit = QUOTA_LIMITS_BY_TIER.free.maxActiveMsPerDay;
+      const { ns } = appQuotaRecorder(() => ({
+        over: true, day: currentUtcDayBucket(epoch), reason: 'app_active_hours', limit, observed: limit,
+        trips: [{ reason: 'app_active_hours', limit, observed: limit }],
+      }));
+      const { supervisor, facet, setAlarm, abortFacet, setAppAccessInfo } = setup(undefined, { appQuota: ns, quotaMode: 'enforce', quotaEnforceLimits: 'active_hours' });
+      setAppAccessInfo(dynamicAccess);
+      vi.spyOn(Date, 'now').mockReturnValue(epoch);
+      const response = await supervisor.fetch(doRequest());
+      expect(response.status).toBe(429);
+      expect(await response.text()).toBe(quotaExceededMessage('free', 'app_active_hours'));
+      expect(facet.fetch).not.toHaveBeenCalled();
+      expect(abortFacet).toHaveBeenCalledWith('main', new Error(quotaExceededMessage('free', 'app_active_hours')));
+      await supervisor.alarm();
+      expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+      expect(setAlarm.mock.calls.at(-1)![0]).toBeGreaterThanOrEqual(nextUtcDayStartMs(epoch));
+    });
+
+    it('keeps running in observe mode and when active_hours is not selected', async () => {
+      const limit = QUOTA_LIMITS_BY_TIER.free.maxActiveMsPerDay;
+      const over = () => ({ over: true, day: currentUtcDayBucket(epoch), trips: [{ reason: 'app_active_hours', limit, observed: limit }] });
+      for (const options of [{ quotaMode: 'observe', quotaEnforceLimits: 'active_hours' }, { quotaMode: 'enforce', quotaEnforceLimits: 'daily_rows_written' }]) {
+        const { ns } = appQuotaRecorder(over);
+        const { supervisor, abortFacet, setAppAccessInfo } = setup(undefined, { appQuota: ns, ...options });
+        setAppAccessInfo(dynamicAccess);
+        vi.spyOn(Date, 'now').mockReturnValue(epoch);
+        expect((await supervisor.fetch(doRequest())).status).toBe(200);
+        expect(abortFacet).not.toHaveBeenCalled();
+      }
+    });
+  });
+
   describe('runaway per-app cap', () => {
     const overVerdict = () => ({
       over: true, reason: 'app_daily_rows_written', limit: 25_000_000, observed: 25_000_001, day: currentUtcDayBucket(epoch),

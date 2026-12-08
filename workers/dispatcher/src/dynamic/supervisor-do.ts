@@ -51,6 +51,11 @@ import {
   isProtectedQuotaApp,
   type AppTierQuotaEnv,
   APP_USAGE_ALERT_USD_PER_DAY,
+  ACTIVE_GAP_MAX_MS,
+  appLevelQuotaLimits,
+  appTripEnforced,
+  protectedCeilingEnforced,
+  canonicalQuotaLimit as canonicalLimitName,
   rolloverShardQuotaState,
   type PersistedShardQuotaState,
   type AppQuotaVerdict,
@@ -80,11 +85,20 @@ export const APP_QUOTA_VERDICT_TTL_MS = 30_000;
 export const APP_QUOTA_FLUSH_ROWS_WRITTEN = 1_000;
 export const APP_QUOTA_FLUSH_ROWS_READ = 500_000;
 const APP_QUOTA_FAIL_OPEN_TTL_MS = 10_000;
+/**
+ * Awake time is batched per object: it rides along on a counter report only
+ * once this much has accumulated, so an always-on app adds at most one report
+ * (and no extra counter writes) per object every 5 minutes. The daily cap can
+ * therefore trip up to this late.
+ */
+export const ACTIVE_REPORT_BATCH_MS = 5 * 60_000;
 
 interface AppQuotaLocal {
   day: number;
   unflushedRead: number;
   unflushedWritten: number;
+  /** Awake time measured since the last flush (always-on cap). */
+  unflushedActiveMs: number;
   lastFlushAt: number;
   verdict?: AppQuotaVerdict;
   expiresAt: number;
@@ -152,7 +166,7 @@ interface BundleRead {
 
 class WorkerBundleNotFoundError extends Error {}
 
-export const USAGE_GUARD_SUSPENDED_MESSAGE = 'App suspended by the usage guard';
+export const USAGE_GUARD_SUSPENDED_MESSAGE = "App suspended by the usage guard: its database usage exceeded the plan's safety limit. The app's logs show the usage; redeploy the app to resume it, or upgrade the plan for higher limits.";
 export const USAGE_GUARD_ALARM_RECHECK_MS = 5 * 60_000;
 
 function suspendedByUsageGuardResponse(): Response {
@@ -174,6 +188,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private unsavedQuotaRowsRead = 0;
   private unsavedQuotaRowsWritten = 0;
   private appQuotaLocal?: AppQuotaLocal;
+  /** Last admission (request, RPC or alarm) this isolate served, for the awake-time meter. */
+  private lastAdmissionAt?: number;
   private quotaObservations?: { day: number; reasons: Set<string> };
   private activeBundleMeta: BundleMeta | null = null;
   private bundleReads?: Map<string, BundleRead>;
@@ -312,7 +328,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!this.appQuotaLocal || this.appQuotaLocal.day !== day) {
       // Prior-day buffered quota counters cannot consume today's allowance.
       // Usage telemetry was emitted separately when each facet was flushed.
-      this.appQuotaLocal = { day, unflushedRead: 0, unflushedWritten: 0, lastFlushAt: 0, expiresAt: 0, failOpenCount: 0 };
+      this.appQuotaLocal = { day, unflushedRead: 0, unflushedWritten: 0, unflushedActiveMs: 0, lastFlushAt: 0, expiresAt: 0, failOpenCount: 0 };
     }
     return this.appQuotaLocal;
   }
@@ -327,12 +343,16 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const reportedAt = Date.now();
     const rowsRead = local.unflushedRead;
     const rowsWritten = local.unflushedWritten;
+    // Below the batch size, awake time stays local; apps without an app-level
+    // limit (Enterprise, exempt) never report it at all.
+    const activeMs = local.unflushedActiveMs >= ACTIVE_REPORT_BATCH_MS ? local.unflushedActiveMs : 0;
+    if (activeMs > 0 || !appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)) local.unflushedActiveMs = 0;
     local.unflushedRead = 0;
     local.unflushedWritten = 0;
     const run = (async () => {
       try {
         const stub = ns.get(ns.idFromName(identity.dispatchScriptName));
-        const verdict = await stub.report({ tier, rowsRead, rowsWritten, now: reportedAt, dispatchScriptName: identity.dispatchScriptName });
+        const verdict = await stub.report({ tier, rowsRead, rowsWritten, activeMs, now: reportedAt, dispatchScriptName: identity.dispatchScriptName });
         const now = Date.now();
         local.verdict = verdict;
         local.policyKey = policyKey;
@@ -344,6 +364,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         // Fail open: the per-shard quota still applies. Keep the delta for the next flush.
         local.unflushedRead += rowsRead;
         local.unflushedWritten += rowsWritten;
+        local.unflushedActiveMs += activeMs;
         local.failOpenCount += 1;
         local.verdict = undefined;
         local.policyKey = policyKey;
@@ -387,7 +408,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private observeAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier, verdict: AppQuotaVerdict): void {
     const trips = verdict.trips ?? (verdict.reason ? [{ reason: verdict.reason, limit: verdict.limit, observed: verdict.observed }] : []);
     for (const trip of trips) {
-      if (!quotaLimitEnforced(trip.reason, this.env)) this.observeQuotaTrip({
+      if (!appTripEnforced(trip.reason, this.env, identity.dispatchScriptName)) this.observeQuotaTrip({
         dispatchScriptName: identity.dispatchScriptName, orgId, className: identity.className,
         quotaTier: tier, scope: 'app', ...trip,
       });
@@ -396,8 +417,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   /** Only an active enforcement gate may wait for a fresh aggregate verdict. */
   private async enforceAppLimit(identity: SupervisorIdentity, orgId: string, tier: AppQuotaTier): Promise<AppQuotaVerdict | null> {
-    if (!this.env.APP_QUOTA || !observedQuotaLimitsForTier(tier, this.env, identity.dispatchScriptName)) return null;
+    if (!this.env.APP_QUOTA || !appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)) return null;
     const local = this.appQuotaState();
+    if (isProtectedQuotaApp(this.env, identity.dispatchScriptName) && !protectedCeilingEnforced(this.env)) {
+      // Ceiling observe-only: never on the request path and never blocking. Usage
+      // still reaches the counter through noteAppQuotaUsage's batched flushes,
+      // which record the would_block observations.
+      return null;
+    }
     const day = currentUtcDayBucket();
     const policyKey = quotaPolicyKey(tier, this.env, identity.dispatchScriptName);
     const fresh = () => local.policyKey === policyKey && local.expiresAt > Date.now() && (local.verdict === undefined || local.verdict.day === day);
@@ -427,12 +454,17 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     const trips = verdict.trips ?? (verdict.reason ? [{ reason: verdict.reason, limit: verdict.limit, observed: verdict.observed }] : []);
     for (const trip of trips) {
-      if (quotaLimitEnforced(trip.reason, this.env)) await reportTierQuotaTrip(this.env, {
+      if (appTripEnforced(trip.reason, this.env, identity.dispatchScriptName)) await reportTierQuotaTrip(this.env, {
         dispatchScriptName: identity.dispatchScriptName, orgId, className: identity.className,
         quotaTier: tier, scope: 'app', ...trip,
       });
     }
-    const enforced = trips.find((trip) => quotaLimitEnforced(trip.reason, this.env));
+    const enforced = trips.find((trip) => appTripEnforced(trip.reason, this.env, identity.dispatchScriptName));
+    if (enforced && canonicalLimitName(enforced.reason) === 'active_hours') {
+      // Paused until the UTC day rolls over: stop the running instance too, so a
+      // gateway socket or timer it holds cannot keep it awake (and billed).
+      this.abortMainFacet(quotaExceededMessage(tier, enforced.reason));
+    }
     return enforced ? { ...verdict, ...enforced } : null;
   }
 
@@ -477,7 +509,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const due =
       local.unflushedRead >= APP_QUOTA_FLUSH_ROWS_READ ||
       local.unflushedWritten >= APP_QUOTA_FLUSH_ROWS_WRITTEN ||
-      (local.unflushedRead + local.unflushedWritten > 0 && Date.now() - local.lastFlushAt >= APP_QUOTA_VERDICT_TTL_MS);
+      (local.unflushedRead + local.unflushedWritten > 0 && Date.now() - local.lastFlushAt >= APP_QUOTA_VERDICT_TTL_MS) ||
+      (local.unflushedActiveMs >= ACTIVE_REPORT_BATCH_MS && Boolean(appLevelQuotaLimits(tier, this.env, identity.dispatchScriptName)));
     if (due) {
       this.ctx.waitUntil(this.flushAppQuota(identity, orgId, tier));
     }
@@ -602,6 +635,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       this.ctx.storage.kv.put(META_TENANT_SERVED_KEY, true);
     }
     const now = Date.now();
+    // Awake-time meter for the always-on cap: admissions at most ACTIVE_GAP_MAX_MS
+    // apart mean the object never went idle in between (an alarm loop, or a gateway
+    // kept alive by frequent alarms). A longer gap counts nothing: it slept.
+    if (this.lastAdmissionAt !== undefined) {
+      const gap = now - this.lastAdmissionAt;
+      if (gap > 0 && gap <= ACTIVE_GAP_MAX_MS) this.appQuotaState().unflushedActiveMs += gap;
+    }
+    this.lastAdmissionAt = now;
     this.lastTenantServedAt = now;
     if (this.lastServedPersistedAt === undefined) {
       const existing = this.ctx.storage.kv.get<{ lastTenantServedAt?: number; lastTenantWriteAt?: number }>(META_TENANT_ACTIVITY_KEY);

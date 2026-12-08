@@ -570,6 +570,8 @@ export interface AppUsageSummary {
   quotaTrips: number;
   rowsRead: number;
   rowsWritten: number;
+  /** Which limit was last enforced, its usage and reset (empty when none). */
+  limitSummary?: string;
 }
 
 export interface WorkerScriptWithCreator extends WorkerScript {

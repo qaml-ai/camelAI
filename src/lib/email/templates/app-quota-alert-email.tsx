@@ -20,6 +20,8 @@ export interface AppQuotaAlertEmailItem {
   rowsWrittenLabel: string;
   rowsWrittenCapLabel: string;
   quotaTrips: number;
+  /** Which limit was enforced, its usage and when it resets. */
+  limitSummary?: string;
 }
 
 export interface AppQuotaAlertEmailTemplateProps {
@@ -142,6 +144,11 @@ export function AppQuotaAlertEmailTemplate({
                   Writes (24h): <strong>{app.rowsWrittenLabel}</strong> / {app.rowsWrittenCapLabel}
                   {app.quotaTrips > 0 ? ` · ${app.quotaTrips} blocked requests` : ''}
                 </Text>
+                {app.limitSummary ? (
+                  <Text style={{ margin: '2px 0 0 0', fontSize: '13px', color: '#991b1b' }}>
+                    {app.limitSummary}
+                  </Text>
+                ) : null}
               </div>
             ))}
           </Section>

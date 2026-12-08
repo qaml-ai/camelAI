@@ -38,6 +38,13 @@ or unknown means `free`. Thresholds derive from the dispatcher's
   factor the 24 h threshold got over its floor (enterprise x5).
 - `rawWriteLimit` (1M rows written in 15 m) is multiplied by the same suspend factor.
 - `exempt` is never warned or suspended but is still logged in the run summary.
+- Protected orgs (`APP_QUOTA_PROTECTED_ORG_SLUGS`, same list as the dispatcher)
+  are no longer exempt: every threshold is multiplied by 10 (on the Enterprise
+  base when the registry tier is `exempt`). A per-org `APP_QUOTA_ORG_OVERRIDES`
+  entry of `exempt` skips the guard and `<N>x` multiplies the thresholds.
+- A suspension writes a notice with the usage and how to resume into the app's
+  logs (`WORKER_LOGS`) and an enforced `quota_trip` (`usage_guard`) row into
+  `chiridion_app_usage_prod` for the dashboard alert. See `APP_LIMITS.md`.
 
 Decision logs carry `tier`; the run summary carries `tiers` counts.
 

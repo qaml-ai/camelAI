@@ -14,8 +14,20 @@
         "CF_ACCOUNT_ID": "85bbd288051330fb51ee1c86031a299b",
         "CF_DISPATCH_NAMESPACE": "chiridion-platform",
         "APP_USAGE_AE_DATASET": "chiridion_app_usage_prod",
+        // "observe": decisions logged, nothing suspended. "enforce" suspends. See APP_LIMITS.md.
         "USAGE_GUARD_MODE": "observe",
-        "USAGE_GUARD_INGESTION_LAG_MINUTES": "5"
+        "USAGE_GUARD_INGESTION_LAG_MINUTES": "5",
+        // Must match workers/dispatcher/wrangler.prod.jsonc (a test checks).
+        "APP_QUOTA_PROTECTED_ORG_SLUGS": "gmie6a,seclock,qn5nuk,brandrankai-bc3,rubicon9-c7c,rubicon9-e75,r17qk2,sanjay-05a,6itpbw",
+        "APP_QUOTA_ORG_OVERRIDES": ""
+      },
+      "analytics_engine_datasets": [
+        { "binding": "APP_USAGE_AE", "dataset": "chiridion_app_usage_prod" }
+      ],
+      "durable_objects": {
+        "bindings": [
+          { "name": "WORKER_LOGS", "class_name": "WorkerLogsDO", "script_name": "chiridion-app" }
+        ]
       },
       "triggers": {
         "crons": ["*/5 * * * *"]
@@ -39,6 +51,14 @@
         "APP_USAGE_AE_DATASET": "chiridion_app_usage_staging",
         "USAGE_GUARD_MODE": "enforce",
         "USAGE_GUARD_INGESTION_LAG_MINUTES": "5"
+      },
+      "analytics_engine_datasets": [
+        { "binding": "APP_USAGE_AE", "dataset": "chiridion_app_usage_staging" }
+      ],
+      "durable_objects": {
+        "bindings": [
+          { "name": "WORKER_LOGS", "class_name": "WorkerLogsDO", "script_name": "chiridion-app-staging" }
+        ]
       },
       "triggers": {
         "crons": ["*/5 * * * *"]

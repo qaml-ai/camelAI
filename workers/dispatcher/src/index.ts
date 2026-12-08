@@ -129,7 +129,7 @@ interface Env extends UserAppCostControlsEnv {
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
   /** Mints capabilities for sensitive OrgDO RPC methods (src/lib/do-rpc-capability.ts). */
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;

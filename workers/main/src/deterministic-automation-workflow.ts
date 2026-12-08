@@ -29,7 +29,7 @@ interface DeterministicAutomationMetadata {
 }
 
 interface DeterministicAutomationWorkflowEnv {
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   WORKSPACE_CRON?: DurableObjectNamespace<WorkspaceCronDO>;
   CODE_MODE_LOADER?: WorkerLoader;
 }

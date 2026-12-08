@@ -4,7 +4,7 @@ import type { Route } from './+types/_app.settings.organization.domains';
 import { requireAuthContext } from '@/lib/auth.server';
 import { APP_BUILD_ID } from '@/lib/app-build-id';
 import { getEnv } from '@/lib/cloudflare.server';
-import type { AuthEnv } from '@/lib/auth-helpers';
+import { getAuthEnv } from '@/lib/auth-helpers';
 import { isOrgAdmin } from '@/lib/auth-do';
 import { getCustomHostnameDnsTarget } from '@/lib/custom-domain-dns';
 import { refreshWorkerScriptCustomDomainStates } from '@/lib/custom-domain.server';
@@ -47,15 +47,7 @@ interface AppDomainStatus {
 export async function loader({ request, context }: Route.LoaderArgs) {
   const authContext = await requireAuthContext(request, context);
   const env = getEnv(context);
-  const authEnv: AuthEnv = {
-    USER: env.USER as AuthEnv['USER'],
-    ORG: env.ORG as AuthEnv['ORG'],
-    WORKSPACE: env.WORKSPACE as AuthEnv['WORKSPACE'],
-    SESSIONS: env.SESSIONS,
-    EMAIL_TO_USER: env.EMAIL_TO_USER,
-    APP_KV: env.APP_KV,
-    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
-  };
+  const authEnv = getAuthEnv(env);
 
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(authContext.currentOrg.id));
 

@@ -10,7 +10,7 @@ interface SignupEnv {
   USER: DurableObjectNamespace<UserDO>;
   ORG: DurableObjectNamespace<OrgDO>;
   EMAIL_TO_USER: KVNamespace;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
 }
 
 interface PasswordSignupState {

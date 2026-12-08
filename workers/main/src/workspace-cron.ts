@@ -342,7 +342,7 @@ export interface ValidateDeterministicAutomationResult {
 
 export interface WorkspaceCronEnv {
   ORG: DurableObjectNamespace<OrgDO>;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
   WORKSPACE_FS: DurableObjectNamespace<WorkspaceFilesystemDO>;
   R2_BUCKET: R2Bucket;

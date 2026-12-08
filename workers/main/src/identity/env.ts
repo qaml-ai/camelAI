@@ -27,7 +27,7 @@ export interface DOEnv {
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
   /** Mints/verifies capabilities for sensitive DO RPC methods (src/lib/do-rpc-capability.ts). */
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   NOTION_CLIENT_ID?: string;
   NOTION_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;

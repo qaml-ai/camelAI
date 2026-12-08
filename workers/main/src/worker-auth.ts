@@ -86,7 +86,7 @@ function dispatcherSessionTtl(
 }
 
 export async function validateWorkerSessionForOrg(
-  env: { ORG: DurableObjectNamespace<OrgDO> },
+  env: { ORG: DurableObjectNamespace<OrgDO>; DO_RPC_CAPABILITY_KEY: string },
   session: WorkerSessionConstraints & { user_id: string; org_id: string },
   requiredOrgId: string,
 ): Promise<boolean> {

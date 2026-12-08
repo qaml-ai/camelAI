@@ -187,7 +187,7 @@ export function buildOrgSsoPublicConfig(
 
 /** Revalidate revocable local constraints without contacting the IdP on every request. */
 export async function validateOrgSsoSession(
-  env: { ORG: DurableObjectNamespace<OrgDO>; DO_RPC_CAPABILITY_KEY?: string },
+  env: { ORG: DurableObjectNamespace<OrgDO>; DO_RPC_CAPABILITY_KEY: string },
   session: {
     auth_source?: string | null;
     user_id?: string | null;

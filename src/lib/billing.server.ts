@@ -1,4 +1,4 @@
-import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
+import { mintDoRpcCapability, type DoRpcCapabilityMintEnv } from "./do-rpc-capability";
 import type { BillingPlan, BillingStatus, Organization } from "@/types";
 import type {
   ApplySubscriptionInvoiceGrantResult,
@@ -45,7 +45,7 @@ type SubscriptionBillingPlan = Exclude<
   "free" | "payg" | "enterprise"
 >;
 
-export interface StripeBillingEnv extends ObservabilityEnv, DoRpcCapabilityEnv {
+export interface StripeBillingEnv extends ObservabilityEnv, DoRpcCapabilityMintEnv {
   ORG: DurableObjectNamespace<OrgDO>;
   APP_KV?: KVNamespace;
   STRIPE_MODE?: string;

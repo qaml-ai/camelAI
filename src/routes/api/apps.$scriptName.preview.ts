@@ -1,6 +1,6 @@
 import type { Route } from './+types/apps.$scriptName.preview';
 import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
-import { type AuthEnv } from '@/lib/auth-helpers';
+import { getAuthEnv, type AuthEnv } from '@/lib/auth-helpers';
 import { getSession } from '@/lib/auth.server';
 import { isOrgMember } from '@/lib/auth-do';
 
@@ -9,16 +9,7 @@ interface R2Env extends AuthEnv {
 }
 
 function getR2Env(env: CloudflareEnv): R2Env {
-  return {
-    USER: env.USER as AuthEnv['USER'],
-    ORG: env.ORG as AuthEnv['ORG'],
-    WORKSPACE: env.WORKSPACE as AuthEnv['WORKSPACE'],
-    SESSIONS: env.SESSIONS,
-    EMAIL_TO_USER: env.EMAIL_TO_USER,
-    APP_KV: env.APP_KV,
-    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
-    R2_BUCKET: env.R2_BUCKET,
-  };
+  return { ...getAuthEnv(env), R2_BUCKET: env.R2_BUCKET };
 }
 
 export async function loader({ request, context, params }: Route.LoaderArgs) {

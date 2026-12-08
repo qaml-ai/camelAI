@@ -1,24 +1,13 @@
 import type { Route } from './+types/orgs.$id.custom-domain';
 import { requireAuthContext } from '@/lib/auth.server';
-import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
-import type { AuthEnv } from '@/lib/auth-helpers';
+import { getEnv } from '@/lib/cloudflare.server';
+import { getAuthEnv } from '@/lib/auth-helpers';
 import { getWorkerScript, isOrgAdmin } from '@/lib/auth-do';
 import {
   createOrRefreshCustomHostname,
   deleteCustomHostname,
 } from '../../../workers/main/src/cf-api-proxy';
 
-function getAuthEnv(env: CloudflareEnv): AuthEnv {
-  return {
-    USER: env.USER as AuthEnv['USER'],
-    ORG: env.ORG as AuthEnv['ORG'],
-    WORKSPACE: env.WORKSPACE as AuthEnv['WORKSPACE'],
-    SESSIONS: env.SESSIONS,
-    EMAIL_TO_USER: env.EMAIL_TO_USER,
-    APP_KV: env.APP_KV,
-    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
-  };
-}
 
 function normalizeHostname(value: FormDataEntryValue | null): string {
   return String(value ?? '').trim().toLowerCase().replace(/\.$/, '');

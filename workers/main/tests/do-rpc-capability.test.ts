@@ -11,6 +11,7 @@ import { WorkspaceDO } from '../src/workspace';
 import { decryptCredentials, encryptCredentials } from '../../../src/lib/integration-crypto';
 import {
   DO_RPC_CAPABILITY_METHODS,
+  OBSERVE_WHEN_MISSING,
   assertDoRpcCapability,
   mintDoRpcCapability,
   type DoRpcCapabilityMethod,
@@ -288,7 +289,10 @@ type GatedCall = {
 };
 
 async function expectGatedCall({ method, call, mode = 'strict' }: GatedCall): Promise<void> {
-  for (const forged of await forgedCapabilities(method)) {
+  // Observe-mode methods accept a MISSING capability (logged) until
+  // DO_RPC_CAPABILITY_MISSING_MODE=enforce; every other forgery still fails.
+  const observe = OBSERVE_WHEN_MISSING.has(method);
+  for (const forged of (await forgedCapabilities(method)).filter((value) => !observe || value != null)) {
     await expect(settled(call(forged)), `${method} with forged capability`).rejects.toThrow(CAPABILITY_REJECTED);
   }
   const valid = await mintDoRpcCapability(testEnv, method);

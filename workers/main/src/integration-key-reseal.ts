@@ -50,7 +50,7 @@ export type IntegrationKeyResealEnv = IntegrationKeys &
     APP_KV: KVNamespace;
     ORG: DurableObjectNamespace<OrgDO>;
     WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
-    DO_RPC_CAPABILITY_KEY?: string;
+    DO_RPC_CAPABILITY_KEY: string;
     INTEGRATION_KEY_RESEAL_ENABLED?: string;
   };
 

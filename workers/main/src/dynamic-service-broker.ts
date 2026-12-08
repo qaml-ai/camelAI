@@ -275,8 +275,9 @@ export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
   // Only the dispatcher can supply the app and org resolved from its registry.
   async verifyAppAgentToolCall(call: AppAgentToolCall, capability?: DoRpcCapability) {
     // The app/org in `call` are caller-supplied; only our dispatcher may ask.
-    // Missing capability is accepted+logged until the dispatcher ships (see
-    // OBSERVE_WHEN_MISSING in src/lib/do-rpc-capability.ts).
+    // A missing capability is accepted+logged (observe mode, independent of
+    // which Worker deploys first) until DO_RPC_CAPABILITY_MISSING_MODE=enforce;
+    // see OBSERVE_WHEN_MISSING in src/lib/do-rpc-capability.ts.
     await assertDoRpcCapability(this.env, 'DynamicServiceBroker.verifyAppAgentToolCall', capability);
     return verifyAppAgentToolCall(this.env, call);
   }

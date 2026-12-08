@@ -2,8 +2,8 @@ import { useState } from 'react';
 import { useLoaderData, useSearchParams, useFetcher } from 'react-router';
 import type { Route } from './+types/_app.settings.workspace.apps';
 import { requireAuthContext, requireOrgAdmin } from '@/lib/auth.server';
-import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
-import { type AuthEnv } from '@/lib/auth-helpers';
+import { getEnv } from '@/lib/cloudflare.server';
+import { getAuthEnv } from '@/lib/auth-helpers';
 import {
   getWorkerScript,
   deleteWorkerScript,
@@ -47,18 +47,6 @@ function formatDate(ts: number) {
   return new Date(ts).toLocaleDateString();
 }
 
-function getAuthEnvFromCloudflare(env: CloudflareEnv): AuthEnv {
-  return {
-    USER: env.USER as AuthEnv['USER'],
-    ORG: env.ORG as AuthEnv['ORG'],
-    WORKSPACE: env.WORKSPACE as AuthEnv['WORKSPACE'],
-    SESSIONS: env.SESSIONS,
-    EMAIL_TO_USER: env.EMAIL_TO_USER,
-    APP_KV: env.APP_KV,
-    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
-
-  };
-}
 
 export function meta() {
   return [
@@ -71,7 +59,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
-  const authEnv = getAuthEnvFromCloudflare(env);
+  const authEnv = getAuthEnv(env);
   const formData = await request.formData();
   const intent = formData.get('intent');
 
@@ -120,7 +108,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const authContext = await requireAuthContext(request, context);
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
-  const authEnv = getAuthEnvFromCloudflare(env);
+  const authEnv = getAuthEnv(env);
   const appUrlContext = getAppUrlContext(env, request);
 
   const url = new URL(request.url);

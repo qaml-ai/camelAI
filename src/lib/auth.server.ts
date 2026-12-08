@@ -1,4 +1,4 @@
-import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
+import { mintDoRpcCapability, type DoRpcCapabilityMintEnv } from "./do-rpc-capability";
 import { redirect, type AppLoadContext } from "react-router";
 import { getEnv } from "./cloudflare.server";
 import { getSignedSessionFromRequest } from "./cookies.server";
@@ -445,7 +445,7 @@ async function getLocalAuthBypassSession(
 }
 
 async function getOrgAuthContextBootstrap(
-  env: DoRpcCapabilityEnv,
+  env: DoRpcCapabilityMintEnv,
   orgStub: ReturnType<AuthEnv["ORG"]["get"]>,
   userId: string,
 ): Promise<OrgAuthContextBootstrap> {

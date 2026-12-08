@@ -66,7 +66,7 @@ export interface ConnectionsRuntimeEnv extends DataProxyEnv, ObservabilityEnv {
   // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   ORG: DurableObjectNamespace<OrgDO>;
   /** Auto-expiring R2 staging bucket for warehouse exports (connection `export` method). */
   WAREHOUSE_EXPORT_BUCKET?: R2Bucket;

@@ -54,6 +54,8 @@ export interface ProxyAuthEnv {
 
 export interface ProxyAuthValidationEnv extends ProxyAuthEnv {
   ORG: DurableObjectNamespace<OrgDO>;
+  /** Enterprise-SSO session validation reads the gated OrgDO.getSsoConfig. */
+  DO_RPC_CAPABILITY_KEY: string;
 }
 
 /**

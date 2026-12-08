@@ -228,7 +228,7 @@ export interface WorkspaceEnv {
   // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   // OAuth credentials for token refresh
   NOTION_CLIENT_ID?: string;
   NOTION_CLIENT_SECRET?: string;

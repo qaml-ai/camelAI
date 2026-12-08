@@ -125,8 +125,9 @@ export const DO_RPC_CAPABILITY_METHODS = [
   "WorkspaceDO.removeMember",
   // DynamicServiceBroker: the dispatcher passes tenant scope (orgId,
   // workspaceId, userId) as plain arguments. These callers live in another
-  // Worker that deploys after this one, so a MISSING capability is accepted
-  // and logged until DO_RPC_CAPABILITY_MISSING_MODE=enforce (expand/contract).
+  // Worker deployed separately (in either order), so a MISSING capability is
+  // accepted and logged until DO_RPC_CAPABILITY_MISSING_MODE=enforce
+  // (expand/contract).
   "DynamicServiceBroker.invoke",
   "DynamicServiceBroker.verifyAppAgentToolCall",
   // Loopback-only entrypoints (created by this Worker via ctx.exports), whose
@@ -146,18 +147,33 @@ export const DO_RPC_CAPABILITY_METHODS = [
 export type DoRpcCapabilityMethod = (typeof DO_RPC_CAPABILITY_METHODS)[number];
 
 /**
- * Methods whose legitimate caller is a different Worker (the dispatcher) that
- * deploys AFTER the main worker. Until DO_RPC_CAPABILITY_MISSING_MODE=enforce,
- * a call with NO capability (undefined/null) is accepted and logged so a
- * lagging dispatcher keeps working; a present-but-wrong capability is always
+ * Methods whose legitimate caller is a different Worker (the dispatcher), or
+ * that have several creators. The two Workers deploy separately and the order
+ * must not matter: until DO_RPC_CAPABILITY_MISSING_MODE=enforce, a call with
+ * NO capability (undefined/null) is accepted and logged, so whichever side is
+ * older keeps working; a present-but-wrong capability is always
  * rejected. Everything else is enforced from the first deploy because every
  * caller ships in the same Worker and commit.
  */
-const OBSERVE_WHEN_MISSING: ReadonlySet<DoRpcCapabilityMethod> = new Set<DoRpcCapabilityMethod>([
+export const OBSERVE_WHEN_MISSING: ReadonlySet<DoRpcCapabilityMethod> = new Set<DoRpcCapabilityMethod>([
   "DynamicServiceBroker.invoke",
   "DynamicServiceBroker.verifyAppAgentToolCall",
   "CodeModeToolsBinding.props",
+  // The dispatcher also reads it (validateWorkerSessionForOrg -> enterprise
+  // SSO sessions on private apps), so an older dispatcher sends none.
+  "OrgDO.getSsoConfig",
 ]);
+
+/**
+ * What a minting caller must hand to mintDoRpcCapability: the key is a
+ * REQUIRED property, so building an env object without it (e.g. a hand-rolled
+ * route-local AuthEnv) is a compile error instead of a runtime 500. Only the
+ * observe-mode helper (mintDoRpcCapabilityIfConfigured) and the callee-side
+ * assert accept an env that may lack it.
+ */
+export interface DoRpcCapabilityMintEnv {
+  DO_RPC_CAPABILITY_KEY: string;
+}
 
 /** Opaque string passed as the capability argument of a gated method. */
 export type DoRpcCapability = string & { readonly __doRpcCapability?: never };
@@ -203,7 +219,7 @@ function constantTimeEqual(a: string, b: string): boolean {
 
 /** Mint the capability a caller passes to `method`. Throws when the key is unset. */
 export async function mintDoRpcCapability(
-  env: DoRpcCapabilityEnv,
+  env: DoRpcCapabilityMintEnv,
   method: DoRpcCapabilityMethod,
 ): Promise<DoRpcCapability> {
   return sign(capabilityKey(env, method), method);

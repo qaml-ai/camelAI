@@ -1102,6 +1102,8 @@ async function main() {
     bindingDurableObject('SELFHOST_APP_RUNNER', 'SelfhostAppRunner'),
     bindingService('SELFHOST_DO_DISPATCH', dispatcherServiceName),
     bindingDurableObjectFromService('ORG', 'OrgDO', mainServiceName),
+    // Private-app sessions honor logout (UserDO.getSessionInvalidatedAt).
+    bindingDurableObjectFromService('USER', 'UserDO', mainServiceName),
     bindingR2('R2_BUCKET', `r2:bucket:${SELFHOST_R2_BUCKETS.R2_BUCKET}`),
     bindingKv('APP_KV', `kv:ns:${SELFHOST_KV_IDS.APP_KV}`),
     bindingKv('SESSIONS', `kv:ns:${SELFHOST_KV_IDS.SESSIONS}`),

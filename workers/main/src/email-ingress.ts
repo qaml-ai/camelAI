@@ -12,6 +12,12 @@ import { getBillingPlanLimits } from "../../../src/lib/billing-plans.js";
 import type { Attachment as PostalMimeAttachment } from "postal-mime";
 import { isOrgBanned } from "./ban-list.js";
 import {
+  parseRawHeaderFields,
+  parseSenderAuthMode,
+  parseTrustedAuthservIds,
+  verifySenderAuthentication,
+} from "./email-sender-auth.js";
+import {
   appendEmailThreadReferenceIds,
   enqueueChannelMessage,
   handleTerminalChannelRefusal,
@@ -22,6 +28,14 @@ import {
   getEmailThreadReferencesKey,
   getOrCreateChannelThread,
 } from "./channels.js";
+
+/**
+ * One reject text for unknown inboxes, unauthenticated senders and
+ * non-members, so a reject never reveals whether an inbox handle exists or
+ * which addresses belong to its members.
+ */
+export const EMAIL_INGRESS_GENERIC_REJECT =
+  "This message could not be delivered to the workspace inbox.";
 
 interface AuthorizedSender {
   userId: string;
@@ -278,10 +292,8 @@ function appendUploadRefsToMessage(
 }
 
 async function parseEmailContent(
-  message: ForwardableEmailMessage,
+  rawBytes: ArrayBuffer,
 ): Promise<ParsedEmailContent> {
-  const rawBytes = await new Response(message.raw).arrayBuffer();
-
   try {
     const parser = new PostalMime();
     const parsed = (await parser.parse(rawBytes)) as {
@@ -572,7 +584,7 @@ export async function handleWorkspaceEmailIngress(
     expectedDomain: routingConfig.domain,
   });
   if (!parsed) {
-    message.setReject("Unknown workspace email address.");
+    message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
     return;
   }
 
@@ -581,10 +593,67 @@ export async function handleWorkspaceEmailIngress(
     parsed.emailHandle,
   );
   if (!resolved) {
-    message.setReject("Unknown workspace email address.");
+    message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
     return;
   }
 
+  const recipientMailbox = parseMailboxAddress(message.to);
+  if (!recipientMailbox) {
+    message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
+    return;
+  }
+  const recipientAddress = `${recipientMailbox.local}@${recipientMailbox.domain}`;
+
+  // The envelope sender and From header are attacker-chosen. In "enforce"
+  // mode only a From-aligned SPF/DKIM/DMARC pass recorded by our receiving
+  // MTA lets a message act as a workspace member (see email-sender-auth.ts),
+  // and the member is identified by that authenticated From address. The
+  // default "log" mode keeps today's envelope-sender behaviour and only
+  // records what enforce would decide, until real staging mail confirms the
+  // receiving MTA's results header is visible to the Worker.
+  const rawBytes = await new Response(message.raw).arrayBuffer();
+  const senderAuthMode = parseSenderAuthMode(env.EMAIL_INGRESS_SENDER_AUTH_MODE);
+  const senderAuth = verifySenderAuthentication(parseRawHeaderFields(rawBytes), {
+    trustedAuthservIds: parseTrustedAuthservIds(env.EMAIL_INGRESS_TRUSTED_AUTHSERV_IDS),
+  });
+  console.log("[email-ingress] sender auth", {
+    mode: senderAuthMode,
+    workspaceId: resolved.workspaceId,
+    decision: senderAuth.ok ? "pass" : senderAuthMode === "enforce" ? "reject" : "would_reject",
+    reason: senderAuth.ok ? null : senderAuth.reason,
+    method: senderAuth.ok ? senderAuth.method : null,
+    ...senderAuth.diagnostics,
+  });
+
+  let senderEmail: string;
+  if (senderAuthMode === "enforce") {
+    if (!senderAuth.ok) {
+      message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
+      return;
+    }
+    senderEmail = senderAuth.fromAddress;
+  } else {
+    const envelopeSender = parseMailboxAddress(message.from);
+    if (!envelopeSender) {
+      message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
+      return;
+    }
+    senderEmail = `${envelopeSender.local}@${envelopeSender.domain}`;
+  }
+
+  const authorizedSender = await resolveAuthorizedSender(
+    env,
+    resolved.workspaceId,
+    resolved.orgId,
+    senderEmail,
+  );
+  if (!authorizedSender) {
+    message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
+    return;
+  }
+
+  // Plan gating comes after sender authorization so that non-members cannot
+  // learn whether an inbox handle exists from the reject text.
   const orgInfo = await getOrgStub(env, resolved.orgId).getInfo();
   if (
     !orgInfo ||
@@ -594,31 +663,6 @@ export async function handleWorkspaceEmailIngress(
     message.setReject(
       "Workspace email inbox requires a Starter, Pro, Team, or Enterprise plan.",
     );
-    return;
-  }
-
-  const recipientMailbox = parseMailboxAddress(message.to);
-  if (!recipientMailbox) {
-    message.setReject("Unknown workspace email address.");
-    return;
-  }
-  const recipientAddress = `${recipientMailbox.local}@${recipientMailbox.domain}`;
-
-  const sender = parseMailboxAddress(message.from);
-  if (!sender) {
-    message.setReject("Invalid sender address.");
-    return;
-  }
-
-  const senderEmail = `${sender.local}@${sender.domain}`;
-  const authorizedSender = await resolveAuthorizedSender(
-    env,
-    resolved.workspaceId,
-    resolved.orgId,
-    senderEmail,
-  );
-  if (!authorizedSender) {
-    message.setReject("Sender is not allowed for this workspace inbox.");
     return;
   }
 
@@ -669,7 +713,7 @@ export async function handleWorkspaceEmailIngress(
       message.headers.get("subject") || "",
       240,
     );
-    const parsedContent = await parseEmailContent(message);
+    const parsedContent = await parseEmailContent(rawBytes);
     const messageBody = stripQuotedReplyContent(parsedContent.text);
     const uploadedAttachmentPaths = await uploadEmailAttachments(env, {
       orgId: authorizedSender.orgId,
@@ -728,7 +772,7 @@ export async function handleWorkspaceEmailIngress(
         if (!env.EMAIL) throw new Error("Email sending is not configured");
         return env.EMAIL.send({
           from: buildWorkspaceEmailSenderAddress(emailHandle, routingConfig.domain),
-          to: message.from,
+          to: authorizedSender.userEmail,
           subject: `Re: ${sanitizeHeaderValue(message.headers.get("subject") || "camelCode daily allowance")}`,
           text: notice,
           headers: buildEmailReplyHeaders({ inReplyToMessageId: normalizedMessageId }),

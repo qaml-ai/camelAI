@@ -23,9 +23,8 @@ import {
 } from "../services/oauth.js";
 import { text } from "../helpers/response.js";
 import {
-  SESSION_MAX_AGE,
-  getCookieDomain,
-  getSessionCookieName,
+  createSessionCookie,
+  createDeleteSessionCookie,
   createOAuthStateCookie,
   getOAuthStateFromRequest,
   createDeleteOAuthStateCookie,
@@ -44,25 +43,6 @@ const OAUTH_PROVIDER_TIMEOUT_MS = 15_000;
 
 export function sanitizeRedirectPath(input: string | null): string {
   return safeRedirectPath(input);
-}
-
-function buildSessionCookie(
-  name: string,
-  value: string,
-  maxAge: number,
-  secure: boolean,
-  domain?: string,
-): string {
-  const parts = [
-    `${name}=${value}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Lax",
-    `Max-Age=${maxAge}`,
-  ];
-  if (secure) parts.push("Secure");
-  if (domain) parts.push(`Domain=${domain}`);
-  return parts.join("; ");
 }
 
 export async function handleOAuthStart({
@@ -113,8 +93,6 @@ export async function handleOAuthCallback({
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   const error = url.searchParams.get("error");
-  const secure = url.protocol === "https:";
-  const hostname = url.hostname;
   const signupIp = getSignupIpFromRequest(req);
 
   if (error) return redirectTo(`${url.origin}/login?error=oauth_denied`);
@@ -189,16 +167,7 @@ export async function handleOAuthCallback({
         Location: `${url.origin}/banned`,
       });
       headers.append("Set-Cookie", createDeleteOAuthStateCookie(req));
-      headers.append(
-        "Set-Cookie",
-        buildSessionCookie(
-          getSessionCookieName(hostname),
-          "",
-          0,
-          secure,
-          getCookieDomain(hostname),
-        ),
-      );
+      headers.append("Set-Cookie", createDeleteSessionCookie(req));
       return new Response(null, { status: 302, headers });
     }
     const userId = await getOrCreateUserFromOAuth(env, provider, userInfo, signupIp);
@@ -254,21 +223,10 @@ export async function handleOAuthCallback({
     });
 
     // Set session cookie and clear OAuth state cookie
-    const domain = getCookieDomain(hostname);
-    const cookieName = getSessionCookieName(hostname);
     const headers = new Headers({
       Location: sanitizeRedirectPath(stateData.redirect_url),
     });
-    headers.append(
-      "Set-Cookie",
-      buildSessionCookie(
-        cookieName,
-        signedToken,
-        SESSION_MAX_AGE,
-        secure,
-        domain,
-      ),
-    );
+    headers.append("Set-Cookie", createSessionCookie(signedToken, req));
     headers.append("Set-Cookie", createDeleteOAuthStateCookie(req));
     return new Response(null, { status: 302, headers });
   } catch (err) {

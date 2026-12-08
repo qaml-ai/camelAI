@@ -113,10 +113,26 @@ managementRoutes.patch(
         is_superuser: z.boolean().optional(),
       }),
     },
-    responses: { 200: ObjectSchema, 404: ErrorSchema },
+    responses: { 200: ObjectSchema, 403: ErrorSchema, 404: ErrorSchema },
   }),
   async (c) => {
     const body = c.req.valid("json");
+    // Granting or revoking superuser requires a verified superuser principal
+    // (admin MCP OAuth / admin_js_exec, which set x-admin-mcp-user-id). The
+    // static ADMIN_API_KEY bearer path strips that header, so the shared key
+    // alone can never mint a superuser.
+    if (
+      body.is_superuser !== undefined &&
+      !c.req.header("x-admin-mcp-user-id")?.trim()
+    ) {
+      return c.json(
+        {
+          error:
+            "is_superuser cannot be changed with ADMIN_API_KEY; use an authenticated superuser session (admin MCP).",
+        },
+        403,
+      );
+    }
     const updated = await adminUpdateUser(authEnv(c.env), c.req.param("id"), {
       ...(body.name !== undefined ? { name: body.name?.trim() || null } : {}),
       ...(body.avatar ? { avatar: body.avatar } : {}),

@@ -46,6 +46,7 @@
 	"durable_objects": {
 		"bindings": [
 			{ "name": "ORG", "class_name": "OrgDO", "script_name": "chiridion-app" },
+			{ "name": "USER", "class_name": "UserDO", "script_name": "chiridion-app" },
 			{ "name": "TENANT_DO_SUPERVISOR", "class_name": "TenantObjectSupervisorDO" },
 			{ "name": "APP_QUOTA", "class_name": "AppQuotaDO" }
 		]

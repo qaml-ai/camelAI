@@ -40,17 +40,36 @@ export interface AdminMcpTokenGrantRecord {
 }
 
 interface RefreshGrantRecord extends AdminMcpTokenGrantRecord {
-  access_token: string;
+  /** sha256 of the paired access token (new records). */
+  access_token_hash?: string;
+  /** Plaintext paired access token (legacy records written before hashing). */
+  access_token?: string;
 }
 
 const AUTH_CODE_TTL = 5 * 60;
 const ACCESS_TOKEN_TTL = 60 * 60;
-const REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;
+const REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60;
 
 const KV_PREFIX_CLIENT = "admin_mcp_client:";
-const KV_PREFIX_AUTHCODE = "admin_mcp_authcode:";
-const KV_PREFIX_TOKEN = "admin_mcp_token:";
-const KV_PREFIX_REFRESH = "admin_mcp_refresh:";
+/**
+ * Bearer secrets are stored under sha256(secret), never as KV key names: a
+ * credential that can list KV keys (e.g. an account API token) must not
+ * yield live admin tokens.
+ */
+const KV_PREFIX_AUTHCODE = "admin_mcp_authcode_h:";
+const KV_PREFIX_TOKEN = "admin_mcp_token_h:";
+const KV_PREFIX_REFRESH = "admin_mcp_refresh_h:";
+/**
+ * Expand/contract: keys written before hashing used the plaintext secret.
+ * They are still READ (and deleted on use/revoke) so existing sessions keep
+ * working through the rollout, but never written. Contract: drop these reads
+ * once every legacy key has expired (30 days after deploy for refresh tokens)
+ * or after an operator purges the `admin_mcp_token:` / `admin_mcp_refresh:` /
+ * `admin_mcp_authcode:` prefixes.
+ */
+const LEGACY_KV_PREFIX_AUTHCODE = "admin_mcp_authcode:";
+const LEGACY_KV_PREFIX_TOKEN = "admin_mcp_token:";
+const LEGACY_KV_PREFIX_REFRESH = "admin_mcp_refresh:";
 
 export const ADMIN_MCP_SCOPE = "admin:mcp";
 
@@ -267,7 +286,7 @@ export class AdminMcpOAuthProvider {
       state: params.state,
       created_at: Math.floor(Date.now() / 1000),
     };
-    await this.kv.put(`${KV_PREFIX_AUTHCODE}${code}`, JSON.stringify(record), {
+    await this.kv.put(`${KV_PREFIX_AUTHCODE}${await sha256(code)}`, JSON.stringify(record), {
       expirationTtl: AUTH_CODE_TTL,
     });
     return code;
@@ -280,7 +299,8 @@ export class AdminMcpOAuthProvider {
     redirectUri?: string,
     resource?: string,
   ): Promise<{ access_token: string; refresh_token: string; token_type: string; expires_in: number; scope: string }> {
-    const raw = await this.kv.get(`${KV_PREFIX_AUTHCODE}${code}`);
+    const codeHash = await sha256(code);
+    const raw = await this.getHashedOrLegacy(KV_PREFIX_AUTHCODE, LEGACY_KV_PREFIX_AUTHCODE, codeHash, code);
     if (!raw) throw new OAuthError("invalid_grant", "Authorization code is invalid or expired");
 
     const record = JSON.parse(raw) as AdminMcpAuthCodeRecord;
@@ -302,10 +322,10 @@ export class AdminMcpOAuthProvider {
     }
 
     const consumed = await this.users.get(this.users.idFromName(record.user_id)).consumeOAuthNonce(
-      `admin-code:${await sha256(code)}`, expiresAt,
+      `admin-code:${codeHash}`, expiresAt,
     );
     if (!consumed) throw new OAuthError("invalid_grant", "Authorization code already used");
-    await this.kv.delete(`${KV_PREFIX_AUTHCODE}${code}`);
+    await this.deleteHashedAndLegacy(KV_PREFIX_AUTHCODE, LEGACY_KV_PREFIX_AUTHCODE, codeHash, code);
     return this.issueTokens(clientId, record.user_id, record.resource, record.scopes);
   }
 
@@ -314,7 +334,8 @@ export class AdminMcpOAuthProvider {
     refreshToken: string,
     resource?: string,
   ): Promise<{ access_token: string; refresh_token: string; token_type: string; expires_in: number; scope: string }> {
-    const raw = await this.kv.get(`${KV_PREFIX_REFRESH}${refreshToken}`);
+    const refreshHash = await sha256(refreshToken);
+    const raw = await this.getHashedOrLegacy(KV_PREFIX_REFRESH, LEGACY_KV_PREFIX_REFRESH, refreshHash, refreshToken);
     if (!raw) throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
 
     const record = JSON.parse(raw) as RefreshGrantRecord;
@@ -323,19 +344,23 @@ export class AdminMcpOAuthProvider {
 
     const expiresAt = record.expires_at * 1000;
     const consumed = await this.users.get(this.users.idFromName(record.user_id)).consumeOAuthNonce(
-      `admin-refresh:${await sha256(refreshToken)}`, expiresAt,
+      `admin-refresh:${refreshHash}`, expiresAt,
     );
     if (!consumed) throw new OAuthError("invalid_grant", "Refresh token expired or already used");
+    const pairedAccessHash = record.access_token_hash ??
+      (record.access_token ? await sha256(record.access_token) : undefined);
     await Promise.all([
-      this.kv.delete(`${KV_PREFIX_TOKEN}${record.access_token}`),
-      this.kv.delete(`${KV_PREFIX_REFRESH}${refreshToken}`),
+      pairedAccessHash
+        ? this.deleteHashedAndLegacy(KV_PREFIX_TOKEN, LEGACY_KV_PREFIX_TOKEN, pairedAccessHash, record.access_token)
+        : Promise.resolve(),
+      this.deleteHashedAndLegacy(KV_PREFIX_REFRESH, LEGACY_KV_PREFIX_REFRESH, refreshHash, refreshToken),
     ]);
 
     return this.issueTokens(clientId, record.user_id, record.resource, record.scopes);
   }
 
   async verifyAccessToken(token: string, resource: string): Promise<AdminMcpTokenGrantRecord | null> {
-    const raw = await this.kv.get(`${KV_PREFIX_TOKEN}${token}`);
+    const raw = await this.getHashedOrLegacy(KV_PREFIX_TOKEN, LEGACY_KV_PREFIX_TOKEN, await sha256(token), token);
     if (!raw) return null;
     const grant = JSON.parse(raw) as AdminMcpTokenGrantRecord;
     if (grant.expires_at <= Math.floor(Date.now() / 1000)) return null;
@@ -344,16 +369,38 @@ export class AdminMcpOAuthProvider {
   }
 
   async revokeToken(token: string, tokenTypeHint?: string): Promise<void> {
+    const hash = await sha256(token);
+    const access = () => this.deleteHashedAndLegacy(KV_PREFIX_TOKEN, LEGACY_KV_PREFIX_TOKEN, hash, token);
+    const refresh = () => this.deleteHashedAndLegacy(KV_PREFIX_REFRESH, LEGACY_KV_PREFIX_REFRESH, hash, token);
     if (tokenTypeHint === "refresh_token") {
-      await this.kv.delete(`${KV_PREFIX_REFRESH}${token}`);
+      await refresh();
     } else if (tokenTypeHint === "access_token") {
-      await this.kv.delete(`${KV_PREFIX_TOKEN}${token}`);
+      await access();
     } else {
-      await Promise.all([
-        this.kv.delete(`${KV_PREFIX_TOKEN}${token}`),
-        this.kv.delete(`${KV_PREFIX_REFRESH}${token}`),
-      ]);
+      await Promise.all([access(), refresh()]);
     }
+  }
+
+  private async getHashedOrLegacy(
+    prefix: string,
+    legacyPrefix: string,
+    hash: string,
+    plaintext: string,
+  ): Promise<string | null> {
+    return (await this.kv.get(`${prefix}${hash}`)) ??
+      (await this.kv.get(`${legacyPrefix}${plaintext}`));
+  }
+
+  private async deleteHashedAndLegacy(
+    prefix: string,
+    legacyPrefix: string,
+    hash: string,
+    plaintext: string | undefined,
+  ): Promise<void> {
+    await Promise.all([
+      this.kv.delete(`${prefix}${hash}`),
+      plaintext ? this.kv.delete(`${legacyPrefix}${plaintext}`) : Promise.resolve(),
+    ]);
   }
 
   private async issueTokens(
@@ -373,15 +420,16 @@ export class AdminMcpOAuthProvider {
       created_at: now,
       expires_at: now + ACCESS_TOKEN_TTL,
     };
+    const accessHash = await sha256(access_token);
     const refreshGrant: RefreshGrantRecord = {
       ...grant,
-      access_token,
+      access_token_hash: accessHash,
       expires_at: now + REFRESH_TOKEN_TTL,
     };
 
     await Promise.all([
-      this.kv.put(`${KV_PREFIX_TOKEN}${access_token}`, JSON.stringify(grant), { expirationTtl: ACCESS_TOKEN_TTL }),
-      this.kv.put(`${KV_PREFIX_REFRESH}${refresh_token}`, JSON.stringify(refreshGrant), { expirationTtl: REFRESH_TOKEN_TTL }),
+      this.kv.put(`${KV_PREFIX_TOKEN}${accessHash}`, JSON.stringify(grant), { expirationTtl: ACCESS_TOKEN_TTL }),
+      this.kv.put(`${KV_PREFIX_REFRESH}${await sha256(refresh_token)}`, JSON.stringify(refreshGrant), { expirationTtl: REFRESH_TOKEN_TTL }),
     ]);
 
     return {

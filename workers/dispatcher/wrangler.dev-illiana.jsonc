@@ -34,7 +34,8 @@
 	],
 	"durable_objects": {
 		"bindings": [
-			{ "name": "ORG", "class_name": "OrgDO", "script_name": "chiridion-app-dev-illiana" }
+			{ "name": "ORG", "class_name": "OrgDO", "script_name": "chiridion-app-dev-illiana" },
+			{ "name": "USER", "class_name": "UserDO", "script_name": "chiridion-app-dev-illiana" }
 		]
 	}
 }

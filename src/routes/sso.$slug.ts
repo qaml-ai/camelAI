@@ -67,7 +67,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   if (!(await orgStub.allowSsoLoginAttempt(clientRateKey))) {
     throw new Response("Too many SSO sign-in attempts; try again shortly", { status: 429 });
   }
-  const oidcConfig = await getOidcConfiguration(config, env.INTEGRATION_SECRET_KEY);
+  const oidcConfig = await getOidcConfiguration(config, env);
   const verifier = oidc.randomPKCECodeVerifier();
   const challenge = await oidc.calculatePKCECodeChallenge(verifier);
   const nonce = oidc.randomNonce();

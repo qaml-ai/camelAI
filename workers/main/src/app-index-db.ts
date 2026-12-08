@@ -1565,6 +1565,16 @@ export class AppIndexDatabase {
     return rows.map((row) => row.id);
   }
 
+  /** Workspace ids D1 mirrors, after `afterId`, in id order (integration key reseal cross-check). */
+  async listMirroredWorkspaceIds(afterId: string, limit: number): Promise<string[]> {
+    const rows = await this.all<{ id: string }>(
+      'SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT ?',
+      afterId,
+      limit,
+    );
+    return rows.map((row) => row.id);
+  }
+
   async handleEvent(event: VersionedAdminEvent): Promise<void> {
     await this.applyAdminEvent(event);
   }

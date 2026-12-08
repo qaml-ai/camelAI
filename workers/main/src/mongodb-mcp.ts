@@ -7,6 +7,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface MongoDbMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface MongoDbClient {
@@ -117,7 +120,7 @@ async function callMongoDbTool(
 async function createMongoDbClient(env: MongoDbMcpEnv, record: WorkspaceIntegrationRecord): Promise<MongoDbClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const dataApiUrl = optionalString(credentials.data_api_url) || optionalString(config.data_api_url);
   if (!dataApiUrl) {

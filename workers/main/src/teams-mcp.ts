@@ -7,6 +7,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface TeamsMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface TeamsClient {
@@ -118,7 +121,7 @@ async function callTeamsTool(
 async function createTeamsClient(env: TeamsMcpEnv, record: WorkspaceIntegrationRecord): Promise<TeamsClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   return {
     tenantId: requireGuidLike(config.tenant_id, 'tenant_id'),

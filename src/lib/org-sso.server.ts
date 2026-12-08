@@ -6,7 +6,7 @@ import {
   createTenantScopedUserFromEnterpriseSso,
   getUserByEmail,
 } from "./auth-do";
-import { decryptCredentials } from "./integration-crypto";
+import { decryptCredentials, type IntegrationKeyInput } from "./integration-crypto";
 import { isOrgBanned, isUserBanned } from "../../workers/main/src/ban-list";
 import {
   isEmailAllowedForOrgSso,
@@ -348,11 +348,12 @@ export async function validateOidcJwks(
 
 export async function getOidcConfiguration(
   config: OrgSsoConfig,
-  encryptionKey: string,
+  integrationKeys: IntegrationKeyInput,
 ): Promise<oidc.Configuration> {
   const credentials = await decryptCredentials<{ client_secret: string }>(
     config.client_secret_encrypted,
-    encryptionKey,
+    integrationKeys,
+    { store: "sso_config" },
   );
   if (!credentials.client_secret)
     throw new Error("OIDC client secret is missing");
@@ -659,7 +660,7 @@ export async function completeOrgSsoLogin(input: {
   authEnv: AuthEnv;
   org: Organization;
   config: OrgSsoConfig;
-  encryptionKey: string;
+  integrationKeys: IntegrationKeyInput;
 }): Promise<OrgSsoSessionResult> {
   const { request, authEnv, org, config } = input;
   if (org.billing_status !== "enterprise" || !config.enabled) {
@@ -667,7 +668,7 @@ export async function completeOrgSsoLogin(input: {
       status: 403,
     });
   }
-  const oidcConfig = await getOidcConfiguration(config, input.encryptionKey);
+  const oidcConfig = await getOidcConfiguration(config, input.integrationKeys);
   let claims;
   try {
     claims = await exchangeOidcCode({

@@ -68,7 +68,12 @@ const SELFHOST_DEFAULT_VARS = {
   EMAIL_FROM_ADDRESS: 'no-reply@localhost',
   WORKSPACE_EMAIL_DOMAIN: 'localhost',
   TOKEN_SIGNING_SECRET: 'selfhost-token-signing-secret-change-me',
-  INTEGRATION_SECRET_KEY: 'selfhost-integration-secret-32bytes',
+  // Fail closed: no built-in key (see assertIntegrationSecretConfigured).
+  INTEGRATION_SECRET_KEY: '',
+  // Optional key ring (src/lib/integration-crypto.ts): JSON {"<kid>":"<base64
+  // 32 bytes>"} plus the kid new writes use. Unset keeps legacy sealing.
+  INTEGRATION_KEYRING: '',
+  INTEGRATION_KEY_PRIMARY: '',
   DO_RPC_CAPABILITY_KEY: 'selfhost-do-rpc-capability-key-change-me',
   ADMIN_API_KEY: '',
   // Deployed-app CONNECTIONS broker. Set to "false" for on-prem installs that
@@ -332,6 +337,21 @@ function bindingAi(name, {
       ].join(', ') +
     `]` +
   `))`;
+}
+
+// Releases before the integration key ring fell back to a built-in
+// INTEGRATION_SECRET_KEY ('selfhost-integration-secret-32bytes') when the
+// variable was unset, sealing every connection, BYOK key and app secret with a
+// publicly known key. That fallback is gone: refuse to start without a key.
+function assertIntegrationSecretConfigured(vars) {
+  if (String(vars.INTEGRATION_SECRET_KEY ?? '').trim()) return;
+  throw new Error(
+    'INTEGRATION_SECRET_KEY is not set. Run `bun run selfhost:init` (new installs) or set it in your self-host env file. ' +
+      'Migration: an install that previously ran WITHOUT INTEGRATION_SECRET_KEY used the built-in fallback ' +
+      "'selfhost-integration-secret-32bytes'; set INTEGRATION_SECRET_KEY to that exact value to keep existing connections " +
+      'readable, then add INTEGRATION_KEYRING + INTEGRATION_KEY_PRIMARY and run the reseal backfill ' +
+      '(POST /api/admin/integration-keys/reseal) to move them onto a private key.',
+  );
 }
 
 async function readJson(filePath) {
@@ -846,6 +866,7 @@ async function main() {
   for (const key of Object.keys(vars)) {
     if (process.env[key] !== undefined) vars[key] = process.env[key];
   }
+  assertIntegrationSecretConfigured(vars);
 
 
   // Resolve `.selfhost/agent` (or env overrides) into Worker text bindings.

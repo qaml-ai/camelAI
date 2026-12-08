@@ -3,7 +3,7 @@ import type {
   LlmProvider,
   LlmProviderConfigPublic,
 } from "../types";
-import { decryptCredentials } from "./integration-crypto";
+import { decryptCredentials, type IntegrationKeyInput } from "./integration-crypto";
 
 // Only unset models fall back to these; stored thread models and configured
 // picker defaults keep their explicit choice.
@@ -655,14 +655,15 @@ export function keyHint(key: string): string {
 
 export async function buildPublicLlmProviderConfig(
   record: LlmProviderConfigRecord,
-  integrationSecretKey: string,
+  integrationKeys: IntegrationKeyInput,
 ): Promise<LlmProviderConfigPublic> {
   let hint = "********";
 
   try {
     const creds = await decryptCredentials<Record<string, string>>(
       record.credentials_encrypted,
-      integrationSecretKey,
+      integrationKeys,
+      { store: "llm_provider_config" },
     );
     const primaryKey =
       record.provider === "anthropic" ||

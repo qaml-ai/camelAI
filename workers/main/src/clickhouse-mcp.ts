@@ -19,6 +19,9 @@ type JsonValue =
 
 interface ClickHouseMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   /** Auto-expiring R2 staging bucket for warehouse exports. */
   WAREHOUSE_EXPORT_BUCKET?: R2Bucket;
 }
@@ -186,7 +189,7 @@ async function createClickHouseClient(
 ): Promise<ClickHouseClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const host = requireString(config.host, 'host');
   const port = typeof config.port === 'number' && Number.isFinite(config.port)

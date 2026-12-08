@@ -28,6 +28,11 @@ async function main() {
       !generatorSource.includes('selfhost-admin-api-key-change-me'),
     'workerd config must fail closed when ADMIN_API_KEY is absent',
   );
+  assert(
+    generatorSource.includes("INTEGRATION_SECRET_KEY: ''") &&
+      !generatorSource.includes("INTEGRATION_SECRET_KEY: 'selfhost-integration-secret-32bytes'"),
+    'workerd config must fail closed when INTEGRATION_SECRET_KEY is absent (no built-in key)',
+  );
   const wranglerPath = path.join(repoRoot, 'build/server/wrangler.json');
   await fs.access(wranglerPath).catch(() => {
     throw new Error('Missing build/server/wrangler.json. Run `bun run build:cf` first.');
@@ -38,7 +43,7 @@ async function main() {
   const stateDir = path.join(tempDir, 'state');
   const agentDir = path.join(tempDir, 'agent');
   const selfhostEnvPath = path.join(tempDir, '.env.selfhost');
-  await fs.writeFile(selfhostEnvPath, 'SKIP_AUTH=true\n');
+  await fs.writeFile(selfhostEnvPath, 'SKIP_AUTH=true\nINTEGRATION_SECRET_KEY=env-file-integration-secret-test-only\n');
   await fs.mkdir(path.join(agentDir, 'skills/acme-runbooks'), { recursive: true });
   await fs.writeFile(path.join(agentDir, 'prompt.append.md'), 'Prefer internal mirrors.');
   await fs.writeFile(
@@ -76,6 +81,9 @@ description: Follow ACME runbooks. Use when shipping internal tools.
       TURNSTILE_SITE_KEY: 'process-turnstile-site',
       TURNSTILE_SECRET_KEY: 'process-turnstile-secret',
       ADMIN_API_KEY: 'process-admin-api-key-test-only',
+      INTEGRATION_SECRET_KEY: 'process-integration-secret-test-only',
+      INTEGRATION_KEYRING: '{"k-test":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}',
+      INTEGRATION_KEY_PRIMARY: 'k-test',
     },
     encoding: 'utf8',
   });
@@ -233,9 +241,37 @@ description: Follow ACME runbooks. Use when shipping internal tools.
       `deployed apps' env.AI runs in the dispatcher and needs the install's AI provider settings: ${name}`,
     );
   }
+  for (const name of ['INTEGRATION_SECRET_KEY', 'INTEGRATION_KEYRING', 'INTEGRATION_KEY_PRIMARY']) {
+    assert(
+      dispatcherConfig.includes(`(name = "${name}", text = "`),
+      `deployed apps' env.AI decrypts org BYOK in the dispatcher and needs the integration keys: ${name}`,
+    );
+  }
+
+  // No INTEGRATION_SECRET_KEY anywhere: the generator refuses to start.
+  const missingKey = spawnSync(process.execPath, [
+    'scripts/selfhost-workerd-config.mjs',
+    '--out',
+    path.join(tempDir, 'missing-key.capnp'),
+    '--state-dir',
+    path.join(tempDir, 'missing-key-state'),
+    '--socket',
+    '127.0.0.1:0',
+  ], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      SELFHOST_ENV_FILE: selfhostEnvPath,
+      SELFHOST_AGENT_RUNTIME_PROVISION: '0',
+      ADMIN_API_KEY: 'process-admin-api-key-test-only',
+      INTEGRATION_SECRET_KEY: '',
+    },
+    encoding: 'utf8',
+  });
+  assert(missingKey.status !== 0, 'workerd config must refuse to start without INTEGRATION_SECRET_KEY');
   assert(
-    dispatcherConfig.includes('(name = "INTEGRATION_SECRET_KEY", text = "'),
-    "deployed apps' env.AI runs in the dispatcher and needs the install's AI provider settings: INTEGRATION_SECRET_KEY",
+    `${missingKey.stdout}${missingKey.stderr}`.includes('INTEGRATION_SECRET_KEY is not set'),
+    'missing INTEGRATION_SECRET_KEY must fail with the migration note',
   );
   assert(
     !config.includes('(name = "SKIP_AUTH", text = "true")'),

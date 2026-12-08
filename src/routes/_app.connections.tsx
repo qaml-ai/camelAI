@@ -270,7 +270,7 @@ async function channelMetadata(
   try {
     const credentials = await decryptCredentials<Record<string, unknown>>(
       record.credentials_encrypted,
-      env.INTEGRATION_SECRET_KEY,
+      env,
     );
     return {
       team_id: typeof credentials.team_id === 'string' ? credentials.team_id : null,
@@ -695,7 +695,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         };
         const credentialsEncrypted = await encryptCredentials(
           { shared_bot: true },
-          env.INTEGRATION_SECRET_KEY,
+          env,
         );
 
         await createWorkspaceIntegrationRecord(
@@ -736,7 +736,7 @@ export async function action({ request, context }: Route.ActionArgs) {
           ? hasNonEmptyCredentialValue(credentials)
           : shouldStoreIntegrationCredentials(integrationType, credentials);
       const credentialsEncrypted = shouldStoreCredentials
-        ? await encryptCredentials(credentials, env.INTEGRATION_SECRET_KEY)
+        ? await encryptCredentials(credentials, env)
         : '';
 
       const integrationId = crypto.randomUUID();
@@ -857,7 +857,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         const remoteErrors = validateRemoteMcpConnection(remoteConfig, remoteCredentials);
         if (remoteErrors.length > 0) return { error: remoteErrors.join(', ') };
         const credentialsEncrypted = hasNonEmptyCredentialValue(remoteCredentials)
-          ? await encryptCredentials(remoteCredentials, env.INTEGRATION_SECRET_KEY)
+          ? await encryptCredentials(remoteCredentials, env)
           : '';
         await createWorkspaceIntegrationRecord(
           authEnv,
@@ -900,7 +900,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       }
       const requiresCredentials = authType !== 'none';
       const credentialsEncrypted = requiresCredentials
-        ? await encryptCredentials(credentials, env.INTEGRATION_SECRET_KEY)
+        ? await encryptCredentials(credentials, env)
         : '';
       await createWorkspaceIntegrationDefinitionRecord(
         authEnv,
@@ -974,7 +974,7 @@ export async function action({ request, context }: Route.ActionArgs) {
           existing.credentials_encrypted
             ? await decryptCredentials<Record<string, unknown>>(
                 existing.credentials_encrypted,
-                env.INTEGRATION_SECRET_KEY
+                env
               )
             : {}
         );
@@ -994,7 +994,7 @@ export async function action({ request, context }: Route.ActionArgs) {
             ? hasNonEmptyCredentialValue(parsedCredentials)
             : shouldStoreIntegrationCredentials(existing.integration_type, parsedCredentials);
         updates.credentialsEncrypted = shouldStoreCredentials
-          ? await encryptCredentials(parsedCredentials, env.INTEGRATION_SECRET_KEY)
+          ? await encryptCredentials(parsedCredentials, env)
           : '';
       }
 

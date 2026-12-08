@@ -10,7 +10,18 @@ import {
   type WorkspaceIntegrationAuthStatus,
   type WorkspaceIntegrationRecord,
 } from "../workspace";
-import { decryptCredentials, encryptCredentials } from "../../../../src/lib/integration-crypto";
+import {
+  decryptCredentials,
+  encryptCredentials,
+  prepareIntegrationKeys,
+  type PreparedIntegrationKeys,
+} from "../../../../src/lib/integration-crypto";
+import {
+  assertResealTarget,
+  resealOrgIntegrationSecrets,
+  sumResealCounts,
+  type IntegrationResealResult,
+} from "./org/integration-reseal";
 import { assertDoRpcCapability, mintDoRpcCapability, type DoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import {
   type OpenAiSubscriptionCredentials,
@@ -5459,7 +5470,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       let needsRefresh = needsIntegrationTokenRefresh(integration);
       if (!needsRefresh && integration.integration_type === BIGQUERY_INTEGRATION_TYPE) {
         const credentials = integration.credentials_encrypted
-          ? await decryptCredentials(integration.credentials_encrypted, this.#integrationSecretKey())
+          ? await decryptCredentials(integration.credentials_encrypted, this.#integrationKeys(), { store: "integrations" })
           : {};
         needsRefresh = needsIntegrationTokenRefresh(integration, credentials);
       }
@@ -5606,22 +5617,60 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.markWorkspaceIntegrationsMigrated(workspaceId);
   }
 
-  // JS-private (#): TS `private` is still callable over DO RPC, and this returns the master key.
-  #integrationSecretKey(): string {
-    const secret = this.env.INTEGRATION_SECRET_KEY;
-    if (!secret) {
-      throw new Error("INTEGRATION_SECRET_KEY binding is not configured");
-    }
-    return secret;
+  /**
+   * Re-seal every integration secret this org owns (stores A-E plus the
+   * hydrated WorkspaceDO copies) under INTEGRATION_KEY_PRIMARY. CAS-safe and
+   * idempotent; `dryRun` only counts (the audit). Capability-gated: it is an
+   * internal backfill step (integration-key-reseal.ts), never a user action.
+   * See identity/org/integration-reseal.ts for the invariants.
+   */
+  async resealIntegrationCredentials(
+    options: { dryRun?: boolean },
+    capability: DoRpcCapability,
+  ): Promise<IntegrationResealResult> {
+    await assertDoRpcCapability(this.env, "OrgDO.resealIntegrationCredentials", capability);
+    const dryRun = options?.dryRun !== false;
+    const keys = this.#integrationKeys();
+    if (!dryRun) assertResealTarget(keys);
+    const startedAt = Date.now();
+    const result = await resealOrgIntegrationSecrets({
+      sql: this.sql,
+      keys,
+      dryRun,
+      ssoConfigKey: ORG_SSO_CONFIG_KEY,
+      workspaceIds: this.sql
+        .exec<{ id: string }>("SELECT id FROM workspaces ORDER BY id")
+        .toArray()
+        .map((row) => row.id),
+      isWorkspaceMigrated: (workspaceId) => this.isWorkspaceIntegrationsMigrated(workspaceId),
+      ensureWorkspaceMigrated: (workspaceId) => this.ensureWorkspaceIntegrationsMigrated(workspaceId),
+      isRefreshInFlight: (integrationId) => this.integrationRefreshes.has(integrationId),
+      blockConcurrencyWhile: (fn) => this.ctx.blockConcurrencyWhile(fn),
+    });
+    recordObservabilityEvent(this.env, {
+      event: "integration_secret_reseal",
+      component: "OrgDO",
+      operation: dryRun ? "audit" : "reseal",
+      status: result.errors > 0 ? "errors" : sumResealCounts(result.remaining) > 0 ? "remaining" : "clean",
+      count: sumResealCounts(result.resealed),
+      size: sumResealCounts(result.remaining),
+      durationMs: Date.now() - startedAt,
+      extraCounts: [result.skipped_inflight, result.conflicts, result.errors],
+    });
+    return result;
+  }
+
+  // JS-private (#): TS `private` is still callable over DO RPC, and this returns key material.
+  // Fresh per call (no cache across requests); batch callers prepare once.
+  #integrationKeys(): PreparedIntegrationKeys {
+    return prepareIntegrationKeys(this.env);
   }
 
   async #hydrateBigQueryCredentials(
     credentialsEncrypted: string,
   ): Promise<{ credentialsEncrypted: string; tokenExpiresAt: number }> {
-    const credentials = await decryptCredentials(
-      credentialsEncrypted,
-      this.#integrationSecretKey(),
-    );
+    const keys = this.#integrationKeys();
+    const credentials = await decryptCredentials(credentialsEncrypted, keys, { store: "integrations" });
     const serviceAccountJson = credentials.service_account_json;
     if (typeof serviceAccountJson !== "string" || serviceAccountJson.trim().length === 0) {
       throw new Error("BigQuery integration requires service_account_json");
@@ -5634,10 +5683,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       expires_at: token.expiresAt,
     };
     return {
-      credentialsEncrypted: await encryptCredentials(
-        hydratedCredentials,
-        this.#integrationSecretKey(),
-      ),
+      credentialsEncrypted: await encryptCredentials(hydratedCredentials, keys),
       tokenExpiresAt: token.expiresAt,
     };
   }
@@ -6079,10 +6125,10 @@ export class OrgDO extends DurableObject<DOEnv> {
     workspaceId: string,
     integration: WorkspaceIntegrationRecord,
   ): Promise<void> {
-    const credentials = await decryptCredentials(
-      integration.credentials_encrypted,
-      this.#integrationSecretKey(),
-    );
+    const keys = this.#integrationKeys();
+    const credentials = await decryptCredentials(integration.credentials_encrypted, keys, {
+      store: "integrations",
+    });
     if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) return;
 
     let newCredentials: Record<string, unknown>;
@@ -6183,7 +6229,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         return;
     }
 
-    const encrypted = await encryptCredentials(newCredentials, this.#integrationSecretKey());
+    const encrypted = await encryptCredentials(newCredentials, keys);
     if (!this.isIntegrationRefreshCurrent(workspaceId, integration)) return;
     const now = Date.now();
     this.sql.exec(
@@ -7331,17 +7377,16 @@ export class OrgDO extends DurableObject<DOEnv> {
 
     if (rows.length === 0) return [];
     const hasPlainVars = rows.some((row) => row.is_secret === 0);
-    const secretKey = hasPlainVars ? this.#integrationSecretKey() : "";
+    const keys = hasPlainVars ? this.#integrationKeys() : null;
 
     const results: AppEnvVarMetadata[] = [];
     for (const row of rows) {
       const isSecret = row.is_secret !== 0;
       let plainValue: string | undefined;
       if (!isSecret) {
-        const decrypted = await decryptCredentials<{ value?: unknown }>(
-          row.value_encrypted,
-          secretKey,
-        );
+        const decrypted = await decryptCredentials<{ value?: unknown }>(row.value_encrypted, keys!, {
+          store: "worker_script_env_vars",
+        });
         plainValue = typeof decrypted.value === "string" ? decrypted.value : "";
       }
       results.push({
@@ -7408,7 +7453,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       throw new Error(`Apps can have at most ${APP_ENV_VAR_MAX_COUNT} environment variables`);
     }
 
-    const secretKey = this.#integrationSecretKey();
+    const keys = this.#integrationKeys();
     const now = Date.now();
     const encryptedRows: Array<{
       key: string;
@@ -7416,7 +7461,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       isSecret: number;
     }> = [];
     for (const item of normalized.values()) {
-      const valueEncrypted = await encryptCredentials({ value: item.value }, secretKey);
+      const valueEncrypted = await encryptCredentials({ value: item.value }, keys);
       encryptedRows.push({
         key: item.key,
         valueEncrypted,
@@ -7514,13 +7559,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       .toArray();
 
     if (rows.length === 0) return [];
-    const secretKey = this.#integrationSecretKey();
+    const keys = this.#integrationKeys();
     const result: AppEnvVarForDeploy[] = [];
     for (const row of rows) {
-      const decrypted = await decryptCredentials<{ value?: unknown }>(
-        row.value_encrypted,
-        secretKey,
-      );
+      const decrypted = await decryptCredentials<{ value?: unknown }>(row.value_encrypted, keys, {
+        store: "worker_script_env_vars",
+      });
       result.push({
         key: row.key,
         value: typeof decrypted.value === "string" ? decrypted.value : "",
@@ -10339,13 +10383,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     await assertDoRpcCapability(this.env, "OrgDO.getFreshOpenAiSubscription", capability);
     const initial = this.#readOpenAiSubscription();
     if (!initial) return null;
-    const secret = this.env.INTEGRATION_SECRET_KEY;
-    if (!secret) {
-      throw new Error("OpenAI subscription credentials cannot be read without INTEGRATION_SECRET_KEY.");
-    }
+    const keys = this.#integrationKeys();
     const initialCredentials = await decryptCredentials<Record<string, string>>(
       initial.credentials_encrypted,
-      secret,
+      keys,
+      { store: "openai_subscription" },
     );
     if (Number(initialCredentials.expires_at) > Date.now() + 5 * 60 * 1000) return initial;
 
@@ -10354,7 +10396,8 @@ export class OrgDO extends DurableObject<DOEnv> {
       if (!current) return;
       const credentials = await decryptCredentials<Record<string, string>>(
         current.credentials_encrypted,
-        secret,
+        keys,
+        { store: "openai_subscription" },
       );
       if (Number(credentials.expires_at) > Date.now() + 5 * 60 * 1000) return;
       if (!credentials.access_token || !credentials.refresh_token || !credentials.account_id) {
@@ -10367,7 +10410,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         account_id: credentials.account_id,
         expires_at: Number(credentials.expires_at) || 0,
       } satisfies OpenAiSubscriptionCredentials);
-      const encrypted = await encryptCredentials({ ...refreshed.credentials }, secret);
+      const encrypted = await encryptCredentials({ ...refreshed.credentials }, keys);
       this.setOpenAiSubscription(
         encrypted,
         refreshed.identity.email ?? current.account_email,

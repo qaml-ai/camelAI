@@ -123,6 +123,10 @@ const values = {
   SELFHOST_AGENT_SKILLS_JSON: "",
   TOKEN_SIGNING_SECRET: secret(),
   INTEGRATION_SECRET_KEY: secret(),
+  // Optional integration key ring: JSON {"<kid>":"<base64 32 bytes>"} plus the
+  // kid new writes use (src/lib/integration-crypto.ts). Empty keeps legacy sealing.
+  INTEGRATION_KEYRING: "",
+  INTEGRATION_KEY_PRIMARY: "",
   DO_RPC_CAPABILITY_KEY: secret(),
   LOCAL_ARTIFACTS_SECRET: secret(),
   ADMIN_API_KEY: secret(),

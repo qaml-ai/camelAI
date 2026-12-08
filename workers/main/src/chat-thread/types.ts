@@ -116,6 +116,9 @@ export interface ChatEnv extends WorkspaceFilesystemEnv {
   OPENAI_CODEX_PROXY_BASE_URL?: string;
   OPENAI_CODEX_PROXY_TOKEN?: string;
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   DO_RPC_CAPABILITY_KEY?: string;
   TOKEN_SIGNING_SECRET: string;
   AI_GATEWAY_AUTH_TOKEN?: string;

@@ -1587,9 +1587,13 @@ describe('connections runtime', () => {
       },
     })).rejects.toMatchObject({ status: 400 });
 
-    expect(observabilityWrite).toHaveBeenCalledTimes(1);
+    // A legacy-sealed fixture may also emit integration_secret_legacy_decrypt (once a primary is set).
+    const invocationCalls = observabilityWrite.mock.calls.filter(
+      (call) => (call[0] as { blobs: string[] }).blobs[0] !== 'integration_secret_legacy_decrypt',
+    );
+    expect(invocationCalls).toHaveLength(1);
     expect(errorWrite).toHaveBeenCalledTimes(1);
-    const point = observabilityWrite.mock.calls[0]![0] as {
+    const point = invocationCalls[0]![0] as {
       blobs: string[];
       doubles: number[];
     };
@@ -1649,7 +1653,9 @@ describe('connections runtime', () => {
       input: { query: 'SELECT secret_col FROM private_table' },
     })).rejects.toMatchObject({ status: 500 });
 
-    const point = observabilityWrite.mock.calls[0]![0] as { blobs: string[]; doubles: number[] };
+    const point = observabilityWrite.mock.calls
+      .map((call) => call[0] as { blobs: string[]; doubles: number[] })
+      .find((candidate) => candidate.blobs[0] !== 'integration_secret_legacy_decrypt')!;
     expect(point.blobs[0]).toBe('connection_invocation');
     expect(point.blobs[15]).toBe('ConnectionUpstreamError');
     expect(point.blobs[16]).toBe(expected);

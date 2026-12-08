@@ -20,6 +20,9 @@ export const GOOGLE_ANALYTICS_METHODS = [
 
 interface GoogleAnalyticsEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 function config(record: WorkspaceIntegrationRecord): Record<string, unknown> {
@@ -89,7 +92,7 @@ export async function googleAnalyticsTool(
   input: Record<string, unknown> = {},
 ): Promise<unknown> {
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const token = typeof credentials.access_token === 'string' ? credentials.access_token.trim() : '';
   if (!token) {

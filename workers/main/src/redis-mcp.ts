@@ -7,6 +7,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface RedisMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface RedisClient {
@@ -132,7 +135,7 @@ async function callRedisTool(
 async function createRedisClient(env: RedisMcpEnv, record: WorkspaceIntegrationRecord): Promise<RedisClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const restUrl = optionalString(credentials.rest_url) || optionalString(config.rest_url);
   if (!restUrl) {

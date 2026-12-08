@@ -386,7 +386,7 @@ export async function handleDiscordOAuthCallback({
         };
     const encryptedEmptyCredentials = await encryptCredentials(
       {},
-      env.INTEGRATION_SECRET_KEY,
+      env,
     );
     if (existing) {
       await orgStub.updateWorkspaceIntegration(

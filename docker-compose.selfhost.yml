@@ -9,6 +9,8 @@ services:
       NODE_ENV: production
       TOKEN_SIGNING_SECRET: ${TOKEN_SIGNING_SECRET:?Run bun run selfhost:init}
       INTEGRATION_SECRET_KEY: ${INTEGRATION_SECRET_KEY:?Run bun run selfhost:init}
+      INTEGRATION_KEYRING: ${INTEGRATION_KEYRING:-}
+      INTEGRATION_KEY_PRIMARY: ${INTEGRATION_KEY_PRIMARY:-}
       ADMIN_API_KEY: ${ADMIN_API_KEY:?Run bun run selfhost:migrate-secrets}
       DO_RPC_CAPABILITY_KEY: ${DO_RPC_CAPABILITY_KEY:?Run bun run selfhost:migrate-secrets}
       CONNECTIONS_BINDING_ENABLED: ${CONNECTIONS_BINDING_ENABLED:-true}

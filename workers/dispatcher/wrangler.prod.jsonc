@@ -26,6 +26,9 @@
 		}
 	},
 	"vars": {
+		// Integration key ring write kid (src/lib/integration-crypto.ts). Empty = legacy
+		// sealing. Set only after INTEGRATION_KEYRING is on every dispatcher AND main.
+		"INTEGRATION_KEY_PRIMARY": "",
 		// Explicit app overrides only: unlisted Dynamic Workers retain inherited limits.
 		// Covers fetch and DO facets; 0 selects the 300,000 ms platform maximum.
 		"USER_APP_CPU_MS_OVERRIDES": "freight-analyzer--gmie6a=0 freight-terms-analyzer--gmie6a=0 freight-cost-drivers--gmie6a=0",

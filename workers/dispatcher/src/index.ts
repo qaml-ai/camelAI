@@ -52,7 +52,6 @@ import {
   suspendedAppPage,
 } from './error-pages';
 import { getSessionCookieName } from '../../main/src/cookies';
-import { parseSignedSession } from '../../main/src/signed-session';
 import { APP_PREVIEW_COOKIE, verifyAppPreviewToken } from '../../main/src/app-preview-token';
 import type { OrgDO } from '../../main/src/auth';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
@@ -1045,18 +1044,6 @@ function parseScriptSlug(segment: string): ParsedWorkerRoute | null {
   return null;
 }
 
-/**
- * Check if user is a member of an org
- */
-async function isOrgMember(
-  orgNamespace: DurableObjectNamespace<OrgDO>,
-  userId: string,
-  orgId: string
-): Promise<boolean> {
-  const stub = orgNamespace.get(orgNamespace.idFromName(orgId)) as DurableObjectStub<OrgDO>;
-  return stub.isMember(userId);
-}
-
 // Cookie settings for dispatcher session
 const SESSION_MAX_AGE = 60 * 60 * 24 * 30; // 30 days
 
@@ -1131,12 +1118,6 @@ export function createSessionCookie(
     `Secure`,
     `SameSite=Lax`,
   ].join('; ');
-}
-
-// Check if request is from same-site (any *.camelai.dev subdomain)
-// These requests will have the main app session cookie available since they share the same domain
-function isSameSiteRequest(hostname: string): boolean {
-  return hostname.endsWith('.camelai.dev');
 }
 
 // Auth callback route
@@ -1422,7 +1403,7 @@ export async function handleWorkerRequest(
   // Private worker - check session
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
-  if (dispatcherSessionId && !isSameSiteRequest(hostname)) {
+  if (dispatcherSessionId) {
     // Validate dispatcher session
     const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
     if (session && session.org_id === accessInfo.org_id) {
@@ -1438,63 +1419,10 @@ export async function handleWorkerRequest(
     }
   }
 
-  // For same-site requests (*.camelai.dev), check main app session cookie directly
-  // No redirect dance needed - the cookie is already available or the user isn't logged in
-  if (isSameSiteRequest(hostname)) {
-    // Use the environment-aware cookie name (matches what the main app sets)
-    const currentCookieName = getSessionCookieName(hostname);
-    const mainSessionId = getCookieValue(cookieHeader, currentCookieName);
-
-    console.log(`[dispatcher] Same-site auth for ${scriptName}: cookie=${currentCookieName}, found=${mainSessionId ? 'yes' : 'no'}`);
-
-    if (!mainSessionId) {
-      // No session cookie - user is not logged in
-      console.log(`[dispatcher] No session cookie found for ${scriptName}`);
-      return errorResponse(error401Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
-    }
-
-    try {
-      const session = await parseSignedSession(env.TOKEN_SIGNING_SECRET, mainSessionId);
-      if (!session) {
-        console.log(`[dispatcher] Session invalid for ${scriptName}, token prefix: ${mainSessionId.slice(0, 8)}...`);
-        return errorResponse(error401Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
-      }
-
-      const sessionValidForOrg = await validateWorkerSessionForOrg(
-        env,
-        {
-          user_id: session.user_id,
-          org_id: session.org_id,
-          auth_source: session.auth_source ?? null,
-          user_email: session.user_email ?? null,
-          expires_at: session.expires_at ?? null,
-          sso_connection_id: session.sso_connection_id ?? null,
-          sso_config_version: session.sso_config_version ?? null,
-        },
-        accessInfo.org_id,
-      );
-      if (!sessionValidForOrg) {
-        return errorResponse(error403Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
-      }
-
-      // Check if user is a member of the org that owns this worker
-      console.log(`[dispatcher] Session found for user ${session.user_id}, checking org membership for org ${accessInfo.org_id}`);
-      const memberCheck = await isOrgMember(env.ORG, session.user_id, accessInfo.org_id);
-      if (!memberCheck) {
-        // User is logged in but not a member of this workspace
-        console.log(`[dispatcher] User ${session.user_id} is not a member of org ${accessInfo.org_id}`);
-        return errorResponse(error403Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
-      }
-
-      console.log(`[dispatcher] Same-site auth: user ${session.user_id} accessing ${scriptName} via main session`);
-      return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
-    } catch (e) {
-      console.error(`[dispatcher] Error validating main session: ${e}`);
-      return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
-    }
-  }
-
-  // Cross-site request (*.camelai.app) - redirect to auth
+  // No valid app session - redirect through the main app to mint a host-only
+  // dispatcher session for this app host. App hosts never see the main
+  // session cookie (it is a host-only __Host- cookie on the main origin), on
+  // *.apps.camelai.dev as on *.camelai.app and custom domains.
   return redirectToAuth(env, url, hostname, scriptName, accessInfo.org_id);
 }
 
@@ -1582,6 +1510,11 @@ async function dispatchToWorker(
 
   try {
     console.log(`[dispatcher] Routing to worker: ${dispatchScriptName}`);
+    // Platform app hosts share a parent domain with sibling apps (and, on
+    // *.apps.camelai.dev, the product): host-only cookies only. Hosts that are
+    // not platform routes reach here only as verified custom domains (or as
+    // server-side platform fetches), which own their registrable domain.
+    const platformHost = parseWorkerRoute(hostname, env) !== null;
     const headers = new Headers(request.headers);
     stripPlatformAuthMaterial(headers, hostname);
     if (url.pathname === APP_AGENT_TOOLS_PATH) {
@@ -1598,8 +1531,9 @@ async function dispatchToWorker(
       const runner = env.SELFHOST_APP_RUNNER.get(
         env.SELFHOST_APP_RUNNER.idFromName(dispatchScriptName),
       );
-      return runner.fetch(
-        new Request(request, { headers }),
+      return sanitizeAppResponseCookies(
+        await runner.fetch(new Request(request, { headers })),
+        { platformHost },
       );
     }
 
@@ -1609,14 +1543,17 @@ async function dispatchToWorker(
     }
 
     const exports = ((ctx as unknown as { exports?: DynamicRuntimeExports })?.exports ?? {}) as DynamicRuntimeExports;
-    return await dispatchDynamicWorkerEdge({
-      request: sanitizedRequest,
-      env,
-      ctx,
-      exports,
-      dispatchScriptName,
-      accessInfo: resolvedAccess,
-    });
+    return sanitizeAppResponseCookies(
+      await dispatchDynamicWorkerEdge({
+        request: sanitizedRequest,
+        env,
+        ctx,
+        exports,
+        dispatchScriptName,
+        accessInfo: resolvedAccess,
+      }),
+      { platformHost },
+    );
   } catch (e) {
     const error = e as Error;
     console.error('[dispatcher] failed to route user worker', {
@@ -1630,6 +1567,79 @@ async function dispatchToWorker(
     }
     return errorResponse(error500Page(pageHomeUrl));
   }
+}
+
+function isPlatformSessionCookieName(name: string): boolean {
+  const unprefixed = name.replace(/^__(Host|Secure)-/i, '');
+  return unprefixed.toLowerCase().startsWith('chiridion_session_');
+}
+
+/**
+ * Cookie names a deployed app may never set: anything in the platform's
+ * `chiridion_` namespace (sessions, dispatcher sessions, OAuth state, preview
+ * tokens) and the identity-proxy cookies. Compared case-insensitively and with
+ * `__Host-`/`__Secure-` prefixes removed.
+ */
+export function isReservedAppCookieName(name: string): boolean {
+  const unprefixed = name.trim().replace(/^__(Host|Secure)-/i, '').toLowerCase();
+  if (unprefixed.startsWith('chiridion_')) return true;
+  for (const reserved of PLATFORM_AUTH_COOKIE_NAMES) {
+    if (reserved.replace(/^__(Host|Secure)-/i, '').toLowerCase() === unprefixed) return true;
+  }
+  return false;
+}
+
+function setCookieDomain(setCookie: string): string | null {
+  for (const attribute of setCookie.split(';').slice(1)) {
+    const separator = attribute.indexOf('=');
+    const key = (separator >= 0 ? attribute.slice(0, separator) : attribute).trim().toLowerCase();
+    if (key === 'domain') {
+      const value = separator >= 0 ? attribute.slice(separator + 1).trim() : '';
+      return value.replace(/^\./, '').toLowerCase();
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a deployed app's `Set-Cookie` may reach the browser. On platform app
+ * hosts (*.apps.camelai.dev, *.camelai.app, ...) every app shares a parent
+ * domain with other apps and, on camelai.dev, with the main product, so a
+ * `Domain=` cookie would let one app plant cookies on its siblings or the
+ * product (session fixation / login CSRF). Apps there may only set host-only
+ * cookies. On a verified custom domain the app owns the registrable domain, so
+ * `Domain=` is allowed. Platform-reserved names are refused everywhere.
+ */
+export function isAppSetCookieAllowed(setCookie: string, options: { platformHost: boolean }): boolean {
+  const separator = setCookie.indexOf('=');
+  if (separator <= 0) return false;
+  const name = setCookie.slice(0, separator);
+  if (isReservedAppCookieName(name)) return false;
+  if (options.platformHost && setCookieDomain(setCookie) !== null) return false;
+  return true;
+}
+
+/**
+ * Drops disallowed `Set-Cookie` headers from a deployed app's response. Returns
+ * the original response when nothing is dropped.
+ */
+export function sanitizeAppResponseCookies(
+  response: Response,
+  options: { platformHost: boolean },
+): Response {
+  const setCookies = response.headers.getSetCookie();
+  if (setCookies.length === 0) return response;
+  const allowed = setCookies.filter((cookie) => isAppSetCookieAllowed(cookie, options));
+  if (allowed.length === setCookies.length) return response;
+  console.warn(`[dispatcher] dropped ${setCookies.length - allowed.length} disallowed app Set-Cookie header(s)`);
+  const headers = new Headers(response.headers);
+  headers.delete('Set-Cookie');
+  for (const cookie of allowed) headers.append('Set-Cookie', cookie);
+  const webSocket = (response as Response & { webSocket?: WebSocket | null }).webSocket;
+  if (response.status === 101 || webSocket) {
+    return new Response(null, { status: response.status, statusText: response.statusText, headers, webSocket: webSocket ?? null });
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 const PLATFORM_AUTH_COOKIE_NAMES = new Set([
@@ -1651,7 +1661,7 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
     .filter((cookie) => {
       const separator = cookie.indexOf('=');
       const name = separator >= 0 ? cookie.slice(0, separator).trim() : cookie;
-      return !reservedCookieNames.has(name) && !name.startsWith('chiridion_session_');
+      return !reservedCookieNames.has(name) && !isPlatformSessionCookieName(name);
     });
   if (cookies?.length) headers.set('Cookie', cookies.join('; '));
   else headers.delete('Cookie');

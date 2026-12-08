@@ -62,7 +62,7 @@ describe('scan login ingress', () => {
     expect(await verifyScanLoginProof(secret, ip, 'f'.repeat(64), proof)).toBe(false);
     expect(response.status).toBe(303);
     expect(response.headers.get('set-cookie')).toBe(
-      'chiridion_session_staging=signed; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure; Domain=.staging.camelai.dev',
+      '__Host-chiridion_session_staging=signed; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure',
     );
     expect(JSON.stringify([...response.headers])).not.toContain(token);
     expect(await response.text()).toBe('');

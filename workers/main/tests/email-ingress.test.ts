@@ -22,6 +22,7 @@ vi.mock('../src/helpers/stubs.js', () => ({
 }));
 
 import {
+  EMAIL_INGRESS_GENERIC_REJECT,
   handleWorkspaceEmailIngress,
   toAttachmentPayload,
 } from '../src/email-ingress.js';
@@ -36,8 +37,16 @@ function streamFromString(text: string): ReadableStream<Uint8Array> {
   });
 }
 
+/** What Cloudflare Email Routing prepends for a DMARC-aligned sender. */
+function cloudflareAuthResults(from: string): string {
+  const domain = from.replace(/^.*@/, '').replace(/>.*$/, '');
+  return `Authentication-Results: mx.cloudflare.net; dkim=pass header.d=${domain} header.s=s1; dmarc=pass header.from=${domain} policy.dmarc=reject; spf=pass smtp.mailfrom=${from.replace(/^.*</, '').replace(/>.*$/, '')}`;
+}
+
 function createMessage(args: {
   from: string;
+  /** Set to null to omit the receiving MTA's Authentication-Results header. */
+  authResults?: string | null;
   to: string;
   subject?: string;
   rawBody?: string;
@@ -49,7 +58,8 @@ function createMessage(args: {
   const setReject = vi.fn();
   const reply = vi.fn().mockResolvedValue(undefined);
 
-  const raw = args.raw ?? (() => {
+  const authResults = args.authResults === undefined ? cloudflareAuthResults(args.from) : args.authResults;
+  const raw = (authResults ? `${authResults}\r\n` : '') + (args.raw ?? (() => {
     const rawBody = args.rawBody || 'hello';
     return [
       `From: ${args.from}`,
@@ -59,7 +69,7 @@ function createMessage(args: {
       '',
       rawBody,
     ].join('\r\n');
-  })();
+  })());
 
   return {
     from: args.from,
@@ -417,7 +427,7 @@ describe('handleWorkspaceEmailIngress', () => {
 
     await handleWorkspaceEmailIngress(message, createMockEnv());
 
-    expect(message.setReject).toHaveBeenCalledWith('Unknown workspace email address.');
+    expect(message.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
     expect(message.reply).not.toHaveBeenCalled();
   });
 
@@ -427,9 +437,14 @@ describe('handleWorkspaceEmailIngress', () => {
     };
     const orgStub = {
       getInfo: vi.fn().mockResolvedValue({ billing_plan: 'payg', billing_status: 'active' }),
+      isMember: vi.fn().mockResolvedValue(true),
+      getWorkspaceAccess: vi.fn().mockResolvedValue('full'),
     };
     getWorkspaceStubMock.mockReturnValue(workspaceStub);
     getOrgStubMock.mockReturnValue(orgStub);
+    getUserStubMock.mockReturnValue({ getProfile: vi.fn().mockResolvedValue({ name: 'User' }) });
+    const env = createMockEnv();
+    env.EMAIL_TO_USER.get.mockResolvedValue('user-1');
 
     const message = createMessage({
       from: 'user@example.com',
@@ -437,13 +452,105 @@ describe('handleWorkspaceEmailIngress', () => {
       subject: 'hello',
     });
 
-    await handleWorkspaceEmailIngress(message, createMockEnv());
+    await handleWorkspaceEmailIngress(message, env);
 
     expect(message.setReject).toHaveBeenCalledWith(
       'Workspace email inbox requires a Starter, Pro, Team, or Enterprise plan.',
     );
     expect(startInitialUserMessageMock).not.toHaveBeenCalled();
     expect(message.reply).not.toHaveBeenCalled();
+  });
+
+  describe('sender authentication', () => {
+    function memberEnv() {
+      const picker = { use_org_defaults: true, use_platform_defaults: true, models: [], default_model: null };
+      getWorkspaceStubMock.mockReturnValue({
+        getInfo: vi.fn().mockResolvedValue({ org_id: 'org-1', archived: false }),
+        getMemberAccess: vi.fn().mockResolvedValue({ access_level: 'full' }),
+        getModelPickerConfig: vi.fn().mockResolvedValue(picker),
+      });
+      getOrgStubMock.mockReturnValue({
+        getInfo: vi.fn().mockResolvedValue({ billing_plan: 'pro', billing_status: 'active' }),
+        isMember: vi.fn().mockResolvedValue(true),
+        getWorkspaceAccess: vi.fn().mockResolvedValue('full'),
+        getThread: vi.fn().mockResolvedValue(null),
+        getLlmProviderConfig: vi.fn().mockResolvedValue(null),
+        getModelPickerConfig: vi.fn().mockResolvedValue(picker),
+        createThread: vi.fn().mockResolvedValue({ id: 'thread-1', title: 'hi' }),
+        getWorkspaceBySlug: vi.fn().mockResolvedValue({ id: 'workspace-1', name: 'My Workspace', created_at: 0, archived: 0 }),
+      });
+      getUserStubMock.mockReturnValue({ getProfile: vi.fn().mockResolvedValue({ name: 'Member' }) });
+      const env = createMockEnv();
+      env.EMAIL_TO_USER.get.mockImplementation(async (key: string) =>
+        key === 'email:member@example.com' ? 'user-1' : null);
+      return env;
+    }
+
+    it.each([
+      ['no Authentication-Results at all', null],
+      ['an untrusted authserv-id', 'Authentication-Results: attacker.example; dmarc=pass header.from=example.com'],
+      ['dmarc=none (p=none domain, no aligned pass)', 'Authentication-Results: mx.cloudflare.net; dkim=none; spf=softfail smtp.mailfrom=member@example.com; dmarc=none header.from=example.com'],
+      ['a pass for the attacker\'s own domain', 'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=evil.test; spf=pass smtp.mailfrom=bounce@evil.test; dmarc=fail header.from=example.com'],
+      ['dmarc=fail', 'Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=example.com'],
+    ])('treats a spoofed member From with %s as unauthenticated', async (_label, authResults) => {
+      const env = memberEnv();
+      const message = createMessage({
+        from: 'member@example.com',
+        to: 'swift-falcon-ridge@mail.camelai.com',
+        subject: 'wire the money',
+        authResults,
+      });
+
+      await handleWorkspaceEmailIngress(message, env);
+
+      expect(message.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
+      expect(env.EMAIL_TO_USER.get).not.toHaveBeenCalled();
+      expect(startInitialUserMessageMock).not.toHaveBeenCalled();
+    });
+
+    it('ignores a forged trusted header placed below the receiver header', async () => {
+      const env = memberEnv();
+      const message = createMessage({
+        from: 'member@example.com',
+        to: 'swift-falcon-ridge@mail.camelai.com',
+        subject: 'hi',
+        authResults:
+          'Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=example.com\r\n' +
+          'Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com',
+      });
+
+      await handleWorkspaceEmailIngress(message, env);
+
+      expect(message.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
+      expect(startInitialUserMessageMock).not.toHaveBeenCalled();
+    });
+
+    it('attributes the message to the authenticated From address, not the envelope sender', async () => {
+      const env = memberEnv();
+      const message = createMessage({
+        from: 'member@example.com',
+        to: 'swift-falcon-ridge@mail.camelai.com',
+        subject: 'hi',
+      });
+      // Envelope MAIL FROM is a bounce address on another domain (SRS/ESP).
+      (message as unknown as { from: string }).from = 'bounces+123@esp.example.net';
+
+      await handleWorkspaceEmailIngress(message, env);
+
+      expect(message.setReject).not.toHaveBeenCalled();
+      expect(env.EMAIL_TO_USER.get).toHaveBeenCalledWith('email:member@example.com');
+      expect(startInitialUserMessageMock).toHaveBeenCalledOnce();
+    });
+
+    it('uses one reject text for unknown inboxes and unauthorized senders', async () => {
+      const env = memberEnv();
+      const unknownInbox = createMessage({ from: 'member@example.com', to: 'other-handle-here@mail.camelai.com' });
+      const stranger = createMessage({ from: 'stranger@example.com', to: 'swift-falcon-ridge@mail.camelai.com' });
+      await handleWorkspaceEmailIngress(unknownInbox, env);
+      await handleWorkspaceEmailIngress(stranger, env);
+      expect(unknownInbox.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
+      expect(stranger.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
+    });
   });
 
   it('rejects senders that are not mapped to a user', async () => {
@@ -464,7 +571,7 @@ describe('handleWorkspaceEmailIngress', () => {
 
     await handleWorkspaceEmailIngress(message, createMockEnv());
 
-    expect(message.setReject).toHaveBeenCalledWith('Sender is not allowed for this workspace inbox.');
+    expect(message.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
     expect(message.reply).not.toHaveBeenCalled();
   });
 

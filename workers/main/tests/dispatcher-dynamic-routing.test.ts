@@ -49,7 +49,7 @@ function setup(access: object = registry, options: { dynamic?: boolean; skipAuth
   const dispatcher = new DispatcherEntrypoint(
     { waitUntil: vi.fn(), exports: { AssetsVirtualBinding: getAssets } } as unknown as ExecutionContext,
     {
-      APP_KV: { get: getRegistry },
+      APP_KV: { get: getRegistry, put: vi.fn(async () => undefined) },
       DISPATCHER: { get: getLegacyWorker },
       R2_BUCKET: { get: getR2, put: putR2 },
       USER_APP_LOADER: options.dynamic === false ? undefined : { get: getDynamicWorker },
@@ -133,8 +133,10 @@ describe('dispatcher app agent tools', () => {
     const response = await app.dispatcher.fetch(new Request('https://orders--acme123.apps.camelai.dev' + APP_AGENT_TOOLS_PATH + '/', {
       headers: { Authorization: 'Bearer token', [AGENT_TOOL_IDENTITY_HEADER]: 'untrusted' },
     }));
-    expect(response.status).toBe(401);
-    expect(response.headers.get('Content-Type')).toContain('text/html');
+    // Private apps sign in through the main app's /auth/worker redirect on
+    // every host; the main session cookie is host-only and never reaches here.
+    expect(response.status).toBe(302);
+    expect(new URL(response.headers.get('Location')!).pathname).toBe('/auth/worker');
     expect(app.verify).not.toHaveBeenCalled();
     expect(app.dynamicFetch).not.toHaveBeenCalled();
   });

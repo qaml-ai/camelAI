@@ -60,6 +60,7 @@ import { handleOAuthMetadata, handleResourceMetadata } from './routes/well-known
 import { handleStripeWebhook } from './routes/billing.js';
 import { handleWorkerAuth } from './routes/worker-auth.js';
 import { text } from './helpers/response.js';
+import { withLegacySessionCookieUpgrade } from './cookies.js';
 import { rejectCrossOriginMutation } from './browser-request-security.js';
 
 // Re-exports for wrangler
@@ -324,7 +325,11 @@ export default {
     };
 
     try {
-      const response = await dispatch();
+      const response = await withLegacySessionCookieUpgrade(
+        req,
+        await dispatch(),
+        env.TOKEN_SIGNING_SECRET,
+      );
       if (response.status >= 500) {
         const durationMs = Date.now() - startedAt;
         recordErrorEvent(env, {

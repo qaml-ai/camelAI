@@ -34,8 +34,16 @@ function streamFromString(text: string): ReadableStream<Uint8Array> {
   });
 }
 
+/** What Cloudflare Email Routing prepends for a DMARC-aligned sender. */
+function cloudflareAuthResults(from: string): string {
+  const domain = from.replace(/^.*@/, '').replace(/>.*$/, '');
+  return `Authentication-Results: mx.cloudflare.net; dkim=pass header.d=${domain} header.s=s1; dmarc=pass header.from=${domain} policy.dmarc=reject; spf=pass smtp.mailfrom=${from.replace(/^.*</, '').replace(/>.*$/, '')}`;
+}
+
 function createMessage(args: {
   from: string;
+  /** Set to null to omit the receiving MTA's Authentication-Results header. */
+  authResults?: string | null;
   to: string;
   subject?: string;
   rawBody?: string;
@@ -47,7 +55,9 @@ function createMessage(args: {
   const reply = vi.fn().mockResolvedValue(undefined);
 
   const rawBody = args.rawBody || 'hello';
+  const authResults = args.authResults === undefined ? cloudflareAuthResults(args.from) : args.authResults;
   const raw = [
+    ...(authResults ? [authResults] : []),
     `From: ${args.from}`,
     `To: ${args.to}`,
     `Subject: ${args.subject || ''}`,

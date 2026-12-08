@@ -110,6 +110,21 @@ jobs:
           export CAMELAI_BUILD_ID="$build_id"
           bun run "deploy:main:$DEPLOY_TARGET"
 
+      # The dispatcher serves published user apps and calls the main Worker's
+      # Durable Objects and entrypoints (OrgDO.getAppEnvVarsForDeploy,
+      # DynamicServiceBroker). It ships from the same commit, right after the
+      # main Worker, so the two never run different contracts for long. On
+      # 2026-12-08 the main Worker shipped a required DO RPC capability without
+      # this step and published apps lost their env vars until the dispatcher
+      # was deployed by hand. A change that makes either side stricter still
+      # needs expand/contract: accept both shapes in one deploy, require the
+      # new one in the next.
+      - name: Deploy dispatcher
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bun run "deploy:dispatcher:$DEPLOY_TARGET"
+
       - name: Smoke
         if: steps.preflight.outputs.ready == 'true'
         env:

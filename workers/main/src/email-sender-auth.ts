@@ -7,20 +7,79 @@
  * recorded by our receiving MTA (Cloudflare Email Routing, authserv-id
  * `mx.cloudflare.net`).
  *
- * Trust model: an MTA prepends its own `Authentication-Results` (or, when it
- * ARC-seals forwarded mail, `ARC-Authentication-Results`) header, so the
- * topmost such header is the receiver's verdict; anything below it was
- * supplied by the sender or an upstream hop and is ignored. If the topmost
- * header is not from a trusted authserv-id, the message is unauthenticated.
+ * Trust model: our receiving MTA adds its own `Authentication-Results` (or,
+ * when it ARC-seals forwarded mail, `ARC-Authentication-Results`) header.
+ * Upstream hops add theirs too (M365 puts an `ARC-Authentication-Results:
+ * i=1; mx.microsoft.com` on top), so every results header is scanned and the
+ * TOPMOST one from a trusted authserv-id is used. Headers from other
+ * authserv-ids are ignored. This relies on the receiving MTA adding its
+ * header above anything the sender supplied (true for an MTA that prepends);
+ * it has NOT yet been verified that Cloudflare Email Routing exposes such a
+ * header to Email Workers (see workerd#6740), which is why ingress defaults
+ * to `EMAIL_INGRESS_SENDER_AUTH_MODE=log` until staging mail confirms it.
  *
- * Alignment (RFC 7489):
+ * Alignment (RFC 7489, relaxed mode):
  * - `dmarc=pass` whose `header.from` is the From domain, or
- * - `dkim=pass` whose `header.d` is the From domain or a parent of it, or
- * - `spf=pass` whose `smtp.mailfrom` domain is the From domain or a parent.
+ * - `dkim=pass` whose `header.d` has the same organizational domain as the
+ *   From domain (either may be a subdomain of the other), or
+ * - `spf=pass` whose `smtp.mailfrom` domain has the same organizational
+ *   domain as the From domain.
  * A DKIM/SPF pass for an unrelated domain (the attacker's own) never counts.
+ *
+ * Organizational domain: a small built-in list of multi-label public
+ * suffixes (co.uk, com.au, ...) plus "last two labels" otherwise. LIMITS: this
+ * is not the full Public Suffix List, so for an unlisted multi-label suffix
+ * (e.g. a private registry like `*.github.io` or an unlisted ccTLD second
+ * level) two unrelated registrants can look aligned. Exploiting that needs a
+ * passing DKIM/SPF for a sibling under the same unlisted suffix as a member's
+ * domain; a `dmarc=pass` (which the MTA computes with the real PSL) is
+ * unaffected.
  */
 
 export const DEFAULT_TRUSTED_AUTHSERV_IDS = ['mx.cloudflare.net'] as const;
+
+const AUTH_RESULTS_HEADERS = new Set(['authentication-results', 'arc-authentication-results']);
+/** Header names worth reporting (names only) when diagnosing sender auth. */
+const AUTH_RELATED_HEADERS = new Set([
+  'authentication-results',
+  'arc-authentication-results',
+  'arc-seal',
+  'arc-message-signature',
+  'dkim-signature',
+  'received-spf',
+  'x-ms-exchange-authentication-results',
+]);
+
+/**
+ * Multi-label public suffixes under which registrations happen at the third
+ * label. Not the full PSL; see the module comment for the limits.
+ */
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'ltd.uk', 'plc.uk', 'me.uk', 'net.uk', 'sch.uk', 'nhs.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'id.au',
+  'co.nz', 'org.nz', 'net.nz', 'ac.nz', 'govt.nz',
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
+  'co.kr', 'or.kr', 'ac.kr',
+  'com.br', 'net.br', 'org.br', 'gov.br',
+  'com.mx', 'org.mx', 'gob.mx',
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+  'com.hk', 'org.hk', 'edu.hk',
+  'com.sg', 'edu.sg', 'gov.sg',
+  'com.tw', 'org.tw', 'edu.tw',
+  'co.in', 'net.in', 'org.in', 'ac.in', 'gov.in',
+  'co.za', 'org.za', 'ac.za', 'gov.za',
+  'com.ar', 'com.co', 'com.tr', 'com.my', 'com.ph', 'com.vn', 'com.pk', 'com.eg', 'com.sa',
+  'co.il', 'ac.il', 'co.id', 'ac.id', 'co.th', 'ac.th',
+]);
+
+/** Organizational domain (RFC 7489 §3.2) using the small suffix list above. */
+export function organizationalDomain(domain: string): string {
+  const labels = domain.toLowerCase().replace(/\.$/, '').split('.').filter(Boolean);
+  if (labels.length <= 2) return labels.join('.');
+  const lastTwo = labels.slice(-2).join('.');
+  const take = MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) ? 3 : 2;
+  return labels.slice(-take).join('.');
+}
 
 export interface RawHeaderField {
   name: string;
@@ -139,9 +198,9 @@ export function parseSingleFromAddress(value: string): { address: string; domain
 function isAligned(authDomain: string | undefined, fromDomain: string): boolean {
   if (!authDomain) return false;
   const domain = authDomain.replace(/\.$/, '').toLowerCase();
-  // A single-label "domain" (a TLD) never aligns.
-  if (!domain.includes('.')) return false;
-  return fromDomain === domain || fromDomain.endsWith(`.${domain}`);
+  // A bare public suffix never aligns with anything.
+  if (!domain.includes('.') || MULTI_LABEL_PUBLIC_SUFFIXES.has(domain)) return false;
+  return organizationalDomain(domain) === organizationalDomain(fromDomain);
 }
 
 function domainOfAddress(value: string | undefined): string | undefined {
@@ -150,55 +209,103 @@ function domainOfAddress(value: string | undefined): string | undefined {
   return at >= 0 ? value.slice(at + 1) : value;
 }
 
+export type SenderAuthenticationFailure =
+  | 'missing_from'
+  | 'ambiguous_from'
+  | 'missing_authentication_results'
+  | 'untrusted_authserv_id'
+  | 'not_aligned_pass';
+
+/**
+ * Value-free description of the auth headers, for logging: names, positions
+ * and authserv-ids only (never header values or addresses).
+ */
+export interface SenderAuthenticationDiagnostics {
+  /** From domain when the From header parsed (no local part). */
+  fromDomain: string | null;
+  /** Name of the topmost Authentication-Results / ARC-Authentication-Results header. */
+  topmostAuthHeader: string | null;
+  topmostAuthservId: string | null;
+  /** Name, and 0-based position among results headers, of the header used. */
+  trustedAuthHeader: string | null;
+  trustedAuthHeaderIndex: number | null;
+  /** authserv-id of every results header, top to bottom. */
+  authservIds: string[];
+  /** Auth-related header names present, top to bottom. */
+  authHeaderNames: string[];
+}
+
 export type SenderAuthenticationVerdict =
-  | { ok: true; fromAddress: string; fromDomain: string; method: 'dmarc' | 'dkim' | 'spf' }
   | {
-    ok: false;
-    reason:
-      | 'missing_from'
-      | 'ambiguous_from'
-      | 'missing_authentication_results'
-      | 'untrusted_authserv_id'
-      | 'not_aligned_pass';
-  };
+    ok: true;
+    fromAddress: string;
+    fromDomain: string;
+    method: 'dmarc' | 'dkim' | 'spf';
+    diagnostics: SenderAuthenticationDiagnostics;
+  }
+  | { ok: false; reason: SenderAuthenticationFailure; diagnostics: SenderAuthenticationDiagnostics };
 
 export function verifySenderAuthentication(
   headers: readonly RawHeaderField[],
   options: { trustedAuthservIds?: readonly string[] } = {},
 ): SenderAuthenticationVerdict {
-  const fromHeaders = headers.filter((field) => field.name === 'from');
-  if (fromHeaders.length === 0) return { ok: false, reason: 'missing_from' };
-  if (fromHeaders.length !== 1) return { ok: false, reason: 'ambiguous_from' };
-  const from = parseSingleFromAddress(fromHeaders[0]!.value);
-  if (!from) return { ok: false, reason: 'ambiguous_from' };
+  const resultsHeaders = headers
+    .filter((field) => AUTH_RESULTS_HEADERS.has(field.name))
+    .map((field) => ({ name: field.name, parsed: parseAuthenticationResults(field.value) }));
+  const diagnostics: SenderAuthenticationDiagnostics = {
+    fromDomain: null,
+    topmostAuthHeader: resultsHeaders[0]?.name ?? null,
+    topmostAuthservId: resultsHeaders[0]?.parsed?.authservId ?? null,
+    trustedAuthHeader: null,
+    trustedAuthHeaderIndex: null,
+    authservIds: resultsHeaders.map((header) => header.parsed?.authservId ?? '(unparsed)'),
+    authHeaderNames: headers.filter((field) => AUTH_RELATED_HEADERS.has(field.name)).map((field) => field.name),
+  };
+  const fail = (reason: SenderAuthenticationFailure): SenderAuthenticationVerdict =>
+    ({ ok: false, reason, diagnostics });
 
-  const topmost = headers.find((field) =>
-    field.name === 'authentication-results' || field.name === 'arc-authentication-results');
-  if (!topmost) return { ok: false, reason: 'missing_authentication_results' };
-  const parsed = parseAuthenticationResults(topmost.value);
+  const fromHeaders = headers.filter((field) => field.name === 'from');
+  if (fromHeaders.length === 0) return fail('missing_from');
+  if (fromHeaders.length !== 1) return fail('ambiguous_from');
+  const from = parseSingleFromAddress(fromHeaders[0]!.value);
+  if (!from) return fail('ambiguous_from');
+  diagnostics.fromDomain = from.domain;
+
+  if (resultsHeaders.length === 0) return fail('missing_authentication_results');
   const trusted = (options.trustedAuthservIds?.length
     ? options.trustedAuthservIds
     : DEFAULT_TRUSTED_AUTHSERV_IDS).map((id) => id.trim().toLowerCase()).filter(Boolean);
-  if (!parsed || !trusted.includes(parsed.authservId)) {
-    return { ok: false, reason: 'untrusted_authserv_id' };
-  }
+  const trustedIndex = resultsHeaders.findIndex((header) =>
+    header.parsed !== null && trusted.includes(header.parsed.authservId));
+  if (trustedIndex < 0) return fail('untrusted_authserv_id');
+  const chosen = resultsHeaders[trustedIndex]!;
+  diagnostics.trustedAuthHeader = chosen.name;
+  diagnostics.trustedAuthHeaderIndex = trustedIndex;
 
-  for (const result of parsed.results) {
+  for (const result of chosen.parsed!.results) {
     if (result.result !== 'pass') continue;
+    const base = { ok: true as const, fromAddress: from.address, fromDomain: from.domain, diagnostics };
     if (result.method === 'dmarc' && result.properties['header.from'] === from.domain) {
-      return { ok: true, fromAddress: from.address, fromDomain: from.domain, method: 'dmarc' };
+      return { ...base, method: 'dmarc' };
     }
     if (result.method === 'dkim' && isAligned(result.properties['header.d'], from.domain)) {
-      return { ok: true, fromAddress: from.address, fromDomain: from.domain, method: 'dkim' };
+      return { ...base, method: 'dkim' };
     }
     if (
       result.method === 'spf' &&
       isAligned(domainOfAddress(result.properties['smtp.mailfrom']), from.domain)
     ) {
-      return { ok: true, fromAddress: from.address, fromDomain: from.domain, method: 'spf' };
+      return { ...base, method: 'spf' };
     }
   }
-  return { ok: false, reason: 'not_aligned_pass' };
+  return fail('not_aligned_pass');
+}
+
+export type SenderAuthMode = 'log' | 'enforce';
+
+/** `EMAIL_INGRESS_SENDER_AUTH_MODE`: "enforce" to reject; anything else logs only. */
+export function parseSenderAuthMode(value: string | undefined): SenderAuthMode {
+  return value?.trim().toLowerCase() === 'enforce' ? 'enforce' : 'log';
 }
 
 export function parseTrustedAuthservIds(value: string | undefined): string[] | undefined {

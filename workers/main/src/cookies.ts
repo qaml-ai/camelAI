@@ -45,8 +45,10 @@ export function getSessionCookieName(hostname: string | undefined): string {
  * Those legacy cookies are still read as a fallback (only when no `__Host-`
  * cookie is present) and are upgraded + cleared by `upgradeLegacySessionCookie`
  * on the next main-app response, so existing users stay signed in. Legacy
- * cookies are never written any more, so they all expire within
- * SESSION_MAX_AGE of the rollout; then delete the fallback.
+ * cookies are never written any more. Plan: delete the fallback 7 days after
+ * rollout (every active user has been upgraded by then; anyone idle longer
+ * signs in again), which also closes the remaining window in which a sibling
+ * *.camelai.dev host could plant a legacy cookie for a logged-out browser.
  */
 const HOST_COOKIE_PREFIX = '__Host-';
 

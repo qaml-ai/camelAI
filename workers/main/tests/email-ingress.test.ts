@@ -462,7 +462,7 @@ describe('handleWorkspaceEmailIngress', () => {
   });
 
   describe('sender authentication', () => {
-    function memberEnv() {
+    function memberEnv(mode: 'log' | 'enforce' = 'enforce') {
       const picker = { use_org_defaults: true, use_platform_defaults: true, models: [], default_model: null };
       getWorkspaceStubMock.mockReturnValue({
         getInfo: vi.fn().mockResolvedValue({ org_id: 'org-1', archived: false }),
@@ -480,7 +480,7 @@ describe('handleWorkspaceEmailIngress', () => {
         getWorkspaceBySlug: vi.fn().mockResolvedValue({ id: 'workspace-1', name: 'My Workspace', created_at: 0, archived: 0 }),
       });
       getUserStubMock.mockReturnValue({ getProfile: vi.fn().mockResolvedValue({ name: 'Member' }) });
-      const env = createMockEnv();
+      const env = createMockEnv({ EMAIL_INGRESS_SENDER_AUTH_MODE: mode });
       env.EMAIL_TO_USER.get.mockImplementation(async (key: string) =>
         key === 'email:member@example.com' ? 'user-1' : null);
       return env;
@@ -492,7 +492,7 @@ describe('handleWorkspaceEmailIngress', () => {
       ['dmarc=none (p=none domain, no aligned pass)', 'Authentication-Results: mx.cloudflare.net; dkim=none; spf=softfail smtp.mailfrom=member@example.com; dmarc=none header.from=example.com'],
       ['a pass for the attacker\'s own domain', 'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=evil.test; spf=pass smtp.mailfrom=bounce@evil.test; dmarc=fail header.from=example.com'],
       ['dmarc=fail', 'Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=example.com'],
-    ])('treats a spoofed member From with %s as unauthenticated', async (_label, authResults) => {
+    ])('in enforce mode, treats a spoofed member From with %s as unauthenticated', async (_label, authResults) => {
       const env = memberEnv();
       const message = createMessage({
         from: 'member@example.com',
@@ -506,6 +506,55 @@ describe('handleWorkspaceEmailIngress', () => {
       expect(message.setReject).toHaveBeenCalledWith(EMAIL_INGRESS_GENERIC_REJECT);
       expect(env.EMAIL_TO_USER.get).not.toHaveBeenCalled();
       expect(startInitialUserMessageMock).not.toHaveBeenCalled();
+    });
+
+    it('defaults to log mode: accepts as before but logs the would-reject decision without values', async () => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const env = memberEnv('log');
+        delete env.EMAIL_INGRESS_SENDER_AUTH_MODE;
+        const message = createMessage({
+          from: 'member@example.com',
+          to: 'swift-falcon-ridge@mail.camelai.com',
+          subject: 'hi',
+          authResults: 'ARC-Authentication-Results: i=1; mx.microsoft.com 1; spf=pass smtp.mailfrom=example.com; dmarc=pass header.from=example.com',
+        });
+
+        await handleWorkspaceEmailIngress(message, env);
+
+        expect(message.setReject).not.toHaveBeenCalled();
+        expect(startInitialUserMessageMock).toHaveBeenCalledOnce();
+        const entry = log.mock.calls.find((call) => call[0] === '[email-ingress] sender auth')?.[1];
+        expect(entry).toMatchObject({
+          mode: 'log',
+          decision: 'would_reject',
+          reason: 'untrusted_authserv_id',
+          fromDomain: 'example.com',
+          topmostAuthHeader: 'arc-authentication-results',
+          topmostAuthservId: 'mx.microsoft.com',
+          authHeaderNames: ['arc-authentication-results'],
+        });
+        expect(JSON.stringify(entry)).not.toContain('member@');
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it('finds the trusted results header below an upstream ARC header (M365 forwarding)', async () => {
+      const env = memberEnv('enforce');
+      const message = createMessage({
+        from: 'member@example.com',
+        to: 'swift-falcon-ridge@mail.camelai.com',
+        subject: 'hi',
+        authResults:
+          'ARC-Authentication-Results: i=1; mx.microsoft.com 1; dmarc=fail header.from=example.com\r\n' +
+          'Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com',
+      });
+
+      await handleWorkspaceEmailIngress(message, env);
+
+      expect(message.setReject).not.toHaveBeenCalled();
+      expect(startInitialUserMessageMock).toHaveBeenCalledOnce();
     });
 
     it('ignores a forged trusted header placed below the receiver header', async () => {

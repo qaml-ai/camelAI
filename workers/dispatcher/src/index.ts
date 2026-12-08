@@ -30,6 +30,9 @@ import {
   createDispatcherSession,
   validateAndConsumeAuthToken,
   validateWorkerSessionForOrg,
+  sanitizeWorkerAuthReturnPath,
+  saveWorkerAuthReturnPath,
+  consumeWorkerAuthReturnPath,
   isWorkerAuthCallbackOriginValid,
   destroyDispatcherSession,
   createAuthState,
@@ -53,7 +56,7 @@ import {
 } from './error-pages';
 import { getSessionCookieName } from '../../main/src/cookies';
 import { APP_PREVIEW_COOKIE, verifyAppPreviewToken } from '../../main/src/app-preview-token';
-import type { OrgDO } from '../../main/src/auth';
+import type { OrgDO, UserDO } from '../../main/src/auth';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
 import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
@@ -108,6 +111,8 @@ interface Env extends UserAppCostControlsEnv {
   APP_KV: KVNamespace;
   SESSIONS: KVNamespace;
   ORG: DurableObjectNamespace<OrgDO>;
+  /** Session invalidation (logout) check for private-app sessions. */
+  USER: DurableObjectNamespace<UserDO>;
   WORKER_LOGS?: DurableObjectNamespace<WorkerLogsDO>;
   USER_APP_LOADER?: WorkerLoader;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
@@ -1276,7 +1281,7 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
 /**
  * Handle auth callback - validates token and creates session
  */
-async function handleAuthCallback(
+export async function handleAuthCallback(
   request: Request,
   env: Env,
   scriptName: string,
@@ -1325,9 +1330,17 @@ async function handleAuthCallback(
     ? SESSION_MAX_AGE
     : Math.max(1, Math.ceil((tokenData.expires_at - Date.now()) / 1000));
 
-  // Build redirect URL (remove the callback path and query params)
-  const redirectUrl = new URL(`${url.protocol}//${appendCurrentPort(url, hostname)}`);
-  redirectUrl.pathname = '/';
+  // Return to the page that started sign-in (same-origin path+query only),
+  // falling back to the app root.
+  const returnPath = sanitizeWorkerAuthReturnPath(
+    await consumeWorkerAuthReturnPath(env.APP_KV, state),
+    AUTH_CALLBACK_PATH,
+  ) ?? '/';
+  const appOrigin = `${url.protocol}//${appendCurrentPort(url, hostname)}`;
+  const redirectUrl = new URL(returnPath, appOrigin);
+  if (redirectUrl.origin !== new URL(appOrigin).origin) {
+    redirectUrl.href = new URL('/', appOrigin).href;
+  }
 
   // Redirect with session cookie
   return new Response(null, {
@@ -1533,7 +1546,7 @@ async function dispatchToWorker(
       );
       return sanitizeAppResponseCookies(
         await runner.fetch(new Request(request, { headers })),
-        { platformHost },
+        { platformHost, hostname },
       );
     }
 
@@ -1552,7 +1565,7 @@ async function dispatchToWorker(
         dispatchScriptName,
         accessInfo: resolvedAccess,
       }),
-      { platformHost },
+      { platformHost, hostname },
     );
   } catch (e) {
     const error = e as Error;
@@ -1610,12 +1623,25 @@ function setCookieDomain(setCookie: string): string | null {
  * cookies. On a verified custom domain the app owns the registrable domain, so
  * `Domain=` is allowed. Platform-reserved names are refused everywhere.
  */
-export function isAppSetCookieAllowed(setCookie: string, options: { platformHost: boolean }): boolean {
+export interface AppCookiePolicy {
+  /** Whether the request host is a shared platform app host. */
+  platformHost: boolean;
+  /** The app host the response is served on. */
+  hostname: string;
+}
+
+export function isAppSetCookieAllowed(setCookie: string, options: AppCookiePolicy): boolean {
   const separator = setCookie.indexOf('=');
   if (separator <= 0) return false;
   const name = setCookie.slice(0, separator);
   if (isReservedAppCookieName(name)) return false;
-  if (options.platformHost && setCookieDomain(setCookie) !== null) return false;
+  if (options.platformHost) {
+    const domain = setCookieDomain(setCookie);
+    // Domain equal to the app's own host is equivalent to host-only for
+    // the platform (no sibling or parent receives it); anything else, i.e. a
+    // parent such as .apps.camelai.dev / .camelai.dev, is refused.
+    if (domain !== null && domain !== options.hostname.toLowerCase().replace(/\.$/, '')) return false;
+  }
   return true;
 }
 
@@ -1625,7 +1651,7 @@ export function isAppSetCookieAllowed(setCookie: string, options: { platformHost
  */
 export function sanitizeAppResponseCookies(
   response: Response,
-  options: { platformHost: boolean },
+  options: AppCookiePolicy,
 ): Response {
   const setCookies = response.headers.getSetCookie();
   if (setCookies.length === 0) return response;
@@ -1694,6 +1720,10 @@ async function redirectToAuth(
     script_name: scriptName,
     required_org_id: requiredOrgId,
   });
+  const returnPath = sanitizeWorkerAuthReturnPath(`${url.pathname}${url.search}`, AUTH_CALLBACK_PATH);
+  if (returnPath && returnPath !== '/') {
+    await saveWorkerAuthReturnPath(env.APP_KV, state, returnPath);
+  }
 
   // Build main app auth URL
   const mainAppUrl = getMainAppUrl(hostname, env.MAIN_APP_URL);

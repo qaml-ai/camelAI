@@ -13,6 +13,7 @@ import type { Attachment as PostalMimeAttachment } from "postal-mime";
 import { isOrgBanned } from "./ban-list.js";
 import {
   parseRawHeaderFields,
+  parseSenderAuthMode,
   parseTrustedAuthservIds,
   verifySenderAuthentication,
 } from "./email-sender-auth.js";
@@ -603,27 +604,48 @@ export async function handleWorkspaceEmailIngress(
   }
   const recipientAddress = `${recipientMailbox.local}@${recipientMailbox.domain}`;
 
-  // The envelope sender and From header are attacker-chosen. Only a
-  // From-aligned SPF/DKIM/DMARC pass recorded by our receiving MTA lets a
-  // message act as a workspace member (see email-sender-auth.ts).
+  // The envelope sender and From header are attacker-chosen. In "enforce"
+  // mode only a From-aligned SPF/DKIM/DMARC pass recorded by our receiving
+  // MTA lets a message act as a workspace member (see email-sender-auth.ts),
+  // and the member is identified by that authenticated From address. The
+  // default "log" mode keeps today's envelope-sender behaviour and only
+  // records what enforce would decide, until real staging mail confirms the
+  // receiving MTA's results header is visible to the Worker.
   const rawBytes = await new Response(message.raw).arrayBuffer();
+  const senderAuthMode = parseSenderAuthMode(env.EMAIL_INGRESS_SENDER_AUTH_MODE);
   const senderAuth = verifySenderAuthentication(parseRawHeaderFields(rawBytes), {
     trustedAuthservIds: parseTrustedAuthservIds(env.EMAIL_INGRESS_TRUSTED_AUTHSERV_IDS),
   });
-  if (!senderAuth.ok) {
-    console.warn("[email-ingress] rejected unauthenticated sender", {
-      workspaceId: resolved.workspaceId,
-      reason: senderAuth.reason,
-    });
-    message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
-    return;
+  console.log("[email-ingress] sender auth", {
+    mode: senderAuthMode,
+    workspaceId: resolved.workspaceId,
+    decision: senderAuth.ok ? "pass" : senderAuthMode === "enforce" ? "reject" : "would_reject",
+    reason: senderAuth.ok ? null : senderAuth.reason,
+    method: senderAuth.ok ? senderAuth.method : null,
+    ...senderAuth.diagnostics,
+  });
+
+  let senderEmail: string;
+  if (senderAuthMode === "enforce") {
+    if (!senderAuth.ok) {
+      message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
+      return;
+    }
+    senderEmail = senderAuth.fromAddress;
+  } else {
+    const envelopeSender = parseMailboxAddress(message.from);
+    if (!envelopeSender) {
+      message.setReject(EMAIL_INGRESS_GENERIC_REJECT);
+      return;
+    }
+    senderEmail = `${envelopeSender.local}@${envelopeSender.domain}`;
   }
 
   const authorizedSender = await resolveAuthorizedSender(
     env,
     resolved.workspaceId,
     resolved.orgId,
-    senderAuth.fromAddress,
+    senderEmail,
   );
   if (!authorizedSender) {
     message.setReject(EMAIL_INGRESS_GENERIC_REJECT);

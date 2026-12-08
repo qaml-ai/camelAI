@@ -3,6 +3,8 @@ import {
   parseAuthenticationResults,
   parseRawHeaderFields,
   parseSingleFromAddress,
+  organizationalDomain,
+  parseSenderAuthMode,
   parseTrustedAuthservIds,
   verifySenderAuthentication,
 } from '../src/email-sender-auth';
@@ -75,7 +77,7 @@ describe('verifySenderAuthentication', () => {
     ['spf', 'Authentication-Results: mx.cloudflare.net; spf=pass smtp.mailfrom=bounce@example.com'],
     ['dmarc', 'ARC-Authentication-Results: i=1; mx.cloudflare.net; dmarc=pass header.from=example.com'],
   ])('accepts a From-aligned %s pass', (method, auth) => {
-    expect(verifySenderAuthentication(message([auth, from]))).toEqual({
+    expect(verifySenderAuthentication(message([auth, from]))).toMatchObject({
       ok: true,
       fromAddress: 'member@example.com',
       fromDomain: 'example.com',
@@ -83,26 +85,59 @@ describe('verifySenderAuthentication', () => {
     });
   });
 
-  it('accepts a parent-domain DKIM signature for a subdomain From', () => {
-    const verdict = verifySenderAuthentication(message([
+  it('applies relaxed alignment in both directions', () => {
+    expect(verifySenderAuthentication(message([
       'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=example.com',
       'From: member@mail.example.com',
+    ])).ok).toBe(true);
+    expect(verifySenderAuthentication(message([
+      'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=mail.example.com',
+      'From: member@example.com',
+    ])).ok).toBe(true);
+    expect(verifySenderAuthentication(message([
+      'Authentication-Results: mx.cloudflare.net; spf=pass smtp.mailfrom=bounce@em.example.com',
+      'From: member@example.com',
+    ])).ok).toBe(true);
+    // Same multi-label public suffix, different registrants: not aligned.
+    expect(verifySenderAuthentication(message([
+      'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=evil.co.uk',
+      'From: member@bank.co.uk',
+    ])).ok).toBe(false);
+    expect(verifySenderAuthentication(message([
+      'Authentication-Results: mx.cloudflare.net; dkim=pass header.d=co.uk',
+      'From: member@bank.co.uk',
+    ])).ok).toBe(false);
+  });
+
+  it('uses the topmost TRUSTED results header, skipping upstream ones', () => {
+    const verdict = verifySenderAuthentication(message([
+      'ARC-Authentication-Results: i=1; mx.microsoft.com 1; dmarc=fail header.from=example.com',
+      'Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com',
+      from,
     ]));
-    expect(verdict.ok).toBe(true);
+    expect(verdict).toMatchObject({
+      ok: true,
+      diagnostics: {
+        topmostAuthHeader: 'arc-authentication-results',
+        topmostAuthservId: 'mx.microsoft.com',
+        trustedAuthHeader: 'authentication-results',
+        trustedAuthHeaderIndex: 1,
+        authservIds: ['mx.microsoft.com', 'mx.cloudflare.net'],
+      },
+    });
   });
 
   it.each([
     ['missing_authentication_results', [from]],
     ['untrusted_authserv_id', ['Authentication-Results: evil.test; dmarc=pass header.from=example.com', from]],
     ['not_aligned_pass', ['Authentication-Results: mx.cloudflare.net; dkim=pass header.d=evil.test; spf=pass smtp.mailfrom=x@evil.test; dmarc=fail header.from=example.com', from]],
-    ['not_aligned_pass', ['Authentication-Results: mx.cloudflare.net; dkim=pass header.d=sub.example.com', from]],
     ['not_aligned_pass', ['Authentication-Results: mx.cloudflare.net; dkim=pass header.d=com', from]],
     ['not_aligned_pass', ['Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=evil.test', from]],
     ['not_aligned_pass', ['Authentication-Results: mx.cloudflare.net; spf=softfail smtp.mailfrom=member@example.com; dmarc=none', from]],
     ['missing_from', ['Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com']],
     ['ambiguous_from', ['Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com', from, 'From: other@example.com']],
   ] as const)('rejects with %s', (reason, headers) => {
-    expect(verifySenderAuthentication(message([...headers]))).toEqual({ ok: false, reason });
+    expect(verifySenderAuthentication(message([...headers]))).toMatchObject({ ok: false, reason });
   });
 
   it('only trusts the topmost results header', () => {
@@ -110,7 +145,7 @@ describe('verifySenderAuthentication', () => {
       'Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=example.com',
       'Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=example.com',
       from,
-    ]))).toEqual({ ok: false, reason: 'not_aligned_pass' });
+    ]))).toMatchObject({ ok: false, reason: 'not_aligned_pass' });
   });
 
   it('honours a configured authserv-id list', () => {
@@ -120,5 +155,28 @@ describe('verifySenderAuthentication', () => {
       trustedAuthservIds: parseTrustedAuthservIds(' relay.internal , mx.cloudflare.net'),
     }).ok).toBe(true);
     expect(parseTrustedAuthservIds('  ')).toBeUndefined();
+  });
+});
+
+describe('organizationalDomain', () => {
+  it.each([
+    ['example.com', 'example.com'],
+    ['mail.example.com', 'example.com'],
+    ['a.b.example.com', 'example.com'],
+    ['bank.co.uk', 'bank.co.uk'],
+    ['mail.bank.co.uk', 'bank.co.uk'],
+    ['shop.com.au', 'shop.com.au'],
+  ])('%s -> %s', (domain, expected) => {
+    expect(organizationalDomain(domain)).toBe(expected);
+  });
+});
+
+describe('parseSenderAuthMode', () => {
+  it('defaults to log and only enforces on an explicit "enforce"', () => {
+    expect(parseSenderAuthMode(undefined)).toBe('log');
+    expect(parseSenderAuthMode('')).toBe('log');
+    expect(parseSenderAuthMode('LOG')).toBe('log');
+    expect(parseSenderAuthMode('true')).toBe('log');
+    expect(parseSenderAuthMode(' Enforce ')).toBe('enforce');
   });
 });

@@ -139,6 +139,7 @@ describe("private-app constrained sessions", () => {
       {
         user_id: "user-1",
         org_id: "org-1",
+        created_at: Date.now(),
         ...constraints(),
       },
       "org-2",
@@ -171,6 +172,7 @@ describe("private-app constrained sessions", () => {
     const session = {
       user_id: userId,
       org_id: org.id,
+      created_at: Date.now(),
       ...constraints(),
       user_email: email,
     };
@@ -185,11 +187,16 @@ describe("private-app constrained sessions", () => {
       idFromName: (id: string) => id,
       get: () => ({ isMember }),
     };
+    const userNamespace = {
+      idFromName: (id: string) => id,
+      get: () => ({ getSessionInvalidatedAt: async () => null }),
+    };
     await expect(validateWorkerSessionForOrg(
-      { ORG: orgNamespace } as never,
+      { ORG: orgNamespace, USER: userNamespace } as never,
       {
         user_id: "user-1",
         org_id: "org-1",
+        created_at: Date.now(),
         auth_source: null,
         user_email: null,
         expires_at: null,
@@ -199,5 +206,30 @@ describe("private-app constrained sessions", () => {
       "org-2",
     )).resolves.toBe(true);
     expect(isMember).toHaveBeenCalledWith("user-1");
+  });
+
+  it("revokes a private-app session after the user logs out", async () => {
+    const email = `dispatcher-logout-${crypto.randomUUID()}@example.com`;
+    const { userId } = await createUser(testEnv, email, "password", "Dispatcher Logout");
+    const { org } = await createOrg(testEnv, "Dispatcher Logout Org", userId);
+    const session = {
+      user_id: userId,
+      org_id: org.id,
+      created_at: Date.now() - 1_000,
+      auth_source: null,
+      user_email: email,
+      expires_at: null,
+      sso_connection_id: null,
+      sso_config_version: null,
+    };
+    await expect(validateWorkerSessionForOrg(testEnv, session, org.id)).resolves.toBe(true);
+    await testEnv.USER.get(testEnv.USER.idFromName(userId)).invalidateSessions();
+    await expect(validateWorkerSessionForOrg(testEnv, session, org.id)).resolves.toBe(false);
+    // A session minted after the logout (a fresh sign-in) is accepted again.
+    await expect(validateWorkerSessionForOrg(
+      testEnv,
+      { ...session, created_at: Date.now() + 1_000 },
+      org.id,
+    )).resolves.toBe(true);
   });
 });

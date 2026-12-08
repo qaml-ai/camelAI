@@ -12,7 +12,7 @@
  * - Dispatcher session: worker_session:{uuid} in SESSIONS KV (30d TTL)
  */
 
-import type { OrgDO } from './auth.js';
+import type { OrgDO, UserDO } from './auth.js';
 import { validateOrgSsoSession } from './org-sso.js';
 import {
   ENTERPRISE_OIDC_AUTH_SOURCE,
@@ -23,6 +23,8 @@ import {
 const AUTH_STATE_PREFIX = 'wauth_state:';
 const AUTH_TOKEN_PREFIX = 'wauth_token:';
 const DISPATCHER_SESSION_PREFIX = 'worker_session:';
+const AUTH_RETURN_PATH_PREFIX = 'wauth_return:';
+const MAX_RETURN_PATH_LENGTH = 2048;
 
 // TTLs (KV requires minimum 60 seconds)
 const AUTH_STATE_TTL_SECONDS = 60;
@@ -86,11 +88,21 @@ function dispatcherSessionTtl(
 }
 
 export async function validateWorkerSessionForOrg(
-  env: { ORG: DurableObjectNamespace<OrgDO> },
-  session: WorkerSessionConstraints & { user_id: string; org_id: string },
+  env: { ORG: DurableObjectNamespace<OrgDO>; USER: DurableObjectNamespace<UserDO> },
+  session: WorkerSessionConstraints & { user_id: string; org_id: string; created_at: number },
   requiredOrgId: string,
 ): Promise<boolean> {
   if (session.expires_at !== null && session.expires_at <= Date.now()) return false;
+  if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE && session.org_id !== requiredOrgId) {
+    return false;
+  }
+  // Logout ("sign out everywhere"), password change, bans and deletion stamp
+  // sessionInvalidatedAt on the UserDO; a private-app session minted before
+  // that stamp is revoked with the main session it came from.
+  const invalidatedAt = await env.USER
+    .get(env.USER.idFromName(session.user_id))
+    .getSessionInvalidatedAt();
+  if (invalidatedAt && session.created_at < invalidatedAt) return false;
   if (session.auth_source !== ENTERPRISE_OIDC_AUTH_SOURCE) {
     const orgStub = env.ORG.get(env.ORG.idFromName(requiredOrgId));
     return orgStub.isMember(session.user_id);
@@ -141,6 +153,56 @@ export async function createAuthState(
     { expirationTtl: AUTH_STATE_TTL_SECONDS }
   );
   return state;
+}
+
+/**
+ * Normalizes a post-sign-in return target to a same-origin path+query, or
+ * null. Rejects absolute and protocol-relative URLs, backslash tricks, the
+ * auth callback itself, and oversized values.
+ */
+export function sanitizeWorkerAuthReturnPath(
+  value: string | null | undefined,
+  callbackPath: string,
+): string | null {
+  if (!value || value.length > MAX_RETURN_PATH_LENGTH) return null;
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
+  if (/[\u0000-\u001f]/.test(value)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value, 'https://return.invalid');
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== 'https://return.invalid') return null;
+  if (parsed.pathname === callbackPath) return null;
+  return `${parsed.pathname}${parsed.search}`;
+}
+
+/**
+ * Remembers where to send the browser after the private-app sign-in
+ * round trip. Kept on the dispatcher side, keyed by the auth state, because
+ * the main app consumes the state record itself.
+ */
+export async function saveWorkerAuthReturnPath(
+  kv: KVNamespace,
+  state: string,
+  path: string,
+): Promise<void> {
+  await kv.put(`${AUTH_RETURN_PATH_PREFIX}${state}`, path, {
+    expirationTtl: AUTH_STATE_TTL_SECONDS,
+  });
+}
+
+/** Reads and deletes the remembered return path for a completed sign-in. */
+export async function consumeWorkerAuthReturnPath(
+  kv: KVNamespace,
+  state: string,
+): Promise<string | null> {
+  const key = `${AUTH_RETURN_PATH_PREFIX}${state}`;
+  const path = await kv.get(key);
+  if (path === null) return null;
+  await kv.delete(key);
+  return path;
 }
 
 /** Read and validate an auth state without consuming its single-use token. */

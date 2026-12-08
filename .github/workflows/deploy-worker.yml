@@ -1,6 +1,7 @@
 name: Deploy worker
 
-# Reusable deploy of the main worker (chiridion-app / chiridion-app-staging):
+# Reusable deploy of the dispatcher and then the main worker
+# (chiridion-app / chiridion-app-staging): dispatcher `wrangler deploy`, then
 # build, D1 migrations, `wrangler deploy` (which builds the Containers images
 # with the runner's Docker and pushes them to Cloudflare's registry), then a
 # smoke check. Called by deploy-staging.yml (push to main) and
@@ -97,6 +98,25 @@ jobs:
           docker buildx version
           df -h /
 
+      # The dispatcher deploys FIRST, then the main Worker (callers/readers
+      # before the side they call). The dispatcher serves published user apps
+      # and calls the main Worker's Durable Objects and entrypoints
+      # (OrgDO.getAppEnvVarsForDeploy, DynamicServiceBroker), and reads what
+      # the main Worker writes (sessions, auth tokens). A new dispatcher must
+      # therefore work against the OLD main Worker, and the new main Worker
+      # may then rely on the new dispatcher being live. On 2026-12-08 (#267)
+      # the main Worker shipped a required DO RPC capability before the
+      # dispatcher and published apps lost their env vars until the
+      # dispatcher was deployed by hand. Both ship from the same commit, so
+      # the window is short, but a change that makes either side stricter
+      # still needs expand/contract: accept both shapes in one deploy,
+      # require the new one in the next.
+      - name: Deploy dispatcher
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bun run "deploy:dispatcher:$DEPLOY_TARGET"
+
       - name: Deploy (build, D1 migrations, wrangler deploy)
         id: deploy
         if: steps.preflight.outputs.ready == 'true'
@@ -109,21 +129,6 @@ jobs:
           # Served by /api/version; the smoke step waits for it.
           export CAMELAI_BUILD_ID="$build_id"
           bun run "deploy:main:$DEPLOY_TARGET"
-
-      # The dispatcher serves published user apps and calls the main Worker's
-      # Durable Objects and entrypoints (OrgDO.getAppEnvVarsForDeploy,
-      # DynamicServiceBroker). It ships from the same commit, right after the
-      # main Worker, so the two never run different contracts for long. On
-      # 2026-12-08 the main Worker shipped a required DO RPC capability without
-      # this step and published apps lost their env vars until the dispatcher
-      # was deployed by hand. A change that makes either side stricter still
-      # needs expand/contract: accept both shapes in one deploy, require the
-      # new one in the next.
-      - name: Deploy dispatcher
-        if: steps.preflight.outputs.ready == 'true'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bun run "deploy:dispatcher:$DEPLOY_TARGET"
 
       - name: Smoke
         if: steps.preflight.outputs.ready == 'true'

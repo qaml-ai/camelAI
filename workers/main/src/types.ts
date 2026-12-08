@@ -135,6 +135,8 @@ export interface Env
   WORKSPACE_EMAIL_DOMAIN?: string;
   /** Comma-separated authserv-ids whose Authentication-Results email ingress trusts (default mx.cloudflare.net). */
   EMAIL_INGRESS_TRUSTED_AUTHSERV_IDS?: string;
+  /** "enforce" rejects mail without a From-aligned sender-auth pass; default "log" only records the decision. */
+  EMAIL_INGRESS_SENDER_AUTH_MODE?: string;
   EMAIL_FROM_ADDRESS?: string;
   EMAIL?: ChatEnv["EMAIL"];
   TELEGRAM_BOT_TOKEN?: string;

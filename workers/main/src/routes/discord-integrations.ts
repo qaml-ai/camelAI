@@ -398,6 +398,7 @@ export async function handleDiscordOAuthCallback({
           credentialsEncrypted: encryptedEmptyCredentials,
         },
         stateData.user_id,
+        await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
       );
     } else {
       await orgStub.createWorkspaceIntegration(
@@ -410,6 +411,9 @@ export async function handleDiscordOAuthCallback({
         JSON.stringify(config),
         encryptedEmptyCredentials,
         stateData.user_id,
+        undefined,
+        undefined,
+        await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegration"),
       );
     }
 

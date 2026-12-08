@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it, vi } from "vitest";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import type { BillingPlan } from "../../../src/types";
@@ -54,7 +55,7 @@ describe("OrgDO camelCode daily allowance", () => {
       })).toBe(expected);
     }
     const org = await fixture("team");
-    await org.updateBillingState({ billing_seat_count: 6 });
+    await org.updateBillingState({ billing_seat_count: 6 }, await doCap("OrgDO.updateBillingState"));
     await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ limit: 1800, remaining: 1800 });
   });
 
@@ -188,7 +189,7 @@ describe("OrgDO camelCode daily allowance", () => {
   it.each(["past_due", "canceled"] as const)("uses the free allowance and payment recovery for stale paid %s orgs", async (billing_status) => {
     const org = await fixture("team");
     const info = (await org.getInfo())!;
-    await org.updateBillingState({ billing_status });
+    await org.updateBillingState({ billing_status }, await doCap("OrgDO.updateBillingState"));
     await expect(org.getCamelCodeDailyAllowance({ nowMs: NOW, userId: info.created_by })).resolves.toMatchObject({
       plan: "payg", limit: 25, recovery: { kind: "payment_required", canManageBilling: true },
     });
@@ -200,10 +201,10 @@ describe("OrgDO camelCode daily allowance", () => {
     await expect(org.reserveCamelCodeDailyMessage({ ...request("empty"), userId: info.created_by })).resolves.toMatchObject({
       recovery: { kind: "buy_credits", canManageBilling: true, hasByok: false },
     });
-    await org.updateBillingState({ billing_credit_purchase_total_cents: 100 });
-    await org.setLlmProviderConfig("openai", "encrypted-key", "{}", info.created_by);
+    await org.updateBillingState({ billing_credit_purchase_total_cents: 100 }, await doCap("OrgDO.updateBillingState"));
+    await org.setLlmProviderConfig("openai", "encrypted-key", "{}", info.created_by, await doCap("OrgDO.setLlmProviderConfig"));
     const { userId } = await createUser(testEnv, `member-${crypto.randomUUID()}@example.test`, "password123", "Member");
-    await org.addMember(userId, "member", info.created_by);
+    await org.addMember(userId, "member", info.created_by, undefined, await doCap("OrgDO.addMember"));
     await expect(org.reserveCamelCodeDailyMessage({ ...request("credits"), userId })).resolves.toMatchObject({
       recovery: { kind: "switch_model", canManageBilling: false, hasByok: true },
     });
@@ -301,7 +302,7 @@ describe("OrgDO camelCode daily allowance", () => {
         }
       });
       if (purge) {
-        await expect(org.hardDeleteOrg(info.created_by)).resolves.toBeUndefined();
+        await expect(org.hardDeleteOrg(info.created_by, await doCap("OrgDO.hardDeleteOrg"))).resolves.toBeUndefined();
         await expect(org.getInfo()).resolves.toBeNull();
       } else {
         await expect(org.deleteThread(thread.id)).resolves.toBe(true);

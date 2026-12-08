@@ -215,6 +215,12 @@ export interface BrokeredFailure {
 export interface BrokerInvokeOptions {
   /** Return failures as a BrokeredFailure value instead of rejecting. */
   errorsAsValues?: boolean;
+  /**
+   * DO_RPC_CAPABILITY for "DynamicServiceBroker.invoke". The broker takes the
+   * tenant scope as plain arguments and any Worker in the account can
+   * service-bind it, so only a holder of DO_RPC_CAPABILITY_KEY may call it.
+   */
+  capability?: string;
 }
 
 /** All user values are wrapped so they cannot collide with the error marker. */

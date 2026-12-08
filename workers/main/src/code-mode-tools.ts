@@ -1,3 +1,4 @@
+import { gateEntrypointMethods, mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 // camelAI's tools: the code-mode tool-definition registry and the
 // CodeModeToolsBinding WorkerEntrypoint that runs them, for runtime agents
 // (over MCP, routes/agent-mcp.ts) and deterministic workflows (env.TOOLS).
@@ -112,6 +113,8 @@ export interface CodeModeToolsProps {
    * confirmed this destructive call (ctx.confirm): skip the chat-UI question.
    */
   preconfirmed?: boolean;
+  /** "CodeModeToolsBinding.props" capability (src/lib/do-rpc-capability.ts). */
+  capability?: string;
 }
 
 class DestructiveConfirmationRequired extends Error {
@@ -3992,6 +3995,7 @@ class CodeModeToolsExecutor {
       scriptName,
       args.is_public,
       this.ctx.props.userId || "system",
+      await mintDoRpcCapability(this.env, "OrgDO.setWorkerScriptPublic"),
     );
     if (!updated) return { success: false, error: `Failed to update app '${scriptName}'` };
     if (this.ctx.props.threadId) await this.orgStub.setThreadPreviewAppVisibility(this.ctx.props.threadId, scriptName, updated.is_public);
@@ -4749,6 +4753,7 @@ class CodeModeToolsExecutor {
       this.ctx.props.workspaceId,
       summary.id,
       actorId,
+      await mintDoRpcCapability(this.env, "OrgDO.deleteWorkspaceIntegration"),
     );
     return {
       success: true,
@@ -5654,6 +5659,11 @@ export class CodeModeToolsBinding extends WorkerEntrypoint<ChatEnv, CodeModeTool
     return getCodeModeToolsExecutor(this).describeDestructiveConfirmation(name, rawArgs);
   }
 }
+
+// ctx.props names the org/workspace/user these tools act for. Any Worker in
+// the account could bind this entrypoint by name with props of its choosing,
+// so every method requires the capability our own creators put in props.
+gateEntrypointMethods(CodeModeToolsBinding, "CodeModeToolsBinding.props");
 
 export const __testing = {
   CodeModeToolsExecutor,

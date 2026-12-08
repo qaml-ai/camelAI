@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
@@ -109,7 +110,8 @@ describe("OrgDO billing grant idempotency", () => {
         billing_seat_count: 1,
         billing_subscription_id: "sub_canceled",
         billing_subscription_status: "canceled",
-      }),
+      },
+      await doCap("OrgDO.updateBillingState"),),
     ).resolves.toMatchObject({
       billing_status: "inactive",
       billing_plan: "payg",
@@ -137,7 +139,8 @@ describe("OrgDO billing grant idempotency", () => {
     await orgStub.updateBillingState({
       billing_subscription_id: subscription.id,
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const canceled = await syncOrgSubscriptionFromStripe(stripeBillingEnv(), subscription);
     expect(canceled).toMatchObject({ billing_plan: "payg", billing_subscription_canceled: true });
     await activatePayAsYouGoPlan({ env: stripeBillingEnv(), org: canceled! });
@@ -153,19 +156,20 @@ describe("OrgDO billing grant idempotency", () => {
       billing_status: "canceled",
       billing_subscription_id: "sub_canceled_credit_checkout",
       billing_subscription_status: "canceled",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     expect(await orgStub.getInfo()).toMatchObject({
       billing_plan: "payg", billing_status: "inactive", billing_subscription_canceled: true,
     });
 
-    expect(await orgStub.applyCreditCheckout("cs_resume_canceled_payg", 2500, "cus_canceled_payg")).toMatchObject({
+    expect(await orgStub.applyCreditCheckout("cs_resume_canceled_payg", 2500, "cus_canceled_payg", await doCap("OrgDO.applyCreditCheckout"))).toMatchObject({
       applied: true,
       org: { billing_plan: "payg", billing_status: "inactive", billing_subscription_canceled: false, billing_credit_purchase_total_cents: 2500 },
     });
     expect(await orgStub.getCamelCodeDailyAllowance({ userId })).toMatchObject({
       plan: "payg", recovery: { kind: "free" },
     });
-    expect(await orgStub.applyCreditCheckout("cs_resume_canceled_payg", 2500, "cus_canceled_payg")).toMatchObject({
+    expect(await orgStub.applyCreditCheckout("cs_resume_canceled_payg", 2500, "cus_canceled_payg", await doCap("OrgDO.applyCreditCheckout"))).toMatchObject({
       applied: false,
       org: { billing_subscription_canceled: false, billing_credit_purchase_total_cents: 2500 },
     });
@@ -189,18 +193,21 @@ describe("OrgDO billing grant idempotency", () => {
       billing_seat_count: 3,
       billing_subscription_id: "sub_team_capacity",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const invitations = await orgStub.createInvitations(
       ["first@example.com", "second@example.com"],
       "member",
       ownerId,
+      undefined,
+      await doCap("OrgDO.createInvitations"),
     );
     expect(invitations).toHaveLength(2);
 
     await orgStub.deleteInvitation(invitations[0].id);
     await expect(
-      orgStub.createInvitations(["replacement@example.com"], "member", ownerId),
+      orgStub.createInvitations(["replacement@example.com"], "member", ownerId, undefined, await doCap("OrgDO.createInvitations")),
     ).resolves.toHaveLength(1);
     await expect(orgStub.getInfo()).resolves.toMatchObject({
       billing_seat_count: 3,
@@ -225,11 +232,14 @@ describe("OrgDO billing grant idempotency", () => {
       billing_seat_count: 3,
       billing_subscription_id: "sub_team_guard",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     await orgStub.createInvitations(
       ["reserved@example.com"],
       "member",
       ownerId,
+      undefined,
+      await doCap("OrgDO.createInvitations"),
     );
 
     await expect(
@@ -242,6 +252,8 @@ describe("OrgDO billing grant idempotency", () => {
           billing_subscription_status: "active",
         },
         0,
+        undefined,
+        await doCap("OrgDO.syncSubscriptionBillingState"),
       ),
     ).resolves.toMatchObject({
       capacityInvariantError:
@@ -263,6 +275,8 @@ describe("OrgDO billing grant idempotency", () => {
           billing_subscription_status: null,
         },
         0,
+        undefined,
+        await doCap("OrgDO.syncSubscriptionBillingState"),
       ),
     ).resolves.toMatchObject({
       org: { billing_status: "inactive", billing_plan: "payg" },
@@ -337,7 +351,8 @@ describe("OrgDO billing grant idempotency", () => {
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
     const billingOrg = await orgStub.updateBillingState({
       billing_customer_id: "cus_test",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     expect(billingOrg).not.toBeNull();
 
     const fetchMock = vi
@@ -413,7 +428,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_customer_id: "cus_cleanup",
       billing_subscription_id: "sub_cleanup",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     expect(billingOrg).not.toBeNull();
 
     const fetchMock = vi
@@ -511,7 +527,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_plan: "starter",
       billing_customer_id: "cus_deleted",
       billing_subscription_id: null,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
@@ -622,7 +639,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_seat_count: 1,
       billing_subscription_id: "sub_current",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const before = await orgStub.getInfo();
     const trialStart = Date.now();
 
@@ -639,6 +657,7 @@ describe("OrgDO billing grant idempotency", () => {
         },
         1200,
         expectedSubscription,
+        await doCap("OrgDO.syncSubscriptionBillingState"),
       ),
     ).resolves.toMatchObject({
       org: before,
@@ -657,7 +676,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_plan: "starter",
       billing_subscription_id: "sub_new",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const result = await orgStub.syncSubscriptionBillingState(
       {
@@ -668,6 +688,7 @@ describe("OrgDO billing grant idempotency", () => {
       },
       0,
       { id: "sub_old", status: "active", subscriptionId: "sub_new" },
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(result?.subscriptionChanged).not.toBe(true);
@@ -686,7 +707,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_plan: "starter",
       billing_subscription_id: "sub_old",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const result = await orgStub.syncSubscriptionBillingState(
       {
@@ -697,6 +719,7 @@ describe("OrgDO billing grant idempotency", () => {
       },
       0,
       { id: "sub_old", status: "past_due", subscriptionId: "sub_new" },
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(result?.subscriptionChanged).not.toBe(true);
@@ -712,7 +735,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_plan: "starter",
       billing_subscription_id: "sub_current",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const before = await orgStub.getInfo();
 
     const result = await orgStub.syncSubscriptionBillingState(
@@ -724,6 +748,7 @@ describe("OrgDO billing grant idempotency", () => {
       },
       0,
       { id: "sub_current", status: "trialing", subscriptionId: "sub_current" },
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(result?.subscriptionChanged).toBe(true);
@@ -747,7 +772,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_seat_count: 1,
       billing_subscription_id: "sub_current",
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const trialStart = Date.now();
 
     const result = await orgStub.syncSubscriptionBillingState(
@@ -762,6 +788,7 @@ describe("OrgDO billing grant idempotency", () => {
       },
       1200,
       { id: "sub_current", status: "active" },
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(result).toMatchObject({
@@ -803,6 +830,8 @@ describe("OrgDO billing grant idempotency", () => {
         billing_trial_ends_at: trialEnd,
       },
       1200,
+      undefined,
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(first?.trialCreditGranted).toBe(true);
@@ -824,6 +853,8 @@ describe("OrgDO billing grant idempotency", () => {
         billing_trial_ends_at: trialEnd,
       },
       1200,
+      undefined,
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(duplicate?.trialCreditGranted).toBe(false);
@@ -849,7 +880,8 @@ describe("OrgDO billing grant idempotency", () => {
     await orgStub.updateBillingState({
       billing_trial_started_at: priorTrialStart,
       billing_trial_ends_at: priorTrialStart + 7 * 24 * 60 * 60 * 1000,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const result = await orgStub.syncSubscriptionBillingState(
       {
@@ -863,6 +895,8 @@ describe("OrgDO billing grant idempotency", () => {
         billing_trial_ends_at: trialEnd,
       },
       3000,
+      undefined,
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
 
     expect(result?.trialCreditGranted).toBe(false);
@@ -885,6 +919,8 @@ describe("OrgDO billing grant idempotency", () => {
       2500,
       "manual onboarding credit",
       "grant-test-1",
+      undefined,
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
     expect(first?.applied).toBe(true);
     expect(first?.amountCents).toBe(2500);
@@ -895,6 +931,8 @@ describe("OrgDO billing grant idempotency", () => {
       2500,
       "manual onboarding credit",
       "grant-test-1",
+      undefined,
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
     expect(duplicate?.applied).toBe(false);
     expect(duplicate?.amountCents).toBe(2500);
@@ -916,6 +954,7 @@ describe("OrgDO billing grant idempotency", () => {
       "test grant",
       "grant-metadata-1",
       { createdBy: ownerId, source: "qaml-backdoor" },
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
 
     expect(result).toMatchObject({
@@ -956,12 +995,14 @@ describe("OrgDO billing grant idempotency", () => {
       "duplicate test",
       "grant-duplicate-1",
       { createdBy: ownerId, source: "qaml-backdoor" },
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
     const duplicate = await orgStub.applyManualCreditGrant(
       1200,
       "duplicate test",
       "grant-duplicate-1",
       { createdBy: ownerId, source: "qaml-backdoor" },
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
 
     expect(first?.applied).toBe(true);
@@ -1005,13 +1046,15 @@ describe("OrgDO billing grant idempotency", () => {
       billing_last_included_credit_invoice_id: "in_manual_grant_test",
       billing_trial_credit_grant_cents: 1000,
       billing_trial_credit_granted_at: 1710000000000,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const result = await orgStub.applyManualCreditGrant(
       900,
       "stripe isolation",
       "grant-stripe-isolation-1",
       { createdBy: ownerId, source: "qaml-backdoor" },
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
 
     expect(result?.org.billing_credit_grant_total_cents).toBe(1300);
@@ -1045,17 +1088,20 @@ describe("OrgDO billing grant idempotency", () => {
     await orgStub.applyManualCreditGrant(100, "first", "grant-list-1", {
       createdBy: ownerId,
       source: "qaml-backdoor",
-    });
+    },
+    await doCap("OrgDO.applyManualCreditGrant"),);
     await new Promise((resolve) => setTimeout(resolve, 2));
     await orgStub.applyManualCreditGrant(200, "second", "grant-list-2", {
       createdBy: ownerId,
       source: "qaml-backdoor",
-    });
+    },
+    await doCap("OrgDO.applyManualCreditGrant"),);
     await new Promise((resolve) => setTimeout(resolve, 2));
     await orgStub.applyManualCreditGrant(300, "third", "grant-list-3", {
       createdBy: ownerId,
       source: "qaml-backdoor",
-    });
+    },
+    await doCap("OrgDO.applyManualCreditGrant"),);
 
     await expect(orgStub.listManualCreditGrants(2)).resolves.toMatchObject([
       { grant_id: "grant-list-3" },
@@ -1080,7 +1126,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_subscription_id: "sub_current",
       billing_subscription_status: "active",
       billing_credit_grant_total_cents: 300,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const command = {
       invoiceId: `in_${crypto.randomUUID()}`,
       subscriptionId: "sub_ledger",
@@ -1093,8 +1140,8 @@ describe("OrgDO billing grant idempotency", () => {
     };
 
     const [first, duplicate] = await Promise.all([
-      orgStub.applySubscriptionInvoiceGrant(command),
-      orgStub.applySubscriptionInvoiceGrant(command),
+      orgStub.applySubscriptionInvoiceGrant(command, undefined, await doCap("OrgDO.applySubscriptionInvoiceGrant")),
+      orgStub.applySubscriptionInvoiceGrant(command, undefined, await doCap("OrgDO.applySubscriptionInvoiceGrant")),
     ]);
 
     expect([first?.applied, duplicate?.applied].sort()).toEqual([false, true]);
@@ -1136,10 +1183,10 @@ describe("OrgDO billing grant idempotency", () => {
       seatCount: 3,
       grantCents: 1500,
     };
-    await orgStub.applySubscriptionInvoiceGrant(command);
+    await orgStub.applySubscriptionInvoiceGrant(command, undefined, await doCap("OrgDO.applySubscriptionInvoiceGrant"));
 
     await expect(
-      orgStub.applySubscriptionInvoiceGrant({ ...command, grantCents: 1600 }),
+      orgStub.applySubscriptionInvoiceGrant({ ...command, grantCents: 1600 }, undefined, await doCap("OrgDO.applySubscriptionInvoiceGrant")),
     ).resolves.toMatchObject({
       applied: false,
       credited: false,
@@ -1163,7 +1210,8 @@ describe("OrgDO billing grant idempotency", () => {
       billing_status: "enterprise",
       billing_plan: "enterprise",
       billing_credit_grant_total_cents: 700,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const enterpriseInvoiceId = `in_${crypto.randomUUID()}`;
     const result = await orgStub.applySubscriptionInvoiceGrant({
       invoiceId: enterpriseInvoiceId,
@@ -1174,7 +1222,9 @@ describe("OrgDO billing grant idempotency", () => {
       plan: "pro",
       seatCount: 1,
       grantCents: 4000,
-    });
+    },
+    undefined,
+    await doCap("OrgDO.applySubscriptionInvoiceGrant"),);
 
     expect(result).toMatchObject({ applied: true, credited: false });
     expect(result?.org).toMatchObject({
@@ -1193,7 +1243,9 @@ describe("OrgDO billing grant idempotency", () => {
         plan: "starter",
         seatCount: 1,
         grantCents: 0,
-      }),
+      },
+      undefined,
+      await doCap("OrgDO.applySubscriptionInvoiceGrant"),),
     ).resolves.toMatchObject({ applied: true, credited: false });
     await expect(
       orgStub.getSubscriptionInvoiceGrant(zeroInvoiceId),
@@ -1215,7 +1267,8 @@ describe("OrgDO billing grant idempotency", () => {
     await orgStub.updateBillingState({
       billing_credit_grant_total_cents: 4000,
       billing_last_included_credit_invoice_id: invoiceId,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     await expect(
       orgStub.applySubscriptionInvoiceGrant({
@@ -1227,7 +1280,9 @@ describe("OrgDO billing grant idempotency", () => {
         plan: "pro",
         seatCount: 1,
         grantCents: 4000,
-      }),
+      },
+      undefined,
+      await doCap("OrgDO.applySubscriptionInvoiceGrant"),),
     ).resolves.toMatchObject({
       applied: true,
       credited: false,
@@ -1258,6 +1313,7 @@ describe("OrgDO billing grant idempotency", () => {
       "Legacy Stripe migration current-period included credits",
       `legacy-migration:${org.id}:${subscriptionId}:pro:current-period-included-credits`,
       { source: "stripe-migration" },
+      await doCap("OrgDO.applyManualCreditGrant"),
     );
 
     const result = await orgStub.applySubscriptionInvoiceGrant({
@@ -1269,7 +1325,9 @@ describe("OrgDO billing grant idempotency", () => {
       plan: "pro",
       seatCount: 1,
       grantCents: 4000,
-    });
+    },
+    undefined,
+    await doCap("OrgDO.applySubscriptionInvoiceGrant"),);
 
     expect(result).toMatchObject({
       applied: true,
@@ -1325,7 +1383,8 @@ describe("OrgDO billing grant idempotency", () => {
     await orgStub.updateBillingState({
       billing_plan: "starter",
       billing_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     const dynamicAfterUpgrade = JSON.parse(
       (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
@@ -1344,14 +1403,15 @@ describe("OrgDO billing grant idempotency", () => {
     await orgStub.updateBillingState({
       billing_plan: "pro",
       billing_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const dynamicAfterPro = JSON.parse(
       (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
     );
     expect(dynamicAfterPro.quota_tier).toBe("pro");
 
     // Visibility toggle must preserve dynamic fields and quota_tier in APP_KV
-    await orgStub.setWorkerScriptPublic("dynamic-app", true, ownerId);
+    await orgStub.setWorkerScriptPublic("dynamic-app", true, ownerId, await doCap("OrgDO.setWorkerScriptPublic"));
     const dynamicAfterPublic = JSON.parse(
       (await testEnv.APP_KV.get(dynamicKey)) ?? "{}",
     );
@@ -1369,6 +1429,8 @@ describe("OrgDO billing grant idempotency", () => {
         billing_status: "canceled",
       },
       0,
+      undefined,
+      await doCap("OrgDO.syncSubscriptionBillingState"),
     );
     expect(syncResult?.capacityInvariantError).toBeNull();
 

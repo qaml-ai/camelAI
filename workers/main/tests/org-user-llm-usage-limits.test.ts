@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it, vi } from "vitest";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { OrgUsageControls } from "../src/identity/org/usage-controls";
@@ -139,7 +140,9 @@ describe("OrgDO per-user LLM usage controls", () => {
     await orgStub.setUserLlmUsageLimits(userId, [
       { window_hours: 24, limit_usd: 1, label: "daily" },
       { window_hours: 720, limit_usd: 10, label: "30-day" },
-    ]);
+    ],
+    undefined,
+    await doCap("OrgDO.setUserLlmUsageLimits"),);
 
     await expect(orgStub.checkUserLlmUsageAccess({
       user_id: userId,
@@ -185,7 +188,9 @@ describe("OrgDO per-user LLM usage controls", () => {
       model: "acme-code-70b",
       input_usd_per_million: 0,
       output_usd_per_million: 0,
-    }]);
+    }],
+    undefined,
+    await doCap("OrgDO.setLlmUsagePricing"),);
     await expect(orgStub.checkUserLlmUsageAccess({
       user_id: userId,
       provider: "another-provider",
@@ -257,7 +262,7 @@ describe("OrgDO per-user LLM usage controls", () => {
     const { org } = await createOrg(testEnv, "Usage Boundaries", userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
     const now = 1_805_000_000_000;
-    await orgStub.setUserLlmUsageLimits(userId, [{ window_hours: 1, limit_usd: 1 }]);
+    await orgStub.setUserLlmUsageLimits(userId, [{ window_hours: 1, limit_usd: 1 }], undefined, await doCap("OrgDO.setUserLlmUsageLimits"));
     await orgStub.recordUsage({
       user_id: userId,
       provider: "camelai",
@@ -304,7 +309,9 @@ describe("OrgDO per-user LLM usage controls", () => {
     await orgStub.setUserLlmUsageLimits(userId, [
       { window_hours: 1, limit_usd: 1, label: "hourly" },
       { window_hours: 24, limit_usd: 2, label: "daily" },
-    ]);
+    ],
+    undefined,
+    await doCap("OrgDO.setUserLlmUsageLimits"),);
     await orgStub.recordUsage({
       user_id: userId,
       provider: "anthropic",
@@ -351,8 +358,8 @@ describe("OrgDO per-user LLM usage controls", () => {
     const { org } = await createOrg(testEnv, "Usage Report", ownerId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
     const now = 1_810_000_000_000;
-    await orgStub.addMember(memberId, "member", ownerId);
-    await orgStub.setUserLlmUsageLimits(memberId, [{ window_hours: 1, limit_usd: 2 }]);
+    await orgStub.addMember(memberId, "member", ownerId, undefined, await doCap("OrgDO.addMember"));
+    await orgStub.setUserLlmUsageLimits(memberId, [{ window_hours: 1, limit_usd: 2 }], undefined, await doCap("OrgDO.setUserLlmUsageLimits"));
     await orgStub.recordUsage({
       user_id: memberId,
       provider: "anthropic",
@@ -380,7 +387,7 @@ describe("OrgDO per-user LLM usage controls", () => {
       source_id: "unattributed-row",
     });
 
-    await orgStub.removeMember(memberId, ownerId);
+    await orgStub.removeMember(memberId, ownerId, await doCap("OrgDO.removeMember"));
     expect((await orgStub.getUserLlmUsageLimits(memberId)).limits).toEqual([]);
     const report = await orgStub.getUserLlmUsageReport({
       from: now - 1_000,
@@ -413,7 +420,9 @@ describe("OrgDO per-user LLM usage controls", () => {
     await orgStub.setLlmUsagePricing([{
       provider: "custom", model: "snapshot-model",
       input_usd_per_million: 1, output_usd_per_million: 2,
-    }]);
+    }],
+    undefined,
+    await doCap("OrgDO.setLlmUsagePricing"),);
     await orgStub.recordUsage({
       user_id: userId, provider: "custom", model: "snapshot-model",
       usage_kind: "llm", usage_surface: "agent",
@@ -425,7 +434,9 @@ describe("OrgDO per-user LLM usage controls", () => {
     await orgStub.setLlmUsagePricing([{
       provider: "custom", model: "snapshot-model",
       input_usd_per_million: 10, output_usd_per_million: 20,
-    }]);
+    }],
+    undefined,
+    await doCap("OrgDO.setLlmUsagePricing"),);
     const page = await orgStub.getUsageLog({ user_id: userId, model: "snapshot-model" });
     expect(page.entries[0]).toMatchObject({
       metered_cost_usd: 3,

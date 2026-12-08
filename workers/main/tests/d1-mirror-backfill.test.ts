@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
 import { getAppIndexDatabase } from '../src/app-index-db';
@@ -31,7 +32,7 @@ describe('D1 mirror fan-out tables', () => {
     const { userId: memberId } = await createUser(testEnv, uniqueEmail('member'), 'password123', 'Member');
     const { org, defaultWorkspaceId } = await createOrg(testEnv, 'Fanout Org', ownerId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    await orgStub.addMember(memberId, 'member', ownerId);
+    await orgStub.addMember(memberId, 'member', ownerId, undefined, await doCap("OrgDO.addMember"));
     await setWorkspaceAccess(testEnv, defaultWorkspaceId, memberId, 'none', ownerId);
     await flushD1Mirror(orgStub);
 
@@ -50,7 +51,7 @@ describe('D1 mirror fan-out tables', () => {
     ).toMatchObject({ workspace_access_default: 'full' });
 
     // Removing the member removes the override row too.
-    await orgStub.removeMember(memberId, ownerId);
+    await orgStub.removeMember(memberId, ownerId, await doCap("OrgDO.removeMember"));
     await flushD1Mirror(orgStub);
     expect(
       await db

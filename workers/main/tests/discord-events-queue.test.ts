@@ -470,6 +470,7 @@ describe("Discord event queue", () => {
       "integration-1",
       expect.objectContaining({ config: expect.stringContaining('"status":"disconnected"') }),
       "user-1",
+      expect.any(String),
     );
     const persisted = JSON.parse(String(
       env._orgStub.updateWorkspaceIntegration.mock.calls[0]?.[2]?.config,

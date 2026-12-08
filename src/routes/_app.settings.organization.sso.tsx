@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect, useState } from "react";
 import { useFetcher, useLoaderData, useRevalidator } from "react-router";
 import type { Route } from "./+types/_app.settings.organization.sso";
@@ -50,7 +51,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const orgStub = env.ORG.get(env.ORG.idFromName(auth.currentOrg.id));
   const testId = new URL(request.url).searchParams.get("sso_test");
   const [config, connectionTest] = await Promise.all([
-    orgStub.getSsoConfig(),
+    orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig")),
     testId ? orgStub.getSsoConnectionTest(testId, auth.user.id) : null,
   ]);
   return {

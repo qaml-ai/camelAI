@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
 import { getAppIndexDatabase } from '../src/app-index-db';
@@ -42,7 +43,7 @@ describe('D1 mirror hard deletes and orphans', () => {
     const { appIndex, org, orgStub } = await mirroredOrg('Hard Delete Org');
     expect((await orgRowCounts(org.id)).orgs).toBe(1);
 
-    await orgStub.hardDeleteOrg('system-admin');
+    await orgStub.hardDeleteOrg('system-admin', await doCap("OrgDO.hardDeleteOrg"));
     expect(await orgRowCounts(org.id)).toEqual(NONE);
 
     // A late drain of the org row cannot bring it back.
@@ -58,7 +59,7 @@ describe('D1 mirror hard deletes and orphans', () => {
   it('the orphan purge removes rows of orgs and users whose DO is gone', async () => {
     const { appIndex, org, orgStub } = await mirroredOrg('Orphan Org');
     // Simulate a hard delete from before the purge existed: DO wiped, D1 left behind.
-    await orgStub.hardDeleteOrg('system-admin');
+    await orgStub.hardDeleteOrg('system-admin', await doCap("OrgDO.hardDeleteOrg"));
     const orphanUserId = `orphan-${crypto.randomUUID()}`;
     await appIndex.applyAdminEvent({
       type: 'org_upsert',
@@ -160,7 +161,7 @@ describe('D1 mirror hard deletes and orphans', () => {
 
   it('the reconciler purges a do_missing org it samples', async () => {
     const { org, orgStub } = await mirroredOrg('Reconciler Purge Org');
-    await orgStub.hardDeleteOrg('system-admin');
+    await orgStub.hardDeleteOrg('system-admin', await doCap("OrgDO.hardDeleteOrg"));
     await testEnv.APP_DB!.batch([
       testEnv.APP_DB!.prepare('DELETE FROM mirror_rows WHERE entity = ? AND entity_key = ?').bind('org', org.id),
       testEnv.APP_DB!.prepare(

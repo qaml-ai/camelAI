@@ -50,6 +50,7 @@ describe("auth forgot-password route", () => {
     const env = {
       TOKEN_SIGNING_SECRET: "secret",
       WORKER_BASE_URL: "https://camelai.dev",
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       USER: {
         idFromName: (id: string) => id,
         get: () => userStub,

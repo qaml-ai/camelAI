@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "./do-rpc-capability";
 /**
  * Provider-agnostic reverse-proxy silent login and provisioning.
  *
@@ -278,7 +279,7 @@ async function ensureProxyOrgs(
         billing_status: "enterprise",
         billing_plan: "enterprise",
         billing_seat_count: Math.max(org.billing_seat_count ?? 1, 1),
-      });
+      }, await mintDoRpcCapability(authEnv, "OrgDO.updateBillingState"));
       if (updatedOrg) org = updatedOrg;
     }
     const userStub = authEnv.USER.get(authEnv.USER.idFromName(userId));
@@ -303,7 +304,7 @@ async function ensureProxyOrgs(
     }
     const existingMember = await orgStub.getMember(userId);
     if (!existingMember) {
-      await orgStub.addMember(userId, candidate.role, provider.membershipSource);
+      await orgStub.addMember(userId, candidate.role, provider.membershipSource, undefined, await mintDoRpcCapability(authEnv, "OrgDO.addMember"));
     } else if (
       existingMember.role !== "owner" &&
       existingMember.role !== candidate.role
@@ -312,6 +313,7 @@ async function ensureProxyOrgs(
         userId,
         candidate.role,
         provider.membershipSource,
+        await mintDoRpcCapability(authEnv, "OrgDO.updateMemberRole"),
       );
     }
     if (!(await userStub.hasOrg(org.id))) {
@@ -329,11 +331,14 @@ async function ensureProxyOrgs(
         userId,
         "full",
         provider.membershipSource,
+        undefined,
+        await mintDoRpcCapability(authEnv, "OrgDO.setWorkspaceAccess"),
       );
       await workspaceStub.setMemberAccess(
         userId,
         "full",
         provider.membershipSource,
+        await mintDoRpcCapability(authEnv, "WorkspaceDO.setMemberAccess"),
       );
       await userStub.setOrgLastWorkspace(org.id, workspaceId);
     }

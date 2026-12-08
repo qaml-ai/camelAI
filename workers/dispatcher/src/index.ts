@@ -22,6 +22,7 @@
  * 5. Dispatcher validates token and creates session cookie
  */
 
+import { mintDoRpcCapabilityIfConfigured } from '../../../src/lib/do-rpc-capability';
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import type { UserAppCostControlsEnv } from '../../main/src/user-app-cost-controls-policy';
 
@@ -128,7 +129,7 @@ interface Env extends UserAppCostControlsEnv {
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
   /** Mints capabilities for sensitive OrgDO RPC methods (src/lib/do-rpc-capability.ts). */
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;
@@ -1530,7 +1531,7 @@ async function authenticateAgentToolRequest(
       // infer serializability for AgentToolIdentity.context's unknown values.
       result = materializeRpcResult<AppAgentToolVerification>(await awaitRpc(env.MAIN_APP_BROKER.verifyAppAgentToolCall({
         token, url: request.url, appId, orgId,
-      })));
+      }, await mintDoRpcCapabilityIfConfigured(env, 'DynamicServiceBroker.verifyAppAgentToolCall'))));
     } catch {
       result = { ok: false, reason: 'broker_unavailable' };
     }

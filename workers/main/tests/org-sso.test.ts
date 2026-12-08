@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import {
@@ -55,6 +56,7 @@ describe("OrgDO enterprise SSO state", () => {
       userId,
       `enterprise-${userId}@example.com`,
       "Enterprise User",
+      await doCap("UserDO.createUserFromEnterpriseSso"),
     );
     expect(user).toMatchObject({
       id: userId,
@@ -203,10 +205,10 @@ describe("OrgDO enterprise SSO state", () => {
   it("version-bumps on disable so issued sessions are revocable", async () => {
     const { orgStub, userId } = await freshOrg();
     const active = config(userId);
-    await orgStub.setSsoConfig(active, userId);
-    const disabled = await orgStub.disableSsoConfig(userId);
+    await orgStub.setSsoConfig(active, userId, await doCap("OrgDO.setSsoConfig"));
+    const disabled = await orgStub.disableSsoConfig(userId, await doCap("OrgDO.disableSsoConfig"));
     expect(disabled).toMatchObject({ enabled: false, config_version: 2 });
-    await expect(orgStub.getSsoConfig()).resolves.toMatchObject({
+    await expect(orgStub.getSsoConfig(await doCap("OrgDO.getSsoConfig"))).resolves.toMatchObject({
       enabled: false,
       config_version: 2,
     });
@@ -221,6 +223,8 @@ describe("OrgDO enterprise SSO state", () => {
         "same-sub",
         "user-a",
         "a@example.com",
+        undefined,
+        await doCap("OrgDO.bindSsoIdentity"),
       ),
     ).resolves.toBe("user-a");
     await expect(
@@ -230,6 +234,8 @@ describe("OrgDO enterprise SSO state", () => {
         "same-sub",
         "user-b",
         "b@example.com",
+        undefined,
+        await doCap("OrgDO.bindSsoIdentity"),
       ),
     ).resolves.toBe("user-b");
     await expect(
@@ -252,12 +258,13 @@ describe("OrgDO enterprise SSO state", () => {
     const { orgStub } = await freshOrg();
     const connectionId = crypto.randomUUID();
     const claims = await Promise.all(
-      Array.from({ length: 4 }, () =>
+      Array.from({ length: 4 }, async () =>
         orgStub.claimSsoJitIdentity(
           connectionId,
           "https://idp.example.com",
           "subject-1",
           "tenant-user@example.com",
+          await doCap("OrgDO.claimSsoJitIdentity"),
         ),
       ),
     );
@@ -274,6 +281,7 @@ describe("OrgDO enterprise SSO state", () => {
         "https://idp.example.com",
         "subject-2",
         "tenant-user@example.com",
+        await doCap("OrgDO.claimSsoJitIdentity"),
       ),
     ).resolves.toBeNull();
   });
@@ -295,14 +303,15 @@ describe("OrgDO enterprise SSO state", () => {
     const invitation = await orgStub.createInvitation(email, "admin", ownerId, {
       [defaultWorkspaceId]: "none",
       [allowedWorkspace.id]: "full",
-    });
+    },
+    await doCap("OrgDO.createInvitation"),);
     const connectionId = crypto.randomUUID();
     const issuer = "https://idp.example.com";
     const subject = "invited-subject";
 
     const claims = await Promise.all(
-      Array.from({ length: 4 }, () =>
-        orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email),
+      Array.from({ length: 4 }, async () =>
+        orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email, await doCap("OrgDO.claimSsoInvitedIdentity")),
       ),
     );
     expect(claims.every(Boolean)).toBe(true);
@@ -327,6 +336,7 @@ describe("OrgDO enterprise SSO state", () => {
         issuer,
         "different-subject",
         email,
+        await doCap("OrgDO.claimSsoInvitedIdentity"),
       ),
     ).resolves.toBeNull();
   });
@@ -339,7 +349,7 @@ describe("OrgDO enterprise SSO state", () => {
     const email = `uninvited-${crypto.randomUUID()}@example.com`;
 
     await expect(
-      orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email),
+      orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email, await doCap("OrgDO.claimSsoInvitedIdentity")),
     ).resolves.toBeNull();
     await expect(
       orgStub.getSsoIdentity(connectionId, issuer, subject),
@@ -351,7 +361,7 @@ describe("OrgDO enterprise SSO state", () => {
     const connectionId = crypto.randomUUID();
     const issuer = "https://idp.example.com";
     const email = `single-use-${crypto.randomUUID()}@example.com`;
-    await orgStub.createInvitation(email, "member", ownerId);
+    await orgStub.createInvitation(email, "member", ownerId, undefined, await doCap("OrgDO.createInvitation"));
 
     const claims = await Promise.all([
       orgStub.claimSsoInvitedIdentity(
@@ -359,12 +369,14 @@ describe("OrgDO enterprise SSO state", () => {
         issuer,
         "first-subject",
         email,
+        await doCap("OrgDO.claimSsoInvitedIdentity"),
       ),
       orgStub.claimSsoInvitedIdentity(
         connectionId,
         issuer,
         "second-subject",
         email,
+        await doCap("OrgDO.claimSsoInvitedIdentity"),
       ),
     ]);
 
@@ -390,6 +402,8 @@ describe("OrgDO enterprise SSO state", () => {
         "old-subject",
         userId,
         email,
+        undefined,
+        await doCap("OrgDO.bindSsoIdentity"),
       ),
     ).toBe(userId);
     expect(
@@ -399,6 +413,8 @@ describe("OrgDO enterprise SSO state", () => {
         "new-subject",
         userId,
         email,
+        undefined,
+        await doCap("OrgDO.bindSsoIdentity"),
       ),
     ).toBeNull();
     expect(
@@ -409,6 +425,7 @@ describe("OrgDO enterprise SSO state", () => {
         crypto.randomUUID(),
         email,
         true,
+        await doCap("OrgDO.bindSsoIdentity"),
       ),
     ).toBeNull();
     expect(
@@ -419,6 +436,7 @@ describe("OrgDO enterprise SSO state", () => {
         userId,
         email,
         true,
+        await doCap("OrgDO.bindSsoIdentity"),
       ),
     ).toBe(userId);
   });
@@ -434,16 +452,18 @@ describe("OrgDO enterprise SSO state", () => {
       issuer,
       subject,
       email,
+      await doCap("OrgDO.claimSsoJitIdentity"),
     );
     expect(identity).not.toBeNull();
     await orgStub.addMember(identity!.userId, "member", ownerId, {
       workspaceAccessDefault: "none",
-    });
-    await orgStub.removeMember(identity!.userId, ownerId);
-    await orgStub.createInvitation(email, "member", ownerId);
+    },
+    await doCap("OrgDO.addMember"),);
+    await orgStub.removeMember(identity!.userId, ownerId, await doCap("OrgDO.removeMember"));
+    await orgStub.createInvitation(email, "member", ownerId, undefined, await doCap("OrgDO.createInvitation"));
 
     await expect(
-      orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email),
+      orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email, await doCap("OrgDO.claimSsoInvitedIdentity")),
     ).resolves.toMatchObject({
       userId: identity!.userId,
       membershipRevoked: false,
@@ -462,6 +482,8 @@ describe("OrgDO enterprise SSO state", () => {
       "linked-subject",
       "global-user",
       "member@example.com",
+      undefined,
+      await doCap("OrgDO.bindSsoIdentity"),
     );
     await expect(
       orgStub.claimSsoJitIdentity(
@@ -469,6 +491,7 @@ describe("OrgDO enterprise SSO state", () => {
         "https://idp.example.com",
         "rotated-subject",
         "member@example.com",
+        await doCap("OrgDO.claimSsoJitIdentity"),
       ),
     ).resolves.toBeNull();
   });
@@ -481,13 +504,15 @@ describe("OrgDO enterprise SSO state", () => {
       "https://idp.example.com",
       "subject-1",
       "removed-user@example.com",
+      await doCap("OrgDO.claimSsoJitIdentity"),
     );
     expect(identity).not.toBeNull();
     const userId = identity!.userId;
     await orgStub.addMember(userId, "member", ownerId, {
       workspaceAccessDefault: "none",
-    });
-    await orgStub.removeMember(userId, ownerId);
+    },
+    await doCap("OrgDO.addMember"),);
+    await orgStub.removeMember(userId, ownerId, await doCap("OrgDO.removeMember"));
     await expect(
       orgStub.getSsoIdentity(
         connectionId,
@@ -501,12 +526,14 @@ describe("OrgDO enterprise SSO state", () => {
         "https://rotated-idp.example.com",
         "replacement-subject",
         "removed-user@example.com",
+        await doCap("OrgDO.claimSsoJitIdentity"),
       ),
     ).resolves.toBeNull();
 
     await orgStub.addMember(userId, "member", ownerId, {
       workspaceAccessDefault: "none",
-    });
+    },
+    await doCap("OrgDO.addMember"),);
     await expect(
       orgStub.getSsoIdentity(
         connectionId,
@@ -532,12 +559,15 @@ describe("OrgDO enterprise SSO state", () => {
     const jitUserId = crypto.randomUUID();
     await orgStub.addMember(jitUserId, "member", "enterprise-sso-jit", {
       workspaceAccessDefault: "none",
-    });
+    },
+    await doCap("OrgDO.addMember"),);
     await orgStub.setWorkspaceAccess(
       defaultWorkspaceId,
       jitUserId,
       "full",
       "enterprise-sso-jit",
+      undefined,
+      await doCap("OrgDO.setWorkspaceAccess"),
     );
 
     await expect(
@@ -581,7 +611,8 @@ describe("OrgDO enterprise SSO state", () => {
     await orgStub.addMember(jitUserId, "member", ownerId, {
       workspaceAccessDefault: "none",
       initialWorkspaceId: defaultWorkspaceId,
-    });
+    },
+    await doCap("OrgDO.addMember"),);
     const accessRows = (await orgStub.listWorkspaceAccessRows())
       .filter((row) => row.user_id === jitUserId)
       .map((row) => ({
@@ -589,11 +620,12 @@ describe("OrgDO enterprise SSO state", () => {
         accessLevel: row.access_level,
       }));
 
-    await orgStub.removeMember(jitUserId, ownerId);
+    await orgStub.removeMember(jitUserId, ownerId, await doCap("OrgDO.removeMember"));
     await orgStub.addMember(jitUserId, "member", ownerId, {
       workspaceAccessDefault: "none",
       workspaceAccessRows: accessRows,
-    });
+    },
+    await doCap("OrgDO.addMember"),);
 
     await expect(
       orgStub.getWorkspaceAccess(defaultWorkspaceId, jitUserId),

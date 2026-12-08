@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import * as oidc from "openid-client";
 import type { Route } from "./+types/orgs.$id.sso";
 import { requireOrgAdmin, getAuthEnv } from "@/lib/auth.server";
@@ -52,7 +53,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(params.id));
   const [org, config] = await Promise.all([
     orgStub.getInfo(),
-    orgStub.getSsoConfig(),
+    orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig")),
   ]);
   if (!org)
     return Response.json({ error: "Organization not found" }, { status: 404 });
@@ -98,9 +99,9 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   }
 
   try {
-    const existing = await orgStub.getSsoConfig();
+    const existing = await orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig"));
     if (request.method === "DELETE") {
-      const disabled = await orgStub.disableSsoConfig(authContext.user.id);
+      const disabled = await orgStub.disableSsoConfig(authContext.user.id, await mintDoRpcCapability(env, "OrgDO.disableSsoConfig"));
       return Response.json({
         success: true,
         config: disabled
@@ -156,7 +157,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         updated_at: Date.now(),
         updated_by: authContext.user.id,
       };
-      await orgStub.setSsoConfig(enabled, authContext.user.id);
+      await orgStub.setSsoConfig(enabled, authContext.user.id, await mintDoRpcCapability(env, "OrgDO.setSsoConfig"));
       return Response.json({
         success: true,
         config: buildOrgSsoPublicConfig(enabled, env.WORKER_BASE_URL, org.slug),

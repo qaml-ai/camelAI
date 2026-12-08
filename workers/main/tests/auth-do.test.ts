@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * Full-stack auth tests using Cloudflare Vitest pool
  *
@@ -121,7 +122,7 @@ describe('Auth flow (full-stack with DOs)', () => {
       expect(before.required).toBe(true);
       expect(before.verified).toBe(false);
 
-      const updatedProfile = await userStub.markEmailVerified();
+      const updatedProfile = await userStub.markEmailVerified(await doCap("UserDO.markEmailVerified"));
       expect(updatedProfile?.email_verified_at).toBeTypeOf('number');
 
       const after = await userStub.getEmailVerificationStatus();
@@ -134,7 +135,7 @@ describe('Auth flow (full-stack with DOs)', () => {
       const { userId } = await createUser(testEnv, email, 'oldPassword1', 'Reset User');
       const userStub = testEnv.USER.get(testEnv.USER.idFromName(userId));
 
-      await userStub.setPasswordResetNonce('nonce-reset-1');
+      await userStub.setPasswordResetNonce('nonce-reset-1', await doCap("UserDO.setPasswordResetNonce"));
       const storedNonce = () =>
         runInDurableObject(userStub, (_instance, state) => state.storage.kv.get<string>('password_reset_nonce') ?? null);
       expect(await storedNonce()).toBe('nonce-reset-1');
@@ -164,7 +165,9 @@ describe('Auth flow (full-stack with DOs)', () => {
         email,
         'OAuth User',
         'google',
-        `google-${crypto.randomUUID()}`
+        `google-${crypto.randomUUID()}`,
+        undefined,
+        await doCap("UserDO.createUserFromOAuth"),
       );
 
       const status = await userStub.getEmailVerificationStatus();
@@ -299,7 +302,7 @@ describe('Auth flow (full-stack with DOs)', () => {
         provider === 'bedrock' ? { bearer_token: 'bedrock-test' } : { api_key: 'key-test' },
         testEnv.INTEGRATION_SECRET_KEY ?? 'test-secret',
       );
-      await orgStub.setLlmProviderConfig(provider, encrypted, stringifyStoredLlmProviderConfig(config), userId);
+      await orgStub.setLlmProviderConfig(provider, encrypted, stringifyStoredLlmProviderConfig(config), userId, await doCap("OrgDO.setLlmProviderConfig"));
 
       const thread = await orgStub.createThread(defaultWorkspaceId, 'BYOK thread', userId);
       expect(thread.model).toBe(expected);

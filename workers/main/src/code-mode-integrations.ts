@@ -41,7 +41,7 @@ interface CodeModeIntegrationsEnv {
   // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   DISCORD_CHANNEL_ENABLED?: string;
   DISCORD_CLIENT_ID?: string;
   DISCORD_CLIENT_SECRET?: string;
@@ -359,6 +359,9 @@ export class CodeModeIntegrations {
       JSON.stringify(config),
       credentialsEncrypted,
       this.options.userId || "system",
+      undefined,
+      undefined,
+      await mintDoRpcCapability(this.options.env, "OrgDO.createWorkspaceIntegration"),
     );
     return {
       success: true,
@@ -459,6 +462,7 @@ export class CodeModeIntegrations {
       integrationId,
       updates,
       this.options.userId || "system",
+      await mintDoRpcCapability(this.options.env, "OrgDO.updateWorkspaceIntegration"),
     );
 
     return {

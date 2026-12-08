@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
@@ -32,7 +33,8 @@ describe('web model provider wiring', () => {
       'openai',
       encrypted,
       stringifyStoredLlmProviderConfig({}),
-      userId
+      userId,
+      await doCap("OrgDO.setLlmProviderConfig"),
     );
     const thread = await createThread(
       buildContext(testEnv) as never,

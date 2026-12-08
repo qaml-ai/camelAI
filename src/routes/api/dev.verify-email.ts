@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import { redirect } from "react-router";
 import type { Route } from "./+types/dev.verify-email";
 import { requireAuthContext } from "@/lib/auth.server";
@@ -22,7 +23,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   const authContext = await requireAuthContext(request, context);
-  await env.USER.get(env.USER.idFromName(authContext.user.id)).markEmailVerified();
+  await env.USER.get(env.USER.idFromName(authContext.user.id)).markEmailVerified(await mintDoRpcCapability(env, "UserDO.markEmailVerified"));
 
   throw redirect(getRedirectPath(request));
 }
@@ -38,7 +39,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const authContext = await requireAuthContext(request, context);
-  await env.USER.get(env.USER.idFromName(authContext.user.id)).markEmailVerified();
+  await env.USER.get(env.USER.idFromName(authContext.user.id)).markEmailVerified(await mintDoRpcCapability(env, "UserDO.markEmailVerified"));
 
   return Response.json({ success: true });
 }

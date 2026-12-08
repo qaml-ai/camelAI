@@ -35,6 +35,7 @@ import { D1MirrorOutbox, scheduleEarliestAlarm } from "./d1-mirror-outbox";
 import { getDefaultOnboardingPreferences, sanitizeOnboardingPreferences, toOnboardingPreferences } from "./onboarding";
 import { isSuperuserEmail, parseSuperuserEmails } from "./superuser";
 import { recordObservabilityEvent } from "../observability";
+import { assertDoRpcCapability, type DoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import {
   sameScanLoginAccount,
   scanLoginAccountEmail,
@@ -406,7 +407,7 @@ export class UserDO extends DurableObject<DOEnv> {
     });
   }
 
-  private getSchemaVersionValue(): number {
+  #getSchemaVersionValue(): number {
     const storedVersion = this.ctx.storage.kv.get<number>("schemaVersion");
     if (typeof storedVersion === "number") {
       return storedVersion;
@@ -424,9 +425,10 @@ export class UserDO extends DurableObject<DOEnv> {
     }
   }
 
+  // TS-private (not #): tests drive schema upgrades through it; idempotent.
   private migrate() {
     // Read version from sync KV, falling back to legacy SQL table for existing DOs.
-    const version = this.getSchemaVersionValue();
+    const version = this.#getSchemaVersionValue();
 
     if (version < 1) {
       // V1: Fresh start
@@ -467,7 +469,7 @@ export class UserDO extends DurableObject<DOEnv> {
         ) as User;
         const shouldBeSuperuser = isSuperuserEmail(
           profile.email,
-          this.superuserAllowlist(),
+          this.#superuserAllowlist(),
         );
         if (profile.is_superuser !== shouldBeSuperuser) {
           profile.is_superuser = shouldBeSuperuser;
@@ -753,7 +755,7 @@ export class UserDO extends DurableObject<DOEnv> {
     }
   }
 
-  private superuserAllowlist(): Set<string> {
+  #superuserAllowlist(): Set<string> {
     return parseSuperuserEmails(
       (this.env as { SUPERUSER_EMAILS?: string }).SUPERUSER_EMAILS,
     );
@@ -766,7 +768,7 @@ export class UserDO extends DurableObject<DOEnv> {
     return row ? pickExport(exportJson(row.value), "id email name") : null;
   }
 
-  private readStoredProfile(): User | null {
+  #readStoredProfile(): User | null {
     const rows = this.sql
       .exec<{ value: string }>("SELECT value FROM profile WHERE key = ?", "data")
       .toArray();
@@ -774,14 +776,14 @@ export class UserDO extends DurableObject<DOEnv> {
   }
 
   async getProfile(): Promise<User | null> {
-    const profile = this.readStoredProfile();
+    const profile = this.#readStoredProfile();
     if (!profile) return null;
     let changed = false;
 
     if (typeof profile.is_superuser !== "boolean") {
       profile.is_superuser = isSuperuserEmail(
         profile.email,
-        this.superuserAllowlist(),
+        this.#superuserAllowlist(),
       );
       changed = true;
     }
@@ -804,7 +806,7 @@ export class UserDO extends DurableObject<DOEnv> {
     }
 
     if (changed) {
-      await this.setProfile(profile);
+      await this.#setProfile(profile);
     }
     return profile;
   }
@@ -866,11 +868,12 @@ export class UserDO extends DurableObject<DOEnv> {
     return prompt;
   }
 
-  async setProfile(profile: User): Promise<void> {
-    this.writeProfile(profile);
+  // JS-private: a raw profile write can set is_superuser or the email.
+  async #setProfile(profile: User): Promise<void> {
+    this.#writeProfile(profile);
   }
 
-  private writeProfile(profile: User): void {
+  #writeProfile(profile: User): void {
     if (profile.is_superuser && this.getScanLoginAccount()) {
       throw new Error("Scan accounts cannot become superusers");
     }
@@ -886,18 +889,19 @@ export class UserDO extends DurableObject<DOEnv> {
     return this.ctx.storage.kv.get<ScanLoginAccount>(SCAN_LOGIN_ACCOUNT_KEY) ?? null;
   }
 
-  private matchesScanLoginAccount(account: ScanLoginAccount): boolean {
+  #matchesScanLoginAccount(account: ScanLoginAccount): boolean {
     return sameScanLoginAccount(this.getScanLoginAccount() ?? undefined, account);
   }
 
-  async provisionScanLoginAccount(account: ScanLoginAccount): Promise<void> {
+  async provisionScanLoginAccount(account: ScanLoginAccount, capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "UserDO.provisionScanLoginAccount", capability);
     this.ctx.storage.transactionSync(() => {
-      if (this.matchesScanLoginAccount(account) && this.readStoredProfile()) return;
+      if (this.#matchesScanLoginAccount(account) && this.#readStoredProfile()) return;
       const email = scanLoginAccountEmail(account.id);
       if (!account.id.startsWith(SCAN_LOGIN_USER_ID_PREFIX) ||
           !this.ctx.id.equals(this.env.USER.idFromName(account.id)) ||
-          this.getScanLoginAccount() || this.readStoredProfile() ||
-          isSuperuserEmail(email, this.superuserAllowlist())) {
+          this.getScanLoginAccount() || this.#readStoredProfile() ||
+          isSuperuserEmail(email, this.#superuserAllowlist())) {
         throw new Error("Cannot provision scan login profile");
       }
       const now = Date.now();
@@ -908,7 +912,7 @@ export class UserDO extends DurableObject<DOEnv> {
         now,
         account.workspaceId,
       );
-      this.writeProfile({
+      this.#writeProfile({
         id: account.id,
         email,
         name: account.name,
@@ -926,24 +930,24 @@ export class UserDO extends DurableObject<DOEnv> {
 
   async disableScanLoginAccount(account: ScanLoginAccount): Promise<void> {
     this.ctx.storage.transactionSync(() => {
-      if (!this.matchesScanLoginAccount(account)) return;
+      if (!this.#matchesScanLoginAccount(account)) return;
       this.ctx.storage.kv.put(SCAN_LOGIN_DISABLED_KEY, true);
       // The normal session check rejects issuance times strictly before this value.
       this.ctx.storage.kv.put("sessionInvalidatedAt", Math.max(
         this.getSessionInvalidatedAt() ?? 0, Date.now() + 1,
       ));
       this.sql.exec("DELETE FROM scan_login_tokens");
-      this.deleteUserIdentity();
+      this.#deleteUserIdentity();
     });
   }
 
-  private eligibleScanLoginProfile(account: ScanLoginAccount): User | null {
-    if (!this.matchesScanLoginAccount(account) ||
+  #eligibleScanLoginProfile(account: ScanLoginAccount): User | null {
+    if (!this.#matchesScanLoginAccount(account) ||
         this.ctx.storage.kv.get<boolean>(SCAN_LOGIN_DISABLED_KEY)) return null;
-    const profile = this.readStoredProfile();
+    const profile = this.#readStoredProfile();
     if (!profile || profile.id !== account.id || profile.is_superuser !== false ||
         profile.is_orphaned || profile.email !== scanLoginAccountEmail(account.id) ||
-        isSuperuserEmail(profile.email, this.superuserAllowlist())) return null;
+        isSuperuserEmail(profile.email, this.#superuserAllowlist())) return null;
     if (this.sql.exec("SELECT 1 FROM profile WHERE key = 'password_hash'").toArray().length ||
         this.sql.exec("SELECT 1 FROM oauth_providers LIMIT 1").toArray().length) return null;
     const [membership, ...otherOrgs] = this.sql.exec<{ org_id: string; role: string }>(
@@ -953,23 +957,25 @@ export class UserDO extends DurableObject<DOEnv> {
       membership.role === "member" ? profile : null;
   }
 
-  storeScanLoginToken(account: ScanLoginAccount, hash: string): boolean {
+  async storeScanLoginToken(account: ScanLoginAccount, hash: string, capability: DoRpcCapability): Promise<boolean> {
+    // The stored hash is a login credential for the scan account.
+    await assertDoRpcCapability(this.env, "UserDO.storeScanLoginToken", capability);
     return this.ctx.storage.transactionSync(() => {
-      if (!this.eligibleScanLoginProfile(account)) return false;
+      if (!this.#eligibleScanLoginProfile(account)) return false;
       storeScanLoginToken(this.sql, hash);
       return true;
     });
   }
 
   revokeScanLoginToken(account: ScanLoginAccount, hashPrefix: string): boolean {
-    return this.matchesScanLoginAccount(account) && revokeStoredScanLoginToken(this.sql, hashPrefix);
+    return this.#matchesScanLoginAccount(account) && revokeStoredScanLoginToken(this.sql, hashPrefix);
   }
 
   async redeemScanLoginToken(account: ScanLoginAccount, hash: string, ip: string): Promise<string | null> {
     const signingSecret = this.env.TOKEN_SIGNING_SECRET;
     if (!signingSecret) throw new Error("Session signing is unavailable");
     return redeemStoredScanLoginToken(
-      this.ctx.storage, account, () => this.eligibleScanLoginProfile(account), hash, ip, signingSecret,
+      this.ctx.storage, account, () => this.#eligibleScanLoginProfile(account), hash, ip, signingSecret,
     );
   }
 
@@ -988,7 +994,8 @@ export class UserDO extends DurableObject<DOEnv> {
     return (rows[0] as { value: string }).value;
   }
 
-  async setPasswordHash(hash: string): Promise<void> {
+  // JS-private: replacing the hash is an account takeover.
+  async #setPasswordHash(hash: string): Promise<void> {
     this.sql.exec(
       "INSERT OR REPLACE INTO profile (key, value) VALUES (?, ?)",
       "password_hash",
@@ -996,7 +1003,9 @@ export class UserDO extends DurableObject<DOEnv> {
     );
   }
 
-  async verifyPassword(password: string): Promise<boolean> {
+  async verifyPassword(password: string, capability: DoRpcCapability): Promise<boolean> {
+    // Gated: otherwise any Worker in the account has an online password oracle.
+    await assertDoRpcCapability(this.env, "UserDO.verifyPassword", capability);
     const hash = await this.#passwordHash();
     if (!hash) return false;
     return verifyPassword(password, hash);
@@ -1014,7 +1023,9 @@ export class UserDO extends DurableObject<DOEnv> {
     ).toArray().length === 1;
   }
 
-  setPasswordResetNonce(nonce: string): void {
+  async setPasswordResetNonce(nonce: string, capability: DoRpcCapability): Promise<void> {
+    // Whoever sets the nonce can reset the password: account takeover.
+    await assertDoRpcCapability(this.env, "UserDO.setPasswordResetNonce", capability);
     const normalized = nonce.trim();
     if (!normalized) {
       throw new Error("password_reset_nonce_required");
@@ -1044,10 +1055,10 @@ export class UserDO extends DurableObject<DOEnv> {
       return false;
     }
 
-    await this.setPasswordHash(await hashPassword(password));
+    await this.#setPasswordHash(await hashPassword(password));
     this.clearPasswordResetNonce();
     this.invalidateSessions();
-    await this.markEmailVerified();
+    await this.#markEmailVerified();
     return true;
   }
 
@@ -1075,8 +1086,11 @@ export class UserDO extends DurableObject<DOEnv> {
     email: string,
     password: string,
     name: string | null,
-    signupIp: string | null = null,
+    signupIp: string | null,
+    capability: DoRpcCapability,
   ): Promise<User> {
+    // Sets a password on an existing password-less (OAuth/SSO) user.
+    await assertDoRpcCapability(this.env, "UserDO.createUser", capability);
     const existing = await this.getProfile();
     if (existing) {
       if (existing.id !== id || existing.email !== email) {
@@ -1089,7 +1103,7 @@ export class UserDO extends DurableObject<DOEnv> {
           throw new Error("signup_attempt_conflict");
         }
       } else {
-        await this.setPasswordHash(await hashPassword(password));
+        await this.#setPasswordHash(await hashPassword(password));
       }
 
       if (signupIp && !this.getSignupIp()) {
@@ -1100,7 +1114,7 @@ export class UserDO extends DurableObject<DOEnv> {
 
     const now = Date.now();
     const avatar = generateDefaultAvatar(name || email);
-    const allowlist = this.superuserAllowlist();
+    const allowlist = this.#superuserAllowlist();
     const profile: User = {
       id,
       email,
@@ -1114,8 +1128,8 @@ export class UserDO extends DurableObject<DOEnv> {
     };
     const passwordHash = await hashPassword(password);
 
-    await this.setProfile(profile);
-    await this.setPasswordHash(passwordHash);
+    await this.#setProfile(profile);
+    await this.#setPasswordHash(passwordHash);
     if (signupIp) {
       this.setSignupIp(signupIp);
     }
@@ -1128,15 +1142,20 @@ export class UserDO extends DurableObject<DOEnv> {
     if (!profile) return;
     profile.is_orphaned = isOrphaned;
     profile.orphaned_at = isOrphaned ? Date.now() : null;
-    await this.setProfile(profile);
+    await this.#setProfile(profile);
   }
 
-  async markEmailVerified(): Promise<User | null> {
+  async markEmailVerified(capability: DoRpcCapability): Promise<User | null> {
+    await assertDoRpcCapability(this.env, "UserDO.markEmailVerified", capability);
+    return this.#markEmailVerified();
+  }
+
+  async #markEmailVerified(): Promise<User | null> {
     const profile = await this.getProfile();
     if (!profile) return null;
     if (profile.email_verified_at === null) {
       profile.email_verified_at = Date.now();
-      await this.setProfile(profile);
+      await this.#setProfile(profile);
     }
     return profile;
   }
@@ -1165,7 +1184,9 @@ export class UserDO extends DurableObject<DOEnv> {
     name?: string | null;
     avatar?: { color?: string; content?: string };
     is_superuser?: boolean;
-  }): Promise<User | null> {
+  }, capability: DoRpcCapability): Promise<User | null> {
+    // Can grant is_superuser.
+    await assertDoRpcCapability(this.env, "UserDO.updateProfile", capability);
     const profile = await this.getProfile();
     if (!profile) return null;
 
@@ -1205,7 +1226,7 @@ export class UserDO extends DurableObject<DOEnv> {
     }
 
     if (changed) {
-      await this.setProfile(profile);
+      await this.#setProfile(profile);
     }
 
     return profile;
@@ -1348,11 +1369,11 @@ export class UserDO extends DurableObject<DOEnv> {
     return (rows[0] as { role: string }).role as OrgRole;
   }
 
-  private normalizeChatGroupName(name: string | null | undefined): string {
+  #normalizeChatGroupName(name: string | null | undefined): string {
     return (name ?? "").trim().slice(0, 120);
   }
 
-  private getChatGroupAvatarStatus(
+  #getChatGroupAvatarStatus(
     source: string | null | undefined,
     generationState: string | null | undefined,
   ): ChatGroupAvatarStatus {
@@ -1363,7 +1384,7 @@ export class UserDO extends DurableObject<DOEnv> {
     return "default";
   }
 
-  private toChatGroup(row: unknown): ChatGroup {
+  #toChatGroup(row: unknown): ChatGroup {
     const group = row as {
       id: string;
       org_id: string;
@@ -1396,7 +1417,7 @@ export class UserDO extends DurableObject<DOEnv> {
       avatar: {
         color: avatarColor,
         content: avatarContent,
-        status: this.getChatGroupAvatarStatus(
+        status: this.#getChatGroupAvatarStatus(
           group.avatar_content_source,
           group.avatar_icon_generation_state,
         ),
@@ -1404,14 +1425,14 @@ export class UserDO extends DurableObject<DOEnv> {
     };
   }
 
-  private getChatGroupRow(groupId: string): ChatGroup | null {
+  #getChatGroupRow(groupId: string): ChatGroup | null {
     const rows = this.sql
       .exec("SELECT * FROM chat_groups WHERE id = ?", groupId)
       .toArray();
-    return rows[0] ? this.toChatGroup(rows[0]) : null;
+    return rows[0] ? this.#toChatGroup(rows[0]) : null;
   }
 
-  private getChatGroupForThreadRow(threadId: string): ChatGroup | null {
+  #getChatGroupForThreadRow(threadId: string): ChatGroup | null {
     const rows = this.sql
       .exec(
         `SELECT g.*
@@ -1422,10 +1443,10 @@ export class UserDO extends DurableObject<DOEnv> {
         threadId,
       )
       .toArray();
-    return rows[0] ? this.toChatGroup(rows[0]) : null;
+    return rows[0] ? this.#toChatGroup(rows[0]) : null;
   }
 
-  private orderedThreadIds(groupId: string, isOpen: boolean): string[] {
+  #orderedThreadIds(groupId: string, isOpen: boolean): string[] {
     const rows = this.sql
       .exec<{ thread_id: string }>(
         `SELECT thread_id
@@ -1439,7 +1460,7 @@ export class UserDO extends DurableObject<DOEnv> {
     return rows.map((row) => row.thread_id);
   }
 
-  private getNextOpenPosition(groupId: string): number {
+  #getNextOpenPosition(groupId: string): number {
     const rows = this.sql
       .exec<{ position: number | null }>(
         "SELECT MAX(position) AS position FROM chat_group_members WHERE group_id = ? AND is_open = 1",
@@ -1449,7 +1470,7 @@ export class UserDO extends DurableObject<DOEnv> {
     return (rows[0]?.position ?? -1) + 1;
   }
 
-  private getMemberCount(groupId: string): number {
+  #getMemberCount(groupId: string): number {
     const rows = this.sql
       .exec<{ count: number }>(
         "SELECT COUNT(*) AS count FROM chat_group_members WHERE group_id = ?",
@@ -1459,7 +1480,7 @@ export class UserDO extends DurableObject<DOEnv> {
     return rows[0]?.count ?? 0;
   }
 
-  private getWorkspaceChatGroupCount(orgId: string, workspaceId: string): number {
+  #getWorkspaceChatGroupCount(orgId: string, workspaceId: string): number {
     const rows = this.sql
       .exec<{ count: number }>(
         `SELECT COUNT(*) AS count
@@ -1472,32 +1493,32 @@ export class UserDO extends DurableObject<DOEnv> {
     return rows[0]?.count ?? 0;
   }
 
-  private deleteGroupIfEmpty(groupId: string): void {
-    if (this.getMemberCount(groupId) > 0) return;
+  #deleteGroupIfEmpty(groupId: string): void {
+    if (this.#getMemberCount(groupId) > 0) return;
     this.sql.exec("DELETE FROM chat_group_members WHERE group_id = ?", groupId);
     this.sql.exec("DELETE FROM chat_groups WHERE id = ?", groupId);
   }
 
-  private summarizeChatGroup(group: ChatGroup): ChatGroupSummary {
+  #summarizeChatGroup(group: ChatGroup): ChatGroupSummary {
     return {
       ...group,
-      open_thread_ids: this.orderedThreadIds(group.id, true),
-      closed_thread_ids: this.orderedThreadIds(group.id, false),
+      open_thread_ids: this.#orderedThreadIds(group.id, true),
+      closed_thread_ids: this.#orderedThreadIds(group.id, false),
     };
   }
 
   getChatGroup(groupId: string): ChatGroup | null {
-    return this.getChatGroupRow(groupId);
+    return this.#getChatGroupRow(groupId);
   }
 
   getChatGroupForThread(threadId: string): ChatGroupSummary | null {
-    const group = this.getChatGroupForThreadRow(threadId);
-    return group ? this.summarizeChatGroup(group) : null;
+    const group = this.#getChatGroupForThreadRow(threadId);
+    return group ? this.#summarizeChatGroup(group) : null;
   }
 
   getChatGroupSummary(groupId: string): ChatGroupSummary | null {
-    const group = this.getChatGroupRow(groupId);
-    return group ? this.summarizeChatGroup(group) : null;
+    const group = this.#getChatGroupRow(groupId);
+    return group ? this.#summarizeChatGroup(group) : null;
   }
 
   listChatGroups(
@@ -1516,7 +1537,7 @@ export class UserDO extends DurableObject<DOEnv> {
         workspaceId,
       )
       .toArray()
-      .map((row) => this.toChatGroup(row));
+      .map((row) => this.#toChatGroup(row));
     const recentGroups = this.sql
       .exec(
         `SELECT *
@@ -1529,9 +1550,9 @@ export class UserDO extends DurableObject<DOEnv> {
         limit,
       )
       .toArray()
-      .map((row) => this.toChatGroup(row));
+      .map((row) => this.#toChatGroup(row));
     return [...pinnedGroups, ...recentGroups].map((group) =>
-      this.summarizeChatGroup(group),
+      this.#summarizeChatGroup(group),
     );
   }
 
@@ -1546,7 +1567,7 @@ export class UserDO extends DurableObject<DOEnv> {
         workspaceId,
       )
       .toArray()
-      .map((row) => this.toChatGroup(row));
+      .map((row) => this.#toChatGroup(row));
   }
 
   createChatGroup(
@@ -1556,10 +1577,10 @@ export class UserDO extends DurableObject<DOEnv> {
   ): ChatGroup {
     const now = Date.now();
     const id = crypto.randomUUID();
-    const name = this.normalizeChatGroupName(opts.name);
+    const name = this.#normalizeChatGroupName(opts.name);
     const lastActiveThreadId = opts.lastActiveThreadId?.trim() || null;
     const avatar = generateDefaultChatGroupAvatar({
-      groupIndex: this.getWorkspaceChatGroupCount(orgId, workspaceId),
+      groupIndex: this.#getWorkspaceChatGroupCount(orgId, workspaceId),
     });
     this.sql.exec(
       `INSERT INTO chat_groups
@@ -1575,7 +1596,7 @@ export class UserDO extends DurableObject<DOEnv> {
       avatar.color,
       avatar.content,
     );
-    return this.getChatGroupRow(id)!;
+    return this.#getChatGroupRow(id)!;
   }
 
   renameChatGroup(groupId: string, name: string): void {
@@ -1588,7 +1609,7 @@ export class UserDO extends DurableObject<DOEnv> {
   ): void {
     this.ctx.storage.transactionSync(() => {
       if (updates.name !== undefined) {
-        const nextName = this.normalizeChatGroupName(updates.name);
+        const nextName = this.#normalizeChatGroupName(updates.name);
         const nextState: ChatGroupIconGenerationState =
           isPlaceholderThreadTitle(nextName) ? "idle" : "queued";
         this.sql.exec(
@@ -1661,7 +1682,7 @@ export class UserDO extends DurableObject<DOEnv> {
     icon: string,
   ): ChatGroupAvatar | null {
     const content = normalizeChatGroupIconName(icon);
-    if (!content) return this.getChatGroupRow(groupId)?.avatar ?? null;
+    if (!content) return this.#getChatGroupRow(groupId)?.avatar ?? null;
     let avatar: ChatGroupAvatar | null = null;
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
@@ -1679,7 +1700,7 @@ export class UserDO extends DurableObject<DOEnv> {
         groupId,
         claimId,
       );
-      const group = this.getChatGroupRow(groupId);
+      const group = this.#getChatGroupRow(groupId);
       avatar = group?.avatar ?? null;
     });
     return avatar;
@@ -1689,7 +1710,7 @@ export class UserDO extends DurableObject<DOEnv> {
     threadId: string,
     requestedTrigger?: ChatGroupIconGenerationClaim["trigger"],
   ): ChatGroupIconGenerationClaim | null {
-    const group = this.getChatGroupForThreadRow(threadId);
+    const group = this.#getChatGroupForThreadRow(threadId);
     if (!group || isPlaceholderThreadTitle(group.name)) return null;
     const state = this.sql
       .exec<{ avatar_icon_generation_state: ChatGroupIconGenerationState }>(
@@ -1700,7 +1721,7 @@ export class UserDO extends DurableObject<DOEnv> {
     const trigger =
       requestedTrigger ??
       (state === "idle" ? "first_title" : "legacy_migration");
-    return this.claimChatGroupIconGeneration(
+    return this.#claimChatGroupIconGeneration(
       group.id,
       trigger,
       new Set(["idle", "queued", "generating"]),
@@ -1724,7 +1745,7 @@ export class UserDO extends DurableObject<DOEnv> {
         groupId,
         claimId,
       );
-      const group = this.getChatGroupRow(groupId);
+      const group = this.#getChatGroupRow(groupId);
       avatar = group?.avatar ?? null;
     });
     return avatar;
@@ -1792,7 +1813,7 @@ export class UserDO extends DurableObject<DOEnv> {
 
     const claims: ChatGroupIconGenerationClaim[] = [];
     for (const candidate of candidates) {
-      const claim = this.claimChatGroupIconGeneration(
+      const claim = this.#claimChatGroupIconGeneration(
         candidate.id,
         "legacy_migration",
         new Set(["queued", "generating"]),
@@ -1834,7 +1855,7 @@ export class UserDO extends DurableObject<DOEnv> {
     );
   }
 
-  private claimChatGroupIconGeneration(
+  #claimChatGroupIconGeneration(
     groupId: string,
     trigger: ChatGroupIconGenerationClaim["trigger"],
     allowedStates: ReadonlySet<ChatGroupIconGenerationState>,
@@ -1883,7 +1904,7 @@ export class UserDO extends DurableObject<DOEnv> {
         now,
         row.id,
       );
-      const avatar = this.getChatGroupRow(row.id)?.avatar;
+      const avatar = this.#getChatGroupRow(row.id)?.avatar;
       if (!avatar) return;
       claim = {
         id: row.id,
@@ -1910,14 +1931,14 @@ export class UserDO extends DurableObject<DOEnv> {
     opts: { position?: number; reopenIfClosed?: boolean } = {},
   ): void {
     this.ctx.storage.transactionSync(() => {
-      const group = this.getChatGroupRow(groupId);
+      const group = this.#getChatGroupRow(groupId);
       if (!group) throw new Error("Chat group not found");
       const now = Date.now();
-      const sourceGroup = this.getChatGroupForThreadRow(threadId);
+      const sourceGroup = this.#getChatGroupForThreadRow(threadId);
       const position =
         typeof opts.position === "number" && Number.isFinite(opts.position)
           ? Math.max(0, Math.floor(opts.position))
-          : this.getNextOpenPosition(groupId);
+          : this.#getNextOpenPosition(groupId);
       this.sql.exec("DELETE FROM chat_group_members WHERE thread_id = ?", threadId);
       this.sql.exec(
         `INSERT INTO chat_group_members
@@ -1936,7 +1957,7 @@ export class UserDO extends DurableObject<DOEnv> {
         groupId,
       );
       if (sourceGroup && sourceGroup.id !== groupId) {
-        this.deleteGroupIfEmpty(sourceGroup.id);
+        this.#deleteGroupIfEmpty(sourceGroup.id);
       }
     });
   }
@@ -1960,7 +1981,7 @@ export class UserDO extends DurableObject<DOEnv> {
   ): { group: ChatGroup } {
     let group: ChatGroup | null = null;
     this.ctx.storage.transactionSync(() => {
-      const sourceGroup = this.getChatGroupForThreadRow(threadId);
+      const sourceGroup = this.#getChatGroupForThreadRow(threadId);
       group = this.createChatGroup(orgId, workspaceId, {
         name: opts.name,
         lastActiveThreadId: threadId,
@@ -1976,7 +1997,7 @@ export class UserDO extends DurableObject<DOEnv> {
         now,
       );
       if (sourceGroup && sourceGroup.id !== group.id) {
-        this.deleteGroupIfEmpty(sourceGroup.id);
+        this.#deleteGroupIfEmpty(sourceGroup.id);
       }
     });
     return { group: group! };
@@ -1984,7 +2005,7 @@ export class UserDO extends DurableObject<DOEnv> {
 
   closeThreadTab(threadId: string): void {
     this.ctx.storage.transactionSync(() => {
-      const group = this.getChatGroupForThreadRow(threadId);
+      const group = this.#getChatGroupForThreadRow(threadId);
       if (!group) return;
       const now = Date.now();
       this.sql.exec(
@@ -1993,8 +2014,8 @@ export class UserDO extends DurableObject<DOEnv> {
         threadId,
       );
       const nextActive =
-        this.orderedThreadIds(group.id, true)[0] ??
-        this.orderedThreadIds(group.id, false)[0] ??
+        this.#orderedThreadIds(group.id, true)[0] ??
+        this.#orderedThreadIds(group.id, false)[0] ??
         null;
       this.sql.exec(
         "UPDATE chat_groups SET last_active_thread_id = ? WHERE id = ?",
@@ -2006,12 +2027,12 @@ export class UserDO extends DurableObject<DOEnv> {
 
   reopenThreadTab(threadId: string, opts: { position?: number } = {}): void {
     this.ctx.storage.transactionSync(() => {
-      const group = this.getChatGroupForThreadRow(threadId);
+      const group = this.#getChatGroupForThreadRow(threadId);
       if (!group) return;
       const position =
         typeof opts.position === "number" && Number.isFinite(opts.position)
           ? Math.max(0, Math.floor(opts.position))
-          : this.getNextOpenPosition(group.id);
+          : this.#getNextOpenPosition(group.id);
       this.sql.exec(
         "UPDATE chat_group_members SET is_open = 1, position = ?, closed_at = NULL WHERE thread_id = ?",
         position,
@@ -2027,7 +2048,7 @@ export class UserDO extends DurableObject<DOEnv> {
 
   reorderThreadTabs(groupId: string, orderedIds: string[]): void {
     this.ctx.storage.transactionSync(() => {
-      const group = this.getChatGroupRow(groupId);
+      const group = this.#getChatGroupRow(groupId);
       if (!group) throw new Error("Chat group not found");
       orderedIds.forEach((threadId, index) => {
         this.sql.exec(
@@ -2064,7 +2085,7 @@ export class UserDO extends DurableObject<DOEnv> {
   ): ChatGroupSummary {
     let group: ChatGroup | null = null;
     this.ctx.storage.transactionSync(() => {
-      group = this.getChatGroupForThreadRow(threadId);
+      group = this.#getChatGroupForThreadRow(threadId);
       const now = Date.now();
       if (!group) {
         group = this.createChatGroup(orgId, workspaceId, {
@@ -2093,14 +2114,14 @@ export class UserDO extends DurableObject<DOEnv> {
             group.id,
           );
         }
-        group = this.getChatGroupRow(group.id);
+        group = this.#getChatGroupRow(group.id);
       }
     });
-    return this.summarizeChatGroup(group!);
+    return this.#summarizeChatGroup(group!);
   }
 
   touchGroupForThread(threadId: string, at: number = Date.now()): void {
-    const group = this.getChatGroupForThreadRow(threadId);
+    const group = this.#getChatGroupForThreadRow(threadId);
     if (!group) return;
     this.sql.exec(
       "UPDATE chat_groups SET last_active_thread_id = ?, updated_at = ? WHERE id = ?",
@@ -2143,22 +2164,22 @@ export class UserDO extends DurableObject<DOEnv> {
 
   removeThreadMembership(threadId: string): void {
     this.ctx.storage.transactionSync(() => {
-      const group = this.getChatGroupForThreadRow(threadId);
+      const group = this.#getChatGroupForThreadRow(threadId);
       this.sql.exec("DELETE FROM chat_group_members WHERE thread_id = ?", threadId);
       this.sql.exec("DELETE FROM chat_thread_views WHERE thread_id = ?", threadId);
-      if (group) this.deleteGroupIfEmpty(group.id);
+      if (group) this.#deleteGroupIfEmpty(group.id);
     });
   }
 
   pruneMissingThreads(threadIds: string[]): void {
     this.ctx.storage.transactionSync(() => {
       for (const threadId of threadIds) {
-        const group = this.getChatGroupForThreadRow(threadId);
+        const group = this.#getChatGroupForThreadRow(threadId);
         this.sql.exec(
           "DELETE FROM chat_group_members WHERE thread_id = ?",
           threadId,
         );
-        if (group) this.deleteGroupIfEmpty(group.id);
+        if (group) this.#deleteGroupIfEmpty(group.id);
       }
     });
   }
@@ -2167,10 +2188,10 @@ export class UserDO extends DurableObject<DOEnv> {
     threadId: string,
     title: string,
   ): void {
-    const name = this.normalizeChatGroupName(title);
+    const name = this.#normalizeChatGroupName(title);
     if (!name) return;
     this.ctx.storage.transactionSync(() => {
-      const group = this.getChatGroupForThreadRow(threadId);
+      const group = this.#getChatGroupForThreadRow(threadId);
       if (!group) return;
       const rows = this.sql
         .exec<{ count: number }>(
@@ -2231,6 +2252,16 @@ export class UserDO extends DurableObject<DOEnv> {
   async linkOAuthProvider(
     provider: OAuthProvider,
     providerId: string,
+    capability: DoRpcCapability,
+  ): Promise<UserOAuthProvider> {
+    // Linking a provider subject lets that identity log in as this user.
+    await assertDoRpcCapability(this.env, "UserDO.linkOAuthProvider", capability);
+    return this.#linkOAuthProvider(provider, providerId);
+  }
+
+  async #linkOAuthProvider(
+    provider: OAuthProvider,
+    providerId: string,
   ): Promise<UserOAuthProvider> {
     // Keep the check and write synchronous within this object. A second login
     // must not replace a provider subject after an earlier lookup raced.
@@ -2267,8 +2298,10 @@ export class UserDO extends DurableObject<DOEnv> {
     id: string,
     email: string,
     name: string | null,
+    capability: DoRpcCapability,
   ): Promise<User> {
-    if (!canCreateEnterpriseSsoUser(email, this.superuserAllowlist())) {
+    await assertDoRpcCapability(this.env, "UserDO.createUserFromEnterpriseSso", capability);
+    if (!canCreateEnterpriseSsoUser(email, this.#superuserAllowlist())) {
       throw new Error("enterprise_sso_superuser_forbidden");
     }
     const existing = await this.getProfile();
@@ -2296,7 +2329,7 @@ export class UserDO extends DurableObject<DOEnv> {
       is_orphaned: false,
       orphaned_at: null,
     };
-    await this.setProfile(profile);
+    await this.#setProfile(profile);
     await this.updateOnboarding({ completed_at: now });
     return profile;
   }
@@ -2310,11 +2343,14 @@ export class UserDO extends DurableObject<DOEnv> {
     name: string | null,
     provider: OAuthProvider,
     providerId: string,
-    signupIp: string | null = null,
+    signupIp: string | null,
+    capability: DoRpcCapability,
   ): Promise<User> {
+    // Creates the user AND links the provider subject.
+    await assertDoRpcCapability(this.env, "UserDO.createUserFromOAuth", capability);
     const now = Date.now();
     const avatar = generateDefaultAvatar(name || email);
-    const allowlist = this.superuserAllowlist();
+    const allowlist = this.#superuserAllowlist();
     const profile: User = {
       id,
       email,
@@ -2327,8 +2363,8 @@ export class UserDO extends DurableObject<DOEnv> {
       orphaned_at: null,
     };
 
-    await this.setProfile(profile);
-    await this.linkOAuthProvider(provider, providerId);
+    await this.#setProfile(profile);
+    await this.#linkOAuthProvider(provider, providerId);
     if (signupIp) {
       this.setSignupIp(signupIp);
     }
@@ -2348,11 +2384,12 @@ export class UserDO extends DurableObject<DOEnv> {
    * Permanently delete all data in this UserDO.
    * Wipes profile, org memberships, OAuth providers, onboarding, and password.
    */
-  async hardDeleteUser(): Promise<void> {
-    this.deleteUserIdentity();
+  async hardDeleteUser(capability: DoRpcCapability): Promise<void> {
+    await assertDoRpcCapability(this.env, "UserDO.hardDeleteUser", capability);
+    this.#deleteUserIdentity();
   }
 
-  private deleteUserIdentity(): void {
+  #deleteUserIdentity(): void {
     this.sql.exec("DELETE FROM profile");
     this.sql.exec("DELETE FROM orgs");
     this.sql.exec("DELETE FROM oauth_providers");
@@ -2367,7 +2404,7 @@ export class UserDO extends DurableObject<DOEnv> {
 
   // Test helper RPC: expose the current schema version used by migration logic.
   async getSchemaVersion(): Promise<number> {
-    return this.getSchemaVersionValue();
+    return this.#getSchemaVersionValue();
   }
 }
 

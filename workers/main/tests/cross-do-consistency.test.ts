@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * Cross-DO consistency tests using Cloudflare Vitest pool
  */
@@ -217,7 +218,7 @@ describe('cross-DO consistency', () => {
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
     let caughtError: unknown;
     try {
-      await orgStub.transferOwnership(ownerId, ownerId);
+      await orgStub.transferOwnership(ownerId, ownerId, await doCap("OrgDO.transferOwnership"));
     } catch (error) {
       caughtError = error;
     }

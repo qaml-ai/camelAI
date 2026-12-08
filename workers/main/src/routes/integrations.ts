@@ -633,6 +633,7 @@ export async function handleRemoteMcpOAuthCallback({
         tokenExpiresAt,
       },
       stateData.user_id,
+      await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
     );
 
     if (hasConnectionSetupPromptContext(stateData)) {
@@ -931,6 +932,7 @@ export async function handleSlackOAuthCallback({
         requestedReauthId,
         { name, config: JSON.stringify(slackConfig), credentialsEncrypted: encrypted },
         stateData.user_id,
+        await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
       );
     } else {
       await owner.orgStub.createWorkspaceIntegration(
@@ -943,6 +945,9 @@ export async function handleSlackOAuthCallback({
         JSON.stringify(slackConfig),
         encrypted,
         stateData.user_id,
+        undefined,
+        undefined,
+        await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegration"),
       );
     }
 
@@ -973,6 +978,7 @@ export async function handleSlackOAuthCallback({
                   credentialsEncrypted: existingIntegration.credentials_encrypted,
                 },
                 stateData.user_id,
+                await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
               )
               .catch(() => {});
           } else if (!requestedReauthId) {
@@ -981,6 +987,7 @@ export async function handleSlackOAuthCallback({
                 stateData.workspace_id,
                 integrationId,
                 stateData.user_id,
+                await mintDoRpcCapability(env, "OrgDO.deleteWorkspaceIntegration"),
               )
               .catch(() => {});
           }
@@ -1646,6 +1653,7 @@ async function completeTelegramSetup(
     setup.integrationId,
     { config: JSON.stringify(nextConfig) },
     setup.userId,
+    await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
   );
 
   const binding: TelegramChatBinding = {
@@ -2374,6 +2382,7 @@ export async function handleNotionOAuthCallback({
           tokenExpiresAt,
         },
         stateData.user_id,
+        await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
       );
     } else {
       await owner.orgStub.createWorkspaceIntegration(
@@ -2387,6 +2396,8 @@ export async function handleNotionOAuthCallback({
         encrypted,
         stateData.user_id,
         tokenExpiresAt, // Pass expiry for alarm scheduling
+        undefined,
+        await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegration"),
       );
     }
 
@@ -2593,6 +2604,7 @@ export async function handleGoogleAnalyticsOAuthCallback({
         requestedReauthId,
         { name, config, credentialsEncrypted: credentials, tokenExpiresAt: expiresAt },
         stateData.user_id,
+        await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
       );
     } else {
       await owner.orgStub.createWorkspaceIntegration(
@@ -2606,6 +2618,8 @@ export async function handleGoogleAnalyticsOAuthCallback({
         credentials,
         stateData.user_id,
         expiresAt,
+        undefined,
+        await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegration"),
       );
     }
     if (hasConnectionSetupPromptContext(stateData)) {
@@ -2800,6 +2814,7 @@ export async function handleSalesforceOAuthCallback({
         requestedReauthId,
         { name, config: JSON.stringify(config), credentialsEncrypted: encrypted },
         stateData.user_id,
+        await mintDoRpcCapability(env, "OrgDO.updateWorkspaceIntegration"),
       );
     } else {
       await owner.orgStub.createWorkspaceIntegration(
@@ -2812,6 +2827,9 @@ export async function handleSalesforceOAuthCallback({
         JSON.stringify(config),
         encrypted,
         stateData.user_id,
+        undefined,
+        undefined,
+        await mintDoRpcCapability(env, "OrgDO.createWorkspaceIntegration"),
       );
     }
 

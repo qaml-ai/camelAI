@@ -21,6 +21,7 @@ import { dynamicWorkerCpuMs } from './cpu-policy';
 import { emitAppUsageMetric, isQuotaExceededError, observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from './quota-policy';
 
 export interface EdgeDispatchEnv extends AppTierQuotaEnv, UserAppCostControlsEnv {
+  DO_RPC_CAPABILITY_KEY: string;
   APP_KV?: KVNamespace;
   R2_BUCKET?: R2Bucket;
   ORG?: DurableObjectNamespace<OrgDO>;

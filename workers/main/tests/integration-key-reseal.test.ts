@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * OrgDO.resealIntegrationCredentials / WorkspaceDO.resealLegacyIntegrations:
  * every sealed store moves to the INTEGRATION_KEY_PRIMARY kid with the
@@ -69,7 +70,7 @@ async function seedOrg() {
   const wsIntegrationId = crypto.randomUUID();
   await wsStub.createIntegration(
     wsIntegrationId, 'airtable', 'Airtable legacy', 'saas', 'api_key', '{}',
-    await legacySeal({ api_key: 'ws-legacy-key' }), userId,
+    await legacySeal({ api_key: 'ws-legacy-key' }), userId, undefined, await doCap('WorkspaceDO.createIntegration'),
   );
 
   // A — one live and one soft-deleted OrgDO integration (raw rows, so nothing hydrates yet).
@@ -91,11 +92,12 @@ async function seedOrg() {
   });
 
   // B, C — BYOK and the OpenAI subscription.
-  await orgStub.setLlmProviderConfig('anthropic', await legacySeal({ api_key: 'sk-ant-byok' }), '{}', userId);
+  await orgStub.setLlmProviderConfig('anthropic', await legacySeal({ api_key: 'sk-ant-byok' }), '{}', userId, await doCap("OrgDO.setLlmProviderConfig"));
   await orgStub.setOpenAiSubscription(
     await legacySeal({ access_token: 'oa-at', refresh_token: 'oa-rt', account_id: 'acct', expires_at: Date.now() + 3_600_000 }),
     'owner@example.com',
     'plus',
+    await doCap("OrgDO.setOpenAiSubscription"),
   );
 
   // D — app env vars (sealed inside OrgDO, legacy since no primary) + its KV env_version.
@@ -109,6 +111,7 @@ async function seedOrg() {
       { key: 'PLAIN_B', value: 'plain-b', isSecret: false },
     ],
     userId,
+    await doCap("OrgDO.setAppEnvVars"),
   );
   const envVersion = JSON.parse((await testEnv.APP_KV.get(kvKey))!).env_version as number;
 
@@ -131,6 +134,7 @@ async function seedOrg() {
       updated_by: userId,
     },
     userId,
+    await doCap("OrgDO.setSsoConfig"),
   );
 
   return { org, orgStub, wsStub, defaultWorkspaceId, wsIntegrationId, liveId, deletedId, kvKey, envVersion };

@@ -40,7 +40,7 @@ export interface AIVirtualBindingEnv extends SelfhostAiProviderEnv {
   // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
   INTEGRATION_KEYRING?: string;
   INTEGRATION_KEY_PRIMARY?: string;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   OBSERVABILITY_EVENTS?: AnalyticsEngineDataset;
 }
 

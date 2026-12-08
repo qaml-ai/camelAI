@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * OrgDO rows for threads that run directly on the hosted agent runtime
  * (plans/runtime-threads-direct.md): `thread_runtime` and `thread_ui_state`.
@@ -219,7 +220,7 @@ describe('OrgDO thread_runtime', () => {
     const orgDel = await freshThread();
     await orgDel.orgStub.pinThreadRuntime(orgDel.threadId, null, 'v2');
     await orgDel.orgStub.setThreadRuntimeAgent(orgDel.threadId, { agentId: 'agt_v2_org', model: 'm', keyScope: null });
-    await expect(orgDel.orgStub.hardDeleteOrg(orgDel.userId)).resolves.toBeUndefined();
+    await expect(orgDel.orgStub.hardDeleteOrg(orgDel.userId, await doCap("OrgDO.hardDeleteOrg"))).resolves.toBeUndefined();
     expect(await orgDel.orgStub.getThreadRuntime(orgDel.threadId)).toBeNull();
   });
 });

@@ -123,7 +123,7 @@ export interface Env
   INTEGRATION_KEY_PRIMARY?: string;
   /** "1" lets the integration key reseal backfill write and the cron advance it (integration-key-reseal.ts). Off by default. */
   INTEGRATION_KEY_RESEAL_ENABLED?: string;
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   // Hosted agent runtime (routes/agent-mcp.ts): the tenant its identity tokens
   // must name, and the audience to expect when sitting behind a proxy.
   // AGENT_RUNTIME_URL (its JWKS) is on ChatEnv.

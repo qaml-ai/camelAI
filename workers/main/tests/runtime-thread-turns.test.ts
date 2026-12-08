@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * Sends to threads that run directly on the hosted agent runtime
  * (plans/runtime-threads-direct.md §4.2), against a real OrgDO and a fake
@@ -95,7 +96,7 @@ async function runtimeThread() {
   const { org, defaultWorkspaceId } = await createOrg(testEnv, "Runtime Org", userId);
   const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
   const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
-  await orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), userId);
+  await orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), userId, await doCap("OrgDO.setLlmProviderConfig"));
   const thread = await orgStub.createThread(defaultWorkspaceId as string, "Runtime thread", userId);
   await orgStub.pinThreadRuntime(thread.id);
   const context = {
@@ -526,6 +527,7 @@ describe("pinNewThreadToRuntime", () => {
       encrypted,
       stringifyStoredLlmProviderConfig({ custom_base_url: baseUrl, custom_api: "openai-completions", custom_model_id: "house-model" }),
       setup.sender.userId,
+      await doCap("OrgDO.setLlmProviderConfig"),
     );
     const thread = await setup.orgStub.createThread(setup.context.workspaceId, "Custom", setup.sender.userId);
     return { setup, thread, context: { ...setup.context, threadId: thread.id } };
@@ -642,7 +644,7 @@ describe("the usual send", () => {
 
   it("sends each run the budget left now, and never reconfigures the agent for it", async () => {
     const setup = await runtimeThread();
-    await setup.orgStub.setUserLlmUsageLimits(setup.sender.userId, [{ window_hours: 24, limit_usd: 5 }]);
+    await setup.orgStub.setUserLlmUsageLimits(setup.sender.userId, [{ window_hours: 24, limit_usd: 5 }], undefined, await doCap("OrgDO.setUserLlmUsageLimits"));
     let calls = fakeRuntime();
     await send(setup, "first", "cm_s1");
     expect(calls.find((call) => call.path === "/v1/agents")!.body).not.toHaveProperty("spendLimit");

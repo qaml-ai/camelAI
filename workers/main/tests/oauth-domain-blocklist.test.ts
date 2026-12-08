@@ -14,6 +14,7 @@ const { getOrCreateUserFromOAuth } = await import('../src/services/oauth.js');
 
 describe('oauth email domain blocklist', () => {
   let env: {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
     EMAIL_TO_USER: {
       get: ReturnType<typeof vi.fn>;
       put: ReturnType<typeof vi.fn>;
@@ -28,6 +29,7 @@ describe('oauth email domain blocklist', () => {
     vi.clearAllMocks();
 
     env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
       EMAIL_TO_USER: {
         get: vi.fn(),
         put: vi.fn(),

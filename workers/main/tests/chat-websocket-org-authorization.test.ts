@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from 'vitest';
 import { env } from 'cloudflare:test';
 
@@ -139,7 +140,8 @@ describe('OrgDO chat WebSocket authorization', () => {
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
     await orgStub.addMember(jitMemberId, 'member', ownerId, {
       workspaceAccessDefault: 'none',
-    });
+    },
+    await doCap("OrgDO.addMember"),);
 
     const thread = await orgStub.createThread(
       defaultWorkspaceId,

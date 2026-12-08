@@ -242,6 +242,7 @@ describe("applyCreditsCheckoutCompleted discount handling", () => {
 
     return {
       env: {
+        DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
         ORG: {
           idFromName: vi.fn((id: string) => id),
           get: vi.fn(() => ({ applyCreditCheckout })),
@@ -271,7 +272,7 @@ describe("applyCreditsCheckoutCompleted discount handling", () => {
       },
     });
 
-    expect(applyCreditCheckout).toHaveBeenCalledWith("cs_discount_tax", 5000, "cus_1");
+    expect(applyCreditCheckout).toHaveBeenCalledWith("cs_discount_tax", 5000, "cus_1", expect.any(String));
     expect(org?.billing_credit_purchase_total_cents).toBe(5000);
   });
 
@@ -319,7 +320,7 @@ describe("applyCreditsCheckoutCompleted discount handling", () => {
       },
     });
 
-    expect(applyCreditCheckout).toHaveBeenCalledWith("cs_tax_only", 2500, "cus_1");
+    expect(applyCreditCheckout).toHaveBeenCalledWith("cs_tax_only", 2500, "cus_1", expect.any(String));
   });
 
   it("caps credited amount at amount_total when total_details is absent", async () => {
@@ -342,6 +343,7 @@ describe("applyCreditsCheckoutCompleted discount handling", () => {
       "cs_no_details_discount",
       4000,
       "cus_1",
+      expect.any(String),
     );
   });
 });

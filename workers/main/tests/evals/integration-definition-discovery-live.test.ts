@@ -1,3 +1,4 @@
+import { doCap } from '../test-helpers';
 import { env } from "cloudflare:test";
 import { describe, it } from "vitest";
 
@@ -107,6 +108,7 @@ describe("imported integration definition discovery agent eval", () => {
         definition.source,
         definition.sourceUrl,
         userId,
+        await doCap("OrgDO.createWorkspaceIntegrationDefinition"),
       );
       await orgStub.createWorkspaceIntegration(
         defaultWorkspaceId,
@@ -127,6 +129,7 @@ describe("imported integration definition discovery agent eval", () => {
         userId,
         null,
         definitionId,
+        await doCap("OrgDO.createWorkspaceIntegration"),
       );
 
       await configureEvalModel(testEnv, orgStub, userId);

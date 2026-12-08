@@ -3,7 +3,7 @@ import { Await, useLoaderData } from 'react-router';
 import type { Route } from './+types/_app.apps';
 import { requireAuthContext } from '@/lib/auth.server';
 import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
-import { type AuthEnv } from '@/lib/auth-helpers';
+import { getAuthEnv } from '@/lib/auth-helpers';
 import {
   setWorkerScriptPublic,
   deleteWorkerScript,
@@ -79,17 +79,6 @@ async function loadOrgAppUsageMap(
   }
 }
 
-function getAuthEnv(env: CloudflareEnv): AuthEnv {
-  return {
-    USER: env.USER as AuthEnv['USER'],
-    ORG: env.ORG as AuthEnv['ORG'],
-    WORKSPACE: env.WORKSPACE as AuthEnv['WORKSPACE'],
-    SESSIONS: env.SESSIONS,
-    EMAIL_TO_USER: env.EMAIL_TO_USER,
-    APP_KV: env.APP_KV,
-    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
-  };
-}
 
 export function meta() {
   return [

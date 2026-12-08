@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 import { handleAdminApi } from "../src/routes/admin/index";
@@ -41,7 +42,7 @@ describe("admin per-user LLM usage routes", () => {
       "Zero Usage Member",
     );
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    await orgStub.addMember(zeroUsageUserId, "member", userId);
+    await orgStub.addMember(zeroUsageUserId, "member", userId, undefined, await doCap("OrgDO.addMember"));
     const now = Date.now();
 
     const pricingResponse = await request(`/orgs/${org.id}/usage/pricing`, {

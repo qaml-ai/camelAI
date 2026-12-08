@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { handleAdminApi } from "../src/routes/admin/index";
@@ -53,7 +54,8 @@ describe("admin API user credits route", () => {
     await orgStub.updateBillingState({
       billing_credit_purchase_total_cents: 1000,
       billing_credit_grant_total_cents: 2000,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     await orgStub.recordUsage({
       model: "test-model",
       provider: "test",

@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
@@ -89,7 +90,8 @@ describe("OrgDO capability allowances", () => {
     await orgStub.updateBillingState({
       billing_plan: "enterprise",
       billing_status: "enterprise",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
 
     await expect(orgStub.consumeCapabilityAllowance({
       capability: "research",

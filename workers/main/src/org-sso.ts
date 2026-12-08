@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import type { OrgDO } from "./auth.js";
 import { ENTERPRISE_OIDC_AUTH_SOURCE } from "./signed-session.js";
 import { validateRemoteMcpUrl } from "../../../src/lib/remote-mcp.js";
@@ -186,7 +187,7 @@ export function buildOrgSsoPublicConfig(
 
 /** Revalidate revocable local constraints without contacting the IdP on every request. */
 export async function validateOrgSsoSession(
-  env: { ORG: DurableObjectNamespace<OrgDO> },
+  env: { ORG: DurableObjectNamespace<OrgDO>; DO_RPC_CAPABILITY_KEY: string },
   session: {
     auth_source?: string | null;
     user_id?: string | null;
@@ -212,7 +213,7 @@ export async function validateOrgSsoSession(
   const orgStub = env.ORG.get(env.ORG.idFromName(session.org_id));
   const [org, config, member] = await Promise.all([
     orgStub.getInfo(),
-    orgStub.getSsoConfig(),
+    orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig")),
     orgStub.getMember(session.user_id ?? ""),
   ]);
   return Boolean(

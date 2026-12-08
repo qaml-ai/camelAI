@@ -26,6 +26,7 @@ function buildAuthEnv() {
   };
 
   const env = {
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     ORG: {
       idFromName(id: string) {
         return id;

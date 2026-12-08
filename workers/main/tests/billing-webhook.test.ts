@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { STRIPE_API_VERSION } from "../../../src/lib/billing.server";
@@ -133,7 +134,8 @@ describe("Stripe paid-invoice webhook routing", () => {
       billing_subscription_id: "sub_webhook_initial",
       billing_subscription_status: "active",
       billing_credit_grant_total_cents: 0,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const invoiceId = `in_webhook_initial_${crypto.randomUUID()}`;
     vi.stubGlobal(
       "fetch",
@@ -281,7 +283,8 @@ describe("Stripe paid-invoice webhook routing", () => {
       billing_subscription_id: "sub_webhook_migration",
       billing_subscription_status: "active",
       billing_credit_grant_total_cents: 0,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const invoiceId = `in_webhook_migration_${crypto.randomUUID()}`;
     const customerMetadata: Record<string, string> = {
       org_id: org.id,
@@ -630,7 +633,8 @@ describe("Stripe subscription webhook ordering", () => {
       billing_customer_id: "cus_order_test",
       billing_subscription_id: subscriptionId,
       billing_subscription_status: "active",
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     return { org, orgStub, subscriptionId };
   }
 
@@ -673,7 +677,8 @@ describe("Stripe subscription webhook ordering", () => {
           billing_plan: "starter",
           billing_subscription_id: scenario === "trial to active" ? subscriptionId : missingId,
           billing_subscription_status: scenario === "trial to active" ? "trialing" : "active",
-        });
+        },
+        await doCap("OrgDO.updateBillingState"),);
       }
       const initial = await orgStub.getInfo();
       const incoming = {
@@ -784,7 +789,8 @@ describe("Stripe subscription webhook ordering", () => {
     await orgStub.updateBillingState({
       billing_credit_purchase_total_cents: 1700,
       billing_credit_grant_total_cents: 2100,
-    });
+    },
+    await doCap("OrgDO.updateBillingState"),);
     const before = await orgStub.getInfo();
     const oldId = `sub_old_${crypto.randomUUID()}`;
     const oldSubscription = subscription(org.id, oldId, "canceled");

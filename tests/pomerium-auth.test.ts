@@ -24,6 +24,8 @@ const JWKS_URL = "https://authenticate.example.com/.well-known/pomerium/jwks.jso
 
 function pomeriumEnv(values: Partial<PomeriumEnv> = {}): PomeriumEnv {
   return {
+    // Minted by the auth flow for gated OrgDO/UserDO writes.
+    ...({ DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key" } as object),
     APP_KV: {} as KVNamespace,
     ...values,
   };
@@ -81,6 +83,7 @@ function authEnvWithExistingOrg() {
 
   return {
     env: {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       APP_KV: {
         get: vi.fn(async (key: string) => kv.get(key) ?? null),
         put: vi.fn(async (key: string, value: string) => {
@@ -132,6 +135,7 @@ function authEnvWithMissingOrg() {
 
   return {
     env: {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       APP_KV: {
         get: vi.fn(async () => null),
         put: vi.fn(async () => undefined),
@@ -285,6 +289,7 @@ describe("Pomerium auth", () => {
       "user-1",
       "admin",
       "pomerium",
+      expect.any(String),
     );
     expect(userStub.updateOrgRole).toHaveBeenCalledWith("org-austin", "admin");
   });

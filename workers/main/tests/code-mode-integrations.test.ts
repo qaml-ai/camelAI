@@ -303,6 +303,7 @@ describe('CodeModeIntegrations', () => {
         credentialsEncrypted: expect.any(String),
       }),
       'user_1',
+      expect.any(String),
     );
   });
 
@@ -335,6 +336,7 @@ describe('CodeModeIntegrations', () => {
         credentialsEncrypted: expect.any(String),
       }),
       'user_1',
+      expect.any(String),
     );
   });
 
@@ -367,6 +369,7 @@ describe('CodeModeIntegrations', () => {
         credentialsEncrypted: expect.any(String),
       }),
       'user_1',
+      expect.any(String),
     );
   });
 

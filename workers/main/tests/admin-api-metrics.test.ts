@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { describe, expect, it, vi } from 'vitest';
 import { env } from 'cloudflare:test';
 import { handleAdminApi } from '../src/routes/admin/index';
@@ -730,12 +731,14 @@ describe('admin API metrics routes', () => {
       encrypted,
       JSON.stringify({}),
       userId,
+      await doCap("OrgDO.setLlmProviderConfig"),
     );
     await secondOrgStub.setLlmProviderConfig(
       'openrouter',
       secondEncrypted,
       JSON.stringify({}),
       userId,
+      await doCap("OrgDO.setLlmProviderConfig"),
     );
     await waitForAdminIndexOrgLlmProvider(org.id, 'openrouter');
     await waitForAdminIndexOrgLlmProvider(secondOrg.id, 'openrouter');

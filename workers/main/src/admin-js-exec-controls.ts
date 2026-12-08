@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import type { Organization } from "../../../src/types.js";
 import {
   createOrg,
@@ -192,7 +193,7 @@ export async function createAdminJsExecActor(
     workspaceId = createdOrg.defaultWorkspaceId;
 
     const userStub = env.USER.get(env.USER.idFromName(userId));
-    const verified = await userStub.markEmailVerified();
+    const verified = await userStub.markEmailVerified(await mintDoRpcCapability(env, "UserDO.markEmailVerified"));
     if (!verified?.email_verified_at) {
       throw new Error("Failed to verify the created actor email");
     }
@@ -434,7 +435,7 @@ export async function setAdminJsExecAvailableCredits(
       env.ORG.idFromName(orgId),
     ).updateBillingState({
       billing_credit_grant_total_cents: nextGrant,
-    });
+    }, await mintDoRpcCapability(env, "OrgDO.updateBillingState"));
     if (!updated) throw new Error(`Organization not found: ${orgId}`);
     const current = await getAdminJsExecBillingSnapshot(env, orgId);
     if (current.available_credits_cents !== cents) {

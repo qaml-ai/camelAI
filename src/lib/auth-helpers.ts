@@ -29,7 +29,7 @@ export interface AuthEnv {
   APP_KV: KVNamespace;
   TOKEN_SIGNING_SECRET: string;
   /** Mints capabilities for sensitive OrgDO/WorkspaceDO RPC methods (do-rpc-capability.ts). */
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   CF_ACCOUNT_ID?: string;
   CF_DISPATCH_NAMESPACE?: string;
   /** Comma/whitespace-separated bootstrap superuser emails (optional secret). */

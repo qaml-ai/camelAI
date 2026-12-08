@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../lib/do-rpc-capability";
 import type { AppLoadContext } from "react-router";
 import { getEnv } from "@/lib/cloudflare.server";
 import { createSessionCookieHeader } from "@/lib/cookies.server";
@@ -67,7 +68,7 @@ export async function loader({
     return redirectWithParams(request, "/banned", {});
   }
 
-  await userStub.markEmailVerified();
+  await userStub.markEmailVerified(await mintDoRpcCapability(env, "UserDO.markEmailVerified"));
 
   const authEnv = getAuthEnv(env);
   const orgs = await getUserOrgs(authEnv, payload.user_id);

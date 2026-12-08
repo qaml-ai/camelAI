@@ -1,3 +1,4 @@
+import { gateEntrypointMethods, mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 /**
  * OAuth-protected remote MCP server for the admin API.
  */
@@ -957,20 +958,23 @@ export class AdminJsExecDoBinding extends WorkerEntrypoint<Env> {
   }
 }
 
-function createAdminJsExecDoBridge(
+// Loopback-only; any Worker in the account could otherwise bind it by name.
+gateEntrypointMethods(AdminJsExecDoBinding, "AdminJsExecDoBinding.props");
+
+async function createAdminJsExecDoBridge(
   ctx: ExecutionContext,
   env: Env,
-): { binding: AdminJsExecDoBridge; namespaces: string[] } | null {
+): Promise<{ binding: AdminJsExecDoBridge; namespaces: string[] } | null> {
   const factory = (ctx as unknown as {
     exports?: {
-      AdminJsExecDoBinding?: (options?: { props?: Record<string, never> }) => AdminJsExecDoBridge;
+      AdminJsExecDoBinding?: (options: { props: { capability: string } }) => AdminJsExecDoBridge;
     };
   }).exports?.AdminJsExecDoBinding;
   if (typeof factory !== "function") {
     return null;
   }
   return {
-    binding: factory({ props: {} }),
+    binding: factory({ props: { capability: await mintDoRpcCapability(env, "AdminJsExecDoBinding.props") } }),
     namespaces: adminJsExecNamespaceNames(env),
   };
 }
@@ -978,6 +982,8 @@ function createAdminJsExecDoBridge(
 type AdminJsExecRuntimeProps = {
   adminUserId: string;
   baseUrl: string;
+  /** "AdminJsExecRuntimeBinding.props" capability; see gateEntrypointMethods. */
+  capability: string;
 };
 
 type AdminJsExecActor = {
@@ -1500,11 +1506,15 @@ export class AdminJsExecRuntimeBinding extends WorkerEntrypoint<
   }
 }
 
-function createAdminJsExecRuntimeBridge(
+// Loopback-only: fetchAdmin runs the admin API without a credential check.
+gateEntrypointMethods(AdminJsExecRuntimeBinding, "AdminJsExecRuntimeBinding.props");
+
+async function createAdminJsExecRuntimeBridge(
   ctx: ExecutionContext,
+  env: Env,
   grant: AdminMcpTokenGrantRecord,
   baseUrl: string,
-): AdminJsExecRuntimeBridge | null {
+): Promise<AdminJsExecRuntimeBridge | null> {
   const factory = (ctx as unknown as {
     exports?: {
       AdminJsExecRuntimeBinding?: (options: {
@@ -1517,6 +1527,7 @@ function createAdminJsExecRuntimeBridge(
     props: {
       adminUserId: grant.user_id,
       baseUrl,
+      capability: await mintDoRpcCapability(env, "AdminJsExecRuntimeBinding.props"),
     },
   });
 }
@@ -2006,15 +2017,16 @@ async function adminJsExecTool(
     1000,
     ADMIN_JS_EXEC_MAX_OUTPUT_CHARACTERS,
   );
-  const doBridge = createAdminJsExecDoBridge(ctx, env);
+  const doBridge = await createAdminJsExecDoBridge(ctx, env);
   if (!doBridge) {
     return toolText({ error: "AdminJsExecDoBinding export is not available" }, true);
   }
   if (!doBridge.namespaces.length) {
     return toolText({ error: "No Durable Object namespace bindings are available" }, true);
   }
-  const runtimeBridge = createAdminJsExecRuntimeBridge(
+  const runtimeBridge = await createAdminJsExecRuntimeBridge(
     ctx,
+    env,
     grant,
     getBaseUrl(req),
   );
@@ -2256,6 +2268,7 @@ async function grantOrgCreditsTool(
     reason,
     idempotencyKey,
     { createdBy: grant.user_id, source: "admin-mcp" },
+    await mintDoRpcCapability(env, "OrgDO.applyManualCreditGrant"),
   );
   if (!result) {
     return toolText({ error: "Credit grant amount must be positive" }, true);

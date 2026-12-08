@@ -56,7 +56,7 @@ export interface BundleStoreEnv extends ObservabilityEnv {
   R2_BUCKET?: R2Bucket;
   ORG?: DurableObjectNamespace<OrgDO>;
   /** Mints the capability OrgDO.getAppEnvVarsForDeploy requires. */
-  DO_RPC_CAPABILITY_KEY?: string;
+  DO_RPC_CAPABILITY_KEY: string;
   USER_APP_LOADER?: WorkerLoader;
   MAIN_APP_BROKER?: Pick<Service<DynamicServiceBroker>, 'resolveLegacyIntegrationEnvVars'>;
   /** Read compatibility for existing encrypted app-secret envelopes. */

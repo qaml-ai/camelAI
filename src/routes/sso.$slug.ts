@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import * as oidc from "openid-client";
 import { redirect } from "react-router";
 import type { Route } from "./+types/sso.$slug";
@@ -31,7 +32,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   const orgId = await env.APP_KV.get(`${ORG_SLUG_KV_PREFIX}${slug}`);
   if (!orgId) throw new Response("SSO organization not found", { status: 404 });
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-  const [org, config] = await Promise.all([orgStub.getInfo(), orgStub.getSsoConfig()]);
+  const [org, config] = await Promise.all([orgStub.getInfo(), orgStub.getSsoConfig(await mintDoRpcCapability(env, "OrgDO.getSsoConfig"))]);
   if (
     !org ||
     org.slug !== slug ||

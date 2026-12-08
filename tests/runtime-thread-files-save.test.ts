@@ -32,7 +32,7 @@ function save(path: unknown, withTools = true) {
 beforeEach(() => {
   vi.clearAllMocks();
   requireRuntimeThreadMock.mockResolvedValue({
-    env: {},
+    env: { DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key" },
     context: { orgId: "org1", workspaceId: "ws1", threadId: "t1", userId: "u1" },
     row: { agentId: "agt_1" },
   });
@@ -45,9 +45,9 @@ describe("POST /api/threads/:id/files/save", () => {
   it("copies the scratch file into outputs/ with import_file, as the thread's user", async () => {
     const response = await save("/workspace/out/chart.png");
     expect(response.status).toBe(200);
-    expect(scratchFileLinkMock).toHaveBeenCalledWith({}, "vol_1", "/out/chart.png");
+    expect(scratchFileLinkMock).toHaveBeenCalledWith({ DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key" }, "vol_1", "/out/chart.png");
     expect(CodeModeToolsBinding).toHaveBeenCalledWith({
-      props: { orgId: "org1", workspaceId: "ws1", threadId: "t1", userId: "u1" },
+      props: { orgId: "org1", workspaceId: "ws1", threadId: "t1", userId: "u1", capability: expect.any(String) },
     });
     expect(callToolEnvelope).toHaveBeenCalledWith("import_file", {
       source: "https://agents.test/v1/links/tok/chart.png",

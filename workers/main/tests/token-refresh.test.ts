@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * OAuth Token Refresh tests using Cloudflare Vitest pool
  *
@@ -62,7 +63,8 @@ describe('OAuth Token Refresh', () => {
       JSON.stringify({}),
       encrypted,
       actorId,
-      tokenExpiresAt
+      tokenExpiresAt,
+      await doCap('WorkspaceDO.createIntegration'),
     );
 
     return integrationId;
@@ -347,8 +349,9 @@ describe('OAuth Token Refresh', () => {
         'api_key',
         JSON.stringify({}),
         encrypted,
-        userId
-        // No tokenExpiresAt
+        userId,
+        undefined, // No tokenExpiresAt
+        await doCap('WorkspaceDO.createIntegration'),
       );
 
       const alarmTime = await getAlarmTime(workspace.id);
@@ -434,7 +437,7 @@ describe('OAuth Token Refresh', () => {
 
       // Delete the integration
       const workspaceStub = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace.id));
-      await workspaceStub.deleteIntegration(integrationId, userId);
+      await workspaceStub.deleteIntegration(integrationId, userId, await doCap('WorkspaceDO.deleteIntegration'));
 
       // We need to manually trigger schedule check since delete doesn't currently do it
       // In real code, you might want to add this to deleteIntegration
@@ -836,7 +839,8 @@ describe('OAuth Token Refresh', () => {
       await workspaceStub.updateIntegration(
         integrationId,
         { tokenExpiresAt: newExpiry },
-        userId
+        userId,
+        await doCap('WorkspaceDO.updateIntegration'),
       );
 
       const record = await getIntegrationRecord(workspace.id, integrationId);

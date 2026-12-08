@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, expect, it, vi } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
@@ -37,6 +38,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
         { key: 'PUBLIC_APP_LABEL', value: 'InvTree Prod', isSecret: false },
       ],
       userId,
+      await doCap("OrgDO.setAppEnvVars"),
     );
 
     expect(saved.envVersion).toBe(3);
@@ -75,13 +77,14 @@ describe('OrgDO app runtime secrets & environment variables', () => {
       'inventreetracker',
       [{ key: 'SESSION_SECRET', value: 'rotated-secret-value', isSecret: true }],
       userId,
+      await doCap("OrgDO.setAppEnvVars"),
     );
     expect(rotated.envVersion).toBe(4);
     const forDeployAfterRotate = await orgStub.getAppEnvVarsForDeploy('inventreetracker', await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy'));
     expect(forDeployAfterRotate.find((v) => v.key === 'SESSION_SECRET')?.value).toBe('rotated-secret-value');
 
     // Delete ADMIN_API_KEY and verify removal + KV bump.
-    const deleted = await orgStub.deleteAppEnvVar('inventreetracker', 'ADMIN_API_KEY', userId);
+    const deleted = await orgStub.deleteAppEnvVar('inventreetracker', 'ADMIN_API_KEY', userId, await doCap("OrgDO.deleteAppEnvVar"));
     expect(deleted.deleted).toBe(true);
     expect(deleted.envVersion).toBe(5);
     expect(deleted.vars.map((v) => v.key)).toEqual(['PUBLIC_APP_LABEL', 'SESSION_SECRET']);
@@ -99,12 +102,12 @@ describe('OrgDO app runtime secrets & environment variables', () => {
 
     await runInDurableObject(orgStub, async (instance) => {
       await expect(
-        instance.setAppEnvVars('missing-app', [{ key: 'FOO', value: 'bar' }], userId),
+        instance.setAppEnvVars('missing-app', [{ key: 'FOO', value: 'bar' }], userId, await doCap("OrgDO.setAppEnvVars")),
       ).rejects.toThrow('App not found');
 
       await instance.registerWorkerScript('my-app', defaultWorkspaceId as string, userId);
       await expect(
-        instance.setAppEnvVars('my-app', [{ key: '123-INVALID', value: 'bar' }], userId),
+        instance.setAppEnvVars('my-app', [{ key: '123-INVALID', value: 'bar' }], userId, await doCap("OrgDO.setAppEnvVars")),
       ).rejects.toThrow('Invalid variable name');
     });
   });
@@ -167,6 +170,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
               { key: 'ADMIN_API_KEY', value: 'ADMIN_SECRET_VALUE_888', isSecret: true },
             ],
             userId,
+            await doCap("OrgDO.setAppEnvVars"),
           );
           return { saved: true };
         }),

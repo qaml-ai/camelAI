@@ -94,6 +94,7 @@ describe("email signup verification integration", () => {
     };
 
     env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
       APP_KV: appKv,
       EMAIL_TO_USER: new MemoryKvNamespace(),
       NEXTJS_ENV: "development",

@@ -968,13 +968,10 @@ describe("admin MCP OAuth resource", () => {
                   password: input.password,
                   name: "Staging E2E Actor",
                 });
-                const verifiedPassword = await DO.call(
-                  "USER",
-                  actor.userId,
-                  "verifyPassword",
-                  [input.password],
-                );
-                assert.equal(verifiedPassword, true);
+                // verifyPassword is capability-gated (an online password
+                // oracle), so the generic DO bridge cannot call it.
+                const hasPassword = await DO.call("USER", actor.userId, "hasPassword");
+                assert.equal(hasPassword, true);
                 const verification = await DO.call(
                   "USER",
                   actor.userId,

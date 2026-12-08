@@ -1215,7 +1215,7 @@ routes.put(
               body.billing_credit_usage_started_at ?? null,
           }
         : {}),
-    });
+    }, await mintDoRpcCapability(c.env, "OrgDO.updateBillingState"));
     if (!nextOrg) {
       return c.json({ error: "Organization not found" }, 404);
     }
@@ -1679,6 +1679,7 @@ routes.post(
       body.reason ?? null,
       idempotencyKey,
       { source: "admin-api" },
+      await mintDoRpcCapability(c.env, "OrgDO.applyManualCreditGrant"),
     );
     if (!result) {
       return c.json({ error: "Credit grant amount must be positive" }, 400);
@@ -1779,7 +1780,7 @@ routes.post(
       return c.json({ error: "User not found" }, 404);
     }
 
-    await orgStub.addMember(body.user_id, body.role, "admin-api");
+    await orgStub.addMember(body.user_id, body.role, "admin-api", undefined, await mintDoRpcCapability(c.env, "OrgDO.addMember"));
     await userStub.addOrg(orgId, body.role, null);
 
     return c.json(
@@ -2724,7 +2725,7 @@ routes.put(
   async (c) => {
     const orgId = c.req.param("id");
     const body = c.req.valid("json");
-    return c.json(await getOrgStub(c.env, orgId).setUsageLimits(body.limits));
+    return c.json(await getOrgStub(c.env, orgId).setUsageLimits(body.limits, await mintDoRpcCapability(c.env, "OrgDO.setUsageLimits")));
   },
 );
 
@@ -2830,6 +2831,7 @@ routes.put(
         userId,
         c.req.valid("json").limits,
         c.req.header("x-admin-mcp-user-id")?.trim() || "admin_api_key",
+        await mintDoRpcCapability(c.env, "OrgDO.setUserLlmUsageLimits"),
       ));
     } catch (error) {
       if (error instanceof UsageControlsValidationError) return c.json({ error: error.message }, 400);
@@ -2870,6 +2872,7 @@ routes.put(
       return c.json(await orgStub.setLlmUsagePricing(
         c.req.valid("json").prices,
         c.req.header("x-admin-mcp-user-id")?.trim() || "admin_api_key",
+        await mintDoRpcCapability(c.env, "OrgDO.setLlmUsagePricing"),
       ));
     } catch (error) {
       if (error instanceof UsageControlsValidationError) return c.json({ error: error.message }, 400);

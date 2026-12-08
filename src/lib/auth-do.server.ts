@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "./do-rpc-capability";
 /**
  * Server-side auth-do functions that accept React Router AppLoadContext.
  * These functions wrap the auth-do module to use context-passed environment.
@@ -455,7 +456,7 @@ export async function hardDeleteAdminOrgWithEnv(
 
   // Finally, wipe org DO state and release slug ownership.
   try {
-    await orgStub.hardDeleteOrg(actorId);
+    await orgStub.hardDeleteOrg(actorId, await mintDoRpcCapability(env, "OrgDO.hardDeleteOrg"));
   } catch (error) {
     if (isMissingRpcMethodError(error, "hardDeleteOrg")) {
       throw new Error(
@@ -801,7 +802,7 @@ export async function hardDeleteAdminUserWithEnv(
     async (org) => {
       try {
         const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(org.org_id));
-        await orgStub.removeMember(userId, actorId);
+        await orgStub.removeMember(userId, actorId, await mintDoRpcCapability(env, "OrgDO.removeMember"));
         return { ok: true as const, org };
       } catch (error) {
         return {
@@ -829,7 +830,7 @@ export async function hardDeleteAdminUserWithEnv(
         await orgStub.addMember(userId, membership.role, actorId, {
           workspaceAccessDefault: membership.workspace_access_default,
           workspaceAccessRows: membership.workspace_access_rows,
-        });
+        }, await mintDoRpcCapability(env, "OrgDO.addMember"));
       } catch (rollbackError) {
         rollbackErrors.push(
           `${membership.org_id.slice(0, 8)}: ${toErrorMessage(rollbackError)}`,
@@ -853,7 +854,7 @@ export async function hardDeleteAdminUserWithEnv(
 
   // 6. Wipe UserDO state. If this fails, restore removed org memberships.
   try {
-    await userStub.hardDeleteUser();
+    await userStub.hardDeleteUser(await mintDoRpcCapability(env, "UserDO.hardDeleteUser"));
   } catch (error) {
     const rollbackErrors: string[] = [];
     for (const membership of removedOrgMemberships) {
@@ -864,7 +865,7 @@ export async function hardDeleteAdminUserWithEnv(
         await orgStub.addMember(userId, membership.role, actorId, {
           workspaceAccessDefault: membership.workspace_access_default,
           workspaceAccessRows: membership.workspace_access_rows,
-        });
+        }, await mintDoRpcCapability(env, "OrgDO.addMember"));
       } catch (rollbackError) {
         rollbackErrors.push(
           `${membership.org_id.slice(0, 8)}: ${toErrorMessage(rollbackError)}`,
@@ -994,7 +995,7 @@ export async function hardDeleteAdminUserWithEnv(
           const workspaceStub = authEnv.WORKSPACE.get(
             authEnv.WORKSPACE.idFromName(workspace.id),
           );
-          await workspaceStub.removeMember(userId, actorId);
+          await workspaceStub.removeMember(userId, actorId, await mintDoRpcCapability(env, "WorkspaceDO.removeMember"));
         }),
       );
     } catch (error) {

@@ -24,6 +24,7 @@ describe("organization SSO administrator authorization", () => {
   };
   const env = {
     WORKER_BASE_URL: "https://camelai.test",
+    DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key",
     ORG: {
       idFromName: vi.fn((id: string) => id),
       get: vi.fn(() => orgStub),
@@ -85,7 +86,7 @@ describe("organization SSO administrator authorization", () => {
       success: true,
       config: null,
     });
-    expect(orgStub.disableSsoConfig).toHaveBeenCalledWith("admin-1");
+    expect(orgStub.disableSsoConfig).toHaveBeenCalledWith("admin-1", expect.any(String));
     expect(orgStub.releaseSsoProvisioning).toHaveBeenCalledWith("lease-1");
   });
 

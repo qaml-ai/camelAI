@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { DurableObject } from "cloudflare:workers";
 import type { User } from "../../../src/types";
 import type { UserDO } from "./identity/user-do";
@@ -9,6 +10,7 @@ interface SignupEnv {
   USER: DurableObjectNamespace<UserDO>;
   ORG: DurableObjectNamespace<OrgDO>;
   EMAIL_TO_USER: KVNamespace;
+  DO_RPC_CAPABILITY_KEY: string;
 }
 
 interface PasswordSignupState {
@@ -94,6 +96,7 @@ export class SignupDO extends DurableObject<SignupEnv> {
         input.password,
         input.name,
         input.signupIp,
+        await mintDoRpcCapability(this.env, "UserDO.createUser"),
       ),
       orgStub.createOrg(
         state.orgId,

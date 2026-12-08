@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 /**
  * The runtime's run and input events for runtime threads (POST
  * /agent-runtime/events): signed envelopes, deduplicated by id, that mark the
@@ -163,7 +164,7 @@ describe("POST /agent-runtime/events/v2", () => {
         agentId, model: model ?? "openrouter/openai/gpt-4.1", keyScope: orgScope ? `org_${orgId}` : "hosted",
       });
     }
-    if (enterprise) await orgStub.updateBillingState({ billing_status: "enterprise" });
+    if (enterprise) await orgStub.updateBillingState({ billing_status: "enterprise" }, await doCap("OrgDO.updateBillingState"));
     // The platform fee (or, for the BYOK tool, the org's own key at $0).
     expect(event.data.billingMode).toBe("platform");
     const data = toolByok ? { ...event.data, billingMode: "byok", costUsd: 0, cost: { usd: 0, source: "catalog" } } : event.data;
@@ -237,7 +238,7 @@ describe("POST /agent-runtime/events/v2", () => {
     expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
       usage_surface: "app_agent", credit_chargeable: 0, billing_source: "byok",
     }));
-    await orgStub.updateBillingState({ billing_status: "enterprise" });
+    await orgStub.updateBillingState({ billing_status: "enterprise" }, await doCap("OrgDO.updateBillingState"));
     const enterpriseId = eventId();
     expect(await send({ ...event, id: enterpriseId })).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({

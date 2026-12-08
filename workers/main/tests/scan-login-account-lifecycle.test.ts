@@ -1,3 +1,4 @@
+import { doCap } from './test-helpers';
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { acceptInvitation, createOrg } from "../../../src/lib/auth-do";
@@ -49,10 +50,10 @@ describe("scan login account lifecycle", () => {
     ]);
     await expect(org.getWorkspaceAccess(account.workspaceId, account.id)).resolves.toBe("full");
     await runInDurableObject(org, async (instance) => {
-      await expect(instance.updateMemberRole(account.id, "admin", "admin-api")).rejects.toThrow(
+      await expect(instance.updateMemberRole(account.id, "admin", "admin-api", await doCap("OrgDO.updateMemberRole"))).rejects.toThrow(
         "Scan organizations only permit their designated member",
       );
-      await expect(instance.adminTransferOwnership("admin-api", account.id)).rejects.toThrow(
+      await expect(instance.adminTransferOwnership("admin-api", account.id, await doCap("OrgDO.adminTransferOwnership"))).rejects.toThrow(
         "Scan organizations only permit their designated member",
       );
     });
@@ -64,7 +65,7 @@ describe("scan login account lifecycle", () => {
     const unrelated = await createOrg(authEnv, "Unrelated", crypto.randomUUID());
     const otherOrg = authEnv.ORG.get(authEnv.ORG.idFromName(unrelated.org.id));
     await runInDurableObject(otherOrg, async (instance) => {
-      await expect(instance.addMember(account.id, "member", "admin-api")).rejects.toThrow(
+      await expect(instance.addMember(account.id, "member", "admin-api", undefined, await doCap("OrgDO.addMember"))).rejects.toThrow(
         "Scan organizations only permit their designated member",
       );
       await expect(
@@ -75,8 +76,9 @@ describe("scan login account lifecycle", () => {
       billing_status: "active",
       billing_plan: "team",
       billing_seat_count: 3,
-    });
-    const invite = await otherOrg.createInvitation(email, "admin", unrelated.org.created_by);
+    },
+    await doCap("OrgDO.updateBillingState"),);
+    const invite = await otherOrg.createInvitation(email, "admin", unrelated.org.created_by, undefined, await doCap("OrgDO.createInvitation"));
     await expect(
       acceptInvitation(authEnv, unrelated.org.id, invite.id, account.id),
     ).resolves.toBe(false);

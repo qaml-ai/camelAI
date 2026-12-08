@@ -107,6 +107,7 @@ export interface SupervisorIdentity {
 }
 
 export interface SupervisorEnv extends AppTierQuotaEnv, PersistedNameLookupEnv, UserAppCostControlsEnv {
+  DO_RPC_CAPABILITY_KEY: string;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_KV: KVNamespace;
   R2_BUCKET?: R2Bucket;

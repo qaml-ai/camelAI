@@ -1,3 +1,4 @@
+import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 /**
  * OAuth user management service
  */
@@ -49,7 +50,7 @@ export async function getOrCreateUserFromOAuth(
     if (linked && linked.provider_id !== userInfo.providerId) {
       throw new Error('oauth_identity_conflict');
     }
-    await userStub.linkOAuthProvider(provider, userInfo.providerId);
+    await userStub.linkOAuthProvider(provider, userInfo.providerId, await mintDoRpcCapability(env, "UserDO.linkOAuthProvider"));
     await env.EMAIL_TO_USER.put(oauthKey, userId);
     return userId;
   }
@@ -94,7 +95,8 @@ export async function getOrCreateUserFromOAuth(
       userInfo.name || email.split('@')[0],
       provider,
       userInfo.providerId,
-      normalizedSignupIp
+      normalizedSignupIp,
+      await mintDoRpcCapability(env, "UserDO.createUserFromOAuth"),
     );
   } catch (error) {
     // Clean up KV entries if DO profile creation fails to prevent zombie users

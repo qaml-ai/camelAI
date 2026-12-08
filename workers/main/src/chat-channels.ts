@@ -520,7 +520,8 @@ export class ChannelTools {
       if (!candidate || candidate.integration_type !== "slack") continue;
       const credentials = await decryptCredentials<Record<string, unknown>>(
         candidate.credentials_encrypted,
-        this.env.INTEGRATION_SECRET_KEY,
+        this.env,
+        { store: "integrations" },
       );
       const credentialTeamId = typeof credentials.team_id === "string"
         ? credentials.team_id.trim()

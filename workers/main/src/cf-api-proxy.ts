@@ -191,6 +191,9 @@ export interface CfApiProxyEnv {
   TAIL_WORKER_NAME?: string;
   TOKEN_SIGNING_SECRET: string;
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   /** Deployed-app CONNECTIONS binding kill switch (default enabled). */
   CONNECTIONS_BINDING_ENABLED?: string;
   EMAIL_TO_USER: KVNamespace;

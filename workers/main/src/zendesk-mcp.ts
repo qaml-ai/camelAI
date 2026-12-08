@@ -13,6 +13,9 @@ type JsonValue =
 
 interface ZendeskMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface ZendeskClient {
@@ -135,7 +138,7 @@ async function createZendeskClient(
 ): Promise<ZendeskClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
 
   const subdomain = requireSubdomain(config.subdomain);

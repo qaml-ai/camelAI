@@ -598,7 +598,8 @@ export async function resolveCurrentByokCredentials(
     if (storedSubscription) {
       const creds = await decryptCredentials<Record<string, string>>(
         storedSubscription.credentials_encrypted,
-        env.INTEGRATION_SECRET_KEY,
+        env,
+        { store: "openai_subscription" },
       );
       if (creds.access_token && creds.refresh_token && creds.account_id) {
         openAiSubscription = {
@@ -620,7 +621,8 @@ export async function resolveCurrentByokCredentials(
 
   const creds = await decryptCredentials<Record<string, string>>(
     record.credentials_encrypted,
-    env.INTEGRATION_SECRET_KEY,
+    env,
+    { store: "llm_provider_config" },
   );
   const config = parseStoredLlmProviderConfig(record.config);
 

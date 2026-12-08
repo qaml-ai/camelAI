@@ -24,6 +24,9 @@
 		"CF_GATEWAY_NAME": "chiridion",
 		"TOKEN_SIGNING_SECRET": "test-signing-secret-for-unit-tests-only",
 		"INTEGRATION_SECRET_KEY": "test-secret-key-for-integration-tests",
+		// Test key ring (two kids; 32 bytes each, test-only). No INTEGRATION_KEY_PRIMARY:
+		// writes stay legacy; tests that need ik2 writes override it per DO instance.
+		"INTEGRATION_KEYRING": "{\"t1\":\"dGVzdC1pbnRlZ3JhdGlvbi1rZXlyaW5nLWtpZC10MSE=\",\"t2\":\"dGVzdC1pbnRlZ3JhdGlvbi1rZXlyaW5nLWtpZC10MiE=\"}",
 		"DO_RPC_CAPABILITY_KEY": "test-do-rpc-capability-key-for-tests-only",
 		// Real-deploy evals (on by default when CF_API_TOKEN is set; opt out with
 		// EVAL_REAL_DEPLOY=0) target this testing-grounds dispatch namespace, served by the

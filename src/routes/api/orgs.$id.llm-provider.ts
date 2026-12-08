@@ -70,7 +70,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 
   const publicConfig: LlmProviderConfigPublic = await buildPublicLlmProviderConfig(
     record,
-    env.INTEGRATION_SECRET_KEY
+    env
   );
 
   return Response.json({ config: publicConfig });
@@ -117,7 +117,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           user_code: device.userCode,
           expires_at: device.expiresAt,
         },
-        env.INTEGRATION_SECRET_KEY,
+        env,
       );
       return Response.json({
         success: true,
@@ -145,7 +145,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     try {
       const pending = await decryptCredentials<Record<string, unknown>>(
         pendingToken,
-        env.INTEGRATION_SECRET_KEY,
+        env,
       );
       if (
         pending.kind !== 'openai-device-auth' ||
@@ -169,7 +169,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
       const encrypted = await encryptCredentials(
         { ...result.credentials },
-        env.INTEGRATION_SECRET_KEY,
+        env,
       );
       const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
       await orgStub.setOpenAiSubscription(
@@ -239,7 +239,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       }
 
       if (apiKey) {
-        const encrypted = await encryptCredentials({ api_key: apiKey }, env.INTEGRATION_SECRET_KEY);
+        const encrypted = await encryptCredentials({ api_key: apiKey }, env);
         await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id);
         notifyByokChanged();
         return Response.json({ success: true, key_hint: keyHint(apiKey) });
@@ -276,7 +276,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         // New key provided — encrypt and save
         const encrypted = await encryptCredentials(
           { bearer_token: bearerToken },
-          env.INTEGRATION_SECRET_KEY
+          env
         );
         await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id);
         notifyByokChanged();
@@ -345,7 +345,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         customBaseUrl = customBaseUrl.replace(/\/v1$/i, '');
       }
 
-      const encrypted = await encryptCredentials({ api_key: apiKey }, env.INTEGRATION_SECRET_KEY);
+      const encrypted = await encryptCredentials({ api_key: apiKey }, env);
       await orgStub.setLlmProviderConfig(
         provider,
         encrypted,
@@ -380,7 +380,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         );
       }
 
-      const encrypted = await encryptCredentials({ api_key: apiKey }, env.INTEGRATION_SECRET_KEY);
+      const encrypted = await encryptCredentials({ api_key: apiKey }, env);
       await orgStub.setLlmProviderConfig(
         provider,
         encrypted,
@@ -419,7 +419,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     try {
       const creds = await decryptCredentials<Record<string, string>>(
         record.credentials_encrypted,
-        env.INTEGRATION_SECRET_KEY
+        env
       );
       const config = parseStoredLlmProviderConfig(record.config);
 

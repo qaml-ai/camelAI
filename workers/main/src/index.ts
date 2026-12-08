@@ -384,6 +384,13 @@ export default {
     const { handleD1MirrorCron } = await import('./d1-mirror-cron.js');
     await handleD1MirrorCron(env, controller.scheduledTime);
     try {
+      // No-op unless INTEGRATION_KEY_RESEAL_ENABLED=1 and a job is running.
+      const { handleIntegrationKeyResealCron } = await import('./integration-key-reseal.js');
+      await handleIntegrationKeyResealCron(env);
+    } catch (error) {
+      console.error('[scheduled] integration key reseal cron failed:', error);
+    }
+    try {
       const { handleAppQuotaAlertsCron } = await import('./app-quota-alerts.js');
       await handleAppQuotaAlertsCron(env, controller.scheduledTime);
     } catch (error) {

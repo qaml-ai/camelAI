@@ -13,6 +13,9 @@ type JsonValue =
 
 interface TwilioMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface TwilioClient {
@@ -160,7 +163,7 @@ async function createTwilioClient(
   record: WorkspaceIntegrationRecord
 ): Promise<TwilioClient> {
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const accountSid = requireSid(credentials.account_sid, 'account_sid', 'AC');
   const authToken = requireString(credentials.auth_token, 'auth_token');

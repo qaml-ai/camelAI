@@ -240,7 +240,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     if (!clientSecret && canReuseExistingSecret && existing) {
       const credentials = await decryptCredentials<{ client_secret: string }>(
         existing.client_secret_encrypted,
-        env.INTEGRATION_SECRET_KEY,
+        env,
       );
       clientSecret = credentials.client_secret;
     }
@@ -266,7 +266,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       client_id: clientId,
       client_secret_encrypted: await encryptCredentials(
         { client_secret: clientSecret },
-        env.INTEGRATION_SECRET_KEY,
+        env,
       ),
       client_auth_method: clientAuthMethod,
       email_claim: emailClaim,

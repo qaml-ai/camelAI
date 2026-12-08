@@ -13,6 +13,9 @@ type JsonValue =
 
 interface SentryMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface SentryClient {
@@ -186,7 +189,7 @@ async function createSentryClient(
 ): Promise<SentryClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   const token = typeof credentials.api_key === 'string' ? credentials.api_key.trim() : '';
   if (!token) {

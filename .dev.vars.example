@@ -2,8 +2,13 @@
 # Replace both values with independent random secrets before starting the app.
 TOKEN_SIGNING_SECRET=replace-with-a-random-signing-secret
 INTEGRATION_SECRET_KEY=replace-with-a-random-encryption-secret
+# Optional integration key ring (src/lib/integration-crypto.ts): JSON of kid ->
+# base64 of 32 random bytes (openssl rand -base64 32). INTEGRATION_KEY_PRIMARY
+# names the kid new writes use; leave it empty to keep legacy sealing.
+# INTEGRATION_KEYRING={"dev1":"<base64 32 bytes>"}
+# INTEGRATION_KEY_PRIMARY=dev1
 # Required: gates sensitive OrgDO/WorkspaceDO RPC methods (src/lib/do-rpc-capability.ts).
-# Must be independent of INTEGRATION_SECRET_KEY; the dispatcher needs the same value.
+# Must be independent of INTEGRATION_SECRET_KEY / INTEGRATION_KEYRING; the dispatcher needs the same value.
 DO_RPC_CAPABILITY_KEY=replace-with-a-random-capability-secret
 
 # Optional: enables hosted model requests through the development AI Gateway.

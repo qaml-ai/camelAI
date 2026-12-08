@@ -124,6 +124,9 @@ interface Env extends UserAppCostControlsEnv {
   R2_BUCKET?: R2Bucket;
   AI?: Ai;
   INTEGRATION_SECRET_KEY?: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   /** Mints capabilities for sensitive OrgDO RPC methods (src/lib/do-rpc-capability.ts). */
   DO_RPC_CAPABILITY_KEY?: string;
   /** Read compatibility for existing encrypted app-secret envelopes. */

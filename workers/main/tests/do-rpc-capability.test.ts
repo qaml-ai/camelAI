@@ -153,6 +153,7 @@ describe('sensitive DO RPC methods require a capability', () => {
       ['OrgDO.getAuthContextBootstrap', (cap) => stub.getAuthContextBootstrap(userId, cap)],
       ['OrgDO.getProviderContext', (cap) => stub.getProviderContext(cap)],
       ['OrgDO.getOnboardingWelcomeContext', (cap) => stub.getOnboardingWelcomeContext(workspaceId, cap)],
+      ['OrgDO.resealIntegrationCredentials', (cap) => stub.resealIntegrationCredentials({ dryRun: true }, cap)],
     ];
 
     for (const [method, call] of calls) {
@@ -191,6 +192,7 @@ describe('sensitive DO RPC methods require a capability', () => {
     const calls: Array<[DoRpcCapabilityMethod, (cap: unknown) => Promise<unknown>]> = [
       ['WorkspaceDO.getIntegrations', (cap) => stub.getIntegrations(cap)],
       ['WorkspaceDO.getIntegration', (cap) => stub.getIntegration(integrationId, cap)],
+      ['WorkspaceDO.resealLegacyIntegrations', (cap) => stub.resealLegacyIntegrations({ dryRun: true }, cap)],
     ];
     for (const [method, call] of calls) {
       for (const forged of await forgedCapabilities(method)) {

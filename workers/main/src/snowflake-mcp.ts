@@ -7,6 +7,9 @@ type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string
 
 interface SnowflakeMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
 }
 
 interface SnowflakeClient {
@@ -123,7 +126,7 @@ async function callSnowflakeTool(
 async function createSnowflakeClient(env: SnowflakeMcpEnv, record: WorkspaceIntegrationRecord): Promise<SnowflakeClient> {
   const config = parseJsonObject(record.config);
   const credentials = record.credentials_encrypted
-    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env.INTEGRATION_SECRET_KEY)
+    ? await decryptCredentials<Record<string, unknown>>(record.credentials_encrypted, env, { store: "integrations" })
     : {};
   if (typeof credentials.private_key_passphrase === 'string' && credentials.private_key_passphrase.trim()) {
     throw Object.assign(new Error('Snowflake MCP currently requires an unencrypted PKCS#8 private key; encrypted private keys are still available to containers only.'), { status: 400 });

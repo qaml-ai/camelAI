@@ -20,6 +20,9 @@ type JsonValue =
 
 interface BigQueryMcpEnv {
   INTEGRATION_SECRET_KEY: string;
+  // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
+  INTEGRATION_KEYRING?: string;
+  INTEGRATION_KEY_PRIMARY?: string;
   /** Auto-expiring R2 staging bucket for warehouse exports. */
   WAREHOUSE_EXPORT_BUCKET?: R2Bucket;
 }
@@ -345,7 +348,7 @@ async function getBigQueryAccessToken(
 
   const credentials = await decryptCredentials<Record<string, unknown>>(
     record.credentials_encrypted,
-    env.INTEGRATION_SECRET_KEY
+    env
   );
   const accessToken = typeof credentials.access_token === 'string' ? credentials.access_token.trim() : '';
   const expiresAt = typeof credentials.expires_at === 'number'

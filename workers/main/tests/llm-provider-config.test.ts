@@ -479,6 +479,43 @@ describe("llm provider config helpers", () => {
   });
 });
 
+describe("llm provider config key ring", () => {
+  const keyring = JSON.stringify({ r1: btoa("r1-test-key-ring-32-bytes-long!!") });
+
+  it("builds the key hint from an ik2 blob and from a legacy blob under the same env", async () => {
+    const env = {
+      INTEGRATION_SECRET_KEY: "test-secret-key",
+      INTEGRATION_KEYRING: keyring,
+      INTEGRATION_KEY_PRIMARY: "r1",
+    };
+    const record = (credentials_encrypted: string) => ({
+      provider: "anthropic",
+      credentials_encrypted,
+      config: "{}",
+      created_by: "user_123",
+      created_at: 100,
+      updated_at: 200,
+    });
+    const v2 = await encryptCredentials({ api_key: "sk-ant-ring-secret-1" }, env);
+    expect(v2.startsWith("ik2.r1.")).toBe(true);
+    expect((await buildPublicLlmProviderConfig(record(v2), env)).key_hint).toBe("sk-ant-r...");
+
+    const legacy = await encryptCredentials({ api_key: "sk-ant-legacy-secret" }, "test-secret-key");
+    expect((await buildPublicLlmProviderConfig(record(legacy), env)).key_hint).toBe("sk-ant-l...");
+  });
+
+  it("falls back to the generic hint for an unknown kid (display only)", async () => {
+    const other = { INTEGRATION_KEYRING: JSON.stringify({ zz: btoa("zz-test-key-ring-32-bytes-long!!") }), INTEGRATION_KEY_PRIMARY: "zz" };
+    const blob = await encryptCredentials({ api_key: "sk-ant-zz" }, other);
+    const config = await buildPublicLlmProviderConfig(
+      { provider: "anthropic", credentials_encrypted: blob, config: "{}", created_by: "u", created_at: 1, updated_at: 2 },
+      { INTEGRATION_SECRET_KEY: "test-secret-key", INTEGRATION_KEYRING: keyring },
+    );
+    // Same contract as a legacy decrypt failure: the page still renders.
+    expect(config.key_hint).toBe("********");
+  });
+});
+
 describe("admin model enum", () => {
   it("accepts exactly the current model list", () => {
     expect([...LlmModelSchema.options].sort()).toEqual([...ALL_LLM_MODELS].sort());

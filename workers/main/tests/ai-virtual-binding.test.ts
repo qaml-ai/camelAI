@@ -409,6 +409,31 @@ describe("hosted virtual AI is unchanged by self-host Bedrock support", () => {
     expect(orgStub.getLlmProviderConfig).toHaveBeenCalledOnce();
   });
 
+  it("decrypts an ik2 BYOK blob through the dispatcher's key ring, and names a missing kid", async () => {
+    const keyring = JSON.stringify({ d1: btoa("dispatcher-test-ring-key-32bytes") });
+    const { scope, orgStub } = virtualAiTestScope({ INTEGRATION_KEYRING: keyring });
+    const blob = await encryptCredentials(
+      { bearer_token: "org-ring-key" },
+      { INTEGRATION_KEYRING: keyring, INTEGRATION_KEY_PRIMARY: "d1" },
+    );
+    expect(blob.startsWith("ik2.d1.")).toBe(true);
+    orgStub.getLlmProviderConfig.mockResolvedValue({
+      provider: "bedrock",
+      config: JSON.stringify({ aws_region: "eu-west-1" }),
+      credentials_encrypted: blob,
+    });
+    expect(await resolveRouting(scope, "smart")).toMatchObject({ provider: "bedrock", byokKey: "org-ring-key" });
+
+    // A dispatcher that has not received the ring yet fails loudly, by kid.
+    const { scope: noRing, orgStub: noRingStub } = virtualAiTestScope();
+    noRingStub.getLlmProviderConfig.mockResolvedValue({
+      provider: "bedrock",
+      config: JSON.stringify({ aws_region: "eu-west-1" }),
+      credentials_encrypted: blob,
+    });
+    await expect(resolveRouting(noRing, "smart")).rejects.toThrow(/integration key "d1" is unavailable/);
+  });
+
   it("still sends hosted auto to AI Gateway with the hosted token and credit check", async () => {
     const completion = {
       choices: [{ message: { content: "ok" } }],

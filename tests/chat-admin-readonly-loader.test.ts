@@ -230,8 +230,8 @@ describe('chat loader workspace mismatch handling', () => {
     const org = {
       getThread: vi.fn(async () => thread),
       getInfo: async () => ({ archived: false }),
-      isMember: async () => true,
-      getWorkspaceAccessContext: async () => ({ workspace: { id: 'ws_target', org_id: 'org_active' }, access: 'full' }),
+      getActiveOrgMember: async () => ({ role: "member" }),
+      getWorkspaceAccessContext: async () => ({ orgAccess: "member", workspace: { id: 'ws_target', org_id: 'org_active' }, access: 'full' }),
     };
     const setOrgLastWorkspace = vi.fn();
     const env = {

@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { resolveTabWorkspace } from "../../../src/lib/tab-workspace.server";
 import { getAuthContext, getSession, requireAuthContext, requireSessionWorkspaceAccess } from "../../../src/lib/auth.server";
 import { tabWorkspaceHeaders } from "../../../src/lib/tab-workspace";
+import { requireRuntimeThreadAccess } from "../../../src/lib/runtime-threads.server";
 import { createSignedSession, parseSignedSession, ENTERPRISE_OIDC_AUTH_SOURCE } from "../src/signed-session";
 import { requireSession } from "../src/helpers/auth";
 import { action as writeEnvVars } from "../../../src/routes/api/workspaces.$id.apps.$scriptName.env-vars";
@@ -25,8 +26,9 @@ const url = "https://camelai.dev/settings/workspace/general";
 function orgEnv(orgId: string, options: { archived?: boolean; access?: string; member?: boolean; banned?: boolean } = {}) {
   const org = {
     getInfo: async () => ({ archived: false }),
-    isMember: vi.fn(async () => options.member ?? true),
+    getActiveOrgMember: vi.fn(async () => options.member === false ? null : { role: "member" }),
     getWorkspaceAccessContext: vi.fn(async (id: string) => ({
+      orgAccess: options.member === false ? "nonmember" : "member",
       workspace: { id, org_id: orgId, archived: options.archived ?? false }, access: options.access ?? "full",
     })),
   };
@@ -99,6 +101,28 @@ it("resolves the pin in both auth stacks while a fresh tab retains the signed de
   expect(auth?.resignedSessionCookie).toBeUndefined();
   await expect(requireSession(request, bindings)).resolves.toMatchObject({ session: { workspace_id: second.defaultWorkspaceId } });
   await expect(getSession(new Request(url, { headers }), context as never)).resolves.toMatchObject({ session: { workspace_id: first.defaultWorkspaceId } });
+});
+
+it("authorizes a runtime request with a matching cookie pin in the thread RPC", async () => {
+  const { bindings, headers, first, userId } = await setup();
+  const org = bindings.ORG.getByName(first.org.id);
+  const workspaceId = first.defaultWorkspaceId;
+  const thread = await org.createThread(workspaceId, "Pinned thread", userId);
+  const validate = vi.fn((user: string, workspace: string, id: string) => org.validateChatWebSocketAccess(user, workspace, id));
+  const context = { cloudflare: { env: { ...bindings, ORG: {
+    idFromName: String, get: () => ({ validateChatWebSocketAccess: validate }),
+  } } } };
+  const request = () => new Request("https://camelai.dev/api/threads/" + thread.id + "/stop", {
+    method: "POST", headers: { ...headers, ...tabWorkspaceHeaders(first.org.id, workspaceId), "Content-Type": "application/json" },
+  });
+  await expect(requireRuntimeThreadAccess(request(), context as never, thread.id)).resolves.toMatchObject({
+    context: { orgId: first.org.id, workspaceId, threadId: thread.id },
+  });
+  expect(validate).toHaveBeenCalledExactlyOnceWith(userId, workspaceId, thread.id);
+
+  await org.archiveOrg(userId);
+  await expect(requireRuntimeThreadAccess(request(), { cloudflare: { env: bindings } } as never, thread.id))
+    .rejects.toMatchObject({ status: 409 });
 });
 
 it("renames the workspace rendered in tab A after tab B changes the shared cookie", async () => {
@@ -339,9 +363,16 @@ it("checks native page POST targets and gives the pin precedence", async () => {
 
 it("denies the archived cookie org on APIs and recovers a document with a new signed default", async () => {
   const { bindings, headers, first, second, userId, context } = await setup();
-  await bindings.ORG.get(bindings.ORG.idFromName(first.org.id)).archiveOrg(userId);
+  const org = bindings.ORG.getByName(first.org.id);
+  const thread = await org.createThread(first.defaultWorkspaceId, "Ordinary thread", userId);
+  const otherThread = await bindings.ORG.getByName(second.org.id).createThread(second.defaultWorkspaceId, "Native file link", userId);
+  await org.archiveOrg(userId);
   const api = new Request("https://camelai.dev/api/threads/example/condensed-transcript?groupId=g", { headers });
   await expect(requireSessionWorkspaceAccess(api, context as never)).rejects.toMatchObject({ status: 403 });
+  await expect(getSession(api, context as never)).rejects.toMatchObject({ status: 403 });
+  await expect(requireRuntimeThreadAccess(api, context as never, thread.id)).rejects.toMatchObject({ status: 404 });
+  await expect(requireRuntimeThreadAccess(api, context as never, otherThread.id, second.defaultWorkspaceId))
+    .rejects.toMatchObject({ status: 403 });
   expect(await requireSession(api, bindings)).toMatchObject({ error: { status: 403 } });
   const result = await getAuthContext(new Request(url, { headers }), context as never).catch(e => e);
   expect(result.status).toBe(302);

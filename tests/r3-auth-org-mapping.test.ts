@@ -99,9 +99,9 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
 
     const makeOrgStub = (orgId: string) => ({
       getInfo: async () => ({ id: orgId }),
-      isMember: async () => true,
+      getActiveOrgMember: async () => ({ role: "member" }),
       getWorkspaceAccessContext: async (id: string) => ({
-        workspace: { id, org_id: orgId, archived: false }, access: "full",
+        orgAccess: "member", workspace: { id, org_id: orgId, archived: false }, access: "full",
       }),
       getAuthContextBootstrap: vi.fn(async () => ({
         info: { id: orgId, name: `Org ${orgId}`, slug: orgId, archived: false },
@@ -219,8 +219,10 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
     };
     const orgStub = {
       getInfo: vi.fn(async () => ({ id: orgId, archived: false })),
-      isMember: vi.fn(async () => true),
-      getWorkspaceAccess: vi.fn(async () => "full"),
+      getActiveOrgMember: vi.fn(async () => ({ role: "member" })),
+      getWorkspaceAccessContext: vi.fn(async () => ({
+        orgAccess: "member", workspace: { id: "ws_2", org_id: orgId }, access: "full",
+      })),
     };
     return {
       APP_KV: { get: async () => null },
@@ -322,9 +324,9 @@ describe("cross-organization group links", () => {
       ORG: { idFromName: String, get: (orgId: string) => ({
         getInfo: async () => ({ archived: false }),
         getThread: async () => orgId === group.org_id ? { workspace_id: group.workspace_id } : null,
-        isMember: async () => true,
+        getActiveOrgMember: async () => ({ role: "member" }),
         getWorkspaceAccessContext: async () => ({
-          workspace: { id: group.workspace_id, org_id: orgId }, access: "full",
+          orgAccess: "member", workspace: { id: group.workspace_id, org_id: orgId }, access: "full",
         }),
       }) },
       APP_KV: { get: async () => reason === "banned" ? JSON.stringify({ scope: "org", target_id: "other", status: "active" }) : null },

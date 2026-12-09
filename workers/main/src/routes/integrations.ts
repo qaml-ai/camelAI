@@ -48,6 +48,7 @@ import {
   registerRemoteMcpOAuthClient,
   RemoteMcpOAuthError,
 } from "../remote-mcp-oauth.js";
+import { readRequestWorkspaceAccess } from "../../../../src/lib/tab-workspace.server";
 import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
 import type { OrgDO } from "../auth.js";
 import type { WorkspaceIntegrationRecord } from "../workspace.js";
@@ -415,26 +416,18 @@ export async function verifyWorkspaceManageConnectionsAccess(
   env: RouteContext["env"],
   workspaceId: string,
   userId: string,
+  request?: Request,
 ): Promise<{ ok: true; orgId: string } | { ok: false; error: string }> {
   const owner = await getWorkspaceOrgStub(env, workspaceId);
-  if (!owner) {
-    return { ok: false, error: "workspace_not_found" };
-  }
-  const wsInfo = await owner.orgStub.getWorkspaceRecord(workspaceId);
-  if (!wsInfo || wsInfo.archived) {
-    return { ok: false, error: "workspace_not_found" };
-  }
+  if (!owner) return { ok: false, error: "workspace_not_found" };
+
+  // Starts share the session's workspace check. Callbacks revalidate after the
+  // provider exchange, which may have taken place after a revocation.
+  const { workspace, orgAccess, access } = await readRequestWorkspaceAccess(request, env, owner.orgId, workspaceId, userId);
+  if (!workspace) return { ok: false, error: "workspace_not_found" };
+  if (orgAccess !== "member" || access !== "full") return { ok: false, error: "access_denied" };
 
   const orgStub = owner.orgStub;
-  if (!(await orgStub.isMember(userId))) {
-    return { ok: false, error: "access_denied" };
-  }
-
-  const workspaceAccess = await orgStub.getWorkspaceAccess(workspaceId, userId);
-  if (workspaceAccess !== "full") {
-    return { ok: false, error: "access_denied" };
-  }
-
   if (!(await orgStub.isAdmin(userId))) {
     return { ok: false, error: "admin_required" };
   }
@@ -465,7 +458,7 @@ export async function handleRemoteMcpOAuthStart({
     return redirect(`${url.origin}/connections?error=oauth_invalid`);
   }
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -664,7 +657,7 @@ export async function handleSlackOAuthStart({
   if (!session.workspace_id)
     return redirect(`${url.origin}/connections?error=no_workspace`);
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -2193,7 +2186,7 @@ export async function handleNotionOAuthStart({
   if (!session.workspace_id)
     return redirect(`${url.origin}/connections?error=no_workspace`);
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -2428,7 +2421,7 @@ export async function handleGoogleAnalyticsOAuthStart({
   }
   const { session } = auth;
   if (!session.workspace_id) return redirect(`${url.origin}/connections?error=no_workspace`);
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) return redirect(`${url.origin}/connections?error=${access.error}`);
 
   const redirectTo = sanitizeRedirectPath(url.searchParams.get('redirect') || '/connections');
@@ -2631,7 +2624,7 @@ export async function handleSalesforceOAuthStart({
   if (!session.workspace_id)
     return redirect(`${url.origin}/connections?error=no_workspace`);
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }

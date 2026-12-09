@@ -5,7 +5,7 @@ const getSessionMock = vi.fn();
 const requireAccessMappedOrgMock = vi.fn();
 const isOrgAdminMock = vi.fn();
 const getInvitationMock = vi.fn();
-const isOrgMemberMock = vi.fn();
+const getActiveOrgMemberMock = vi.fn();
 const r2GetMock = vi.fn();
 
 vi.mock("@/lib/cloudflare.server", () => ({
@@ -24,7 +24,6 @@ vi.mock("@/lib/auth-do", () => ({
   createInvitations: vi.fn(),
   getInvitation: getInvitationMock,
   isOrgAdmin: isOrgAdminMock,
-  isOrgMember: isOrgMemberMock,
 }));
 
 vi.mock("@/lib/email.server", () => ({
@@ -46,7 +45,7 @@ describe("enterprise SSO target organization routes", () => {
     const orgStub = {
       getWorkerScript: vi.fn(),
       getInfo: async () => ({ archived: false }),
-      isMember: isOrgMemberMock,
+      getActiveOrgMember: getActiveOrgMemberMock,
     };
     getEnvMock.mockReturnValue({
       USER: {},
@@ -94,7 +93,7 @@ describe("enterprise SSO target organization routes", () => {
   });
 
   it("checks private app preview access against the signed SSO organization", async () => {
-    isOrgMemberMock.mockResolvedValueOnce(false);
+    getActiveOrgMemberMock.mockResolvedValueOnce(null);
 
     const response = await appPreviewLoader({
       request: new Request(
@@ -105,7 +104,7 @@ describe("enterprise SSO target organization routes", () => {
     } as never);
 
     expect(response.status).toBe(403);
-    expect(isOrgMemberMock).toHaveBeenCalledWith(
+    expect(getActiveOrgMemberMock).toHaveBeenCalledWith(
       "user-1",
     );
     expect(r2GetMock).not.toHaveBeenCalled();

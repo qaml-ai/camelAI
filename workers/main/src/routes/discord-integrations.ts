@@ -162,6 +162,7 @@ export async function handleDiscordOAuthStart({
     env,
     session.workspace_id,
     session.user_id,
+    req,
   );
   if (!access.ok) return callbackRedirect(url, access.error);
 

@@ -16,7 +16,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 
     const env = getEnv(context);
     const requestedOrgId = new URL(request.url).searchParams.get('orgId');
-    const sessionContext = await getSession(request, context, requestedOrgId ? { cookieOnly: true } : undefined);
+    const sessionContext = await getSession(request, context, requestedOrgId ? { cookieOnly: true } : { orgAccess: "resource" });
     if (!sessionContext) {
       return Response.json({ error: 'Unauthorized' }, { status: 401 });
     }

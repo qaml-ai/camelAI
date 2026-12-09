@@ -18,7 +18,7 @@ import {
 import { validateOrgSsoSession } from "../org-sso.js";
 
 import { isOrgMember } from "../../../../src/lib/org-entry.server";
-import { resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
+import { readRequestWorkspaceAccess, resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
 import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
 
 export type AuthResult = { session: SessionData } | { error: Response };
@@ -84,8 +84,13 @@ export async function requireSession(
       orgId: workspaceId ? await getWorkspaceOrgId(env, workspaceId) : null,
     } : undefined;
     const session = await resolveTabWorkspace(req, env, auth.session, target);
-    if (session === auth.session && !await isOrgMember(env, session.user_id, session.org_id)) {
-      return { error: text("Organization unavailable", 403) };
+    if (session === auth.session) {
+      // OAuth starts authorize this workspace again for connection management.
+      // Share that request-scoped read even when the URL names no explicit target.
+      const available = "explicitWorkspaceId" in options && session.workspace_id
+        ? (await readRequestWorkspaceAccess(req, env, session.org_id, session.workspace_id, session.user_id)).orgAccess === "member"
+        : await isOrgMember(env, session.user_id, session.org_id);
+      if (!available) return { error: text("Organization unavailable", 403) };
     }
     return { session };
   } catch (error) {

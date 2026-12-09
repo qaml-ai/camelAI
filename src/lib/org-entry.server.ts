@@ -13,23 +13,22 @@ async function isActiveOrg(env: OrgEnv, orgId: string) {
   return !!info && !info.archived;
 }
 
-function hasMembership(env: OrgEnv, userId: string, orgId: string) {
+export function getActiveOrgMember(env: OrgEnv, userId: string, orgId: string) {
   const org = env.ORG.get(env.ORG.idFromName(orgId));
-  return retryTransientDurableObjectRead("OrgDO.isMember", () => org.isMember(userId));
+  return retryTransientDurableObjectRead("OrgDO.getActiveOrgMember", () => org.getActiveOrgMember(userId));
 }
 
 export async function isOrgMember(env: OrgEnv, userId: string, orgId: string) {
-  const [active, member] = await Promise.all([isActiveOrg(env, orgId), hasMembership(env, userId, orgId)]);
-  return active && member;
+  return Boolean(await getActiveOrgMember(env, userId, orgId));
 }
 
 /** Admission to an org, including the checks that precede an invitation creating membership. */
 async function checkOrgEntry(
-  request: Request, env: EntryEnv, session: EntrySession, orgId: string, membership: "existing" | "joining",
+  request: Request, env: EntryEnv, session: EntrySession, orgId: string, orgAvailable: boolean | Promise<boolean>,
 ): Promise<Response | null> {
   if (!orgId) return Response.json({ error: "Organization required" }, { status: 403 });
   const [available, ban, mapping] = await Promise.all([
-    membership === "existing" ? isOrgMember(env, session.user_id, orgId) : isActiveOrg(env, orgId),
+    orgAvailable,
     isOrgBanned(env.APP_KV, { orgId }),
     orgId !== session.org_id ? requireProxyMappedOrg(request, env, session, orgId) : null,
   ]);
@@ -41,9 +40,12 @@ async function checkOrgEntry(
 }
 
 export function orgEntryBeforeMembershipDenial(request: Request, env: EntryEnv, session: EntrySession, orgId: string) {
-  return checkOrgEntry(request, env, session, orgId, "joining");
+  return checkOrgEntry(request, env, session, orgId, !!orgId && isActiveOrg(env, orgId));
 }
 
-export function orgEntryDenial(request: Request, env: EntryEnv, session: EntrySession, orgId: string) {
-  return checkOrgEntry(request, env, session, orgId, "existing");
+export function orgEntryDenial(
+  request: Request, env: EntryEnv, session: EntrySession, orgId: string,
+  orgAvailable: boolean | Promise<boolean> = !!orgId && isOrgMember(env, session.user_id, orgId),
+) {
+  return checkOrgEntry(request, env, session, orgId, orgAvailable);
 }

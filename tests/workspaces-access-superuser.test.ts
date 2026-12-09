@@ -45,6 +45,7 @@ describe('requireWorkspaceAccess superuser override', () => {
 
   it('allows same-org access via regular workspace membership checks', async () => {
     getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: "member",
       workspace: {
         id: 'ws_123',
         org_id: 'org_current',
@@ -60,12 +61,13 @@ describe('requireWorkspaceAccess superuser override', () => {
 
     expect(result.orgId).toBe('org_current');
     expect(result.workspaceId).toBe('ws_123');
-    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_123', 'user_123');
+    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_123', 'user_123', expect.any(Request));
     expect(getProfileMock).not.toHaveBeenCalled();
   });
 
   it('allows same-org read access for superusers when workspace access is none', async () => {
     getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: "member",
       workspace: {
         id: 'ws_123',
         org_id: 'org_current',
@@ -87,11 +89,12 @@ describe('requireWorkspaceAccess superuser override', () => {
     expect(result.orgId).toBe('org_current');
     expect(result.workspaceId).toBe('ws_123');
     expect(result.access).toBe('full');
-    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_123', 'user_123');
+    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_123', 'user_123', expect.any(Request));
   });
 
   it('rejects same-org write access for superusers when workspace access is none', async () => {
     getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: "member",
       workspace: {
         id: 'ws_123',
         org_id: 'org_current',
@@ -116,6 +119,7 @@ describe('requireWorkspaceAccess superuser override', () => {
 
   it('rejects same-org access for non-superusers when workspace access is none', async () => {
     getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: "member",
       workspace: {
         id: 'ws_123',
         org_id: 'org_current',
@@ -138,11 +142,12 @@ describe('requireWorkspaceAccess superuser override', () => {
 
   it('allows cross-org read access for superusers', async () => {
     getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: "nonmember",
       workspace: {
         id: 'ws_foreign',
         org_id: 'org_foreign',
       },
-      access: 'full',
+      access: 'none',
     });
     getProfileMock.mockResolvedValue({
       id: 'user_123',
@@ -159,11 +164,12 @@ describe('requireWorkspaceAccess superuser override', () => {
     expect(result.orgId).toBe('org_foreign');
     expect(result.workspaceId).toBe('ws_foreign');
     expect(result.access).toBe('full');
-    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_foreign', 'user_123');
+    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_foreign', 'user_123', expect.any(Request));
   });
 
   it('rejects cross-org write access for superusers', async () => {
     getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: "member",
       workspace: {
         id: 'ws_foreign',
         org_id: 'org_foreign',
@@ -191,17 +197,14 @@ describe('requireWorkspaceAccess superuser override', () => {
       USER: { idFromName: userIdFromNameMock, get: userGetMock },
       ORG: { idFromName: (id: string) => id, get: () => ({
         getInfo: async () => ({ archived: false }),
-        isMember: async () => false,
         getWorkspaceAccessContext: getWorkspaceAccessContextMock,
       }) },
       APP_KV: { get: async () => null },
     });
     getWorkspaceAccessContextMock.mockResolvedValue({
-      workspace: {
-        id: 'ws_foreign',
-        org_id: 'org_foreign',
-      },
-      access: 'full',
+      orgAccess: "nonmember",
+      workspace: { id: 'ws_foreign', org_id: 'org_foreign' },
+      access: 'none',
     });
     getProfileMock.mockResolvedValue({
       id: 'user_123',

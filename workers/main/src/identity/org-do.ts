@@ -472,6 +472,12 @@ export interface OrgMember {
   workspace_access_default: WorkspaceAccessLevel;
 }
 
+export interface OrgWorkspaceAccessContext {
+  workspace: Workspace | null;
+  access: WorkspaceAccessLevel;
+  orgAccess: "member" | "nonmember" | "unavailable";
+}
+
 export interface OrgAuthContextBootstrap {
   info: Organization | null;
   member: OrgMember | null;
@@ -4924,6 +4930,16 @@ export class OrgDO extends DurableObject<DOEnv> {
     return rows[0] || null;
   }
 
+  /** An archived org retains its member rows, but cannot admit a session. */
+  async getActiveOrgMember(userId: string): Promise<OrgMember | null> {
+    return this.isActiveOrg() ? this.getMember(userId) : null;
+  }
+
+  private isActiveOrg(): boolean {
+    const info = this.getInfoSync();
+    return !!info && !info.archived;
+  }
+
   /** A member row changed (added, removed, role): mirror it and the org's member count. */
   private markMembershipDirty(userId: string): void {
     this.markMirrorDirty("org_membership", userId);
@@ -8595,13 +8611,13 @@ export class OrgDO extends DurableObject<DOEnv> {
   async getWorkspaceAccessContext(
     workspaceId: string,
     userId: string,
-  ): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }> {
-    const workspace = await this.getWorkspaceInfo(workspaceId);
-    if (!workspace || workspace.archived) {
-      return { workspace: workspace ?? null, access: "none" };
-    }
-    const access = await this.getWorkspaceAccess(workspaceId, userId);
-    return { workspace, access };
+  ): Promise<OrgWorkspaceAccessContext> {
+    const [workspace, member] = await Promise.all([this.getWorkspaceInfo(workspaceId), this.getMember(userId)]);
+    const orgActive = this.isActiveOrg();
+    const access = orgActive && member && workspace && !workspace.archived
+      ? await this.resolveMemberWorkspaceAccess(workspaceId, userId, member)
+      : "none";
+    return { workspace, access, orgAccess: !orgActive ? "unavailable" : member ? "member" : "nonmember" };
   }
 
   async getAuthContextBootstrap(

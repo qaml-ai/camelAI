@@ -670,7 +670,8 @@ export default function Chat({
   onSnapshotChange,
   backend = "runtime",
   goalModeEnabled = false,
-  runtimeSeed = null,
+  // No default: `undefined` (no seed at all) means "use the display props" below.
+  runtimeSeed,
   initialSend = null,
   welcomeData,
 }: ChatProps) {

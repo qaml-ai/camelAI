@@ -5,7 +5,7 @@ const requireAuthContextMock = vi.fn();
 const requireOrgAdminMock = vi.fn();
 const getSessionMock = vi.fn();
 const getEnvMock = vi.fn();
-const isOrgMemberMock = vi.fn();
+const getActiveOrgMemberMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
 const getWorkspaceAccessMock = vi.fn();
 const r2GetMock = vi.fn();
@@ -30,7 +30,6 @@ vi.mock("@/lib/cloudflare.server", () => ({
 }));
 
 vi.mock("@/lib/auth-do", () => ({
-  isOrgMember: isOrgMemberMock,
   getWorkerScript: getWorkerScriptMock,
   setWorkerScriptPublic: setWorkerScriptPublicMock,
   deleteWorkerScript: deleteWorkerScriptMock,
@@ -370,7 +369,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     vi.clearAllMocks();
     const orgStub = {
       getInfo: async () => ({ archived: false }),
-      isMember: isOrgMemberMock,
+      getActiveOrgMember: getActiveOrgMemberMock,
       getWorkerScript: getWorkerScriptMock,
       getWorkspaceAccess: getWorkspaceAccessMock,
     };
@@ -391,7 +390,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     getSessionMock.mockResolvedValue({
       session: { user_id: "user_1", org_id: "org_1" },
     });
-    isOrgMemberMock.mockResolvedValue(true);
+    getActiveOrgMemberMock.mockResolvedValue({ role: "member" });
   });
 
   it("reads the explicitly named org and refuses it before script lookup if unavailable", async () => {
@@ -401,7 +400,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     expect((await appPreviewRoute.loader(args)).status).toBe(404);
     expect(env.ORG.idFromName).toHaveBeenLastCalledWith("other");
     expect(getWorkerScriptMock).toHaveBeenCalledOnce();
-    isOrgMemberMock.mockResolvedValueOnce(false);
+    getActiveOrgMemberMock.mockResolvedValueOnce(null);
     expect((await appPreviewRoute.loader(args)).status).toBe(403);
     expect(getWorkerScriptMock).toHaveBeenCalledOnce();
   });

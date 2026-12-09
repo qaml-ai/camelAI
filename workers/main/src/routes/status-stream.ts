@@ -4,7 +4,8 @@
 
 import type { RouteContext } from '../types.js';
 import { requireSession } from '../helpers/auth.js';
-import { getOrgStub, getWorkspaceStub } from '../helpers/stubs.js';
+import { getWorkspaceStub } from '../helpers/stubs.js';
+import { readRequestWorkspaceAccess } from '../../../../src/lib/tab-workspace.server';
 import { text } from '../helpers/response.js';
 import { orgEntryDenial } from '../../../../src/lib/org-entry.server';
 import { bridgeWorkspaceStatusStream } from '../workspace-status-stream.js';
@@ -32,10 +33,10 @@ export async function handleWorkspaceStatusStream({
     const wsInfo = await wsStub.getInfo();
     if (!wsInfo || wsInfo.archived) return text('Workspace not found', 404);
 
-    const denial = await orgEntryDenial(req, env, session, wsInfo.org_id);
+    const { orgAccess, access } = await readRequestWorkspaceAccess(req, env, wsInfo.org_id, workspaceId, userId);
+    const denial = await orgEntryDenial(req, env, session, wsInfo.org_id, orgAccess === "member");
     if (denial) return denial;
-    const orgStub = getOrgStub(env, wsInfo.org_id);
-    if ((await orgStub.getWorkspaceAccess(workspaceId, userId)) !== 'full') {
+    if (access !== 'full') {
       return text('Forbidden', 403);
     }
 

@@ -7,6 +7,7 @@
 import type { AppLoadContext } from "react-router";
 import { requestTabWorkspace, resolveTabWorkspace } from "./tab-workspace.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
+import { isOrgMember } from "./org-entry.server";
 import { requireSession } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
@@ -52,23 +53,39 @@ export async function requireRuntimeThreadAccess(
   workspaceId?: string | null,
 ): Promise<RuntimeThreadAccess> {
   requireSameOriginJson(request);
-  const { session } = await requireSession(request, loadContext);
-  const id = threadId?.trim();
-  if (!id) throw json("Thread ID required", 400);
-  let orgId = session.org_id;
-  const workspace = workspaceId?.trim() || session.workspace_id;
-  if (!orgId || !workspace) throw json("No workspace selected", 400);
+  const { session: cookie, sessionId } = await requireSession(request, loadContext, { cookieOnly: true });
   const env = getEnv(loadContext);
   const authEnv = getAuthEnv(env);
+  const id = threadId?.trim();
+  if (!id) throw json("Thread ID required", 400);
+  const validate = (orgId: string, workspace: string) => authEnv.ORG.get(authEnv.ORG.idFromName(orgId))
+    .validateChatWebSocketAccess(cookie.user_id, workspace, id) as Promise<OrgChatWebSocketAccessResult>;
+  const pin = requestTabWorkspace(request);
+  const requestedWorkspace = workspaceId?.trim();
+  // A successful thread check also authorizes a matching cookie pin. On a
+  // refusal, resolve the pin normally to preserve stale-write and GET fallback
+  // behavior. The local bypass still goes through the pin's ban check.
+  const pinMatchesCookie = pin?.orgId === cookie.org_id && pin.workspaceId === cookie.workspace_id;
+  const pinTargetsThread = !requestedWorkspace || requestedWorkspace === cookie.workspace_id;
+  const cookiePinAccess = sessionId !== "local-dev" && cookie.workspace_id && pinMatchesCookie && pinTargetsThread
+    ? await validate(cookie.org_id, cookie.workspace_id) : null;
+  const session = cookiePinAccess?.ok ? cookie : await resolveTabWorkspace(request, env, cookie);
+  let orgId = session.org_id;
+  const workspace = requestedWorkspace || session.workspace_id;
+  if (!orgId || !workspace) throw json("No workspace selected", 400);
   // Native file links and private-runtime reads carry their workspace in the
   // URL. A different org's cookie still has to authorize that target.
-  if (request.method === "GET" && workspaceId && workspaceId !== session.workspace_id && !requestTabWorkspace(request)) {
+  if (request.method === "GET" && workspaceId && workspaceId !== session.workspace_id && !pin) {
     const targetOrg = await getWorkspaceOrgId(env, workspaceId);
+    // Validation below covers only the target. A native cross-org link also
+    // requires entry to the original session org.
+    if (targetOrg !== orgId && session === cookie && !await isOrgMember(env, cookie.user_id, orgId)) {
+      throw json("Organization unavailable", 403);
+    }
     const effective = await resolveTabWorkspace(request, env, session, { orgId: targetOrg, workspaceId });
     orgId = effective.org_id;
   }
-  const access = (await authEnv.ORG.get(authEnv.ORG.idFromName(orgId))
-    .validateChatWebSocketAccess(session.user_id, workspace, id)) as OrgChatWebSocketAccessResult;
+  const access = cookiePinAccess ?? await validate(orgId, workspace);
   if (!access.ok) {
     if (access.reason === "forbidden") throw json("Forbidden", 403);
     throw json(access.reason === "thread_not_found" ? "Thread not found" : "Workspace not found", 404);

@@ -44,7 +44,7 @@ describe("Cloudflare Access session ban checks", () => {
     vi.resetAllMocks();
     cloudflareMocks.getEnv.mockReturnValue({
       TOKEN_SIGNING_SECRET: "secret",
-      ORG: { idFromName: (id: string) => id, get: () => ({ getInfo: async () => ({ archived: false }), isMember: async () => true }) },
+      ORG: { idFromName: (id: string) => id, get: () => ({ getInfo: async () => ({ archived: false }), getActiveOrgMember: async () => ({ role: "member" }) }) },
     });
     authHelpersMocks.getAuthEnv.mockReturnValue({});
     cookiesMocks.getSignedSessionFromRequest.mockResolvedValue(null);
@@ -202,8 +202,8 @@ describe("Cloudflare Access session ban checks", () => {
       USER: { idFromName: String, get: () => ({ getSessionInvalidatedAt: async () => null }) },
       ORG: { idFromName: String, get: () => ({
         getInfo: async () => ({ archived: false }),
-        isMember: async () => true,
-        getWorkspaceAccessContext: async () => ({ workspace: { id: "second", org_id: "other" }, access: "full" }),
+        getActiveOrgMember: async () => ({ role: "member" }),
+        getWorkspaceAccessContext: async () => ({ orgAccess: "member", workspace: { id: "second", org_id: "other" }, access: "full" }),
       }) },
       APP_KV: { get: async () => null },
     };

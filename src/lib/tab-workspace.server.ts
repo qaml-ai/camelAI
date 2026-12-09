@@ -1,5 +1,5 @@
 import { getWorkspaceOrgId } from "./workspace-org.server";
-import type { WorkspaceAccessLevel } from "@/types";
+import type { OrgWorkspaceAccessContext } from "../../workers/main/src/identity/org-do";
 import type { AuthEnv, OrgThread, SessionData } from "./auth-helpers";
 import { isLegacyModelWorkspaceSelection } from "./workspace-location";
 import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
@@ -23,8 +23,9 @@ type WorkspaceAuthBindings = Pick<AuthEnv, "ORG" | "APP_KV" | "WORKSPACE" | "USE
 
 async function canEnterPinnedOrg(
   request: Request, env: WorkspaceAuthBindings, session: SessionData, orgId: string,
+  orgAvailable?: Promise<boolean>,
 ): Promise<boolean> {
-  const denial = await orgEntryDenial(request, env, session, orgId);
+  const denial = await orgEntryDenial(request, env, session, orgId, orgAvailable);
   if (denial?.status === 503) throw denial;
   if (denial?.headers.get("Location") === "/banned" && ["GET", "HEAD"].includes(request.method)) {
     throw new Response(null, { status: 302, headers: { Location: "/banned" } });
@@ -37,26 +38,30 @@ const workspaceAccessCache = new WeakMap<Request, {
   orgId: string;
   workspaceId: string;
   userId: string;
-  access: Promise<WorkspaceAccessLevel>;
+  access: Promise<OrgWorkspaceAccessContext>;
 }>();
 
 export function readRequestWorkspaceAccess(
-  request: Request,
+  request: Request | undefined,
   env: Pick<AuthEnv, "ORG">,
   orgId: string,
   workspaceId: string,
   userId: string,
-): Promise<WorkspaceAccessLevel> {
-  const cached = workspaceAccessCache.get(request);
+) {
+  const cached = request && workspaceAccessCache.get(request);
   if (cached && cached.orgId === orgId && cached.workspaceId === workspaceId && cached.userId === userId) {
     return cached.access;
   }
   const org = env.ORG.get(env.ORG.idFromName(orgId));
-  // getWorkspaceAccessContext also checks current OrgDO membership.
   const access = retryTransientDurableObjectRead("OrgDO.getWorkspaceAccessContext", () =>
-    org.getWorkspaceAccessContext(workspaceId, userId)).then(({ workspace, access }) =>
-    workspace?.id === workspaceId && workspace.org_id === orgId && !workspace.archived ? access : "none");
-  workspaceAccessCache.set(request, { orgId, workspaceId, userId, access });
+    org.getWorkspaceAccessContext(workspaceId, userId)).then(result => {
+      const { workspace } = result;
+      if (!workspace || workspace.id !== workspaceId || workspace.org_id !== orgId || workspace.archived) {
+        return { ...result, workspace: null, access: "none" as const };
+      }
+      return result;
+    });
+  if (request) workspaceAccessCache.set(request, { orgId, workspaceId, userId, access });
   return access;
 }
 
@@ -67,11 +72,9 @@ export async function canSelectTabWorkspace(
   orgId: string,
   workspaceId: string,
 ): Promise<boolean> {
-  const [allowed, access] = await Promise.all([
-    canEnterPinnedOrg(request, env, session, orgId),
-    readRequestWorkspaceAccess(request, env, orgId, workspaceId, session.user_id),
-  ]);
-  return allowed && access !== "none";
+  const workspace = readRequestWorkspaceAccess(request, env, orgId, workspaceId, session.user_id);
+  const allowed = await canEnterPinnedOrg(request, env, session, orgId, workspace.then(result => result.orgAccess === "member"));
+  return allowed && (await workspace).access !== "none";
 }
 
 const threadCache = new WeakMap<Request, Map<string, { id: string; thread: Promise<OrgThread | null> }>>();

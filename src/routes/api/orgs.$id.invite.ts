@@ -178,7 +178,10 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 async function mappedSession(
   request: Request, context: Route.ActionArgs['context'], env: CloudflareEnv, orgId: string,
 ): Promise<Session | Response> {
-  const auth = await getSession(request, context);
+  // The caller checks active org-admin membership on the target. For a different
+  // target the session's own org still needs an independent entry check.
+  let auth = await getSession(request, context, { orgAccess: "resource" });
+  if (auth && auth.session.org_id !== orgId) auth = await getSession(request, context);
   if (!auth) return Response.json({ error: 'Not authenticated' }, { status: 401 });
   return await requireAccessMappedOrg(request, env, auth.session, orgId) ?? auth.session;
 }

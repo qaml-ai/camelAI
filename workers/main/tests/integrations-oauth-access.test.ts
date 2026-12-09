@@ -33,11 +33,10 @@ function makeEnv({
     getMemberAccess: vi.fn(async () => ({ access_level: accessLevel })),
   };
   const orgStub = {
-    getWorkspaceRecord: vi.fn(async () =>
-      archived ? { id: "ws_1", org_id: "org_1", archived: true } : { id: "ws_1", org_id: "org_1", archived: false },
-    ),
-    getWorkspaceAccess: vi.fn(async () => accessLevel),
-    isMember: vi.fn(async () => isMember),
+    getWorkspaceAccessContext: vi.fn(async () => ({
+      workspace: { id: "ws_1", org_id: "org_1", archived },
+      orgAccess: isMember ? "member" : "nonmember", access: isMember ? accessLevel : "none",
+    })),
     isAdmin: vi.fn(async () => isAdmin),
   };
 
@@ -69,7 +68,6 @@ describe("verifyWorkspaceManageConnectionsAccess", () => {
       verifyWorkspaceManageConnectionsAccess(env as never, "ws_1", "user_1"),
     ).resolves.toEqual({ ok: false, error: "workspace_not_found" });
 
-    expect(env.orgStub.isMember).not.toHaveBeenCalled();
     expect(env.workspaceStub.getMemberAccess).not.toHaveBeenCalled();
     expect(env.orgStub.isAdmin).not.toHaveBeenCalled();
   });
@@ -102,8 +100,7 @@ describe("verifyWorkspaceManageConnectionsAccess", () => {
       verifyWorkspaceManageConnectionsAccess(env as never, "ws_1", "user_1"),
     ).resolves.toEqual({ ok: false, error: "admin_required" });
 
-    expect(env.orgStub.isMember).toHaveBeenCalledWith("user_1");
-    expect(env.orgStub.getWorkspaceAccess).toHaveBeenCalledWith("ws_1", "user_1");
+    expect(env.orgStub.getWorkspaceAccessContext).toHaveBeenCalledWith("ws_1", "user_1");
     expect(env.workspaceStub.getMemberAccess).not.toHaveBeenCalled();
     expect(env.orgStub.isAdmin).toHaveBeenCalledWith("user_1");
   });

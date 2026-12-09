@@ -1,5 +1,7 @@
-import { orgEntryBeforeMembershipDenial } from "./org-entry.server";
+import { getActiveOrgMember, orgEntryBeforeMembershipDenial } from "./org-entry.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
+import type { OrgWorkspaceAccessContext } from "../../workers/main/src/identity/org-do";
+import { readRequestWorkspaceAccess } from "./tab-workspace.server";
 import { mintDoRpcCapability } from "./do-rpc-capability";
 import type {
   User,
@@ -863,10 +865,7 @@ export async function isOrgAdmin(
   userId: string,
   orgId: string,
 ): Promise<boolean> {
-  const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const info = await stub.getInfo();
-  if (!info || info.archived) return false;
-  const member = await stub.getMember(userId);
+  const member = await getActiveOrgMember(env, userId, orgId);
   return member?.role === "owner" || member?.role === "admin";
 }
 
@@ -1185,21 +1184,12 @@ export async function getWorkspaceAccessContext(
   env: AuthEnv,
   workspaceId: string,
   userId: string,
-): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }> {
-  const info = await getWorkspace(env, workspaceId);
-  if (!info || info.archived) return { workspace: null, access: "none" };
+  request?: Request,
+): Promise<OrgWorkspaceAccessContext> {
+  const orgId = await getWorkspaceOrgId(env, workspaceId);
+  if (!orgId) return { workspace: null, access: "none", orgAccess: "unavailable" };
 
-  const orgStub = env.ORG.get(env.ORG.idFromName(info.org_id));
-  return retryTransientDurableObjectRead("OrgDO.getWorkspaceAccessContext", () =>
-    (
-      orgStub as unknown as {
-        getWorkspaceAccessContext(
-          workspaceId: string,
-          userId: string,
-        ): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }>;
-      }
-    ).getWorkspaceAccessContext(workspaceId, userId),
-  );
+  return readRequestWorkspaceAccess(request, env, orgId, workspaceId, userId);
 }
 
 export interface SetWorkspaceAccessOptions {

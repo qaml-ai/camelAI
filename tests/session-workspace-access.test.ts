@@ -44,7 +44,7 @@ describe("requireSessionWorkspaceAccess", () => {
   };
   let orgStub: {
     getInfo: ReturnType<typeof vi.fn>;
-    isMember: ReturnType<typeof vi.fn>;
+    getActiveOrgMember: ReturnType<typeof vi.fn>;
     getWorkspaceAccessContext: ReturnType<typeof vi.fn>;
   };
   let workspaceStub: {
@@ -60,8 +60,9 @@ describe("requireSessionWorkspaceAccess", () => {
     };
     orgStub = {
       getInfo: vi.fn(async () => ({ archived: false })),
-      isMember: vi.fn().mockResolvedValue(true),
+      getActiveOrgMember: vi.fn().mockResolvedValue({ role: "member" }),
       getWorkspaceAccessContext: vi.fn().mockResolvedValue({
+        orgAccess: "member",
         workspace: {
           id: "ws_123",
           org_id: "org_123",
@@ -122,6 +123,8 @@ describe("requireSessionWorkspaceAccess", () => {
       access: "full",
     });
 
+    expect(orgStub.getActiveOrgMember).not.toHaveBeenCalled();
+    expect(orgStub.getInfo).not.toHaveBeenCalled();
     expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledWith(
       "ws_123",
       "user_123",
@@ -136,11 +139,12 @@ describe("requireSessionWorkspaceAccess", () => {
     request.headers.set("X-Camel-Org", "org_123");
     request.headers.set("X-Camel-Workspace", "pinned");
     orgStub.getWorkspaceAccessContext.mockResolvedValue({
-      workspace: { id: "pinned", org_id: "org_123", archived: false }, access: "full",
+      orgAccess: "member", workspace: { id: "pinned", org_id: "org_123", archived: false }, access: "full",
     });
     await expect(requireSessionWorkspaceAccess(request, {})).resolves.toMatchObject({ workspaceId: "pinned" });
     expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledExactlyOnceWith("pinned", "user_123");
-    expect(orgStub.isMember).toHaveBeenCalledTimes(1);
+    expect(orgStub.getActiveOrgMember).not.toHaveBeenCalled();
+    expect(orgStub.getInfo).not.toHaveBeenCalled();
   });
 
   it("fails when the workspace access bootstrap RPC is missing", async () => {
@@ -163,6 +167,7 @@ describe("requireSessionWorkspaceAccess", () => {
         new Error("Durable Object reset because its code was updated."),
       )
       .mockResolvedValueOnce({
+        orgAccess: "member",
         workspace: {
           id: "ws_123",
           org_id: "org_123",

@@ -76,9 +76,10 @@ export async function action({ request, context }: Route.ActionArgs) {
       return Response.json({ error: "Workspace not found" }, { status: 404 });
     }
 
-    const denial = await orgEntryDenial(request, env, session, workspace.org_id);
+    const { orgAccess, access } = await readRequestWorkspaceAccess(request, env, workspace.org_id, workspaceId, session.user_id);
+    const denial = await orgEntryDenial(request, env, session, workspace.org_id, orgAccess === "member");
     if (denial) return denial;
-    if (workspace.archived || await readRequestWorkspaceAccess(request, env, workspace.org_id, workspaceId, session.user_id) === "none") {
+    if (workspace.archived || access === "none") {
       return Response.json({ error: "No access to this workspace" }, { status: 403 });
     }
 

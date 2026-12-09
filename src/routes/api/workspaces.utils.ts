@@ -85,7 +85,7 @@ export async function requireWorkspaceAccess(
   workspaceId: string,
   options: { requireWrite?: boolean; pathTarget?: boolean } = {}
 ): Promise<WorkspaceAccessAuth> {
-  const sessionContext = await getSession(request, context, options.pathTarget ? { cookieOnly: true } : undefined);
+  const sessionContext = await getSession(request, context, options.pathTarget ? { cookieOnly: true } : { orgAccess: "resource" });
   if (!sessionContext) {
     throw Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -95,10 +95,11 @@ export async function requireWorkspaceAccess(
   // Cast to AuthEnv for auth-do functions
   const authEnv = env as unknown as AuthEnv;
 
-  const { workspace, access } = await getWorkspaceAccessContext(
+  const { workspace, access, orgAccess } = await getWorkspaceAccessContext(
     authEnv,
     workspaceId,
     sessionContext.session.user_id,
+    request,
   );
   if (!workspace) {
     throw Response.json({ error: 'Workspace not found' }, { status: 404 });
@@ -118,10 +119,15 @@ export async function requireWorkspaceAccess(
   };
 
   const isCrossOrgWorkspace = workspace.org_id !== sessionContext.session.org_id;
-  if (options.pathTarget && access !== "none") {
-    const denial = await orgEntryDenial(request, env, sessionContext.session, workspace.org_id);
+  if (options.pathTarget && (access !== "none" || orgAccess === "unavailable")) {
+    const denial = await orgEntryDenial(request, env, sessionContext.session, workspace.org_id, orgAccess === "member");
     if (denial) throw denial;
+  } else if (orgAccess === "unavailable" || (!options.pathTarget && !isCrossOrgWorkspace && orgAccess !== "member")) {
+    throw Response.json({ error: 'Organization unavailable' }, { status: 403 });
   } else if (isCrossOrgWorkspace) {
+    // The resource read covered the destination. Also require entry to the
+    // effective session org before granting a native-link or superuser override.
+    if (!options.pathTarget && !await getSession(request, context)) throw Response.json({ error: 'Unauthorized' }, { status: 401 });
     if (!(await isSuperuser())) {
       // A native file/image GET names the workspace in its path. A tab
       // pinned through fetch already has an effective org and must match it.

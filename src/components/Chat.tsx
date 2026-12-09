@@ -4714,14 +4714,16 @@ function ChatBody({
     if (previewTarget?.kind !== "app") return undefined;
     return (
       <ShareStatusButton
+        key={`${resolvedWorkspaceId}:${previewTarget.scriptName}:${threadId}`}
         threadId={threadId}
+        workspaceId={resolvedWorkspaceId ?? undefined}
         scriptName={previewTarget.scriptName}
         isPublic={appIsPublic}
         isAdmin={Boolean(isAdmin)}
         onStatusChange={setAppIsPublic}
       />
     );
-  }, [readOnly, previewTarget, threadId, appIsPublic, isAdmin, setAppIsPublic]);
+  }, [readOnly, previewTarget, threadId, resolvedWorkspaceId, appIsPublic, isAdmin, setAppIsPublic]);
   const previewPanelBody = (
     <PreviewPanelShell
       workspaceId={resolvedWorkspaceId ?? null}

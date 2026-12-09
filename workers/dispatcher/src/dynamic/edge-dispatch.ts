@@ -68,7 +68,7 @@ async function tryServeEdgeStaticAsset(
   request: Request,
   url: URL,
   dispatchScriptName: string,
-  bundleSha: string | undefined,
+  accessInfo: WorkerAccessInfo,
   exports: DynamicRuntimeExports,
   secret: string | undefined,
 ): Promise<Response | null> {
@@ -76,10 +76,13 @@ async function tryServeEdgeStaticAsset(
   if (!exports.AssetsVirtualBinding) return null;
 
   // Only a holder of the secret can address this URL to write it. Signing the
-  // body as well would require buffering every streamed asset hit.
+  // body as well would require buffering every streamed asset hit. The app
+  // instance is part of the key: a replacement app under the same name with an
+  // identical bundle must not be served its predecessor's cached assets.
   const edge = await PlatformEdgeCache.open(secret);
+  const instance = accessInfo.app_instance_id ?? 'legacy';
   const cacheKey = edge ? new Request(
-    await edge.url('asset', `${encodeURIComponent(dispatchScriptName)}/${bundleSha ?? 'v0'}${url.pathname}`),
+    await edge.url('asset', `${encodeURIComponent(dispatchScriptName)}/${instance}/${accessInfo.bundle_sha ?? 'v0'}${url.pathname}`),
     { method: 'GET' },
   ) : null;
   if (edge && cacheKey) {
@@ -135,7 +138,7 @@ export async function dispatchDynamicWorkerEdge(input: {
       request,
       url,
       dispatchScriptName,
-      accessInfo.bundle_sha,
+      accessInfo,
       exports,
       env.TOKEN_SIGNING_SECRET,
     );

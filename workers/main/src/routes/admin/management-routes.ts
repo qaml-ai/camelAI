@@ -37,6 +37,7 @@ import { getUserBanById } from "../../ban-list.js";
 import type { ChatExplorerFilters } from "../../admin-index-types.js";
 import type { AppIndexDatabase } from "../../app-index-db.js";
 import { getAdminIndexStub, getOrgStub, getUserStub } from "./helpers.js";
+import { waitForAppPublicAccessRevocation } from "../../app-public-access.js";
 import {
   booleanQueryParam,
   ErrorSchema,
@@ -513,6 +514,8 @@ managementRoutes.patch(
       ACTOR_ID,
     );
     if (!script) return c.json({ error: "App not found" }, 404);
+    // Answer once the app is private on every host, as the product UI does.
+    if (!script.is_public) await waitForAppPublicAccessRevocation();
     return c.json(script);
   },
 );

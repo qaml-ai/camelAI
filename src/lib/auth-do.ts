@@ -1814,42 +1814,8 @@ export async function validateApiToken(
 }
 
 // Worker script functions
-export interface WorkerScriptAccess {
-  script_name: string;
-  workspace_id: string;
-  org_id: string;
-  is_public: boolean;
-}
-
-// KV key prefixes
-const SCRIPT_PREFIX = "script:";
-
-/**
- * Get worker access info by dispatch script name.
- * Reads the canonical org-scoped registry entry.
- */
-export async function getWorkerAccessInfo(
-  env: AuthEnv,
-  dispatchScriptName: string,
-): Promise<WorkerScriptAccess | null> {
-  const data = await env.APP_KV.get(`${SCRIPT_PREFIX}${dispatchScriptName}`);
-  if (data) {
-    const { org_id, is_public } = JSON.parse(data) as {
-      org_id: string;
-      is_public: boolean;
-    };
-    return {
-      script_name: dispatchScriptName,
-      workspace_id: "", // Not needed for access check, avoids DO lookup
-      org_id,
-      is_public,
-    };
-  }
-
-  return null;
-}
-
 export interface WorkerScript {
+  app_instance_id: string | null;
   script_name: string;
   workspace_id: string;
   created_by: string;
@@ -1895,9 +1861,10 @@ export async function deleteWorkerScript(
   orgId: string,
   scriptName: string,
   actorId: string,
+  expectedInstanceId?: string | null,
 ): Promise<boolean> {
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  return stub.deleteWorkerScript(scriptName, actorId);
+  return stub.deleteWorkerScript(scriptName, actorId, expectedInstanceId);
 }
 
 export async function setWorkerScriptPublic(

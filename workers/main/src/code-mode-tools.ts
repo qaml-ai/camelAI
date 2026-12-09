@@ -10,6 +10,7 @@ import {
   type WorkspaceAppHostIndex,
 } from "./workspace-app-fetcher";
 import { SECURE_FETCH_REDIRECT_HEADER } from "./secure-fetch";
+import { waitForAppPublicAccessRevocation } from "./app-public-access";
 import { Buffer } from "node:buffer";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { OrgDO, WorkerScript } from "./auth";
@@ -4049,6 +4050,8 @@ class CodeModeToolsExecutor {
     );
     if (!updated) return { success: false, error: `Failed to update app '${scriptName}'` };
     if (this.ctx.props.threadId) await this.orgStub.setThreadPreviewAppVisibility(this.ctx.props.threadId, scriptName, updated.is_public);
+    // Report "private" only once no host can still admit an anonymous request.
+    if (!updated.is_public) await waitForAppPublicAccessRevocation();
     return {
       success: true,
       app: {
@@ -5419,6 +5422,7 @@ class CodeModeToolsExecutor {
     const deleted = await this.orgStub.deleteWorkerScript(
       script.script_name,
       this.ctx.props.userId || "system",
+      script.app_instance_id ?? null,
     );
     if (!deleted) {
       throw new Error(`Failed to delete app metadata for '${script.script_name}'`);

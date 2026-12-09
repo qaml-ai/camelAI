@@ -158,6 +158,7 @@ export async function requireWorkspaceAccess(
     userId: sessionContext.session.user_id,
     orgId: workspace.org_id,
     workspaceId,
+    canWrite: access === 'full',
     access,
     canWrite: access === 'full',
   };

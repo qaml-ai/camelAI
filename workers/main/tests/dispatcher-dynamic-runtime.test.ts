@@ -195,6 +195,24 @@ function setup(
   };
 }
 
+it('isolates cached edge assets by app instance for identical bundle SHAs', async () => {
+  const dispatchScriptName = 'asset-test--' + crypto.randomUUID();
+  const fetchAsset = vi.fn(async () => new Response('old', { headers: { 'Cache-Control': 'public, max-age=60' } }));
+  const get = async (instance: string) => (await dispatchDynamicWorkerEdge({
+    request: new Request('https://dynamic-test.example/assets/theme.css'),
+    env: { TOKEN_SIGNING_SECRET: 'test-edge-asset-signing-secret' },
+    ctx: {} as ExecutionContext,
+    exports: { AssetsVirtualBinding: () => ({ fetch: fetchAsset }) },
+    dispatchScriptName,
+    accessInfo: { org_id: 'org', is_public: true, bundle_sha: 'same', app_instance_id: instance },
+  })).text();
+  expect(await get('first')).toBe('old');
+  fetchAsset.mockImplementation(async () => new Response('new', { headers: { 'Cache-Control': 'public, max-age=60' } }));
+  expect(await get('first')).toBe('old');
+  expect(await get('replacement')).toBe('new');
+  expect(fetchAsset).toHaveBeenCalledTimes(2);
+});
+
 describe('TenantDoRouter result lifetime', () => {
   const url = 'https://dynamic-test.example/borrows';
   const bufferLimit = 4 * 1024 * 1024;

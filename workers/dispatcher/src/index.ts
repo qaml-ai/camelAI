@@ -40,11 +40,13 @@ import {
 } from '../../main/src/worker-auth';
 import {
   getWorkerAccessInfo,
-  isPublicAppRequest,
   isUsageGuardBlocked,
   isSelfhostPublishingMode,
   type WorkerAccessInfo,
 } from './access-control';
+import { resolveAppPublicAccess, withAppAccessTimeout } from './public-access';
+import { makeRevocablePublicResponse } from './revocable-response';
+import { APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS, APP_SESSION_VALIDATION_TIMEOUT_MS } from '../../main/src/app-public-access';
 import {
   errorResponse,
   error404Page,
@@ -1390,12 +1392,11 @@ export async function handleWorkerRequest(
   const quarantine = quarantinedAppResponse(accessInfo, getMainAppUrl(hostname, env.MAIN_APP_URL));
   if (quarantine) return quarantine;
 
-  // Every deployment mode honors the canonical per-app visibility flag.
-  // In self-host mode the identity proxy leaves deployed-app hosts reachable,
-  // and this dispatcher remains the enforcement point for private apps.
-  // The reserved path authenticates at the common dispatch boundary, including
-  // for trusted workspace RPC and SKIP_AUTH requests that skip browser auth.
-  if (url.pathname === APP_AGENT_TOOLS_PATH || isPublicAppRequest(accessInfo, env)) {
+  // The reserved tools path authenticates at dispatch, whatever the visibility.
+  // Anything else is served publicly only when OrgDO (the source of truth, not
+  // the eventually consistent KV flag) says so, on every host and in every
+  // deployment mode; see public-access.ts for the five-second confirmation.
+  if (url.pathname === APP_AGENT_TOOLS_PATH) {
     return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
   }
 
@@ -1417,20 +1418,50 @@ export async function handleWorkerRequest(
   // Private worker - check session
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
+  let sessionCheckFailed = false;
   if (dispatcherSessionId) {
-    // Validate dispatcher session
-    const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
-    if (session && session.org_id === accessInfo.org_id) {
-      try {
-        if (await validateWorkerSessionForOrg(env, session, accessInfo.org_id)) {
-          return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
-        }
-        await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
-      } catch (error) {
-        console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
-        return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
+    const orgId = accessInfo.org_id;
+    const validate = async () => {
+      const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
+      if (!session || session.org_id !== orgId) return false;
+      if (await validateWorkerSessionForOrg(env, session, orgId)) return true;
+      await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
+      return false;
+    };
+    try {
+      if (await withAppAccessTimeout(validate(), APP_SESSION_VALIDATION_TIMEOUT_MS)) {
+        return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
       }
+    } catch (error) {
+      console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
+      sessionCheckFailed = true;
     }
+  }
+
+  const input = { dispatchScriptName, scriptName, accessInfo };
+  const resolveAccess = () => resolveAppPublicAccess(env, ctx, input);
+  const checkedAt = Date.now();
+  let publicAccess = await resolveAccess();
+  if (publicAccess === 'public') {
+    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
+    // An app can take longer than the entire revocation window to return its headers.
+    if (Date.now() - checkedAt >= APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS) publicAccess = await resolveAccess();
+    if (publicAccess === 'public') {
+      return makeRevocablePublicResponse(response, async () => (await resolveAccess()) === 'public', { method: request.method });
+    }
+    if (response.webSocket) {
+      response.webSocket.accept();
+      response.webSocket.close(1008, 'App is no longer public');
+    } else if (response.body) {
+      const canceled = response.body.cancel().catch(() => {});
+      ctx?.waitUntil?.(canceled);
+    }
+  }
+  if (publicAccess === 'unavailable' || sessionCheckFailed) {
+    const response = errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
+    response.headers.set('Retry-After', '5');
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
   }
 
   // No valid app session - redirect through the main app to mint a host-only
@@ -1545,10 +1576,10 @@ async function dispatchToWorker(
       const runner = env.SELFHOST_APP_RUNNER.get(
         env.SELFHOST_APP_RUNNER.idFromName(dispatchScriptName),
       );
-      return sanitizeAppResponseCookies(
+      return applyAppResponseCachePolicy(sanitizeAppResponseCookies(
         await runner.fetch(new Request(request, { headers })),
         { platformHost, hostname },
-      );
+      ));
     }
 
     const sanitizedRequest = new Request(request, { headers });
@@ -1557,7 +1588,7 @@ async function dispatchToWorker(
     }
 
     const exports = ((ctx as unknown as { exports?: DynamicRuntimeExports })?.exports ?? {}) as DynamicRuntimeExports;
-    return sanitizeAppResponseCookies(
+    return applyAppResponseCachePolicy(sanitizeAppResponseCookies(
       await dispatchDynamicWorkerEdge({
         request: sanitizedRequest,
         env,
@@ -1567,7 +1598,7 @@ async function dispatchToWorker(
         accessInfo: resolvedAccess,
       }),
       { platformHost, hostname },
-    );
+    ));
   } catch (e) {
     const error = e as Error;
     console.error('[dispatcher] failed to route user worker', {
@@ -1669,6 +1700,51 @@ export function sanitizeAppResponseCookies(
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+// A quoted field list is a single directive, even when it contains commas or escaped quotes.
+function cacheControlDirectives(value: string): string[] {
+  const directives: string[] = [];
+  let start = 0;
+  let quoted = false;
+  for (let i = 0; i < value.length; i++) {
+    if (quoted && value[i] === '\\') i++;
+    else if (value[i] === '"') quoted = !quoted;
+    else if (!quoted && value[i] === ',') {
+      directives.push(value.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  directives.push(value.slice(start).trim());
+  return directives.filter(Boolean);
+}
+
+/** Keep browser cache lifetimes while preventing shared caches from serving an app after revocation. */
+export function applyAppResponseCachePolicy(response: Response): Response {
+  const cdnHeaders = [...response.headers.keys()].filter(name =>
+    /(^|-)cdn-cache-control$/i.test(name) || /^(surrogate-control|edge-control|akamai-cache-control|x-accel-expires)$/i.test(name),
+  );
+  if (response.status === 101 || response.webSocket) {
+    if (!cdnHeaders.length) return response;
+    const headers = new Headers(response.headers);
+    for (const name of cdnHeaders) headers.delete(name);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers, webSocket: response.webSocket });
+  }
+  const directives = cacheControlDirectives(response.headers.get('Cache-Control') ?? '');
+  const kept = directives.filter(directive => {
+    const name = directive.split('=', 1)[0].trim().toLowerCase();
+    return name !== 'public' && name !== 's-maxage' && name !== 'proxy-revalidate'
+      && !(name === 'private' && directive.includes('='));
+  });
+  const addPrivate = !kept.some(directive => /^(private|no-store)$/i.test(directive));
+  const changePolicy = addPrivate || kept.length !== directives.length;
+  if (!changePolicy && cdnHeaders.length === 0) return response;
+
+  const headers = new Headers(response.headers);
+  if (addPrivate) kept.unshift('private');
+  if (changePolicy) headers.set('Cache-Control', kept.join(', '));
+  for (const name of cdnHeaders) headers.delete(name);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 const PLATFORM_AUTH_COOKIE_NAMES = new Set([
   DISPATCHER_SESSION_COOKIE,
   APP_PREVIEW_COOKIE,
@@ -1735,6 +1811,7 @@ async function redirectToAuth(
     status: 302,
     headers: {
       'Location': authUrl.toString(),
+      'Cache-Control': 'no-store',
     },
   });
 }

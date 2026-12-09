@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { verifyAccess } from "../workers/eval-reports/src/access";
+import { JWKS_RETRY_DELAYS_MS, verifyAccess } from "../workers/eval-reports/src/access";
 import { createAccessJwt, jsonResponse } from "./helpers/access-jwt";
 
 const teamDomain = "https://team.cloudflareaccess.com";
@@ -54,11 +54,36 @@ describe("eval reports Access verification", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
-  it("rejects the token when the certs endpoint fails", async () => {
+  it.each([
+    ["a 503", () => Promise.resolve(new Response("unavailable", { status: 503 }))],
+    ["a network error", () => Promise.reject(new TypeError("Network connection lost"))],
+  ])("retries the certs after %s and admits a valid token", async (_label, failOnce) => {
     const real = await accessToken();
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503 })));
+    const fetchMock = vi.fn(async () => jsonResponse({ keys: [real.publicJwk] }));
+    fetchMock.mockImplementationOnce(failOnce).mockImplementationOnce(failOnce);
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(verifyAccess(request(real.token), config)).resolves.toMatchObject({ subject: "reviewer" });
+    expect(fetchMock).toHaveBeenCalledTimes(JWKS_RETRY_DELAYS_MS.length + 1);
+  });
+
+  it("rejects the token once every retry has failed", async () => {
+    const real = await accessToken();
+    const fetchMock = vi.fn(async () => new Response("unavailable", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(console, "warn").mockImplementation(() => {});
 
     await expect(verifyAccess(request(real.token), config)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(JWKS_RETRY_DELAYS_MS.length + 1);
+  });
+
+  it("does not retry a 4xx from the certs endpoint", async () => {
+    const real = await accessToken();
+    const fetchMock = vi.fn(async () => new Response("not found", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(verifyAccess(request(real.token), config)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

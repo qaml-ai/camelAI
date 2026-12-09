@@ -256,7 +256,7 @@ describe("Worker Cloudflare Access session validation", () => {
   describe("JWKS cache", () => {
     const issuer = "https://team.cloudflareaccess.com";
     const certsUrl = `${issuer}/cdn-cgi/access/certs`;
-    const cacheSecret = "test-jwks-cache-secret";
+    const cacheSecret = "test-jwks-platform-cache-secret";
 
     async function setup(cacheSecret?: string) {
       const claims = {

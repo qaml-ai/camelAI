@@ -121,7 +121,7 @@ describe("dispatcher bundle cache bounds", () => {
     const object = makeBundleObject("é".repeat(2 * MIB));
     const smallObject = makeBundleObject("");
     const get = vi.fn(async (key: string) => key === "oversized" ? object : smallObject);
-    const env = { R2_BUCKET: { get } as unknown as R2Bucket, TOKEN_SIGNING_SECRET: "test-cache-secret" };
+    const env = { R2_BUCKET: { get } as unknown as R2Bucket, TOKEN_SIGNING_SECRET: "test-bundle-store-cache-secret" };
     const cache = createMemoryCache();
     vi.stubGlobal("caches", { default: cache });
     const edge = await PlatformEdgeCache.open(env.TOKEN_SIGNING_SECRET);

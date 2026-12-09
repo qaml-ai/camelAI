@@ -16,10 +16,11 @@
  *   verify. A missing, malformed or wrong signature is a miss.
  *
  * Both MACs use a key derived (HKDF-SHA256) from TOKEN_SIGNING_SECRET for this
- * purpose only. Without the secret there is no platform cache: callers read
- * the origin every time.
+ * purpose only. Without a usable secret (missing, short, or the self-host
+ * placeholder) there is no platform cache: callers read the origin every time.
  */
 import { bytesToBase64 } from "./base64-codec.js";
+import { SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET } from "./selfhost-placeholder-secrets.mjs";
 import { base64urlDecode } from "./signed-session.js";
 
 export type PlatformCacheNamespace = "bundle" | "asset" | "jwks";
@@ -29,6 +30,21 @@ export type SignedCacheRead =
   | { status: "hit"; text: string }
   | { status: "miss" }
   | { status: "rejected"; reason: "unsigned" | "malformed_signature" | "bad_signature" };
+
+/** Shorter secrets are treated as absent (selfhost-doctor holds tokens to the same floor). */
+export const MIN_PLATFORM_CACHE_SECRET_LENGTH = 24;
+
+/**
+ * Anyone can read the checked-in self-host placeholder, and a short value is
+ * guessable, so either would let app code forge entries: both mean no cache.
+ */
+function isUsableSecret(secret: string | undefined): secret is string {
+  return (
+    secret !== undefined &&
+    secret.length >= MIN_PLATFORM_CACHE_SECRET_LENGTH &&
+    secret !== SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET
+  );
+}
 
 function defaultCache(): Cache | null {
   try {
@@ -67,7 +83,7 @@ export class PlatformEdgeCache {
    */
   static async open(secret: string | undefined, cache?: Cache | null): Promise<PlatformEdgeCache | null> {
     const trimmed = secret?.trim();
-    if (!trimmed) return null;
+    if (!isUsableSecret(trimmed)) return null;
     const resolvedCache = cache === undefined ? defaultCache() : cache;
     if (!resolvedCache) return null;
 

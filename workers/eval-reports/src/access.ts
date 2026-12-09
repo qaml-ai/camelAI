@@ -41,13 +41,35 @@ function decodeJwtPart<T>(part: string): T {
 	return JSON.parse(new TextDecoder().decode(base64urlDecode(part))) as T;
 }
 
+/**
+ * Waits before each retry of a failed certs fetch. With no cache in front of the
+ * certs, a blip on Access's side would otherwise turn a valid caller (say, the
+ * second upload of a report) into a 403.
+ */
+export const JWKS_RETRY_DELAYS_MS = [100, 300];
+
 async function loadJwks(jwksUrl: string): Promise<{ keys?: Jwk[] }> {
-	// no-store: never read the keys through this zone's HTTP cache either.
-	const response = await fetch(jwksUrl, { cache: "no-store" });
-	if (!response.ok) {
-		throw new Error(`Access certs fetch failed (${response.status})`);
+	for (let attempt = 0; ; attempt += 1) {
+		let response: Response | undefined;
+		let networkError: unknown;
+		try {
+			// no-store: never read the keys through this zone's HTTP cache either.
+			response = await fetch(jwksUrl, { cache: "no-store" });
+		} catch (error) {
+			networkError = error;
+		}
+		if (response?.ok) return (await response.json()) as { keys?: Jwk[] };
+
+		const failure = response
+			? new Error(`Access certs fetch failed (${response.status})`)
+			: networkError instanceof Error
+				? networkError
+				: new Error(String(networkError));
+		// A network error or 5xx may clear on retry; a 4xx will not.
+		const delay = response && response.status < 500 ? undefined : JWKS_RETRY_DELAYS_MS[attempt];
+		if (delay === undefined) throw failure;
+		await new Promise((resolve) => setTimeout(resolve, delay));
 	}
-	return (await response.json()) as { keys?: Jwk[] };
 }
 
 /**

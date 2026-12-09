@@ -4,7 +4,8 @@ import { createMemoryCache } from "../../../tests/helpers/memory-cache";
 import { clearBundleStoreCachesForTest, loadDynamicBundleRecord } from "../../dispatcher/src/dynamic/bundle-store";
 import { dispatchDynamicWorkerEdge } from "../../dispatcher/src/dynamic/edge-dispatch";
 import { dynamicBundleObjectKey, type DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
-import { PLATFORM_CACHE_SIGNATURE_HEADER, PlatformEdgeCache } from "../src/platform-edge-cache";
+import { MIN_PLATFORM_CACHE_SECRET_LENGTH, PLATFORM_CACHE_SIGNATURE_HEADER, PlatformEdgeCache } from "../src/platform-edge-cache";
+import { SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET } from "../src/selfhost-placeholder-secrets.mjs";
 
 const secret = "test-platform-cache-secret";
 const app = "demo--acme";
@@ -61,7 +62,7 @@ describe("PlatformEdgeCache", () => {
     expect(url).toMatch(/^https:\/\/chiridion-bundle-cache\.internal\/v2\/[A-Za-z0-9_-]{43}$/);
     expect(url).not.toContain(app);
     expect(await (await openEdge(`  ${secret}  `)).url("bundle", bundleKey)).toBe(url);
-    expect(await (await openEdge("another secret")).url("bundle", bundleKey)).not.toBe(url);
+    expect(await (await openEdge("another-platform-cache-secret")).url("bundle", bundleKey)).not.toBe(url);
     expect(await edge.url("bundle", bundleKey + "2")).not.toBe(url);
     const assetUrl = new URL(await edge.url("asset", bundleKey));
     expect(assetUrl.host).toBe("chiridion-asset-cache.internal");
@@ -72,6 +73,11 @@ describe("PlatformEdgeCache", () => {
     expect(await PlatformEdgeCache.open(undefined)).toBeNull();
     expect(await PlatformEdgeCache.open("   ")).toBeNull();
     expect(await PlatformEdgeCache.open(secret, null)).toBeNull();
+    // The checked-in self-host default and short values are public or guessable: no cache.
+    expect(await PlatformEdgeCache.open(SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET)).toBeNull();
+    expect(await PlatformEdgeCache.open(` ${SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET} `)).toBeNull();
+    expect(await PlatformEdgeCache.open("x".repeat(MIN_PLATFORM_CACHE_SECRET_LENGTH - 1))).toBeNull();
+    expect(await PlatformEdgeCache.open("x".repeat(MIN_PLATFORM_CACHE_SECRET_LENGTH))).not.toBeNull();
     vi.stubGlobal("caches", { get default() { throw new Error("No Cache was configured"); } });
     expect(await PlatformEdgeCache.open(secret)).toBeNull();
   });
@@ -156,7 +162,7 @@ describe("dispatcher bundle cache integrity", () => {
         break;
       }
       case "other secret":
-        await (await openEdge("other secret")).putSigned(url, otherText, {});
+        await (await openEdge("other-platform-cache-secret-x")).putSigned(url, otherText, {});
         break;
     }
 
@@ -176,9 +182,12 @@ describe("dispatcher bundle cache integrity", () => {
     expect(get).not.toHaveBeenCalled();
   });
 
-  it("reads R2 on a cold load without a secret", async () => {
+  it.each([
+    ["no secret", undefined],
+    ["the self-host placeholder secret", SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET],
+  ])("reads R2 on a cold load with %s and never touches the Cache API", async (_label, tokenSigningSecret) => {
     const { env, get } = bundleOrigin();
-    expect(await loadDynamicBundleRecord({ ...env, TOKEN_SIGNING_SECRET: undefined }, bundleKey)).toEqual(record);
+    expect(await loadDynamicBundleRecord({ ...env, TOKEN_SIGNING_SECRET: tokenSigningSecret }, bundleKey)).toEqual(record);
     expect(get).toHaveBeenCalledExactlyOnceWith(bundleKey);
     expect(cache.match).not.toHaveBeenCalled();
     expect(cache.put).not.toHaveBeenCalled();

@@ -219,6 +219,7 @@ export type CodeFileState = {
     | null
     | { kind: "conflict"; currentVersion: string }
     | { kind: "deleted" }
+    | { kind: "project_changed"; message: string }
     | { kind: "save_error"; message: string; retryable: boolean };
   comparing: { latest: CodeTextFile } | null;
   restoredDraft: boolean;
@@ -248,6 +249,7 @@ type CodeFileAction =
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
   | ({ type: "save_success" } & Omit<CodeSaveResponse, "path">)
+  | { type: "save_project_changed"; message: string }
   | { type: "save_conflict"; currentVersion: string }
   | { type: "save_error"; message: string; retryable: boolean }
   | { type: "compare_open"; latest: CodeTextFile }
@@ -257,8 +259,8 @@ type CodeFileAction =
       type:
         | "not_found"
         | "discard"
-        | "save_start"
         | "save_deleted"
+        | "save_start"
         | "compare_close"
         | "saved_label_expired"
         | "updated_label_expired"
@@ -321,12 +323,15 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
         problem: { kind: "conflict", currentVersion: action.currentVersion },
       };
     case "save_deleted":
+    case "save_project_changed":
       return {
         ...state,
         saving: false,
         savingContent: undefined,
         comparing: null,
-        problem: { kind: "deleted" },
+        problem: action.type === "save_project_changed"
+          ? { kind: "project_changed", message: action.message }
+          : { kind: "deleted" },
       };
     case "save_error":
       return {
@@ -355,6 +360,7 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
       };
     }
     case "refreshed": {
+      if (state.problem?.kind === "project_changed") return state;
       const file = action.file;
       if (state.dirty) {
         if (file.kind === "text" && file.version === state.baseVersion) return state;

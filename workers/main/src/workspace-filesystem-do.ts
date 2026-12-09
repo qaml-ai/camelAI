@@ -19,6 +19,7 @@ import {
   type ProjectCodeWriteResult,
   type UserCodeEdit,
   type UserCodeEditInput,
+  USER_CODE_EDIT_RUN_CLOCK_SKEW_MS,
 } from "./project-code-access";
 import { createZipStream, type ZipStreamEntry } from "./zip-stream";
 import { normalizeGlobalProjectId } from "./project-vm-protocol.js";
@@ -37,13 +38,14 @@ class FileBackingKeyOutsideExportScope extends Error {}
 
 type StoredFileRow = {
   type: string; storage_backend: string; r2_key: string | null; size: number;
-  content: string | null; content_encoding: string; mime_type: string;
+  path: string; content_encoding: string; mime_type: string;
 };
 
 type ArchiveFile = Pick<FileInfo, "path" | "updatedAt">;
 const USER_CODE_EDIT_WINDOW_MS = 30 * 86_400_000;
 type UserCodeEditReadInput = { threadId: string; threadCreatedAt: number; clientMessageId?: string };
-type UserCodeEditAckInput = { threadId: string; seq: number; clientMessageId?: string };
+type UserCodeEditReadResult = { receipt: "fresh" | "replayed"; latestSeq: number; edits: UserCodeEdit[] };
+type UserCodeEditAckInput = { threadId: string; seq: number; clientMessageId?: string; runStartedAt?: number };
 
 /**
  * The @cloudflare/shell Workspace store (v0.3.7) namespaces its SQLite table
@@ -308,17 +310,6 @@ export interface ArtifactsRepo extends ArtifactsRepoInfo {
 
 interface ReadyArtifactsRepoInfo extends ArtifactsRepoInfo {
   remote: string;
-}
-
-// SQLite BINARY order for UTF-8 names is Unicode code-point order.
-function compareStoreNames(a: string, b: string): number {
-  for (let i = 0; i < a.length && i < b.length; i++) {
-    const left = a.codePointAt(i)!;
-    const right = b.codePointAt(i)!;
-    if (left !== right) return left - right;
-    if (left > 0xffff) i++;
-  }
-  return a.length - b.length;
 }
 
 // Register each acquisition before yielding. Readers arriving after a writer wait
@@ -807,9 +798,8 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     for (const directory of directories) {
       const children = sql.exec<{
         path: string; name: string; type: ProjectCodeTreeEntry["type"]; size: number; modified_at: number;
-      }>(`SELECT path, name, type, size, modified_at FROM ${WORKSPACE_STORE_TABLE} WHERE parent_path = ? LIMIT ?`,
+      }>(`SELECT path, name, type, size, modified_at FROM ${WORKSPACE_STORE_TABLE} WHERE parent_path = ? ORDER BY type, name LIMIT ?`,
         directory, remaining + 1).toArray();
-      children.sort((a, b) => compareStoreNames(a.type, b.type) || compareStoreNames(a.name, b.name));
       for (const child of children) {
         yield child;
         if (--remaining < 0) return;
@@ -1024,20 +1014,23 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     path: string,
     options: { recursive?: boolean; force?: boolean } = {},
   ): Promise<WorkspaceWriteResponse> {
-    const remove = async () => {
-      try {
-        await files.rm(normalizeWorkspacePath(path), {
-          recursive: options.recursive === true,
-          force: options.force === true,
-        });
-        return { success: true };
-      } catch (error) {
-        return { success: false, error: errorMessage(error), code: "EDELETE" };
-      }
-    };
-    return options.recursive
-      ? this.mutationGates[scope].run("exclusive", remove)
-      : this.withFileMutationQueue(scope, path, remove);
+    try {
+      const normalized = normalizeWorkspacePath(path);
+      const recursive = options.recursive === true && (await files.lstat(normalized))?.type === "directory";
+      const remove = async () => {
+        if (options.recursive && !recursive && (await files.lstat(normalized))?.type === "directory") {
+          throw new Error("Delete target changed to a directory");
+        }
+        await files.rm(normalized, { recursive, force: options.force === true });
+      };
+      // Under the shared gate rm always gets recursive=false, even if the
+      // target became a directory while waiting for its path.
+      if (recursive) await this.mutationGates[scope].run("exclusive", remove);
+      else await this.withFileMutationQueue(scope, normalized, remove);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: errorMessage(error), code: "EDELETE" };
+    }
   }
 
   async projectCreateSourceSnapshot(input: { message?: unknown } = {}): Promise<ProjectSourceSnapshot> {
@@ -1287,7 +1280,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   #storedFileRow(path: string, scope: FileStoreScope) {
     const sql = this.ctx.storage.sql;
     const row = sql.exec<StoredFileRow>(
-      `SELECT type, storage_backend, r2_key, size, content, content_encoding, mime_type FROM ${WORKSPACE_STORE_TABLE} WHERE path = ?`, path).toArray()[0];
+      `SELECT path, type, storage_backend, r2_key, size, content_encoding, mime_type FROM ${WORKSPACE_STORE_TABLE} WHERE path = ?`, path).toArray()[0];
     if (!row || row.type !== "file") return null;
     if (row.storage_backend === "r2") {
       const prefix = `${fileStoreR2Prefix(scope, this.ctx.id.toString())}/${WORKSPACE_STORE_NAMESPACE}/`;
@@ -1312,7 +1305,9 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       if (!object) throw new Error("File backing object missing");
       return object.body;
     }
-    return row.content_encoding === "base64" ? Uint8Array.from(atob(row.content ?? ""), c => c.charCodeAt(0)) : new TextEncoder().encode(row.content ?? "");
+    const { content } = this.ctx.storage.sql.exec<{ content: string | null }>(
+      `SELECT content FROM ${WORKSPACE_STORE_TABLE} WHERE path = ?`, row.path).one();
+    return row.content_encoding === "base64" ? Uint8Array.from(atob(content ?? ""), c => c.charCodeAt(0)) : new TextEncoder().encode(content ?? "");
   }
 
   async listProjects(): Promise<WorkspaceProject[]> {
@@ -1350,6 +1345,8 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       path TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS user_code_edit_cursors (
       thread_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS user_code_edit_thread_cutoffs (
+      thread_id TEXT PRIMARY KEY, at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS user_code_edit_receipts (
       thread_id TEXT NOT NULL, client_message_id TEXT NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL,
       edits TEXT, acked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thread_id, client_message_id))`);
@@ -1364,40 +1361,63 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return sql;
   }
 
+  async recordUserCodeEditThreadCutoff(threadId: string, at: number): Promise<void> {
+    this.#userCodeEditStorage().exec(
+      "INSERT INTO user_code_edit_thread_cutoffs (thread_id, at) VALUES (?, ?) ON CONFLICT(thread_id) DO NOTHING",
+      threadId, at);
+  }
+
+  #pruneEditReceipts(sql: SqlStorage, now: number) {
+    sql.exec("DELETE FROM user_code_edit_receipts WHERE created_at < ?", now - USER_CODE_EDIT_WINDOW_MS);
+  }
+
+  #liveProjectEdits(edits: UserCodeEdit[], fromReceipt = false) {
+    if (!edits.length) return edits;
+    const projects = new Map(this.readProjects().map(project => [project.id, project]));
+    return edits.filter(edit => {
+      const project = projects.get(edit.projectId);
+      // Deletion clears live log rows. A receipt can outlive the project and its ID can be reused.
+      if (!project) return false;
+      return !(fromReceipt && Date.parse(project.createdAt) > edit.at);
+    });
+  }
+
   async recordUserCodeEdit(input: UserCodeEditInput): Promise<{ seq: number }> {
     const sql = this.#userCodeEditStorage();
     return this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      this.#pruneEditReceipts(sql, now);
       sql.exec("DELETE FROM user_code_edits WHERE project_id = ? AND path = ?", input.projectId, input.path);
       const inserted = sql.exec<{ seq: number }>(
         "INSERT INTO user_code_edits (project_id, project_name, path, user_id, at) VALUES (?, ?, ?, ?, ?) RETURNING seq",
-        input.projectId, input.projectName, input.path, input.userId, Date.now(),
+        input.projectId, input.projectName, input.path, input.userId, now,
       ).one();
       sql.exec("DELETE FROM user_code_edits WHERE seq NOT IN (SELECT seq FROM user_code_edits ORDER BY seq DESC LIMIT 200)");
       return inserted;
     });
   }
 
-  async readUserCodeEditsForThread(input: UserCodeEditReadInput): Promise<{ latestSeq: number; edits: UserCodeEdit[] }> {
+  async readUserCodeEditsForThread(input: UserCodeEditReadInput): Promise<UserCodeEditReadResult> {
     const sql = this.#userCodeEditStorage();
     const now = Date.now();
     const cutoff = now - USER_CODE_EDIT_WINDOW_MS;
-    sql.exec("DELETE FROM user_code_edit_receipts WHERE created_at < ?", cutoff);
+    this.#pruneEditReceipts(sql, now);
     const { threadId, clientMessageId } = input;
     const receipt = clientMessageId === undefined ? null : sql.exec<{ seq: number; edits: string | null }>(
       "SELECT seq, edits FROM user_code_edit_receipts WHERE thread_id = ? AND client_message_id = ?", threadId, clientMessageId,
     ).toArray()[0];
-    if (receipt?.edits != null) return { latestSeq: receipt.seq, edits: JSON.parse(receipt.edits) as UserCodeEdit[] };
+    if (receipt?.edits != null) {
+      return { receipt: "replayed", latestSeq: receipt.seq, edits: this.#liveProjectEdits(JSON.parse(receipt.edits), true) };
+    }
 
     const latestSeq = receipt?.seq ?? sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM user_code_edits").one().seq;
     const [cursor] = sql.exec<{ seq: number }>("SELECT seq FROM user_code_edit_cursors WHERE thread_id = ?", threadId);
+    const forkCutoff = cursor ? null : sql.exec<{ at: number }>(
+      "SELECT at FROM user_code_edit_thread_cutoffs WHERE thread_id = ?", threadId).toArray()[0];
     const rows = sql.exec<UserCodeEdit>(`SELECT seq, project_id AS projectId, project_name AS projectName, path, user_id AS userId, at
-      FROM user_code_edits WHERE ${cursor ? "seq > ?" : "at > ?"} AND seq <= ? ORDER BY seq`,
-      cursor?.seq ?? Math.max(input.threadCreatedAt, cutoff), latestSeq).toArray();
-    let edits = rows;
-    if (rows.length) {
-      const projects = new Set(this.readProjects().map(project => project.id));
-      edits = rows.filter(edit => projects.has(edit.projectId));
-    }
+      FROM user_code_edits WHERE ${cursor ? "seq > ?" : "at >= ?"} AND seq <= ? ORDER BY seq`,
+      cursor?.seq ?? Math.max(forkCutoff?.at ?? input.threadCreatedAt, cutoff), latestSeq).toArray();
+    const edits = this.#liveProjectEdits(rows);
     if (clientMessageId !== undefined) {
       // Re-edits and pruning replace log rows. Keep the exact selection the runtime
       // received, including an empty selection, for the lifetime of its receipt.
@@ -1405,17 +1425,22 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
         ON CONFLICT(thread_id, client_message_id) DO UPDATE SET edits = excluded.edits`,
         threadId, clientMessageId, latestSeq, now, JSON.stringify(edits));
     }
-    return { latestSeq, edits };
+    return { receipt: receipt ? "replayed" : "fresh", latestSeq, edits };
   }
 
   async ackUserCodeEdits(input: UserCodeEditAckInput): Promise<void> {
     const sql = this.#userCodeEditStorage();
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
+      this.#pruneEditReceipts(sql, now);
       if (input.clientMessageId !== undefined) {
+        // A retry can see a receipt that another attempt just re-pinned for an
+        // expired ID. Only the original pin can belong to the returned run.
+        const latestPinTime = typeof input.runStartedAt === "number" ? input.runStartedAt + USER_CODE_EDIT_RUN_CLOCK_SKEW_MS : null;
         const acknowledged = sql.exec(`UPDATE user_code_edit_receipts SET acked = 1
-          WHERE thread_id = ? AND client_message_id = ? AND seq = ? RETURNING seq`,
-          input.threadId, input.clientMessageId, input.seq).toArray();
+          WHERE thread_id = ? AND client_message_id = ? AND seq = ?
+            AND (acked = 1 OR created_at <= COALESCE(?, created_at)) RETURNING seq`,
+          input.threadId, input.clientMessageId, input.seq, latestPinTime).toArray();
         if (!acknowledged.length) return;
       }
       sql.exec(`INSERT INTO user_code_edit_cursors (thread_id, seq, updated_at) VALUES (?, ?, ?)
@@ -1798,6 +1823,10 @@ export class WorkspaceFilesystemClient implements WorkspaceFilesystemLike {
 
   async recordUserCodeEdit(input: UserCodeEditInput) {
     return this.stub.recordUserCodeEdit(input);
+  }
+
+  recordUserCodeEditThreadCutoff(threadId: string, at: number) {
+    return this.stub.recordUserCodeEditThreadCutoff(threadId, at);
   }
 
   async readUserCodeEditsForThread(input: UserCodeEditReadInput) {

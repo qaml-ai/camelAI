@@ -25,7 +25,7 @@ import { injectFileSafetyMessage, isUnsafeUploadPath } from "../file-safety";
 import { parseUploadRefs } from "../../../../src/lib/chat-attachment-refs";
 import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-paths";
 import { applyMentionContext } from "../mention-context";
-import { buildUserCodeEditNotice } from "../project-code-access";
+import { buildUserCodeEditNotice, USER_CODE_EDIT_RUN_CLOCK_SKEW_MS } from "../project-code-access";
 import { WorkspaceFilesystemClient } from "../workspace-filesystem-do";
 import { HOSTED_KEY_SCOPE } from "./key-scopes";
 import { CAMEL_CODE_RUNTIME_MODEL, runtimeRunLimits, V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS, v2CompactThresholdTokens, v2WireKeyScope } from "./model-routes";
@@ -684,10 +684,10 @@ async function sendRuntimeTurn(
   // run's own events can end the mark but a quick run never finds it after.
   const marked = markThreadRunning(env, context, startedAt);
   let agentId: string;
-  let request: { id?: unknown; state?: unknown; steeredInto?: unknown };
+  let request: { id?: unknown; state?: unknown; steeredInto?: unknown; startedAt?: number };
   let usedV2 = input.row.runtimeVersion === "v2";
   const workspaceFiles = new WorkspaceFilesystemClient(env, context.workspaceId);
-  let latestEditSeq: number | null = null;
+  let editSeqToAck: number | null = null;
   let promptStarted = false;
   try {
     const row = input.row.runtimeVersion === "v2"
@@ -712,15 +712,16 @@ async function sendRuntimeTurn(
     })
       .catch((error) => {
         recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "send", ...context, error });
-        return { latestSeq: null, edits: [] };
+        return { receipt: null, latestSeq: null, edits: [] };
       });
-    const [id, attached, message, { edits, latestSeq }] = await Promise.all([configured, files, modelText(env, context, text), userEdits, marked]);
-    latestEditSeq = latestSeq;
+    const [id, attached, message, { receipt, edits, latestSeq }] = await Promise.all([configured, files, modelText(env, context, text), userEdits, marked]);
     const promptText = edits.length ? message + "\n\n" + buildUserCodeEditNotice(edits) : message;
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
+    let attemptStartedAt: number;
     const startV2Run = async (runFiles: typeof attached) => {
       promptStarted = true;
+      attemptStartedAt = Date.now();
       return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
         method: "POST",
         body: {
@@ -763,10 +764,12 @@ async function sendRuntimeTurn(
         }
       }).then((result) => ({
         id: result.idempotencyKey ?? result.id,
+        startedAt: result.startedAt,
         state: ["completed", "failed", "cancelled"].includes(result.status) ? "completed" : result.status,
       }))
       : await timed(timings, "prompt", () => {
         promptStarted = true;
+        attemptStartedAt = Date.now();
         return runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
           text: promptText,
           ...(attached.length > 0 ? { files: attached } : {}),
@@ -783,7 +786,13 @@ async function sendRuntimeTurn(
           // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
           metadata: runtimeMessageMetadata(context, input.source ?? "web"),
         });
-      }) as { id?: unknown; state?: unknown; steeredInto?: unknown };
+      }) as typeof request;
+    // v1 returns its original request record on deduplication. Older records
+    // can omit startedAt and carry no replay flag, so retain their existing ack behavior.
+    const newRun = typeof request?.startedAt === "number"
+      ? request.startedAt >= attemptStartedAt! - USER_CODE_EDIT_RUN_CLOCK_SKEW_MS
+      : !v2;
+    if (receipt === "replayed" || (receipt === "fresh" && newRun)) editSeqToAck = latestSeq;
   } catch (error) {
     // A failure before sending, or a definite runtime refusal, consumed no
     // user turn. A lost response/5xx may already have accepted it: retain its
@@ -798,8 +807,10 @@ async function sendRuntimeTurn(
     throw error;
   }
   input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true));
-  if (latestEditSeq !== null) {
-    input.waitUntil(workspaceFiles.ackUserCodeEdits({ threadId: context.threadId, seq: latestEditSeq, clientMessageId: input.clientMessageId }).catch((error) => {
+  if (editSeqToAck !== null) {
+    input.waitUntil(workspaceFiles.ackUserCodeEdits({
+      threadId: context.threadId, seq: editSeqToAck, clientMessageId: input.clientMessageId, runStartedAt: request?.startedAt,
+    }).catch((error) => {
       recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "ack", ...context, error });
     }));
   }

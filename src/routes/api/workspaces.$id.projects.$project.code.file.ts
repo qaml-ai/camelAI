@@ -56,11 +56,11 @@ async function readSaveBody(request: Request) {
     throw invalidRequest();
   }
   if (!parsed || typeof parsed !== "object") throw invalidRequest();
-  const { path, content, baseVersion } = parsed as Record<string, unknown>;
-  if (typeof path !== "string" || typeof content !== "string" || typeof baseVersion !== "string" || !/^[0-9a-f]{64}$/.test(baseVersion)) {
+  const { path, content, baseVersion, projectCreatedAt } = parsed as Record<string, unknown>;
+  if (typeof projectCreatedAt !== "string" || typeof path !== "string" || typeof content !== "string" || typeof baseVersion !== "string" || !/^[0-9a-f]{64}$/.test(baseVersion)) {
     throw invalidRequest();
   }
-  return { path, content, baseVersion };
+  return { path, content, baseVersion, projectCreatedAt };
 }
 
 export async function action({ request, context, params }: Route.ActionArgs) {
@@ -88,7 +88,16 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     }
     const workspace = new WorkspaceFilesystemClient(env, params.id);
     const project = await requireCodeProject(workspace, params.project);
-    const result = await new ProjectFilesystemClient(env, project.id).writeCodeFile({ ...body, path });
+    if (project.createdAt !== body.projectCreatedAt) {
+      status = "project_changed";
+      return codeJson({
+        error: "This project was deleted and recreated since you opened it, so your edits can't be saved here.",
+        code: status,
+      }, 409);
+    }
+    const result = await new ProjectFilesystemClient(env, project.id).writeCodeFile({
+      path, content: body.content, baseVersion: body.baseVersion,
+    });
     if (!result.ok) {
       status = result.code;
       if (result.code === "conflict") return codeJson({ error: "This file changed since you opened it.", code: result.code, currentVersion: result.currentVersion }, 409);

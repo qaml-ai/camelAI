@@ -408,7 +408,7 @@ function ProjectCodeSession({
       (!open.dirty && !reviewedFile) ||
       saveRequest.current ||
       (open.problem?.kind === "conflict" && !reviewedFile) ||
-      open.problem?.kind === "deleted"
+      open.problem?.kind === "deleted" || open.problem?.kind === "project_changed"
     )
       return false;
     const { path, draft: content } = open;
@@ -424,7 +424,7 @@ function ProjectCodeSession({
         credentials: "same-origin",
         signal: request.signal,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, content, baseVersion: version }),
+        body: JSON.stringify({ path, content, baseVersion: version, projectCreatedAt: tree.project.createdAt }),
       });
       if (response.ok) {
         const saved: CodeSaveResponse = await response.json();
@@ -439,7 +439,9 @@ function ProjectCodeSession({
         if (request.signal.aborted) return false;
         switch (response.status) {
           case 409:
-            if (detail.code === "storage_error") {
+            if (detail.code === "project_changed") {
+              dispatch({ type: "save_project_changed", message: detail.error || response.statusText });
+            } else if (detail.code === "storage_error") {
               dispatch({ type: "save_error", message: detail.error || response.statusText, retryable: false });
             } else {
               dispatch({ type: "save_conflict", currentVersion: detail.currentVersion ?? "" });
@@ -517,7 +519,7 @@ function ProjectCodeSession({
         saveRequest.current?.abort();
         saveRequest.current = null;
         clearDraft();
-        dispatch({ type: state.problem?.kind === "deleted" ? "not_found" : "discard" });
+        dispatch({ type: targetGone ? "not_found" : "discard" });
       }
     }
     finishDialog(confirmed);
@@ -540,8 +542,8 @@ function ProjectCodeSession({
 
   const filename = state.path?.split("/").pop() ?? "";
   const conflict = state.problem?.kind === "conflict";
-  const deleted = state.problem?.kind === "deleted";
-  const canSaveAndContinue = dialog === "leave" && tree?.canEdit && !conflict && !deleted;
+  const targetGone = state.problem?.kind === "deleted" || state.problem?.kind === "project_changed";
+  const canSaveAndContinue = dialog === "leave" && tree?.canEdit && !conflict && !targetGone;
   const dialogCopy = {
     leave: {
       title: canSaveAndContinue ? `Save changes to ${filename}?` : "Discard unsaved changes?",
@@ -738,12 +740,12 @@ function ProjectCodeSession({
             }
           />
         )}
-        {problem?.kind === "deleted" && (
+        {(problem?.kind === "deleted" || problem?.kind === "project_changed") && (
           <Banner
             icon={CircleAlert}
             tone="error"
-            title="This file was deleted while you were editing"
-            body="Your edits can't be saved here. Copy them if you want to keep them."
+            title={problem.kind === "project_changed" ? "Couldn't save your changes" : "This file was deleted while you were editing"}
+            body={problem.kind === "project_changed" ? problem.message : "Your edits can't be saved here. Copy them if you want to keep them."}
             actions={
               <Button
                 variant="outline"
@@ -786,7 +788,7 @@ function ProjectCodeSession({
       {tree && savedPaths.length > 0 && deployBar !== "dismissed" && !state.comparing && (
         <ProjectSaveBar
           count={savedPaths.length}
-          unsavedFile={state.dirty || conflict || deleted ? filename : undefined}
+          unsavedFile={state.dirty || conflict || targetGone ? filename : undefined}
           conflict={conflict}
           messageAdded={deployBar === "message_added"}
           layout={layout}
@@ -934,7 +936,7 @@ function ProjectCodeSession({
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <Button
-                          disabled={!tree.canEdit || state.saving || state.problem?.kind === "deleted"}
+                          disabled={!tree.canEdit || state.saving || targetGone}
                           onClick={() => void save()}
                         >
                           {state.saving ? (

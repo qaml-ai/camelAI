@@ -177,7 +177,7 @@ describe("ProjectCodeView", () => {
     fireEvent.click(button("Save"));
     await screen.findByText("1 file saved · not live yet");
     const put = fetcher.mock.calls.find(([, init]) => init.method === "PUT");
-    expect(JSON.parse(put![1].body as string)).toEqual({ path, content: "mine", baseVersion: "1" });
+    expect(JSON.parse(put![1].body as string)).toEqual({ path, content: "mine", baseVersion: "1", projectCreatedAt: tree.project.createdAt });
     expect(loadCodeDraft(location)).toBeNull();
     fireEvent.click(button("Ask camelCode to deploy"));
     expect(onRequestDeploy).toHaveBeenCalledWith(
@@ -286,7 +286,7 @@ describe("ProjectCodeView", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Keep my edits" }));
     await screen.findByText("1 file saved · not live yet");
     expect(fetcher.mock.calls.at(-2)?.[0]).toBe(codeFileUrl("w", "Demo", path));
-    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1].body))).toEqual({ path, content: "mine", baseVersion: "3" });
+    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1].body))).toEqual({ path, content: "mine", baseVersion: "3", projectCreatedAt: tree.project.createdAt });
   });
 
   it("expires the hand-off after ten seconds and clears saved paths on the next chat refresh", async () => {
@@ -607,6 +607,42 @@ describe("ProjectCodeView", () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it("saves a restored draft against the tree identity when the file comes from a recreated project", async () => {
+    saveCodeDraft(location, { content: "my old edits", baseVersion: text.version });
+    const data = { ...tree };
+    const replaced = { ...tree.project, createdAt: "2026-12-09" };
+    const message = "This project was deleted and recreated since you opened it, so your edits can't be saved here.";
+    const fetcher = mockApi({
+      data,
+      file: () => {
+        data.project = replaced;
+        return { ...text, modifiedAt: replaced.createdAt };
+      },
+      put: () => json({ code: "project_changed", error: message }, 409),
+    });
+    const view = show();
+    const editor = await screen.findByRole("textbox", { name: path });
+    expect(editor).toHaveValue("my old edits");
+    fireEvent.click(button("Save"));
+    await screen.findByText(message);
+    const copy = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
+    fireEvent.click(button("Copy my edits"));
+    expect(copy).toHaveBeenCalledWith("my old edits");
+    expect(button("Save")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
+    const saves = fetcher.mock.calls.filter(([, init]) => init.method === "PUT");
+    expect(saves).toHaveLength(1);
+    expect(JSON.parse(String(saves[0][1].body))).toEqual({
+      path, content: "my old edits", baseVersion: text.version, projectCreatedAt: tree.project.createdAt,
+    });
+    view.unmount();
+    show();
+    expect(await screen.findByRole("textbox", { name: path })).toHaveValue(text.content);
+    expect(loadCodeDraft({ ...location, createdAt: replaced.createdAt })).toBeNull();
   });
 
   it("keeps a dirty draft with its original project when a refresh discovers a replacement", async () => {

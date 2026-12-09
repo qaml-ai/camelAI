@@ -39,7 +39,8 @@ const ref = { id: "p", name: "My App", createdAt: "2026-01-01T00:00:00.000Z" };
 const params = { id: "ws", project: "My App", scriptName: "deployed" };
 const modifiedAt = "2026-01-01T00:00:00.000Z";
 const version = "a".repeat(64);
-const input = { path: "/x", content: "é", baseVersion: version };
+const writeInput = { path: "/x", content: "é", baseVersion: version };
+const input = { ...writeInput, projectCreatedAt: ref.createdAt };
 const saved = { path: "/x", size: 2, version, modifiedAt };
 function args(query = "", init?: RequestInit) {
   return { context, params, request: new Request("https://example.test/code" + query, init) } as never;
@@ -126,6 +127,21 @@ describe("project code saves", () => {
     expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
   });
 
+  it("rejects a save for a recreated project before writing", async () => {
+    const res = await save(put({ ...input, projectCreatedAt: "another creation time" }));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ code: "project_changed", error: "This project was deleted and recreated since you opened it, so your edits can't be saved here." });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+    expect(workspace.recordUserCodeEdit).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 42])("requires a string project creation time (%s)", async projectCreatedAt => {
+    const res = await save(put({ ...input, projectCreatedAt }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ code: "invalid_request" });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+  });
+
   it("returns the latest version on conflict", async () => {
     project.projectWriteCodeFile.mockResolvedValue({ ok: false, code: "conflict", currentVersion: version });
     const res = await save(put(input));
@@ -165,7 +181,7 @@ describe("project code saves", () => {
     const body = { ...input, content };
     expect(JSON.stringify(body).length).toBeGreaterThan(PROJECT_CODE_MAX_FILE_BYTES * 1.5);
     expect((await save(put(body))).status).toBe(200);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(body);
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...writeInput, content });
   });
 
   it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413]])(
@@ -182,7 +198,7 @@ describe("project code saves", () => {
     const res = await save(put(input));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(saved);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(input);
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(writeInput);
     expect(workspace.recordUserCodeEdit).toHaveBeenCalledWith({ projectId: "p", projectName: "My App", path: "/x", userId: "u" });
     expect(project.projectWriteCodeFile.mock.invocationCallOrder[0]).toBeLessThan(workspace.recordUserCodeEdit.mock.invocationCallOrder[0]);
     const points = writeDataPoint.mock.calls.map(([point]) => point);

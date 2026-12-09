@@ -8,12 +8,18 @@
  * point in a turn still running.
  */
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
+import { WorkspaceFilesystemClient } from "../workspace-filesystem-do.js";
+import { recordErrorEvent } from "../observability.js";
+import { runtimeHistoryPage } from "./thread-runtime.js";
+import { v2HistoryPage } from "./v2-thread-read.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import { RuntimeApiError, runtimeApi } from "./runtime-api.js";
 import { runtimeSystemPromptAppend, type RuntimeAgentModel } from "./run-gates.js";
 import { HOSTED_KEY_SCOPE, hostedModelHeaders } from "./key-scopes.js";
 import { RUNTIME_PROMPT_VERSION } from "./runtime-prompt.js";
 import { v2AgentPath, v2Fetch, v2Json } from "./runtime-v2.js";
+
+type ForkSource = ThreadRuntimeRecord & { agentId: string; threadCreatedAt: number };
 
 export type RuntimeForkResult =
   | { status: "forked"; row: ThreadRuntimeRecord }
@@ -29,7 +35,7 @@ function forkIndex(forkEntryId: string): number | null {
 
 export async function forkRuntimeThread(
   env: ChatEnv,
-  input: { source: ThreadRuntimeRecord & { agentId: string }; target: ChatContextState; forkEntryId: string },
+  input: { source: ForkSource; target: ChatContextState; forkEntryId: string },
 ): Promise<RuntimeForkResult> {
   const { source, target } = input;
   const isV2 = source.runtimeVersion === "v2";
@@ -69,6 +75,7 @@ export async function forkRuntimeThread(
     if (preview?.tabs?.length) {
       await org.setThreadUiState(target.threadId, { tabs: preview.tabs, activeTabId: preview.activeTabId ?? null });
     }
+    await recordForkEditCutoff(env, source, target, index);
     if (isV2) {
       await org.pinThreadRuntime(target.threadId, null, "v2");
     }
@@ -92,6 +99,33 @@ export async function forkRuntimeThread(
       return { status: "failed", error: "That message's turn is still running; fork it once the turn ends" };
     }
     return { status: "failed", error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function recordForkEditCutoff(
+  env: ChatEnv,
+  source: ForkSource,
+  target: ChatContextState,
+  index: number,
+): Promise<void> {
+  let cutoff = source.threadCreatedAt;
+  try {
+    const historyPage = source.runtimeVersion === "v2" ? v2HistoryPage : runtimeHistoryPage;
+    const page = await historyPage(env, source.agentId, { before: index + 1, limit: 1 });
+    const message = page.entries.find(entry => entry.index === index)?.message;
+    if (message && typeof message === "object" && "timestamp" in message &&
+        typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+      cutoff = message.timestamp;
+    }
+  } catch (error) {
+    recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "fork_history", ...target, error });
+  }
+  try {
+    await new WorkspaceFilesystemClient(env, target.workspaceId).recordUserCodeEditThreadCutoff(target.threadId, cutoff);
+  } catch (error) {
+    // Thread metadata has no parent reference. Without a stored cutoff the
+    // first send uses the fork's own creation time, without a history RPC.
+    recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "fork_cutoff", ...target, error });
   }
 }
 

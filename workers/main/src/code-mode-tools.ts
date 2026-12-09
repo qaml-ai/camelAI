@@ -3229,15 +3229,15 @@ class CodeModeToolsExecutor {
     return { path: target.path, bytes: bytes.byteLength };
   }
 
-  private async deleteMoveSource(source: CodeModeMoveEndpoint, files: CodeModeMoveFile[]): Promise<void> {
+  private async deleteMoveSource(source: CodeModeMoveEndpoint, files: CodeModeMoveFile[], sourceIsDirectory: boolean): Promise<void> {
     if (source.location === "workspace") {
-      const result = await this.workspaceFs.deleteFile(source.path, { recursive: true });
+      const result = await this.workspaceFs.deleteFile(source.path, { recursive: sourceIsDirectory });
       if (!result.success) throw new Error(result.error || `Failed to delete ${source.path}`);
       return;
     }
     if (source.location === "project") {
       const fileStore = await this.projectFileStore(source as unknown as Record<string, unknown>);
-      const result = await fileStore.deleteFile(source.path, { recursive: true });
+      const result = await fileStore.deleteFile(source.path, { recursive: sourceIsDirectory });
       if (!result.success) throw new Error(result.error || `Failed to delete ${source.path}`);
       return;
     }
@@ -3334,7 +3334,7 @@ class CodeModeToolsExecutor {
       copied.push({ from: file.path, to: written.path, bytes: written.bytes });
     }
 
-    if (deleteSource) await this.deleteMoveSource(source, files);
+    if (deleteSource) await this.deleteMoveSource(source, files, sourceIsDirectory);
 
     const verb = deleteSource ? "Moved" : "Copied";
     const text = `${verb} ${copied.length} file${copied.length === 1 ? "" : "s"} (${totalBytes} bytes)`;
@@ -5539,7 +5539,7 @@ class CodeModeToolsExecutor {
     }
     let deleted = 0;
     for (const entry of listing.files) {
-      const result = await files.deleteFile(entry.absolutePath, { recursive: true, force: true });
+      const result = await files.deleteFile(entry.absolutePath, { recursive: entry.type === "directory", force: true });
       if (!result.success) {
         throw new Error(result.error || `Failed to delete project file ${entry.absolutePath}`);
       }

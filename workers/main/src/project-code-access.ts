@@ -28,6 +28,8 @@ export type ProjectCodeWriteInput = { path: string; content: string; baseVersion
 export type ProjectCodeArchiveResult =
   | { ok: true; stream: ReadableStream<Uint8Array>; fileCount: number; totalBytes: number }
   | { ok: false; code: "too_large" };
+// The runtime clock and the Worker clock can differ slightly.
+export const USER_CODE_EDIT_RUN_CLOCK_SKEW_MS = 2_000;
 export type UserCodeEditInput = { projectId: string; projectName: string; path: string; userId: string };
 export type UserCodeEdit = UserCodeEditInput & { seq: number; at: number };
 

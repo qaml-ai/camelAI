@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const requireAuthContextMock = vi.fn();
+const requirePathOrgSessionMock = vi.fn();
 const getEnvMock = vi.fn();
 const listWorkerScriptsMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
-const isOrgAdminMock = vi.fn();
+const listUserWorkspacesMock = vi.fn();
 
 vi.mock("@/lib/auth.server", () => ({
-  requireAuthContext: requireAuthContextMock,
+  requirePathOrgSession: requirePathOrgSessionMock,
 }));
 
 vi.mock("@/lib/cloudflare.server", () => ({
@@ -16,7 +16,7 @@ vi.mock("@/lib/cloudflare.server", () => ({
 
 vi.mock("@/lib/auth-do", () => ({
   getWorkerScript: getWorkerScriptMock,
-  isOrgAdmin: isOrgAdminMock,
+  listUserWorkspaces: listUserWorkspacesMock,
 }));
 
 vi.mock("../workers/main/src/cf-api-proxy", () => ({
@@ -44,15 +44,12 @@ describe("GET /api/orgs/:id/custom-domain workspace scoping", () => {
       APP_KV: {},
       TOKEN_SIGNING_SECRET: "secret",
     });
-    requireAuthContextMock.mockResolvedValue({
-      user: { id: "user_1" },
-      currentOrg: { id: "org_1" },
-      workspaces: [
-        { id: "ws_full", access_level: "full" },
-        { id: "ws_read", access_level: "read" },
-        { id: "ws_none", access_level: "none" },
-      ],
-    });
+    requirePathOrgSessionMock.mockResolvedValue({ user_id: "user_1" });
+    listUserWorkspacesMock.mockResolvedValue([
+      { id: "ws_full", access_level: "full" },
+      { id: "ws_read", access_level: "read" },
+      { id: "ws_none", access_level: "none" },
+    ]);
   });
 
   it("filters custom domains to scripts in the caller's accessible workspaces", async () => {
@@ -119,14 +116,13 @@ describe("GET /api/orgs/:id/custom-domain workspace scoping", () => {
     expect(body.domains.map((d) => d.hostname)).toEqual(["full.example.com", "read.example.com"]);
   });
 
-  it("returns 403 when requesting another org's custom domains", async () => {
-    const res = await loader({
+  it("propagates an org-entry denial before listing domains", async () => {
+    requirePathOrgSessionMock.mockRejectedValueOnce(new Response(null, { status: 403 }));
+    await expect(loader({
       request: new Request("https://camelai.test/api/orgs/org_2/custom-domain"),
       context: {},
       params: { id: "org_2" },
-    } as never);
-
-    expect(res.status).toBe(403);
+    } as never)).rejects.toMatchObject({ status: 403 });
     expect(listWorkerScriptsMock).not.toHaveBeenCalled();
   });
 });

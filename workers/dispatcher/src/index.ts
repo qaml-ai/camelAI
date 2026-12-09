@@ -1719,15 +1719,34 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
   }
 }
 
+export function parseAcceptMediaRanges(accept: string): { mediaRange: string; quality: number }[] {
+  // Mask quoted parameter values so their commas and semicolons stay inside the value.
+  const ranges = accept.replace(/"(?:[^"\\]|\\.)*(?:"|\\?$)/g, '""').split(',');
+  return ranges.map(range => range.trim()).filter(Boolean).map(range => {
+    const [mediaRange, ...parameters] = range.split(';');
+    const weight = parameters.find(parameter => /^q(?:\s*=|$)/i.test(parameter.trim()));
+    const value = weight === undefined ? '1' : weight.slice(weight.indexOf('=') + 1).trim();
+    const quality = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(value) ? Number(value) : 0;
+    return { mediaRange: mediaRange.trim().toLowerCase(), quality };
+  });
+}
+
 function isAppNavigation(request: Request): boolean {
   const fetchMode = request.headers.get('Sec-Fetch-Mode');
   if (fetchMode !== null) return fetchMode === 'navigate';
 
   const accept = request.headers.get('Accept');
-  if (accept === null || accept.trim() === '*/*') {
-    return request.method === 'GET' || request.method === 'HEAD';
+  const isGetOrHead = request.method === 'GET' || request.method === 'HEAD';
+  if (accept === null) return isGetOrHead;
+
+  const ranges = parseAcceptMediaRanges(accept);
+  // Browsers and webviews without fetch metadata may send only */* on a page load.
+  if (ranges.length === 1 && ranges[0].mediaRange === '*/*') {
+    return isGetOrHead && ranges[0].quality > 0;
   }
-  return accept.split(',').some(range => range.split(';', 1)[0].trim().toLowerCase() === 'text/html');
+  return ranges.some(({ mediaRange, quality }) => quality > 0 && (
+    mediaRange === 'text/html' || mediaRange === 'application/xhtml+xml' || mediaRange === 'text/*'
+  ));
 }
 
 /**

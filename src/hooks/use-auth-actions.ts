@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react';
 import { useNavigate, useRevalidator } from 'react-router';
+import { workspaceLandingDestination } from "@/lib/workspace-location";
 import { resetAllAutocompleteSessions } from '@/hooks/use-chat-autocomplete';
 
 type AuthActionResponse = {
@@ -115,19 +116,32 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
 }
 
+function useRefreshAfterSwitch() {
+  const navigate = useNavigate();
+  const revalidator = useRevalidator();
+  return useCallback(async () => {
+    const destination = workspaceLandingDestination(new URL(window.location.href), true);
+    if (destination && destination !== window.location.pathname + window.location.search + window.location.hash) {
+      await navigate(destination, { replace: true, preventScrollReset: true, state: window.history.state?.usr });
+    }
+    // React Router may reuse parent layout data when moving from a thread to /chat.
+    await revalidator.revalidate();
+  }, [navigate, revalidator]);
+}
+
 /**
  * Hook for switching the current workspace.
  * Explicitly revalidates loaders after the session cookie changes.
  * Returns a Promise that resolves when the switch completes successfully.
  */
 export function useSwitchWorkspace() {
-  const revalidator = useRevalidator();
+  const refresh = useRefreshAfterSwitch();
   const requestIdRef = useRef(0);
   const [isSwitching, setIsSwitching] = useState(false);
   const [error, setError] = useState<string | undefined>();
 
   const switchWorkspace = useCallback(
-    async (workspaceId: string, leaveOldChat?: () => void | Promise<void>): Promise<void> => {
+    async (workspaceId: string): Promise<void> => {
       const requestId = requestIdRef.current + 1;
       requestIdRef.current = requestId;
       setIsSwitching(true);
@@ -156,8 +170,7 @@ export function useSwitchWorkspace() {
           throw new Error(data.error ?? 'Failed to switch workspace');
         }
 
-        if (leaveOldChat) await leaveOldChat();
-        await revalidator.revalidate();
+        await refresh();
         if (controller.signal.aborted || requestIdRef.current !== requestId) {
           throw new WorkspaceSwitchSupersededError();
         }
@@ -186,7 +199,7 @@ export function useSwitchWorkspace() {
         }
       }
     },
-    [revalidator]
+    [refresh]
   );
 
   return {
@@ -202,7 +215,7 @@ export function useSwitchWorkspace() {
  * Returns a Promise that resolves when the switch completes successfully.
  */
 export function useSwitchOrg() {
-  const revalidator = useRevalidator();
+  const refresh = useRefreshAfterSwitch();
   const requestIdRef = useRef(0);
   const [isSwitching, setIsSwitching] = useState(false);
   const [error, setError] = useState<string | undefined>();
@@ -219,7 +232,7 @@ export function useSwitchOrg() {
 
       try {
         await postJsonAction('/api/auth/switch-org', { orgId }, controller.signal);
-        await revalidator.revalidate();
+        await refresh();
         if (controller.signal.aborted || requestIdRef.current !== requestId) {
           throw new OrgSwitchSupersededError();
         }
@@ -248,7 +261,7 @@ export function useSwitchOrg() {
         }
       }
     },
-    [revalidator]
+    [refresh]
   );
 
   return {

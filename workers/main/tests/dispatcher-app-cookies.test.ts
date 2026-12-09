@@ -7,6 +7,7 @@ import {
   handleWorkerRequest,
   isAppSetCookieAllowed,
   isReservedAppCookieName,
+  parseAcceptMediaRanges,
   sanitizeAppResponseCookies,
   stripPlatformAuthMaterial,
 } from '../../dispatcher/src/index';
@@ -121,6 +122,27 @@ describe('deployed-app Set-Cookie filtering', () => {
   });
 });
 
+describe('parseAcceptMediaRanges', () => {
+  it('defaults missing quality to 1 and parses whitespace and case-insensitive ranges and weights', () => {
+    expect(parseAcceptMediaRanges(' TEXT/HTML ; charset=utf-8,\tTEXT/* ; Q = 0.001 , */*;q=1.000 ')).toEqual([
+      { mediaRange: 'text/html', quality: 1 },
+      { mediaRange: 'text/*', quality: 0.001 },
+      { mediaRange: '*/*', quality: 1 },
+    ]);
+  });
+
+  it('keeps quoted parameter delimiters inside their range', () => {
+    expect(parseAcceptMediaRanges(String.raw`application/json;profile="a\",text/html;q=0", text/html;q=0; charset=utf-8`)).toEqual([
+      { mediaRange: 'application/json', quality: 1 },
+      { mediaRange: 'text/html', quality: 0 },
+    ]);
+  });
+
+  it.each(['0', '0.000', '-0.1', '1.001', '2', 'nonsense', ''])('gives text/html;q=%s zero quality', (value) => {
+    expect(parseAcceptMediaRanges(`text/html;q=${value}`)).toEqual([{ mediaRange: 'text/html', quality: 0 }]);
+  });
+});
+
 describe('private apps on *.apps.camelai.dev', () => {
   function kvStore(isPublic: boolean) {
     const store = new Map<string, string>([
@@ -146,8 +168,10 @@ describe('private apps on *.apps.camelai.dev', () => {
     ['HEAD', {}],
     ['GET', { Accept: '*/*' }],
     ['HEAD', { Accept: '*/*' }],
-    ['GET', { Accept: 'application/xhtml+xml, text/html;q=0.9' }],
-    ['GET', { 'Sec-Fetch-Mode': 'navigate', Accept: 'application/json' }],
+    ['GET', { Accept: '*/*;q=0.5' }],
+    ['GET', { Accept: 'application/xhtml+xml, text/html;q=0' }],
+    ['GET', { Accept: 'application/json, TEXT/*;Q=0.5' }],
+    ['GET', { 'Sec-Fetch-Mode': 'navigate', Accept: 'application/json, text/html;q=0' }],
     ['POST', { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' }],
     ['POST', { Accept: 'application/xhtml+xml,text/html;q=0.9' }],
   ])('starts sign-in and remembers the return path for %s with headers %j', async (method, headers) => {
@@ -176,7 +200,11 @@ describe('private apps on *.apps.camelai.dev', () => {
     ['GET', { Accept: 'application/json' }],
     ['HEAD', { Accept: 'application/json' }],
     ['GET', { Accept: 'application/json, */*' }],
-    ['POST', { Accept: '*/*' }],
+    ['GET', { Accept: 'application/json, text/plain, */*' }],
+    ['GET', { Accept: 'text/html;q=0, */*;q=0.9' }],
+    ['GET', { Accept: 'application/xhtml+xml;q=0, text/*;q=0' }],
+    ['GET', { Accept: '*/*;q=0' }],
+    ['POST', { Accept: '*/*;q=0.5' }],
     ['POST', { 'Sec-Fetch-Mode': 'cors', Accept: 'text/html' }],
     ['POST', {}],
     ['POST', { Accept: 'application/json' }],
@@ -223,7 +251,7 @@ describe('private apps on *.apps.camelai.dev', () => {
     };
     const response = await handleWorkerRequest(
       new Request(`https://${APP_HOST}/reports`, {
-        headers: { Accept: 'application/json', Cookie: `chiridion_run_session=${sessionId}` },
+        headers: { Accept: 'application/json, text/html;q=0', Cookie: `chiridion_run_session=${sessionId}` },
       }),
       env as never,
       {} as ExecutionContext,
@@ -233,6 +261,7 @@ describe('private apps on *.apps.camelai.dev', () => {
 
     expect(response.status).toBe(401);
     expect(kv.put).not.toHaveBeenCalled();
+    expect(kv.delete).not.toHaveBeenCalled();
     expect(sessions.put).not.toHaveBeenCalled();
     expect(sessions.delete).not.toHaveBeenCalled();
   });

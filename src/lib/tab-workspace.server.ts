@@ -1,6 +1,7 @@
 import { getWorkspaceOrgId } from "./workspace-org.server";
 import type { WorkspaceAccessLevel } from "@/types";
 import type { AuthEnv, OrgThread, SessionData } from "./auth-helpers";
+import { isLegacyModelWorkspaceSelection } from "./workspace-location";
 import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
 import { retryTransientDurableObjectRead } from "./do-rpc-retry.server";
 import { orgEntryDenial } from "./org-entry.server";
@@ -25,11 +26,9 @@ async function canEnterPinnedOrg(
 ): Promise<boolean> {
   const denial = await orgEntryDenial(request, env, session, orgId);
   if (denial?.status === 503) throw denial;
-  if (denial?.headers.get("Location") === "/banned") {
+  if (denial?.headers.get("Location") === "/banned" && ["GET", "HEAD"].includes(request.method)) {
     throw new Response(null, { status: 302, headers: { Location: "/banned" } });
   }
-  // Falling back to the same unavailable cookie org would still expose it.
-  if (denial && orgId === session.org_id && ["GET", "HEAD"].includes(request.method)) throw denial;
   return !denial;
 }
 
@@ -113,18 +112,16 @@ export async function resolveTabWorkspace(
     } else if (explicitTarget || !["GET", "HEAD"].includes(request.method)) {
       throw tabWorkspaceUnavailable();
     }
-  } else if (request.method === "GET" && !/^\/(?:api|auth|mcp)(?:\/|$)/.test(url.pathname)) {
-    const workspaceId = url.searchParams.get("workspaceId");
-    if (workspaceId) {
-      const orgId = await getWorkspaceOrgId(env, workspaceId);
-      if (orgId) {
-        const [denial, access] = await Promise.all([
-          orgEntryDenial(request, env, session, orgId),
-          readRequestWorkspaceAccess(request, env, orgId, workspaceId, session.user_id),
-        ]);
-        if (denial?.status === 503) throw denial;
-        if (!denial && access !== "none") effective = { ...session, org_id: orgId, workspace_id: workspaceId };
-      }
+  } else if (!/^\/(?:api|auth|mcp)(?:\/|$)/.test(url.pathname) && url.searchParams.has("workspaceId") &&
+      !isLegacyModelWorkspaceSelection(url)) {
+    // Cross-site POSTs do not carry our SameSite=Lax session cookie. Honoring
+    // a URL-named target adds no CSRF exposure, and the target is access-checked.
+    const workspaceId = url.searchParams.get("workspaceId")!;
+    const orgId = workspaceId && await getWorkspaceOrgId(env, workspaceId);
+    if (orgId && await canSelectTabWorkspace(request, env, session, orgId, workspaceId)) {
+      effective = { ...session, org_id: orgId, workspace_id: workspaceId };
+    } else if (!["GET", "HEAD"].includes(request.method)) {
+      throw tabWorkspaceUnavailable();
     }
   }
 
@@ -137,19 +134,27 @@ export async function resolveTabWorkspace(
     return effective;
   }
   const thread = await readRequestThread(request, env, effective.org_id, id);
+  if (thread) {
+    if (thread.workspace_id !== effective.workspace_id &&
+        await canSelectTabWorkspace(request, env, session, effective.org_id, thread.workspace_id)) {
+      return { ...effective, workspace_id: thread.workspace_id };
+    }
+    return effective;
+  }
+
   const groupId = url.searchParams.get("group")?.trim();
   if (groupId) {
     const user = env.USER.get(env.USER.idFromName(session.user_id));
-    const group = await retryTransientDurableObjectRead("UserDO.getChatGroup", () => user.getChatGroup(groupId));
+    const group = await retryTransientDurableObjectRead("UserDO.getChatGroup", () => user.getChatGroup(groupId))
+      .catch(() => {
+        console.warn("[auth] chat group lookup failed", { groupId, threadId: id, orgId: effective.org_id });
+        return null;
+      });
     if (group && group.org_id !== effective.org_id &&
         (await readRequestThread(request, env, group.org_id, id))?.workspace_id === group.workspace_id &&
         await canSelectTabWorkspace(request, env, session, group.org_id, group.workspace_id)) {
       return { ...session, org_id: group.org_id, workspace_id: group.workspace_id };
     }
-  }
-  if (thread && thread.workspace_id !== effective.workspace_id &&
-      await canSelectTabWorkspace(request, env, session, effective.org_id, thread.workspace_id)) {
-    return { ...effective, workspace_id: thread.workspace_id };
   }
   return effective;
 }

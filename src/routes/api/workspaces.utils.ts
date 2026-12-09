@@ -1,3 +1,4 @@
+import { orgEntryDenial } from "@/lib/org-entry.server";
 import { canSelectTabWorkspace, requestTabWorkspace } from "@/lib/tab-workspace.server";
 import type { AppLoadContext } from 'react-router';
 import { getSession } from '@/lib/auth.server';
@@ -82,9 +83,9 @@ export async function requireWorkspaceAccess(
   request: Request,
   context: AppLoadContext,
   workspaceId: string,
-  options: { requireWrite?: boolean } = {}
+  options: { requireWrite?: boolean; pathTarget?: boolean } = {}
 ): Promise<WorkspaceAccessAuth> {
-  const sessionContext = await getSession(request, context);
+  const sessionContext = await getSession(request, context, options.pathTarget ? { cookieOnly: true } : undefined);
   if (!sessionContext) {
     throw Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -117,7 +118,10 @@ export async function requireWorkspaceAccess(
   };
 
   const isCrossOrgWorkspace = workspace.org_id !== sessionContext.session.org_id;
-  if (isCrossOrgWorkspace) {
+  if (options.pathTarget && access !== "none") {
+    const denial = await orgEntryDenial(request, env, sessionContext.session, workspace.org_id);
+    if (denial) throw denial;
+  } else if (isCrossOrgWorkspace) {
     if (!(await isSuperuser())) {
       // A native file/image GET names the workspace in its path. A tab
       // pinned through fetch already has an effective org and must match it.

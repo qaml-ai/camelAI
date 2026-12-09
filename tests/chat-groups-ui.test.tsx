@@ -1622,7 +1622,7 @@ describe("chat group sidebar sections", () => {
 describe("getCloseGroupRedirect", () => {
   it("navigates away before closing the active group so the thread route cannot recreate it", () => {
     expect(getCloseGroupRedirect([groupView], "group_1", "group_1")).toBe(
-      "/chat",
+      "/chat?workspaceId=workspace_1",
     );
   });
 
@@ -1645,7 +1645,7 @@ describe("getCloseGroupRedirect", () => {
 
     expect(
       getCloseGroupRedirect([groupView, nextGroup], "group_1", "group_1"),
-    ).toBe("/chat/thread_2");
+    ).toBe("/chat/thread_2?group=group_2&workspaceId=workspace_1");
     expect(
       getCloseGroupRedirect([groupView, nextGroup], "group_1", "group_2"),
     ).toBeNull();
@@ -1663,7 +1663,7 @@ describe("getGroupLandingHref", () => {
         closed_threads: groupView.open_threads,
         member_count: 1,
       }),
-    ).toBe("/chat?group=group_1");
+    ).toBe("/chat?group=group_1&workspaceId=workspace_1");
   });
 });
 

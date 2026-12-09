@@ -368,8 +368,6 @@ export function AppSettingsDialog({
               </div>
 
               <AppSecretsSection
-                scopeOrgId={orgId}
-                scopeWorkspaceId={scopeWorkspaceId}
                 workspaceId={app.workspace_id}
                 scriptName={app.script_name}
                 active={open}

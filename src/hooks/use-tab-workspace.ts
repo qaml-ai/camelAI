@@ -1,4 +1,6 @@
-import { useRef } from "react";
+import { useNavigate, useLocation } from "react-router";
+import { workspaceLandingDestination } from "@/lib/workspace-location";
+import { useEffect, useRef } from "react";
 import { setTabWorkspace } from "@/lib/tab-workspace.client";
 
 export function useTabWorkspaceFromLoader(data: object, orgId?: string | null, workspaceId?: string | null) {
@@ -9,4 +11,10 @@ export function useTabWorkspaceFromLoader(data: object, orgId?: string | null, w
     lastData.current = data;
     setTabWorkspace(orgId, workspaceId);
   }
+  const navigate = useNavigate();
+  const location = useLocation();
+  useEffect(() => {
+    const destination = workspaceLandingDestination(new URL(window.location.href));
+    if (destination) void navigate(destination, { replace: true, preventScrollReset: true, state: location.state });
+  }, [location, navigate]);
 }

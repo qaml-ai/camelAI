@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MODEL_CATALOG } from '@/lib/model-catalog';
@@ -62,6 +62,7 @@ vi.mock('sonner', () => ({
 
 function loaderData(overrides: Record<string, unknown> = {}) {
   return {
+    orgId: 'org_123',
     scope: 'org',
     selectedWorkspaceId: null,
     workspaces: [
@@ -147,6 +148,15 @@ describe('organization model settings UI', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText('Org default')).not.toBeInTheDocument();
     expect(screen.queryByText('Only Workspace')).not.toBeInTheDocument();
+  });
+
+  it('submits the selected workspace and rendered organization when customizing its model list', () => {
+    loaderDataMock.mockReturnValue(loaderData({ scope: 'ws', selectedWorkspaceId: 'ws_123', useOrgDefaults: true }));
+    render(<OrganizationModelsPage />);
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Custom list' }), { button: 0 });
+    expect(fetcherSubmitMock).toHaveBeenCalledWith({
+      scopeOrgId: 'org_123', workspaceId: 'ws_123', intent: 'setUseOrgDefaults', useOrgDefaults: 'false',
+    }, { method: 'post', action: '?scope=ws' });
   });
 
   it('renders org defaults as a read-only picker list', () => {

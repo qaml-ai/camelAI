@@ -42,7 +42,10 @@ vi.mock("@/lib/ban.server", () => banMocks);
 describe("Cloudflare Access session ban checks", () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    cloudflareMocks.getEnv.mockReturnValue({ TOKEN_SIGNING_SECRET: "secret" });
+    cloudflareMocks.getEnv.mockReturnValue({
+      TOKEN_SIGNING_SECRET: "secret",
+      ORG: { idFromName: (id: string) => id, get: () => ({ getInfo: async () => ({ archived: false }), isMember: async () => true }) },
+    });
     authHelpersMocks.getAuthEnv.mockReturnValue({});
     cookiesMocks.getSignedSessionFromRequest.mockResolvedValue(null);
     pomeriumAuthMocks.tryPomeriumSilentLogin.mockResolvedValue(null);

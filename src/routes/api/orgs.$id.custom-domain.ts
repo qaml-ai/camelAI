@@ -1,9 +1,8 @@
-import { staleScopeResponse } from "@/lib/settings-scope";
 import type { Route } from './+types/orgs.$id.custom-domain';
-import { requireAuthContext } from '@/lib/auth.server';
+import { requirePathOrgSession } from '@/lib/auth.server';
 import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
 import type { AuthEnv } from '@/lib/auth-helpers';
-import { getWorkerScript, isOrgAdmin } from '@/lib/auth-do';
+import { getWorkerScript, listUserWorkspaces } from '@/lib/auth-do';
 import {
   createOrRefreshCustomHostname,
   deleteCustomHostname,
@@ -43,19 +42,15 @@ function isValidCustomHostname(hostname: string): boolean {
 
 // GET - Return exact custom domains configured on the org's apps.
 export async function loader({ request, params, context }: Route.LoaderArgs) {
-  const authContext = await requireAuthContext(request, context);
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const orgId = params.id;
 
-  if (authContext.currentOrg.id !== orgId) {
-    return Response.json({ error: 'Forbidden' }, { status: 403 });
-  }
-
+  const session = await requirePathOrgSession(request, context, orgId);
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
   const scripts = await orgStub.listWorkerScripts();
   const accessibleWorkspaceIds = new Set(
-    authContext.workspaces
+    (await listUserWorkspaces(authEnv, session.user_id, orgId))
       .filter((ws) => ws.access_level !== 'none')
       .map((ws) => ws.id),
   );
@@ -80,23 +75,12 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
 
 // POST - set or remove an exact custom hostname for one app.
 export async function action({ request, params, context }: Route.ActionArgs) {
-  const authContext = await requireAuthContext(request, context);
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const orgId = params.id;
 
+  await requirePathOrgSession(request, context, orgId, "admin");
   const formData = await request.formData();
-  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
-  if (stale) return Response.json(stale.data, stale.init ?? undefined);
-  if (authContext.currentOrg.id !== orgId) {
-    return Response.json({ error: 'Forbidden' }, { status: 403 });
-  }
-
-  const admin = await isOrgAdmin(authEnv, authContext.user.id, orgId);
-  if (!admin) {
-    return Response.json({ error: 'Only admins can manage custom domains' }, { status: 403 });
-  }
-
   const intent = String(formData.get('intent') ?? '');
   const scriptName = String(formData.get('scriptName') ?? '').trim();
   if (!scriptName) {

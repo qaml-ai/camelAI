@@ -214,7 +214,7 @@ describe('new chat create action', () => {
     } as never);
 
     expect(response.status).toBe(302);
-    expect(response.headers.get('Location')).toBe('/chat/thread_123?group=group_123');
+    expect(response.headers.get('Location')).toBe('/chat/thread_123?group=group_123&workspaceId=ws_123');
     const threadContext = {
       threadId: 'thread_123',
       workspaceId: 'ws_123',
@@ -250,7 +250,7 @@ describe('new chat create action', () => {
 
     expect(response.status).toBe(302);
     expect(response.headers.get('Location')).toBe(
-      '/chat/thread_123?group=group_123',
+      '/chat/thread_123?group=group_123&workspaceId=ws_123',
     );
     expect(createThreadWithValidatedAccessMock).toHaveBeenCalledWith(
       {},

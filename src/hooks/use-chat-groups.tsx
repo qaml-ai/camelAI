@@ -1,5 +1,6 @@
 "use client";
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import {
   use,
   useCallback,
@@ -313,10 +314,7 @@ export function getGroupLandingHref(group: ChatGroupView): string {
   const activeThreadStillOpen =
     group.last_active_thread_id &&
     group.open_threads.some((thread) => thread.id === group.last_active_thread_id);
-  if (activeThreadStillOpen) return `/chat/${group.last_active_thread_id}`;
-  const firstOpen = group.open_threads[0]?.id;
-  if (firstOpen) return `/chat/${firstOpen}`;
-  return `/chat?group=${encodeURIComponent(group.id)}`;
+  return chatGroupHref(activeThreadStillOpen ? group.last_active_thread_id : group.open_threads[0]?.id, group.id, group.workspace_id);
 }
 
 export function reconcileLocalThreadStatusesWithSnapshot<T extends ThreadStatusOverlay>(
@@ -615,7 +613,8 @@ export function getCloseGroupRedirect(
 ): string | null {
   if (closingGroupId !== activeGroupId) return null;
   const nextGroup = groups.find((group) => group.id !== closingGroupId);
-  return nextGroup ? getGroupLandingHref(nextGroup) : "/chat";
+  if (nextGroup) return getGroupLandingHref(nextGroup);
+  return chatGroupHref(null, null, groups.find(group => group.id === closingGroupId)?.workspace_id);
 }
 
 function getThreadSummariesInGroups(

@@ -1,3 +1,4 @@
+import { chatGroupHref } from "@/lib/workspace-location";
 import { waitUntil } from "@/lib/wait-until";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -7,6 +8,7 @@ import {
   useNavigate,
   useRevalidator,
 } from "react-router";
+import type { ChatGroupView } from "@/types";
 import type { Route } from "./+types/_app.chat.$id";
 import {
   requireAuthContext,
@@ -1077,15 +1079,7 @@ export default function ChatPage() {
     if (snapshot) {
       setClientActiveThreadId(targetThreadId);
     }
-    const params = new URLSearchParams();
-    const groupId = liveActiveChatGroup?.id ?? resolvedActiveGroupId;
-    if (groupId) {
-      params.set("group", groupId);
-    }
-    navigate(
-      `/chat/${targetThreadId}${params.toString() ? `?${params.toString()}` : ""}`,
-      { preventScrollReset: true },
-    );
+    navigate(chatGroupHref(targetThreadId, liveActiveChatGroup?.id ?? resolvedActiveGroupId, workspaceId), { preventScrollReset: true });
   };
 
   const closeTab = async (targetThreadId: string) => {
@@ -1097,11 +1091,7 @@ export default function ChatPage() {
     );
     const remaining = openTabs.filter((tab) => tab.threadId !== targetThreadId);
     if (targetThreadId === displayThreadId) {
-      navigate(
-        remaining[0]
-          ? `/chat/${remaining[0].threadId}`
-          : `/chat?group=${encodeURIComponent(groupId)}`,
-      );
+      navigate(chatGroupHref(remaining[0]?.threadId, groupId, workspaceId));
       return;
     }
     revalidator.revalidate();
@@ -1115,7 +1105,7 @@ export default function ChatPage() {
       { method: "POST" },
     );
     revalidator.revalidate();
-    navigate(`/chat/${targetThreadId}`);
+    navigate(chatGroupHref(targetThreadId, groupId, workspaceId));
   };
 
   const renameTab = async (targetThreadId: string, name: string) => {
@@ -1208,7 +1198,8 @@ export default function ChatPage() {
     });
     if (response.ok) {
       revalidator.revalidate();
-      navigate(`/chat/${targetThreadId}`);
+      const { group } = await response.json<{ group: ChatGroupView }>();
+      navigate(chatGroupHref(targetThreadId, group.id, group.workspace_id));
     }
   };
 
@@ -1247,7 +1238,7 @@ export default function ChatPage() {
             onRenameTab={renameTab}
             onReorderTabs={reorderTabs}
             onNewTab={() =>
-              navigate(`/chat?group=${encodeURIComponent(liveActiveChatGroup.id)}`)
+              navigate(chatGroupHref(null, liveActiveChatGroup.id, workspaceId))
             }
             onReopenClosedTab={reopenTab}
             onRenameGroup={renameGroup}

@@ -363,7 +363,6 @@ export default function WorkspaceAppsPage() {
           </DialogHeader>
           {secretsTarget ? (
             <AppSecretsSection
-              {...scope}
               workspaceId={secretsTarget.workspace_id}
               scriptName={secretsTarget.script_name}
               active={Boolean(secretsTarget)}

@@ -17,6 +17,7 @@ import {
 } from "../../../../src/lib/do-rpc-retry.server";
 import { validateOrgSsoSession } from "../org-sso.js";
 
+import { isOrgMember } from "../../../../src/lib/org-entry.server";
 import { resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
 import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
 
@@ -72,17 +73,21 @@ const LOCAL_AUTH_NAME = "Local Dev";
 export async function requireSession(
   req: Request,
   env: Env,
-  options: { failOpenOnInvalidationCheckError?: boolean; explicitWorkspaceId?: string | null } = {},
+  options: { failOpenOnInvalidationCheckError?: boolean; explicitWorkspaceId?: string | null; cookieOnly?: boolean } = {},
 ): Promise<AuthResult> {
   const auth = await readDefaultSession(req, env, options);
-  if ("error" in auth) return auth;
+  if ("error" in auth || options.cookieOnly) return auth;
   try {
     const workspaceId = options.explicitWorkspaceId;
     const target = workspaceId != null ? {
       workspaceId,
       orgId: workspaceId ? await getWorkspaceOrgId(env, workspaceId) : null,
     } : undefined;
-    return { session: await resolveTabWorkspace(req, env, auth.session, target) };
+    const session = await resolveTabWorkspace(req, env, auth.session, target);
+    if (session === auth.session && !await isOrgMember(env, session.user_id, session.org_id)) {
+      return { error: text("Organization unavailable", 403) };
+    }
+    return { session };
   } catch (error) {
     if (error instanceof Response) return { error };
     throw error;

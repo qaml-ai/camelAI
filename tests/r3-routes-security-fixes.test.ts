@@ -20,6 +20,7 @@ const notifyByokChangedMock = vi.fn();
 vi.mock("@/lib/auth.server", () => ({
   requireAuthContext: requireAuthContextMock,
   requireOrgAdmin: requireOrgAdminMock,
+  requirePathOrgSession: async (...args: unknown[]) => ({ user_id: (await requireOrgAdminMock(...args)).user.id }),
   getSession: getSessionMock,
   getAuthEnv: (env: unknown) => env,
 }));

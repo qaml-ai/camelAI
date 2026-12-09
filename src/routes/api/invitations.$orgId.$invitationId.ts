@@ -61,7 +61,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     const env = getEnv(context);
     const authEnv = getAuthEnv(env);
 
-    const sessionContext = await getSession(request, context);
+    const sessionContext = await getSession(request, context, { cookieOnly: true });
     if (!sessionContext) {
       return Response.json({ error: 'Not authenticated' }, { status: 401 });
     }

@@ -1,5 +1,6 @@
 "use client";
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import {
@@ -3451,7 +3452,7 @@ export default function Chat({
         }
         toast.success("Forked chat");
         revalidator.revalidate();
-        navigate(`/chat/${data.thread.id}`, { preventScrollReset: true });
+        navigate(chatGroupHref(data.thread.id, data.groupId ?? chatGroupId, resolvedWorkspaceId), { preventScrollReset: true });
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to fork chat";

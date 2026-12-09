@@ -211,7 +211,7 @@ function AppDomainRow({
     if (!value) return;
     setError(null);
     fetcher.submit(
-      { scopeOrgId: orgId, intent: 'set', scriptName: app.name, hostname: value },
+      { intent: 'set', scriptName: app.name, hostname: value },
       { method: 'POST', action: `/api/orgs/${orgId}/custom-domain` }
     );
   };
@@ -219,7 +219,7 @@ function AppDomainRow({
   const submitRemove = () => {
     setError(null);
     fetcher.submit(
-      { scopeOrgId: orgId, intent: 'remove', scriptName: app.name },
+      { intent: 'remove', scriptName: app.name },
       { method: 'POST', action: `/api/orgs/${orgId}/custom-domain` }
     );
   };

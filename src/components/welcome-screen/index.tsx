@@ -1,5 +1,6 @@
 'use client';
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import { Suspense, useCallback, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Await, useNavigate } from 'react-router';
@@ -253,8 +254,8 @@ export function WelcomeScreen({
   }, []);
 
   const handleOpenThread = useCallback((threadId: string) => {
-    navigate(`/chat/${threadId}`);
-  }, [navigate]);
+    navigate(chatGroupHref(threadId, group?.id, workspaceId));
+  }, [navigate, group?.id, workspaceId]);
   const [addConnectionOpen, setAddConnectionOpen] = useState(false);
 
   const [shuffleKey, setShuffleKey] = useState(0);

@@ -19,7 +19,7 @@ export async function handleWorkspaceStatusStream({
     return text('Missing workspaceId', 400);
   }
 
-  const auth = await requireSession(req, env);
+  const auth = await requireSession(req, env, { cookieOnly: true });
   if ('error' in auth) return auth.error;
   const { session } = auth;
   const userId = session.user_id;

@@ -1,5 +1,3 @@
-import { getSession } from "@/lib/auth.server";
-import { staleScopeResponse } from "@/lib/settings-scope";
 import type { Route } from './+types/workspaces.$id.apps.$scriptName.env-vars';
 import { getEnv } from '@/lib/cloudflare.server';
 import type { AuthEnv } from '@/lib/auth-helpers';
@@ -53,7 +51,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return Response.json({ error: 'Workspace ID and app name required' }, { status: 400 });
     }
 
-    const auth = await requireWorkspaceAccess(request, context, workspaceId);
+    const auth = await requireWorkspaceAccess(request, context, workspaceId, { pathTarget: true });
     const env = getEnv(context) as unknown as AuthEnv;
     const script = await getWorkerScript(env, auth.orgId, scriptName);
     if (!script || script.workspace_id !== auth.workspaceId) {
@@ -81,13 +79,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       return Response.json({ error: 'Workspace ID and app name required' }, { status: 400 });
     }
 
-    const authSession = await getSession(request, context);
-    if (!authSession) return Response.json({ error: "Unauthorized" }, { status: 401 });
-    const { session } = authSession;
-    const body = await request.json<Record<string, unknown>>().catch(() => null);
-    const stale = staleScopeResponse(body, { orgId: session.org_id, workspaceId: session.workspace_id });
-    if (stale) return Response.json(stale.data, stale.init ?? undefined);
-    const auth = await requireWorkspaceAccess(request, context, workspaceId, { requireWrite: true });
+    const auth = await requireWorkspaceAccess(request, context, workspaceId, { requireWrite: true, pathTarget: true });
     const env = getEnv(context) as unknown as AuthEnv;
     const script = await getWorkerScript(env, auth.orgId, scriptName);
     if (!script || script.workspace_id !== auth.workspaceId) {
@@ -98,6 +90,12 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     const method = request.method.toUpperCase();
 
     if (method === 'PUT' || method === 'POST') {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
       const entries = parseEnvVarInputs(body);
       const result = await orgStub.setAppEnvVars(scriptName, entries, auth.userId);
       return Response.json({
@@ -110,7 +108,15 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
     if (method === 'DELETE') {
       const url = new URL(request.url);
-      const key = url.searchParams.get('key')?.trim() || (typeof body?.key === 'string' ? body.key.trim() : '');
+      let key = url.searchParams.get('key')?.trim() ?? '';
+      if (!key) {
+        try {
+          const body = (await request.json()) as { key?: unknown };
+          if (typeof body?.key === 'string') key = body.key.trim();
+        } catch {
+          // No JSON body provided.
+        }
+      }
       if (!key) {
         return Response.json({ error: 'Variable name is required' }, { status: 400 });
       }

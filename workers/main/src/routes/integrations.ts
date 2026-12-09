@@ -390,6 +390,13 @@ export function integrationOAuthCallbackUrl(url: URL, integrationType: string): 
   ).toString();
 }
 
+function redirectToIntegrationOAuthSuccess(url: URL, stateData: IntegrationOAuthState, success: string): Response {
+  const redirectUrl = new URL(sanitizeRedirectPath(stateData.redirect_url), url.origin);
+  redirectUrl.searchParams.set("success", success);
+  redirectUrl.searchParams.set("workspaceId", stateData.workspace_id);
+  return redirect(redirectUrl.toString());
+}
+
 function reauthIntegrationId(stateData: IntegrationOAuthState): string | null {
   const value = stateData.extra_config?.reauth_integration_id;
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -631,10 +638,7 @@ export async function handleRemoteMcpOAuthCallback({
       );
     }
 
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "remote_mcp_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "remote_mcp_connected");
   } catch (err) {
     console.error("[remote-mcp-oauth] OAuth callback failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_token_failed`);
@@ -1003,11 +1007,7 @@ export async function handleSlackOAuthCallback({
       );
     }
 
-    // Sanitize redirect URL again as defense-in-depth
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "slack_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "slack_connected");
   } catch (err) {
     console.error("[slack-oauth] OAuth callback failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_failed`);
@@ -2392,10 +2392,7 @@ export async function handleNotionOAuthCallback({
       );
     }
 
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "notion_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "notion_connected");
   } catch (err) {
     console.error("[notion-oauth] OAuth flow failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_failed`);
@@ -2604,9 +2601,7 @@ export async function handleGoogleAnalyticsOAuthCallback({
     if (hasConnectionSetupPromptContext(stateData)) {
       await completeConnectionSetupPrompt(env, stateData, integrationId, 'google_analytics', name);
     }
-    const redirectUrl = new URL(sanitizeRedirectPath(stateData.redirect_url), url.origin);
-    redirectUrl.searchParams.set('success', 'google_analytics_connected');
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, 'google_analytics_connected');
   } catch (error) {
     console.error('[google-analytics-oauth] OAuth flow failed', error);
     return redirect(`${url.origin}/connections?error=oauth_failed`);
@@ -2821,10 +2816,7 @@ export async function handleSalesforceOAuthCallback({
       );
     }
 
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "salesforce_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "salesforce_connected");
   } catch (err) {
     console.error("[salesforce-oauth] OAuth flow failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_failed`);

@@ -126,7 +126,6 @@ export default function OrganizationSsoSettings() {
   const testConnection = () => {
     testFetcher.submit(
       JSON.stringify({
-        scopeOrgId: org.id,
         intent: "test",
         issuer,
         client_id: clientId,
@@ -147,7 +146,7 @@ export default function OrganizationSsoSettings() {
   const enable = () => {
     if (!connectionTest) return;
     mutationFetcher.submit(
-      JSON.stringify({ scopeOrgId: org.id, intent: "enable", test_id: connectionTest.id }),
+      JSON.stringify({ intent: "enable", test_id: connectionTest.id }),
       {
         method: "POST",
         action: `/api/orgs/${org.id}/sso`,
@@ -156,8 +155,7 @@ export default function OrganizationSsoSettings() {
     );
   };
   const disable = () =>
-    mutationFetcher.submit({ scopeOrgId: org.id }, {
-      encType: "application/json",
+    mutationFetcher.submit(null, {
       method: "DELETE",
       action: `/api/orgs/${org.id}/sso`,
     });

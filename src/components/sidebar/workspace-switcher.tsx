@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { useFetcher, useLocation, useNavigate } from "react-router"
+import { useFetcher } from "react-router"
 import { Check, ChevronsUpDown, CircleAlert, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -60,8 +60,6 @@ export function WorkspaceSwitcher() {
   const { isMobile } = useSidebar()
   const { currentOrg, currentWorkspace, allWorkspaces, orgs } = useAuthData()
   const { switchWorkspace, isSwitching } = useSwitchWorkspace()
-  const navigate = useNavigate()
-  const location = useLocation()
   const [pendingWorkspaceId, setPendingWorkspaceId] = useState<string | null>(null)
   // Org names are no longer resolved in the critical auth path (that per-org RPC
   // fan-out was the dominant auth latency). Fetch the full named list lazily, only
@@ -87,10 +85,7 @@ export function WorkspaceSwitcher() {
 
     setPendingWorkspaceId(workspaceId)
     try {
-      // Leave the old thread before revalidation can follow its workspace.
-      await switchWorkspace(workspaceId, location.pathname.startsWith("/chat/")
-        ? () => navigate("/chat")
-        : undefined)
+      await switchWorkspace(workspaceId)
     } catch (error) {
       if (isWorkspaceSwitchSupersededError(error)) return
       console.error("Failed to switch workspace:", error)

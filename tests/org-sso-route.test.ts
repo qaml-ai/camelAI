@@ -6,6 +6,7 @@ const getEnvMock = vi.fn();
 vi.mock("@/lib/auth.server", () => ({
   requireAuthContext: () => ({ currentOrg: { id: "org-1" }, user: { id: "admin-1" } }),
   requireOrgAdmin: requireOrgAdminMock,
+  requirePathOrgSession: async (...args: unknown[]) => ({ user_id: (await requireOrgAdminMock(...args)).user.id }),
   getAuthEnv: (env: unknown) => env,
 }));
 

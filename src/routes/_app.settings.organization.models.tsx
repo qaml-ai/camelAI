@@ -230,7 +230,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const orgId = authContext.currentOrg.id;
   const url = new URL(request.url);
   const scope = getScope(url);
-  const selectedWorkspaceId = url.searchParams.get("workspaceId");
+  const selectedWorkspaceId = url.searchParams.get("modelWorkspaceId") ?? url.searchParams.get("workspaceId");
 
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
   const [orgConfig, workspaces, openAiSubscription] = await Promise.all([
@@ -317,7 +317,6 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   return {
     scope,
     orgId,
-    renderedWorkspaceId: authContext.currentWorkspace?.id,
     selectedWorkspaceId: selectedWorkspace?.id ?? null,
     workspaces: workspaces.map<LoaderWorkspace>((workspace) => ({
       id: workspace.id,
@@ -347,6 +346,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 }
 
 async function loadActionTarget(args: {
+  workspaceId: string | null;
   request: Request;
   context: Route.ActionArgs["context"];
   authContext: Awaited<ReturnType<typeof requireAuthContext>>;
@@ -392,7 +392,7 @@ async function loadActionTarget(args: {
 
   const workspaces = await listOrgWorkspaces(authEnv, orgId);
   const workspace = requireWorkspaceInOrg(
-    url.searchParams.get("workspaceId"),
+    args.workspaceId ?? url.searchParams.get("modelWorkspaceId") ?? url.searchParams.get("workspaceId"),
     workspaces,
   );
   const workspaceStub = getWorkspaceStub(authEnv, workspace.id);
@@ -548,13 +548,14 @@ function validateModelForProvider(
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
   const formData = await request.formData();
-  const url = new URL(request.url);
-  const stale = staleScopeResponse(formData, {
-    orgId: authContext.currentOrg.id,
-    ...(getScope(url) === "ws" ? { workspaceId: authContext.currentWorkspace?.id } : {}),
-  });
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
   if (stale) return stale;
-  const target = await loadActionTarget({ request, context, authContext });
+  const target = await loadActionTarget({
+    request,
+    context,
+    authContext,
+    workspaceId: formData.get("workspaceId")?.toString() ?? null,
+  });
   const intent = formData.get("intent");
 
   if (intent === "setUseOrgDefaults") {
@@ -925,12 +926,10 @@ export default function OrganizationModelsPage() {
     fetcher.submit({
       ...fields,
       scopeOrgId: data.orgId,
-      ...(data.scope === "ws" && data.renderedWorkspaceId ? { scopeWorkspaceId: data.renderedWorkspaceId } : {}),
+      ...(data.selectedWorkspaceId ? { workspaceId: data.selectedWorkspaceId } : {}),
     }, {
       method: "post",
-      action: data.selectedWorkspaceId
-        ? `?scope=ws&workspaceId=${encodeURIComponent(data.selectedWorkspaceId)}`
-        : "?scope=org",
+      action: `?scope=${data.scope}`,
     });
   }
 
@@ -961,7 +960,7 @@ export default function OrganizationModelsPage() {
       navigate("/settings/organization/models");
       return;
     }
-    navigate(`/settings/organization/models?scope=ws&workspaceId=${value}`);
+    navigate(`/settings/organization/models?scope=ws&modelWorkspaceId=${encodeURIComponent(value)}`);
   }
 
   return (

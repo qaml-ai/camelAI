@@ -1,5 +1,6 @@
 "use client"
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import { useCallback, useEffect, useState } from "react"
@@ -319,7 +320,8 @@ export function AppSidebar({
     })
     if (response.ok) {
       revalidator.revalidate()
-      navigate(`/chat/${threadId}`)
+      const { group } = await response.json<{ group: ChatGroupView }>()
+      navigate(chatGroupHref(threadId, group.id, group.workspace_id))
     }
   }
 
@@ -327,7 +329,7 @@ export function AppSidebar({
     groupId: string,
     thread: ChatGroupThreadSummary,
   ) => {
-    const href = `/chat/${encodeURIComponent(thread.id)}?group=${encodeURIComponent(groupId)}`
+    const href = chatGroupHref(thread.id, groupId, currentWorkspace?.id)
     if (thread.membership === "open") {
       navigate(href)
       return

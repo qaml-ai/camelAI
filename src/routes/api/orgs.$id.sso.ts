@@ -1,7 +1,6 @@
-import { staleScopeResponse } from "@/lib/settings-scope";
 import * as oidc from "openid-client";
 import type { Route } from "./+types/orgs.$id.sso";
-import { requireAuthContext, requireOrgAdmin, getAuthEnv } from "@/lib/auth.server";
+import { requirePathOrgSession, getAuthEnv } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import {
   encryptCredentials,
@@ -47,7 +46,7 @@ function assertSameOrigin(
 }
 
 export async function loader({ request, context, params }: Route.LoaderArgs) {
-  await requireOrgAdmin(request, context, params.id);
+  await requirePathOrgSession(request, context, params.id, "admin");
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(params.id));
@@ -74,15 +73,10 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   if (request.method !== "POST" && request.method !== "DELETE") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
   }
-  const authContext = await requireAuthContext(request, context);
+  const session = await requirePathOrgSession(request, context, params.id, "admin");
   const env = getEnv(context);
   const originError = assertSameOrigin(request, env.WORKER_BASE_URL);
   if (originError) return originError;
-  const body = await request.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
-  const stale = staleScopeResponse(body, { orgId: authContext.currentOrg.id });
-  if (stale) return Response.json(stale.data, stale.init ?? undefined);
-  if (params.id !== authContext.currentOrg.id) return Response.json({ error: "Forbidden" }, { status: 403 });
-  await requireOrgAdmin(request, context, params.id);
   const authEnv = getAuthEnv(env);
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(params.id));
   const org = await orgStub.getInfo();
@@ -106,7 +100,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   try {
     const existing = await orgStub.getSsoConfig();
     if (request.method === "DELETE") {
-      const disabled = await orgStub.disableSsoConfig(authContext.user.id);
+      const disabled = await orgStub.disableSsoConfig(session.user_id);
       return Response.json({
         success: true,
         config: disabled
@@ -115,11 +109,18 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       });
     }
 
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "Invalid JSON" }, { status: 400 });
+    }
+
     const intent = body.intent;
     if (intent === "enable") {
       const testId = typeof body.test_id === "string" ? body.test_id : "";
       const tested = testId
-        ? await orgStub.getSsoConnectionTest(testId, authContext.user.id)
+        ? await orgStub.getSsoConnectionTest(testId, session.user_id)
         : null;
       if (!tested || tested.status !== "succeeded") {
         return Response.json(
@@ -141,7 +142,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       }
       const consumed = await orgStub.consumeSuccessfulSsoConnectionTest(
         testId,
-        authContext.user.id,
+        session.user_id,
       );
       if (!consumed) {
         return Response.json(
@@ -153,9 +154,9 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         ...consumed.config,
         enabled: true,
         updated_at: Date.now(),
-        updated_by: authContext.user.id,
+        updated_by: session.user_id,
       };
-      await orgStub.setSsoConfig(enabled, authContext.user.id);
+      await orgStub.setSsoConfig(enabled, session.user_id);
       return Response.json({
         success: true,
         config: buildOrgSsoPublicConfig(enabled, env.WORKER_BASE_URL, org.slug),
@@ -274,7 +275,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       config_version: (existing?.config_version ?? 0) + 1,
       session_ttl_seconds: sessionHours * 60 * 60,
       updated_at: Date.now(),
-      updated_by: authContext.user.id,
+      updated_by: session.user_id,
     };
 
     let oidcConfig: oidc.Configuration;
@@ -301,7 +302,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     const now = Date.now();
     await orgStub.createSsoConnectionTest({
       id: testId,
-      actor_user_id: authContext.user.id,
+      actor_user_id: session.user_id,
       base_config_version: existing?.config_version ?? 0,
       config: candidate,
       status: "pending",
@@ -325,7 +326,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       pkce_verifier: verifier,
       nonce,
       browser_binding_hash: await hashSsoBrowserBinding(browserBinding),
-      link_user_id: authContext.user.id,
+      link_user_id: session.user_id,
       redirect_path: "/settings/organization/sso",
       created_at: now,
       expires_at: now + CONNECTION_TEST_TTL_MS,

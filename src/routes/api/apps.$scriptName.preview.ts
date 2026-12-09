@@ -12,13 +12,14 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     }
 
     const env = getEnv(context);
-    const sessionContext = await getSession(request, context);
+    const requestedOrgId = new URL(request.url).searchParams.get('orgId');
+    const sessionContext = await getSession(request, context, requestedOrgId ? { cookieOnly: true } : undefined);
     if (!sessionContext) {
       return Response.json({ error: 'Unauthorized' }, { status: 401 });
     }
     const session = sessionContext.session;
 
-    const orgId = new URL(request.url).searchParams.get('orgId') ?? session.org_id;
+    const orgId = requestedOrgId ?? session.org_id;
     const denial = await orgEntryDenial(request, env, session, orgId);
     if (denial) return denial;
     const orgStub = env.ORG.get(env.ORG.idFromName(orgId));

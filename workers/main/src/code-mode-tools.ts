@@ -86,8 +86,6 @@ import { appBrowserSessionEngine, connectAppBrowserSession, launchAppBrowserSess
 import { AUDIO_TRANSCRIPTION_MAX_BYTES, transcribeAudioBytes, type AudioTranscriptionAiBinding } from "./audio-transcription";
 import type { GenerateImageOptions, GenerateImageResult } from "./generate-image";
 import { deployWorkerModulesDirect, rollbackWorkerDeployFromArtifactCache, type DirectDispatchDeployResult } from "./direct-dispatch-deploy";
-import JSON5 from "json5";
-import { appInstanceAtDeployStart, type ExpectedAppInstance } from "./cf-api-proxy";
 import { handleDeploySideEffects } from "./services/deploy";
 import { editAutomationVirtualFile, listAutomationVirtualFiles, normalizeAutomationVirtualPath, readAutomationVirtualFile, writeAutomationVirtualFile } from "./deterministic-automation-virtual-files";
 import { applyTextEdits, normalizeTextEditArguments } from "./text-edit";
@@ -4015,6 +4013,7 @@ class CodeModeToolsExecutor {
     );
     if (!updated) return { success: false, error: `Failed to update app '${scriptName}'` };
     if (this.ctx.props.threadId) await this.orgStub.setThreadPreviewAppVisibility(this.ctx.props.threadId, scriptName, updated.is_public);
+    // Report "private" only once no host can still admit an anonymous request.
     if (!updated.is_public) await waitForAppPublicAccessRevocation();
     return {
       success: true,
@@ -4965,24 +4964,6 @@ class CodeModeToolsExecutor {
     };
   }
 
-  // A generated build manifest may omit the source config name (falling back
-  // to the project name). Capture both possible targets before the build.
-  private async captureBuildTargets(projectFiles: ProjectFilesystemClient, projectName: string, explicitName?: string) {
-    const names = new Set([normalizeDeployScriptName(explicitName || projectName)]);
-    if (!explicitName) {
-      for (const path of ["/wrangler.json", "/wrangler.jsonc"]) {
-        const file = await projectFiles.readFile(path);
-        if (!file.success || typeof file.content !== "string") continue;
-        const text = file.encoding === "base64" ? new TextDecoder().decode(base64ToBytesForMove(file.content)) : file.content;
-        const config = JSON5.parse<{ name?: string }>(text);
-        if (typeof config.name === "string" && config.name.trim()) names.add(normalizeDeployScriptName(config.name));
-      }
-    }
-    const targets = new Map<string, ExpectedAppInstance>();
-    for (const name of names) targets.set(name, appInstanceAtDeployStart(await this.orgStub.getWorkerScript(name)));
-    return targets;
-  }
-
   private async deployProject(args: Record<string, unknown>): Promise<unknown> {
     const gate = this.projectBuildReadinessGate("deploy_project");
     // ONE budget for the whole tool call, shared by every ladder attempt: a
@@ -4992,27 +4973,21 @@ class CodeModeToolsExecutor {
       clampProjectBuildTimeoutMs(args.timeoutMs),
       PROJECT_BUILD_EXEC_LIMITS,
     );
-    const project = await this.resolveDoBackedProjectForAction(args, "deploy_project");
-    const projectFiles = new ProjectFilesystemClient(this.env, project.id);
-    const notebookPath = await resolveNotebookDeployPath(
-      projectFiles,
-      typeof args.path === "string" && args.path.trim() ? args.path.trim() : null,
-    );
-    if (notebookPath && args.dry_run !== true && args.publish_intent !== "user_requested") {
-      throw new Error(
-        "Publishing a data-analysis notebook requires publish_intent='user_requested'. " +
-        "Creating or previewing an analysis does not authorize deployment; ask the user to publish or use run_notebook for chat preview.",
-      );
-    }
-
-    const explicitName = typeof args.script_name === "string" ? args.script_name.trim() : "";
-    const notebookName = notebookPath ? normalizeDeployScriptName(explicitName || project.name) : undefined;
-    // Every build retry belongs to the same deploy and keeps its original expectations.
-    const targets = args.dry_run === true ? undefined
-      : await this.captureBuildTargets(projectFiles, project.name, notebookName || explicitName);
     return gate.annotate(await withProjectBuildServiceErrorMapping("deploy_project", async () => {
-      if (notebookPath && notebookName) {
-        return this.deployNotebookProject(project, projectFiles, notebookPath, notebookName, targets?.get(notebookName), args);
+      const project = await this.resolveDoBackedProjectForAction(args, "deploy_project");
+      const notebookProjectFiles = new ProjectFilesystemClient(this.env, project.id);
+      const notebookPath = await resolveNotebookDeployPath(
+        notebookProjectFiles,
+        typeof args.path === "string" && args.path.trim() ? args.path.trim() : null,
+      );
+      if (notebookPath) {
+        if (args.dry_run !== true && args.publish_intent !== "user_requested") {
+          throw new Error(
+            "Publishing a data-analysis notebook requires publish_intent='user_requested'. " +
+            "Creating or previewing an analysis does not authorize deployment; ask the user to publish or use run_notebook for chat preview.",
+          );
+        }
+        return await this.deployNotebookProject(project, notebookProjectFiles, notebookPath, args);
       }
       const sandbox = this.projectBuildSandbox();
       // Cold-boot waiting is charged to the GATE's own 240s budget, not to the
@@ -5024,7 +4999,7 @@ class CodeModeToolsExecutor {
       try {
         build = await deadline.run(() => runProjectBuild({
           projectId: project.id,
-          files: projectFiles,
+          files: new ProjectFilesystemClient(this.env, project.id),
           sandbox,
           timeoutMs,
         }));
@@ -5057,6 +5032,7 @@ class CodeModeToolsExecutor {
           message: "Build validation passed; nothing was deployed and preview was unchanged.",
         };
       }
+      const projectFiles = new ProjectFilesystemClient(this.env, project.id);
       const [snapshot, bundle] = await Promise.all([
         projectFiles.createSourceSnapshot({ message: `Deploy ${project.name}` }),
         collectWorkerBundleFromSandbox(sandbox, build.workdir),
@@ -5086,14 +5062,13 @@ class CodeModeToolsExecutor {
       // name. VM-era deploys were driven by the config name, so honoring it
       // keeps a migrated project's app identity and URL instead of forking a
       // duplicate app under the durable project name.
-      const scriptName = normalizeDeployScriptName(explicitName || bundle.configName || project.name);
-      const expectedInstance = targets?.get(scriptName);
-      if (!expectedInstance) {
-        throw new Error(`The build selected app '${scriptName}' after it started. Deploy again with script_name='${scriptName}'.`);
-      }
+      const scriptName = normalizeDeployScriptName(
+        typeof args.script_name === "string" && args.script_name.trim()
+          ? args.script_name
+          : bundle.configName || project.name,
+      );
       const deploy = await deployWorkerModulesDirect(this.env, {
         scriptName,
-        expectedInstance,
         hostname: this.deployHostname(),
         identity: {
           orgId: this.ctx.props.orgId,
@@ -5177,8 +5152,6 @@ class CodeModeToolsExecutor {
     project: WorkspaceProject,
     projectFiles: ProjectFilesystemClient,
     notebookPath: string,
-    scriptName: string,
-    expectedInstance: ExpectedAppInstance | undefined,
     args: Record<string, unknown>,
   ): Promise<unknown> {
     const rendererAssets = this.env.ASSETS;
@@ -5215,9 +5188,11 @@ class CodeModeToolsExecutor {
     const snapshot = await projectFiles.createSourceSnapshot({ message: `Deploy ${project.name}` });
     const orgSlug = await this.getOrgSlug();
     if (!orgSlug) throw new Error("Current org has no slug; cannot deploy project");
+    const scriptName = normalizeDeployScriptName(
+      typeof args.script_name === "string" && args.script_name.trim() ? args.script_name : project.name,
+    );
     const deploy = await deployWorkerModulesDirect(this.env, {
       scriptName,
-      expectedInstance,
       hostname: this.deployHostname(),
       identity: {
         orgId: this.ctx.props.orgId,
@@ -5325,7 +5300,6 @@ class CodeModeToolsExecutor {
       throw new Error(`App '${scriptName}' does not have a cached deploy artifact`);
     }
     const deploy = await rollbackWorkerDeployFromArtifactCache(this.env, {
-      expectedInstance: appInstanceAtDeployStart(script),
       artifactCacheKey,
       hostname: this.deployHostname(),
       expected: {
@@ -5411,6 +5385,7 @@ class CodeModeToolsExecutor {
     const deleted = await this.orgStub.deleteWorkerScript(
       script.script_name,
       this.ctx.props.userId || "system",
+      script.app_instance_id ?? null,
     );
     if (!deleted) {
       throw new Error(`Failed to delete app metadata for '${script.script_name}'`);

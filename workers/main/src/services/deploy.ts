@@ -17,7 +17,6 @@ import { recordErrorEvent } from '../observability.js';
 
 export async function handleDeploySideEffects(env: Env, info: DeploySideEffectsInfo): Promise<void> {
   const { scriptName, orgId, orgSlug, workspaceId, hostname, threadId, projectId, configPath, commitSha, artifactCacheKey } = info;
-  if (!info.expectedInstance) throw new Error("Missing app instance from deploy start");
   const orgStub = getOrgStub(env, orgId);
 
   // Register ownership (stores user-facing scriptName in OrgDO)
@@ -43,9 +42,7 @@ export async function handleDeploySideEffects(env: Env, info: DeploySideEffectsI
     }
   }
 
-  const script = await orgStub.registerWorkerScript(scriptName, workspaceId, createdBy, configPath, projectId, commitSha, artifactCacheKey, {
-    expectedInstance: info.expectedInstance,
-  });
+  const script = await orgStub.registerWorkerScript(scriptName, workspaceId, createdBy, configPath, projectId, commitSha, artifactCacheKey);
 
   let orgQuotaTier: AppQuotaTier | undefined;
   if (info.dynamicBundle && !info.dynamicBundle.quota_tier) {
@@ -78,7 +75,7 @@ export async function handleDeploySideEffects(env: Env, info: DeploySideEffectsI
       ? { ...info, dynamicBundle: { ...info.dynamicBundle, quota_tier: orgQuotaTier } }
       : info;
 
-  await refreshAppRegistryAfterDeploy(env, enrichedInfo, script.app_instance_id);
+  await refreshAppRegistryAfterDeploy(env, enrichedInfo);
 
   // Update preview status
   const envPrefix = resolveEnvPrefix(env.WORKER_BASE_URL, hostname);
@@ -128,12 +125,9 @@ export async function handleDeploySideEffects(env: Env, info: DeploySideEffectsI
 export async function refreshAppRegistryAfterDeploy(
   env: Env,
   info: DeploySideEffectsInfo,
-  expectedAppInstanceId = info.expectedInstance?.instanceId,
 ): Promise<void> {
   const { orgId, scriptName, artifactCacheKey, scriptVersion, dynamicBundle } = info;
-  if (expectedAppInstanceId === undefined) throw new Error("Missing app instance for registry publication");
   await getOrgStub(env, orgId).writeAppRegistryAfterDeploy(scriptName, {
-    expectedAppInstanceId,
     artifactCacheKey,
     scriptVersion,
     dynamicBundle,

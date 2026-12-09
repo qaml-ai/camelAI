@@ -210,17 +210,7 @@ export interface CfApiProxyEnv {
   CF_CUSTOM_HOSTNAME_CNAME_TARGET?: string;
 }
 
-export interface ExpectedAppInstance {
-  exists: boolean;
-  instanceId: string | null;
-}
-
-export function appInstanceAtDeployStart(script: { app_instance_id?: string | null } | null): ExpectedAppInstance {
-  return { exists: script !== null, instanceId: script?.app_instance_id ?? null };
-}
-
 export interface DeploySideEffectsInfo {
-  expectedInstance?: ExpectedAppInstance;
   /** Original script name (user-facing, e.g., "my-app") */
   scriptName: string;
   /** Dispatch namespace script name (e.g., "my-app--acme-85b") */

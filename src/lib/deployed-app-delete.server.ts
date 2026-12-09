@@ -1,7 +1,7 @@
 import { isSelfhostRuntime } from "./selfhost-runtime";
 import { deleteDispatchScript } from "../../workers/main/src/cf-api-proxy";
 import {
-  SELFHOST_ASSET_OBJECT_PREFIX,
+  selfhostAssetObjectKey,
   selfhostAssetsKey,
   type SelfhostAssetsRecord,
 } from "../../workers/main/src/selfhost-assets-registry";
@@ -28,10 +28,10 @@ export function getDispatchScriptName(
   return `${normalizedScriptName}--${normalizedOrgSlug}`;
 }
 
-function validateAssetManifest(
+function parseSelfhostAssetsRecord(
   value: string,
   expectedAppId: string,
-): void {
+): SelfhostAssetsRecord {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -56,30 +56,37 @@ function validateAssetManifest(
       throw new Error(`Self-host asset metadata is invalid for ${expectedAppId}`);
     }
   }
+  return record;
 }
 
-// Assets upload before a new app has a registration. Binding the manifest
-// to an instance will require a change to that publication order.
-async function deleteAppAssets(
+async function deleteSelfhostAppRuntime(
   env: DeployedAppDeleteEnv,
   dispatchScriptName: string,
 ): Promise<void> {
   const assetsKey = selfhostAssetsKey(dispatchScriptName);
   const storedAssets = await env.APP_KV.get(assetsKey);
 
-  if (storedAssets) validateAssetManifest(storedAssets, dispatchScriptName);
+  if (storedAssets) {
+    const record = parseSelfhostAssetsRecord(storedAssets, dispatchScriptName);
+    const objectKeys = Array.from(
+      new Set(
+        Object.values(record.manifest).map((entry) =>
+          selfhostAssetObjectKey(dispatchScriptName, entry.hash),
+        ),
+      ),
+    );
 
-  // A colo may still hold an older manifest. Delete every content hash for
-  // this app, including objects omitted from the manifest visible here.
-  const prefix = `${SELFHOST_ASSET_OBJECT_PREFIX}/${dispatchScriptName}/`;
-  let cursor: string | undefined;
-  do {
-    const page = await env.R2_BUCKET.list({ prefix, cursor, limit: R2_DELETE_BATCH_SIZE });
-    if (page.objects.length) await env.R2_BUCKET.delete(page.objects.map(object => object.key));
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
+    for (let offset = 0; offset < objectKeys.length; offset += R2_DELETE_BATCH_SIZE) {
+      await env.R2_BUCKET.delete(
+        objectKeys.slice(offset, offset + R2_DELETE_BATCH_SIZE),
+      );
+    }
+  }
 
-  await env.APP_KV.delete(assetsKey);
+  await Promise.all([
+    env.APP_KV.delete(selfhostWorkerKey(dispatchScriptName)),
+    env.APP_KV.delete(assetsKey),
+  ]);
 }
 
 /**
@@ -98,8 +105,7 @@ export async function deleteDeployedAppRuntime(
   );
 
   if (isSelfhostRuntime(env)) {
-    await deleteAppAssets(env, dispatchScriptName);
-    await env.APP_KV.delete(selfhostWorkerKey(dispatchScriptName));
+    await deleteSelfhostAppRuntime(env, dispatchScriptName);
     return dispatchScriptName;
   }
 
@@ -119,6 +125,5 @@ export async function deleteDeployedAppRuntime(
   if (!deleted) {
     throw new Error("Failed to delete app from Cloudflare. Please try again.");
   }
-  await deleteAppAssets(env, dispatchScriptName);
   return dispatchScriptName;
 }

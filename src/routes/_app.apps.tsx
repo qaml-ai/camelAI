@@ -221,13 +221,18 @@ export async function action({ request, context }: Route.ActionArgs) {
         orgSlug: authContext.currentOrg.slug,
       });
 
-      // Finally, delete from database and KV index
-      await deleteWorkerScript(
+      // Finally, delete from database and KV index: only the app instance
+      // that was checked above, never a replacement registered meanwhile.
+      const deleted = await deleteWorkerScript(
         authEnv,
         authContext.currentOrg.id,
         scriptName,
-        authContext.user.id
+        authContext.user.id,
+        script.app_instance_id ?? null,
       );
+      if (!deleted) {
+        return { error: 'This app changed while it was being deleted. Refresh and try again.' };
+      }
 
       return { success: true };
     } catch (err) {

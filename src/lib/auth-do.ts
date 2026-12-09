@@ -1861,9 +1861,10 @@ export async function deleteWorkerScript(
   orgId: string,
   scriptName: string,
   actorId: string,
+  expectedInstanceId?: string | null,
 ): Promise<boolean> {
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  return stub.deleteWorkerScript(scriptName, actorId);
+  return stub.deleteWorkerScript(scriptName, actorId, expectedInstanceId);
 }
 
 export async function setWorkerScriptPublic(

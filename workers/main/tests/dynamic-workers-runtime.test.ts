@@ -17,7 +17,7 @@ import {
   rollbackWorkerDeployFromArtifactCache,
   type DirectDeployAsset,
 } from "../src/direct-dispatch-deploy";
-import { handleDeploySideEffects } from "../src/services/deploy";
+import { refreshAppRegistryAfterDeploy } from "../src/services/deploy";
 import type { Env } from "../src/types";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 import {
@@ -210,15 +210,15 @@ describe("wrapper-generator", () => {
 });
 
 describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", () => {
-  it.each([false, true])("publishes the registered instance to R2 and APP_KV (redeploy=%s)", async redeploy => {
+  it("publishes directly to R2 bundle + APP_KV without calling WfP API", async () => {
     const bindings = workerEnv as unknown as TestEnv;
     const { userId } = await createUser(
       bindings, `dynamic-registry-${crypto.randomUUID()}@example.test`, "password123", "App Owner",
     );
     const { org, defaultWorkspaceId } = await createOrg(bindings, "Dynamic Registry Org", userId);
     const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
-    if (redeploy) await orgStub.registerWorkerScript("tracker", defaultWorkspaceId, userId);
-    const original = await orgStub.getWorkerScript("tracker");
+    const registered = await orgStub.registerWorkerScript("tracker", defaultWorkspaceId, userId);
+    expect(registered.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
     const dispatchScriptName = `tracker--${org.slug}`;
     const r2 = new Map<string, string | Uint8Array>();
     const fetcher = vi.fn();
@@ -246,7 +246,6 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
       env,
       {
         scriptName: "tracker",
-        expectedInstance: { exists: original !== null, instanceId: original?.app_instance_id ?? null },
         hostname: "camelai.dev",
         identity: {
           orgId: org.id,
@@ -275,7 +274,7 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
       {
         fetcher: fetcher as unknown as typeof fetch,
         onDeploySideEffects: async (info) => {
-          await handleDeploySideEffects(workerEnv as unknown as Env, info);
+          await refreshAppRegistryAfterDeploy(workerEnv as unknown as Env, info);
         },
       },
     );
@@ -285,11 +284,9 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
     expect(fetcher).not.toHaveBeenCalled();
 
     const registry = JSON.parse((await bindings.APP_KV.get(`script:${dispatchScriptName}`))!);
-    const registered = await orgStub.getWorkerScript("tracker");
-    expect(registered?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
-    if (original) expect(registered!.app_instance_id).toBe(original.app_instance_id);
     expect(registry).toMatchObject({
-      app_instance_id: registered!.app_instance_id,
+      // OrgDO stamps the registered app instance into every registry record.
+      app_instance_id: registered.app_instance_id,
       org_id: org.id,
       org_slug: org.slug,
       is_public: true,

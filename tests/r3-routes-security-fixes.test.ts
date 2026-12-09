@@ -292,7 +292,9 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
     getWorkerScriptMock.mockResolvedValueOnce({
       script_name: "allowed-app",
       workspace_id: "ws_full",
+      app_instance_id: "instance-1",
     });
+    deleteWorkerScriptMock.mockResolvedValueOnce(true);
     const ok = await appsRoute.action({
       request: makeFormRequest("https://camelai.test/apps", {
         intent: "deleteApp",
@@ -304,6 +306,25 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
     expect(ok).toEqual({ success: true });
     expect(deleteDeployedAppRuntimeMock).toHaveBeenCalledOnce();
     expect(deleteWorkerScriptMock).toHaveBeenCalledOnce();
+    expect(deleteWorkerScriptMock.mock.calls[0][4]).toBe("instance-1");
+  });
+
+  it("reports an app replaced during deletion instead of success", async () => {
+    getWorkerScriptMock.mockResolvedValueOnce({
+      script_name: "allowed-app",
+      workspace_id: "ws_full",
+      app_instance_id: "instance-1",
+    });
+    deleteWorkerScriptMock.mockResolvedValueOnce(false);
+    const result = await appsRoute.action({
+      request: makeFormRequest("https://camelai.test/apps", {
+        intent: "deleteApp",
+        scriptName: "allowed-app",
+      }),
+      context: {},
+      params: {},
+    } as never);
+    expect(result).toEqual({ error: "This app changed while it was being deleted. Refresh and try again." });
   });
 });
 

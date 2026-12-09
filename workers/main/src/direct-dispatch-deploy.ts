@@ -3,7 +3,6 @@ import {
   mapVirtualizedBindings,
   validateBindings,
   type DeploySideEffectsInfo,
-  type ExpectedAppInstance,
   type WorkerBinding,
 } from "./cf-api-proxy.js";
 import {
@@ -92,7 +91,6 @@ export interface DirectWorkerModule {
 }
 
 export interface DirectDispatchDeployRequest {
-  expectedInstance?: ExpectedAppInstance;
   scriptName: string;
   hostname: string;
   identity: DirectDispatchDeployIdentity;
@@ -138,7 +136,6 @@ export interface DirectDispatchDeployTimings {
 }
 
 export interface DirectDeployRollbackRequest {
-  expectedInstance?: ExpectedAppInstance;
   artifactCacheKey: string;
   hostname: string;
   expected?: {
@@ -391,7 +388,6 @@ async function deploySelfhostWorkerModulesDirect(
   timings.totalMs = Date.now() - startedAt;
 
   const sideEffects: DeploySideEffectsInfo = {
-    expectedInstance: request.expectedInstance,
     scriptName: request.scriptName,
     dispatchScriptName,
     orgId: request.identity.orgId,
@@ -569,7 +565,6 @@ async function deployDynamicWorkerModulesDirect(
   };
 
   const sideEffects: DeploySideEffectsInfo = {
-    expectedInstance: request.expectedInstance,
     scriptName: request.scriptName,
     dispatchScriptName,
     orgId: request.identity.orgId,
@@ -657,7 +652,6 @@ export async function rollbackWorkerDeployFromArtifactCache(
   }
 
   const replayResult = await deployWorkerModulesDirect(env, {
-    expectedInstance: request.expectedInstance,
     scriptName: record.scriptName,
     hostname: request.hostname,
     identity: {
@@ -775,9 +769,7 @@ async function fingerprintAndStoreSelfhostAssets(
   if (!env.R2_BUCKET) throw new Error("R2_BUCKET is required for direct deploy assets");
 
   const existingHashes = new Set<string>();
-  // A new instance may see the previous instance's manifest after deletion.
-  // Its R2 objects have been removed, so it must upload its own assets.
-  if (request.expectedInstance?.exists !== false && typeof env.APP_KV.get === "function") {
+  if (typeof env.APP_KV.get === "function") {
     try {
       const existingRaw = await env.APP_KV.get(selfhostAssetsKey(appId));
       if (existingRaw) {

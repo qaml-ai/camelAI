@@ -25,8 +25,6 @@ vi.mock("../src/direct-dispatch-deploy", async (importOriginal) => ({
 
 import { __testing, type CodeModeToolsProps } from "../src/code-mode-tools";
 import { deployWorkerModulesDirect } from "../src/direct-dispatch-deploy";
-import { runProjectBuild } from "../src/project-build-service";
-import { collectWorkerBundleFromSandbox } from "../src/project-worker-bundle";
 import { ProjectFilesystemClient } from "../src/workspace-filesystem-do";
 
 const { CodeModeToolsExecutor } = __testing;
@@ -44,15 +42,10 @@ function binding(props: Partial<CodeModeToolsProps> = {}, overrides: Record<stri
 afterEach(() => vi.restoreAllMocks());
 
 describe("threadless code-mode tools", () => {
-  it("captures the Wrangler app instance before building a threadless deploy", async () => {
+  it("returns a successful deploy without looking up or recording a preview", async () => {
     const snapshot = vi.spyOn(ProjectFilesystemClient.prototype, "createSourceSnapshot")
       .mockResolvedValue({ id: "snapshot-1", fileCount: 1, totalBytes: 20 } as never);
-    vi.spyOn(ProjectFilesystemClient.prototype, "readFile").mockImplementation(async path =>
-      path === "/wrangler.jsonc" ? { success: true, content: '{ /* migrated */ "name": "configured", }' } : { success: false });
-    vi.mocked(collectWorkerBundleFromSandbox).mockResolvedValueOnce({
-      metadata: { main_module: "index.js" }, modules: [], assets: [], configName: "configured", manifestPath: "build/server/wrangler.json",
-    });
-    const getWorkerScript = vi.fn(async (name: string) => name === "configured" ? { app_instance_id: "original" } : null);
+    const getWorkerScript = vi.fn();
     const upsertThreadPreviewTarget = vi.fn();
     const instance = binding({}, {
       orgStub: { getWorkerScript, upsertThreadPreviewTarget },
@@ -72,11 +65,8 @@ describe("threadless code-mode tools", () => {
       preview: { skipped: "no_thread" }, message: "Deployed at https://demo.camelai.app",
     });
     expect(snapshot).toHaveBeenCalledOnce();
-    expect(getWorkerScript).toHaveBeenCalledWith("configured");
-    expect(getWorkerScript.mock.invocationCallOrder.at(-1)).toBeLessThan(vi.mocked(runProjectBuild).mock.invocationCallOrder[0]!);
-    expect(deployWorkerModulesDirect).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      scriptName: "configured", expectedInstance: { exists: true, instanceId: "original" },
-    }), expect.anything());
+    expect(deployWorkerModulesDirect).toHaveBeenCalled();
+    expect(getWorkerScript).not.toHaveBeenCalled();
     expect(upsertThreadPreviewTarget).not.toHaveBeenCalled();
   });
 

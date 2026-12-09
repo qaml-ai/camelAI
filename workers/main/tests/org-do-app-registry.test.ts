@@ -24,7 +24,7 @@ async function registerApp() {
   const { org, defaultWorkspaceId } = await createOrg(testEnv, "App Registry Org", userId);
   const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
   await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
-  return { orgStub, userId, org, key: `script:${scriptName}--${org.slug}` };
+  return { orgStub, userId, org, defaultWorkspaceId, key: `script:${scriptName}--${org.slug}` };
 }
 
 function overrideRegistry(
@@ -41,9 +41,45 @@ function overrideRegistry(
 }
 
 describe("OrgDO app registry writes", () => {
-  it("keeps SQL private until the public KV put finishes", async () => {
-    const { orgStub, userId } = await registerApp();
+  it("keeps the registration instance on redeploy and replaces it on name reuse", async () => {
+    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    const original = await orgStub.getWorkerScript(scriptName);
+    expect(original?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    const register = () => orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    await expect(register()).resolves.toMatchObject({ app_instance_id: original!.app_instance_id });
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ app_instance_id: original!.app_instance_id });
+    const previousRecord = await testEnv.APP_KV.get(key);
+    await orgStub.deleteWorkerScript(scriptName, userId);
+    const replacement = await register();
+    expect(replacement.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(replacement.app_instance_id).not.toBe(original!.app_instance_id);
+    await testEnv.APP_KV.put(key, previousRecord!);
+    await orgStub.setWorkerScriptPublic(scriptName, true, userId);
+    expect(await testEnv.APP_KV.get(key, "json")).not.toHaveProperty("bundle_r2_key");
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ app_instance_id: replacement.app_instance_id });
+  });
+
+  it("omits the instance when writing a legacy NULL registration", async () => {
+    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    await runInDurableObject(orgStub, (_, state) => {
+      state.storage.sql.exec("ALTER TABLE worker_scripts DROP COLUMN app_instance_id");
+      state.storage.kv.put("schemaVersion", 56);
+    });
+    await evictDurableObject(orgStub);
+    const legacy = await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    expect(legacy.app_instance_id).toBeNull();
+    await testEnv.APP_KV.put(key, JSON.stringify({ app_instance_id: "stale" }));
     await orgStub.setWorkerScriptPublic(scriptName, false, userId);
+    const record = await testEnv.APP_KV.get(key, "json");
+    expect(record).toMatchObject({ is_public: false });
+    expect(record).not.toHaveProperty("app_instance_id");
+  });
+
+  it.each([true, false])("keeps SQL public during the pending KV put for is_public=%s", async (isPublic) => {
+    const { orgStub, userId } = await registerApp();
+    await orgStub.setWorkerScriptPublic(scriptName, !isPublic, userId);
     await runInDurableObject(orgStub, async (instance, state) => {
       const writing = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
@@ -55,33 +91,39 @@ describe("OrgDO app registry writes", () => {
           await kv.put(key, value);
         },
       }));
-      const update = instance.setWorkerScriptPublic(scriptName, true, userId);
+      const update = instance.setWorkerScriptPublic(scriptName, isPublic, userId);
       try {
         await expect(Promise.race([writing.promise.then(() => "writing"), update])).resolves.toBe("writing");
         expect(state.storage.sql.exec<{ is_public: number }>(
           "SELECT is_public FROM worker_scripts WHERE script_name = ?", scriptName,
-        ).one().is_public).toBe(0);
+        ).one().is_public).toBe(1);
         release.resolve();
-        await expect(update).resolves.toMatchObject({ is_public: true });
+        await expect(update).resolves.toMatchObject({ is_public: isPublic });
       } finally {
         release.resolve();
         await Promise.allSettled([update]);
         restore();
       }
     });
-    await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: true });
+    await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: isPublic });
   });
 
   it.each([true, false])("preserves SQL visibility when the KV put for is_public=%s fails", async (isPublic) => {
     const { orgStub, userId } = await registerApp();
     await orgStub.setWorkerScriptPublic(scriptName, !isPublic, userId);
-    await runInDurableObject(orgStub, async (instance) => {
+    await runInDurableObject(orgStub, async (instance, state) => {
+      state.storage.sql.exec("UPDATE worker_scripts SET updated_at = 123 WHERE script_name = ?", scriptName);
+      const snapshot = () => state.storage.sql.exec(
+        "SELECT is_public, updated_at, registry_json FROM worker_scripts WHERE script_name = ?", scriptName,
+      ).one();
+      const before = snapshot();
       const restore = overrideRegistry(instance, (kv) => ({
         get: (key) => kv.get(key),
         put: async () => { throw new Error("KV write failed"); },
       }));
       try {
         await expect(instance.setWorkerScriptPublic(scriptName, isPublic, userId)).rejects.toThrow("KV write failed");
+        expect(snapshot()).toEqual(before);
       } finally {
         restore();
       }
@@ -150,6 +192,7 @@ describe("OrgDO app registry writes", () => {
   it("keeps new deploy fields across eviction and a stale KV read during a toggle", async () => {
     const { orgStub, org, userId, key } = await registerApp();
     const oldRecord = {
+      app_instance_id: (await orgStub.getWorkerScript(scriptName))!.app_instance_id,
       org_id: org.id,
       org_slug: org.slug,
       is_public: true,

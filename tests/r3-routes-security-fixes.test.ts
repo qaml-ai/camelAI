@@ -8,6 +8,7 @@ const getSessionMock = vi.fn();
 const getEnvMock = vi.fn();
 const isOrgMemberMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
+const getWorkspaceAccessContextMock = vi.fn();
 const getWorkspaceAccessMock = vi.fn();
 const r2GetMock = vi.fn();
 const setWorkerScriptPublicMock = vi.fn();
@@ -31,6 +32,7 @@ vi.mock("@/lib/cloudflare.server", () => ({
 
 vi.mock("@/lib/auth-do", () => ({
   isOrgMember: isOrgMemberMock,
+  getWorkspaceAccessContext: getWorkspaceAccessContextMock,
   getWorkerScript: getWorkerScriptMock,
   setWorkerScriptPublic: setWorkerScriptPublicMock,
   deleteWorkerScript: deleteWorkerScriptMock,
@@ -155,6 +157,18 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
 
     const apps = await data.apps;
     expect(apps.map((app) => app.script_name)).toEqual(["app-full", "app-viewer"]);
+  });
+
+  it.each(["viewer", "full"])("reports visibility edit permission for %s workspace access", async access => {
+    const route = await import("@/routes/api/workspaces.$id.apps.$scriptName.visibility");
+    getSessionMock.mockResolvedValueOnce({ session: { org_id: "org_1", user_id: "user_1" } });
+    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access, workspace: { org_id: "org_1" } });
+    getWorkerScriptMock.mockResolvedValueOnce({ script_name: "orders", workspace_id: "ws", is_public: true });
+    const response = await route.loader({
+      request: new Request("https://camelai.test/api/workspaces/ws/apps/orders/visibility"),
+      params: { id: "ws", scriptName: "orders" }, context: {},
+    } as never);
+    expect(await response.json()).toEqual({ script_name: "orders", is_public: true, can_change: access === "full" });
   });
 
   it("blocks setAppPublic with 403/404 when caller lacks full workspace access", async () => {

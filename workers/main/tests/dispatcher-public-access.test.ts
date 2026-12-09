@@ -3,16 +3,20 @@ import { describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint, { applyAppResponseCachePolicy, handleWorkerRequest } from '../../dispatcher/src/index';
 import { resolveAppPublicAccess } from '../../dispatcher/src/public-access';
 import { APP_AGENT_TOOLS_PATH } from '../src/app-agent-tools';
-import { APP_PUBLIC_ACCESS_CLOCK_SKEW_MS, APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS } from '../src/app-public-access';
+import { DISPATCHER_SESSION_COOKIE } from '../src/worker-auth';
+import {
+  APP_PUBLIC_ACCESS_CLOCK_SKEW_MS, APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS,
+  APP_PUBLIC_ACCESS_EARLY_REFRESH_MS, APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS,
+  APP_PUBLIC_ACCESS_STREAM_RECHECK_MS, APP_SESSION_VALIDATION_TIMEOUT_MS,
+} from '../src/app-public-access';
 import { APP_PREVIEW_COOKIE, mintAppPreviewToken } from '../src/app-preview-token';
 
-function fixture(kvPublic: boolean, sqlPublic: boolean | null) {
-  const scriptName = 'app-' + crypto.randomUUID();
-  const dispatchScriptName = scriptName + '--acme85';
-  const accessInfo = { org_id: 'org-1', org_slug: 'acme85', is_public: kvPublic };
+function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app-' + crypto.randomUUID(), slug = 'acme85') {
+  const dispatchScriptName = scriptName + '--' + slug;
+  const accessInfo = { org_id: 'org-1', org_slug: slug, is_public: kvPublic, app_instance_id: undefined as string | undefined };
   const input = { scriptName, dispatchScriptName, accessInfo };
   const cacheKey = 'https://chiridion-app-public-access.internal/v1/' + dispatchScriptName;
-  const getWorkerScript = vi.fn(async (_name: string) => sqlPublic === null ? null : { is_public: sqlPublic });
+  const getWorkerScript = vi.fn(async (_name: string): Promise<{ is_public: boolean; app_instance_id?: string | null } | null> => sqlPublic === null ? null : { is_public: sqlPublic });
   const appFetch = vi.fn(async () => new Response('app', {
     headers: { 'Cache-Control': 'public, max-age=31536000, immutable' },
   }));
@@ -21,7 +25,11 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null) {
     CF_ACCOUNT_ID: 'selfhost',
     MAIN_APP_URL: 'https://main.example.test',
     TOKEN_SIGNING_SECRET: '  test-public-access-secret  ',
-    ORG: { idFromName: vi.fn((name: string) => name), get: () => ({ getWorkerScript }) },
+    ORG: { idFromName: vi.fn((name: string) => name), get: () => ({ getWorkerScript, isMember: async () => true }) },
+    USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => null }) },
+    SESSIONS: { get: vi.fn(async () => ({
+      org_id: accessInfo.org_id, user_id: 'member', security_version: 1, created_at: Date.now(), expires_at: null,
+    })) },
     APP_KV: {
       get: vi.fn(async (key: string) => key === 'script:' + dispatchScriptName ? JSON.stringify(accessInfo) : null),
       put: vi.fn(async () => {}),
@@ -33,7 +41,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null) {
     const ctx = createExecutionContext();
     const response = await handleWorkerRequest(
       new Request('https://' + dispatchScriptName + '.camelai.app' + path, { headers }),
-      env as never, ctx, scriptName, dispatchScriptName,
+      env as never, ctx, input.scriptName, dispatchScriptName,
     );
     await waitOnExecutionContext(ctx);
     return response;
@@ -109,13 +117,14 @@ describe('dispatcher public visibility', () => {
     expect((await app.request()).status).toBe(200);
   });
 
-  it('still admits a valid preview cookie while the public check is unavailable', async () => {
+  it('still admits a valid preview cookie without starting a hanging public check', async () => {
     const app = fixture(false, false);
-    app.getWorkerScript.mockRejectedValue(new Error('unavailable'));
+    app.getWorkerScript.mockImplementation(() => new Promise(() => {}));
     const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {
       app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, ws: 'workspace-1',
     });
     expect((await app.request('/', { Cookie: APP_PREVIEW_COOKIE + '=' + token })).status).toBe(200);
+    expect(app.getWorkerScript).not.toHaveBeenCalled();
     expect(app.appFetch).toHaveBeenCalledOnce();
   });
 
@@ -134,7 +143,7 @@ describe('dispatcher public visibility', () => {
       const app = fixture(true, false);
       const now = Date.now();
       const entry = {
-        v: 1, app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, public: true, checkedAt: now,
+        v: 1, app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, instance: '', public: true, checkedAt: now,
       };
       if (reason === 'another app') entry.app += '-another';
       if (reason === 'another org') entry.org = 'org-2';
@@ -143,7 +152,7 @@ describe('dispatcher public visibility', () => {
       const encoder = new TextEncoder();
       const key = await crypto.subtle.importKey('raw', encoder.encode(app.env.TOKEN_SIGNING_SECRET.trim()),
         { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-      const payload = 'camelai-app-public-access.v1.' + [entry.app, entry.org, 'public', entry.checkedAt].join('\n');
+      const payload = 'camelai-app-public-access.v1.' + [entry.app, entry.org, entry.instance, 'public', entry.checkedAt].join('\n');
       const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
       const sig = reason === 'bad signature' ? 'A'.repeat(43) : Buffer.from(mac).toString('base64url');
       // A genuine signature with a padded body: never parsed, since no dispatcher writes one that large.
@@ -177,18 +186,154 @@ describe('dispatcher public visibility', () => {
     await expect(resolveAppPublicAccess({}, undefined, app.input)).resolves.toBe('unavailable');
   });
 
-  it('timestamps the confirmation before waiting for the OrgDO response', async () => {
+  it.each([true, false])('re-reads a late public reply and rejects a second late answer (late=%s)', async twiceLate => {
     const app = fixture(true, true);
     let clock = Date.now();
-    app.getWorkerScript.mockImplementationOnce(async () => {
+    const late = async () => {
       clock += APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS;
       return { is_public: true };
-    });
-    const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => clock });
-    await confirm();
+    };
+    app.getWorkerScript.mockImplementationOnce(late);
+    app.getWorkerScript.mockImplementationOnce(twiceLate ? late : async () => ({ is_public: false }));
+    await expect(resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => clock }))
+      .resolves.toBe(twiceLate ? 'unavailable' : 'private');
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+    if (twiceLate) expect(await caches.default.match(app.cacheKey)).toBeUndefined();
+  });
+
+  it.each([false, true])('rejects a different registry instance even with a signed grant (warm=%s)', async warm => {
+    const app = fixture(true, true);
+    app.getWorkerScript.mockResolvedValue({ is_public: true, app_instance_id: 'X' });
+    if (warm) {
+      app.input.accessInfo.app_instance_id = 'X';
+      expect(await (await app.request()).text()).toBe('app');
+    }
+    app.input.accessInfo.app_instance_id = 'Y';
+    expect((await app.request()).status).toBe(302);
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(warm ? 2 : 1);
+    expect(app.recordEvent.mock.calls.at(-1)?.[0].blobs.slice(1, 5)).toEqual(['warn', 'dispatcher', 'confirm', 'instance_mismatch']);
+  });
+
+  it.each([null, undefined])('admits a legacy registry with SQL instance %s', async instance => {
+    const app = fixture(true, true);
+    app.getWorkerScript.mockResolvedValue({ is_public: true, app_instance_id: instance });
+    expect(await (await app.request()).text()).toBe('app');
+  });
+
+  it('looks up the full app name before the exact org suffix', async () => {
+    const app = fixture(true, true, 'sales--q4', 'acme-85b');
+    app.input.scriptName = 'sales';
+    expect(await (await app.request()).text()).toBe('app');
+    expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith('sales--q4');
+  });
+
+  it('coalesces 32 cold reads and discards the completed attempt', async () => {
+    const app = fixture(false, true);
+    const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, { cache: null });
+    const results = await Promise.all(Array.from({ length: 32 }, confirm));
+    expect(results).toEqual(Array(32).fill('public'));
+    expect(app.getWorkerScript).toHaveBeenCalledOnce();
     app.getWorkerScript.mockResolvedValue({ is_public: false });
     await expect(confirm()).resolves.toBe('private');
     expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+  });
+
+  it('times out a hanging shared read and permits a fresh attempt', async () => {
+    vi.useFakeTimers();
+    try {
+      const app = fixture(true, true);
+      app.getWorkerScript.mockImplementationOnce(() => new Promise(() => {}));
+      const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, { cache: null });
+      const first = confirm();
+      await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS / 2);
+      const second = confirm();
+      await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS / 2);
+      await expect(first).resolves.toBe('unavailable');
+      expect(app.getWorkerScript).toHaveBeenCalledOnce();
+      await expect(confirm()).resolves.toBe('public');
+      await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS / 2);
+      await expect(second).resolves.toBe('unavailable');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('serves a valid confirmation while refreshing it in the background', async () => {
+    const app = fixture(true, true);
+    let clock = Date.now();
+    const options = { now: () => clock, random: () => 0 };
+    await resolveAppPublicAccess(app.env as never, undefined, app.input, options);
+    clock += APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS - APP_PUBLIC_ACCESS_EARLY_REFRESH_MS;
+    const refresh = Promise.withResolvers<{ is_public: boolean }>();
+    app.getWorkerScript.mockReturnValueOnce(refresh.promise);
+    const ctx = createExecutionContext();
+    await expect(resolveAppPublicAccess(app.env as never, ctx, app.input, options)).resolves.toBe('public');
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+    refresh.resolve({ is_public: false });
+    await waitOnExecutionContext(ctx);
+    await expect(resolveAppPublicAccess(app.env as never, undefined, app.input, options)).resolves.toBe('private');
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns 503 at the session validation deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const app = fixture(true, true);
+      app.env.USER.get = () => ({ getSessionInvalidatedAt: () => new Promise(() => {}) });
+      const response = app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member' });
+      await vi.advanceTimersByTimeAsync(APP_SESSION_VALIDATION_TIMEOUT_MS);
+      expect((await response).status).toBe(503);
+      expect(app.getWorkerScript).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('rechecks a slow app response before sending its first byte', async () => {
+    const app = fixture(true, true);
+    app.env.TOKEN_SIGNING_SECRET = '';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      app.appFetch.mockImplementationOnce(async () => {
+        app.getWorkerScript.mockResolvedValue({ is_public: false });
+        vi.setSystemTime(Date.now() + APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS * 2);
+        return new Response('late app response');
+      });
+      expect((await app.request()).status).toBe(302);
+      expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['member', 'preview', 'public'])('rechecks only publicly admitted streams (admission=%s)', async admission => {
+    const app = fixture(true, true);
+    let cookie = '';
+    if (admission === 'member') cookie = DISPATCHER_SESSION_COOKIE + '=member';
+    if (admission === 'preview') {
+      const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {
+        app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, ws: 'workspace-1',
+      });
+      cookie = APP_PREVIEW_COOKIE + '=' + token;
+    }
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    app.appFetch.mockResolvedValue(new Response(new ReadableStream({ start(c) { source = c; } })));
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const response = await app.request('/', { Cookie: cookie });
+      expect(response.status).toBe(200);
+      expect(app.getWorkerScript).toHaveBeenCalledTimes(admission === 'public' ? 1 : 0);
+      app.getWorkerScript.mockResolvedValue({ is_public: false });
+      await caches.default.delete(app.cacheKey);
+      const reader = response.body!.getReader();
+      const read = reader.read();
+      if (admission === 'public') {
+        const ended = expect(read).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_STREAM_RECHECK_MS);
+        await ended;
+        expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+      } else {
+        await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_STREAM_RECHECK_MS * 2);
+        source.enqueue(new Uint8Array([42]));
+        source.close();
+        expect((await read).value).toEqual(new Uint8Array([42]));
+        expect(app.getWorkerScript).not.toHaveBeenCalled();
+      }
+    } finally { vi.useRealTimers(); }
   });
 
   it('preserves the token check on the reserved agent tools path', async () => {
@@ -232,16 +377,19 @@ describe('dispatcher app response cache policy', () => {
   });
 
   it('removes all shared-cache overrides and preserves the status, body and other headers', async () => {
+    const overrides = [
+      'CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Vercel-CDN-Cache-Control', 'Netlify-CDN-Cache-Control',
+      'Custom-CDN-Cache-Control', 'Surrogate-Control', 'Edge-Control', 'Akamai-Cache-Control', 'X-Accel-Expires',
+    ];
     const response = new Response('app', { status: 201, statusText: 'Created', headers: {
-      'Cache-Control': 'private', 'CDN-Cache-Control': 'public', 'Cloudflare-CDN-Cache-Control': 'public',
-      'Surrogate-Control': 'max-age=3600', 'X-App': 'ok',
+      'Cache-Control': 'private', 'X-App': 'ok', ...Object.fromEntries(overrides.map(name => [name, 'public'])),
     } });
     const result = applyAppResponseCachePolicy(response);
     expect(result.status).toBe(201);
     expect(result.statusText).toBe('Created');
     expect(result.headers.get('Cache-Control')).toBe('private');
     expect(result.headers.get('X-App')).toBe('ok');
-    for (const name of ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Surrogate-Control']) {
+    for (const name of overrides) {
       expect(result.headers.has(name)).toBe(false);
     }
     expect(await result.text()).toBe('app');
@@ -252,10 +400,20 @@ describe('dispatcher app response cache policy', () => {
     expect(applyAppResponseCachePolicy(response)).toBe(response);
   });
 
-  it('leaves upgrade and WebSocket responses untouched', () => {
+  it('strips CDN overrides from a WebSocket handshake', () => {
+    const response = new Response(null, { status: 101, headers: { 'Vercel-CDN-Cache-Control': 'public' },
+      webSocket: new WebSocketPair()[0],
+    });
+    const filtered = applyAppResponseCachePolicy(response);
+    expect(filtered.status).toBe(101);
+    expect(filtered.webSocket).toBe(response.webSocket);
+    expect(filtered.headers.has('Vercel-CDN-Cache-Control')).toBe(false);
+  });
+
+  it('preserves upgrade and WebSocket responses without CDN overrides', () => {
     const upgrade = new Response(null, { status: 101, webSocket: new WebSocketPair()[0] });
     expect(applyAppResponseCachePolicy(upgrade)).toBe(upgrade);
-    const socketResponse = { status: 200, webSocket: upgrade.webSocket } as Response;
+    const socketResponse = { status: 200, headers: new Headers(), webSocket: upgrade.webSocket } as Response;
     expect(applyAppResponseCachePolicy(socketResponse)).toBe(socketResponse);
   });
 });

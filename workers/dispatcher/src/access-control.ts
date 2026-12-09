@@ -5,6 +5,7 @@ export interface WorkerAccessInfo extends DynamicWorkerRegistryFields {
   is_public: boolean;
   org_id: string;
   org_slug?: string;
+  app_instance_id?: string;
   usage_guard_status?: 'active' | 'warned' | 'suspending' | 'suspended' | 'probation' | 'error' | 'exempt';
   usage_guard_reason?: string | null;
   usage_guard_probation_until?: number | null;

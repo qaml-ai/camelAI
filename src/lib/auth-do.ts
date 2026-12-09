@@ -1815,6 +1815,7 @@ export async function validateApiToken(
 
 // Worker script functions
 export interface WorkerScript {
+  app_instance_id: string | null;
   script_name: string;
   workspace_id: string;
   created_by: string;

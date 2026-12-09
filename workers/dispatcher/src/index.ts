@@ -44,7 +44,9 @@ import {
   isSelfhostPublishingMode,
   type WorkerAccessInfo,
 } from './access-control';
-import { resolveAppPublicAccess } from './public-access';
+import { resolveAppPublicAccess, withAppAccessTimeout } from './public-access';
+import { makeRevocablePublicResponse } from './revocable-response';
+import { APP_PUBLIC_ACCESS_STREAM_RECHECK_MS, APP_SESSION_VALIDATION_TIMEOUT_MS } from '../../main/src/app-public-access';
 import {
   errorResponse,
   error404Page,
@@ -1397,10 +1399,6 @@ export async function handleWorkerRequest(
   if (url.pathname === APP_AGENT_TOOLS_PATH) {
     return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
   }
-  const publicAccess = await resolveAppPublicAccess(env, ctx, { dispatchScriptName, scriptName, accessInfo });
-  if (publicAccess === 'public') {
-    return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
-  }
 
   // Private worker - an agent's browser testing this app carries a
   // short-lived preview token minted by the main worker for exactly this app
@@ -1421,21 +1419,43 @@ export async function handleWorkerRequest(
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
   if (dispatcherSessionId) {
-    // Validate dispatcher session
-    const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
-    if (session && session.org_id === accessInfo.org_id) {
-      try {
-        if (await validateWorkerSessionForOrg(env, session, accessInfo.org_id)) {
-          return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
-        }
-        await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
-      } catch (error) {
-        console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
-        return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
+    const orgId = accessInfo.org_id;
+    const validate = async () => {
+      const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
+      if (!session || session.org_id !== orgId) return false;
+      if (await validateWorkerSessionForOrg(env, session, orgId)) return true;
+      await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
+      return false;
+    };
+    try {
+      if (await withAppAccessTimeout(validate(), APP_SESSION_VALIDATION_TIMEOUT_MS)) {
+        return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
       }
+    } catch (error) {
+      console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
+      return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
     }
   }
 
+  const input = { dispatchScriptName, scriptName, accessInfo };
+  const resolveAccess = () => resolveAppPublicAccess(env, ctx, input);
+  const checkedAt = Date.now();
+  let publicAccess = await resolveAccess();
+  if (publicAccess === 'public') {
+    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
+    // An app can take longer than the entire revocation window to return its headers.
+    if (Date.now() - checkedAt >= APP_PUBLIC_ACCESS_STREAM_RECHECK_MS) publicAccess = await resolveAccess();
+    if (publicAccess === 'public') {
+      return makeRevocablePublicResponse(response, async () => (await resolveAccess()) === 'public');
+    }
+    if (response.webSocket) {
+      response.webSocket.accept();
+      response.webSocket.close(1008, 'App is no longer public');
+    } else if (response.body) {
+      const canceled = response.body.cancel().catch(() => {});
+      ctx?.waitUntil?.(canceled);
+    }
+  }
   if (publicAccess === 'unavailable') {
     const response = errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
     response.headers.set('Retry-After', '5');
@@ -1698,7 +1718,15 @@ function cacheControlDirectives(value: string): string[] {
 
 /** Keep browser cache lifetimes while preventing shared caches from serving an app after revocation. */
 export function applyAppResponseCachePolicy(response: Response): Response {
-  if (response.status === 101 || response.webSocket) return response;
+  const cdnHeaders = [...response.headers.keys()].filter(name =>
+    /(^|-)cdn-cache-control$/i.test(name) || /^(surrogate-control|edge-control|akamai-cache-control|x-accel-expires)$/i.test(name),
+  );
+  if (response.status === 101 || response.webSocket) {
+    if (!cdnHeaders.length) return response;
+    const headers = new Headers(response.headers);
+    for (const name of cdnHeaders) headers.delete(name);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers, webSocket: response.webSocket });
+  }
   const directives = cacheControlDirectives(response.headers.get('Cache-Control') ?? '');
   const kept = directives.filter(directive => {
     const name = directive.split('=', 1)[0].trim().toLowerCase();
@@ -1707,8 +1735,7 @@ export function applyAppResponseCachePolicy(response: Response): Response {
   });
   const addPrivate = !kept.some(directive => /^(private|no-store)$/i.test(directive));
   const changePolicy = addPrivate || kept.length !== directives.length;
-  const cdnHeaders = ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Surrogate-Control'];
-  if (!changePolicy && !cdnHeaders.some(name => response.headers.has(name))) return response;
+  if (!changePolicy && cdnHeaders.length === 0) return response;
 
   const headers = new Headers(response.headers);
   if (addPrivate) kept.unshift('private');

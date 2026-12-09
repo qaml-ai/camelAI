@@ -45,7 +45,8 @@ export function ShareStatusButton({
   onStatusChange,
 }: ShareStatusButtonProps) {
   const fetcher = useFetcher<{ success?: boolean; isPublic?: boolean; error?: string }>();
-  const visibility = useFetcher<{ is_public?: boolean }>();
+  const visibility = useFetcher<{ is_public?: boolean; can_change?: boolean }>();
+  const canChange = typeof visibility.data?.can_change === "boolean" ? visibility.data.can_change : isAdmin;
   const load = visibility.load;
   const reloadVisibility = useCallback(() => {
     if (workspaceId) {
@@ -53,6 +54,22 @@ export function ShareStatusButton({
     }
   }, [load, workspaceId, scriptName]);
   useEffect(reloadVisibility, [reloadVisibility]);
+
+  const previousProp = useRef(isPublic);
+  const notifiedValue = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (previousProp.current === isPublic) return;
+    previousProp.current = isPublic;
+    if (notifiedValue.current !== isPublic) reloadVisibility();
+    notifiedValue.current = null;
+  }, [isPublic, reloadVisibility]);
+
+  function notifyStatus(value: boolean) {
+    if (onStatusChange) {
+      notifiedValue.current = value === isPublic ? null : value;
+      onStatusChange(value);
+    }
+  }
 
   const pendingValueRef = useRef<boolean | null>(null);
   const isPending = fetcher.state !== "idle";
@@ -64,7 +81,7 @@ export function ShareStatusButton({
 
   useSettledFetcherResult(fetcher.state, fetcher.data, (result) => {
     if (result.success && confirmedValue !== null) {
-      onStatusChange?.(confirmedValue);
+      notifyStatus(confirmedValue);
       // Bottom right: the default corner covers the preview toolbar and this button.
       toast.success(appVisibilitySavedMessage(scriptName, confirmedValue), { position: "bottom-right" });
     } else if (result.error) {
@@ -77,16 +94,15 @@ export function ShareStatusButton({
     if (!isPending && confirmedValue === isPublic) pendingValueRef.current = null;
   }, [isPending, confirmedValue, isPublic]);
 
-  useEffect(() => {
-    // The submitting fetcher stays busy until React Router revalidates the loaded visibility.
-    if (workspaceId && !isPending && visibility.state === "idle"
-      && typeof visibility.data?.is_public === "boolean" && visibility.data.is_public !== isPublic) {
-      onStatusChange?.(visibility.data.is_public);
+  // Apply each loader response once, after any submitting fetcher has revalidated it.
+  useSettledFetcherResult(isPending ? "loading" : visibility.state, visibility.data, (result) => {
+    if (workspaceId && typeof result.is_public === "boolean" && result.is_public !== isPublic) {
+      notifyStatus(result.is_public);
     }
-  }, [workspaceId, isPending, visibility.state, visibility.data, isPublic, onStatusChange]);
+  });
 
   const handleChange = (value: string) => {
-    if (!isAdmin || disabled || isPending) return;
+    if (!canChange || disabled || isPending) return;
     if (!scriptName) return;
 
     const nextIsPublic = value === "true";
@@ -146,7 +162,7 @@ export function ShareStatusButton({
         >
           <DropdownMenuRadioItem
             value="false"
-            disabled={!isAdmin || disabled || isPending}
+            disabled={!canChange || disabled || isPending}
             className="items-start"
           >
             <div className="flex flex-col gap-0.5">
@@ -158,7 +174,7 @@ export function ShareStatusButton({
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem
             value="true"
-            disabled={!isAdmin || disabled || isPending}
+            disabled={!canChange || disabled || isPending}
             className="items-start"
           >
             <div className="flex flex-col gap-0.5">

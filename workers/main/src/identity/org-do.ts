@@ -544,6 +544,7 @@ export interface OrgIntegrationRecord {
 export type WorkerScriptPreviewStatus = "pending" | "ready" | "failed";
 
 export interface WorkerScript {
+  app_instance_id: string | null;
   script_name: string;
   workspace_id: string;
   created_by: string;
@@ -619,6 +620,7 @@ export interface WorkerScriptCustomDomainUpdateInput {
 }
 
 interface WorkerScriptRow {
+  app_instance_id: string | null;
   [key: string]: SqlStorageValue;
   script_name: string;
   workspace_id: string;
@@ -1217,12 +1219,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       }
       case "app": {
         const [row] = this.execWorkerScriptsQuery(
-          `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+          `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                   preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                   custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                   custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
              FROM worker_scripts WHERE script_name = ?`,
-          `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+          `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
                   NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                   NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                   NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -1689,6 +1691,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS worker_scripts (
           script_name TEXT PRIMARY KEY,
+          app_instance_id TEXT,
           workspace_id TEXT NOT NULL,
           created_by TEXT NOT NULL,
           created_at INTEGER NOT NULL,
@@ -1903,6 +1906,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS worker_scripts (
           script_name TEXT PRIMARY KEY,
+          app_instance_id TEXT,
           workspace_id TEXT NOT NULL,
           created_by TEXT NOT NULL,
           created_at INTEGER NOT NULL,
@@ -2814,7 +2818,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       OrgThreadGoals.ensureSchema(this.sql);
     }
 
-    const CURRENT_SCHEMA_VERSION = 57;
+    if (version < 59) {
+      // V59: Bind new registrations to an instance. Existing rows keep NULL.
+      this.ensureColumn("worker_scripts", "app_instance_id", "TEXT");
+    }
+
+    const CURRENT_SCHEMA_VERSION = 59;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -3264,6 +3273,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   private toWorkerScript(row: WorkerScriptRow): WorkerScript {
     return {
       script_name: row.script_name,
+      app_instance_id: row.app_instance_id ?? null,
       workspace_id: row.workspace_id,
       created_by: row.created_by,
       created_at: row.created_at,
@@ -6708,9 +6718,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     const isPublic = true;
+    const instanceId = crypto.randomUUID();
     this.sql.exec(
-      "INSERT INTO worker_scripts (script_name, workspace_id, created_by, created_at, updated_at, is_public, config_path, project_id, commit_sha, artifact_cache_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO worker_scripts (script_name, app_instance_id, workspace_id, created_by, created_at, updated_at, is_public, config_path, project_id, commit_sha, artifact_cache_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       scriptName,
+      instanceId,
       workspaceId,
       createdBy,
       now,
@@ -6741,6 +6753,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     });
     const newScript = {
       script_name: scriptName,
+      app_instance_id: instanceId,
       workspace_id: workspaceId,
       created_by: createdBy,
       created_at: now,
@@ -6903,12 +6916,12 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async getWorkerScript(scriptName: string): Promise<WorkerScript | null> {
-    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                                      preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts WHERE script_name = ?`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6921,12 +6934,12 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async listWorkerScripts(): Promise<WorkerScript[]> {
-    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                                      preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts ORDER BY updated_at DESC`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6955,12 +6968,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       .toArray() as unknown as Array<{ count: number }>;
     const total = countRows[0]?.count ?? 0;
 
-    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                                      preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts ${whereClause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6979,12 +6992,12 @@ export class OrgDO extends DurableObject<DOEnv> {
   async listWorkerScriptsByWorkspace(
     workspaceId: string,
   ): Promise<WorkerScript[]> {
-    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                                      preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts WHERE workspace_id = ? ORDER BY updated_at DESC`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -7053,10 +7066,10 @@ export class OrgDO extends DurableObject<DOEnv> {
   // Call under withAppRegistryLock. Only legacy apps without a SQL snapshot
   // use KV as the base record.
   private async readAppRegistry(scriptName: string, kvKey: string): Promise<AppRegistryRecord | null> {
-    const saved = this.sql.exec<{ registry_json: string | null }>(
-      "SELECT registry_json FROM worker_scripts WHERE script_name = ?",
+    const row = this.sql.exec<{ registry_json: string | null; app_instance_id: string | null }>(
+      "SELECT registry_json, app_instance_id FROM worker_scripts WHERE script_name = ?",
       scriptName,
-    ).toArray()[0]?.registry_json;
+    ).one();
     const raw = await this.env.APP_KV.get(kvKey);
     let kvRecord: AppRegistryRecord | null = null;
     if (raw) {
@@ -7069,9 +7082,12 @@ export class OrgDO extends DurableObject<DOEnv> {
         console.warn("[OrgDO] Failed to parse app registry", { kvKey, error: String(error) });
       }
     }
-    if (!saved) return kvRecord;
+    // A reused name can still resolve to the previous instance's bundle in KV.
+    // Never copy its fields into a registry record carrying the new instance ID.
+    if (kvRecord && (kvRecord.app_instance_id ?? null) !== row.app_instance_id) kvRecord = null;
+    if (!row.registry_json) return kvRecord;
 
-    const record = JSON.parse(saved) as AppRegistryRecord;
+    const record = JSON.parse(row.registry_json) as AppRegistryRecord;
     // The usage guard can change status and reason directly in KV. Only
     // carry those fields forward from the same eligibility record.
     if (
@@ -7090,7 +7106,10 @@ export class OrgDO extends DurableObject<DOEnv> {
     kvKey: string,
     record: AppRegistryRecord,
   ): Promise<void> {
-    const value = JSON.stringify(record);
+    const { app_instance_id } = this.sql.exec<{ app_instance_id: string | null }>(
+      "SELECT app_instance_id FROM worker_scripts WHERE script_name = ?", scriptName,
+    ).one();
+    const value = JSON.stringify({ ...record, app_instance_id: app_instance_id ?? undefined });
     await this.env.APP_KV.put(kvKey, value);
     this.sql.exec(
       "UPDATE worker_scripts SET registry_json = ? WHERE script_name = ?",
@@ -7189,18 +7208,25 @@ export class OrgDO extends DurableObject<DOEnv> {
         is_public: isPublic,
       };
 
-      // The SQL row is the commit point: the dispatcher serves an app publicly
-      // only when getWorkerScript says so. Write KV first in both directions, so
-      // a failed KV write changes nothing, and dispatchers that still read KV's
-      // flag (during a rollout) see a revocation no later than the commit.
-      await this.putAppRegistry(scriptName, kvKey, record);
+      // A failed visibility change must leave neither store more public than the
+      // last successful choice. Revoke in KV first for older dispatchers.
       const now = Date.now();
-      this.sql.exec(
+      const updateSql = (value: boolean, updatedAt: number) => this.sql.exec(
         "UPDATE worker_scripts SET is_public = ?, updated_at = ? WHERE script_name = ?",
-        isPublic ? 1 : 0,
-        now,
-        scriptName,
+        value ? 1 : 0, updatedAt, scriptName,
       );
+      if (isPublic) {
+        updateSql(true, now);
+        try {
+          await this.putAppRegistry(scriptName, kvKey, record);
+        } catch (error) {
+          updateSql(existing.is_public, existing.updated_at);
+          throw error;
+        }
+      } else {
+        await this.putAppRegistry(scriptName, kvKey, record);
+        updateSql(false, now);
+      }
       this.markMirrorDirty("app", scriptName);
       this.log("worker_script_visibility_changed", actorId, scriptName, {
         is_public: isPublic,

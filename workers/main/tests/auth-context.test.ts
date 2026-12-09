@@ -508,12 +508,13 @@ describe('Auth context building (parallel DO calls)', () => {
       const { org, defaultWorkspaceId } = await createOrg(testEnv, 'Visibility Org', userId);
       const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
-      await orgStub.registerWorkerScript('visibility-app', defaultWorkspaceId, userId);
+      const app = await orgStub.registerWorkerScript('visibility-app', defaultWorkspaceId, userId);
       await orgStub.setWorkerScriptPublic('visibility-app', false, userId);
 
       const orgInfo = await orgStub.getInfo();
       const indexKey = `script:visibility-app--${orgInfo?.slug}`;
       await expect(testEnv.APP_KV.get(indexKey, 'json')).resolves.toEqual({
+        app_instance_id: app.app_instance_id,
         org_id: org.id,
         org_slug: orgInfo?.slug,
         is_public: false,
@@ -521,6 +522,7 @@ describe('Auth context building (parallel DO calls)', () => {
 
       await orgStub.setWorkerScriptPublic('visibility-app', true, userId);
       await expect(testEnv.APP_KV.get(indexKey, 'json')).resolves.toEqual({
+        app_instance_id: app.app_instance_id,
         org_id: org.id,
         org_slug: orgInfo?.slug,
         is_public: true,

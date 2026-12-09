@@ -1,6 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useFetcher } from "react-router";
-import { ChevronDown, Globe, Lock } from "lucide-react";
+import { ChevronDown, Globe, Loader2, Lock } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,10 +17,12 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { APP_VISIBILITY_PROPAGATION_NOTE, buildSetAppPublicPayload } from "@/lib/app-visibility";
+import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 import { cn } from "@/lib/utils";
 
 interface ShareStatusButtonProps {
   threadId?: string;
+  workspaceId?: string;
   scriptName: string;
   isPublic: boolean;
   isAdmin: boolean;
@@ -30,44 +32,58 @@ interface ShareStatusButtonProps {
 
 export function ShareStatusButton({
   threadId,
+  workspaceId,
   scriptName,
   isPublic,
   isAdmin,
   disabled,
   onStatusChange,
 }: ShareStatusButtonProps) {
-  const fetcher = useFetcher<{ success?: boolean; error?: string }>();
+  const fetcher = useFetcher<{ success?: boolean; isPublic?: boolean; error?: string }>();
+  const visibility = useFetcher<{ is_public?: boolean }>();
+  const load = visibility.load;
+  const reloadVisibility = useCallback(() => {
+    if (workspaceId) {
+      void load(`/api/workspaces/${encodeURIComponent(workspaceId)}/apps/${encodeURIComponent(scriptName)}/visibility`);
+    }
+  }, [load, workspaceId, scriptName]);
+  useEffect(reloadVisibility, [reloadVisibility]);
+
   const pendingValueRef = useRef<boolean | null>(null);
   const isPending = fetcher.state !== "idle";
-  const optimisticIsPublic =
-    isPending && fetcher.formData
-      ? fetcher.formData.get("isPublic") === "true"
-      : fetcher.data?.success && pendingValueRef.current !== null
-        ? pendingValueRef.current
-        : isPublic;
+  const savedValue = typeof fetcher.data?.isPublic === "boolean" ? fetcher.data.isPublic : pendingValueRef.current;
+  const confirmedValue = fetcher.data?.success && pendingValueRef.current !== null ? savedValue : null;
+  const optimisticIsPublic = isPending && fetcher.formData
+    ? fetcher.formData.get("isPublic") === "true"
+    : confirmedValue ?? isPublic;
 
-  useEffect(() => {
-    if (fetcher.state !== "idle" || !fetcher.data) return;
-
-    if (fetcher.data.success && pendingValueRef.current !== null) {
-      onStatusChange?.(pendingValueRef.current);
-    } else if (fetcher.data.error) {
-      toast.error(fetcher.data.error);
+  useSettledFetcherResult(fetcher.state, fetcher.data, (result) => {
+    if (result.success && confirmedValue !== null) {
+      onStatusChange?.(confirmedValue);
+    } else if (result.error) {
+      pendingValueRef.current = null;
+      toast.error(result.error);
+      reloadVisibility();
     }
-
-    pendingValueRef.current = null;
-  }, [fetcher.state, fetcher.data, onStatusChange]);
+  });
+  useEffect(() => {
+    if (!isPending && confirmedValue === isPublic) pendingValueRef.current = null;
+  }, [isPending, confirmedValue, isPublic]);
 
   useEffect(() => {
-    pendingValueRef.current = null;
-  }, [scriptName, threadId]);
+    // The submitting fetcher stays busy until React Router revalidates the loaded visibility.
+    if (workspaceId && !isPending && visibility.state === "idle"
+      && typeof visibility.data?.is_public === "boolean" && visibility.data.is_public !== isPublic) {
+      onStatusChange?.(visibility.data.is_public);
+    }
+  }, [workspaceId, isPending, visibility.state, visibility.data, isPublic, onStatusChange]);
 
   const handleChange = (value: string) => {
     if (!isAdmin || disabled || isPending) return;
     if (!scriptName) return;
 
     const nextIsPublic = value === "true";
-    if (nextIsPublic === isPublic) return;
+    if (nextIsPublic === optimisticIsPublic) return;
 
     pendingValueRef.current = nextIsPublic;
     fetcher.submit(
@@ -81,7 +97,7 @@ export function ShareStatusButton({
   };
 
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => { if (open) reloadVisibility(); }}>
       <Tooltip>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger asChild>
@@ -96,7 +112,9 @@ export function ShareStatusButton({
                   : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
               )}
             >
-              {optimisticIsPublic ? (
+              {isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : optimisticIsPublic ? (
                 <Globe className="h-3.5 w-3.5" />
               ) : (
                 <Lock className="h-3.5 w-3.5" />
@@ -106,7 +124,7 @@ export function ShareStatusButton({
             </Button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
-        <TooltipContent>Update visibility</TooltipContent>
+        <TooltipContent>{isPending ? "Updating visibility…" : "Update visibility"}</TooltipContent>
       </Tooltip>
       <DropdownMenuContent align="end" className="w-56">
         <DropdownMenuLabel>Visibility</DropdownMenuLabel>

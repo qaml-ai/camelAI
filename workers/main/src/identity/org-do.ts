@@ -7189,9 +7189,11 @@ export class OrgDO extends DurableObject<DOEnv> {
         is_public: isPublic,
       };
 
-      // Keep visibility changes fail-closed across the OrgDO + KV boundary:
-      // remove public access in KV first, and grant it only after SQL commits.
-      if (!isPublic) await this.putAppRegistry(scriptName, kvKey, record);
+      // The SQL row is the commit point: the dispatcher serves an app publicly
+      // only when getWorkerScript says so. Write KV first in both directions, so
+      // a failed KV write changes nothing, and dispatchers that still read KV's
+      // flag (during a rollout) see a revocation no later than the commit.
+      await this.putAppRegistry(scriptName, kvKey, record);
       const now = Date.now();
       this.sql.exec(
         "UPDATE worker_scripts SET is_public = ?, updated_at = ? WHERE script_name = ?",
@@ -7203,7 +7205,6 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.log("worker_script_visibility_changed", actorId, scriptName, {
         is_public: isPublic,
       });
-      if (isPublic) await this.putAppRegistry(scriptName, kvKey, record);
       return { ...existing, is_public: isPublic, updated_at: now };
     });
   }

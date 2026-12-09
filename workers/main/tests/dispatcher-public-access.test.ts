@@ -1,0 +1,261 @@
+import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
+import { describe, expect, it, vi } from 'vitest';
+import DispatcherEntrypoint, { applyAppResponseCachePolicy, handleWorkerRequest } from '../../dispatcher/src/index';
+import { resolveAppPublicAccess } from '../../dispatcher/src/public-access';
+import { APP_AGENT_TOOLS_PATH } from '../src/app-agent-tools';
+import { APP_PUBLIC_ACCESS_CLOCK_SKEW_MS, APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS } from '../src/app-public-access';
+import { APP_PREVIEW_COOKIE, mintAppPreviewToken } from '../src/app-preview-token';
+
+function fixture(kvPublic: boolean, sqlPublic: boolean | null) {
+  const scriptName = 'app-' + crypto.randomUUID();
+  const dispatchScriptName = scriptName + '--acme85';
+  const accessInfo = { org_id: 'org-1', org_slug: 'acme85', is_public: kvPublic };
+  const input = { scriptName, dispatchScriptName, accessInfo };
+  const cacheKey = 'https://chiridion-app-public-access.internal/v1/' + dispatchScriptName;
+  const getWorkerScript = vi.fn(async (_name: string) => sqlPublic === null ? null : { is_public: sqlPublic });
+  const appFetch = vi.fn(async () => new Response('app', {
+    headers: { 'Cache-Control': 'public, max-age=31536000, immutable' },
+  }));
+  const recordEvent = vi.fn();
+  const env = {
+    CF_ACCOUNT_ID: 'selfhost',
+    MAIN_APP_URL: 'https://main.example.test',
+    TOKEN_SIGNING_SECRET: '  test-public-access-secret  ',
+    ORG: { idFromName: vi.fn((name: string) => name), get: () => ({ getWorkerScript }) },
+    APP_KV: {
+      get: vi.fn(async (key: string) => key === 'script:' + dispatchScriptName ? JSON.stringify(accessInfo) : null),
+      put: vi.fn(async () => {}),
+    },
+    OBSERVABILITY_EVENTS: { writeDataPoint: recordEvent },
+    SELFHOST_APP_RUNNER: { idFromName: (name: string) => name, get: () => ({ fetch: appFetch }) },
+  };
+  async function request(path = '/', headers?: HeadersInit) {
+    const ctx = createExecutionContext();
+    const response = await handleWorkerRequest(
+      new Request('https://' + dispatchScriptName + '.camelai.app' + path, { headers }),
+      env as never, ctx, scriptName, dispatchScriptName,
+    );
+    await waitOnExecutionContext(ctx);
+    return response;
+  }
+  return { input, cacheKey, env, getWorkerScript, appFetch, request, recordEvent };
+}
+
+describe('dispatcher public visibility', () => {
+  it('redirects anonymous requests when KV still says public after revocation', async () => {
+    const app = fixture(true, false);
+    const response = await app.request();
+    expect(response.status).toBe(302);
+    expect(new URL(response.headers.get('Location')!).pathname).toBe('/auth/worker');
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(app.appFetch).not.toHaveBeenCalled();
+    expect(app.recordEvent.mock.calls[0][0].blobs.slice(0, 5)).toEqual([
+      'app_public_access_check', 'info', 'dispatcher', 'confirm', 'kv_stale_public',
+    ]);
+    expect((await app.request()).status).toBe(302);
+    expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith(app.input.scriptName);
+    expect(app.recordEvent).toHaveBeenCalledOnce();
+  });
+
+  it('dispatches public apps and refreshes a signed confirmation at its exact TTL', async () => {
+    const app = fixture(true, true);
+    const response = await app.request();
+    expect(await response.text()).toBe('app');
+    expect(response.headers.get('Cache-Control')).toBe('private, max-age=31536000, immutable');
+    expect((await app.request()).status).toBe(200);
+    expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith(app.input.scriptName);
+    expect(app.env.ORG.idFromName).toHaveBeenCalledExactlyOnceWith(app.input.accessInfo.org_id);
+    expect(app.recordEvent).not.toHaveBeenCalled();
+
+    const cached = await caches.default.match(app.cacheKey);
+    const { checkedAt } = await cached!.json() as { checkedAt: number };
+    app.getWorkerScript.mockResolvedValue({ is_public: false });
+    const confirmAt = (age: number) => resolveAppPublicAccess(app.env as never, undefined, app.input, {
+      now: () => checkedAt + age,
+    });
+    await expect(confirmAt(APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS - 1)).resolves.toBe('public');
+    await expect(confirmAt(APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS)).resolves.toBe('private');
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+  });
+
+  it('dispatches when KV still says private after a public grant', async () => {
+    const app = fixture(false, true);
+    expect((await app.request()).status).toBe(200);
+    expect(app.appFetch).toHaveBeenCalledOnce();
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('kv_stale_private');
+  });
+
+  it('requires authentication when the SQL row has been deleted', async () => {
+    const app = fixture(true, null);
+    expect((await app.request()).status).toBe(302);
+    expect(app.appFetch).not.toHaveBeenCalled();
+  });
+
+  it('returns an uncacheable 503 without redirecting or caching a failed check', async () => {
+    const app = fixture(true, true);
+    app.getWorkerScript.mockRejectedValueOnce(new TypeError('RPC unavailable'));
+    const response = await app.request();
+    expect(response.status).toBe(503);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(response.headers.get('Retry-After')).toBe('5');
+    expect(response.headers.has('Location')).toBe(false);
+    expect(app.appFetch).not.toHaveBeenCalled();
+    expect(app.getWorkerScript).toHaveBeenCalledOnce();
+    const event = app.recordEvent.mock.calls[0][0];
+    expect(event.blobs[1]).toBe('warn');
+    expect(event.blobs[4]).toBe('unavailable');
+    expect(event.blobs[15]).toBe('TypeError');
+    expect(await caches.default.match(app.cacheKey)).toBeUndefined();
+    expect((await app.request()).status).toBe(200);
+  });
+
+  it('still admits a valid preview cookie while the public check is unavailable', async () => {
+    const app = fixture(false, false);
+    app.getWorkerScript.mockRejectedValue(new Error('unavailable'));
+    const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {
+      app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, ws: 'workspace-1',
+    });
+    expect((await app.request('/', { Cookie: APP_PREVIEW_COOKIE + '=' + token })).status).toBe(200);
+    expect(app.appFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('retries a retryable error only once (recovery=%s)', async (recovers) => {
+    const app = fixture(true, true);
+    const error = Object.assign(new Error('transient RPC failure'), { retryable: true });
+    app.getWorkerScript.mockRejectedValueOnce(error);
+    if (!recovers) app.getWorkerScript.mockRejectedValueOnce(error);
+    expect((await app.request()).status).toBe(recovers ? 200 : 503);
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+    expect(app.appFetch).toHaveBeenCalledTimes(recovers ? 1 : 0);
+  });
+
+  it.each(['bad signature', 'another app', 'another org', 'expired', 'future', 'oversized body'])(
+    'ignores a public cache entry with %s', async (reason) => {
+      const app = fixture(true, false);
+      const now = Date.now();
+      const entry = {
+        v: 1, app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, public: true, checkedAt: now,
+      };
+      if (reason === 'another app') entry.app += '-another';
+      if (reason === 'another org') entry.org = 'org-2';
+      if (reason === 'expired') entry.checkedAt -= APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS + 1;
+      if (reason === 'future') entry.checkedAt += APP_PUBLIC_ACCESS_CLOCK_SKEW_MS + 1;
+      const encoder = new TextEncoder();
+      const key = await crypto.subtle.importKey('raw', encoder.encode(app.env.TOKEN_SIGNING_SECRET.trim()),
+        { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const payload = 'camelai-app-public-access.v1.' + [entry.app, entry.org, 'public', entry.checkedAt].join('\n');
+      const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
+      const sig = reason === 'bad signature' ? 'A'.repeat(43) : Buffer.from(mac).toString('base64url');
+      // A genuine signature with a padded body: never parsed, since no dispatcher writes one that large.
+      const padding = reason === 'oversized body' ? { pad: 'x'.repeat(4096) } : {};
+      await caches.default.put(app.cacheKey, Response.json({ ...entry, ...padding, sig }, { headers: { 'Cache-Control': 'max-age=60' } }));
+
+      await expect(resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => now })).resolves.toBe('private');
+      expect(app.getWorkerScript).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('checks the name before consulting the cache or OrgDO', async () => {
+    const app = fixture(true, true);
+    await app.request();
+    app.getWorkerScript.mockClear();
+    app.input.accessInfo.org_slug = 'different';
+    expect((await app.request()).status).toBe(302);
+    expect(app.getWorkerScript).not.toHaveBeenCalled();
+    expect(app.appFetch).toHaveBeenCalledOnce();
+    expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('name_mismatch');
+  });
+
+  it('asks OrgDO directly without a signing secret and reports a missing binding', async () => {
+    const app = fixture(true, true);
+    await app.request();
+    app.getWorkerScript.mockResolvedValue({ is_public: false });
+    app.env.TOKEN_SIGNING_SECRET = ' ';
+    expect((await app.request()).status).toBe(302);
+    expect((await app.request()).status).toBe(302);
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(3);
+    await expect(resolveAppPublicAccess({}, undefined, app.input)).resolves.toBe('unavailable');
+  });
+
+  it('timestamps the confirmation before waiting for the OrgDO response', async () => {
+    const app = fixture(true, true);
+    let clock = Date.now();
+    app.getWorkerScript.mockImplementationOnce(async () => {
+      clock += APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS;
+      return { is_public: true };
+    });
+    const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => clock });
+    await confirm();
+    app.getWorkerScript.mockResolvedValue({ is_public: false });
+    await expect(confirm()).resolves.toBe('private');
+    expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves the token check on the reserved agent tools path', async () => {
+    const app = fixture(true, false);
+    expect((await app.request(APP_AGENT_TOOLS_PATH)).status).toBe(401);
+    expect(app.getWorkerScript).not.toHaveBeenCalled();
+    expect(app.appFetch).not.toHaveBeenCalled();
+  });
+
+  it('enforces revocation on a custom domain while the registry still says public', async () => {
+    const app = fixture(true, false);
+    app.env.APP_KV.get.mockImplementation(async key => {
+      if (key === 'custom_domain_host:orders.example.test') return JSON.stringify({
+        script_name: app.input.scriptName, org_slug: app.input.accessInfo.org_slug,
+      });
+      return key === 'script:' + app.input.dispatchScriptName ? JSON.stringify(app.input.accessInfo) : null;
+    });
+    const ctx = createExecutionContext();
+    const dispatcher = new DispatcherEntrypoint(ctx, app.env as never);
+    const response = await dispatcher.fetch(new Request('https://orders.example.test/'));
+    await waitOnExecutionContext(ctx);
+    expect(response.status).toBe(302);
+    expect(new URL(response.headers.get('Location')!).pathname).toBe('/auth/worker');
+    expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith(app.input.scriptName);
+    expect(app.appFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('dispatcher app response cache policy', () => {
+  it.each([
+    ['public, max-age=600, s-maxage=3600', 'private, max-age=600'],
+    [null, 'private'],
+    ['NO-STORE, Public, Proxy-Revalidate', 'NO-STORE'],
+    ['private="Set-Cookie", max-age=60', 'private, max-age=60'],
+    ['no-cache="Set-Cookie, X-Foo", public', 'private, no-cache="Set-Cookie, X-Foo"'],
+  ])('rewrites %j as %j', (before, after) => {
+    const headers = new Headers();
+    if (before) headers.set('Cache-Control', before);
+    const result = applyAppResponseCachePolicy(new Response(null, { headers }));
+    expect(result.headers.get('Cache-Control')).toBe(after);
+  });
+
+  it('removes all shared-cache overrides and preserves the status, body and other headers', async () => {
+    const response = new Response('app', { status: 201, statusText: 'Created', headers: {
+      'Cache-Control': 'private', 'CDN-Cache-Control': 'public', 'Cloudflare-CDN-Cache-Control': 'public',
+      'Surrogate-Control': 'max-age=3600', 'X-App': 'ok',
+    } });
+    const result = applyAppResponseCachePolicy(response);
+    expect(result.status).toBe(201);
+    expect(result.statusText).toBe('Created');
+    expect(result.headers.get('Cache-Control')).toBe('private');
+    expect(result.headers.get('X-App')).toBe('ok');
+    for (const name of ['CDN-Cache-Control', 'Cloudflare-CDN-Cache-Control', 'Surrogate-Control']) {
+      expect(result.headers.has(name)).toBe(false);
+    }
+    expect(await result.text()).toBe('app');
+  });
+
+  it.each(['Private,max-age=60', 'no-store'])('preserves the response object for %s', policy => {
+    const response = new Response(null, { headers: { 'Cache-Control': policy } });
+    expect(applyAppResponseCachePolicy(response)).toBe(response);
+  });
+
+  it('leaves upgrade and WebSocket responses untouched', () => {
+    const upgrade = new Response(null, { status: 101, webSocket: new WebSocketPair()[0] });
+    expect(applyAppResponseCachePolicy(upgrade)).toBe(upgrade);
+    const socketResponse = { status: 200, webSocket: upgrade.webSocket } as Response;
+    expect(applyAppResponseCachePolicy(socketResponse)).toBe(socketResponse);
+  });
+});

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encryptCredentials } from "@/lib/integration-crypto";
+import { APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS } from "../workers/main/src/app-public-access";
 
 const requireAuthContextMock = vi.fn();
 const requireOrgAdminMock = vi.fn();
@@ -193,6 +194,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
       script_name: "allowed-app",
       workspace_id: "ws_full",
     });
+    setWorkerScriptPublicMock.mockResolvedValueOnce({ script_name: "allowed-app", is_public: true });
     const ok = await appsRoute.action({
       request: makeFormRequest("https://camelai.test/apps", {
         intent: "setAppPublic",
@@ -202,8 +204,43 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
       context: {},
       params: {},
     } as never);
-    expect(ok).toEqual({ success: true });
+    expect(ok).toEqual({ success: true, isPublic: true });
     expect(setWorkerScriptPublicMock).toHaveBeenCalledOnce();
+  });
+
+  function setPrivate() {
+    getWorkerScriptMock.mockResolvedValueOnce({ script_name: "allowed-app", workspace_id: "ws_full" });
+    return appsRoute.action({
+      request: makeFormRequest("https://camelai.test/apps", {
+        intent: "setAppPublic", scriptName: "allowed-app", isPublic: "false",
+      }),
+      context: {}, params: {},
+    } as never);
+  }
+
+  it("reports private only when all earlier public confirmations have expired", async () => {
+    vi.useFakeTimers();
+    try {
+      setWorkerScriptPublicMock.mockResolvedValueOnce({ script_name: "allowed-app", is_public: false });
+      const finished = vi.fn();
+      const action = setPrivate().then(finished);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(setWorkerScriptPublicMock).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS - 1);
+      expect(finished).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await action;
+      expect(finished).toHaveBeenCalledWith({ success: true, isPublic: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns 404 when the app disappears during the update", async () => {
+    setWorkerScriptPublicMock.mockResolvedValueOnce(null);
+    const response = await setPrivate() as Response;
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toEqual({ error: "App not found or you do not have permission to update it" });
   });
 
   it("blocks deleteApp with 403/404 when caller lacks full workspace access", async () => {

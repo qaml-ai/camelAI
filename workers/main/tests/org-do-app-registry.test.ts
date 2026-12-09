@@ -41,6 +41,54 @@ function overrideRegistry(
 }
 
 describe("OrgDO app registry writes", () => {
+  it("keeps SQL private until the public KV put finishes", async () => {
+    const { orgStub, userId } = await registerApp();
+    await orgStub.setWorkerScriptPublic(scriptName, false, userId);
+    await runInDurableObject(orgStub, async (instance, state) => {
+      const writing = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const restore = overrideRegistry(instance, (kv) => ({
+        get: (key) => kv.get(key),
+        async put(key, value) {
+          writing.resolve();
+          await release.promise;
+          await kv.put(key, value);
+        },
+      }));
+      const update = instance.setWorkerScriptPublic(scriptName, true, userId);
+      try {
+        await expect(Promise.race([writing.promise.then(() => "writing"), update])).resolves.toBe("writing");
+        expect(state.storage.sql.exec<{ is_public: number }>(
+          "SELECT is_public FROM worker_scripts WHERE script_name = ?", scriptName,
+        ).one().is_public).toBe(0);
+        release.resolve();
+        await expect(update).resolves.toMatchObject({ is_public: true });
+      } finally {
+        release.resolve();
+        await Promise.allSettled([update]);
+        restore();
+      }
+    });
+    await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: true });
+  });
+
+  it.each([true, false])("preserves SQL visibility when the KV put for is_public=%s fails", async (isPublic) => {
+    const { orgStub, userId } = await registerApp();
+    await orgStub.setWorkerScriptPublic(scriptName, !isPublic, userId);
+    await runInDurableObject(orgStub, async (instance) => {
+      const restore = overrideRegistry(instance, (kv) => ({
+        get: (key) => kv.get(key),
+        put: async () => { throw new Error("KV write failed"); },
+      }));
+      try {
+        await expect(instance.setWorkerScriptPublic(scriptName, isPublic, userId)).rejects.toThrow("KV write failed");
+      } finally {
+        restore();
+      }
+    });
+    await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: !isPublic });
+  });
+
   it.each(["deploy", "toggle"] as const)(
     "keeps the app private when the %s starts first",
     async (firstOperation) => {

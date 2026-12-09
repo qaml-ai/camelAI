@@ -80,6 +80,7 @@ describe('dispatcher private-app access with a preview cookie', () => {
       CF_ACCOUNT_ID: 'selfhost',
       MAIN_APP_URL: 'https://camel.example.test',
       TOKEN_SIGNING_SECRET: SECRET,
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: false }) }) },
       APP_KV: {
         get: vi.fn(async (key: string) =>
           key === `script:${DISPATCH_NAME}`

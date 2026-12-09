@@ -32,7 +32,7 @@ const bundle: DynamicWorkerBundleRecord = {
   hasCodemodeLoader: false,
 };
 
-function setup(access: object = registry, options: { dynamic?: boolean; skipAuth?: boolean } = {}) {
+function setup(access: { is_public: boolean; [field: string]: unknown } = registry, options: { dynamic?: boolean; skipAuth?: boolean } = {}) {
   const legacyFetch = vi.fn(async (_request: Request) => new Response('legacy'));
   const getLegacyWorker = vi.fn((_name: string) => ({ fetch: legacyFetch }));
   const dynamicFetch = vi.fn(async (_request: Request) => new Response('dynamic'));
@@ -50,6 +50,8 @@ function setup(access: object = registry, options: { dynamic?: boolean; skipAuth
     { waitUntil: vi.fn(), exports: { AssetsVirtualBinding: getAssets } } as unknown as ExecutionContext,
     {
       APP_KV: { get: getRegistry, put: vi.fn(async () => undefined) },
+      TOKEN_SIGNING_SECRET: 'test-dispatch-secret',
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: access.is_public }) }) },
       DISPATCHER: { get: getLegacyWorker },
       R2_BUCKET: { get: getR2, put: putR2 },
       USER_APP_LOADER: options.dynamic === false ? undefined : { get: getDynamicWorker },
@@ -61,7 +63,11 @@ function setup(access: object = registry, options: { dynamic?: boolean; skipAuth
   return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry, verify, recordEvent };
 }
 
-beforeEach(clearBundleStoreCachesForTest);
+beforeEach(async () => {
+  clearBundleStoreCachesForTest();
+  // The worker pool retains Cache API entries across tests: drop this app's visibility confirmation.
+  await caches.default.delete(`https://chiridion-app-public-access.internal/v1/${appId}`);
+});
 
 describe('dispatcher app agent tools', () => {
   const toolsUrl = appUrl + APP_AGENT_TOOLS_PATH;

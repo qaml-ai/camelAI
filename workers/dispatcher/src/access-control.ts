@@ -30,13 +30,6 @@ export function isSelfhostPublishingMode(env: {
   );
 }
 
-export function isPublicAppRequest(
-  accessInfo: Pick<WorkerAccessInfo, "is_public">,
-  _env: { CF_ACCOUNT_ID?: string; CF_DISPATCH_NAMESPACE?: string },
-): boolean {
-  return accessInfo.is_public;
-}
-
 /**
  * Get worker script access info from KV index.
  */

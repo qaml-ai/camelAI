@@ -1,5 +1,5 @@
 export const APP_VISIBILITY_PROPAGATION_NOTE =
-  "Changes can take up to a minute to apply everywhere. Workspace members stay signed in and can still open private apps.";
+  "Turning public access off takes effect everywhere as soon as it's saved. Turning it on can take a few seconds.";
 
 export function buildSetAppPublicPayload({
   scriptName,

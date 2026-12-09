@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createSessionCookie,
@@ -7,6 +7,10 @@ import {
 } from "../../dispatcher/src/index";
 
 describe("self-host dispatcher authentication", () => {
+  beforeEach(async () => {
+    await caches.default.delete("https://chiridion-app-public-access.internal/v1/demo--acme-85b");
+  });
+
   it("uses host-only dispatcher cookies for multi-label enterprise domains", () => {
     const cookie = createSessionCookie("session-1");
 
@@ -37,6 +41,8 @@ describe("self-host dispatcher authentication", () => {
     const appFetch = vi.fn(async () => new Response("app"));
     const kvPut = vi.fn(async () => undefined);
     const env = {
+      TOKEN_SIGNING_SECRET: "test-selfhost-secret",
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: true }) }) },
       CF_ACCOUNT_ID: "selfhost",
       MAIN_APP_URL: "https://camel.example.test",
       APP_KV: {
@@ -74,6 +80,8 @@ describe("self-host dispatcher authentication", () => {
     const appFetch = vi.fn(async () => new Response("app"));
     const kvPut = vi.fn(async () => undefined);
     const env = {
+      TOKEN_SIGNING_SECRET: "test-selfhost-secret",
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: false }) }) },
       CF_ACCOUNT_ID: "selfhost",
       MAIN_APP_URL: "https://camel.example.test",
       APP_KV: {

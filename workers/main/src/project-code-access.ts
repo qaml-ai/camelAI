@@ -18,11 +18,11 @@ export type ProjectCodeFile =
   | { path: string; kind: "symlink"; modifiedAt: string };
 export type ProjectCodeReadResult =
   | { ok: true; file: ProjectCodeFile }
-  | { ok: false; code: "not_found" | "is_directory" | "invalid_path" };
+  | { ok: false; code: "storage_error" | "not_found" | "is_directory" | "invalid_path" };
 export type ProjectCodeWriteResult =
   | { ok: true; path: string; version: string; size: number; modifiedAt: string }
   | { ok: false; code: "conflict"; currentVersion: string }
-  | { ok: false; code: "not_found" | "is_directory" | "symlink" | "binary" | "too_large" | "invalid_path" };
+  | { ok: false; code: "storage_error" | "not_found" | "is_directory" | "symlink" | "binary" | "too_large" | "invalid_path" };
 
 export type ProjectCodeWriteInput = { path: string; content: string; baseVersion: string };
 export type ProjectCodeArchiveResult =
@@ -57,6 +57,11 @@ export async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function quoteNoticeValue(value: string): string {
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g,
+    char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 export function buildUserCodeEditNotice(edits: readonly Pick<UserCodeEdit, "projectName" | "path">[]): string {
   if (!edits.length) return "";
   const groups = new Map<string, string[]>();
@@ -65,7 +70,7 @@ export function buildUserCodeEditNotice(edits: readonly Pick<UserCodeEdit, "proj
     paths.push(edit.path.replace(/^\//, ""));
     groups.set(edit.projectName, paths);
   }
-  const list = Array.from(groups, ([name, paths]) => name + ": " + paths.join(", ")).join("; ");
+  const list = Array.from(groups, ([name, paths]) => `project ${quoteNoticeValue(name)}: ${paths.map(quoteNoticeValue).join(", ")}`).join("; ");
   const remaining = edits.length > 20 ? ", and " + (edits.length - 20) + " more" : "";
   return `<camelai system message>Since your last turn, the user edited these project files themselves in the Code view: ${list}${remaining}. Your earlier view of them is out of date: read a file again before changing it, and prefer edit over rewriting it from memory.</camelai system message>`;
 }

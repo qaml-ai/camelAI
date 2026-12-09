@@ -10,7 +10,7 @@ export type CodeTreeNode = Pick<CodeTreeEntry, "path" | "type" | "size"> & {
   children?: CodeTreeNode[];
 };
 
-export type CodeProject = { id: string; name: string };
+export type CodeProject = { id: string; name: string; createdAt: string };
 export type AppProjectResponse = { project: CodeProject | null };
 export type CodeApiError = { error?: string; code?: string; currentVersion?: string; limit?: number };
 export type CodeTreeResponse = {
@@ -167,6 +167,12 @@ export function describeEditedFiles(paths: string[]) {
   if (names.length <= 3) return names.slice(0, -1).join(", ") + " and " + names.at(-1);
   const others = names.length - 3;
   return names.slice(0, 3).join(", ") + ` and ${others} other file${others === 1 ? "" : "s"}`;
+}
+
+export function mergeDeployRequestIntoDraft(current: string, request: string): string {
+  if (!current.trim()) return request;
+  if (current.includes(request)) return current;
+  return current.replace(/\s+$/, "") + "\n\n" + request;
 }
 
 export function buildDeployRequestMessage({

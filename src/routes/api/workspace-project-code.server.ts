@@ -28,7 +28,10 @@ export async function requireCodeProject(workspace: WorkspaceFilesystemClient, r
   return project;
 }
 
-export function fileError(code: "invalid_path" | "is_directory" | "not_found" | "binary" | "symlink") {
+export function fileError(code: "invalid_path" | "is_directory" | "not_found" | "binary" | "symlink" | "storage_error") {
+  if (code === "storage_error") {
+    return codeJson({ error: "This file's storage is inconsistent, so it can't be opened or saved here.", code }, 409);
+  }
   const messages = {
     invalid_path: "Invalid file path",
     is_directory: "That path is a folder",

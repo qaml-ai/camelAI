@@ -104,6 +104,7 @@ export interface ThreadModelFallback {
 }
 
 export interface ThreadRuntimeRoute {
+  threadCreatedAt?: number;
   /** The thread's model after any credit fallback. */
   threadModel: LlmModel;
   config: PiResolvedModelConfig;
@@ -114,7 +115,7 @@ export interface ThreadRuntimeRoute {
 }
 
 type OrgStub = {
-  getThread(id: string): Promise<{ model?: unknown; workspace_id?: unknown } | null>;
+  getThread(id: string): Promise<{ created_at?: number; model?: unknown; workspace_id?: unknown } | null>;
   getLlmProviderConfig(capability: string): Promise<LlmProviderConfigRecord>;
   getInfo(): Promise<Organization | null>;
   updateThreadModel(id: string, model: LlmModel, actorId?: string, expectedModel?: LlmModel): Promise<{ model: string } | null>;
@@ -199,7 +200,7 @@ export async function resolveThreadRuntimeRoute(
     freeTier: isCreditFreeHostedModel(threadModel),
     operatorEndpointOrigin: selfhostOperatorEndpointOrigin(env),
   });
-  return { threadModel, config, route, fallback, llmProviderRecord, orgInfo };
+  return { threadModel, threadCreatedAt: thread?.created_at, config, route, fallback, llmProviderRecord, orgInfo };
 }
 
 export class RuntimeRunRefused extends Error {
@@ -210,6 +211,7 @@ export class RuntimeRunRefused extends Error {
 }
 
 export interface PreparedRuntimeRun extends RuntimeRunConfig {
+  threadCreatedAt?: number;
   threadModel: LlmModel;
   thinkingLevel: RuntimeAgentModel["thinkingLevel"];
   fallback: ThreadModelFallback | null;
@@ -311,6 +313,7 @@ export async function prepareThreadRuntimeRun(
     fallback,
     camelCodeHosted: config.billingSource === "hosted" && isCreditFreeHostedModel(threadModel),
     orgInfo: resolved.orgInfo,
+    threadCreatedAt: resolved.threadCreatedAt,
   };
 }
 

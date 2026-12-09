@@ -49,7 +49,10 @@ function header(entry: EntryMetadata, central: boolean): Uint8Array {
   return bytes;
 }
 
-async function* zipChunks(entries: AsyncIterable<ZipStreamEntry> | Iterable<ZipStreamEntry>, signal: AbortSignal) {
+type ZipStreamOptions = { maxTotalBytes?: number; onSizeLimit?: () => void };
+
+async function* zipChunks(entries: AsyncIterable<ZipStreamEntry> | Iterable<ZipStreamEntry>, signal: AbortSignal, options: ZipStreamOptions) {
+  let totalBytes = 0;
   const directory: Uint8Array[] = [];
   let offset = 0;
   for await (const entry of entries) {
@@ -80,6 +83,11 @@ async function* zipChunks(entries: AsyncIterable<ZipStreamEntry> | Iterable<ZipS
         async pull(controller) {
           const { done, value } = await input.read();
           if (done) return controller.close();
+          totalBytes += value.byteLength;
+          if (options.maxTotalBytes !== undefined && totalBytes > options.maxTotalBytes) {
+            options.onSizeLimit?.();
+            throw new Error("Archive exceeded its size limit");
+          }
           meta.size = checkZip32(meta.size + value.byteLength);
           for (const byte of value) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
           controller.enqueue(value as BufferSource);
@@ -130,9 +138,9 @@ async function* zipChunks(entries: AsyncIterable<ZipStreamEntry> | Iterable<ZipS
   yield end;
 }
 
-export function createZipStream(entries: AsyncIterable<ZipStreamEntry> | Iterable<ZipStreamEntry>): ReadableStream<Uint8Array> {
+export function createZipStream(entries: AsyncIterable<ZipStreamEntry> | Iterable<ZipStreamEntry>, options: ZipStreamOptions = {}): ReadableStream<Uint8Array> {
   const abort = new AbortController();
-  const chunks = zipChunks(entries, abort.signal);
+  const chunks = zipChunks(entries, abort.signal, options);
   return new ReadableStream({
     async pull(controller) {
       try {

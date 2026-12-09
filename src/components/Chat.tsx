@@ -114,6 +114,7 @@ import {
   normalizePreviewSessionState,
 } from "@/components/chat-preview/chat-preview-shell";
 import { useConnectionSetupResponse } from "@/components/chat-preview/use-connection-setup-response";
+import { mergeDeployRequestIntoDraft } from "@/lib/project-code";
 import { ProjectCodeLeaveGuardProvider, useProjectCodeLeaveGuard } from "@/components/project-code/lazy";
 import { useChatPreviewRenderState } from "@/components/chat-preview/use-chat-preview-render-state";
 import {
@@ -4635,8 +4636,9 @@ function ChatBody({
   }, [isStreaming, activeTabId, bumpCodeRefreshKey]);
 
   const handleRequestDeploy = useCallback((message: string) => {
-    inputRef.current = message;
-    setInput(message);
+    const merged = mergeDeployRequestIntoDraft(inputRef.current, message);
+    inputRef.current = merged;
+    setInput(merged);
     if (isMobile) setMobileView("chat");
     requestAnimationFrame(() => {
       const textarea = composerTextareaRef.current;

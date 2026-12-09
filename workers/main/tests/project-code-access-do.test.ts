@@ -1,5 +1,5 @@
 import { readTestZip } from "../../../tests/read-test-zip";
-import { Workspace } from "@cloudflare/shell";
+import * as codeLimits from "../src/project-code-access";
 import { env as bindings, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, type WorkspaceFilesystemEnv } from "../src/workspace-filesystem-do";
@@ -71,6 +71,46 @@ describe("project code", () => {
     const archiveWalk = await project.codeTree({ limit: PROJECT_CODE_TREE_LIMIT + 10 });
     expect(archiveWalk.truncated).toBe(false);
     expect(archiveWalk.entries).toHaveLength(PROJECT_CODE_TREE_LIMIT + 1);
+  });
+
+  it("reads each directory once with the remaining budget and sorts the capped result", async () => {
+    const { stub, project } = fixture();
+    await project.mkdir("/src");
+    await runInDurableObject(stub, async (instance, state) => {
+      seedFiles(state.storage.sql, "/src", "file", 1500);
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      try {
+        const result = await instance.projectCodeTree({ limit: 1000 });
+        expect(result.truncated).toBe(true);
+        expect(result.entries).toHaveLength(1000);
+        const paths = result.entries.slice(1).map(entry => entry.path);
+        expect(paths).toEqual([...paths].sort());
+        const queries = exec.mock.calls.filter(([query]) => /WHERE parent_path =/i.test(query));
+        expect(queries.map(([, ...bindings]) => bindings)).toEqual([["/", 1001], ["/src", 1000]]);
+        for (const [query] of queries) expect(query).not.toMatch(/ORDER BY|OFFSET/i);
+      } finally { exec.mockRestore(); }
+    });
+  });
+
+  it("errors the archive stream when a listed file grows past the aggregate cap", async () => {
+    const { stub, project } = fixture();
+    await project.writeFile("/a", "12345");
+    await project.writeFile("/b", "one");
+    await runInDurableObject(stub, async instance => {
+      const cap = vi.spyOn(codeLimits, "PROJECT_CODE_ARCHIVE_MAX_BYTES", "get").mockReturnValue(10);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const archive = await instance.projectCodeArchive({ rootName: "app" });
+        if (!archive.ok) throw new Error(archive.code);
+        expect(archive.totalBytes).toBe(8);
+        await instance.projectWriteFile("/b", "larger");
+        await expect(new Response(archive.stream).arrayBuffer()).rejects.toThrow("Archive exceeded its size limit");
+        expect(warn).toHaveBeenCalledExactlyOnceWith("Project archive exceeded its size limit");
+      } finally {
+        cap.mockRestore();
+        warn.mockRestore();
+      }
+    });
   });
 
   it("round-trips an R2-backed archive and prunes ignored directories before walking their contents", async () => {
@@ -147,6 +187,34 @@ describe("project code", () => {
     });
   });
 
+  it("refuses a foreign backing key before reading or saving and preserves the object and row", async () => {
+    const { stub, project } = fixture();
+    const foreign = await fixture().stub.projectFileStoreInfo();
+    const key = foreign.r2Prefix + "/" + foreign.namespace + "/fixture";
+    await env.R2_BUCKET.put(key, "fixture");
+    await project.writeFile("/local", "local");
+    await runInDurableObject(stub, async (instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("UPDATE cf_workspace_default SET storage_backend = 'r2', r2_key = ? WHERE path = '/local'", key);
+      const row = () => sql.exec("SELECT * FROM cf_workspace_default WHERE path = '/local'").one();
+      const before = row();
+      const get = vi.spyOn(instance["env"].R2_BUCKET, "get");
+      const write = vi.spyOn(instance["projectWorkspace"], "writeFile");
+      try {
+        expect(await instance.projectReadCodeFile("/local")).toEqual({ ok: false, code: "storage_error" });
+        expect(await instance.projectWriteCodeFile({ path: "/local", content: "edit", baseVersion: await hash("fixture") }))
+          .toEqual({ ok: false, code: "storage_error" });
+        expect(get).not.toHaveBeenCalled();
+        expect(write).not.toHaveBeenCalled();
+        expect(row()).toEqual(before);
+      } finally {
+        get.mockRestore();
+        write.mockRestore();
+      }
+    });
+    expect(await env.R2_BUCKET.head(key)).toMatchObject({ size: 7 });
+  });
+
   it("refuses binary files and classifies a large file before reading its bytes", async () => {
     const { stub, project } = fixture();
     await project.writeBinaryFile("/binary", btoa("\x00\xff"));
@@ -155,7 +223,7 @@ describe("project code", () => {
     expect(await project.writeFile("/large", "x".repeat(1_600_000))).toEqual({ success: true });
     await runInDurableObject(stub, async (instance, state) => {
       expect(state.storage.sql.exec("SELECT storage_backend FROM cf_workspace_default WHERE path = '/large'").one().storage_backend).toBe("r2");
-      const bytes = vi.spyOn(Workspace.prototype, "readFileBytes");
+      const bytes = vi.spyOn(instance["env"].R2_BUCKET, "get");
       try {
         expect(await instance.projectReadCodeFile("/large")).toMatchObject({ ok: true, file: { kind: "too_large", limit: PROJECT_CODE_MAX_FILE_BYTES } });
         expect(await instance.projectWriteCodeFile({ path: "/large", content: "small", baseVersion: "0".repeat(64) })).toEqual({ ok: false, code: "too_large" });
@@ -183,6 +251,130 @@ describe("project code", () => {
     });
   });
 
+  it("counts the restored BOM in the saved byte limit", async () => {
+    const { project } = fixture();
+    const path = "/bom";
+    const original = "\uFEFForiginal";
+    await project.writeFile(path, original);
+    const baseVersion = await hash(original);
+    const save = (length: number) => project.writeCodeFile({ path, baseVersion, content: "x".repeat(length) });
+    expect(await save(PROJECT_CODE_MAX_FILE_BYTES)).toEqual({ ok: false, code: "too_large" });
+    expect(await project.readCodeFile(path)).toMatchObject({ file: { version: baseVersion } });
+    expect(await save(PROJECT_CODE_MAX_FILE_BYTES - 3)).toMatchObject({ ok: true, size: PROJECT_CODE_MAX_FILE_BYTES });
+    expect(await project.readCodeFile(path)).toMatchObject({ file: { kind: "text", size: PROJECT_CODE_MAX_FILE_BYTES } });
+  });
+
+  it.each(["restore", "recursive delete"])("a stale editor save waits for an in-flight %s", async operation => {
+    const { stub, project } = fixture();
+    const path = "/src/edited";
+    await project.writeFile(path, "snapshot");
+    const snapshot = await project.createSourceSnapshot();
+    await project.writeFile(path, "old bytes");
+    const opened = await project.readCodeFile(path);
+    if (!opened.ok || opened.file.kind !== "text") throw new Error("Expected text");
+    const baseVersion = opened.file.version;
+    await runInDurableObject(stub, async instance => {
+      const files = instance["projectWorkspace"];
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const pause = async () => { entered.resolve(); await resume.promise; };
+      const write = files.writeFileBytes.bind(files);
+      const remove = files.rm.bind(files);
+      const hook = operation === "restore"
+        ? vi.spyOn(files, "writeFileBytes").mockImplementation(async (...args) => { await pause(); return write(...args); })
+        : vi.spyOn(files, "rm").mockImplementation(async (...args) => { await pause(); return remove(...args); });
+      try {
+        const mutation = operation === "restore"
+          ? instance.projectRestoreSourceSnapshot(snapshot.id)
+          : instance.projectDeleteFile("/src", { recursive: true });
+        await entered.promise;
+        const save = instance.projectWriteCodeFile({ path, baseVersion, content: "stale" });
+        let finished = false;
+        void save.then(() => { finished = true; });
+        await scheduler.wait(0);
+        expect(finished).toBe(false);
+        resume.resolve();
+        await mutation;
+        const result = await save;
+        if (operation === "restore") {
+          expect(result).toEqual({ ok: false, code: "conflict", currentVersion: await hash("snapshot") });
+          expect(await instance.projectReadCodeFile(path)).toMatchObject({ file: { content: "snapshot" } });
+        } else {
+          expect(result).toEqual({ ok: false, code: "not_found" });
+          expect(await instance.projectReadCodeFile(path)).toEqual(result);
+        }
+      } finally {
+        resume.resolve();
+        hook.mockRestore();
+      }
+    });
+  });
+
+  it("workspace recursive deletion serializes with mutations of its children", async () => {
+    const { stub, workspace } = fixture();
+    await workspace.writeFile("/dir/file", "old");
+    await runInDurableObject(stub, async instance => {
+      const files = instance["workspace"];
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const remove = files.rm.bind(files);
+      const hook = vi.spyOn(files, "rm").mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return remove(...args);
+      });
+      try {
+        const deletion = instance.deleteFile("/dir", { recursive: true });
+        await entered.promise;
+        const edit = instance.editTextFile("/dir/file", [{ oldText: "old", newText: "new" }]);
+        await scheduler.wait(0);
+        resume.resolve();
+        expect(await deletion).toEqual({ success: true });
+        expect(await edit).toMatchObject({ success: false, code: "ENOENT" });
+      } finally {
+        resume.resolve();
+        hook.mockRestore();
+      }
+    });
+  });
+
+  it("a queued restore waits for an in-flight save and precedes later saves", async () => {
+    const { stub, project } = fixture();
+    const path = "/file";
+    await project.writeFile(path, "snapshot");
+    const snapshot = await project.createSourceSnapshot();
+    await project.writeFile(path, "old");
+    await runInDurableObject(stub, async instance => {
+      const files = instance["projectWorkspace"];
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const write = files.writeFile.bind(files);
+      const hook = vi.spyOn(files, "writeFile").mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return write(...args);
+      });
+      const list = vi.spyOn(instance, "projectListFiles");
+      try {
+        const first = instance.projectWriteCodeFile({ path, content: "first", baseVersion: await hash("old") });
+        await entered.promise;
+        const restore = instance.projectRestoreSourceSnapshot(snapshot.id);
+        const later = instance.projectWriteCodeFile({ path, content: "later", baseVersion: await hash("first") });
+        await scheduler.wait(0);
+        expect(list).not.toHaveBeenCalled();
+        resume.resolve();
+        expect(await first).toMatchObject({ ok: true });
+        await restore;
+        expect(await later).toEqual({ ok: false, code: "conflict", currentVersion: await hash("snapshot") });
+        expect(await instance.projectReadCodeFile(path)).toMatchObject({ file: { content: "snapshot" } });
+      } finally {
+        resume.resolve();
+        hook.mockRestore();
+        list.mockRestore();
+      }
+    });
+  });
+
   it("saves against exact bytes, rejects stale saves and serializes concurrent edits on the same path", async () => {
     const { project } = fixture();
     const path = "/index.ts";
@@ -206,16 +398,17 @@ describe("project code", () => {
 
   it("resolves registry ids before names, includes clones, and leaves unprovisioned records untouched", async () => {
     const { stub, workspace } = fixture();
+    const createdAt = "2026-11-01T00:00:00.000Z";
     const records = [
-      { id: "other", name: "proj-a", backend: "do-r2" },
-      { id: "proj-a", name: "My App", backend: "do-r2" },
-      { id: "proj-c", name: "資料", backend: "do-r2" },
-      { id: "proj-b", name: "Copy", kind: "clone", clonedFromProjectId: "proj-a", backend: "do-r2" },
+      { id: "other", name: "proj-a", createdAt, backend: "do-r2" },
+      { id: "proj-a", name: "My App", createdAt, backend: "do-r2" },
+      { id: "proj-c", name: "資料", createdAt, backend: "do-r2" },
+      { id: "proj-b", name: "Copy", kind: "clone", clonedFromProjectId: "proj-a", createdAt, backend: "do-r2" },
     ];
     await runInDurableObject(stub, async (_, state) => { state.storage.kv.put("projects:v1", records); });
-    for (const ref of ["PROJ-A", "my app"]) expect(await workspace.findProject(ref)).toEqual({ id: "proj-a", name: "My App" });
-    expect(await workspace.findProject("copy")).toEqual({ id: "proj-b", name: "Copy" });
-    expect(await workspace.findProject("資料")).toEqual({ id: "proj-c", name: "資料" });
+    for (const ref of ["PROJ-A", "my app"]) expect(await workspace.findProject(ref)).toEqual({ id: "proj-a", name: "My App", createdAt });
+    expect(await workspace.findProject("copy")).toEqual({ id: "proj-b", name: "Copy", createdAt });
+    expect(await workspace.findProject("資料")).toEqual({ id: "proj-c", name: "資料", createdAt });
     for (const ref of ["missing", "!!!", "", null, 123]) expect(await workspace.findProject(ref)).toBeNull();
     await runInDurableObject(stub, async (_, state) => { expect(state.storage.kv.get("projects:v1")).toEqual(records); });
   });
@@ -227,7 +420,7 @@ describe("workspace user code edit log", () => {
     const p = await workspace.createProject({ name: "P", description: "Primary project" });
     const other = await workspace.createProject({ name: "Other", description: "Other project" });
     const input = { projectId: p.id, projectName: p.name, path: "/a", userId: "u" };
-    const read = (threadId: string, isNewThread = false) => workspace.readUserCodeEditsForThread({ threadId, isNewThread });
+    const read = (threadId: string, threadCreatedAt = 0) => workspace.readUserCodeEditsForThread({ threadId, threadCreatedAt });
     expect(await read("old")).toEqual({ edits: [], latestSeq: 0 });
     const first = await workspace.recordUserCodeEdit(input);
     const recent = await workspace.recordUserCodeEdit({ ...input, path: "/b" });
@@ -236,7 +429,7 @@ describe("workspace user code edit log", () => {
     await runInDurableObject(stub, async (_, state) => {
       state.storage.sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", Date.now() - 31 * 86_400_000, recent.seq);
     });
-    expect(await read("new", true)).toEqual({ latestSeq: latest.seq, edits: [] });
+    expect(await read("new", Date.now())).toEqual({ latestSeq: latest.seq, edits: [] });
     expect(await read("old")).toEqual({ latestSeq: latest.seq, edits: [{ ...input, ...latest, userId: "u2", at: expect.any(Number) }] });
     await workspace.ackUserCodeEdits({ threadId: "old", seq: first.seq });
     expect((await read("old")).edits.map(e => e.seq)).toEqual([recent.seq, latest.seq]);
@@ -250,24 +443,53 @@ describe("workspace user code edit log", () => {
     expect((await read("old")).edits.map(e => e.projectId)).toEqual([p.id, other.id]);
   });
 
-  it("pins edits to the pending message, clears its row on ack, and prunes day-old pending reads", async () => {
+  it("reuses the original receipt before and after ack and leaves later edits for the next message", async () => {
     const { stub, workspace } = fixture();
     const p = await workspace.createProject({ name: "P", description: "Primary project" });
     const edit = { projectId: p.id, projectName: p.name, path: "/one", userId: "u" };
-    const read = (clientMessageId: string) => workspace.readUserCodeEditsForThread({ threadId: "t", isNewThread: false, clientMessageId });
+    const read = (clientMessageId: string) => workspace.readUserCodeEditsForThread({ threadId: "t", threadCreatedAt: 0, clientMessageId });
+    const ack = (seq: number) => workspace.ackUserCodeEdits({ threadId: "t", clientMessageId: "retry", seq });
     expect(await read("empty")).toEqual({ edits: [], latestSeq: 0 });
     const first = await workspace.recordUserCodeEdit(edit);
-    expect(await read("empty")).toEqual({ edits: [], latestSeq: 0 });
     const original = await read("retry");
+    expect(original).toMatchObject({ latestSeq: first.seq, edits: [{ path: "/one" }] });
+    const second = await workspace.recordUserCodeEdit(edit);
+    expect(await read("retry")).toEqual(original);
+    await ack(first.seq);
     const later = await workspace.recordUserCodeEdit({ ...edit, path: "/two" });
     expect(await read("retry")).toEqual(original);
-    expect(original).toMatchObject({ latestSeq: first.seq, edits: [{ path: "/one" }] });
-    await workspace.ackUserCodeEdits({ threadId: "t", clientMessageId: "retry", seq: original.latestSeq });
+    await ack(first.seq);
+    expect(await read("next")).toMatchObject({ latestSeq: later.seq, edits: [{ seq: second.seq }, { seq: later.seq }] });
     await runInDurableObject(stub, async (_, state) => {
-      expect(state.storage.sql.exec("SELECT client_message_id FROM user_code_edit_pending").toArray()).toEqual([{ client_message_id: "empty" }]);
-      state.storage.sql.exec("UPDATE user_code_edit_pending SET created_at = ?", Date.now() - 86_400_001);
+      const sql = state.storage.sql;
+      expect(sql.exec("SELECT seq, acked FROM user_code_edit_receipts WHERE client_message_id = 'retry'").one())
+        .toEqual({ seq: first.seq, acked: 1 });
+      sql.exec("UPDATE user_code_edit_receipts SET created_at = ?", Date.now() - 29 * 86_400_000);
     });
-    expect(await read("empty")).toMatchObject({ latestSeq: later.seq, edits: [{ path: "/two" }] });
+    expect(await read("empty")).toEqual({ edits: [], latestSeq: 0 });
+    expect(await read("retry")).toEqual(original);
+    await runInDurableObject(stub, async (_, state) => {
+      state.storage.sql.exec("UPDATE user_code_edit_receipts SET created_at = ?", Date.now() - 31 * 86_400_000);
+    });
+    expect(await read("retry")).toMatchObject({ latestSeq: later.seq, edits: [{ seq: second.seq }, { seq: later.seq }] });
+  });
+
+  it("preserves legacy pending sequences and scopes receipts with the same message id by thread", async () => {
+    const { stub, workspace } = fixture();
+    const project = await workspace.createProject({ name: "P", description: "Test project" });
+    const edit = { projectId: project.id, projectName: project.name, path: "/first", userId: "u" };
+    const first = await workspace.recordUserCodeEdit(edit);
+    const later = await workspace.recordUserCodeEdit({ ...edit, path: "/later" });
+    await runInDurableObject(stub, async (_, state) => {
+      state.storage.sql.exec(`CREATE TABLE user_code_edit_pending (
+        client_message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+      state.storage.sql.exec("INSERT INTO user_code_edit_pending VALUES ('msg', 'one', ?, ?)", first.seq, Date.now());
+    });
+    const read = (threadId: string) => workspace.readUserCodeEditsForThread({ threadId, threadCreatedAt: 0, clientMessageId: "msg" });
+    expect(await read("one")).toMatchObject({ latestSeq: first.seq, edits: [{ seq: first.seq }] });
+    await workspace.ackUserCodeEdits({ threadId: "one", clientMessageId: "msg", seq: first.seq });
+    expect(await read("two")).toMatchObject({ latestSeq: later.seq, edits: [{ seq: first.seq }, { seq: later.seq }] });
+    expect(await read("one")).toMatchObject({ latestSeq: first.seq, edits: [{ seq: first.seq }] });
   });
 
   it("filters unregistered projects and removes their edit rows when deleting projects", async () => {
@@ -277,7 +499,7 @@ describe("workspace user code edit log", () => {
     for (const p of [a, b, { id: "gone", name: "Gone" }]) {
       await workspace.recordUserCodeEdit({ projectId: p.id, projectName: p.name, path: "/file", userId: "u" });
     }
-    const read = async () => (await workspace.readUserCodeEditsForThread({ threadId: "t", isNewThread: false })).edits.map(e => e.projectId);
+    const read = async () => (await workspace.readUserCodeEditsForThread({ threadId: "t", threadCreatedAt: 0 })).edits.map(e => e.projectId);
     expect(await read()).toEqual([a.id, b.id]);
     await workspace.removeProjects([a.id]);
     expect(await read()).toEqual([b.id]);
@@ -296,7 +518,7 @@ describe("workspace user code edit log", () => {
     const p = await workspace.createProject({ name: "P", description: "Primary project" });
     await runInDurableObject(stub, async instance => {
       for (let i = 1; i <= 202; i++) await instance.recordUserCodeEdit({ projectId: p.id, projectName: p.name, path: "/" + i, userId: "u" });
-      const { edits } = await instance.readUserCodeEditsForThread({ threadId: "t", isNewThread: false });
+      const { edits } = await instance.readUserCodeEditsForThread({ threadId: "t", threadCreatedAt: 0 });
       expect(edits).toHaveLength(200);
       expect(edits[0].path).toBe("/3");
       expect(edits.at(-1)?.path).toBe("/202");

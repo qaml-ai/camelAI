@@ -51,6 +51,7 @@ import {
   pickDefaultCodeFile,
   type CodeApiError,
   type CodeFile,
+  type CodeProject,
   type CodeSaveResponse,
   type CodeTextFile,
   type CodeTreeResponse,
@@ -126,7 +127,7 @@ function Banner({
 
 export async function responseError(response: Response) {
   const json = await response.json<CodeApiError>().catch(() => null);
-  return new Error(json?.error || response.statusText || String(response.status));
+  return Object.assign(new Error(json?.error || response.statusText || String(response.status)), { code: json?.code });
 }
 
 const connectionError = "Check your connection and try again.";
@@ -166,7 +167,8 @@ function ProjectCodeSession({
   const narrow = width < 560;
   const [treePreference, setTreePreference] = useState<boolean | null>(null);
   const treeShown = treePreference ?? !narrow;
-  const projectId = tree?.project.id;
+  const project = tree?.project;
+  const loadedProject = useRef<CodeProject | null>(null);
   const flushDraft = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -215,16 +217,16 @@ function ProjectCodeSession({
   }, [narrow, treeShown, dialog]);
 
   useLayoutEffect(() => {
-    if (!projectId || !state.path || !state.baseVersion || !state.dirty) {
+    if (!project || !state.path || !state.baseVersion || !state.dirty) {
       flushDraft.current = null;
       return;
     }
-    const location = { workspaceId, projectId, path: state.path };
+    const location = { workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path };
     const draft = { content: state.draft, baseVersion: state.baseVersion };
     flushDraft.current = () => saveCodeDraft(location, draft);
     const timer = window.setTimeout(() => flushDraft.current?.(), 300);
     return () => window.clearTimeout(timer);
-  }, [workspaceId, projectId, state.path, state.draft, state.baseVersion, state.dirty]);
+  }, [workspaceId, project, state.path, state.draft, state.baseVersion, state.dirty]);
 
   useEffect(
     () => () => {
@@ -283,7 +285,7 @@ function ProjectCodeSession({
   }, [blocker, requestLeave]);
 
   const readFile = useCallback(
-    async (path: string, id: string, mode: ReadMode) => {
+    async (path: string, project: CodeProject, mode: ReadMode) => {
       fileRequest.current?.abort();
       const request = new AbortController();
       fileRequest.current = request;
@@ -301,7 +303,7 @@ function ProjectCodeSession({
         if (!response.ok) throw await responseError(response);
         const file: CodeFile = await response.json();
         if (request.signal.aborted) return;
-        const location = { workspaceId, projectId: id, path };
+        const location = { workspaceId, projectId: project.id, createdAt: project.createdAt, path };
         switch (mode) {
           case "open": {
             const draft = loadCodeDraft(location);
@@ -325,8 +327,10 @@ function ProjectCodeSession({
       } catch (error) {
         if (request.signal.aborted) return;
         console.error("Couldn't open this file", error);
-        if (mode === "open" || !current.current.dirty) dispatch({ type: "load_error", message: codeLoadError });
-        else toast.error(codeLoadError);
+        const message = error instanceof Error && "code" in error && error.code === "storage_error"
+          ? error.message : codeLoadError;
+        if (mode === "open" || !current.current.dirty) dispatch({ type: "load_error", message });
+        else toast.error(message);
       }
     },
     [workspaceId, projectRef],
@@ -348,9 +352,19 @@ function ProjectCodeSession({
       const result: CodeTreeResponse = await response.json();
       if (request.signal.aborted) return;
       setTreeError(null);
+      const previousProject = loadedProject.current;
+      loadedProject.current = result.project;
       setTree(result);
       const open = current.current;
       if (open.path) {
+        if (previousProject && (previousProject.id !== result.project.id || previousProject.createdAt !== result.project.createdAt)) {
+          flushDraft.current?.();
+          setSavedPaths([]);
+          saveRequest.current?.abort();
+          saveRequest.current = null;
+          void readFile(open.path, result.project, "open");
+          return;
+        }
         if (saveRequest.current) {
           refreshAfterSave.current = true;
           return;
@@ -362,15 +376,11 @@ function ProjectCodeSession({
           fileRequest.current?.abort();
           dispatch({ type: open.dirty ? "save_deleted" : "not_found" });
         } else {
-          void readFile(open.path, result.project.id, open.status === "ready" ? "refresh" : "open");
+          void readFile(open.path, result.project, open.status === "ready" ? "refresh" : "open");
         }
       } else {
-        const path =
-          initialPath &&
-          result.entries.some((entry) => entry.path === initialPath && entry.type !== "directory")
-            ? initialPath
-            : pickDefaultCodeFile(result.entries);
-        if (path) void readFile(path, result.project.id, "open");
+        const path = initialPath ?? pickDefaultCodeFile(result.entries);
+        if (path) void readFile(path, result.project, "open");
       }
     }
     void loadTree().catch((error) => {
@@ -384,7 +394,7 @@ function ProjectCodeSession({
 
   const clearDraft = () => {
     flushDraft.current = null;
-    if (state.path && projectId) clearCodeDraft({ workspaceId, projectId, path: state.path });
+    if (state.path && project) clearCodeDraft({ workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path });
   };
 
   async function save(reviewedFile?: CodeTextFile): Promise<boolean> {
@@ -429,7 +439,11 @@ function ProjectCodeSession({
         if (request.signal.aborted) return false;
         switch (response.status) {
           case 409:
-            dispatch({ type: "save_conflict", currentVersion: detail.currentVersion ?? "" });
+            if (detail.code === "storage_error") {
+              dispatch({ type: "save_error", message: detail.error || response.statusText, retryable: false });
+            } else {
+              dispatch({ type: "save_conflict", currentVersion: detail.currentVersion ?? "" });
+            }
             break;
           case 404:
             dispatch({ type: "save_deleted" });
@@ -470,10 +484,10 @@ function ProjectCodeSession({
 
   async function select(path: string) {
     if (path !== state.path) {
-      if (!projectId || !(await requestLeave())) return;
+      if (!project || !(await requestLeave())) return;
       saveRequest.current?.abort();
       saveRequest.current = null;
-      void readFile(path, projectId, "open");
+      void readFile(path, project, "open");
     }
     if (narrow) setTreePreference(false);
   }
@@ -485,8 +499,8 @@ function ProjectCodeSession({
   }
 
   async function reviewConflict(choice: "compare" | "replace") {
-    if (!state.path || !projectId) return;
-    const latest = await readFile(state.path, projectId, "review");
+    if (!state.path || !project) return;
+    const latest = await readFile(state.path, project, "review");
     if (!latest) return;
     if (choice === "replace") await save(latest);
     else dispatch({ type: "compare_open", latest });
@@ -497,7 +511,7 @@ function ProjectCodeSession({
       if (dialog === "replace") {
         void reviewConflict("replace");
       } else if (dialog === "latest") {
-        if (state.path && projectId) void readFile(state.path, projectId, "latest");
+        if (state.path && project) void readFile(state.path, project, "latest");
       } else {
         fileRequest.current?.abort();
         saveRequest.current?.abort();
@@ -579,7 +593,7 @@ function ProjectCodeSession({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void readFile(state.path!, projectId!, "open")}
+              onClick={() => void readFile(state.path!, tree.project, "open")}
             >
               Try again
             </Button>

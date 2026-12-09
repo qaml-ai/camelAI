@@ -35,7 +35,7 @@ const context = { cloudflare: { env: {
   OBSERVABILITY_EVENTS: { writeDataPoint },
 } } };
 const auth = { userId: "u", workspaceId: "ws", orgId: "org", access: "full", canWrite: true } as const;
-const ref = { id: "p", name: "My App" };
+const ref = { id: "p", name: "My App", createdAt: "2026-01-01T00:00:00.000Z" };
 const params = { id: "ws", project: "My App", scriptName: "deployed" };
 const modifiedAt = "2026-01-01T00:00:00.000Z";
 const version = "a".repeat(64);
@@ -59,7 +59,7 @@ beforeEach(() => {
 });
 
 describe("project code reads", () => {
-  it.each([true, false])("returns tree and effective edit access %s", async canWrite => {
+  it.each([true, false])("returns the project creation time, tree and effective edit access %s", async canWrite => {
     vi.mocked(requireWorkspaceAccess).mockResolvedValue({ ...auth, canWrite });
     const listing = { entries: [entry("/a")], truncated: false };
     project.projectCodeTree.mockResolvedValue(listing);
@@ -67,6 +67,19 @@ describe("project code reads", () => {
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
     expect(await res.json()).toEqual({ project: ref, canEdit: canWrite, ...listing });
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws");
+  });
+
+  it("returns the storage error message on both read and save", async () => {
+    const result = { ok: false, code: "storage_error" };
+    project.projectReadCodeFile.mockResolvedValue(result);
+    project.projectWriteCodeFile.mockResolvedValue(result);
+    for (const response of [await file(args("?path=/x")), await save(put(input))]) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        code: "storage_error", error: "This file's storage is inconsistent, so it can't be opened or saved here.",
+      });
+    }
+    expect(workspace.recordUserCodeEdit).not.toHaveBeenCalled();
   });
 
   it("reports missing projects and unexpected storage errors", async () => {

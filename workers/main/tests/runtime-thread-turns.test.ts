@@ -6,7 +6,7 @@
  * Run with: bun run test:workers
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
@@ -179,16 +179,27 @@ describe("startRuntimeTurn", () => {
     expect(await setup.orgStub.getThreadRuntime(fresh.id)).toMatchObject({ pendingFirstMessage: null });
   });
 
-  it("acks prior edits silently on a new thread, then delivers pending edits only on an accepted prompt", async () => {
+  it("delivers only edits made after thread creation on a prewarmed first send and pins retries", async () => {
     const setup = await runtimeThread();
     const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
     const project = await fs.createProject({ name: "my-app", description: "Project with user edits" });
     const edit = { projectId: project.id, projectName: project.name, path: "/old", userId: setup.sender.userId };
-    await fs.recordUserCodeEdit(edit);
+    const old = await fs.recordUserCodeEdit(edit);
+    const recent = await fs.recordUserCodeEdit({ ...edit, path: "/first.ts" });
+    const thread = (await setup.orgStub.getThread(setup.threadId))!;
+    const stub = runtimeEnv.WORKSPACE_FS.get(runtimeEnv.WORKSPACE_FS.idFromName(setup.context.workspaceId));
+    await runInDurableObject(stub, async (_, state) => {
+      const sql = state.storage.sql;
+      sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at - 1, old.seq);
+      sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at + 1, recent.seq);
+    });
     const first = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_code_edits" }, { status: 201 }) });
+    expect(await prewarmThreadAgent(runtimeEnv, setup.context, setup.sender.userId)).toBe("agt_code_edits");
     expect(await send(setup, "hello", "cm_first")).toMatchObject({ status: "accepted" });
-    expect(first.find(call => call.path.endsWith("/prompt"))?.body.text).toBe("hello");
-    const read = () => fs.readUserCodeEditsForThread({ threadId: setup.threadId, isNewThread: false });
+    const firstText = first.find(call => call.path.endsWith("/prompt"))?.body.text;
+    expect(firstText).toContain('project "my-app": "first.ts".');
+    expect(firstText).not.toContain('"old"');
+    const read = () => fs.readUserCodeEditsForThread({ threadId: setup.threadId, threadCreatedAt: thread.created_at });
     expect((await read()).edits).toEqual([]);
     await fs.recordUserCodeEdit({ ...edit, path: "/src/App.tsx" });
     const busy = fakeRuntime({ "POST /v1/agents/agt_code_edits/prompt": () => Response.json({ error: "busy" }, { status: 429 }) });
@@ -196,14 +207,14 @@ describe("startRuntimeTurn", () => {
     expect((await read()).edits).toHaveLength(1);
     await fs.recordUserCodeEdit({ ...edit, path: "/next.ts" });
     const originalText = busy.find(call => call.path.endsWith("/prompt"))?.body.text;
-    expect(originalText).toContain("again\n\n<camelai system message>Since your last turn, the user edited these project files themselves in the Code view: my-app: src/App.tsx.");
+    expect(originalText).toContain("again\n\n<camelai system message>Since your last turn, the user edited these project files themselves in the Code view: project \"my-app\": \"src/App.tsx\".");
     const retry = fakeRuntime();
     expect(await send(setup, "again", "cm_busy")).toMatchObject({ status: "accepted" });
     expect(retry.find(call => call.path.endsWith("/prompt"))?.body.text).toBe(originalText);
     expect((await read()).edits.map(edit => edit.path)).toEqual(["/next.ts"]);
     const next = fakeRuntime();
     expect(await send(setup, "next", "cm_next")).toMatchObject({ status: "accepted" });
-    expect(next.find(call => call.path.endsWith("/prompt"))?.body.text).toContain("Code view: my-app: next.ts.");
+    expect(next.find(call => call.path.endsWith("/prompt"))?.body.text).toContain("Code view: project \"my-app\": \"next.ts\".");
     expect((await read()).edits).toEqual([]);
   });
 

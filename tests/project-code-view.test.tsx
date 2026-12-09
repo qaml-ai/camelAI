@@ -42,13 +42,13 @@ const path = "/src/App.tsx";
 const other = "/a b.png";
 const text = { path, kind: "text" as const, content: "old", version: "1", size: 3, modifiedAt: "today" };
 const tree: CodeTreeResponse = {
-  project: { id: "id", name: "Demo" },
+  project: { id: "id", name: "Demo", createdAt: "2026-01-01" },
   canEdit: true,
   truncated: false,
   entries: [path, other].map((path) => ({ path, type: "file", size: 3, modifiedAt: "today" })),
 };
 const props = { workspaceId: "w", projectRef: "Demo", layout: "panel" } as const;
-const location = { workspaceId: "w", projectId: "id", path };
+const location = { workspaceId: "w", projectId: "id", createdAt: tree.project.createdAt, path };
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 
 function mockApi({
@@ -62,14 +62,17 @@ function mockApi({
   data?: CodeTreeResponse;
   projectRef?: string;
   put?: () => Response | Promise<Response>;
-  file?: (path: string) => CodeFile;
+  file?: (path: string) => CodeFile | Response;
 } = {}) {
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     expect(init.credentials).toBe("same-origin");
     expect(init.signal).toBeInstanceOf(AbortSignal);
     if (url === codeTreeUrl("w", projectRef)) return json(data);
     const filePath = new URL(url, "http://localhost").searchParams.get("path");
-    if (filePath && url === codeFileUrl("w", projectRef, filePath)) return json(file(filePath));
+    if (filePath && url === codeFileUrl("w", projectRef, filePath)) {
+      const result = file(filePath);
+      return result instanceof Response ? result : json(result);
+    }
     if (init.method === "PUT" && url === codeFileUrl("w", projectRef)) return put();
     throw new Error("Unexpected request " + url);
   });
@@ -103,6 +106,33 @@ afterEach(() => {
 });
 
 describe("ProjectCodeView", () => {
+  it.each([true, false])("opens only the requested path outside the capped tree (exists=%s)", async exists => {
+    const requested = "/nested/omitted.ts";
+    const file = vi.fn(() => exists ? { ...text, path: requested } : json({ code: "not_found" }, 404));
+    mockApi({ data: { ...tree, truncated: true }, file });
+    show({ initialPath: requested });
+    if (exists) expect(await screen.findByRole("textbox", { name: requested })).toHaveValue(text.content);
+    else await screen.findByText("This file no longer exists");
+    expect(screen.getByText("omitted.ts")).toBeInTheDocument();
+    expect(file).toHaveBeenCalledExactlyOnceWith(requested);
+  });
+
+  it.each(["open", "save"])("shows the server's storage error on %s", async mode => {
+    const message = "This file's storage is inconsistent, so it can't be opened or saved here.";
+    const failure = () => json({ code: "storage_error", error: message }, 409);
+    mockApi({ file: mode === "open" ? failure : () => text, put: failure });
+    show();
+    if (mode === "save") {
+      await edit();
+      fireEvent.click(button("Save"));
+    }
+    await screen.findByText(message);
+    if (mode === "save") {
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+      expect(screen.queryByText("Needs review")).toBeNull();
+    }
+  });
+
   it("requires Edit before changing text and remembers the choice on the next visit", async () => {
     mockApi();
     const first = show();
@@ -342,7 +372,7 @@ describe("ProjectCodeView", () => {
   });
 
   it("downloads and previews app files through the code raw route by project id", async () => {
-    const data = { ...tree, project: { id: "id", name: "Demo app" }, entries: [tree.entries[1]] };
+    const data = { ...tree, project: { ...tree.project, name: "Demo app" }, entries: [tree.entries[1]] };
     const fetcher = mockApi({ data, projectRef: data.project.id });
     fetcher.mockResolvedValueOnce(json({ project: { id: "id", name: "Old name" } }));
     const router = createMemoryRouter([{ path: "/", element: <AppCodeView workspaceId="w" scriptName="demo" /> }]);
@@ -577,6 +607,27 @@ describe("ProjectCodeView", () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it("keeps a dirty draft with its original project when a refresh discovers a replacement", async () => {
+    const data = { ...tree };
+    mockApi({ data });
+    let refresh!: () => void;
+    const router = createMemoryRouter([{
+      path: "/",
+      Component: () => {
+        const [key, setKey] = useState(0);
+        refresh = () => setKey(n => n + 1);
+        return <ProjectCodeView {...props} refreshKey={key} />;
+      },
+    }]);
+    render(<RouterProvider router={router} />);
+    await edit("original draft");
+    data.project = { ...tree.project, createdAt: "2026-12-09" };
+    act(refresh);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: path })).toHaveValue(text.content));
+    expect(loadCodeDraft(location)?.content).toBe("original draft");
+    expect(loadCodeDraft({ ...location, createdAt: data.project.createdAt })).toBeNull();
   });
 
   it("refreshes the open file without replacing a dirty draft, even when it disappears", async () => {

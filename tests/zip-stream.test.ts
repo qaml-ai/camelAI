@@ -32,6 +32,27 @@ it.each(["/root", "../file", "app/../file", "a\\b"])("rejects unsafe ZIP entry %
   await expect(new Response(createZipStream([member(name)])).arrayBuffer()).rejects.toThrow("Unsafe ZIP entry name");
 });
 
+it("errors at the aggregate byte cap and cancels the growing source", async () => {
+  const cancel = vi.fn();
+  let remainingChunks = 3;
+  const growing = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (remainingChunks-- > 0) controller.enqueue(new Uint8Array(2));
+      else controller.close();
+    },
+    cancel,
+  });
+  const later = vi.fn(async () => null);
+  const zip = createZipStream([
+    member("first", "abcde"),
+    { name: "growing", modifiedAt, open: async () => growing },
+    { name: "later", modifiedAt, open: later },
+  ], { maxTotalBytes: 6 });
+  await expect(new Response(zip).arrayBuffer()).rejects.toThrow("Archive exceeded its size limit");
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(later).not.toHaveBeenCalled();
+});
+
 it("opens on demand and cancels the current file when its consumer stops", async () => {
   const cancel = vi.fn();
   const first = vi.fn(async () => new ReadableStream<Uint8Array>({ cancel }));

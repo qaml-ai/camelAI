@@ -13,6 +13,7 @@ import {
   detectLineSeparator,
   filterCodeTree,
   formatCodeBytes,
+  mergeDeployRequestIntoDraft,
   pickDefaultCodeFile,
   type CodeTreeEntry,
 } from "@/lib/project-code";
@@ -148,5 +149,16 @@ describe("project code tree", () => {
     expect(codeRawFileUrl("a/b", "P #", "/a/b+c")).toBe(base + "/code/raw?path=%2Fa%2Fb%2Bc");
     expect(codeRawFileUrl("a/b", "P #", "a/b+c")).toBe(base + "/code/raw?path=%2Fa%2Fb%2Bc");
     expect(appProjectUrl("a/b", "x y")).toBe("/api/workspaces/a%2Fb/apps/x%20y/project");
+  });
+});
+
+describe("mergeDeployRequestIntoDraft", () => {
+  it.each([
+    ["", "Deploy this app"],
+    [" \t\n", "Deploy this app"],
+    ["  Existing draft \n", "  Existing draft\n\nDeploy this app"],
+    ["Existing draft\n\nDeploy this app\n", "Existing draft\n\nDeploy this app\n"],
+  ])("merges a deploy request into %j", (current, expected) => {
+    expect(mergeDeployRequestIntoDraft(current, "Deploy this app")).toBe(expected);
   });
 });

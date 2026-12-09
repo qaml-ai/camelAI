@@ -1,8 +1,8 @@
 import type { CodeDraft } from "./project-code";
 
-type DraftLocation = { workspaceId: string; projectId: string; path: string };
-const key = ({ workspaceId, projectId, path }: DraftLocation) =>
-  `camelai:code-draft:v1:${workspaceId}:${projectId}:${path}`;
+type DraftLocation = { workspaceId: string; projectId: string; createdAt: string; path: string };
+const key = ({ workspaceId, projectId, createdAt, path }: DraftLocation) =>
+  `camelai:code-draft:v2:${workspaceId}:${projectId}:${createdAt}:${path}`;
 
 export function loadCodeDraft(location: DraftLocation): (CodeDraft & { savedAt: number }) | null {
   if (typeof window === "undefined") return null;

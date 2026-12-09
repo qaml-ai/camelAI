@@ -705,7 +705,11 @@ async function sendRuntimeTurn(
     const attach = v2 ? attachV2Uploads : attachUploads;
     const files = (row.agentId ? Promise.resolve(row.agentId) : configured)
       .then((id) => timed(timings, "uploads", () => attach(env, context, id, input.clientMessageId, text)));
-    const userEdits = workspaceFiles.readUserCodeEditsForThread({ threadId: context.threadId, isNewThread: !input.row.agentId, clientMessageId: input.clientMessageId })
+    const userEdits = workspaceFiles.readUserCodeEditsForThread({
+      threadId: context.threadId,
+      threadCreatedAt: run.threadCreatedAt ?? input.row.createdAt,
+      clientMessageId: input.clientMessageId,
+    })
       .catch((error) => {
         recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "send", ...context, error });
         return { latestSeq: null, edits: [] };

@@ -193,7 +193,6 @@ async function ensureProxyOrgs(
     let org: Organization | null = orgId
       ? await authEnv.ORG.get(authEnv.ORG.idFromName(orgId)).getInfo()
       : null;
-    let workspaceId: string | null = null;
 
     if (!org) {
       if (candidate.role !== "admin" && !candidate.initializesOrg) {
@@ -213,7 +212,6 @@ async function ensureProxyOrgs(
       );
       org = created.org;
       orgId = org.id;
-      workspaceId = created.defaultWorkspaceId;
     }
     const orgBan = await isOrgBanned(authEnv.APP_KV, { orgId: org.id });
     if (orgBan) {
@@ -231,25 +229,6 @@ async function ensureProxyOrgs(
       if (updatedOrg) org = updatedOrg;
     }
     const userStub = authEnv.USER.get(authEnv.USER.idFromName(userId));
-    if (!workspaceId) {
-      const [workspaces, userOrgs] = await Promise.all([
-        orgStub.getWorkspaces(),
-        userStub.getOrgs(),
-      ]);
-      const activeWorkspaces = workspaces.filter(
-        (workspace) => !workspace.archived,
-      );
-      // Prefer the user's recorded last workspace so repeated silent logins do
-      // not reset them to the org default.
-      const lastWorkspaceId = userOrgs.find(
-        (entry) => entry.org_id === org.id,
-      )?.last_workspace_id;
-      workspaceId =
-        activeWorkspaces.find((workspace) => workspace.id === lastWorkspaceId)
-          ?.id ??
-        activeWorkspaces[0]?.id ??
-        null;
-    }
     const existingMember = await orgStub.getMember(userId);
     if (!existingMember) {
       await orgStub.addMember(userId, candidate.role, provider.membershipSource);
@@ -263,6 +242,13 @@ async function ensureProxyOrgs(
         provider.membershipSource,
       );
     }
+    const [workspaces, userOrgs] = await Promise.all([
+      orgStub.listUserWorkspaces(userId),
+      userStub.getOrgs(),
+    ]);
+    const remembered = userOrgs.find((entry) => entry.org_id === org.id)?.last_workspace_id;
+    const workspace = workspaces.find((entry) => entry.id === remembered) ?? workspaces[0];
+    const workspaceId = workspace?.id ?? null;
     if (!(await userStub.hasOrg(org.id))) {
       await userStub.addOrg(org.id, candidate.role, workspaceId);
     } else if (existingMember?.role !== "owner") {

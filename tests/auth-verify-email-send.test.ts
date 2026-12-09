@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const requireAuthContextMock = vi.fn();
+const requireUserContextMock = vi.fn();
 const getEnvMock = vi.fn();
 const sendUserVerificationEmailMock = vi.fn();
 
 vi.mock("@/lib/auth.server", () => ({
-  requireAuthContext: requireAuthContextMock,
+  requireUserContext: requireUserContextMock,
 }));
 
 vi.mock("@/lib/cloudflare.server", () => ({
@@ -29,7 +29,7 @@ describe("auth verify-email send route", () => {
       }),
     };
 
-    requireAuthContextMock.mockResolvedValue({
+    requireUserContextMock.mockResolvedValue({
       user: { id: "user_123", email: "test@example.com" },
     });
     getEnvMock.mockReturnValue({

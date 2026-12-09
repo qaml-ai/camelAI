@@ -43,6 +43,20 @@ import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-w
 import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
 import { action as accept } from "../../../src/routes/api/invitations.$orgId.$invitationId";
 
+import { loader as appLayout } from "../../../src/routes/_app";
+import { loader as onboarding } from "../../../src/routes/_onboarding";
+import { loader as welcome } from "../../../src/routes/_onboarding.welcome";
+import { loader as login } from "../../../src/routes/_auth";
+import { action as complete } from "../../../src/routes/api/onboarding.complete";
+import { action as resendVerification } from "../../../src/routes/api/auth.verify-email.send";
+import { action as deleteInvitation } from "../../../src/routes/api/orgs.$id.invite";
+import { getSignedSessionFromRequest } from "../src/cookies";
+import { ensureDefaultOrgWorkspace } from "../src/services/oauth";
+import { getOrgBanIdKey } from "../src/ban-list";
+import { handleWorkerAuth } from "../src/routes/worker-auth";
+import { createAuthState, getAuthState, validateAndConsumeAuthToken } from "../src/worker-auth";
+import { createAccessJwt, createPomeriumJwt } from "../../../tests/helpers/access-jwt";
+
 // Agent creation is an external call. Keep the real model routing, runtime-row pin and group write.
 vi.mock("../../../src/lib/runtime-threads.server", async importOriginal => ({
   ...await importOriginal<typeof import("../../../src/lib/runtime-threads.server")>(),
@@ -107,6 +121,24 @@ async function fixture(pinned: boolean, unassignedAdmin = false) {
   return { headers, id, ws, org, workspace, actor, owner, send, form, json, orgScope, wsScope, context };
 }
 
+async function inviteFixture(pinned: boolean) {
+  const invitee = await fixture(pinned);
+  const inviter = await user("Inviter");
+  const { org: { id }, defaultWorkspaceId: w1 } = await createOrg(testEnv, "Inviting team", inviter.userId);
+  const org = bindings.ORG.getByName(id);
+  const w2 = (await createWorkspace(testEnv, id, "Invited workspace", inviter.userId)).id;
+  const invite = await org.createInvitation(invitee.actor.email, "member", inviter.userId, { [w1]: "none", [w2]: "full" });
+  const params = { orgId: id, invitationId: invite.id };
+  const acceptRequest = new Request(origin + `/api/invitations/${id}/${invite.id}`, { method: "POST", headers: invitee.headers });
+  return { invitee, inviter, id, w1, w2, org, invite, acceptArgs: { request: acceptRequest, context: invitee.context, params } };
+}
+
+function responseCookie(response: Response) {
+  const cookie = response.headers.get("Set-Cookie");
+  expect(cookie).toBeTruthy();
+  return cookie!.split(";", 1)[0];
+}
+
 afterEach(() => vi.restoreAllMocks());
 
 describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "matching tab pin" }])("$mode", ({ pinned }) => {
@@ -151,6 +183,150 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     expect(await form(organizations, "/settings/organizations", { ...orgScope, intent: "leaveOrg", orgId: target.id })).toHaveProperty("success", true);
     expect(await invitedOrg.isMember(actor.userId)).toBe(false);
     expect(await bindings.ORG.getByName(id).isMember(actor.userId)).toBe(true);
+  });
+
+  it("accepts the workspace grant, shows its integrations, and continues to chat", async () => {
+    const { invitee, inviter, id, w1, w2, acceptArgs } = await inviteFixture(pinned);
+    const { actor, context } = invitee;
+    await bindings.USER.getByName(actor.userId).markEmailVerified();
+    for (const [workspace, name] of [[w1, "Private data"], [w2, "Shared data"]]) {
+      await createWorkspaceIntegration(testEnv, workspace, inviter.userId, { integration_type: "postgresql", name, config: {} });
+    }
+    const accepted = await accept(acceptArgs as never);
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ success: true, workspace: { id: w2 } });
+    const directive = tabWorkspaceHeaders(id, w2);
+    for (const [name, value] of Object.entries(directive)) expect(accepted.headers.get(name)).toBe(value);
+    const cookie = responseCookie(accepted);
+    const page = new Request(origin + "/onboarding?team=1", { headers: { Cookie: cookie, ...(pinned ? directive : {}) } });
+    expect(await getSignedSessionFromRequest(page, bindings.TOKEN_SIGNING_SECRET)).toMatchObject({ workspace_id: w2, org_id: id });
+    expect(await bindings.USER.getByName(actor.userId).getOrgs()).toContainEqual(expect.objectContaining({ org_id: id, last_workspace_id: w2 }));
+    const pageArgs = { request: page, context } as never;
+    const layout = await onboarding(pageArgs);
+    expect(layout).toMatchObject({ orgId: id, workspaceId: w2, onboardingComplete: false });
+    expect((await welcome(pageArgs)).teamContext.integrations).toEqual(["Shared data"]);
+
+    const completeHeaders = { Cookie: cookie, ...(pinned ? tabWorkspaceHeaders(layout.orgId, layout.workspaceId) : {}) };
+    const request = new Request(origin + "/api/onboarding/complete", { method: "POST", headers: completeHeaders });
+    const result = await complete({ request, context } as never);
+    expect(result.status).toBe(200);
+    const completed = await result.json<{ success: boolean; redirectTo: string }>();
+    expect(completed).toEqual({ success: true, redirectTo: "/chat" });
+    const chat = await appLayout({
+      request: new Request(origin + completed.redirectTo, { headers: completeHeaders }), context,
+    } as never);
+    expect(chat).toMatchObject({ appRouteAccessible: true, authState: {
+      currentWorkspace: { id: w2 }, onboarding: { completed_at: expect.any(Number) },
+    } });
+    if ("chatGroups" in chat) await chat.chatGroups;
+  });
+
+  it("accepts without a workspace when the only grant was archived", async () => {
+    const { invitee, inviter, id, w2, org, acceptArgs } = await inviteFixture(pinned);
+    await org.archiveWorkspaceRecord(w2, inviter.userId);
+    const accepted = await accept(acceptArgs as never);
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ success: true, workspace: null });
+    expect(accepted.headers.get("X-Camel-Workspace")).toBe("");
+    const request = new Request(origin + "/onboarding?team=1", {
+      headers: { Cookie: responseCookie(accepted), ...(pinned ? tabWorkspaceHeaders(id, null) : {}) },
+    });
+    expect(await getSignedSessionFromRequest(request, bindings.TOKEN_SIGNING_SECRET)).toMatchObject({ org_id: id, workspace_id: null });
+    expect(await onboarding({ request, context: invitee.context } as never)).toMatchObject({ orgId: id, workspaceId: null });
+  });
+
+  it("refuses acceptance into a banned org before consuming the invitation or adding membership", async () => {
+    const { invitee, org, id, invite, acceptArgs } = await inviteFixture(pinned);
+    await bindings.APP_KV.put(getOrgBanIdKey(id), JSON.stringify({ scope: "org", status: "active", target_id: id, purge_status: "pending" }));
+    const response = await accept(acceptArgs as never);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toHaveProperty("redirect", "/banned");
+    expect(await org.isMember(invitee.actor.userId)).toBe(false);
+    expect(await bindings.USER.getByName(invitee.actor.userId).hasOrg(id)).toBe(false);
+    expect(await org.getInvitation(invite.id)).not.toBeNull();
+  });
+
+  it.each(["accessible", "archived"])("declines the emailed invitation with an %s cookie org", async status => {
+    const { invitee, id, org, invite } = await inviteFixture(pinned);
+    if (status === "archived") await invitee.org.archiveOrg(invitee.actor.userId);
+    const result = await invitee.json(deleteInvitation, `/api/orgs/${id}/invite`, { invitation_id: invite.id }, { id }, "DELETE");
+    expect(result).toHaveProperty("success", true);
+    expect(await org.getInvitation(invite.id)).toBeNull();
+    expect(await org.isMember(invitee.actor.userId)).toBe(false);
+  });
+
+  it("requires org-admin access to cancel someone else's invitation", async () => {
+    const admin = await fixture(pinned);
+    const outsider = await fixture(pinned);
+    const invite = await admin.org.createInvitation("someone@example.test", "member", admin.actor.userId);
+    const params = { id: admin.id };
+    const path = `/api/orgs/${admin.id}/invite`;
+    const body = { invitation_id: invite.id };
+    const request = new Request(origin + path, { method: "DELETE", headers: outsider.headers, body: JSON.stringify(body) });
+    const refused = await deleteInvitation({ request, context: outsider.context, params } as never);
+    expect(refused.status).toBe(403);
+    expect(await admin.org.getInvitation(invite.id)).not.toBeNull();
+    expect(await admin.json(deleteInvitation, path, body, params, "DELETE")).toHaveProperty("success", true);
+    expect(await admin.org.getInvitation(invite.id)).toBeNull();
+  });
+
+  it.each(["pomerium", "cloudflare_access"] as const)("resumes private-app sign-in as the new %s identity", async source => {
+    const { actor: alice, org, id, ws, headers, context } = await fixture(pinned);
+    const bob = await user("Bob");
+    await bindings.EMAIL_TO_USER.put("email:" + bob.email, bob.userId);
+    const allowed = (await createWorkspace(testEnv, id, "Bob's workspace", alice.userId)).id;
+    await org.addMember(bob.userId, "member", alice.userId, { workspaceAccessDefault: "none", initialWorkspaceId: allowed });
+    await bindings.USER.getByName(bob.userId).addOrg(id, "member", ws); // A stale remembered workspace.
+    const host = `${crypto.randomUUID()}.example.test`;
+    const pomerium = source === "pomerium";
+    const issuer = pomerium ? host : `https://${host}`;
+    const jwksUrl = pomerium ? `https://${host}/jwks` : issuer + "/cdn-cgi/access/certs";
+    Object.assign(context.cloudflare.env, pomerium ? {
+      POMERIUM_ISSUER: issuer, POMERIUM_AUDIENCE: host, POMERIUM_JWKS_URL: jwksUrl, POMERIUM_DEFAULT_ORG_NAME: "Team",
+    } : {
+      CLOUDFLARE_ACCESS_TEAM_DOMAIN: host, CLOUDFLARE_ACCESS_AUD: host, CLOUDFLARE_ACCESS_DEFAULT_ORG_NAME: "Team",
+    });
+    await bindings.APP_KV.put(`${source}:org:${issuer}:default:Team`, id);
+    const { token, publicJwk } = await (pomerium ? createPomeriumJwt : createAccessJwt)({
+      iss: issuer, aud: host, sub: bob.userId, email: bob.email, exp: Math.floor(Date.now() / 1000) + 600,
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === jwksUrl) return Response.json({ keys: [publicJwk] });
+      if (!pomerium && url === issuer + "/cdn-cgi/access/get-identity") return Response.json({ user_uuid: bob.userId });
+      throw new Error("Unexpected proxy URL: " + url);
+    });
+    const oldSession = await createSignedSession(bindings.TOKEN_SIGNING_SECRET, {
+      auth_source: source, user_email: alice.email, user_id: alice.userId, org_id: id, workspace_id: ws, created_at: Date.now(),
+    });
+    const proxyHeaders = { ...headers, [pomerium ? "X-Pomerium-Jwt-Assertion" : "Cf-Access-Jwt-Assertion"]: token,
+      Cookie: "__Host-chiridion_session_v3=" + oldSession };
+    const state = await createAuthState(bindings.APP_KV, { script_name: "private", return_url: "https://private.example.test", required_org_id: id });
+    const continuation = "/auth/worker?state=" + state;
+    const workerAuth = (req: Request) => handleWorkerAuth({ req, url: new URL(req.url), env: context.cloudflare.env } as never);
+    const first = await workerAuth(new Request(origin + continuation, { headers: proxyHeaders }));
+    expect(first.status).toBe(302);
+    const loginUrl = new URL(first.headers.get("Location")!);
+    expect(loginUrl.pathname).toBe("/login");
+    expect(loginUrl.searchParams.get("redirect")).toBe(continuation);
+    expect(await getAuthState(bindings.APP_KV, state)).toHaveProperty("required_org_id", id);
+
+    const resumed = await login({ request: new Request(loginUrl, { headers: proxyHeaders }), context } as never).catch(error => error);
+    expect(resumed).toBeInstanceOf(Response);
+    expect(resumed.status).toBe(302);
+    expect(resumed.headers.get("Location")).toBe(continuation);
+    const next = new Request(origin + continuation, { headers: { ...proxyHeaders, Cookie: responseCookie(resumed) } });
+    expect(await getSignedSessionFromRequest(next, bindings.TOKEN_SIGNING_SECRET)).toMatchObject({
+      user_id: bob.userId, user_email: bob.email, auth_source: source, org_id: id, workspace_id: allowed,
+    });
+    expect(await org.getWorkspaceAccess(ws, bob.userId)).toBe("none");
+    const signedIn = await workerAuth(next);
+    expect(signedIn.status).toBe(302);
+    const callback = new URL(signedIn.headers.get("Location")!);
+    expect(callback.origin + callback.pathname).toBe("https://private.example.test/__chiridion_auth/callback");
+    expect(callback.searchParams.get("state")).toBe(state);
+    expect(await validateAndConsumeAuthToken(bindings.APP_KV, callback.searchParams.get("token")!)).toMatchObject({ user_id: bob.userId, org_id: id });
+    expect(await getAuthState(bindings.APP_KV, state)).toBeNull();
   });
 
   it("creates and archives an in-page workspace", async () => {
@@ -606,4 +782,46 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     expect(await config()).toMatchObject({ status: "disconnected" });
     expect(active).toBe(false);
   });
+});
+
+it("recovers onboarding when the rendered workspace is revoked before Continue to chat", async () => {
+  const { invitee, inviter, id, w1, w2, org, acceptArgs } = await inviteFixture(true);
+  const { actor, context } = invitee;
+  const cookie = responseCookie(await accept(acceptArgs as never));
+  const loadPage = () => ({ request: new Request(origin + "/onboarding?team=1", { headers: { Cookie: cookie } }), context } as never);
+  const initial = await onboarding(loadPage());
+  expect(initial.workspaceId).toBe(w2);
+  await createWorkspaceIntegration(testEnv, w2, inviter.userId, { integration_type: "postgresql", name: "Now private", config: {} });
+  await org.setWorkspaceAccess(w1, actor.userId, "full", inviter.userId);
+  await org.setWorkspaceAccess(w2, actor.userId, "none", inviter.userId);
+  const post = (path: string, workspaceId: string | null) => ({
+    request: new Request(origin + path, { method: "POST", headers: { Cookie: cookie, ...tabWorkspaceHeaders(id, workspaceId) } }), context,
+  } as never);
+  const refused = await complete(post("/api/onboarding/complete", initial.workspaceId)).catch(error => error);
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toHaveProperty("code", "tab_workspace_unavailable");
+  const mail = { send: vi.fn(async () => ({ messageId: "test" })) };
+  Object.assign(context.cloudflare.env, { EMAIL: mail, EMAIL_FROM_ADDRESS: "verify@example.test" });
+  expect((await resendVerification(post("/api/auth/verify-email/send", initial.workspaceId))).status).toBe(200);
+
+  expect(mail.send).toHaveBeenCalledWith(expect.objectContaining({ to: actor.email }));
+  await bindings.USER.getByName(actor.userId).markEmailVerified();
+
+  // The page reloads with the same signed cookie, which still names the revoked workspace.
+  const reloaded = loadPage();
+  const layout = await onboarding(reloaded);
+  expect(layout.workspaceId).toBe(w1);
+  expect((await welcome(reloaded)).teamContext.integrations).toEqual([]);
+  const result = await complete(post("/api/onboarding/complete", layout.workspaceId));
+  expect(result.status).toBe(200);
+  expect(await result.json()).toEqual({ success: true, redirectTo: "/chat" });
+});
+
+it("selects an accessible workspace on OAuth login when the remembered one was denied", async () => {
+  const { id, org, ws, actor } = await fixture(false);
+  const next = await createWorkspace(testEnv, id, "Remaining workspace", actor.userId);
+  await org.setWorkspaceAccess(ws, actor.userId, "none", actor.userId);
+  expect(await ensureDefaultOrgWorkspace(bindings, actor.userId, "Member")).toEqual({ orgId: id, workspaceId: next.id });
+  await org.archiveWorkspaceRecord(next.id, actor.userId);
+  expect(await ensureDefaultOrgWorkspace(bindings, actor.userId, "Member")).toEqual({ orgId: id, workspaceId: null });
 });

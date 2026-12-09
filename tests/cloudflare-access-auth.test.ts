@@ -38,7 +38,7 @@ function authEnvWithExistingOrg() {
   ]);
   const orgStub = {
     getInfo: vi.fn(async () => ({ id: "org-austin", name: "Austin" })),
-    getWorkspaces: vi.fn(async () => [{ id: "workspace-austin", archived: false }]),
+    listUserWorkspaces: vi.fn(async () => [{ id: "workspace-austin", archived: false }]),
     getMember: vi.fn(async () => ({ role: "member" })),
     addMember: vi.fn(async () => undefined),
     updateMemberRole: vi.fn(async () => undefined),
@@ -83,7 +83,7 @@ function authEnvWithExistingOrg() {
 function authEnvWithMissingOrg() {
   const createdOrgStub = {
     getInfo: vi.fn(async () => ({ id: "org-created", name: "Austin" })),
-    getWorkspaces: vi.fn(async () => [{ id: "workspace-created", archived: false }]),
+    listUserWorkspaces: vi.fn(async () => [{ id: "workspace-created", archived: false }]),
     getMember: vi.fn(async () => ({ role: "member" })),
     addMember: vi.fn(async () => undefined),
     updateMemberRole: vi.fn(async () => undefined),
@@ -871,7 +871,7 @@ describe("Cloudflare Access auth", () => {
       sub: "access-user",
     });
     const { env, orgStub, userStub } = authEnvWithExistingOrg();
-    orgStub.getWorkspaces.mockResolvedValue([
+    orgStub.listUserWorkspaces.mockResolvedValue([
       { id: "workspace-austin", archived: false },
       { id: "workspace-second", archived: false },
     ]);

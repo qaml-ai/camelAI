@@ -99,6 +99,10 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
   if (proxyValidation === 'unavailable') {
     return text('Identity proxy validation is temporarily unavailable', 503);
   }
+  if (proxyValidation === 'identity_changed' ||
+      (proxyValidation === 'invalid' && session.auth_source !== ENTERPRISE_OIDC_AUTH_SOURCE)) {
+    return loginRedirect(url);
+  }
   if (proxyValidation !== 'valid') {
     let switchOrg: { name: string; slug: string; returnPath: string } | undefined;
     if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {

@@ -637,8 +637,9 @@ export async function getUserContext(
 export async function requireUserContext(
   request: Request,
   context: AppLoadContext,
+  options?: { cookieOnly: true },
 ): Promise<UserContext> {
-  const userContext = await getUserContext(request, context);
+  const userContext = await getUserContext(request, context, options);
 
   if (!userContext) {
     const url = new URL(request.url);

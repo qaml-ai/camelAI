@@ -461,7 +461,9 @@ export async function acceptInvitation(
   invitationId: string,
   userId: string
 ): Promise<boolean> {
-  return prodAcceptInvitation(env as unknown as AuthEnv, orgId, invitationId, userId);
+  const request = new Request(`https://camelai.test/api/invitations/${orgId}/${invitationId}`, { method: "POST" });
+  const accepted = await prodAcceptInvitation(request, env as unknown as AuthEnv, { user_id: userId, org_id: orgId }, orgId, invitationId);
+  return accepted !== null;
 }
 
 export async function deleteInvitation(

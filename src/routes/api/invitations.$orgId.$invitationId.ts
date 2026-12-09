@@ -7,10 +7,8 @@ import { createSessionCookieHeader } from '@/lib/cookies.server';
 import {
   acceptInvitation,
   getInvitation,
-  listOrgWorkspaces,
   switchSessionOrg,
 } from '@/lib/auth-do';
-import { requireAccessMappedOrg } from '@/lib/cloudflare-access-auth.server';
 
 export { tabWorkspaceActionHeaders as headers } from "@/lib/tab-workspace";
 
@@ -83,34 +81,12 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       return Response.json({ error: 'Invitation email does not match current user' }, { status: 403 });
     }
 
-    // Reject before mutating: accepting an invite to an org outside the live
-    // Access identity would create a membership the user can never use.
-    const accessDenied = await requireAccessMappedOrg(request, env, session, orgId);
-    if (accessDenied) return accessDenied;
-
-    const accepted = await acceptInvitation(authEnv, orgId, invitationId, session.user_id);
+    const accepted = await acceptInvitation(request, env, session, orgId, invitationId);
     if (!accepted) {
       return Response.json({ error: 'Invitation not found' }, { status: 404 });
     }
-
-    const workspaces = await listOrgWorkspaces(authEnv, orgId);
-    const workspaceId = workspaces[0]?.id ?? null;
-
-    // Re-sign session with new org and return updated cookie
-    const currentSessionData = {
-      user_id: session.user_id,
-      org_id: session.org_id,
-      workspace_id: session.workspace_id,
-      created_at: session.created_at,
-      last_accessed: session.created_at,
-      expires_at: session.expires_at,
-      sso_connection_id: session.sso_connection_id,
-      sso_config_version: session.sso_config_version,
-      user_name: session.user_name,
-      user_email: session.user_email,
-      auth_source: session.auth_source ?? null,
-    };
-    const signedToken = await switchSessionOrg(authEnv, currentSessionData, orgId, workspaceId);
+    const { workspaceId } = accepted;
+    const signedToken = await switchSessionOrg(authEnv, session, orgId, workspaceId);
 
     return Response.json(
       {

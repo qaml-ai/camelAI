@@ -1,3 +1,4 @@
+import { orgEntryBeforeMembershipDenial } from "./org-entry.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
 import { mintDoRpcCapability } from "./do-rpc-capability";
 import type {
@@ -1640,18 +1641,19 @@ export async function getInvitation(
 }
 
 export async function acceptInvitation(
+  request: Request,
   env: AuthEnv,
+  session: Pick<SessionData, "user_id" | "org_id" | "user_email" | "auth_source">,
   orgId: string,
   invitationId: string,
-  userId: string,
-): Promise<boolean> {
+): Promise<{ workspaceId: string | null } | null> {
+  const userId = session.user_id;
   if (userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX) &&
       await env.USER.get(env.USER.idFromName(userId)).getScanLoginAccount()) {
-    return false;
+    return null;
   }
-  // Validate invitation exists and org is not archived
-  const validatedInvitation = await getInvitation(env, orgId, invitationId);
-  if (!validatedInvitation) return false;
+  const denial = await orgEntryBeforeMembershipDenial(request, env, session, orgId);
+  if (denial) throw denial;
 
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
   const existingMember = await orgStub.getMember(userId);
@@ -1659,14 +1661,12 @@ export async function acceptInvitation(
     invitationId,
     userId,
   );
-  if (!acceptedInvitation) return false;
-
-  const workspaces = await listOrgWorkspaces(env, orgId);
-  const lastWorkspaceId = workspaces[0]?.id ?? null;
+  if (!acceptedInvitation) return null;
 
   // Apply workspace access from invitation for new members; do not overwrite
   // an existing member's (or owner's) workspace permissions on re-acceptance.
   if (!existingMember) {
+    const workspaces = await listOrgWorkspaces(env, orgId);
     const presetAccess = acceptedInvitation.workspace_access;
     await Promise.all(
       workspaces.map(async (ws) => {
@@ -1687,19 +1687,16 @@ export async function acceptInvitation(
     );
   }
 
+  const accessible = await listUserWorkspaces(env, userId, orgId);
+  const workspaceId = accessible[0]?.id ?? null;
   const userStub = env.USER.get(env.USER.idFromName(userId));
-  if (existingMember) {
-    if (await userStub.hasOrg(orgId)) {
-      await userStub.updateOrgRole(orgId, acceptedInvitation.role);
-    } else {
-      await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
-    }
+  if (existingMember && await userStub.hasOrg(orgId)) {
+    await userStub.updateOrgRole(orgId, acceptedInvitation.role);
   } else {
-    await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
+    await userStub.addOrg(orgId, acceptedInvitation.role, workspaceId);
   }
   await userStub.setOrphaned(false);
-
-  return true;
+  return { workspaceId };
 }
 
 export async function getOrgInvitations(

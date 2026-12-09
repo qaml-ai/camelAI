@@ -114,6 +114,7 @@ import {
   normalizePreviewSessionState,
 } from "@/components/chat-preview/chat-preview-shell";
 import { useConnectionSetupResponse } from "@/components/chat-preview/use-connection-setup-response";
+import { ProjectCodeLeaveGuardProvider, useProjectCodeLeaveGuard } from "@/components/project-code/lazy";
 import { useChatPreviewRenderState } from "@/components/chat-preview/use-chat-preview-render-state";
 import {
   arePreviewSessionsExactlyEqual,
@@ -122,6 +123,7 @@ import {
 import {
   getPreviewTabId,
   shouldAutoRefreshFilePreview,
+  supportsProjectCodeView,
 } from "@/components/preview-panel/preview-utils";
 import { cn } from "@/lib/utils";
 import { CAMEL_CODE_LLM_MODEL } from "@/lib/llm-provider-config";
@@ -683,7 +685,11 @@ const CHAT_SCROLL_CONTAINER_STYLE = {
   overflowAnchor: "none",
 } as CSSProperties;
 
-export default function Chat({
+export default function Chat(props: ChatProps) {
+  return <ProjectCodeLeaveGuardProvider><ChatBody {...props} /></ProjectCodeLeaveGuardProvider>;
+}
+
+function ChatBody({
   threadId,
   workspaceId,
   initialMessages,
@@ -742,6 +748,7 @@ export default function Chat({
   );
   const navigate = useNavigate();
   const location = useLocation();
+  const { confirmLeave } = useProjectCodeLeaveGuard();
   const locationPathname = location.pathname;
   const locationSearch = location.search;
   const locationHash = location.hash;
@@ -1644,6 +1651,7 @@ export default function Chat({
   const [tabNotebookViewModes, setTabNotebookViewModes] = useState<
     Record<string, "report" | "notebook">
   >({});
+  const [tabCodeRefreshKeys, setTabCodeRefreshKeys] = useState<Record<string, number>>({});
   const [tabFileViewModes, setTabFileViewModes] = useState<
     Record<string, "preview" | "source">
   >({});
@@ -1815,6 +1823,7 @@ export default function Chat({
 
     setTabIframeKeys({});
     setTabFilePreviewKeys({});
+    setTabCodeRefreshKeys({});
     setTabNotebookViewModes({});
     setTabFileViewModes({});
     setTabNotebookStates({});
@@ -2611,15 +2620,17 @@ export default function Chat({
     [activeTabId],
   );
 
+  const activeCodeView = fileViewMode === "source" && !!previewTarget && supportsProjectCodeView(previewTarget);
   const setActiveFileViewMode = useCallback(
-    (mode: "preview" | "source") => {
+    async (mode: "preview" | "source") => {
       if (!activeTabId) return;
+      if (mode === "preview" && activeCodeView && !await confirmLeave()) return;
       setTabFileViewModes((prev) => ({
         ...prev,
         [activeTabId]: mode,
       }));
     },
-    [activeTabId],
+    [activeTabId, activeCodeView, confirmLeave],
   );
 
   const syncPreviewTabsStateBestEffort = useCallback(
@@ -2678,6 +2689,12 @@ export default function Chat({
         delete next[tabId];
         return next;
       });
+      setTabCodeRefreshKeys((prev) => {
+        if (!(tabId in prev)) return prev;
+        const next = { ...prev };
+        delete next[tabId];
+        return next;
+      });
       setTabFileViewModes((prev) => {
         if (!(tabId in prev)) return prev;
         const next = { ...prev };
@@ -2725,7 +2742,9 @@ export default function Chat({
   );
 
   const selectTab = useCallback(
-    (tabId: string) => {
+    async (tabId: string) => {
+      if (tabId === activeTabIdRef.current) return;
+      if (activeCodeView && !await confirmLeave()) return;
       const nextActiveTab = previewTabsRef.current.find(
         (tab) => tab.id === tabId,
       );
@@ -2733,11 +2752,12 @@ export default function Chat({
       setLocalPreviewSessionState(previewTabsRef.current, tabId);
       syncPreviewTabsStateBestEffort(previewTabsRef.current, tabId);
     },
-    [setLocalPreviewSessionState, syncPreviewTabsStateBestEffort],
+    [activeCodeView, confirmLeave, setLocalPreviewSessionState, syncPreviewTabsStateBestEffort],
   );
 
   const closeTab = useCallback(
-    (tabId: string) => {
+    async (tabId: string) => {
+      if (tabId === activeTabIdRef.current && activeCodeView && !await confirmLeave()) return;
       const prevTabs = previewTabsRef.current;
       const closingTabIndex = prevTabs.findIndex((tab) => tab.id === tabId);
       if (closingTabIndex === -1) return;
@@ -2764,6 +2784,8 @@ export default function Chat({
       setLocalPreviewSessionState,
       syncPreviewTabsStateBestEffort,
       cleanupClosedTabState,
+      activeCodeView,
+      confirmLeave,
     ],
   );
 
@@ -4344,6 +4366,7 @@ export default function Chat({
     setLocalPreviewSessionState([], null);
     setTabIframeKeys({});
     setTabFilePreviewKeys({});
+    setTabCodeRefreshKeys({});
     setTabNotebookViewModes({});
     setTabFileViewModes({});
     setTabAppLoading({});
@@ -4602,14 +4625,38 @@ export default function Chat({
     orgSlug: resolvedOrgSlug,
   });
 
+  const bumpCodeRefreshKey = useCallback((id: string) => {
+    setTabCodeRefreshKeys((keys) => ({ ...keys, [id]: (keys[id] ?? 0) + 1 }));
+  }, []);
+  const wasStreaming = useRef(isStreaming);
+  useEffect(() => {
+    if (wasStreaming.current && !isStreaming && activeTabId) bumpCodeRefreshKey(activeTabId);
+    wasStreaming.current = isStreaming;
+  }, [isStreaming, activeTabId, bumpCodeRefreshKey]);
+
+  const handleRequestDeploy = useCallback((message: string) => {
+    inputRef.current = message;
+    setInput(message);
+    if (isMobile) setMobileView("chat");
+    requestAnimationFrame(() => {
+      const textarea = composerTextareaRef.current;
+      textarea?.scrollIntoView({ block: "nearest" });
+      textarea?.focus({ preventScroll: true });
+    });
+  }, [isMobile, setInput]);
+
   const handlePreviewRefresh = useCallback(() => {
+    if (activeCodeView && activeTabId) {
+      bumpCodeRefreshKey(activeTabId);
+      return;
+    }
     if (!previewTarget || previewTarget.kind === "runtime_artifact") return;
     if (previewTarget.kind === "app") {
       refreshActiveIframe();
       return;
     }
     refreshActiveFilePreview();
-  }, [previewTarget, refreshActiveIframe, refreshActiveFilePreview]);
+  }, [activeCodeView, activeTabId, bumpCodeRefreshKey, previewTarget, refreshActiveIframe, refreshActiveFilePreview]);
 
   const handlePreviewOpenElsewhere = useCallback(() => {
     if (!previewTarget || previewTarget.kind === "runtime_artifact") return;
@@ -4641,6 +4688,9 @@ export default function Chat({
   }, [readOnly, previewTarget, threadId, appIsPublic, isAdmin, setAppIsPublic]);
   const previewPanelBody = (
     <PreviewPanelShell
+      workspaceId={resolvedWorkspaceId ?? null}
+      codeRefreshKeys={tabCodeRefreshKeys}
+      onRequestDeploy={readOnly ? null : handleRequestDeploy}
       previewTabs={previewTabs}
       activeTabId={activeTabId}
       previewTarget={previewTarget}

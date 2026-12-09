@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import {
   Breadcrumb,
@@ -21,9 +21,10 @@ interface BreadcrumbItemData {
 interface PageHeaderProps {
   breadcrumbs: BreadcrumbItemData[];
   className?: string;
+  actions?: ReactNode;
 }
 
-export function PageHeader({ breadcrumbs, className }: PageHeaderProps) {
+export function PageHeader({ breadcrumbs, className, actions }: PageHeaderProps) {
   return (
     <header className={cn("sticky top-0 z-30 shrink-0 bg-background", className)}>
       <div className="flex h-12 items-center gap-2 px-4">
@@ -51,6 +52,7 @@ export function PageHeader({ breadcrumbs, className }: PageHeaderProps) {
             ))}
           </BreadcrumbList>
         </Breadcrumb>
+        {actions && <div className="ml-auto flex items-center gap-1.5">{actions}</div>}
       </div>
     </header>
   );

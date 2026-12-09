@@ -11,7 +11,8 @@ import {
   PreviewToolbar,
   type OpenElsewhereKind,
 } from "@/components/preview-panel/preview-toolbar";
-import { getPreviewTabId } from "@/components/preview-panel/preview-utils";
+import { LazyAppCodeView, LazyProjectCodeView } from "@/components/project-code/lazy";
+import { getPreviewTabId, supportsProjectCodeView } from "@/components/preview-panel/preview-utils";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 
@@ -281,6 +282,9 @@ export type TabRenderState = {
 };
 
 interface PreviewPanelShellProps {
+  workspaceId: string | null;
+  codeRefreshKeys: Record<string, number>;
+  onRequestDeploy?: ((message: string) => void) | null;
   previewTabs: PreviewTab[];
   activeTabId: string | null;
   previewTarget: PreviewTarget | null;
@@ -309,6 +313,9 @@ interface PreviewPanelShellProps {
 }
 
 export const PreviewPanelShell = memo(function PreviewPanelShell({
+  workspaceId,
+  codeRefreshKeys,
+  onRequestDeploy,
   previewTabs,
   activeTabId,
   previewTarget,
@@ -338,6 +345,17 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
 
   const activeTabState = tabRenderStates.find((s) => s.tabId === activeTabId);
   const isNotebookPreview = activeTabState?.isNotebookPreview ?? false;
+  const target = activeTabState?.target;
+  let codeView: ReactNode = null;
+  if (target && activeTabState.fileViewMode === "source" && !isNotebookPreview && supportsProjectCodeView(target)) {
+    const refreshKey = codeRefreshKeys[activeTabId];
+    if (target.kind === "app" && workspaceId) {
+      codeView = <LazyAppCodeView workspaceId={workspaceId} scriptName={target.scriptName} refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
+    } else if (target.kind === "file" && target.project) {
+      codeView = <LazyProjectCodeView workspaceId={target.workspaceId} projectRef={target.project}
+        initialPath={"/" + target.path.replace(/^\/+/, "")} layout="panel" refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
+    }
+  }
 
   return (
     <>
@@ -375,7 +393,7 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
           key={activeTabState.tabId}
           className="flex-1 min-h-0 overflow-hidden"
         >
-          {activeTabState.target.kind === "runtime_artifact" ? (
+          {codeView ?? (activeTabState.target.kind === "runtime_artifact" ? (
             <RuntimeArtifactPreviewContent target={activeTabState.target} />
           ) : activeTabState.target.kind === "app" ? (
             activeTabState.isLoading ? (
@@ -427,7 +445,7 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
                 }
               />
             </div>
-          )}
+          ))}
         </div>
       ) : null}
     </>

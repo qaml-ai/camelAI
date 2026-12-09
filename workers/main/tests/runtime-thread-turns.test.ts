@@ -10,6 +10,7 @@ import { env } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
+import { WorkspaceFilesystemClient } from "../src/workspace-filesystem-do";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
@@ -178,11 +179,51 @@ describe("startRuntimeTurn", () => {
     expect(await setup.orgStub.getThreadRuntime(fresh.id)).toMatchObject({ pendingFirstMessage: null });
   });
 
+  it("acks prior edits silently on a new thread, then delivers pending edits only on an accepted prompt", async () => {
+    const setup = await runtimeThread();
+    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
+    const project = await fs.createProject({ name: "my-app", description: "Project with user edits" });
+    const edit = { projectId: project.id, projectName: project.name, path: "/old", userId: setup.sender.userId };
+    await fs.recordUserCodeEdit(edit);
+    const first = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_code_edits" }, { status: 201 }) });
+    expect(await send(setup, "hello", "cm_first")).toMatchObject({ status: "accepted" });
+    expect(first.find(call => call.path.endsWith("/prompt"))?.body.text).toBe("hello");
+    const read = () => fs.readUserCodeEditsForThread({ threadId: setup.threadId, isNewThread: false });
+    expect((await read()).edits).toEqual([]);
+    await fs.recordUserCodeEdit({ ...edit, path: "/src/App.tsx" });
+    const busy = fakeRuntime({ "POST /v1/agents/agt_code_edits/prompt": () => Response.json({ error: "busy" }, { status: 429 }) });
+    expect(await send(setup, "again", "cm_busy")).toMatchObject({ status: "busy" });
+    expect((await read()).edits).toHaveLength(1);
+    await fs.recordUserCodeEdit({ ...edit, path: "/next.ts" });
+    const originalText = busy.find(call => call.path.endsWith("/prompt"))?.body.text;
+    expect(originalText).toContain("again\n\n<camelai system message>Since your last turn, the user edited these project files themselves in the Code view: my-app: src/App.tsx.");
+    const retry = fakeRuntime();
+    expect(await send(setup, "again", "cm_busy")).toMatchObject({ status: "accepted" });
+    expect(retry.find(call => call.path.endsWith("/prompt"))?.body.text).toBe(originalText);
+    expect((await read()).edits.map(edit => edit.path)).toEqual(["/next.ts"]);
+    const next = fakeRuntime();
+    expect(await send(setup, "next", "cm_next")).toMatchObject({ status: "accepted" });
+    expect(next.find(call => call.path.endsWith("/prompt"))?.body.text).toContain("Code view: my-app: next.ts.");
+    expect((await read()).edits).toEqual([]);
+  });
+
+  it("sends the original prompt when the edit log is unavailable", async () => {
+    const setup = await runtimeThread();
+    vi.spyOn(WorkspaceFilesystemClient.prototype, "readUserCodeEditsForThread").mockRejectedValue(new Error("storage unavailable"));
+    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
+    const calls = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_missing_log" }, { status: 201 }) });
+    expect(await send(setup, "hello", "cm_missing_log")).toMatchObject({ status: "accepted" });
+    expect(calls.find(call => call.path.endsWith("/prompt"))?.body.text).toBe("hello");
+    expect(ack).not.toHaveBeenCalled();
+  });
+
   it("creates the thread's agent on the first send and prompts it as the sender", async () => {
     const setup = await runtimeThread();
+    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
     const calls = fakeRuntime();
     const result = await send(setup, "Hello runtime", "cm_1");
     expect(result).toMatchObject({ status: "accepted", requestId: "cm_1", agentId: "agt_1" });
+    expect(ack).toHaveBeenCalledExactlyOnceWith({ threadId: setup.threadId, clientMessageId: "cm_1", seq: 0 });
 
     const create = calls.find((call) => call.method === "POST" && call.path === "/v1/agents")!;
     expect(create.headers.get("idempotency-key")).toBe(`thread_${setup.threadId}`);

@@ -29,6 +29,7 @@ import {
   getTabIcon,
   getToolbarFileType,
   supportsPreviewSourceToggle,
+  supportsProjectCodeView,
 } from './preview-utils';
 import { PreviewSourceToggle, type PreviewSourceMode } from './preview-source-toggle';
 
@@ -455,12 +456,17 @@ function PreviewToolbarComponent({
   onNotebookReportPdfDownload,
 }: PreviewToolbarProps) {
   const fileType = getToolbarFileType(activeTarget);
+  const hasCodeView = supportsProjectCodeView(activeTarget);
   const isRuntimeArtifact = activeTarget.kind === 'runtime_artifact';
 
   return (
     <div className="flex items-center gap-1 border-b border-border px-3 py-1.5">
       {!isRuntimeArtifact ? (
-        <ToolbarButton icon={RefreshCw} tooltip="Refresh" onClick={onRefresh} />
+        <ToolbarButton
+          icon={RefreshCw}
+          tooltip={hasCodeView && fileViewMode === 'source' ? 'Reload files' : 'Refresh'}
+          onClick={onRefresh}
+        />
       ) : null}
       {!isRuntimeArtifact && fileType === 'notebook' ? (
         <PreviewSourceToggle
@@ -470,9 +476,10 @@ function PreviewToolbarComponent({
             onNotebookViewModeChange?.(mode === 'source' ? 'notebook' : 'report');
           }}
         />
-      ) : !isRuntimeArtifact && supportsPreviewSourceToggle(activeTarget) ? (
+      ) : hasCodeView || supportsPreviewSourceToggle(activeTarget) ? (
         <PreviewSourceToggle
           target={activeTarget}
+          sourceLabel={hasCodeView ? "Code" : undefined}
           value={fileViewMode ?? 'preview'}
           onChange={(mode) => {
             onFileViewModeChange?.(mode);

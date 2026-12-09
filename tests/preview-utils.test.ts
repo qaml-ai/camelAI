@@ -5,6 +5,7 @@ import {
   getToolbarFileType,
   shouldAutoRefreshFilePreview,
   supportsPreviewSourceToggle,
+  supportsProjectCodeView,
 } from '@/components/preview-panel/preview-utils';
 
 describe('preview-utils', () => {
@@ -158,4 +159,13 @@ describe('preview-utils', () => {
     expect(shouldAutoRefreshFilePreview(htmlTarget, 'source')).toBe(true);
     expect(shouldAutoRefreshFilePreview(textTarget, 'preview')).toBe(true);
   });
+});
+
+it('shows project code for apps and linked non-notebook project files', () => {
+  const file = { kind: 'file', source: 'project', workspaceId: 'ws', project: 'project', path: 'src/App.tsx' } as const;
+  expect(supportsProjectCodeView({ kind: 'app', scriptName: 'app', isPublic: false })).toBe(true);
+  expect(supportsProjectCodeView(file)).toBe(true);
+  expect(supportsProjectCodeView({ ...file, source: 'workspace' })).toBe(false);
+  expect(supportsProjectCodeView({ ...file, project: undefined })).toBe(false);
+  expect(supportsProjectCodeView({ ...file, path: 'analysis.IPYNB' })).toBe(false);
 });

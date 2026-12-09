@@ -98,7 +98,7 @@ export function useChatPreviewRenderState({
           fileFullTextPreviewUrl: "",
           previewFileName: "",
           notebookViewMode: "report",
-          fileViewMode: "preview",
+          fileViewMode: tabFileViewModes[tabId] ?? "preview",
           isNotebookPreview: false,
         };
       }

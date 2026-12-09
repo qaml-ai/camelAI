@@ -140,6 +140,13 @@ export function isDelimitedSpreadsheetTarget(target: PreviewTarget): boolean {
   return contentType ? DELIMITED_SPREADSHEET_CONTENT_TYPES.has(contentType) : false;
 }
 
+export function supportsProjectCodeView(target: PreviewTarget): boolean {
+  return target.kind === 'app' || (
+    target.kind === 'file' && target.source === 'project' && Boolean(target.project) &&
+    !target.path.toLowerCase().endsWith('.ipynb')
+  );
+}
+
 export function supportsPreviewSourceToggle(target: PreviewTarget): boolean {
   if (target.kind !== 'file') return false;
 

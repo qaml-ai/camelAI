@@ -77,6 +77,8 @@ const tabRenderStates: TabRenderState[] = [
 function renderShell(activeTabId: string, previewTarget: PreviewTarget) {
   return render(
     <PreviewPanelShell
+      workspaceId="workspace_1"
+      codeRefreshKeys={{}}
       previewTabs={previewTabs}
       activeTabId={activeTabId}
       previewTarget={previewTarget}
@@ -203,6 +205,7 @@ describe("PreviewPanelShell", () => {
       filePreviewUrl: "/api/workspaces/workspace_1/outputs/report.pdf?v=0", deferFileLoad: true,
     };
     const props = {
+      workspaceId: "workspace_1", codeRefreshKeys: {},
       previewTabs: [{ id: tabId, target: pdfTarget }], activeTabId: tabId, previewTarget: pdfTarget,
       onTabSelect: vi.fn(), onTabClose: vi.fn(), onRefresh, openElsewhereKind: null, onOpenElsewhere: vi.fn(),
       notebookViewMode: "report" as const, onNotebookViewModeChange: vi.fn(), fileViewMode: "preview" as const,

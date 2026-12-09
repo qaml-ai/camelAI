@@ -25,6 +25,7 @@ import { injectFileSafetyMessage, isUnsafeUploadPath } from "../file-safety";
 import { parseUploadRefs } from "../../../../src/lib/chat-attachment-refs";
 import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-paths";
 import { applyMentionContext } from "../mention-context";
+import { buildUserCodeEditNotice } from "../project-code-access";
 import { WorkspaceFilesystemClient } from "../workspace-filesystem-do";
 import { HOSTED_KEY_SCOPE } from "./key-scopes";
 import { CAMEL_CODE_RUNTIME_MODEL, runtimeRunLimits, V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS, v2CompactThresholdTokens, v2WireKeyScope } from "./model-routes";
@@ -685,6 +686,8 @@ async function sendRuntimeTurn(
   let agentId: string;
   let request: { id?: unknown; state?: unknown; steeredInto?: unknown };
   let usedV2 = input.row.runtimeVersion === "v2";
+  const workspaceFiles = new WorkspaceFilesystemClient(env, context.workspaceId);
+  let latestEditSeq: number | null = null;
   let promptStarted = false;
   try {
     const row = input.row.runtimeVersion === "v2"
@@ -702,7 +705,14 @@ async function sendRuntimeTurn(
     const attach = v2 ? attachV2Uploads : attachUploads;
     const files = (row.agentId ? Promise.resolve(row.agentId) : configured)
       .then((id) => timed(timings, "uploads", () => attach(env, context, id, input.clientMessageId, text)));
-    const [id, attached, promptText] = await Promise.all([configured, files, modelText(env, context, text), marked]);
+    const userEdits = workspaceFiles.readUserCodeEditsForThread({ threadId: context.threadId, isNewThread: !input.row.agentId, clientMessageId: input.clientMessageId })
+      .catch((error) => {
+        recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "send", ...context, error });
+        return { latestSeq: null, edits: [] };
+      });
+    const [id, attached, message, { edits, latestSeq }] = await Promise.all([configured, files, modelText(env, context, text), userEdits, marked]);
+    latestEditSeq = latestSeq;
+    const promptText = edits.length ? message + "\n\n" + buildUserCodeEditNotice(edits) : message;
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
     const startV2Run = async (runFiles: typeof attached) => {
@@ -784,6 +794,11 @@ async function sendRuntimeTurn(
     throw error;
   }
   input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true));
+  if (latestEditSeq !== null) {
+    input.waitUntil(workspaceFiles.ackUserCodeEdits({ threadId: context.threadId, seq: latestEditSeq, clientMessageId: input.clientMessageId }).catch((error) => {
+      recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "ack", ...context, error });
+    }));
+  }
   // v2 fallbacks are per-turn: preserve the picker so replenished credits
   // restore the chosen model. v1 retains its accepted-fallback persistence.
   const fallback = run.fallback;

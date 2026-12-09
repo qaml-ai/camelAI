@@ -37,6 +37,7 @@ export default [
     route("chat", "routes/_app.chat._index.tsx"),
     route("chat/:id", "routes/_app.chat.$id.tsx"),
     route("apps", "routes/_app.apps.tsx"),
+    route("apps/:scriptName/code", "routes/_app.apps.$scriptName.code.tsx"),
     route("automations", "routes/_app.automations.tsx"),
     route("history", "routes/_app.history.tsx"),
     route("connections", "routes/_app.connections.tsx"),
@@ -221,6 +222,26 @@ export default [
   route(
     "api/workspaces/:id/projects/:project/fs/content/*",
     "routes/api/workspaces.$id.projects.$project.fs.content.$.ts",
+  ),
+  route(
+    "api/workspaces/:id/projects/:project/code",
+    "routes/api/workspaces.$id.projects.$project.code.ts",
+  ),
+  route(
+    "api/workspaces/:id/projects/:project/code/file",
+    "routes/api/workspaces.$id.projects.$project.code.file.ts",
+  ),
+  route(
+    "api/workspaces/:id/projects/:project/code/raw",
+    "routes/api/workspaces.$id.projects.$project.code.raw.ts",
+  ),
+  route(
+    "api/workspaces/:id/projects/:project/code/archive",
+    "routes/api/workspaces.$id.projects.$project.code.archive.ts",
+  ),
+  route(
+    "api/workspaces/:id/apps/:scriptName/project",
+    "routes/api/workspaces.$id.apps.$scriptName.project.ts",
   ),
   route(
     "api/workspaces/:id/projects",

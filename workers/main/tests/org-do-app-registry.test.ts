@@ -93,14 +93,20 @@ describe("OrgDO app registry writes", () => {
     await expect(orgStub.deleteWorkerScript(scriptName, userId)).resolves.toBe(true);
   });
 
-  it("omits the instance when writing a legacy NULL registration", async () => {
+  it("migrates from schema 58 and omits the instance when writing a legacy NULL registration", async () => {
     const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
     await runInDurableObject(orgStub, (_, state) => {
+      // An OrgDO at v58 (before this migration) has no app_instance_id column.
       state.storage.sql.exec("ALTER TABLE worker_scripts DROP COLUMN app_instance_id");
-      state.storage.kv.put("schemaVersion", 56);
+      state.storage.kv.put("schemaVersion", 58);
     });
     await evictDurableObject(orgStub);
     const legacy = await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    await runInDurableObject(orgStub, (_, state) => {
+      expect(state.storage.kv.get("schemaVersion")).toBe(59);
+      expect(state.storage.sql.exec("SELECT app_instance_id FROM worker_scripts WHERE script_name = ?", scriptName).one())
+        .toEqual({ app_instance_id: null });
+    });
     expect(legacy.app_instance_id).toBeNull();
     await testEnv.APP_KV.put(key, JSON.stringify({ app_instance_id: "stale" }));
     await orgStub.setWorkerScriptPublic(scriptName, false, userId);

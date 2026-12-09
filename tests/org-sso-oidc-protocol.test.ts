@@ -55,8 +55,14 @@ async function jwtFixture(claims: Record<string, unknown>) {
 describe("enterprise OIDC protocol", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  async function setup(expectedNonce = "nonce-1") {
-    const issuer = "https://idp.example.com";
+  const entraIssuer =
+    "https://login.microsoftonline.com/00000000-0000-4000-8000-000000000001/v2.0";
+
+  async function setup(
+    expectedNonce = "nonce-1",
+    issuer = "https://idp.example.com",
+    pkceMethods: string[] | null = ["S256"],
+  ) {
     const now = Math.floor(Date.now() / 1000);
     const jwt = await jwtFixture({
       iss: issuer,
@@ -82,7 +88,9 @@ describe("enterprise OIDC protocol", () => {
             subject_types_supported: ["public"],
             id_token_signing_alg_values_supported: ["RS256"],
             token_endpoint_auth_methods_supported: ["client_secret_post"],
-            code_challenge_methods_supported: ["S256"],
+            ...(pkceMethods === null
+              ? {}
+              : { code_challenge_methods_supported: pkceMethods }),
           });
         }
         if (url === `${issuer}/token`) {
@@ -128,6 +136,23 @@ describe("enterprise OIDC protocol", () => {
       email: "person@example.com",
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("accepts tenant-specific Microsoft Entra discovery that omits the PKCE field", async () => {
+    const { config } = await setup("nonce-1", entraIssuer, null);
+    expect(config.serverMetadata().issuer).toBe(entraIssuer);
+  });
+
+  it("still requires S256 advertisement for other providers", async () => {
+    await expect(setup("nonce-1", "https://idp.example.com", null)).rejects.toThrow(
+      "OIDC provider does not advertise PKCE S256 support",
+    );
+  });
+
+  it("rejects explicit Entra metadata that does not include S256", async () => {
+    await expect(setup("nonce-1", entraIssuer, ["plain"])).rejects.toThrow(
+      "OIDC provider does not advertise PKCE S256 support",
+    );
   });
 
   it("loads and validates the discovered JWKS before an interactive connection test", async () => {

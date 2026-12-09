@@ -36,9 +36,9 @@
   "vars": {
     // Integration key ring write kid (src/lib/integration-crypto.ts). Empty = legacy
     // sealing. Set only after INTEGRATION_KEYRING is on every dispatcher AND main.
-    "INTEGRATION_KEY_PRIMARY": "",
+    "INTEGRATION_KEY_PRIMARY": "k2026a",
     // "1" lets the reseal backfill write and its cron run (integration-key-reseal.ts).
-    "INTEGRATION_KEY_RESEAL_ENABLED": "",
+    "INTEGRATION_KEY_RESEAL_ENABLED": "1",
     // Bucket behind WAREHOUSE_EXPORT_BUCKET, which DbQueryContainer mounts over
     // S3 with the R2_S3_ACCESS_KEY_ID / R2_S3_SECRET_ACCESS_KEY secrets.
     "WAREHOUSE_EXPORT_BUCKET_NAME": "chiridion-warehouse-exports",

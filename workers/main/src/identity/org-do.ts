@@ -2818,12 +2818,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       OrgThreadGoals.ensureSchema(this.sql);
     }
 
-    if (version < 59) {
-      // V59: Bind new registrations to an instance. Existing rows keep NULL.
+    if (version < 58) {
+      // V58: Bind new registrations to an instance. Existing rows keep NULL.
       this.ensureColumn("worker_scripts", "app_instance_id", "TEXT");
     }
 
-    const CURRENT_SCHEMA_VERSION = 59;
+    const CURRENT_SCHEMA_VERSION = 58;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);

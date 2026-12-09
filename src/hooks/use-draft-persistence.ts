@@ -280,12 +280,21 @@ export function removeDraft(workspaceId: string | null | undefined, threadId: st
   storage.removeItem(draftKey(workspaceId, threadId));
 }
 
+type DraftContent = { text: string; attachments: Attachment[] };
+
+export function draftsMatch(left: DraftContent, right: DraftContent): boolean {
+  // Compare the same ordered fields we persist, excluding browser-only preview URLs.
+  return left.text === right.text &&
+    JSON.stringify(serializeAttachments(left.attachments)) === JSON.stringify(serializeAttachments(right.attachments));
+}
+
 /** An acknowledgement can arrive after another tab edited the shared draft. */
 export function replaceSubmittedDraft(
   workspaceId: string | null | undefined, threadId: string | null,
-  submittedText: string, text: string, attachments: Attachment[],
+  submitted: DraftContent, text: string, attachments: Attachment[],
 ) {
-  if (loadDraft(workspaceId, threadId)?.text === submittedText) {
+  const stored = loadDraft(workspaceId, threadId);
+  if (stored && draftsMatch(stored, submitted)) {
     writeDraft(workspaceId, threadId, text, attachments);
   }
 }
@@ -404,8 +413,8 @@ export function removeDeliveryDraft(
 
 export function useDraftPersistence(workspaceId: string | undefined, threadId: string | null) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingSave = useRef<{ key: string; text: string; save: () => void } | null>(null);
-  const lastSaved = useRef<{ key: string; text: string } | null>(null);
+  const pendingSave = useRef<(() => void) | null>(null);
+  const lastSaved = useRef<{ key: string; draft: DraftData } | null>(null);
 
   const cancelSave = useCallback(() => {
     if (timerRef.current !== null) clearTimeout(timerRef.current);
@@ -416,7 +425,7 @@ export function useDraftPersistence(workspaceId: string | undefined, threadId: s
   const flushSave = useCallback(() => {
     const pending = pendingSave.current;
     cancelSave();
-    pending?.save();
+    pending?.();
   }, [cancelSave]);
 
   const saveDraft = useCallback((text: string, attachments: Attachment[]) => {
@@ -429,29 +438,25 @@ export function useDraftPersistence(workspaceId: string | undefined, threadId: s
     const key = draftKey(workspaceId, threadId);
     const before = storage?.getItem(key);
     // A restored draft can be edited again before its first debounce fires.
-    if (before && parseDraft(before)?.text === text) lastSaved.current = { key, text };
-    pendingSave.current = {
-      key, text,
-      save() {
-        // Another tab can save between the keystroke and this debounce (or unmount).
-        if (storage?.getItem(key) !== before) return;
-        const saved = writeDraft(workspaceId, threadId, text, attachments);
-        if (saved) lastSaved.current = { key, text };
-        else if (!storage?.getItem(key)) lastSaved.current = null;
-      },
+    const restored = before ? parseDraft(before) : null;
+    if (restored && draftsMatch(restored, { text, attachments })) lastSaved.current = { key, draft: restored };
+    pendingSave.current = () => {
+      // Another tab can save between the keystroke and this debounce (or unmount).
+      if (storage?.getItem(key) !== before) return;
+      const saved = writeDraft(workspaceId, threadId, text, attachments);
+      if (saved) lastSaved.current = { key, draft: saved };
+      else if (!storage?.getItem(key)) lastSaved.current = null;
     };
     timerRef.current = setTimeout(flushSave, 500);
   }, [threadId, workspaceId, cancelSave, flushSave]);
 
-  const clearDraft = useCallback((submittedText: string) => {
-    const pending = pendingSave.current;
+  const clearDraft = useCallback((submitted: DraftContent) => {
     cancelSave();
     if (!workspaceId) return;
     const key = draftKey(workspaceId, threadId);
     const stored = loadDraft(workspaceId, threadId);
-    if (stored && (stored.text === submittedText ||
-        (lastSaved.current?.key === key && stored.text === lastSaved.current.text) ||
-        (pending?.key === key && stored.text === pending.text))) {
+    if (stored && (draftsMatch(stored, submitted) ||
+        (lastSaved.current?.key === key && draftsMatch(stored, lastSaved.current.draft)))) {
       removeDraft(workspaceId, threadId);
     }
     lastSaved.current = null;

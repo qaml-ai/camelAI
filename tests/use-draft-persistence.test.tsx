@@ -54,7 +54,7 @@ function DraftSaveThenClear({
 
   useEffect(() => {
     saveDraft(text, attachments);
-    clearDraft(text);
+    clearDraft({ text, attachments });
   }, [attachments, clearDraft, saveDraft, text]);
 
   return null;
@@ -316,13 +316,27 @@ describe('use-draft-persistence', () => {
 
   it.each(['thread', null])('compares the exact submitted text before removing or replacing draft %s', thread => {
     writeDraft('ws', thread, ' a ', []);
-    replaceSubmittedDraft('ws', thread, 'a', '', []);
-    replaceSubmittedDraft('ws', thread, 'a', 'other', []);
+    replaceSubmittedDraft('ws', thread, { text: 'a', attachments: [] }, '', []);
+    replaceSubmittedDraft('ws', thread, { text: 'a', attachments: [] }, 'other', []);
     expect(loadDraft('ws', thread)?.text).toBe(' a ');
-    replaceSubmittedDraft('ws', thread, ' a ', 'next', []);
+    replaceSubmittedDraft('ws', thread, { text: ' a ', attachments: [] }, 'next', []);
     expect(loadDraft('ws', thread)?.text).toBe('next');
-    replaceSubmittedDraft('ws', thread, 'next', '', []);
+    replaceSubmittedDraft('ws', thread, { text: 'next', attachments: [] }, '', []);
     expect(loadDraft('ws', thread)).toBeNull();
+  });
+
+  it("keeps another tab's attachment draft on acknowledgement and clears an exact match", () => {
+    const file: Attachment = { id: 'a', name: 'report.csv', path: 'uploads/a', status: 'complete' };
+    const submitted = { text: 'Review', attachments: [file] };
+    writeDraft('ws', 'thread', submitted.text, submitted.attachments);
+    const peer = writeDraft('ws', 'thread', 'Review', [{ ...file, id: 'b', path: 'uploads/b' }]);
+
+    replaceSubmittedDraft('ws', 'thread', submitted, '', []);
+    expect(loadDraft('ws', 'thread')).toEqual(peer);
+
+    writeDraft('ws', 'thread', 'Review', [{ ...file, previewUrl: 'blob:restored' }]);
+    replaceSubmittedDraft('ws', 'thread', submitted, '', []);
+    expect(loadDraft('ws', 'thread')).toBeNull();
   });
 
   it("preserves the other tab's newer new-chat draft when cancelling a pending save", () => {
@@ -342,7 +356,7 @@ describe('use-draft-persistence', () => {
     });
     expect(loadDraft('ws', null)?.text).toBe('first');
     if (peerEdited) writeDraft('ws', null, 'from another tab', []);
-    act(() => result.current.clearDraft('first and last'));
+    act(() => result.current.clearDraft({ text: 'first and last', attachments: [] }));
     unmount();
     expect(loadDraft('ws', null)?.text ?? null).toBe(peerEdited ? 'from another tab' : null);
   });
@@ -353,8 +367,24 @@ describe('use-draft-persistence', () => {
     act(() => {
       result.current.saveDraft('restored', []);
       result.current.saveDraft('restored with edits', []);
-      result.current.clearDraft('restored with edits');
+      result.current.clearDraft({ text: 'restored with edits', attachments: [] });
     });
     expect(loadDraft('ws', null)).toBeNull();
+  });
+
+  it("checks attachments on both the submitted and last saved new-chat drafts", () => {
+    const mine: Attachment = { id: 'a', name: 'report.csv', path: 'uploads/a', status: 'complete' };
+    const { result, unmount } = renderHook(() => useDraftPersistence('ws', null));
+    act(() => {
+      result.current.saveDraft('Review', [mine]);
+      result.current.flushSave();
+    });
+    const peer = writeDraft('ws', null, 'Review', [{ ...mine, id: 'b', path: 'uploads/b' }]);
+    act(() => {
+      result.current.saveDraft('Review', [mine]);
+      result.current.clearDraft({ text: 'Review', attachments: [mine] });
+    });
+    unmount();
+    expect(loadDraft('ws', null)).toEqual(peer);
   });
 });

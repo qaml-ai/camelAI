@@ -113,20 +113,32 @@ export function workerAuthExpiredPage(homeUrl: string): ErrorPageOptions {
  */
 export function workerAuthWrongOrgPage(
   homeUrl: string,
-  options: { identity: 'sso' | 'proxy'; signedInAs?: string | null },
+  options: {
+    identity: 'sso' | 'proxy';
+    signedInAs?: string | null;
+    switchOrg?: { name: string; slug: string; returnPath: string };
+  },
 ): ErrorPageOptions {
+  const { switchOrg } = options;
+  const homeAction = { label: 'Go to camelAI', href: homeUrl };
+  const signInAction = switchOrg && {
+    label: `Sign in to ${switchOrg.name}`,
+    href: `${homeUrl}/sso/${encodeURIComponent(switchOrg.slug)}?${new URLSearchParams({ redirect: switchOrg.returnPath })}`,
+  };
   return {
     statusCode: 403,
     statusLabel: 'DIFFERENT ORGANIZATION',
     title: 'You\u2019re signed in to a different organization',
-    description: options.identity === 'sso'
-      ? 'Your current sign-in doesn\u2019t include the organization this app belongs to. To open the app without signing out here, open it in a private window and sign in to that organization there, or ask your admin for access.'
-      : 'Your account isn\u2019t linked to the organization this app belongs to. Ask your admin to give you access.',
+    description: switchOrg
+      ? `This app belongs to ${switchOrg.name}. Signing in to ${switchOrg.name} switches camelAI to it in every tab of this browser.`
+      : options.identity === 'sso'
+        ? 'Your current sign-in doesn\u2019t include the organization this app belongs to. To open the app without signing out here, open it in a private window and sign in to that organization there, or ask your admin for access.'
+        : 'Your account isn\u2019t linked to the organization this app belongs to. Ask your admin to give you access.',
     ...(options.signedInAs ? { detail: `Signed in to ${options.signedInAs}` } : {}),
     homeUrl,
     icon: ICON_BUILDING,
-    primaryAction: { label: 'Go to camelAI', href: homeUrl },
-    secondaryAction: null,
+    primaryAction: signInAction ?? homeAction,
+    secondaryAction: switchOrg ? homeAction : null,
   };
 }
 

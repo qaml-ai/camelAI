@@ -261,7 +261,6 @@ async function getLocalAuthBypassSession(
       "full",
       LOCAL_AUTH_USER_ID,
     );
-    await userStub.setOrgLastWorkspace(LOCAL_AUTH_ORG_ID, workspaceId);
   }
 
   if (orgInfo.billing_status !== "enterprise") {

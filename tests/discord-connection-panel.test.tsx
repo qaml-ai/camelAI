@@ -130,6 +130,7 @@ function renderPanel({
         element: (
           <TooltipProvider>
             <ConnectionPanel
+              orgId="org_1"
               workspaceId="workspace-1"
               item={item}
               isAdmin={isAdmin}

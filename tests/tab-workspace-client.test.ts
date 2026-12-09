@@ -66,7 +66,7 @@ describe("tab workspace fetch", () => {
     expect(await input.text()).toBe("payload");
   });
 
-  it("adopts a complete directive before the redirect follow-up and clears an empty selection", async () => {
+  it("adopts a complete directive before the redirect follow-up and keeps an organization without a workspace", async () => {
     client.setTabWorkspace("old", "before");
     nativeFetch.mockResolvedValueOnce(new Response(null, { status: 202, headers: tabWorkspaceHeaders("new", "after") }));
     await fetch("/chat/thread.data");
@@ -76,6 +76,10 @@ describe("tab workspace fetch", () => {
     expect(client.getTabWorkspace()).toEqual({ orgId: "new", workspaceId: "after" });
     nativeFetch.mockResolvedValueOnce(new Response(null, { headers: tabWorkspaceHeaders("empty-org", null) }));
     await fetch("/switch");
-    expect(client.getTabWorkspace()).toBeNull();
+    expect(client.getTabWorkspace()).toEqual({ orgId: "empty-org", workspaceId: null });
+    await fetch("/settings/organization/workspaces");
+    const orgOnly = new Headers(nativeFetch.mock.lastCall?.[1]?.headers);
+    expect(orgOnly.get(TAB_ORG_HEADER)).toBe("empty-org");
+    expect(orgOnly.get(TAB_WORKSPACE_HEADER)).toBe("");
   });
 });

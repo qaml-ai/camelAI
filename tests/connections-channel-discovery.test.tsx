@@ -115,6 +115,7 @@ function renderConnections({
         path: "/connections",
         element: (
           <ConnectionsClient
+            orgId="org_1"
             initialConnections={initialConnections}
             initialMentionProjects={[]}
             connectionTypes={connectionTypes}

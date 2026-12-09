@@ -5,7 +5,7 @@ let installed = false;
 
 export function setTabWorkspace(orgId?: string | null, workspaceId?: string | null) {
   if (pin?.orgId === orgId && pin?.workspaceId === workspaceId) return;
-  pin = orgId && workspaceId ? { orgId, workspaceId } : null;
+  pin = orgId ? { orgId, workspaceId: workspaceId || null } : null;
 }
 
 export function getTabWorkspace() {
@@ -27,7 +27,7 @@ export function installTabWorkspaceFetch() {
       // Fetch uses init.headers in place of Request.headers when supplied.
       const headers = new Headers(init?.headers ?? request?.headers);
       if (!headers.has(TAB_ORG_HEADER)) headers.set(TAB_ORG_HEADER, pin.orgId);
-      if (!headers.has(TAB_WORKSPACE_HEADER)) headers.set(TAB_WORKSPACE_HEADER, pin.workspaceId);
+      if (!headers.has(TAB_WORKSPACE_HEADER)) headers.set(TAB_WORKSPACE_HEADER, pin.workspaceId ?? "");
       init = { ...init, headers };
     }
 

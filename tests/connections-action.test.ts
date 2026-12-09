@@ -109,10 +109,17 @@ vi.mock("../workers/main/src/connections-runtime", () => ({
   verifyConnection: verifyConnectionMock,
 }));
 
-const { action, loader } = await import("@/routes/_app.connections");
+const { action: connectionsAction, loader } = await import("@/routes/_app.connections");
+
+async function action(args: Parameters<typeof connectionsAction>[0]) {
+  const result = await connectionsAction(args);
+  return "data" in result ? { ...result.data, oauthUrl: undefined } : result;
+}
 
 function postForm(fields: Record<string, string>) {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_1");
+  formData.set("scopeWorkspaceId", "ws_1");
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
   }
@@ -247,6 +254,14 @@ describe("connections action admin guard", () => {
     expect(isOrgAdminMock).toHaveBeenCalledWith({ auth: true }, "user_1", "org_1");
     expect(createIntegrationMock).not.toHaveBeenCalled();
     expect(updateIntegrationMock).not.toHaveBeenCalled();
+    expect(deleteIntegrationMock).not.toHaveBeenCalled();
+  });
+
+  it("returns a stale-scope conflict before deleting a connection", async () => {
+    const result = await connectionsAction({ context: {}, request: postForm({
+      scopeWorkspaceId: "previous-workspace", intent: "deleteIntegration", integrationId: "int_1",
+    }) } as never);
+    expect(result).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
     expect(deleteIntegrationMock).not.toHaveBeenCalled();
   });
 

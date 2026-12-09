@@ -1,5 +1,6 @@
 'use client';
 
+import { useAuthData } from "@/hooks/use-auth-data";
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import type { RuntimeAppSecretsPrompt } from '@/lib/agent-runtime-shared';
@@ -42,6 +43,7 @@ export function AppSecretsPromptDialog({
   prompt,
   onResolve,
 }: AppSecretsPromptDialogProps) {
+  const { currentOrg } = useAuthData();
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -93,7 +95,7 @@ export function AppSecretsPromptDialog({
           method: 'PUT',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vars: toSave }),
+          body: JSON.stringify({ scopeOrgId: currentOrg?.id, scopeWorkspaceId: prompt.workspaceId, vars: toSave }),
         });
         const data = (await response.json()) as { error?: string };
         if (!response.ok) {

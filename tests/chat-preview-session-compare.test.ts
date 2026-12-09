@@ -43,13 +43,23 @@ describe("a mounted preview session", () => {
     const changed = { ...a, isPublic: true };
     expect(changedPreviewTargets([a, b], [{ ...b }, d, changed])).toEqual([changed]);
   });
-  it("uses newer seeds only to add missing tabs and never resets a mounted session", () => {
-    const next = reducePreview(initial, { type: "seed", saved: saved(5, [{ ...a, isPublic: true }, d], "app:d") });
-    expect(next.session).toEqual({ tabs: [a, b, c, d], activeTabId: "app:b" });
-    for (const type of ["seed", "broadcast", "runEnd"] as const) {
+  it("applies a peer's close when the loader seed arrives before its broadcast", () => {
+    const closed = saved(3, [{ ...a }, { ...c }]);
+    const next = reducePreview(initial, { type: "seed", saved: closed });
+    expect(next.session).toEqual({ tabs: [a, c], activeTabId: "app:c" });
+    expect(changedPreviewTargets(initial.session.tabs, next.session.tabs)).toEqual([]);
+    expect(next.appRefresh).toBeNull();
+    expect(reducePreview(next, { type: "broadcast", saved: closed })).toBe(next);
+    expect(reducePreview(next, { type: "seed", saved: saved(3, [a, b, c]) })).toBe(next);
+  });
+  it("reconciles additions, removals and changed targets while preserving the local selection", () => {
+    const changed = { ...a, isPublic: true };
+    const next = reducePreview(initial, { type: "seed", saved: saved(5, [changed, { ...b }, d], "app:d") });
+    expect(next.session).toEqual({ tabs: [changed, b, d], activeTabId: "app:b" });
+    expect(changedPreviewTargets(initial.session.tabs, next.session.tabs)).toEqual([changed]);
+    for (const type of ["seed", "broadcast", "runEnd", "read"] as const) {
       expect(reducePreview(next, { type, saved: saved(4, [a]) })).toBe(next);
     }
-    expect(reducePreview(next, { type: "read", saved: saved(5, [a, d]) }).session.tabs).toEqual([a, d]);
   });
   it("replays outstanding clicks over a newer broadcast and ignores stale acknowledgements", () => {
     const open: PreviewOperation = { op: "open", target: d, activate: true };

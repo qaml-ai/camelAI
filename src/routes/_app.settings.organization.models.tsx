@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect } from "react";
 import {
@@ -5,7 +6,6 @@ import {
   Link,
   useFetcher,
   useLoaderData,
-  useLocation,
   useNavigate,
 } from "react-router";
 import { Lock, Star } from "lucide-react";
@@ -316,6 +316,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   return {
     scope,
+    orgId,
+    renderedWorkspaceId: authContext.currentWorkspace?.id,
     selectedWorkspaceId: selectedWorkspace?.id ?? null,
     workspaces: workspaces.map<LoaderWorkspace>((workspace) => ({
       id: workspace.id,
@@ -347,8 +349,9 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 async function loadActionTarget(args: {
   request: Request;
   context: Route.ActionArgs["context"];
+  authContext: Awaited<ReturnType<typeof requireAuthContext>>;
 }): Promise<ActionTarget> {
-  const authContext = await requireAuthContext(args.request, args.context);
+  const { authContext } = args;
   await requireOrgAdmin(args.request, args.context, authContext.currentOrg.id);
   const env = getEnv(args.context);
   const authEnv = getAuthEnv(env);
@@ -543,8 +546,15 @@ function validateModelForProvider(
 }
 
 export async function action({ request, context }: Route.ActionArgs) {
-  const target = await loadActionTarget({ request, context });
+  const authContext = await requireAuthContext(request, context);
   const formData = await request.formData();
+  const url = new URL(request.url);
+  const stale = staleScopeResponse(formData, {
+    orgId: authContext.currentOrg.id,
+    ...(getScope(url) === "ws" ? { workspaceId: authContext.currentWorkspace?.id } : {}),
+  });
+  if (stale) return stale;
+  const target = await loadActionTarget({ request, context, authContext });
   const intent = formData.get("intent");
 
   if (intent === "setUseOrgDefaults") {
@@ -837,7 +847,6 @@ export default function OrganizationModelsPage() {
   const data = useLoaderData<typeof loader>();
   const fetcher = useFetcher<ActionResponse>();
   const navigate = useNavigate();
-  const location = useLocation();
   const isSubmitting = fetcher.state !== "idle";
   const pendingSource: Source | null =
     fetcher.formData?.get("intent") === "setUseOrgDefaults"
@@ -913,9 +922,15 @@ export default function OrganizationModelsPage() {
   }, [fetcher.data, fetcher.state]);
 
   function submitForm(fields: Record<string, string>) {
-    fetcher.submit(fields, {
+    fetcher.submit({
+      ...fields,
+      scopeOrgId: data.orgId,
+      ...(data.scope === "ws" && data.renderedWorkspaceId ? { scopeWorkspaceId: data.renderedWorkspaceId } : {}),
+    }, {
       method: "post",
-      action: `${location.pathname}${location.search}`,
+      action: data.selectedWorkspaceId
+        ? `?scope=ws&workspaceId=${encodeURIComponent(data.selectedWorkspaceId)}`
+        : "?scope=org",
     });
   }
 

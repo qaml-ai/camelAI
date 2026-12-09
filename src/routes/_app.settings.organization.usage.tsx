@@ -1,7 +1,9 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useEffect, useState } from "react";
 import {
   Link,
   redirect,
+  useActionData,
   useFetcher,
   useLoaderData,
   useNavigate,
@@ -184,6 +186,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   ]);
 
   return {
+    orgId: authContext.currentOrg.id,
     orgName: authContext.currentOrg.name,
     orgQuotaTier,
     overview,
@@ -199,12 +202,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return stale;
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
   if (isSelfhostRuntime(env)) {
     return { error: "Credit checkout is disabled in self-host mode." };
   }
-  const formData = await request.formData();
   const intent = String(formData.get("intent") || "");
 
   const successUrl = new URL(
@@ -227,7 +232,8 @@ export async function action({ request, context }: Route.ActionArgs) {
         cancelUrl,
         priceId: selectedPriceId,
       });
-      throw redirect(url);
+      if (request.headers.get("Sec-Fetch-Mode") === "navigate") return redirect(url, 303);
+      return { checkoutUrl: url };
     }
     default:
       return { error: "Unknown usage action" };
@@ -236,6 +242,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
 export default function OrganizationUsagePage() {
   const {
+    orgId,
     orgName,
     orgQuotaTier,
     overview,
@@ -250,7 +257,12 @@ export default function OrganizationUsagePage() {
 
   const navigate = useNavigate();
   const { openPlanUpgrade } = useBillingDialogPresence();
-  const topUpFetcher = useFetcher();
+  const topUpFetcher = useFetcher<{ error?: string; checkoutUrl?: string }>();
+  const actionData = useActionData<{ error?: string }>();
+  const error = topUpFetcher.data?.error ?? actionData?.error;
+  useEffect(() => {
+    if (topUpFetcher.state === "idle" && topUpFetcher.data?.checkoutUrl) window.location.assign(topUpFetcher.data.checkoutUrl);
+  }, [topUpFetcher.state, topUpFetcher.data]);
   const timeZone = useHydratedTimeZone();
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -310,7 +322,7 @@ export default function OrganizationUsagePage() {
   function handleTopUpClick() {
     if (topUpPacks.length === 1) {
       topUpFetcher.submit(
-        { intent: "buyCredits", priceId: topUpPacks[0].id },
+        { scopeOrgId: orgId, intent: "buyCredits", priceId: topUpPacks[0].id },
         { method: "post" },
       );
       return;
@@ -329,6 +341,8 @@ export default function OrganizationUsagePage() {
         }
       />
       <Separator />
+
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
       {selfhostRuntime ? (
         <section className="space-y-3">
@@ -546,6 +560,7 @@ export default function OrganizationUsagePage() {
             ) : null}
             {topUpPacks.length > 0 ? (
               <TopUpDialog
+                orgId={orgId}
                 open={topUpOpen}
                 onOpenChange={setTopUpOpen}
                 packs={topUpPacks}

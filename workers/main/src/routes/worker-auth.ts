@@ -100,26 +100,25 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return text('Identity proxy validation is temporarily unavailable', 503);
   }
   if (proxyValidation !== 'valid') {
+    let switchOrg: { name: string; slug: string; returnPath: string } | undefined;
     if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {
       const orgStub = getOrgStub(env, stateData.required_org_id);
       try {
         if (await orgStub.isMember(session.user_id)) {
           const [org, config] = await Promise.all([orgStub.getInfo(), orgStub.getSsoConfig()]);
           if (org?.slug && org.billing_status === 'enterprise' && config?.enabled) {
-            const ssoUrl = new URL(`/sso/${encodeURIComponent(org.slug)}`, url.origin);
-            ssoUrl.searchParams.set('redirect', `${url.pathname}${url.search}`);
-            return redirect(ssoUrl.toString());
+            switchOrg = { name: org.name, slug: org.slug, returnPath: `${url.pathname}${url.search}` };
           }
         }
       } catch (error) {
         console.warn("Could not resolve private-app SSO sign-in", error);
       }
     }
-    // Name only the visitor's own current org (never the app's: they may not be a member).
     const signedInOrg = await getOrgStub(env, session.org_id).getInfo().catch(() => null);
     return authErrorResponse(env, (homeUrl) => workerAuthWrongOrgPage(homeUrl, {
       identity: session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE ? 'sso' : 'proxy',
       signedInAs: signedInOrg?.name ?? null,
+      switchOrg,
     }));
   }
 

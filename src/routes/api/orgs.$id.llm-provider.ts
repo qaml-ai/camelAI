@@ -76,7 +76,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   return Response.json({ config: publicConfig });
 }
 
-export async function action({ request, context, params }: Route.ActionArgs) {
+export async function action({ request, context, params }: Pick<Route.ActionArgs, "request" | "context" | "params">) {
   if (request.method !== 'POST') {
     return Response.json({ error: 'Method not allowed' }, { status: 405 });
   }

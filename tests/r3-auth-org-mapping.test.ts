@@ -4,7 +4,7 @@ const getEnvMock = vi.fn();
 const getSignedSessionMock = vi.fn();
 const requireAccessMappedOrgMock = vi.fn();
 const validateSessionMapsToOrgMock = vi.fn();
-const validateSessionIdentityMapsToOrgMock = vi.fn();
+const targetMappingMock = vi.fn();
 const requireWorkerSessionMock = vi.fn();
 const bridgeWorkspaceStatusStreamMock = vi.fn();
 
@@ -40,13 +40,13 @@ vi.mock("@/lib/auth-do", () => ({
 vi.mock("../workers/main/src/helpers/proxy-auth-providers", () => ({
   isProxyAuthSource: (source?: string | null) => source === "cloudflare_access",
   validateSessionMapsToOrg: validateSessionMapsToOrgMock,
-  validateSessionIdentityMapsToOrg: validateSessionIdentityMapsToOrgMock,
+  requireProxyMappedOrg: targetMappingMock,
 }));
 
 vi.mock("../workers/main/src/helpers/proxy-auth-providers.js", () => ({
   isProxyAuthSource: (source?: string | null) => source === "cloudflare_access",
   validateSessionMapsToOrg: validateSessionMapsToOrgMock,
-  validateSessionIdentityMapsToOrg: validateSessionIdentityMapsToOrgMock,
+  requireProxyMappedOrg: targetMappingMock,
 }));
 
 vi.mock("../workers/main/src/org-sso", () => ({
@@ -61,6 +61,7 @@ vi.mock("../workers/main/src/workspace-status-stream.js", () => ({
   bridgeWorkspaceStatusStream: bridgeWorkspaceStatusStreamMock,
 }));
 
+const { resolveTabWorkspace } = await import("@/lib/tab-workspace.server");
 const { getAuthContext, requireOrgAdmin } = await import("@/lib/auth.server");
 const { handleWorkspaceStatusStream } = await import(
   "../workers/main/src/routes/status-stream"
@@ -97,6 +98,7 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
     };
 
     const makeOrgStub = (orgId: string) => ({
+      getInfo: async () => ({ id: orgId }),
       isMember: async () => true,
       getWorkspaceAccessContext: async (id: string) => ({
         workspace: { id, org_id: orgId, archived: false }, access: "full",
@@ -124,7 +126,7 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
       WORKSPACE: {},
       SESSIONS: {},
       EMAIL_TO_USER: {},
-      APP_KV: {},
+      APP_KV: { get: async () => null },
       TOKEN_SIGNING_SECRET: "secret",
     });
   }
@@ -221,6 +223,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
       getWorkspaceAccess: vi.fn(async () => "full"),
     };
     return {
+      APP_KV: { get: async () => null },
       WORKSPACE: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => wsStub),
@@ -247,7 +250,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
   });
 
   it("returns 403 when cross-org proxy identity validation is invalid", async () => {
-    validateSessionIdentityMapsToOrgMock.mockResolvedValueOnce("invalid");
+    targetMappingMock.mockResolvedValueOnce(new Response(null, { status: 403 }));
     const env = makeWorkerEnv("org_2");
     const req = new Request("https://camelai.test/api/workspaces/ws_2/status");
 
@@ -259,7 +262,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
     } as never);
 
     expect(res.status).toBe(403);
-    expect(validateSessionIdentityMapsToOrgMock).toHaveBeenCalledWith(
+    expect(targetMappingMock).toHaveBeenCalledWith(
       req,
       env,
       expect.objectContaining({ org_id: "org_1", auth_source: "cloudflare_access" }),
@@ -269,7 +272,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
   });
 
   it("returns 503 when cross-org proxy identity validation is unavailable", async () => {
-    validateSessionIdentityMapsToOrgMock.mockResolvedValueOnce("unavailable");
+    targetMappingMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
     const env = makeWorkerEnv("org_2");
     const req = new Request("https://camelai.test/api/workspaces/ws_2/status");
 
@@ -284,8 +287,18 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
     expect(bridgeWorkspaceStatusStreamMock).not.toHaveBeenCalled();
   });
 
+  it("refuses a banned target before opening the snapshot stream", async () => {
+    targetMappingMock.mockResolvedValueOnce(null);
+    const env = makeWorkerEnv("org_2");
+    const get = async () => JSON.stringify({ scope: "org", target_id: "org_2", status: "active" });
+    const req = new Request("https://camelai.test/api/workspaces/ws_2/status/stream");
+    const res = await handleWorkspaceStatusStream({ req, env: { ...env, APP_KV: { get } }, match: ["", "ws_2"] } as never);
+    expect(res.status).toBe(403);
+    expect(bridgeWorkspaceStatusStreamMock).not.toHaveBeenCalled();
+  });
+
   it("allows stream when cross-org proxy identity validation is valid", async () => {
-    validateSessionIdentityMapsToOrgMock.mockResolvedValueOnce("valid");
+    targetMappingMock.mockResolvedValueOnce(null);
     const env = makeWorkerEnv("org_2");
     const req = new Request("https://camelai.test/api/workspaces/ws_2/status");
 
@@ -298,5 +311,30 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
 
     expect(res.status).toBe(200);
     expect(bridgeWorkspaceStatusStreamMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("cross-organization group links", () => {
+  it.each(["banned", "mapping unavailable"])("preserves the refusal for a matching thread when %s", async reason => {
+    const group = { org_id: "other", workspace_id: "group-ws" };
+    const env = {
+      USER: { idFromName: String, get: () => ({ getChatGroup: async () => group }) },
+      ORG: { idFromName: String, get: (orgId: string) => ({
+        getInfo: async () => ({ archived: false }),
+        getThread: async () => orgId === group.org_id ? { workspace_id: group.workspace_id } : null,
+        isMember: async () => true,
+        getWorkspaceAccessContext: async () => ({
+          workspace: { id: group.workspace_id, org_id: orgId }, access: "full",
+        }),
+      }) },
+      APP_KV: { get: async () => reason === "banned" ? JSON.stringify({ scope: "org", target_id: "other", status: "active" }) : null },
+    };
+    targetMappingMock.mockResolvedValueOnce(reason === "banned" ? null : new Response(null, { status: 503 }));
+    const request = new Request("https://camelai.test/chat/thread.data?group=group");
+    const session = { user_id: "user", org_id: "cookie", workspace_id: "ws", created_at: 1, last_accessed: 1, auth_source: "cloudflare_access" } as const;
+    const refusal = await resolveTabWorkspace(request, env as never, session).catch(error => error);
+    expect(refusal.status).toBe(reason === "banned" ? 302 : 503);
+    expect(refusal.headers.get("Location")).toBe(reason === "banned" ? "/banned" : null);
+    expect(refusal.headers.has("Set-Cookie")).toBe(false);
   });
 });

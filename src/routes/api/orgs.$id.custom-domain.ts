@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import type { Route } from './+types/orgs.$id.custom-domain';
 import { requireAuthContext } from '@/lib/auth.server';
 import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
@@ -84,6 +85,9 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const authEnv = getAuthEnv(env);
   const orgId = params.id;
 
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return Response.json(stale.data, stale.init ?? undefined);
   if (authContext.currentOrg.id !== orgId) {
     return Response.json({ error: 'Forbidden' }, { status: 403 });
   }
@@ -93,7 +97,6 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     return Response.json({ error: 'Only admins can manage custom domains' }, { status: 403 });
   }
 
-  const formData = await request.formData();
   const intent = String(formData.get('intent') ?? '');
   const scriptName = String(formData.get('scriptName') ?? '').trim();
   if (!scriptName) {

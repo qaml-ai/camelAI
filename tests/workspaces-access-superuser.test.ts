@@ -190,6 +190,7 @@ describe('requireWorkspaceAccess superuser override', () => {
     getEnvMock.mockReturnValue({
       USER: { idFromName: userIdFromNameMock, get: userGetMock },
       ORG: { idFromName: (id: string) => id, get: () => ({
+        getInfo: async () => ({ archived: false }),
         isMember: async () => false,
         getWorkspaceAccessContext: getWorkspaceAccessContextMock,
       }) },

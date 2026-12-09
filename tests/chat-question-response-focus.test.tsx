@@ -55,6 +55,7 @@ vi.mock("sonner", () => ({
 }));
 
 vi.mock("@/hooks/use-auth-data", () => ({
+  useOptionalAuthData: () => ({ currentOrg: { id: "org-1" } }),
   useAuthData: () => ({
     user: { id: "user-1", name: "Illiana" },
     currentWorkspace: { id: "ws-1", name: "Workspace 1" },

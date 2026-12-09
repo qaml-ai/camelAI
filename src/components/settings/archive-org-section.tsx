@@ -19,10 +19,11 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 
 interface ArchiveOrgSectionProps {
+  orgId: string;
   orgName: string
 }
 
-export function ArchiveOrgSection({ orgName }: ArchiveOrgSectionProps) {
+export function ArchiveOrgSection({ orgId, orgName }: ArchiveOrgSectionProps) {
   const fetcher = useFetcher<{ success?: boolean; archived?: boolean; error?: string }>()
   const navigate = useNavigate()
   const [confirmName, setConfirmName] = useState("")
@@ -32,6 +33,8 @@ export function ArchiveOrgSection({ orgName }: ArchiveOrgSectionProps) {
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data) {
       if (fetcher.data.archived) {
+        setOpen(false)
+        setConfirmName("")
         toast.success("Organization archived")
         navigate("/")
       } else if (fetcher.data.error) {
@@ -42,11 +45,9 @@ export function ArchiveOrgSection({ orgName }: ArchiveOrgSectionProps) {
 
   const handleArchive = () => {
     fetcher.submit(
-      { intent: "archiveOrg" },
+      { scopeOrgId: orgId, intent: "archiveOrg" },
       { method: "POST" }
     )
-    setOpen(false)
-    setConfirmName("")
   }
 
   return (
@@ -84,7 +85,7 @@ export function ArchiveOrgSection({ orgName }: ArchiveOrgSectionProps) {
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleArchive}
+              onClick={(event) => { event.preventDefault(); handleArchive() }}
               disabled={confirmName !== orgName}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >

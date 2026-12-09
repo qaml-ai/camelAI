@@ -26,6 +26,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { BILLING_PLAN_LIMITS } from "@/lib/billing-plans"
 
 export interface TeamUpgradeDialogProps {
+  orgId: string;
   open: boolean
   onOpenChange: (open: boolean) => void
   /** User's current plan — used to render the explainer line ("Your Pro plan includes 1 seat..."). */
@@ -35,6 +36,7 @@ export interface TeamUpgradeDialogProps {
 }
 
 export function TeamUpgradeDialog({
+  orgId,
   open,
   onOpenChange,
   currentPlan,
@@ -91,7 +93,7 @@ export function TeamUpgradeDialog({
   const handleUpgrade = () => {
     if (disabled) return
     fetcher.submit(
-      { intent: "changePlan", plan: "team" },
+      { scopeOrgId: orgId, intent: "changePlan", plan: "team" },
       { method: "post", action: "/settings/organization/billing" },
     )
   }

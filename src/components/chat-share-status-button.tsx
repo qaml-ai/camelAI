@@ -17,6 +17,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { APP_VISIBILITY_PROPAGATION_NOTE, buildSetAppPublicPayload } from "@/lib/app-visibility";
+import { useAuthData } from "@/hooks/use-auth-data";
 import { cn } from "@/lib/utils";
 
 interface ShareStatusButtonProps {
@@ -36,6 +37,7 @@ export function ShareStatusButton({
   disabled,
   onStatusChange,
 }: ShareStatusButtonProps) {
+  const { currentOrg, currentWorkspace } = useAuthData();
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const pendingValueRef = useRef<boolean | null>(null);
   const isPending = fetcher.state !== "idle";
@@ -64,7 +66,7 @@ export function ShareStatusButton({
 
   const handleChange = (value: string) => {
     if (!isAdmin || disabled || isPending) return;
-    if (!scriptName) return;
+    if (!scriptName || !currentOrg || !currentWorkspace) return;
 
     const nextIsPublic = value === "true";
     if (nextIsPublic === isPublic) return;
@@ -72,6 +74,8 @@ export function ShareStatusButton({
     pendingValueRef.current = nextIsPublic;
     fetcher.submit(
       buildSetAppPublicPayload({
+        scopeOrgId: currentOrg.id,
+        scopeWorkspaceId: currentWorkspace.id,
         scriptName,
         isPublic: nextIsPublic,
         threadId,

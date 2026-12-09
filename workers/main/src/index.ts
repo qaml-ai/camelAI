@@ -1,3 +1,4 @@
+import { guardPinnedRedirects } from "./helpers/pinned-redirect";
 /**
  * Main camelAI Worker - Composition Root
  *
@@ -277,7 +278,7 @@ const reactRouterHandler = createRequestHandler(
 // =============================================================================
 
 export default {
-  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  fetch: guardPinnedRedirects(async (req: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
     const url = new URL(req.url);
     // Keep credential-bearing endpoints out of application request instrumentation.
     if (url.pathname === SCAN_LOGIN_PATH) return handleScanLoginDoor(req, env);
@@ -379,7 +380,7 @@ export default {
       });
       throw error;
     }
-  },
+  }),
 
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     await (await loadEmailIngressModule()).handleWorkspaceEmailIngress(message, env);

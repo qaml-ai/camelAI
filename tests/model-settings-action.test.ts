@@ -26,13 +26,20 @@ vi.mock('@/lib/auth-do', () => ({
   listOrgWorkspaces: listOrgWorkspacesMock,
 }));
 
-const { action, loader } = await import('@/routes/_app.settings.organization.models');
+const { action: modelsAction, loader } = await import('@/routes/_app.settings.organization.models');
+
+async function action(args: Parameters<typeof modelsAction>[0]) {
+  const result = await modelsAction(args);
+  return result instanceof Response ? result : Response.json(result.data, result.init ?? undefined);
+}
 
 function formRequest(
   fields: Record<string, string>,
   search = '?scope=ws&workspaceId=ws_123',
 ) {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_123");
+  formData.set("scopeWorkspaceId", "ws_123");
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
   }
@@ -64,6 +71,7 @@ function mockAuthContext(
   overrides: Record<string, unknown> = {},
 ) {
   requireAuthContextMock.mockResolvedValue({
+    currentWorkspace: { id: "ws_123" },
     currentOrg: { id: 'org_123' },
     currentOrgLlmProviderConfig: null,
     user: { id: 'user_123' },

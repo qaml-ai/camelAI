@@ -855,16 +855,7 @@ export async function getOrgMembersWithWorkspaceAccess(
   });
 }
 
-export async function isOrgMember(
-  env: AuthEnv,
-  userId: string,
-  orgId: string,
-): Promise<boolean> {
-  const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const info = await stub.getInfo();
-  if (!info || info.archived) return false;
-  return stub.isMember(userId);
-}
+export { isOrgMember } from "./org-entry.server";
 
 export async function isOrgAdmin(
   env: AuthEnv,

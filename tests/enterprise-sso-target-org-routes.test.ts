@@ -45,6 +45,8 @@ describe("enterprise SSO target organization routes", () => {
     vi.clearAllMocks();
     const orgStub = {
       getWorkerScript: vi.fn(),
+      getInfo: async () => ({ archived: false }),
+      isMember: isOrgMemberMock,
     };
     getEnvMock.mockReturnValue({
       USER: {},
@@ -55,7 +57,7 @@ describe("enterprise SSO target organization routes", () => {
       WORKSPACE: {},
       SESSIONS: {},
       EMAIL_TO_USER: {},
-      APP_KV: {},
+      APP_KV: { get: async () => null },
       TOKEN_SIGNING_SECRET: "secret",
       R2_BUCKET: { get: r2GetMock },
     });
@@ -104,9 +106,7 @@ describe("enterprise SSO target organization routes", () => {
 
     expect(response.status).toBe(403);
     expect(isOrgMemberMock).toHaveBeenCalledWith(
-      expect.any(Object),
       "user-1",
-      "org-1",
     );
     expect(r2GetMock).not.toHaveBeenCalled();
   });

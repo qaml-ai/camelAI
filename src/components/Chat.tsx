@@ -229,6 +229,7 @@ import {
   type BillingCreditStatus,
 } from "@/lib/chat-credit-status";
 import {
+  draftsMatch,
   isComposerVisiblyEmpty,
   loadOwnDeliveryDraft,
   loadDraft,
@@ -236,7 +237,6 @@ import {
   removeDeliveryDraft,
   rememberDeliverySend,
   replaceSubmittedDraft,
-  serializeAttachments,
   useDraftPersistence,
   writeDeliveryDraft,
   writeDraft,
@@ -567,46 +567,6 @@ function dispatchLocalThreadSummaryUpdate(
     new CustomEvent("camelai:thread-status", {
       detail: { threadId, ...patch, updatedAt },
     }),
-  );
-}
-
-function areDraftAttachmentsEqual(
-  left: Attachment[],
-  right: Attachment[],
-): boolean {
-  const leftSerialized = serializeAttachments(left);
-  const rightSerialized = serializeAttachments(right);
-
-  if (leftSerialized.length !== rightSerialized.length) {
-    return false;
-  }
-
-  return leftSerialized.every((attachment, index) => {
-    const other = rightSerialized[index];
-    return (
-      attachment.id === other.id &&
-      attachment.name === other.name &&
-      attachment.path === other.path &&
-      attachment.size === other.size &&
-      attachment.contentType === other.contentType &&
-      attachment.originalName === other.originalName &&
-      attachment.kind === other.kind &&
-      attachment.sourceThreadId === other.sourceThreadId &&
-      attachment.sourceTitle === other.sourceTitle &&
-      attachment.snippet === other.snippet
-    );
-  });
-}
-
-function isSubmittedDraftStillVisible(
-  currentText: string,
-  currentAttachments: Attachment[],
-  submittedText: string,
-  submittedAttachments: Attachment[],
-): boolean {
-  return (
-    currentText === submittedText &&
-    areDraftAttachmentsEqual(currentAttachments, submittedAttachments)
   );
 }
 
@@ -2216,11 +2176,9 @@ export default function Chat({
     (pendingDraft: PendingDeliveryDraft) => {
       const currentInput = inputRef.current;
       const currentAttachments = attachmentsRef.current;
-      const submittedDraftStillVisible = isSubmittedDraftStillVisible(
-        currentInput,
-        currentAttachments,
-        pendingDraft.text,
-        pendingDraft.attachments,
+      const submittedDraftStillVisible = draftsMatch(
+        { text: currentInput, attachments: currentAttachments },
+        pendingDraft,
       );
 
       // Cloudflare OS-style submit semantics: leave the submitted content in
@@ -2242,7 +2200,7 @@ export default function Chat({
       replaceSubmittedDraft(
         pendingDraft.workspaceId,
         pendingDraft.threadId,
-        pendingDraft.text,
+        pendingDraft,
         inputRef.current,
         attachmentsRef.current,
       );
@@ -2336,11 +2294,9 @@ export default function Chat({
 
     if (
       !isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current) &&
-      !isSubmittedDraftStillVisible(
-        inputRef.current,
-        attachmentsRef.current,
-        pendingDraft.text,
-        pendingDraft.attachments,
+      !draftsMatch(
+        { text: inputRef.current, attachments: attachmentsRef.current },
+        pendingDraft,
       )
     ) {
       removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
@@ -4132,7 +4088,7 @@ export default function Chat({
       attachments: currentAttachments,
     };
     handledNewChatActionErrorRef.current = null;
-    clearDraft(currentWelcomeInput);
+    clearDraft(pendingNewThreadSubmissionRef.current);
     welcomeInputRef.current = "";
     attachmentsRef.current = [];
     setWelcomeInput("");

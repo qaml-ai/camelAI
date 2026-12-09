@@ -254,7 +254,7 @@ describe("BillingPage overview", () => {
 
     fireEvent.click(manageButton);
     expect(testState.fetcher.submit).toHaveBeenCalledWith(
-      { intent: "manageBilling", plan: "pro" },
+      { scopeOrgId: "org_123", intent: "manageBilling", plan: "pro" },
       { method: "post" },
     );
   });
@@ -281,7 +281,7 @@ describe("BillingPage overview", () => {
     await user.click(screen.getByRole("button", { name: "Subscribe" }));
 
     expect(testState.fetcher.submit).toHaveBeenCalledWith(
-      { intent: "changePlan", plan: "team" },
+      { scopeOrgId: "org_123", intent: "changePlan", plan: "team" },
       { method: "post" },
     );
     expect(

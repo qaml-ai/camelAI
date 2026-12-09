@@ -1,4 +1,7 @@
-import { Form } from "react-router";
+import { ScopeFields } from "@/components/settings/scope-fields";
+import { useEffect } from "react";
+import { useFetcher } from "react-router";
+import { useOptionalAuthData } from "@/hooks/use-auth-data";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -16,6 +19,7 @@ export interface TopUpDialogPack {
 }
 
 interface TopUpDialogProps {
+  orgId?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   packs: TopUpDialogPack[];
@@ -27,6 +31,7 @@ interface TopUpDialogProps {
 }
 
 export function TopUpDialog({
+  orgId,
   open,
   onOpenChange,
   packs,
@@ -36,6 +41,12 @@ export function TopUpDialog({
   canTopUp = true,
   unavailableReason = null,
 }: TopUpDialogProps) {
+  const auth = useOptionalAuthData();
+  const renderedOrgId = orgId ?? auth?.currentOrg?.id;
+  const fetcher = useFetcher<{ error?: string; checkoutUrl?: string }>();
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data?.checkoutUrl) window.location.assign(fetcher.data.checkoutUrl);
+  }, [fetcher.state, fetcher.data]);
   const showUnavailable = !loading && (!canTopUp || packs.length === 0);
 
   return (
@@ -48,6 +59,7 @@ export function TopUpDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2">
+          {fetcher.data?.error && <p role="alert" className="text-sm text-destructive">{fetcher.data.error}</p>}
           {loading && packs.length === 0 ? (
             <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
               <div className="space-y-1">
@@ -64,12 +76,13 @@ export function TopUpDialog({
           ) : null}
           {!showUnavailable
             ? packs.map((pack) => (
-                <Form
+                <fetcher.Form
                   key={pack.id}
                   method="post"
                   action={action}
                   className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                 >
+                  {renderedOrgId && <ScopeFields orgId={renderedOrgId} />}
                   <input type="hidden" name="intent" value="buyCredits" />
                   <input type="hidden" name="priceId" value={pack.id} />
                   {returnTo ? (
@@ -83,10 +96,10 @@ export function TopUpDialog({
                       {pack.priceLabel ?? pack.id}
                     </p>
                   </div>
-                  <Button type="submit" size="sm" disabled={loading}>
+                  <Button type="submit" size="sm" disabled={loading || fetcher.state !== "idle"}>
                     Buy
                   </Button>
-                </Form>
+                </fetcher.Form>
               ))
             : null}
         </div>

@@ -92,6 +92,8 @@ const SECRET_KEY = "a".repeat(64);
 
 function makeFormRequest(url: string, fields: Record<string, string>): Request {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_1");
+  formData.set("scopeWorkspaceId", "ws_full");
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
   }
@@ -366,6 +368,8 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     const orgStub = {
+      getInfo: async () => ({ archived: false }),
+      isMember: isOrgMemberMock,
       getWorkerScript: getWorkerScriptMock,
       getWorkspaceAccess: getWorkspaceAccessMock,
     };
@@ -379,7 +383,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       WORKSPACE: {},
       SESSIONS: {},
       EMAIL_TO_USER: {},
-      APP_KV: {},
+      APP_KV: { get: async () => null },
       TOKEN_SIGNING_SECRET: "secret",
       R2_BUCKET: { get: r2GetMock },
     });
@@ -387,6 +391,18 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       session: { user_id: "user_1", org_id: "org_1" },
     });
     isOrgMemberMock.mockResolvedValue(true);
+  });
+
+  it("reads the explicitly named org and refuses it before script lookup if unavailable", async () => {
+    const env = getEnvMock();
+    const args = { request: new Request("https://camelai.test/api/apps/app/preview?orgId=other"), context: {}, params: { scriptName: "app" } } as never;
+    getWorkerScriptMock.mockResolvedValue(null);
+    expect((await appPreviewRoute.loader(args)).status).toBe(404);
+    expect(env.ORG.idFromName).toHaveBeenLastCalledWith("other");
+    expect(getWorkerScriptMock).toHaveBeenCalledOnce();
+    isOrgMemberMock.mockResolvedValueOnce(false);
+    expect((await appPreviewRoute.loader(args)).status).toBe(403);
+    expect(getWorkerScriptMock).toHaveBeenCalledOnce();
   });
 
   it("returns 404 for a private app preview when caller has no access to its workspace", async () => {

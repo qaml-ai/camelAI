@@ -4,6 +4,7 @@ const requireOrgAdminMock = vi.fn();
 const getEnvMock = vi.fn();
 
 vi.mock("@/lib/auth.server", () => ({
+  requireAuthContext: () => ({ currentOrg: { id: "org-1" }, user: { id: "admin-1" } }),
   requireOrgAdmin: requireOrgAdminMock,
   getAuthEnv: (env: unknown) => env,
 }));
@@ -33,6 +34,7 @@ describe("organization SSO administrator authorization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     requireOrgAdminMock.mockResolvedValue({
+      currentOrg: { id: "org-1" },
       user: { id: "admin-1" },
     });
     getEnvMock.mockReturnValue(env);
@@ -74,6 +76,7 @@ describe("organization SSO administrator authorization", () => {
     const response = await action({
       request: new Request("https://camelai.test/api/orgs/org-1/sso", {
         method: "DELETE",
+        body: JSON.stringify({ scopeOrgId: "org-1" }),
         headers: { Origin: "https://camelai.test" },
       }),
       context: {},
@@ -138,6 +141,7 @@ describe("organization SSO administrator authorization", () => {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
+          scopeOrgId: "org-1",
           intent: "test",
           issuer: "https://attacker.example",
           client_id: "old-client",

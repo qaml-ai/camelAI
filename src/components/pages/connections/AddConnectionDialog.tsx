@@ -1,5 +1,6 @@
 'use client';
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useState, useLayoutEffect } from 'react';
 import { useFetcher } from 'react-router';
 import {
@@ -36,6 +37,7 @@ import { SnowflakeCredentialsForm } from '@/components/snowflake-credentials-for
 import { SandboxIpNotice } from '@/components/connections/sandbox-ip-notice';
 
 interface AddConnectionDialogProps {
+  orgId: string;
   workspaceId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -76,6 +78,7 @@ const applyDefaults = (
 };
 
 export function AddConnectionDialog({
+  orgId,
   workspaceId,
   open,
   onOpenChange,
@@ -113,6 +116,7 @@ export function AddConnectionDialog({
 
     fetcher.submit(
       {
+        scopeOrgId: orgId, scopeWorkspaceId: workspaceId,
         intent: 'createIntegration',
         integration_type: connectionType,
         name: name.trim() || typeDef?.displayName || connectionType,
@@ -165,6 +169,7 @@ export function AddConnectionDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit}>
+          <ScopeFields orgId={orgId} workspaceId={workspaceId} />
           <div className="max-h-[60vh] overflow-y-auto pr-4">
             <div className="grid gap-4 py-2">
             {error && (

@@ -1,6 +1,7 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import * as oidc from "openid-client";
 import type { Route } from "./+types/orgs.$id.sso";
-import { requireOrgAdmin, getAuthEnv } from "@/lib/auth.server";
+import { requireAuthContext, requireOrgAdmin, getAuthEnv } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import {
   encryptCredentials,
@@ -73,10 +74,15 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   if (request.method !== "POST" && request.method !== "DELETE") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
   }
-  const authContext = await requireOrgAdmin(request, context, params.id);
+  const authContext = await requireAuthContext(request, context);
   const env = getEnv(context);
   const originError = assertSameOrigin(request, env.WORKER_BASE_URL);
   if (originError) return originError;
+  const body = await request.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
+  const stale = staleScopeResponse(body, { orgId: authContext.currentOrg.id });
+  if (stale) return Response.json(stale.data, stale.init ?? undefined);
+  if (params.id !== authContext.currentOrg.id) return Response.json({ error: "Forbidden" }, { status: 403 });
+  await requireOrgAdmin(request, context, params.id);
   const authEnv = getAuthEnv(env);
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(params.id));
   const org = await orgStub.getInfo();
@@ -107,13 +113,6 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           ? buildOrgSsoPublicConfig(disabled, env.WORKER_BASE_URL, org.slug)
           : null,
       });
-    }
-
-    let body: Record<string, unknown>;
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
-      return Response.json({ error: "Invalid JSON" }, { status: 400 });
     }
 
     const intent = body.intent;

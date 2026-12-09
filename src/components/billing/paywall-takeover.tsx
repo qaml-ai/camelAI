@@ -202,7 +202,7 @@ export function PaywallTakeover({
         return;
       }
       checkoutFetcher.submit(
-        { plan: cta.plan },
+        { scopeOrgId: activeOrgId ?? "", plan: cta.plan },
         {
           method: "post",
           action: "/api/billing/start-subscription",

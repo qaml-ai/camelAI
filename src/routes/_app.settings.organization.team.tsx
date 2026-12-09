@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useLoaderData } from 'react-router';
 import type { Route } from './+types/_app.settings.organization.team';
 import { requireAuthContext, requireOrgAdmin, getAuthEnv } from '@/lib/auth.server';
@@ -101,6 +102,8 @@ function isSeatCapacityError(error: unknown): boolean {
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return stale;
   const intent = formData.get('intent');
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);

@@ -1,4 +1,5 @@
 import { redirect } from "react-router";
+import { staleScopeResponse } from "@/lib/settings-scope";
 import type { Route } from "./+types/billing.credit-packs";
 import { requireAuthContext, requireOrgAdmin } from "@/lib/auth.server";
 import {
@@ -70,9 +71,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
-  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return Response.json(stale.data, stale.init ?? undefined);
+  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const intent = String(formData.get("intent") || "");
 
   if (intent !== "buyCredits") {
@@ -99,5 +102,6 @@ export async function action({ request, context }: Route.ActionArgs) {
     cancelUrl,
     priceId,
   });
-  throw redirect(url);
+  if (request.headers.get("Sec-Fetch-Mode") === "navigate") return redirect(url, 303);
+  return Response.json({ checkoutUrl: url });
 }

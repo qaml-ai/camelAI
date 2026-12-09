@@ -73,6 +73,7 @@ describe("TeamUpgradeDialog", () => {
     (currentPlan, expected) => {
       render(
         <TeamUpgradeDialog
+          orgId="org_1"
           open
           onOpenChange={vi.fn()}
           currentPlan={currentPlan}
@@ -87,6 +88,7 @@ describe("TeamUpgradeDialog", () => {
   it("submits to the billing changePlan action by default", () => {
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         currentPlan="pro"
@@ -97,7 +99,7 @@ describe("TeamUpgradeDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: /subscribe/i }))
 
     expect(fetcherSubmitMock).toHaveBeenCalledWith(
-      { intent: "changePlan", plan: "team" },
+      { scopeOrgId: "org_1", intent: "changePlan", plan: "team" },
       { method: "post", action: "/settings/organization/billing" },
     )
   })
@@ -105,6 +107,7 @@ describe("TeamUpgradeDialog", () => {
   it("disables the CTA and the Compare plans button and renders helper text when Stripe is unconfigured", () => {
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         currentPlan="pro"
@@ -137,6 +140,7 @@ describe("TeamUpgradeDialog", () => {
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="free"
@@ -161,6 +165,7 @@ describe("TeamUpgradeDialog", () => {
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"
@@ -181,6 +186,7 @@ describe("TeamUpgradeDialog", () => {
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"
@@ -199,6 +205,7 @@ describe("TeamUpgradeDialog", () => {
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         currentPlan="pro"
@@ -223,6 +230,7 @@ describe("TeamUpgradeDialog", () => {
 
     const { rerender } = render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"
@@ -237,6 +245,7 @@ describe("TeamUpgradeDialog", () => {
     fetcherStateRef.data = { checkoutUrl: "https://checkout.stripe.com/abc" }
     rerender(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"

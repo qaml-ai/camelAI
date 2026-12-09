@@ -198,6 +198,7 @@ describe("Cloudflare Access session ban checks", () => {
     const env = {
       USER: { idFromName: String, get: () => ({ getSessionInvalidatedAt: async () => null }) },
       ORG: { idFromName: String, get: () => ({
+        getInfo: async () => ({ archived: false }),
         isMember: async () => true,
         getWorkspaceAccessContext: async () => ({ workspace: { id: "second", org_id: "other" }, access: "full" }),
       }) },

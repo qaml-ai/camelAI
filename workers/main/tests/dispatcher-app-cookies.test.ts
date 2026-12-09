@@ -144,6 +144,10 @@ describe('private apps on *.apps.camelai.dev', () => {
     ['GET', { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe' }],
     ['GET', {}],
     ['HEAD', {}],
+    ['GET', { Accept: '*/*' }],
+    ['HEAD', { Accept: '*/*' }],
+    ['GET', { Accept: 'application/xhtml+xml, text/html;q=0.9' }],
+    ['GET', { 'Sec-Fetch-Mode': 'navigate', Accept: 'application/json' }],
     ['POST', { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' }],
     ['POST', { Accept: 'application/xhtml+xml,text/html;q=0.9' }],
   ])('starts sign-in and remembers the return path for %s with headers %j', async (method, headers) => {
@@ -169,6 +173,10 @@ describe('private apps on *.apps.camelai.dev', () => {
     ['GET', { 'Sec-Fetch-Mode': 'cors' }],
     ['GET', { 'Sec-Fetch-Mode': 'no-cors' }],
     ['GET', { 'Sec-Fetch-Mode': 'same-origin' }],
+    ['GET', { Accept: 'application/json' }],
+    ['HEAD', { Accept: 'application/json' }],
+    ['GET', { Accept: 'application/json, */*' }],
+    ['POST', { Accept: '*/*' }],
     ['POST', { 'Sec-Fetch-Mode': 'cors', Accept: 'text/html' }],
     ['POST', {}],
     ['POST', { Accept: 'application/json' }],
@@ -215,7 +223,7 @@ describe('private apps on *.apps.camelai.dev', () => {
     };
     const response = await handleWorkerRequest(
       new Request(`https://${APP_HOST}/reports`, {
-        headers: { 'Sec-Fetch-Mode': 'cors', Cookie: `chiridion_run_session=${sessionId}` },
+        headers: { Accept: 'application/json', Cookie: `chiridion_run_session=${sessionId}` },
       }),
       env as never,
       {} as ExecutionContext,

@@ -43,6 +43,7 @@ describe("requireSessionWorkspaceAccess", () => {
     getSessionInvalidatedAt: ReturnType<typeof vi.fn>;
   };
   let orgStub: {
+    getInfo: ReturnType<typeof vi.fn>;
     isMember: ReturnType<typeof vi.fn>;
     getWorkspaceAccessContext: ReturnType<typeof vi.fn>;
   };
@@ -58,6 +59,7 @@ describe("requireSessionWorkspaceAccess", () => {
       getSessionInvalidatedAt: vi.fn().mockResolvedValue(null),
     };
     orgStub = {
+      getInfo: vi.fn(async () => ({ archived: false })),
       isMember: vi.fn().mockResolvedValue(true),
       getWorkspaceAccessContext: vi.fn().mockResolvedValue({
         workspace: {
@@ -91,6 +93,7 @@ describe("requireSessionWorkspaceAccess", () => {
     };
     getEnvMock.mockReturnValue({
       TOKEN_SIGNING_SECRET,
+      APP_KV: { get: async () => null },
       USER: {
         idFromName: (id: string) => id,
         get: () => userStub,
@@ -126,7 +129,6 @@ describe("requireSessionWorkspaceAccess", () => {
     expect(workspaceStub.getInfoAndMemberAccess).not.toHaveBeenCalled();
     expect(workspaceStub.getInfo).not.toHaveBeenCalled();
     expect(workspaceStub.getMemberAccess).not.toHaveBeenCalled();
-    expect(orgStub.isMember).toHaveBeenCalledWith("user_123");
   });
 
   it("reuses the validated pin without reading the other tab's cookie workspace", async () => {
@@ -191,7 +193,6 @@ describe("requireSessionWorkspaceAccess", () => {
     const request = await makeRequest();
     const pending = requireSessionWorkspaceAccess(request, {});
     await vi.waitFor(() => expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledWith("ws_123", "user_123"));
-    expect(orgStub.isMember).toHaveBeenCalledWith("user_123");
     // A logout since the cookie was issued still refuses it.
     releaseInvalidation(Date.now() + 60_000);
     await expect(pending).rejects.toMatchObject({ status: 302 });

@@ -27,6 +27,8 @@ const workspaceRoute = await import("@/routes/_app.settings.workspace.general");
 
 function postForm(entries: Record<string, string>) {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_1");
+  formData.set("scopeWorkspaceId", "workspace_1");
   for (const [key, value] of Object.entries(entries)) {
     formData.set(key, value);
   }
@@ -46,6 +48,7 @@ describe("settings avatar action intents", () => {
     requireAuthContextMock.mockResolvedValue({
       user: { id: "user_1", is_superuser: false },
       session: { auth_source: null, org_id: "org_1" },
+      currentOrg: { id: "org_1" },
       currentWorkspace: { id: "workspace_1", access_level: "full" },
     });
     updateUserMock.mockResolvedValue({});
@@ -108,6 +111,7 @@ describe("settings avatar action intents", () => {
     requireAuthContextMock.mockResolvedValueOnce({
       user: { id: "user_1", is_superuser: false },
       session: { auth_source: "enterprise_oidc", org_id: "org_1" },
+      currentOrg: { id: "org_1" },
       currentWorkspace: { id: "workspace_1" },
     });
 
@@ -195,6 +199,7 @@ describe("settings avatar action intents", () => {
       requireAuthContextMock.mockResolvedValueOnce({
         user: { id: "user_1", is_superuser: false },
         session: { auth_source: null, org_id: "org_1" },
+        currentOrg: { id: "org_1" },
         currentWorkspace,
       });
 
@@ -208,12 +213,13 @@ describe("settings avatar action intents", () => {
         params: {},
       } as never);
 
-      expect(avatarRes).toBeInstanceOf(Response);
-      expect((avatarRes as Response).status).toBe(403);
+      if (currentWorkspace) expect((avatarRes as Response).status).toBe(403);
+      else expect(avatarRes).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
 
       requireAuthContextMock.mockResolvedValueOnce({
         user: { id: "user_1", is_superuser: false },
         session: { auth_source: null, org_id: "org_1" },
+        currentOrg: { id: "org_1" },
         currentWorkspace,
       });
 
@@ -227,8 +233,8 @@ describe("settings avatar action intents", () => {
         params: {},
       } as never);
 
-      expect(metadataRes).toBeInstanceOf(Response);
-      expect((metadataRes as Response).status).toBe(403);
+      if (currentWorkspace) expect((metadataRes as Response).status).toBe(403);
+      else expect(metadataRes).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
     }
 
     expect(updateWorkspaceMock).not.toHaveBeenCalled();

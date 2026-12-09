@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { Suspense } from "react";
 import {
   Await,
@@ -403,6 +404,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           return filteredScripts.map((script) => {
             const creator = creatorMap.get(script.created_by);
             return {
+              org_id: authContext.currentOrg.id,
               script_name: script.script_name,
               workspace_id: script.workspace_id,
               created_by: script.created_by,
@@ -684,6 +686,10 @@ export async function action({ request, context }: Route.ActionArgs) {
   const authEnv = getAuthEnv(env);
 
   const formData = await formDataPromise;
+  if (formData.has("scopeOrgId") || formData.has("scopeWorkspaceId")) {
+    const stale = staleScopeResponse(formData, { orgId, workspaceId });
+    if (stale) return Response.json(stale.data, stale.init ?? undefined);
+  }
   const intent = formData.get("intent");
   recordChatCreateThreadStage(
     env,

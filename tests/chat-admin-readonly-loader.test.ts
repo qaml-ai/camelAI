@@ -224,35 +224,33 @@ describe('chat loader workspace mismatch handling', () => {
     });
   });
 
-  it('redirects a chat link to its accessible workspace with a signed switch directive', async () => {
+  it('renders the thread reached from another workspace without writing a selection', async () => {
+    const request = new Request('https://camelai.com/chat/thread_123');
+    const thread = { id: 'thread_123', workspace_id: 'ws_target', title: 'Linked thread' };
     const org = {
-      getThread: vi.fn(async () => ({ workspace_id: 'ws_target' })),
-      isMember: vi.fn(async () => true),
-      getWorkspaceAccessContext: vi.fn(async () => ({
-        workspace: { id: 'ws_target', org_id: 'org_active', archived: false }, access: 'read',
-      })),
+      getThread: vi.fn(async () => thread),
+      getInfo: async () => ({ archived: false }),
+      isMember: async () => true,
+      getWorkspaceAccessContext: async () => ({ workspace: { id: 'ws_target', org_id: 'org_active' }, access: 'full' }),
     };
-    const env = { ORG: { idFromName: (id: string) => id, get: () => org } };
-    getAuthEnvMock.mockReturnValue(env);
-    getEnvMock.mockReturnValue(env);
-    requireAuthContextMock.mockResolvedValue({
-      currentWorkspace: { id: 'ws_active' },
-      currentOrg: { id: 'org_active' },
-      session: { org_id: 'org_active', workspace_id: 'ws_active', user_id: 'member' },
+    const setOrgLastWorkspace = vi.fn();
+    const env = {
+      ORG: { idFromName: String, get: () => org },
+      USER: { idFromName: String, get: () => ({ setOrgLastWorkspace }) },
+      APP_KV: { get: async () => null },
+    };
+    const effective = await tabWorkspace.resolveTabWorkspace(request, env as never, {
+      org_id: 'org_active', user_id: 'user_123', workspace_id: 'ws_initial', created_at: 1, last_accessed: 1,
     });
-    getThreadMock.mockResolvedValue(null);
-    switchSessionWorkspaceMock.mockResolvedValue('signed-selection');
-    const response = await loader({
-      request: new Request('https://camelai.com/chat/thread_123?view=files'),
-      context: {}, params: { id: 'thread_123' },
-    } as never).catch(error => error);
-    expect(response.status).toBe(302);
-    expect(response.headers.get('Location')).toBe('/chat/thread_123?view=files');
-    expect(response.headers.get('X-Camel-Org')).toBe('org_active');
-    expect(response.headers.get('X-Camel-Workspace')).toBe('ws_target');
-    expect(response.headers.get('Set-Cookie')).toContain('signed-selection');
-    expect(org.getWorkspaceAccessContext).toHaveBeenCalledWith('ws_target', 'member');
-    expect(openUnmovedThreadMock).not.toHaveBeenCalled();
+    requireAuthContextMock.mockResolvedValue({
+      session: effective, currentWorkspace: { id: effective.workspace_id }, currentOrg: { id: effective.org_id }, orgs: [],
+    });
+    getThreadMock.mockResolvedValue(thread);
+    const result = await loader({ request, params: { id: thread.id }, context: {} } as never);
+    expect(result).toMatchObject({ workspaceId: 'ws_target', threadTitle: 'Linked thread' });
+    expect(result).not.toBeInstanceOf(Response);
+    expect(switchSessionWorkspaceMock).not.toHaveBeenCalled();
+    expect(setOrgLastWorkspace).not.toHaveBeenCalled();
   });
 
   it('redirects to /chat when the thread is not in the active workspace', async () => {
@@ -276,45 +274,11 @@ describe('chat loader workspace mismatch handling', () => {
     });
 
     expect(getThreadMock).toHaveBeenCalledWith({}, 'thread_123', 'ws_active', {
+      request: expect.any(Request),
       orgId: 'org_active',
     });
     // A thread id from another workspace is never moved to the runtime.
     expect(openUnmovedThreadMock).not.toHaveBeenCalled();
-  });
-
-  it.each([503, 302])('handles a cross-org chat link when workspace validation throws HTTP %i', async status => {
-    const target = { id: 'ws_target', org_id: 'org_target' };
-    const env = {
-      USER: { idFromName: (id: string) => id, get: () => ({ getChatGroup: async () => ({ ...target, workspace_id: target.id }) }) },
-      ORG: { idFromName: (id: string) => id, get: (id: string) => ({
-        getThread: async () => id === target.org_id ? { workspace_id: target.id } : null,
-      }) },
-    };
-    getAuthEnvMock.mockReturnValue(env);
-    getEnvMock.mockReturnValue(env);
-    requireAuthContextMock.mockResolvedValue({
-      currentWorkspace: { id: 'ws_active' }, currentOrg: { id: 'org_active' }, allWorkspaces: [target],
-      session: { org_id: 'org_active', workspace_id: 'ws_active', user_id: 'member' },
-    });
-    getThreadMock.mockResolvedValue(null);
-    const guard = vi.spyOn(tabWorkspace, 'canSelectTabWorkspace').mockRejectedValueOnce(
-      new Response(null, { status, headers: status === 302 ? { Location: '/banned' } : {} }),
-    );
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const response = await loader({
-        request: new Request('https://camelai.com/chat/thread_123?group=group_1'),
-        context: {}, params: { id: 'thread_123' },
-      } as never).catch(error => error);
-      expect(guard).toHaveBeenCalledOnce();
-      expect(response.status).toBe(302);
-      expect(response.headers.get('Location')).toBe(status === 503 ? '/chat' : '/banned');
-      expect(response.headers.has('Set-Cookie')).toBe(false);
-      expect(warn).toHaveBeenCalledTimes(status === 503 ? 1 : 0);
-    } finally {
-      guard.mockRestore();
-      warn.mockRestore();
-    }
   });
 
   it('moves a thread to the runtime only once it resolves for the active workspace', async () => {

@@ -16,7 +16,7 @@ import {
 import { handleWorkerAuth } from "../src/routes/worker-auth";
 import { createSignedSessionCookie } from "../src/cookies";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
-import { getSafeSsoRedirect, type OrgSsoConfig } from "../src/org-sso";
+import type { OrgSsoConfig } from "../src/org-sso";
 import type { SignedSessionData } from "../src/signed-session";
 import type { RouteContext } from "../src/types";
 
@@ -75,7 +75,7 @@ async function expectAuthErrorPage(
   response: Response,
   status: number,
   copy: string[],
-  action: { href: string; label: string } = { href: MAIN_APP_ORIGIN, label: "Go to camelAI" },
+  actions = [{ href: MAIN_APP_ORIGIN, label: "Go to camelAI" }],
 ) {
   expect(response.status).toBe(status);
   expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
@@ -83,10 +83,10 @@ async function expectAuthErrorPage(
   expect(response.headers.has("Location")).toBe(false);
   const body = await response.text();
   for (const line of copy) expect(body).toContain(line);
-  expect(body.match(/<a\s[^>]*>/g)).toEqual([
-    `<a href="${action.href}" class="btn btn-primary">`,
-  ]);
-  expect(body).toContain(`>${action.label}</a>`);
+  expect(body.match(/<a\s[^>]*>[^<]*<\/a>/g)).toEqual(actions.map((action, i) =>
+    `<a href="${action.href}" class="btn btn-${i === 0 ? "primary" : "ghost"}">${action.label}</a>`
+  ));
+  return body;
 }
 
 const wrongOrgTitle = [
@@ -157,17 +157,17 @@ describe("private-app constrained sessions", () => {
       }));
     }
 
-    await expectAuthErrorPage(await continueWorkerAuth(state), 400, expiredCopy, expiredAction);
+    await expectAuthErrorPage(await continueWorkerAuth(state), 400, expiredCopy, [expiredAction]);
   });
 
   it.each([true, false])("checks target SSO for a member of a different enterprise org (enabled: %s)", async (enabled) => {
     const state = await createAuthState(testEnv.APP_KV, appAuthState);
     const isMember = vi.fn(async () => true);
-    const getOrg = vi.fn(() => ({
+    const getOrg = vi.fn((id: string) => id === appAuthState.required_org_id ? {
       isMember,
-      getInfo: async () => ({ slug: "app-org", billing_status: "enterprise" }),
+      getInfo: async () => ({ name: "Research & Design", slug: "app-org", billing_status: "enterprise" }),
       getSsoConfig: async () => ({ enabled }),
-    }));
+    } : { getInfo: async () => ({ name: "My org" }) });
     const response = await continueWorkerAuth(state, constraints(), {
       ORG: { idFromName: (id: string) => id, get: getOrg },
     });
@@ -175,13 +175,18 @@ describe("private-app constrained sessions", () => {
     expect(getOrg).toHaveBeenCalledWith(appAuthState.required_org_id);
     expect(isMember).toHaveBeenCalledExactlyOnceWith("user-1");
     if (enabled) {
-      expect(response.status).toBe(302);
-      const location = new URL(response.headers.get("Location")!);
-      expect(location.origin).toBe("https://incoming.example.test");
-      expect(location.pathname).toBe("/sso/app-org");
-      expect(getSafeSsoRedirect(location.searchParams.get("redirect"))).toBe(`/auth/worker?state=${state}`);
+      const continuation = encodeURIComponent(`/auth/worker?state=${state}`);
+      await expectAuthErrorPage(response, 403, [
+        ...wrongOrgTitle,
+        "This app belongs to Research &amp; Design. Signing in to Research &amp; Design switches camelAI to it in every tab of this browser.",
+        "Signed in to My org",
+      ], [
+        { href: `${MAIN_APP_ORIGIN}/sso/app-org?redirect=${continuation}`, label: "Sign in to Research &amp; Design" },
+        { href: MAIN_APP_ORIGIN, label: "Go to camelAI" },
+      ]);
     } else {
-      await expectAuthErrorPage(response, 403, wrongOrgSsoCopy);
+      const body = await expectAuthErrorPage(response, 403, [...wrongOrgSsoCopy, "Signed in to My org"]);
+      expect(body).not.toContain("Research");
     }
     await expect(getAuthState(testEnv.APP_KV, state)).resolves.toMatchObject(appAuthState);
   });
@@ -190,7 +195,7 @@ describe("private-app constrained sessions", () => {
     const state = await createAuthState(testEnv.APP_KV, appAuthState);
     const target = {
       isMember: vi.fn(async () => problem !== "non-member"),
-      getInfo: vi.fn(async () => ({ slug: "private-org", billing_status: "enterprise" })),
+      getInfo: vi.fn(async () => ({ name: "Research & Design", slug: "private-org", billing_status: "enterprise" })),
       getSsoConfig: vi.fn(async () => {
         if (problem === "lookup error") throw new Error("SSO config unavailable");
         return { enabled: true };
@@ -202,7 +207,8 @@ describe("private-app constrained sessions", () => {
         get: (id: string) => id === appAuthState.required_org_id ? target : { getInfo: async () => ({ name: "My org" }) },
       },
     });
-    await expectAuthErrorPage(response, 403, [...wrongOrgSsoCopy, "My org"]);
+    const body = await expectAuthErrorPage(response, 403, [...wrongOrgSsoCopy, "Signed in to My org"]);
+    expect(body).not.toContain("Research");
     expect(target.isMember).toHaveBeenCalledExactlyOnceWith("user-1");
     expect(target.getInfo).toHaveBeenCalledTimes(problem === "non-member" ? 0 : 1);
     expect(target.getSsoConfig).toHaveBeenCalledTimes(problem === "non-member" ? 0 : 1);
@@ -233,13 +239,25 @@ describe("private-app constrained sessions", () => {
         user_email: email,
       }, {
         APP_KV: { get },
+        ORG: {
+          idFromName: (id: string) => id,
+          get: (id: string) => ({
+            getAccessMappedOrgId: async () => null,
+            isMember: async () => true,
+            getSsoConfig: async () => ({ enabled: true }),
+            getInfo: async () => id === appAuthState.required_org_id
+              ? { name: "Research & Design", slug: "private-org", billing_status: "enterprise" }
+              : { name: "My org" },
+          }),
+        },
         POMERIUM_ISSUER: issuer,
         POMERIUM_AUDIENCE: issuer,
         POMERIUM_JWKS_URL: jwksUrl,
         POMERIUM_ORG_GROUP_PREFIX: "camelai-office-",
       }, { "X-Pomerium-Jwt-Assertion": token });
       expect(get).toHaveBeenCalledWith(mappingKey);
-      await expectAuthErrorPage(response, 403, wrongOrgProxyCopy);
+      const body = await expectAuthErrorPage(response, 403, [...wrongOrgProxyCopy, "Signed in to My org"]);
+      expect(body).not.toContain("Research");
     } finally {
       vi.unstubAllGlobals();
     }

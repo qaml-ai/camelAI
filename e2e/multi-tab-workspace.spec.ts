@@ -84,12 +84,14 @@ test("a workspace switch in one tab does not retarget another tab", async ({ pag
     data: { billing_status: "enterprise" },
   });
   expect(upgraded.status()).toBe(200);
-  const created = await tabA.evaluate(async () => {
+  const created = await tabA.evaluate(async (scopeOrgId) => {
     const form = new FormData();
     form.set("intent", "createWorkspace");
     form.set("name", "Workspace Two");
+    // Org-scoped settings forms post the org they were rendered for.
+    form.set("scopeOrgId", scopeOrgId);
     return (await fetch("/settings/organization/workspaces.data", { method: "POST", body: form })).status;
-  });
+  }, orgId);
   expect(created).toBe(200);
 
   await gotoHydrated(tabA, "/settings/workspace/general");

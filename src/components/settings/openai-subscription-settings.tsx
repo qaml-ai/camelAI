@@ -25,7 +25,7 @@ export function OpenAiSubscriptionSettings({
   const revalidator = useRevalidator();
   const [isDeleting, setIsDeleting] = useState(false);
   const isSubmitting = fetcher.state !== "idle";
-  const action = `/api/orgs/${orgId}/llm-provider`;
+  const action = "/settings/organization/ai-provider";
 
   useEffect(() => {
     if (fetcher.state !== "idle" || !fetcher.data || !isDeleting) return;
@@ -44,7 +44,7 @@ export function OpenAiSubscriptionSettings({
   const disconnect = () => {
     setIsDeleting(true);
     fetcher.submit(
-      { intent: "deleteOpenAiSubscription" },
+      { scopeOrgId: orgId, intent: "deleteOpenAiSubscription" },
       { method: "POST", action, encType: "application/json" },
     );
   };

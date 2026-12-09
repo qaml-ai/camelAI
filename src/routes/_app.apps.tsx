@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { Suspense } from 'react';
 import { Await, useLoaderData } from 'react-router';
 import type { Route } from './+types/_app.apps';
@@ -104,6 +105,8 @@ export async function action({ request, context }: Route.ActionArgs) {
   const authEnv = getAuthEnv(env);
 
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id });
+  if (stale) return stale;
   const intent = formData.get('intent');
 
   if (intent === 'setAppPublic') {
@@ -278,6 +281,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           const dispatchScriptName = `${script.script_name}--${authContext.currentOrg.slug}`;
           const usage = usageMap.get(dispatchScriptName);
           return {
+            org_id: authContext.currentOrg.id,
             script_name: script.script_name,
             workspace_id: script.workspace_id,
             created_by: script.created_by,
@@ -325,7 +329,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     orgQuotaTier,
     hostname,
     renderedAt,
-    hasWorkspace: Boolean(workspaceId),
+    workspaceId,
     orgCustomDomain: null,
   };
 }
@@ -333,15 +337,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 export default function AppsPage() {
   const {
     apps,
+    orgId,
     orgSlug,
     orgQuotaTier,
     hostname,
     renderedAt,
-    hasWorkspace,
+    workspaceId,
     orgCustomDomain,
   } = useLoaderData<typeof loader>();
 
-  if (!hasWorkspace) {
+  if (!workspaceId) {
     return <NoWorkspacesError />;
   }
 
@@ -350,7 +355,10 @@ export default function AppsPage() {
       <Await resolve={apps}>
         {(resolvedApps) => (
           <AppsClient
+            key={workspaceId}
+            scopeWorkspaceId={workspaceId}
             initialApps={resolvedApps}
+            orgId={orgId}
             orgSlug={orgSlug}
             orgQuotaTier={orgQuotaTier}
             hostname={hostname}

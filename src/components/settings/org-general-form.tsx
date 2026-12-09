@@ -1,5 +1,6 @@
 "use client"
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useEffect } from "react"
 import { Form, useActionData, useNavigation, useRevalidator } from "react-router"
 import { useForm, getFormProps, getInputProps, type SubmissionResult } from "@conform-to/react"
@@ -19,7 +20,7 @@ interface OrgGeneralFormProps {
 
 export function OrgGeneralForm({ org, canEdit }: OrgGeneralFormProps) {
   const revalidator = useRevalidator()
-  const actionData = useActionData<{ result?: SubmissionResult<string[]>; success?: boolean }>()
+  const actionData = useActionData<{ result?: SubmissionResult<string[]>; success?: boolean; error?: string }>()
   const navigation = useNavigation()
   const saving = navigation.state === "submitting"
 
@@ -48,6 +49,8 @@ export function OrgGeneralForm({ org, canEdit }: OrgGeneralFormProps) {
   return (
     <div className="space-y-6 max-w-2xl">
       <Form method="post" {...getFormProps(form)} className="space-y-6">
+        <ScopeFields orgId={org.id} />
+        {actionData?.error && <p role="alert" className="text-sm text-destructive">{actionData.error}</p>}
         <input type="hidden" name="intent" value="updateOrgName" />
 
         <div className="space-y-2">

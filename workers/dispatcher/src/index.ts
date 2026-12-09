@@ -1420,10 +1420,7 @@ export async function handleWorkerRequest(
   // N open tabs polling after a session expiry would otherwise mint N sign-in
   // states per poll and still fail as an opaque cross-origin redirect. Older
   // browsers omit Sec-Fetch-Mode, including on form posts that accept HTML.
-  const fetchMode = request.headers.get('Sec-Fetch-Mode');
-  const canRedirectToAuth = fetchMode === 'navigate' ||
-    (fetchMode === null && (request.method === 'GET' || request.method === 'HEAD' ||
-      (request.headers.get('Accept') ?? '').toLowerCase().includes('text/html')));
+  const canRedirectToAuth = isAppNavigation(request);
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
   if (dispatcherSessionId) {
@@ -1720,6 +1717,17 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
   ]) {
     headers.delete(header);
   }
+}
+
+function isAppNavigation(request: Request): boolean {
+  const fetchMode = request.headers.get('Sec-Fetch-Mode');
+  if (fetchMode !== null) return fetchMode === 'navigate';
+
+  const accept = request.headers.get('Accept');
+  if (accept === null || accept.trim() === '*/*') {
+    return request.method === 'GET' || request.method === 'HEAD';
+  }
+  return accept.split(',').some(range => range.split(';', 1)[0].trim().toLowerCase() === 'text/html');
 }
 
 /**

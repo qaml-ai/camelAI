@@ -150,7 +150,7 @@ export function ConnectionSetupPrompt({
     }
     // Build OAuth URL with MCP context for callback completion
     const pin = getTabWorkspace();
-    if (!pin) {
+    if (!pin?.workspaceId) {
       setError("Reload the page to select a workspace before connecting.");
       return;
     }

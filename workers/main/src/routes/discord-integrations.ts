@@ -423,6 +423,7 @@ export async function handleDiscordOAuthCallback({
     );
     destination.searchParams.set("success", "discord_installed");
     destination.searchParams.set("selected", integrationId);
+    destination.searchParams.set("workspaceId", stateData.workspace_id);
     if (pendingChatSetup) {
       destination.searchParams.set(
         "return_to",

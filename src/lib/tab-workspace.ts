@@ -5,11 +5,11 @@ export const TAB_WORKSPACE_HEADER = "X-Camel-Workspace";
 
 export interface TabWorkspace {
   orgId: string;
-  workspaceId: string;
+  workspaceId: string | null;
 }
 
 export function tabWorkspaceHeaders(orgId: string, workspaceId: string | null) {
-  // An explicit switch into an org with no workspaces clears the old pin.
+  // An explicit switch into an org with no workspaces retains an org-only pin.
   return { [TAB_ORG_HEADER]: orgId, [TAB_WORKSPACE_HEADER]: workspaceId ?? "" };
 }
 

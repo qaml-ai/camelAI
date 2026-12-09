@@ -1,5 +1,6 @@
 "use client"
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link, useFetcher } from "react-router"
@@ -58,6 +59,7 @@ import { formatInviteIssue } from "@/lib/invite-reason-copy"
 import { inviteMemberFormSchema } from "@/lib/schemas"
 
 interface InviteMemberDialogProps {
+  orgId: string;
   open: boolean
   onOpenChange: (open: boolean) => void
   teamInviteBillingContext?: TeamInviteBillingContext | null
@@ -66,6 +68,7 @@ interface InviteMemberDialogProps {
 }
 
 export function InviteMemberDialog({
+  orgId,
   open,
   onOpenChange,
   teamInviteBillingContext = null,
@@ -311,6 +314,7 @@ export function InviteMemberDialog({
             onClick={() =>
               capacityFetcher.submit(
                 {
+                  scopeOrgId: orgId,
                   intent: "buyTeamCapacity",
                   requestedInviteCount: String(
                     visibleBilling.requestedInviteCount,
@@ -330,6 +334,7 @@ export function InviteMemberDialog({
   })()
   const formContent = (
     <fetcher.Form method="post" {...getFormProps(form)} className="space-y-4" onSubmit={handleSubmit}>
+      <ScopeFields orgId={orgId} />
       <input type="hidden" name="intent" value="createInvitation" />
 
       <div className="space-y-2">

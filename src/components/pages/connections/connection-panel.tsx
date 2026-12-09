@@ -1,5 +1,6 @@
 "use client";
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import {
   useCallback,
   useEffect,
@@ -79,6 +80,7 @@ interface RenameState {
 }
 
 interface ConnectionPanelProps extends ConnectionActionHandlers {
+  orgId: string;
   workspaceId: string;
   item: PanelItem;
   isAdmin: boolean;
@@ -631,10 +633,12 @@ interface DiscordSetupActionData {
 }
 
 function DiscordDestination({
+  orgId,
   workspaceId,
   connection,
   canManage,
 }: {
+  orgId: string;
   workspaceId: string;
   connection: ConnectionListItem;
   canManage: boolean;
@@ -752,10 +756,10 @@ function DiscordDestination({
   const loadChannels = useCallback(() => {
     autoLoadAttempted.current = connection.id;
     fetcher.submit(
-      { intent: "discordListChannels", integrationId: connection.id },
+      { scopeOrgId: orgId, scopeWorkspaceId: workspaceId, intent: "discordListChannels", integrationId: connection.id },
       { method: "post", action: "/connections" },
     );
-  }, [connection.id, fetcher]);
+  }, [connection.id, fetcher, orgId, workspaceId]);
 
   useEffect(() => {
     if (
@@ -779,7 +783,7 @@ function DiscordDestination({
 
   const disconnect = () => {
     fetcher.submit(
-      { intent: "discordDisconnect", integrationId: connection.id },
+      { scopeOrgId: orgId, scopeWorkspaceId: workspaceId, intent: "discordDisconnect", integrationId: connection.id },
       { method: "post", action: "/connections" },
     );
   };
@@ -847,6 +851,7 @@ function DiscordDestination({
   const channelPicker = showSelector ? (
     <div className="rounded-md border bg-muted/20 p-3">
       <fetcher.Form method="post" action="/connections" className="space-y-3">
+        <ScopeFields orgId={orgId} workspaceId={workspaceId} />
         <input type="hidden" name="intent" value="discordActivateChannel" />
         <input type="hidden" name="integrationId" value={connection.id} />
         <input type="hidden" name="parentChannelId" value={selectedChannelId} />
@@ -1181,6 +1186,7 @@ function EmailHousekeeping({
 }
 
 function ChannelBody({
+  orgId,
   workspaceId,
   item,
   mentionSlug,
@@ -1190,6 +1196,7 @@ function ChannelBody({
   onManageEmailSettings,
   onVerify,
 }: {
+  orgId: string;
   workspaceId: string;
   item: Extract<PanelItem, { kind: "channel" }>;
   mentionSlug: string | null;
@@ -1221,7 +1228,7 @@ function ChannelBody({
       {item.channel === "slack" ? (
         <SlackDestination connection={connection} />
       ) : item.channel === "discord_channel" ? (
-        <DiscordDestination workspaceId={workspaceId} connection={connection} canManage={canManage} />
+        <DiscordDestination orgId={orgId} workspaceId={workspaceId} connection={connection} canManage={canManage} />
       ) : (
         <TelegramDestination connection={connection} />
       )}
@@ -1247,6 +1254,7 @@ function ChannelBody({
 }
 
 export function ConnectionPanel({
+  orgId,
   workspaceId,
   item,
   isAdmin,
@@ -1356,7 +1364,7 @@ export function ConnectionPanel({
             />
           ) : (
             <ChannelBody
-              workspaceId={workspaceId}
+              orgId={orgId} workspaceId={workspaceId}
               item={item}
               mentionSlug={mentionSlug}
               canManage={isAdmin}

@@ -186,6 +186,7 @@ describe("Discord OAuth callback", () => {
     expect(response.status).toBe(302);
     const destination = new URL(response.headers.get("location")!);
     expect(destination.pathname).toBe("/connections");
+    expect(destination.searchParams.get("workspaceId")).toBe("workspace-1");
     expect(destination.searchParams.get("success")).toBe("discord_installed");
     expect(destination.searchParams.get("selected")).toBeTruthy();
     expect(destination.searchParams.get("return_to")).toBe("/chat/thread-1");
@@ -402,7 +403,7 @@ describe("Discord OAuth callback", () => {
       "discord_channel",
       "workspace-1",
       "user-1",
-      "/connections",
+      "/connections?tab=channels&workspaceId=stale",
       { org_id: "org-1" },
     );
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({
@@ -422,6 +423,10 @@ describe("Discord OAuth callback", () => {
 
     const destination = new URL(response.headers.get("location")!);
     expect(destination.pathname).toBe("/connections");
+    expect(destination.searchParams.getAll("workspaceId")).toEqual(["workspace-1"]);
+    expect(destination.searchParams.get("tab")).toBe("channels");
+    expect(destination.searchParams.get("selected")).toBe(createWorkspaceIntegration.mock.calls[0]![1]);
+    expect(destination.searchParams.get("success")).toBe("discord_installed");
     expect(destination.searchParams.has("return_to")).toBe(false);
     expect(integrationRouteMocks.completeConnectionSetupPrompt).not.toHaveBeenCalled();
     const config = JSON.parse(createWorkspaceIntegration.mock.calls[0]![6]);

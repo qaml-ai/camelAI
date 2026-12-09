@@ -1,3 +1,4 @@
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { ByokProviderInfoCard } from "@/components/byok/byok-provider-info-card";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,7 @@ import {
 } from "@/lib/byok-providers";
 
 interface ByokKeyFormProps {
+  orgId?: string;
   selectedProvider: OnboardingByokProvider;
   onProviderChange: (provider: OnboardingByokProvider) => void;
   apiKey: string;
@@ -51,6 +53,7 @@ interface ByokKeyFormProps {
 }
 
 export function ByokKeyForm({
+  orgId,
   selectedProvider,
   onProviderChange,
   apiKey,
@@ -92,6 +95,7 @@ export function ByokKeyForm({
         if (!disabled) onSubmit();
       }}
     >
+      {orgId && <ScopeFields orgId={orgId} />}
       <div className="space-y-2">
         <Label className="text-sm">Provider</Label>
         <ToggleGroup

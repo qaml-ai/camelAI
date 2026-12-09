@@ -8,12 +8,11 @@ import {
 import { type AuthEnv } from "@/lib/auth-helpers";
 import { getSession } from "@/lib/auth.server";
 import {
-  isOrgMember,
   listUserWorkspaces,
   switchSessionOrg,
 } from "@/lib/auth-do";
 import { getBanForSessionIdentifiers } from "@/lib/ban.server";
-import { requireAccessMappedOrg } from "@/lib/cloudflare-access-auth.server";
+import { orgEntryDenial } from "@/lib/org-entry.server";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 function getAuthEnv(env: CloudflareEnv): AuthEnv {
@@ -69,25 +68,8 @@ export async function action({ request, context }: Route.ActionArgs) {
       );
     }
 
-    const nextOrgBan = await getBanForSessionIdentifiers(context, { orgId });
-    if (nextOrgBan) {
-      return Response.json(
-        { error: "This organization has been blocked.", redirect: "/banned" },
-        { status: 403 },
-      );
-    }
-
-    // Verify user is member of the org
-    const isMember = await isOrgMember(authEnv, session.user_id, orgId);
-    if (!isMember) {
-      return Response.json(
-        { error: "Not a member of this organization" },
-        { status: 403 },
-      );
-    }
-
-    const accessDenied = await requireAccessMappedOrg(request, env, session, orgId);
-    if (accessDenied) return accessDenied;
+    const denial = await orgEntryDenial(request, env, session, orgId);
+    if (denial) return denial;
 
     // Get workspaces for the org
     const workspaces = await listUserWorkspaces(

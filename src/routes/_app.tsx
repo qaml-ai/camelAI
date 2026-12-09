@@ -96,6 +96,7 @@ export function shouldRevalidate({
     return false;
   }
 
+  if (nextUrl && currentUrl?.pathname !== nextUrl.pathname && /^\/chat\/[^/]+/.test(nextUrl.pathname)) return true;
   return defaultShouldRevalidate;
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
-import { useFetcher, useLoaderData, useNavigation, useRevalidator, useSubmit } from 'react-router';
+import { useFetcher, useLoaderData, useRevalidator } from 'react-router';
 import type { Route } from './+types/_app.settings.organization.domains';
 import { requireAuthContext } from '@/lib/auth.server';
 import { APP_BUILD_ID } from '@/lib/app-build-id';
@@ -211,7 +211,7 @@ function AppDomainRow({
     if (!value) return;
     setError(null);
     fetcher.submit(
-      { intent: 'set', scriptName: app.name, hostname: value },
+      { scopeOrgId: orgId, intent: 'set', scriptName: app.name, hostname: value },
       { method: 'POST', action: `/api/orgs/${orgId}/custom-domain` }
     );
   };
@@ -219,7 +219,7 @@ function AppDomainRow({
   const submitRemove = () => {
     setError(null);
     fetcher.submit(
-      { intent: 'remove', scriptName: app.name },
+      { scopeOrgId: orgId, intent: 'remove', scriptName: app.name },
       { method: 'POST', action: `/api/orgs/${orgId}/custom-domain` }
     );
   };
@@ -322,11 +322,8 @@ function AppDomainRow({
 export default function DomainsPage() {
   const { org, isAdmin, dnsTarget, workspaceId, apps } = useLoaderData<typeof loader>();
   const revalidator = useRevalidator();
-  const submit = useSubmit();
-  const navigation = useNavigation();
-  const chatLoading =
-    navigation.state !== 'idle' &&
-    navigation.formData?.get('intent') === 'createThreadAndStart';
+  const chatFetcher = useFetcher<{ error?: string }>();
+  const chatLoading = chatFetcher.state !== "idle";
   const chatPrompt =
     '<camelai system message>The user clicked the custom-domain setup CTA from organization settings. Use the custom domain MCP tools to inspect or configure the domain when possible.</camelai system message>\n\nHelp me set up a custom domain.';
   const chatTitle = 'Set up custom domain';
@@ -339,8 +336,10 @@ export default function DomainsPage() {
 
   const startCustomDomainChat = () => {
     if (chatLoading || !workspaceId) return;
-    submit(
+    chatFetcher.submit(
       {
+        scopeOrgId: org.id,
+        scopeWorkspaceId: workspaceId,
         intent: 'createThreadAndStart',
         clientBuildId: APP_BUILD_ID,
         initialTitle: chatTitle,
@@ -352,6 +351,7 @@ export default function DomainsPage() {
 
   return (
     <div className="space-y-6">
+      {chatFetcher.data?.error && <p role="alert" className="text-sm text-destructive">{chatFetcher.data.error}</p>}
       <SettingsHeader
         title="Domains"
         description="Point your own hostname at each deployed app, then update DNS."

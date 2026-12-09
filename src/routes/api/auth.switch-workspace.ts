@@ -9,12 +9,12 @@ import { type AuthEnv } from "@/lib/auth-helpers";
 import { getSession } from "@/lib/auth.server";
 import {
   getWorkspace,
-  getWorkspaceAccess,
   switchSessionOrg,
   switchSessionWorkspace,
 } from "@/lib/auth-do";
 import { getBanForSessionIdentifiers } from "@/lib/ban.server";
-import { requireAccessMappedOrg } from "@/lib/cloudflare-access-auth.server";
+import { orgEntryDenial } from "@/lib/org-entry.server";
+import { readRequestWorkspaceAccess } from "@/lib/tab-workspace.server";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 function getAuthEnv(env: CloudflareEnv): AuthEnv {
@@ -70,33 +70,16 @@ export async function action({ request, context }: Route.ActionArgs) {
       );
     }
 
-    // Verify workspace access
-    const accessLevel = await getWorkspaceAccess(
-      authEnv,
-      workspaceId,
-      session.user_id,
-    );
-    if (accessLevel === "none") {
-      return Response.json(
-        { error: "No access to this workspace" },
-        { status: 403 },
-      );
-    }
-
     // Get workspace to check its org
     const workspace = await getWorkspace(authEnv, workspaceId);
     if (!workspace) {
       return Response.json({ error: "Workspace not found" }, { status: 404 });
     }
 
-    const nextOrgBan = await getBanForSessionIdentifiers(context, {
-      orgId: workspace.org_id,
-    });
-    if (nextOrgBan) {
-      return Response.json(
-        { error: "This organization has been blocked.", redirect: "/banned" },
-        { status: 403 },
-      );
+    const denial = await orgEntryDenial(request, env, session, workspace.org_id);
+    if (denial) return denial;
+    if (workspace.archived || await readRequestWorkspaceAccess(request, env, workspace.org_id, workspaceId, session.user_id) === "none") {
+      return Response.json({ error: "No access to this workspace" }, { status: 403 });
     }
 
     const currentSessionData = {
@@ -116,13 +99,6 @@ export async function action({ request, context }: Route.ActionArgs) {
     let signedToken: string;
     // If workspace is in a different org, switch org as well
     if (workspace.org_id !== session.org_id) {
-      const accessDenied = await requireAccessMappedOrg(
-        request,
-        env,
-        session,
-        workspace.org_id,
-      );
-      if (accessDenied) return accessDenied;
       signedToken = await switchSessionOrg(
         authEnv,
         currentSessionData,

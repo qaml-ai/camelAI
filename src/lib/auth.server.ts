@@ -5,14 +5,12 @@ import {
   resolveTabWorkspace,
   tabWorkspaceUnavailable,
 } from "./tab-workspace.server";
-import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
 import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
 import { redirect, type AppLoadContext } from "react-router";
 import { getEnv } from "./cloudflare.server";
 import { getSignedSessionFromRequest } from "./cookies.server";
 import { redirectIfBannedSession } from "./ban.server";
 import {
-  createSignedSession,
   ENTERPRISE_OIDC_AUTH_SOURCE,
 } from "../../workers/main/src/signed-session";
 import type { OrgAuthContextBootstrap } from "../../workers/main/src/auth";
@@ -95,7 +93,7 @@ export interface AuthContext extends UserContext {
   emailVerification: { required: boolean; verified: boolean };
   /** Current org LLM provider config (bundled from OrgDO bootstrap) */
   currentOrgLlmProviderConfig: LlmProviderConfigRecord | null;
-  /** When set, the session cookie should be re-signed with this token (e.g. workspace fallback) */
+  /** A newly authenticated proxy session may need its initial cookie. */
   resignedSessionCookie?: string;
 }
 
@@ -237,6 +235,8 @@ async function readDefaultSession(
   const pin = requestTabWorkspace(request);
   // Full auth normally checks invalidation in its bundled bootstrap. A different
   // pin must be resolved only after the original session is validated.
+  const url = new URL(request.url);
+  const linkSelection = /^\/chat\/[^/]+/.test(url.pathname) || (request.method === "GET" && url.searchParams.has("workspaceId"));
   const differentPin = pin && (pin.orgId !== signedSession.org_id || pin.workspaceId !== signedSession.workspace_id);
   const [banCheck, invalidationCheck] = await Promise.allSettled([
     redirectIfBannedSession(request, context, {
@@ -244,7 +244,7 @@ async function readDefaultSession(
       userEmail: signedSession.user_email,
       orgId: signedSession.org_id,
     }),
-    options.checkInvalidation || differentPin
+    options.checkInvalidation || differentPin || linkSelection
       ? (() => {
           // Check if this session was created before a logout invalidation.
           const authEnv = getAuthEnv(env);
@@ -434,7 +434,6 @@ async function getLocalAuthBypassSession(
       "full",
       LOCAL_AUTH_USER_ID,
     );
-    await userStub.setOrgLastWorkspace(LOCAL_AUTH_ORG_ID, workspaceId);
   }
 
   const onboarding = await userStub.getOnboarding();
@@ -627,10 +626,13 @@ export async function getAuthContext(
 async function getAuthContextUncached(
   request: Request,
   context: AppLoadContext,
+  useCookieFallback = false,
 ): Promise<AuthContext | null> {
   // getAuthBootstrap() below includes sessionInvalidatedAt, so this path
   // avoids an extra UserDO.getSessionInvalidatedAt() RPC per full auth load.
-  const sessionContext = await getUncheckedSession(request, context);
+  const sessionContext = useCookieFallback
+    ? await readDefaultSession(request, context, { checkInvalidation: true })
+    : await getUncheckedSession(request, context);
   if (!sessionContext) {
     console.warn("[auth] getAuthContext returning null: no session");
     return null;
@@ -669,8 +671,12 @@ async function getAuthContextUncached(
     });
     return null;
   }
-  if (!orgInfo) {
-    console.warn("[auth] getAuthContext returning null: orgInfo is null", {
+  if (!orgInfo || orgInfo.archived || (sessionContext.tabWorkspaceApplied && !currentOrgMember)) {
+    if (sessionContext.tabWorkspaceApplied) {
+      if (request.method !== "GET" && request.method !== "HEAD") throw tabWorkspaceUnavailable();
+      return getAuthContextUncached(request, context, true);
+    }
+    console.warn("[auth] current organization is unavailable", {
       user_id: sessionContext.session.user_id,
       org_id: sessionContext.session.org_id,
     });
@@ -833,41 +839,20 @@ async function getAuthContextUncached(
 
   const currentWorkspace = sessionWorkspaceStillValid
     ? workspaces.find((ws) => ws.id === sessionWorkspaceId)!
-    : (workspaces[0] ?? null);
+    : (sessionContext.tabWorkspaceApplied && !sessionWorkspaceId && !["GET", "HEAD"].includes(request.method)
+        ? null : workspaces[0] ?? null);
 
-  // Re-sign session cookie if workspace changed (stale session or fallback)
+  // A fallback belongs to this render. Only an explicit switch saves a new default.
   const newWorkspaceId = currentWorkspace?.id ?? null;
-  let resignedSessionCookie: string | undefined =
-    sessionContext.createdSessionCookie;
-  if (newWorkspaceId !== sessionWorkspaceId && requestTabWorkspace(request)) {
+  const tabSelection = useCookieFallback || sessionContext.tabWorkspaceApplied || requestTabWorkspace(request);
+  if (newWorkspaceId !== sessionWorkspaceId && tabSelection && sessionWorkspaceId) {
     if (request.method !== "GET" && request.method !== "HEAD") throw tabWorkspaceUnavailable();
     if (sessionContext.tabWorkspaceApplied) {
       // Access changed between the pin check and the bootstrap. Restart the
-      // read from the browser default before selecting or signing a fallback.
-      const headers = new Headers(request.headers);
-      headers.delete(TAB_ORG_HEADER);
-      headers.delete(TAB_WORKSPACE_HEADER);
-      return getAuthContext(new Request(request, { headers }), context);
+      // read from the browser default without reapplying the link or pin.
+      return getAuthContextUncached(request, context, true);
     }
   }
-  if (newWorkspaceId !== sessionWorkspaceId) {
-    resignedSessionCookie = await createSignedSession(
-      env.TOKEN_SIGNING_SECRET,
-      {
-        user_id: sessionContext.session.user_id,
-        org_id: sessionContext.session.org_id,
-        workspace_id: newWorkspaceId,
-        created_at: sessionContext.session.created_at,
-        expires_at: sessionContext.session.expires_at,
-        sso_connection_id: sessionContext.session.sso_connection_id,
-        sso_config_version: sessionContext.session.sso_config_version,
-        user_name: sessionContext.session.user_name,
-        user_email: sessionContext.session.user_email,
-        auth_source: sessionContext.session.auth_source ?? null,
-      },
-    );
-  }
-
   return {
     ...userContext,
     currentOrg,
@@ -879,7 +864,7 @@ async function getAuthContextUncached(
     orgWorkspaceCount,
     emailVerification: authBootstrap.emailVerification,
     currentOrgLlmProviderConfig,
-    resignedSessionCookie,
+    resignedSessionCookie: sessionContext.createdSessionCookie,
   };
 }
 

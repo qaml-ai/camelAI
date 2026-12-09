@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import type { Route } from "./+types/billing.start-subscription";
 import { requireAuthContext, requireOrgAdmin } from "@/lib/auth.server";
 import {
@@ -22,9 +23,11 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const authContext = await requireAuthContext(request, context);
-  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return Response.json(stale.data, stale.init ?? undefined);
+  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const rawPlan = String(formData.get("plan") || "").trim();
 
   if (!isSubscriptionPlan(rawPlan)) {

@@ -1,9 +1,9 @@
+import { getWorkspaceOrgId } from "./workspace-org.server";
 import type { WorkspaceAccessLevel } from "@/types";
-import type { AuthEnv, SessionData } from "./auth-helpers";
+import type { AuthEnv, OrgThread, SessionData } from "./auth-helpers";
 import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
 import { retryTransientDurableObjectRead } from "./do-rpc-retry.server";
-import { isOrgBanned } from "../../workers/main/src/ban-list";
-import { requireProxyMappedOrg } from "../../workers/main/src/helpers/proxy-auth-providers";
+import { orgEntryDenial } from "./org-entry.server";
 
 export function requestTabWorkspace(request: Request) {
   const orgId = request.headers.get(TAB_ORG_HEADER);
@@ -18,7 +18,20 @@ export function tabWorkspaceUnavailable() {
   }, { status: 409, headers: { "Cache-Control": "no-store" } });
 }
 
-type WorkspaceAuthBindings = Pick<AuthEnv, "ORG" | "APP_KV">;
+type WorkspaceAuthBindings = Pick<AuthEnv, "ORG" | "APP_KV" | "WORKSPACE" | "USER" | "APP_DB">;
+
+async function canEnterPinnedOrg(
+  request: Request, env: WorkspaceAuthBindings, session: SessionData, orgId: string,
+): Promise<boolean> {
+  const denial = await orgEntryDenial(request, env, session, orgId);
+  if (denial?.status === 503) throw denial;
+  if (denial?.headers.get("Location") === "/banned") {
+    throw new Response(null, { status: 302, headers: { Location: "/banned" } });
+  }
+  // Falling back to the same unavailable cookie org would still expose it.
+  if (denial && orgId === session.org_id && ["GET", "HEAD"].includes(request.method)) throw denial;
+  return !denial;
+}
 
 // The Request key scopes cached OrgDO reads to one request; an override must also match all three ids.
 const workspaceAccessCache = new WeakMap<Request, {
@@ -40,15 +53,10 @@ export function readRequestWorkspaceAccess(
     return cached.access;
   }
   const org = env.ORG.get(env.ORG.idFromName(orgId));
-  const access = Promise.all([
-    retryTransientDurableObjectRead("OrgDO.isMember", () => org.isMember(userId)),
-    retryTransientDurableObjectRead("OrgDO.getWorkspaceAccessContext", () =>
-      org.getWorkspaceAccessContext(workspaceId, userId)),
-  ]).then(([member, result]) => {
-    const workspace = result.workspace;
-    return member && workspace?.id === workspaceId && workspace.org_id === orgId && !workspace.archived
-      ? result.access : "none";
-  });
+  // getWorkspaceAccessContext also checks current OrgDO membership.
+  const access = retryTransientDurableObjectRead("OrgDO.getWorkspaceAccessContext", () =>
+    org.getWorkspaceAccessContext(workspaceId, userId)).then(({ workspace, access }) =>
+    workspace?.id === workspaceId && workspace.org_id === orgId && !workspace.archived ? access : "none");
   workspaceAccessCache.set(request, { orgId, workspaceId, userId, access });
   return access;
 }
@@ -60,16 +68,28 @@ export async function canSelectTabWorkspace(
   orgId: string,
   workspaceId: string,
 ): Promise<boolean> {
-  const crossOrg = orgId !== session.org_id;
-  const [access, denial, ban] = await Promise.all([
+  const [allowed, access] = await Promise.all([
+    canEnterPinnedOrg(request, env, session, orgId),
     readRequestWorkspaceAccess(request, env, orgId, workspaceId, session.user_id),
-    crossOrg ? requireProxyMappedOrg(request, env, session, orgId) : null,
-    crossOrg ? isOrgBanned(env.APP_KV, { orgId }) : null,
   ]);
-  if (denial?.status === 503) throw denial;
-  if (denial || access === "none") return false;
-  if (ban) throw new Response(null, { status: 302, headers: { Location: "/banned" } });
-  return true;
+  return allowed && access !== "none";
+}
+
+const threadCache = new WeakMap<Request, Map<string, { id: string; thread: Promise<OrgThread | null> }>>();
+
+export function readRequestThread(request: Request | undefined, env: Pick<AuthEnv, "ORG">, orgId: string, id: string) {
+  const byOrg = request && threadCache.get(request);
+  const cached = byOrg?.get(orgId);
+  if (cached?.id === id) return cached.thread;
+
+  const org = env.ORG.get(env.ORG.idFromName(orgId));
+  const thread = retryTransientDurableObjectRead("OrgDO.getThread", () => org.getThread(id));
+  if (request) {
+    const entries = byOrg ?? new Map();
+    entries.set(orgId, { id, thread });
+    threadCache.set(request, entries);
+  }
+  return thread;
 }
 
 /** Apply only after authenticating the cookie. The original session retains
@@ -80,15 +100,56 @@ export async function resolveTabWorkspace(
   session: SessionData,
   explicitTarget?: { orgId: string | null; workspaceId: string },
 ): Promise<SessionData> {
+  const url = new URL(request.url);
   const pin = explicitTarget ?? requestTabWorkspace(request);
-  if (!pin) return session;
-  const { orgId, workspaceId } = pin;
-  if (orgId && workspaceId) {
-    if (!explicitTarget && orgId === session.org_id && workspaceId === session.workspace_id) return session;
-    if (await canSelectTabWorkspace(request, env, session, orgId, workspaceId)) {
-      return { ...session, org_id: orgId, workspace_id: workspaceId };
+  let effective = session;
+  if (pin) {
+    const { orgId, workspaceId } = pin;
+    const allowed = orgId && (workspaceId
+      ? await canSelectTabWorkspace(request, env, session, orgId, workspaceId)
+      : !explicitTarget && workspaceId === "" && await canEnterPinnedOrg(request, env, session, orgId));
+    if (orgId && allowed) {
+      effective = { ...session, org_id: orgId, workspace_id: workspaceId || null };
+    } else if (explicitTarget || !["GET", "HEAD"].includes(request.method)) {
+      throw tabWorkspaceUnavailable();
+    }
+  } else if (request.method === "GET" && !/^\/(?:api|auth|mcp)(?:\/|$)/.test(url.pathname)) {
+    const workspaceId = url.searchParams.get("workspaceId");
+    if (workspaceId) {
+      const orgId = await getWorkspaceOrgId(env, workspaceId);
+      if (orgId) {
+        const [denial, access] = await Promise.all([
+          orgEntryDenial(request, env, session, orgId),
+          readRequestWorkspaceAccess(request, env, orgId, workspaceId, session.user_id),
+        ]);
+        if (denial?.status === 503) throw denial;
+        if (!denial && access !== "none") effective = { ...session, org_id: orgId, workspace_id: workspaceId };
+      }
     }
   }
-  if (!explicitTarget && (request.method === "GET" || request.method === "HEAD")) return session;
-  throw tabWorkspaceUnavailable();
+
+  const match = /^\/chat\/([^/]+?)\/?(?:\.data)?$/.exec(url.pathname);
+  if (!match || explicitTarget) return effective;
+  let id: string;
+  try {
+    id = decodeURIComponent(match[1]);
+  } catch {
+    return effective;
+  }
+  const thread = await readRequestThread(request, env, effective.org_id, id);
+  const groupId = url.searchParams.get("group")?.trim();
+  if (groupId) {
+    const user = env.USER.get(env.USER.idFromName(session.user_id));
+    const group = await retryTransientDurableObjectRead("UserDO.getChatGroup", () => user.getChatGroup(groupId));
+    if (group && group.org_id !== effective.org_id &&
+        (await readRequestThread(request, env, group.org_id, id))?.workspace_id === group.workspace_id &&
+        await canSelectTabWorkspace(request, env, session, group.org_id, group.workspace_id)) {
+      return { ...session, org_id: group.org_id, workspace_id: group.workspace_id };
+    }
+  }
+  if (thread && thread.workspace_id !== effective.workspace_id &&
+      await canSelectTabWorkspace(request, env, session, effective.org_id, thread.workspace_id)) {
+    return { ...effective, workspace_id: thread.workspace_id };
+  }
+  return effective;
 }

@@ -69,8 +69,8 @@ function mergePreviewSnapshot(state: PreviewState, event: PreviewSnapshotEvent):
   const saved = event.saved;
   const pending = event.type === "ack" ? state.pending.filter(op => op !== event.operation) : state.pending;
   const isSeed = event.type === "seed";
-  // A seed only adds tabs. A full read or acknowledgement at the same version
-  // can still reconcile removals and metadata the seed deliberately skipped.
+  // Seeds and broadcasts carry the complete saved list. Only a local-only edit
+  // needs reconciliation from a read or acknowledgement at the same version.
   const accept = saved && (saved.previewVersion > state.version ||
     (state.partial && !isSeed && event.type !== "broadcast" && saved.previewVersion === state.version));
   if (!accept && pending === state.pending) return state;
@@ -80,14 +80,12 @@ function mergePreviewSnapshot(state: PreviewState, event: PreviewSnapshotEvent):
   let restored = state.restored;
   let appRefresh = state.appRefresh;
   if (accept) {
+    savedTabs = saved.preview.tabs;
     if (isSeed) {
-      const existing = new Set(savedTabs.map(getPreviewTabId));
-      const additions = saved.preview.tabs.filter(tab => !existing.has(getPreviewTabId(tab)));
-      savedTabs = [...savedTabs, ...additions];
-      restored = new Set([...restored, ...additions.map(getPreviewTabId)]);
+      const existing = new Set(state.savedTabs.map(getPreviewTabId));
+      const additions = savedTabs.map(getPreviewTabId).filter(id => !existing.has(id));
+      if (additions.length) restored = new Set([...restored, ...additions]);
       if (!activeTabId && !state.hasSeenTabs) activeTabId = saved.preview.activeTabId;
-    } else {
-      savedTabs = saved.preview.tabs;
     }
     if (event.type === "runEnd") {
       let newestVersion = state.version;
@@ -114,7 +112,7 @@ function mergePreviewSnapshot(state: PreviewState, event: PreviewSnapshotEvent):
     hasSeenTabs: state.hasSeenTabs || tabs.length > 0,
     appRefresh,
     version: accept ? saved.previewVersion : state.version,
-    partial: accept ? isSeed : state.partial,
+    partial: !accept && state.partial,
   };
 }
 

@@ -1,3 +1,4 @@
+import { useAuthData } from "@/hooks/use-auth-data";
 import { useEffect } from "react";
 import { useFetcher } from "react-router";
 import type { BillingPlan } from "@/types";
@@ -46,6 +47,7 @@ export function PlanUpgradeDialog({
   reason = "default",
   currentPlan = null,
 }: PlanUpgradeDialogProps) {
+  const { currentOrg } = useAuthData();
   const isAppLimit = reason === "app_limit";
   const normalizedCurrentPlan =
     currentPlan === "starter" ||
@@ -72,9 +74,9 @@ export function PlanUpgradeDialog({
 
   const handleSelectPlan = (cta: PlanPickerCta) => {
     if (cta.kind === "subscribe") {
-      if (isStartingCheckout) return;
+      if (isStartingCheckout || !currentOrg) return;
       checkoutFetcher.submit(
-        { plan: cta.plan },
+        { scopeOrgId: currentOrg.id, plan: cta.plan },
         {
           method: "post",
           action: "/api/billing/start-subscription",

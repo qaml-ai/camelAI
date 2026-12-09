@@ -14,10 +14,6 @@ import {
   requireSessionWorkspaceAccess,
   getAuthEnv,
 } from "@/lib/auth.server";
-import {
-  createSessionCookieHeader,
-  getRemainingSessionCookieMaxAge,
-} from "@/lib/cookies.server";
 import type { MentionableProject } from "@/lib/mentions";
 import { resolveDisplayChatData } from "@/lib/chat-thread-display";
 import { markThreadViewed } from "@/lib/mark-thread-viewed.client";
@@ -45,9 +41,6 @@ import { getEffectiveLlmProviderConfig } from "@/lib/selfhost-ai-provider";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import { modelCatalogEntriesForIds } from "@/lib/model-catalog";
 import { getOrg } from "@/lib/auth-do";
-import { switchSessionOrg, switchSessionWorkspace } from "@/lib/auth-do";
-import { canSelectTabWorkspace } from "@/lib/tab-workspace.server";
-import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import { getChatDebugFlags } from "@/lib/chat-debug-flags";
 import { shouldRevalidateActiveChatRoute } from "@/lib/chat-route-revalidation";
 import { resolveMessageAuthorDisplayName } from "@/lib/message-author";
@@ -85,7 +78,6 @@ import type {
   Message,
   PreviewTarget,
   User,
-  WorkspaceWithAccess,
 } from "@/types";
 import {
   createRequestObservabilityContext,
@@ -488,25 +480,6 @@ async function buildChatData(
   return { ...EMPTY_CHAT_DATA, move: options.move ?? { state: "moving" } };
 }
 
-async function findAccessibleGroupWorkspace(
-  context: Route.LoaderArgs["context"],
-  userId: string,
-  groupId: string,
-  workspaces: WorkspaceWithAccess[],
-): Promise<WorkspaceWithAccess | null> {
-  const env = getEnv(context);
-  const authEnv = getAuthEnv(env);
-  const userStub = authEnv.USER.get(authEnv.USER.idFromName(userId));
-  const group = await userStub.getChatGroup(groupId);
-  if (!group) return null;
-  return (
-    workspaces.find(
-      (workspace) =>
-        workspace.id === group.workspace_id && workspace.org_id === group.org_id,
-    ) ?? null
-  );
-}
-
 /** How long opening a thread still on ChatThreadDO waits for its move before the page shows it moving. */
 const OPEN_MOVE_WAIT_MS = 3_000;
 
@@ -619,50 +592,6 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   const orgId = authContext.currentOrg.id;
   const actingUserId =
     authContext.user?.id ?? authContext.session?.user_id ?? null;
-  const requestedGroupId = url.searchParams.get("group")?.trim() || null;
-
-  async function redirectToWorkspace(targetOrgId: string, targetWorkspaceId: string, destination: URL) {
-    const session = authContext.session;
-    try {
-      if (!await canSelectTabWorkspace(request, env, session, targetOrgId, targetWorkspaceId)) return;
-    } catch (error) {
-      if (!(error instanceof Response) || error.status !== 503) throw error;
-      console.warn("Skipping chat workspace switch while identity proxy validation is unavailable");
-      return;
-    }
-    const token = targetOrgId === session.org_id
-      ? await switchSessionWorkspace(authEnv, session, targetWorkspaceId)
-      : await switchSessionOrg(authEnv, session, targetOrgId, targetWorkspaceId);
-    // React Router's generateSingleFetchRedirectResponse copies these headers
-    // onto the 202 .data response before the client follows the redirect.
-    throw redirect(destination.pathname + destination.search, {
-      headers: {
-        ...tabWorkspaceHeaders(targetOrgId, targetWorkspaceId),
-        "Set-Cookie": createSessionCookieHeader(token, request, getRemainingSessionCookieMaxAge(session)),
-      },
-    });
-  }
-
-  if (requestedGroupId && actingUserId) {
-    const groupWorkspace = await findAccessibleGroupWorkspace(
-      context,
-      actingUserId,
-      requestedGroupId,
-      authContext.allWorkspaces,
-    ).catch((error) => {
-      console.error("Failed to resolve chat group workspace:", error);
-      return null;
-    });
-    if (groupWorkspace && groupWorkspace.org_id !== orgId) {
-      // The thread lookup below handles every same-org link. A cross-org
-      // group is a hint only when that workspace contains this thread.
-      const groupOrg = authEnv.ORG.get(authEnv.ORG.idFromName(groupWorkspace.org_id));
-      if ((await groupOrg.getThread(params.id))?.workspace_id === groupWorkspace.id) {
-        await redirectToWorkspace(groupWorkspace.org_id, groupWorkspace.id, url);
-      }
-    }
-  }
-
   const selfhostRuntime = isSelfhostRuntime(env);
   // Do not convert a failed hosted billing read to null: null bypasses the
   // credit pause and would expose models the Worker may reject.
@@ -670,6 +599,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     ? Promise.resolve(null)
     : getOrgBillingOverview(env, authContext.currentOrg);
   const threadPromise = chatDO.getThread(context, params.id, workspaceId, {
+    request,
     orgId: authContext.currentOrg.id,
   });
   // Where the thread is, decided before anything connects: on the runtime,
@@ -748,11 +678,6 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   // Even for newly created threads, load the persisted thread record so the UI
   // reflects the actual saved model instead of the Sonnet default.
   if (!thread) {
-    const org = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    const target = await org.getThread(params.id);
-    if (target && target.workspace_id !== workspaceId) {
-      await redirectToWorkspace(orgId, target.workspace_id, url);
-    }
     throw redirect("/chat");
   }
   const effectiveLlmProviderConfig = getEffectiveLlmProviderConfig(

@@ -29,12 +29,16 @@ export interface AppEnvVarItem {
 }
 
 interface AppSecretsSectionProps {
+  scopeOrgId: string;
+  scopeWorkspaceId: string;
   workspaceId: string;
   scriptName: string;
   active: boolean;
 }
 
 export function AppSecretsSection({
+  scopeOrgId,
+  scopeWorkspaceId,
   workspaceId,
   scriptName,
   active,
@@ -97,6 +101,8 @@ export function AppSecretsSection({
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          scopeOrgId,
+          scopeWorkspaceId,
           key: trimmedKey,
           value: valueInput,
           isSecret,
@@ -129,6 +135,8 @@ export function AppSecretsSection({
     try {
       const response = await fetch(`${endpoint}?key=${encodeURIComponent(key)}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scopeOrgId, scopeWorkspaceId }),
         credentials: 'same-origin',
       });
       const data = (await response.json()) as {

@@ -159,6 +159,29 @@ describe("ProjectCodeView", () => {
     expect(button("Edit")).toBeInTheDocument();
   });
 
+  it("keeps the missing edit notice warning until the next save or dismissal", async () => {
+    let recorded = false;
+    mockApi({ put: () => json({ path, version: "2", size: 4, modifiedAt: "later", notice_recorded: recorded }) });
+    show({ onRequestDeploy: vi.fn() });
+    const warning = "Saved. camelCode may not know about this edit yet, so mention it in chat if it matters.";
+    await edit();
+    fireEvent.click(button("Save"));
+    expect(await screen.findByText(warning)).toBeInTheDocument();
+    expect(button("Ask camelCode to deploy")).toBeEnabled();
+    await edit("next");
+    expect(screen.getByText(warning)).toBeInTheDocument();
+    recorded = true;
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    expect(screen.queryByText(warning)).toBeNull();
+    recorded = false;
+    await edit("again");
+    fireEvent.click(button("Save"));
+    await screen.findByText(warning);
+    fireEvent.click(button("Dismiss"));
+    expect(screen.queryByText(warning)).toBeNull();
+  });
+
   it("opens the default file, expands its ancestors, and saves a versioned edit before offering deployment", async () => {
     const fetcher = mockApi();
     const onRequestDeploy = vi.fn();

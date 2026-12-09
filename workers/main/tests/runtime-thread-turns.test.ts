@@ -10,6 +10,8 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
+import { handleRuntimeEvent } from "../src/routes/agent-runtime-events";
+import type { Env } from "../src/types";
 import { WorkspaceFilesystemClient } from "../src/workspace-filesystem-do";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
@@ -182,7 +184,7 @@ describe("startRuntimeTurn", () => {
     expect(await setup.orgStub.getThreadRuntime(fresh.id)).toMatchObject({ pendingFirstMessage: null });
   });
 
-  it("delivers only edits made after thread creation on a prewarmed first send and pins retries", async () => {
+  it("lists edits at or after thread creation on a prewarmed first send", async () => {
     const setup = await runtimeThread();
     const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
     const project = await fs.createProject({ name: "my-app", description: "Project with user edits" });
@@ -194,7 +196,7 @@ describe("startRuntimeTurn", () => {
     await runInDurableObject(stub, async (_, state) => {
       const sql = state.storage.sql;
       sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at - 1, old.seq);
-      sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at + 1, recent.seq);
+      sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at, recent.seq);
     });
     const first = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_code_edits" }, { status: 201 }) });
     expect(await prewarmThreadAgent(runtimeEnv, setup.context, setup.sender.userId)).toBe("agt_code_edits");
@@ -202,75 +204,61 @@ describe("startRuntimeTurn", () => {
     const firstText = first.find(call => call.path.endsWith("/prompt"))?.body.text;
     expect(firstText).toContain('project "my-app": "first.ts".');
     expect(firstText).not.toContain('"old"');
-    const read = () => fs.readUserCodeEditsForThread({ threadId: setup.threadId, threadCreatedAt: thread.created_at });
-    expect((await read()).edits).toEqual([]);
-    await fs.recordUserCodeEdit({ ...edit, path: "/src/App.tsx" });
-    const busy = fakeRuntime({ "POST /v1/agents/agt_code_edits/prompt": () => Response.json({ error: "busy" }, { status: 429 }) });
-    expect(await send(setup, "again", "cm_busy")).toMatchObject({ status: "busy" });
-    expect((await read()).edits).toHaveLength(1);
-    await fs.recordUserCodeEdit({ ...edit, path: "/next.ts" });
-    const originalText = busy.find(call => call.path.endsWith("/prompt"))?.body.text;
-    expect(originalText).toContain("again\n\n<camelai system message>Since your last turn, the user edited these project files themselves in the Code view: project \"my-app\": \"src/App.tsx\".");
-    const retry = fakeRuntime();
-    expect(await send(setup, "again", "cm_busy")).toMatchObject({ status: "accepted" });
-    expect(retry.find(call => call.path.endsWith("/prompt"))?.body.text).toBe(originalText);
-    expect((await read()).edits.map(edit => edit.path)).toEqual(["/next.ts"]);
-    const next = fakeRuntime();
-    expect(await send(setup, "next", "cm_next")).toMatchObject({ status: "accepted" });
-    expect(next.find(call => call.path.endsWith("/prompt"))?.body.text).toContain("Code view: project \"my-app\": \"next.ts\".");
-    expect((await read()).edits).toEqual([]);
   });
 
-  it("keeps fresh edits for the next message when v2 returns an old run, then acknowledges the new run", async () => {
-    const setup = await runtimeThread("v2");
-    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
+  it("repeats edits after cancellation and same-ID retries until a completion moves the baseline to its start", async () => {
+    const setup = await runtimeThread();
+    const { threadId, orgStub, context } = setup;
+    const fs = new WorkspaceFilesystemClient(runtimeEnv, context.workspaceId);
     const project = await fs.createProject({ name: "demo", description: "Edited project" });
     const edit = { projectId: project.id, projectName: project.name, userId: setup.sender.userId };
-    const pinned = await fs.recordUserCodeEdit({ ...edit, path: "/first" });
-    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
+    const before = await fs.recordUserCodeEdit({ ...edit, path: "/before" });
+    const startedAt = Date.now() + 10;
     const calls = fakeRuntime({
-      [`PUT /v2/agents/chiridion-thread-${setup.threadId}`]: () => Response.json({ id: "agt_edits" }),
-      "POST /v2/agents/agt_edits/runs": ({ body }) => Response.json({
-        id: body.idempotencyKey, status: "completed",
-        startedAt: body.idempotencyKey === "new" ? Date.now() : Date.now() - 60_000,
-      }),
-    }, "https://run.camelai.com");
-    const turn = (id: string) => send(setup, "hello", id, undefined, v2EditEnv);
-    expect(await turn("expired")).toMatchObject({ status: "accepted" });
-    expect(ack).not.toHaveBeenCalled();
-    // Even another retry that sees the freshly re-pinned receipt cannot consume it.
-    expect(await turn("expired")).toMatchObject({ status: "accepted" });
-    ack.mockClear();
-    expect(await turn("new")).toMatchObject({ status: "accepted" });
-    expect(calls.filter(call => call.path.endsWith("/runs")).at(-1)?.body.prompt).toContain('"first"');
-    expect(ack).toHaveBeenCalledExactlyOnceWith({ threadId: setup.threadId, clientMessageId: "new", seq: pinned.seq, runStartedAt: expect.any(Number) });
-  });
-
-  it("acknowledges only the replayed receipt's pinned sequence on v2 deduplication", async () => {
-    const setup = await runtimeThread("v2");
-    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
-    const project = await fs.createProject({ name: "demo", description: "Edited project" });
-    const edit = { projectId: project.id, projectName: project.name, userId: setup.sender.userId };
-    const pinned = await fs.recordUserCodeEdit({ ...edit, path: "/pinned" });
-    const read = { threadId: setup.threadId, threadCreatedAt: 0 };
-    await fs.readUserCodeEditsForThread({ ...read, clientMessageId: "replay" });
-    const originalRunAt = Date.now() - 60_000;
-    const stub = runtimeEnv.WORKSPACE_FS.get(runtimeEnv.WORKSPACE_FS.idFromName(setup.context.workspaceId));
-    await runInDurableObject(stub, async (_, state) => {
-      state.storage.sql.exec("UPDATE user_code_edit_receipts SET created_at = ? WHERE client_message_id = 'replay'", originalRunAt);
+      "POST /v1/agents": () => Response.json({ id: "agt_repeat" }),
+      "POST /v1/agents/agt_repeat/prompt": body => Response.json({ id: body.body.requestId, state: "completed", startedAt }),
     });
-    await fs.recordUserCodeEdit({ ...edit, path: "/later" });
-    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
+    const turn = async (id: string) => {
+      expect(await send(setup, "hello", id)).toMatchObject({ status: "accepted" });
+      return calls.filter(call => call.path.endsWith("/prompt")).at(-1)?.body.text;
+    };
+    const metadata = { org: context.orgId, workspace: context.workspaceId, thread: threadId };
+    const deliver = async (type: string, extra: object) => {
+      const pending: Promise<unknown>[] = [];
+      await handleRuntimeEvent(runtimeEnv as Env, { id: crypto.randomUUID(), type, created: (startedAt + 100) / 1000,
+        data: { requestId: "original", agentId: "agt_repeat", metadata, startedAt, ...extra } }, task => pending.push(task));
+      await Promise.all(pending);
+    };
+    expect(await turn("original")).toContain('"before"');
+    await deliver("run.failed", { code: "cancelled" });
+    expect(await turn("original")).toContain('"before"');
+    expect(await turn("another")).toContain('"before"');
+    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBeNull();
+    const during = await fs.recordUserCodeEdit({ ...edit, path: "/during" });
+    await runInDurableObject(runtimeEnv.WORKSPACE_FS.get(runtimeEnv.WORKSPACE_FS.idFromName(context.workspaceId)), async (_, state) => {
+      state.storage.sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", startedAt - 1, before.seq);
+      state.storage.sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", startedAt + 1, during.seq);
+    });
+    await deliver("run.completed", {});
+    const next = await turn("after-completion");
+    expect(next).toContain('"during"');
+    expect(next).not.toContain('"before"');
+  });
+
+  it("lists edits again on a deduplicated v2 retry", async () => {
+    const setup = await runtimeThread("v2");
+    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
+    const project = await fs.createProject({ name: "demo", description: "Edited project" });
+    await fs.recordUserCodeEdit({ projectId: project.id, projectName: project.name, path: "/edit", userId: setup.sender.userId });
     const calls = fakeRuntime({
       [`PUT /v2/agents/chiridion-thread-${setup.threadId}`]: () => Response.json({ id: "agt_edits" }),
-      "POST /v2/agents/agt_edits/runs": () => Response.json({ id: "old", status: "completed", startedAt: originalRunAt }),
+      "POST /v2/agents/agt_edits/runs": () => Response.json({ id: "same-run", status: "queued", startedAt: Date.now() - 500 }),
     }, "https://run.camelai.com");
-    expect(await send(setup, "hello", "replay", undefined, v2EditEnv)).toMatchObject({ status: "accepted" });
-    const prompt = calls.find(call => call.path.endsWith("/runs"))?.body.prompt;
-    expect(prompt).toContain('"pinned"');
-    expect(prompt).not.toContain('"later"');
-    expect(ack).toHaveBeenCalledExactlyOnceWith({ threadId: setup.threadId, clientMessageId: "replay", seq: pinned.seq, runStartedAt: originalRunAt });
-    expect((await fs.readUserCodeEditsForThread(read)).edits.map(edit => edit.path)).toEqual(["/later"]);
+    for (let i = 0; i < 2; i++) expect(await send(setup, "hello", "same-id", undefined, v2EditEnv)).toMatchObject({ status: "accepted" });
+    const prompts = calls.filter(call => call.path.endsWith("/runs")).map(call => call.body.prompt);
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) expect(prompt).toContain('"edit"');
+    expect((await setup.orgStub.getThreadRuntime(setup.threadId))?.editNoticeSince).toBeNull();
   });
 
   it.each([false, true])("omits a deleted project's edits when retrying a 429-rejected send (recreated=%s)", async recreate => {
@@ -294,34 +282,19 @@ describe("startRuntimeTurn", () => {
     expect(retry.at(-1)?.body.text).toBe("hello");
   });
 
-  it("leaves a fresh receipt unacknowledged when v1 returns an earlier request timestamp", async () => {
-    const setup = await runtimeThread();
-    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
-    fakeRuntime({
-      "POST /v1/agents": () => Response.json({ id: "agt_v1_dedup" }),
-      "POST /v1/agents/agt_v1_dedup/prompt": () => Response.json({ id: "retry", state: "completed", startedAt: Date.now() - 60_000 }),
-    });
-    expect(await send(setup, "hello", "retry")).toMatchObject({ status: "accepted" });
-    expect(ack).not.toHaveBeenCalled();
-  });
-
   it("sends the original prompt when the edit log is unavailable", async () => {
     const setup = await runtimeThread();
-    vi.spyOn(WorkspaceFilesystemClient.prototype, "readUserCodeEditsForThread").mockRejectedValue(new Error("storage unavailable"));
-    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
+    vi.spyOn(WorkspaceFilesystemClient.prototype, "listUserCodeEditsSince").mockRejectedValue(new Error("storage unavailable"));
     const calls = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_missing_log" }, { status: 201 }) });
     expect(await send(setup, "hello", "cm_missing_log")).toMatchObject({ status: "accepted" });
     expect(calls.find(call => call.path.endsWith("/prompt"))?.body.text).toBe("hello");
-    expect(ack).not.toHaveBeenCalled();
   });
 
   it("creates the thread's agent on the first send and prompts it as the sender", async () => {
     const setup = await runtimeThread();
-    const ack = vi.spyOn(WorkspaceFilesystemClient.prototype, "ackUserCodeEdits");
     const calls = fakeRuntime();
     const result = await send(setup, "Hello runtime", "cm_1");
     expect(result).toMatchObject({ status: "accepted", requestId: "cm_1", agentId: "agt_1" });
-    expect(ack).toHaveBeenCalledExactlyOnceWith({ threadId: setup.threadId, clientMessageId: "cm_1", seq: 0 });
 
     const create = calls.find((call) => call.method === "POST" && call.path === "/v1/agents")!;
     expect(create.headers.get("idempotency-key")).toBe(`thread_${setup.threadId}`);
@@ -830,7 +803,8 @@ describe("the runtime prompt's two filesystems", () => {
     expect(append).toContain("camel__import_file");
     expect(append).toContain("/workspace/tool-results/");
     expect(append).not.toMatch(/not fs\b/);
-    expect(RUNTIME_PROMPT_VERSION).toBe(7);
+    expect(RUNTIME_PROMPT_VERSION).toBe(8);
+    expect(append).toContain("Users can also edit project files directly in camelCode's Code view");
     expect(append).toContain("web_search, ask_human, and human-interactive tools");
     expect(append).toContain("`codemode` has no default 30-second timeout");
     expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION } });

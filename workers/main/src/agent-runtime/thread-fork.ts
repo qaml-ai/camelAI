@@ -8,10 +8,8 @@
  * point in a turn still running.
  */
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
-import { WorkspaceFilesystemClient } from "../workspace-filesystem-do.js";
+import { runStart } from "./edit-notice.js";
 import { recordErrorEvent } from "../observability.js";
-import { runtimeHistoryPage } from "./thread-runtime.js";
-import { v2HistoryPage } from "./v2-thread-read.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import { RuntimeApiError, runtimeApi } from "./runtime-api.js";
 import { runtimeSystemPromptAppend, type RuntimeAgentModel } from "./run-gates.js";
@@ -46,11 +44,12 @@ export async function forkRuntimeThread(
     getThread(threadId: string): Promise<{ created_by?: string | null } | null>;
     getThreadUiState(threadId: string): Promise<{ preview?: { tabs?: unknown[]; activeTabId?: string | null } | null } | null>;
     setThreadUiState(threadId: string, preview: Record<string, unknown> | null): Promise<unknown>;
-    pinThreadRuntime(threadId: string, pendingFirstMessage?: string | null, runtimeVersion?: "v1" | "v2"): Promise<boolean>;
     claimThreadRuntimeAgent(
       threadId: string,
       agentId: string,
-      configuration?: { model: string | null; keyScope: string | null; configured: Record<string, unknown> | null },
+      configuration: { model: string | null; keyScope: string | null; configured: Record<string, unknown> | null } | undefined,
+      version: "v1" | "v2",
+      baseline: { origin: number; since: number },
     ): Promise<{ row: ThreadRuntimeRecord; claimed: boolean } | null>;
   };
   // The fork runs its source's model on its key scope, as the runtime copies
@@ -75,17 +74,18 @@ export async function forkRuntimeThread(
     if (preview?.tabs?.length) {
       await org.setThreadUiState(target.threadId, { tabs: preview.tabs, activeTabId: preview.activeTabId ?? null });
     }
-    await recordForkEditCutoff(env, source, target, index);
-    if (isV2) {
-      await org.pinThreadRuntime(target.threadId, null, "v2");
-    }
+    const origin = source.editNoticeOrigin ?? source.threadCreatedAt;
+    const start = await forkPointRunStart(env, source, index).catch(error => {
+      recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "fork_history", ...target, error });
+      return null;
+    });
     const claim = await org.claimThreadRuntimeAgent(target.threadId, agentId, agentModel
       ? {
         model: agentModel.model,
         keyScope: agentModel.keyScope,
         configured: { thinkingLevel: agentModel.thinkingLevel, promptVersion: RUNTIME_PROMPT_VERSION },
       }
-      : undefined);
+      : undefined, source.runtimeVersion ?? "v1", { origin, since: start ?? origin });
     if (!claim) throw new Error("Thread not found");
     // A retry finds the same agent recorded already: that is this fork.
     if (!claim.claimed && claim.row.agentId !== agentId) throw new Error("The fork already has an agent");
@@ -102,31 +102,25 @@ export async function forkRuntimeThread(
   }
 }
 
-async function recordForkEditCutoff(
-  env: ChatEnv,
-  source: ForkSource,
-  target: ChatContextState,
-  index: number,
-): Promise<void> {
-  let cutoff = source.threadCreatedAt;
-  try {
-    const historyPage = source.runtimeVersion === "v2" ? v2HistoryPage : runtimeHistoryPage;
-    const page = await historyPage(env, source.agentId, { before: index + 1, limit: 1 });
-    const message = page.entries.find(entry => entry.index === index)?.message;
-    if (message && typeof message === "object" && "timestamp" in message &&
-        typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
-      cutoff = message.timestamp;
-    }
-  } catch (error) {
-    recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "fork_history", ...target, error });
+async function forkPointRunStart(env: ChatEnv, source: ForkSource, index: number): Promise<number | null> {
+  if (source.runtimeVersion === "v2") {
+    const path = v2AgentPath(source.agentId);
+    // The existing single-entry history read identifies the run. Its enqueue time
+    // lives on the run record, so this needs at most one additional runtime read.
+    const page = await v2Json<{ messages: { seq: number; runId: string | null }[] }>(
+      env, `${path}/history?before=${index + 1}&limit=1`);
+    const id = page.messages.find(entry => entry.seq === index)?.runId;
+    if (!id) return null;
+    const run = await v2Json<{ id: string; startedAt: number }>(env, `${path}/runs/${encodeURIComponent(id)}`);
+    return run.id === id ? runStart(run.startedAt) : null;
   }
-  try {
-    await new WorkspaceFilesystemClient(env, target.workspaceId).recordUserCodeEditThreadCutoff(target.threadId, cutoff);
-  } catch (error) {
-    // Thread metadata has no parent reference. Without a stored cutoff the
-    // first send uses the fork's own creation time, without a history RPC.
-    recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "fork_cutoff", ...target, error });
-  }
+  // v1 state pairs each final reply index with the request that produced it.
+  const state = await runtimeApi(env, "GET", `/v1/agents/${encodeURIComponent(source.agentId)}/state`) as {
+    requests: { startedAt?: number; batchedInto?: string; outcome?: { result?: { replyIndex?: number } } }[];
+  };
+  // A batched request can copy the lead turn's reply index but has its own start.
+  const lead = state.requests.find(request => !request.batchedInto && request.outcome?.result?.replyIndex === index);
+  return runStart(lead?.startedAt);
 }
 
 async function forkV2Agent(

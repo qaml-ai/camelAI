@@ -721,6 +721,8 @@ export interface ThreadRuntimeRecord {
    * failed, or whose tab closed first, is still there to send.
    */
   pendingFirstMessage?: string | null;
+  editNoticeSince: number | null;
+  editNoticeOrigin: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -749,6 +751,8 @@ type ThreadRuntimeRow = {
   key_scope: string | null;
   configured_json: string | null;
   pending_first_message?: string | null;
+  edit_notice_since: number | null;
+  edit_notice_origin: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -772,6 +776,8 @@ function threadRuntimeRecord(row: ThreadRuntimeRow): ThreadRuntimeRecord {
     keyScope: row.key_scope,
     configured: parseJsonObject(row.configured_json),
     pendingFirstMessage: row.pending_first_message ?? null,
+    editNoticeSince: row.edit_notice_since ?? null,
+    editNoticeOrigin: row.edit_notice_origin ?? null,
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
   };
@@ -2699,6 +2705,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       !threadRuntimeColumns.some((column) => column.name === "runtime_version")
     ) {
       this.sql.exec("ALTER TABLE thread_runtime ADD COLUMN runtime_version TEXT NOT NULL DEFAULT 'v1'");
+    }
+
+    for (const name of ["edit_notice_since", "edit_notice_origin"]) {
+      if (threadRuntimeColumns.length && !threadRuntimeColumns.some(column => column.name === name)) {
+        this.sql.exec(`ALTER TABLE thread_runtime ADD COLUMN ${name} INTEGER`);
+      }
     }
 
     // workspace_browser_sessions viewport/engine columns. Keyed on the columns.
@@ -9760,7 +9772,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   getThreadRuntime(threadId: string): ThreadRuntimeRecord | null {
     const row = this.sql
       .exec<ThreadRuntimeRow>(
-        "SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at FROM thread_runtime WHERE thread_id = ?",
+        "SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, edit_notice_since, edit_notice_origin, created_at, updated_at FROM thread_runtime WHERE thread_id = ?",
         threadId,
       )
       .toArray()[0];
@@ -9804,13 +9816,15 @@ export class OrgDO extends DurableObject<DOEnv> {
    * exist.
    */
   pinThreadRuntime(threadId: string, pendingFirstMessage?: string | null, runtimeVersion: "v1" | "v2" = "v1"): boolean {
-    if (!this.getThread(threadId)) return false;
+    const thread = this.getThread(threadId);
+    if (!thread) return false;
     const now = Date.now();
     this.sql.exec(
-      "INSERT OR IGNORE INTO thread_runtime (thread_id, pending_first_message, runtime_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO thread_runtime (thread_id, pending_first_message, runtime_version, edit_notice_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
       threadId,
       pendingFirstMessage?.trim() ? pendingFirstMessage : null,
       runtimeVersion,
+      thread.created_at,
       now,
       now,
     );
@@ -9831,11 +9845,12 @@ export class OrgDO extends DurableObject<DOEnv> {
    * not yet; null when the thread is gone or another v2 agent already owns it.
    */
   setThreadRuntimeAgent(threadId: string, update: ThreadRuntimeAgentUpdate): ThreadRuntimeRecord | null {
-    if (!this.getThread(threadId)) return null;
+    const thread = this.getThread(threadId);
+    if (!thread) return null;
     const now = Date.now();
     const written = this.sql.exec(
-      `INSERT INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, runtime_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, runtime_version, edit_notice_origin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(thread_id) DO UPDATE SET
          agent_id = excluded.agent_id,
          model = excluded.model,
@@ -9853,6 +9868,7 @@ export class OrgDO extends DurableObject<DOEnv> {
       update.keyScope,
       update.configured === undefined || update.configured === null ? null : JSON.stringify(update.configured),
       update.runtimeVersion ?? "v1",
+      thread.created_at,
       now,
       now,
     );
@@ -9873,38 +9889,34 @@ export class OrgDO extends DurableObject<DOEnv> {
     agentId: string,
     configuration?: Omit<ThreadRuntimeAgentUpdate, "agentId" | "runtimeVersion">,
     runtimeVersion: "v1" | "v2" = "v1",
+    forkBaseline?: { origin: number; since: number },
   ): { row: ThreadRuntimeRecord; claimed: boolean } | null {
-    if (!this.getThread(threadId)) return null;
+    const thread = this.getThread(threadId);
+    if (!thread) return null;
     const now = Date.now();
     const model = configuration?.model ?? null;
     const keyScope = configuration?.keyScope ?? null;
     const configured = configuration?.configured ? JSON.stringify(configuration.configured) : null;
     this.sql.exec(
-      `INSERT OR IGNORE INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, runtime_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      threadId,
-      agentId,
-      model,
-      keyScope,
-      configured,
-      runtimeVersion,
-      now,
-      now,
-    );
-    this.sql.exec(
-      `UPDATE thread_runtime SET agent_id = ?, model = ?, key_scope = ?, configured_json = ?,
-         runtime_version = CASE WHEN runtime_version = 'v2' THEN 'v2' ELSE ? END, updated_at = ?
-       WHERE thread_id = ? AND agent_id IS NULL`,
-      agentId,
-      model,
-      keyScope,
-      configured,
-      runtimeVersion,
-      now,
-      threadId,
+      `INSERT INTO thread_runtime (thread_id, agent_id, model, key_scope, configured_json, runtime_version,
+         edit_notice_origin, edit_notice_since, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         agent_id = excluded.agent_id, model = excluded.model, key_scope = excluded.key_scope,
+         configured_json = excluded.configured_json, updated_at = excluded.updated_at,
+         runtime_version = CASE WHEN thread_runtime.runtime_version = 'v2' THEN 'v2' ELSE excluded.runtime_version END,
+         edit_notice_origin = COALESCE(?, thread_runtime.edit_notice_origin, excluded.edit_notice_origin),
+         edit_notice_since = COALESCE(excluded.edit_notice_since, thread_runtime.edit_notice_since)
+       WHERE thread_runtime.agent_id IS NULL`,
+      threadId, agentId, model, keyScope, configured, runtimeVersion,
+      forkBaseline?.origin ?? thread.created_at, forkBaseline?.since ?? null, now, now, forkBaseline?.origin ?? null,
     );
     const row = this.getThreadRuntime(threadId);
     return row ? { row, claimed: row.agentId === agentId } : null;
+  }
+
+  recordThreadRunCompleted(threadId: string, runStartedAt: number): void {
+    this.sql.exec("UPDATE thread_runtime SET edit_notice_since = MAX(COALESCE(edit_notice_since, 0), ?) WHERE thread_id = ?",
+      runStartedAt, threadId);
   }
 
   /**
@@ -9916,7 +9928,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const size = Math.max(1, Math.min(Math.floor(limit) || 1, 200));
     return this.sql
       .exec<ThreadRuntimeRow>(
-        `SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at
+        `SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, edit_notice_since, edit_notice_origin, created_at, updated_at
          FROM thread_runtime
          WHERE runtime_version = 'v2' AND agent_id IS NOT NULL AND configured_json LIKE '%"migratedFromV1AgentId"%' AND thread_id > ?
          ORDER BY thread_id LIMIT ?`,

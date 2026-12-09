@@ -11,7 +11,7 @@ export interface RequestObservabilityContext {
 
 export interface ObservabilityEvent {
   event: string;
-  severity?: "debug" | "info" | "warn" | "error";
+  severity?: "debug" | "info" | "warn" | "warning" | "error";
   component: string;
   operation?: string;
   status?: string;

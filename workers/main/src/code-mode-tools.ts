@@ -426,7 +426,7 @@ function joinMoveDestinationPath(location: CodeModeFileLocation, root: string, c
     return cleanRoot ? `${cleanRoot}/${cleanChild}` : cleanChild;
   }
   const cleanRoot = root.replace(/\/+$/g, "");
-  if (!cleanRoot || cleanRoot === "/") return `/${cleanChild}`;
+  if (!cleanRoot) return `./${cleanChild}`;
   return `${cleanRoot}/${cleanChild}`;
 }
 
@@ -3080,22 +3080,22 @@ class CodeModeToolsExecutor {
     source: CodeModeMoveEndpoint,
   ): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
     const path = normalizeDurableWorkspacePath(source.path);
-    const exists = await fileStore.exists(path);
+    const exists = await fileStore.exists(source.path);
     if (!exists.exists) throw new Error(`Path not found: ${path}`);
     if (exists.isFile) {
       return {
-        files: [{ path, relativePath: basenameForMove(path), size: exists.size, contentType: exists.mimeType }],
+        files: [{ path: source.path, relativePath: basenameForMove(path), size: exists.size, contentType: exists.mimeType }],
         sourceIsDirectory: false,
       };
     }
     if (!exists.isDirectory) throw new Error(`Path is not a file or directory: ${path}`);
-    const listing = await fileStore.listFiles(path, { recursive: true, includeHidden: true });
+    const listing = await fileStore.listFiles(source.path, { recursive: true, includeHidden: true });
     if (!listing.success) throw new Error(listing.error || `Failed to list ${path}`);
     const rootName = basenameForMove(path);
     const files = listing.files
       .filter((entry) => entry.type === "file")
       .map((entry) => ({
-        path: normalizeDurableWorkspacePath(entry.absolutePath),
+        path: joinMoveDestinationPath(source.location, source.path, entry.relativePath),
         relativePath: joinRelativeMovePath(rootName, entry.relativePath),
         size: entry.size,
         contentType: entry.mimeType,
@@ -3205,14 +3205,14 @@ class CodeModeToolsExecutor {
   ): Promise<{ path: string; bytes: number }> {
     if (destination.location === "workspace") {
       const normalizedPath = normalizeDurableWorkspacePath(path);
-      const result = await this.workspaceFs.writeBinaryFile(normalizedPath, bytesToBase64ForMove(bytes));
+      const result = await this.workspaceFs.writeBinaryFile(path, bytesToBase64ForMove(bytes));
       if (!result.success) throw new Error(result.error || `Failed to write ${normalizedPath}`);
       return { path: normalizedPath, bytes: bytes.byteLength };
     }
     if (destination.location === "project") {
       const normalizedPath = normalizeDurableWorkspacePath(path);
       const fileStore = await this.projectFileStore(destination as unknown as Record<string, unknown>);
-      const result = await fileStore.writeBinaryFile(normalizedPath, bytesToBase64ForMove(bytes));
+      const result = await fileStore.writeBinaryFile(path, bytesToBase64ForMove(bytes));
       if (!result.success) throw new Error(result.error || `Failed to write ${normalizedPath}`);
       return { path: normalizedPath, bytes: bytes.byteLength };
     }
@@ -5539,7 +5539,7 @@ class CodeModeToolsExecutor {
     }
     let deleted = 0;
     for (const entry of listing.files) {
-      const result = await files.deleteFile(entry.absolutePath, { recursive: entry.type === "directory", force: true });
+      const result = await files.deleteFile(`./${entry.relativePath}`, { recursive: entry.type === "directory", force: true });
       if (!result.success) {
         throw new Error(result.error || `Failed to delete project file ${entry.absolutePath}`);
       }

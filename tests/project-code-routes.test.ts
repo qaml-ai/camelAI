@@ -181,10 +181,10 @@ describe("project code saves", () => {
     const body = { ...input, content };
     expect(JSON.stringify(body).length).toBeGreaterThan(PROJECT_CODE_MAX_FILE_BYTES * 1.5);
     expect((await save(put(body))).status).toBe(200);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...writeInput, content });
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...input, content });
   });
 
-  it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413]])(
+  it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413], ["project_changed", 409]])(
     "maps save failure %s", async (code, status) => {
       project.projectWriteCodeFile.mockResolvedValue({ ok: false, code });
       const res = await save(put(input));
@@ -193,12 +193,14 @@ describe("project code saves", () => {
     },
   );
 
-  it.each([false, true])("returns the saved version when recording the edit fails = %s", async fail => {
+  it.each([false, true])("retries the edit log three times and reports whether the notice was recorded (fails=%s)", async fail => {
+    workspace.recordUserCodeEdit.mockRejectedValueOnce(new Error("transient")).mockRejectedValueOnce(new Error("transient"));
     if (fail) workspace.recordUserCodeEdit.mockRejectedValue(new Error("storage failure"));
     const res = await save(put(input));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual(saved);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(writeInput);
+    expect(await res.json()).toEqual({ ...saved, notice_recorded: !fail });
+    expect(workspace.recordUserCodeEdit).toHaveBeenCalledTimes(3);
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(input);
     expect(workspace.recordUserCodeEdit).toHaveBeenCalledWith({ projectId: "p", projectName: "My App", path: "/x", userId: "u" });
     expect(project.projectWriteCodeFile.mock.invocationCallOrder[0]).toBeLessThan(workspace.recordUserCodeEdit.mock.invocationCallOrder[0]);
     const points = writeDataPoint.mock.calls.map(([point]) => point);
@@ -207,7 +209,12 @@ describe("project code saves", () => {
     expect(saves[0].blobs.slice(2, 5)).toEqual(["project_code", "save", "ok"]);
     expect(saves[0].blobs.slice(9, 12)).toEqual(["ws", "org", "u"]);
     expect(saves[0].doubles[4]).toBe(2);
-    expect(points.some(point => point.blobs[3] === "record_user_edit")).toBe(fail);
+    const warnings = points.filter(point => point.blobs[0] === "project_code_edit_log_failed");
+    expect(warnings).toHaveLength(fail ? 1 : 0);
+    if (fail) {
+      expect(warnings[0].blobs[1]).toBe("warning");
+      expect(warnings[0].blobs.slice(9, 12)).toEqual(["ws", "org", "u"]);
+    }
   });
 });
 

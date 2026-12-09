@@ -19,7 +19,7 @@ export type CodeTreeResponse = {
   entries: CodeTreeEntry[];
   truncated: boolean;
 };
-export type CodeSaveResponse = { path: string; version: string; size: number; modifiedAt: string };
+export type CodeSaveResponse = { notice_recorded: boolean; path: string; version: string; size: number; modifiedAt: string };
 export type CodeFile = { path: string; modifiedAt: string } & (
   | { kind: "text"; content: string; version: string; size: number }
   | { kind: "binary"; size: number }
@@ -32,6 +32,18 @@ export type CodeDraft = { content: string; baseVersion: string };
 export function ancestorDirs(path: string): string[] {
   const parts = path.split("/").filter(Boolean);
   return parts.slice(0, -1).map((_, index) => "/" + parts.slice(0, index + 1).join("/"));
+}
+
+// SQLite BINARY compares UTF-8 bytes, which orders valid Unicode by scalar value.
+function compareNames(left: string, right: string): number {
+  let offset = 0;
+  while (offset < left.length && offset < right.length) {
+    const a = left.codePointAt(offset)!;
+    const b = right.codePointAt(offset)!;
+    if (a !== b) return a - b;
+    offset += a > 0xffff ? 2 : 1;
+  }
+  return left.length - right.length;
 }
 
 export function buildCodeTree(entries: CodeTreeEntry[]): CodeTreeNode[] {
@@ -55,7 +67,7 @@ export function buildCodeTree(entries: CodeTreeEntry[]): CodeTreeNode[] {
     nodes.sort(
       (a, b) =>
         Number(b.type === "directory") - Number(a.type === "directory") ||
-        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
+        compareNames(a.name, b.name),
     );
     for (const node of nodes) if (node.children) sort(node.children);
   }
@@ -248,7 +260,7 @@ type CodeFileAction =
   | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null }
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
-  | ({ type: "save_success" } & Omit<CodeSaveResponse, "path">)
+  | ({ type: "save_success" } & Omit<CodeSaveResponse, "path" | "notice_recorded">)
   | { type: "save_project_changed"; message: string }
   | { type: "save_conflict"; currentVersion: string }
   | { type: "save_error"; message: string; retryable: boolean }

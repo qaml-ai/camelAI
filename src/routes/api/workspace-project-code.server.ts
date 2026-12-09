@@ -28,7 +28,10 @@ export async function requireCodeProject(workspace: WorkspaceFilesystemClient, r
   return project;
 }
 
-export function fileError(code: "invalid_path" | "is_directory" | "not_found" | "binary" | "symlink" | "storage_error") {
+export function fileError(code: "invalid_path" | "is_directory" | "not_found" | "binary" | "symlink" | "storage_error" | "project_changed") {
+  if (code === "project_changed") {
+    return codeJson({ error: "This project was deleted and recreated since you opened it, so your edits can't be saved here.", code }, 409);
+  }
   if (code === "storage_error") {
     return codeJson({ error: "This file's storage is inconsistent, so it can't be opened or saved here.", code }, 409);
   }

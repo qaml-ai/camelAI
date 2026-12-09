@@ -36,12 +36,15 @@ describe("project code tree", () => {
   ];
   const tree = buildCodeTree(entries);
 
-  it("synthesizes directories and uses directory-first, case-insensitive numeric order", () => {
+  it("synthesizes directories and uses directory-first, SQLite binary name order", () => {
     expect(tree.map((node) => node.name)).toEqual(["Z", "zebra", "Alpha", "beta"]);
     expect(tree[0]).toMatchObject({
       size: 123,
-      children: [{ name: "foo", type: "directory", children: [{ name: "part2.ts" }, { name: "Part12.ts" }] }],
+      children: [{ name: "foo", type: "directory", children: [{ name: "Part12.ts" }, { name: "part2.ts" }] }],
     });
+    const names = ["app.tsx", "2.ts", "10.ts", "README.md", "𐀀", "\uE000"];
+    expect(buildCodeTree(names.map(name => entry("/" + name))).map(node => node.name))
+      .toEqual(["10.ts", "2.ts", "README.md", "app.tsx", "\uE000", "𐀀"]);
     expect(tree[2].type).toBe("symlink");
   });
   it("keeps only matches and their ancestors and searches the whole path", () => {

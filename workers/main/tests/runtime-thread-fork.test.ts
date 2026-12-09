@@ -29,7 +29,7 @@ import type { ChatEnv } from "../src/chat-thread/types";
 import { hostedModelHeaders } from "../src/agent-runtime/key-scopes";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
 
-const SOURCE = { threadCreatedAt: 1, threadId: "src", agentId: "agt_src", model: "anthropic/claude-sonnet-5-5", keyScope: "org_org1", configured: null, createdAt: 1, updatedAt: 1 };
+const SOURCE = { editNoticeSince: null, editNoticeOrigin: null, threadCreatedAt: 1, threadId: "src", agentId: "agt_src", model: "anthropic/claude-sonnet-5-5", keyScope: "org_org1", configured: null, createdAt: 1, updatedAt: 1 };
 const target = { orgId: "org1", workspaceId: "ws1", threadId: "fork1", userId: "u1", userName: "Ada", userEmail: null };
 const forkCall = () => runtimeApiMock.mock.calls.find((call) => call[1] === "POST")!;
 
@@ -38,8 +38,8 @@ function fakeEnv() {
     getThread: vi.fn(async () => ({ created_by: "u1" })),
     getThreadUiState: vi.fn(async () => ({ preview: { tabs: [{ kind: "app", scriptName: "shop", isPublic: true }], activeTabId: "app:shop" } })),
     setThreadUiState: vi.fn(async () => ({})),
-    pinThreadRuntime: vi.fn(async () => true),
-    claimThreadRuntimeAgent: vi.fn(async (threadId: string, agentId: string) => ({ row: { ...SOURCE, threadId, agentId, model: null, keyScope: null }, claimed: true })),
+    claimThreadRuntimeAgent: vi.fn(async (threadId: string, agentId: string, _config: unknown, _version: string, baseline: { origin: number; since: number }) =>
+      ({ row: { ...SOURCE, threadId, agentId, editNoticeSince: baseline.since, editNoticeOrigin: baseline.origin, model: null, keyScope: null }, claimed: true })),
   };
   const env = {
     WORKSPACE_FS: (bindings as unknown as ChatEnv).WORKSPACE_FS,
@@ -54,7 +54,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   runtimeApiMock.mockImplementation(async (_env: unknown, method: string, path: string) => {
     if (method === "POST" && path === "/v1/agents/agt_src/fork") return { id: "agt_fork", forkedFrom: { agentId: "agt_src", atMessage: 3 } };
-    return { entries: [] };
+    return { requests: [] };
   });
   v2JsonMock.mockImplementation(async (_env: unknown, path: string, init?: { method?: string }) => {
     if (init?.method === "POST" && path === "/agents/agt_src/fork") return { id: "agt_v2_fork", forkedFrom: { agentId: "agt_src", atSeq: 7 } };
@@ -79,10 +79,10 @@ describe("forkRuntimeThread", () => {
       model: "anthropic/claude-sonnet-5-5",
       keyScope: "org_org1",
       configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION },
-    });
+    }, "v1", { origin: 1, since: 1 });
   });
 
-  it.each(["v1", "v2"] as const)("delivers edits between the fork point and fork creation on the first %s message", async version => {
+  it.each(["v1", "v2"] as const)("includes edits after the fork-point run began and before its reply on %s", async version => {
     const { env } = fakeEnv();
     const workspaceId = crypto.randomUUID();
     const fs = new WorkspaceFilesystemClient(env, workspaceId);
@@ -100,46 +100,36 @@ describe("forkRuntimeThread", () => {
     }
     if (version === "v2") {
       v2JsonMock.mockResolvedValueOnce({ id: "agt_fork" }).mockResolvedValueOnce({
-        messages: [{ seq: 3, role: "user", content: { text: "monday" }, createdAt: monday }],
-      });
+        messages: [{ seq: 3, runId: "r", role: "assistant", content: { text: "reply" }, createdAt: tuesday + 1 }],
+      }).mockResolvedValueOnce({ id: "r", startedAt: monday });
     } else {
       runtimeApiMock.mockResolvedValueOnce({ id: "agt_fork" }).mockResolvedValueOnce({
-        entries: [{ index: 3, message: { timestamp: monday } }],
+        requests: [
+          { startedAt: tuesday, batchedInto: "lead", outcome: { result: { replyIndex: 3 } } },
+          { id: "lead", startedAt: monday, endedAt: tuesday + 1, outcome: { result: { replyIndex: 3 } } },
+        ],
       });
     }
-    expect(await forkRuntimeThread(env, { source, target: fork, forkEntryId: "rt:3" })).toMatchObject({ status: "forked" });
-    const historyCall = version === "v2" ? v2JsonMock.mock.calls[1][1] : runtimeApiMock.mock.calls[1][2];
-    const url = new URL(historyCall, "https://runtime.test");
-    expect(url.pathname).toMatch(/agt_src\/history$/);
-    expect(Object.fromEntries(url.searchParams)).toEqual({ before: "4", limit: "1" });
-    // A retry that could not resolve the timestamp cannot replace the original cutoff.
-    await fs.recordUserCodeEditThreadCutoff(fork.threadId, source.threadCreatedAt);
-    const read = await fs.readUserCodeEditsForThread({ threadId: fork.threadId, threadCreatedAt: wednesday, clientMessageId: "first" });
+    const result = await forkRuntimeThread(env, { source, target: fork, forkEntryId: "rt:3" });
+    if (result.status !== "forked") throw new Error(result.error);
+    expect(result.row.editNoticeOrigin).toBe(source.threadCreatedAt);
+    expect(result.row.editNoticeSince).toBe(monday);
+    const read = await fs.listUserCodeEditsSince({ since: result.row.editNoticeSince!, limit: 20 });
     expect(read.edits.map(edit => edit.path)).toEqual(["/at", "/after"]);
   });
 
-  it("uses the source thread creation time when the fork point timestamp is unavailable", async () => {
+  it("falls back to the root origin when a fork of a fork cannot identify the run", async () => {
     const { env } = fakeEnv();
-    const fork = { ...target, workspaceId: crypto.randomUUID() };
-    const source = { ...SOURCE, threadCreatedAt: 123 };
-    runtimeApiMock.mockResolvedValueOnce({ id: "agt_fork" }).mockRejectedValueOnce(new Error("history unavailable"));
-    expect(await forkRuntimeThread(env, { source, target: fork, forkEntryId: "rt:3" })).toMatchObject({ status: "forked" });
-    await runInDurableObject(env.WORKSPACE_FS.get(env.WORKSPACE_FS.idFromName(fork.workspaceId)), async (_, state) => {
-      expect(state.storage.sql.exec("SELECT at FROM user_code_edit_thread_cutoffs WHERE thread_id = ?", fork.threadId).one().at).toBe(123);
-    });
-  });
-
-  it("logs a cutoff write failure and still completes the fork", async () => {
-    const { env } = fakeEnv();
-    const writeDataPoint = vi.fn();
-    const failingEnv = { ...env, ERROR_ANALYTICS: { writeDataPoint } } as unknown as ChatEnv;
-    const cutoff = vi.spyOn(WorkspaceFilesystemClient.prototype, "recordUserCodeEditThreadCutoff").mockRejectedValue(new Error("unavailable"));
-    try {
-      expect(await forkRuntimeThread(failingEnv, { source: SOURCE, target, forkEntryId: "rt:3" })).toMatchObject({ status: "forked" });
-      expect(writeDataPoint).toHaveBeenCalledWith(expect.objectContaining({
-        blobs: expect.arrayContaining(["runtime_user_code_edits_failed", "fork_cutoff"]),
-      }));
-    } finally { cutoff.mockRestore(); }
+    const origin = 123;
+    const source = { ...SOURCE, threadCreatedAt: origin, editNoticeSince: 700 };
+    runtimeApiMock.mockResolvedValueOnce({ id: "parent" }).mockResolvedValueOnce({ requests: [{ startedAt: 500, outcome: { result: { replyIndex: 3 } } }] });
+    const parent = await forkRuntimeThread(env, { source, target, forkEntryId: "rt:3" });
+    if (parent.status !== "forked") throw new Error(parent.error);
+    expect(parent.row).toMatchObject({ editNoticeSince: 500, editNoticeOrigin: origin });
+    runtimeApiMock.mockResolvedValueOnce({ id: "child" }).mockRejectedValueOnce(new Error("history unavailable"));
+    const child = await forkRuntimeThread(env, { source: { ...parent.row, agentId: "parent", threadCreatedAt: 900 },
+      target: { ...target, threadId: "child" }, forkEntryId: "rt:3" });
+    expect(child).toMatchObject({ status: "forked", row: { editNoticeSince: origin, editNoticeOrigin: origin } });
   });
 
   it("gives a fork of a hosted thread the hosted model headers for its own thread", async () => {
@@ -196,12 +186,11 @@ describe("forkRuntimeThread", () => {
       toolIdentity: { subject: "u1", context: { org: "org1", workspace: "ws1", thread: "fork1" } },
     });
     expect(init.body.instructions).toContain("Thread ID: fork1");
-    expect(org.pinThreadRuntime).toHaveBeenCalledWith("fork1", null, "v2");
     expect(org.claimThreadRuntimeAgent).toHaveBeenCalledWith("fork1", "agt_v2_fork", {
       model: "azure/gpt-6.1-terra",
       keyScope: null,
       configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION },
-    });
+    }, "v2", { origin: 1, since: 1 });
   });
 
   it("maps v2 fork_point_invalid and fork_point_running and cleans up via v2 DELETE on claim failure", async () => {

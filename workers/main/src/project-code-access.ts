@@ -22,14 +22,12 @@ export type ProjectCodeReadResult =
 export type ProjectCodeWriteResult =
   | { ok: true; path: string; version: string; size: number; modifiedAt: string }
   | { ok: false; code: "conflict"; currentVersion: string }
-  | { ok: false; code: "storage_error" | "not_found" | "is_directory" | "symlink" | "binary" | "too_large" | "invalid_path" };
+  | { ok: false; code: "project_changed" | "storage_error" | "not_found" | "is_directory" | "symlink" | "binary" | "too_large" | "invalid_path" };
 
-export type ProjectCodeWriteInput = { path: string; content: string; baseVersion: string };
+export type ProjectCodeWriteInput = { projectCreatedAt: string; path: string; content: string; baseVersion: string };
 export type ProjectCodeArchiveResult =
   | { ok: true; stream: ReadableStream<Uint8Array>; fileCount: number; totalBytes: number }
   | { ok: false; code: "too_large" };
-// The runtime clock and the Worker clock can differ slightly.
-export const USER_CODE_EDIT_RUN_CLOCK_SKEW_MS = 2_000;
 export type UserCodeEditInput = { projectId: string; projectName: string; path: string; userId: string };
 export type UserCodeEdit = UserCodeEditInput & { seq: number; at: number };
 
@@ -64,7 +62,7 @@ function quoteNoticeValue(value: string): string {
     char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
-export function buildUserCodeEditNotice(edits: readonly Pick<UserCodeEdit, "projectName" | "path">[]): string {
+export function buildUserCodeEditNotice(edits: readonly Pick<UserCodeEdit, "projectName" | "path">[], total = edits.length): string {
   if (!edits.length) return "";
   const groups = new Map<string, string[]>();
   for (const edit of edits.slice(0, 20)) {
@@ -73,6 +71,7 @@ export function buildUserCodeEditNotice(edits: readonly Pick<UserCodeEdit, "proj
     groups.set(edit.projectName, paths);
   }
   const list = Array.from(groups, ([name, paths]) => `project ${quoteNoticeValue(name)}: ${paths.map(quoteNoticeValue).join(", ")}`).join("; ");
-  const remaining = edits.length > 20 ? ", and " + (edits.length - 20) + " more" : "";
+  const remainingCount = total - Math.min(edits.length, 20);
+  const remaining = remainingCount > 0 ? ", and " + remainingCount + " more" : "";
   return `<camelai system message>Since your last turn, the user edited these project files themselves in the Code view: ${list}${remaining}. Your earlier view of them is out of date: read a file again before changing it, and prefer edit over rewriting it from memory.</camelai system message>`;
 }

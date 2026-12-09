@@ -1,7 +1,7 @@
 import { getEnv, type CloudflareLoadContext } from "@/lib/cloudflare.server";
 import type { Route } from "./+types/workspaces.$id.projects.$project.code.file";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient } from "../../../workers/main/src/workspace-filesystem-do";
-import { recordErrorEvent, recordObservabilityEvent } from "../../../workers/main/src/observability";
+import { recordObservabilityEvent } from "../../../workers/main/src/observability";
 import { PROJECT_CODE_MAX_FILE_BYTES } from "../../../workers/main/src/project-code-access";
 import { requireWorkspaceAccess, type WorkspaceAccessAuth } from "./workspaces.utils";
 import { codeJson, codePath, codeRouteError, fileError, requireCodeProject } from "./workspace-project-code.server";
@@ -90,13 +90,10 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     const project = await requireCodeProject(workspace, params.project);
     if (project.createdAt !== body.projectCreatedAt) {
       status = "project_changed";
-      return codeJson({
-        error: "This project was deleted and recreated since you opened it, so your edits can't be saved here.",
-        code: status,
-      }, 409);
+      return fileError("project_changed");
     }
     const result = await new ProjectFilesystemClient(env, project.id).writeCodeFile({
-      path, content: body.content, baseVersion: body.baseVersion,
+      path, content: body.content, baseVersion: body.baseVersion, projectCreatedAt: body.projectCreatedAt,
     });
     if (!result.ok) {
       status = result.code;
@@ -104,15 +101,23 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       if (result.code === "too_large") return tooLarge();
       return fileError(result.code);
     }
-    try {
-      await workspace.recordUserCodeEdit({ projectId: project.id, projectName: project.name, path, userId: auth.userId });
-    } catch {
-      // Storage exceptions can include bound values. Keep filenames and user content out of telemetry.
-      recordErrorEvent(env, { event: "project_code_edit_log_failed", component: "project_code", operation: "record_user_edit",
-        workspaceId: params.id, orgId: auth.orgId, userId: auth.userId, error: "Failed to record user code edit" });
+    let noticeRecorded = false;
+    for (const delay of [0, 50, 200]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      try {
+        await workspace.recordUserCodeEdit({ projectId: project.id, projectName: project.name, path, userId: auth.userId });
+        noticeRecorded = true;
+        break;
+      } catch {
+        // The file is already saved. Only retry its idempotent log entry.
+      }
+    }
+    if (!noticeRecorded) {
+      recordObservabilityEvent(env, { event: "project_code_edit_log_failed", severity: "warning", component: "project_code",
+        operation: "record_user_edit", workspaceId: params.id, orgId: auth.orgId, userId: auth.userId });
     }
     status = "ok";
-    return codeJson({ path: result.path, version: result.version, size: result.size, modifiedAt: result.modifiedAt });
+    return codeJson({ path: result.path, version: result.version, size: result.size, modifiedAt: result.modifiedAt, notice_recorded: noticeRecorded });
   } catch (error) {
     if (error instanceof Response) {
       status = ({ 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: auth ? "project_not_found" : "not_found", 413: "too_large" } as Record<number, string>)[error.status] ?? "exception";

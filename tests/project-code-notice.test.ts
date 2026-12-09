@@ -21,7 +21,7 @@ describe("user code edit notice", () => {
 
   it("counts omitted paths across projects", () => {
     const edits = Array.from({ length: 23 }, (_, i) => ({ projectName: "p" + i, path: "/a" }));
-    const notice = buildUserCodeEditNotice(edits);
+    const notice = buildUserCodeEditNotice(edits.slice(0, 20), edits.length);
     expect(notice).toContain('project "p19": "a", and 3 more.');
     expect(notice).not.toContain("p20");
     expect(buildUserCodeEditNotice(edits.slice(0, 20))).not.toContain(" more");

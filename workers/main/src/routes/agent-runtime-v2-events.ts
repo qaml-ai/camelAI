@@ -1,3 +1,4 @@
+import { recordCompletedEditBaseline } from "../agent-runtime/edit-notice.js";
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
 import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
@@ -37,6 +38,7 @@ interface RuntimeEvent {
   data?: {
     agentId?: unknown;
     runId?: unknown;
+    startedAt?: unknown;
     actor?: unknown;
     model?: unknown;
     provider?: unknown;
@@ -173,11 +175,13 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     const scheduled = thread.source === "scheduled";
     const terminal = event.type === "run.completed" || event.type === "run.failed" || event.type === "run.cancelled";
     const unattendedInput = (scheduled || thread.source === "channel") && event.type === "run.input_required";
+    const runId = text(usage?.runId);
+    const path = v2AgentPath(agentId);
+    const readRun = () => v2Json<V2Run>(env, `${path}/runs/${encodeURIComponent(runId)}`);
+    let run: V2Run | undefined;
     if (unattendedInput || (scheduled && terminal && env.WORKSPACE_CRON)) {
-      const runId = text(usage?.runId);
       if (!runId) return Response.json({ error: "Run event is missing its run id" }, { status: 400 });
-      const path = v2AgentPath(agentId);
-      const run = await v2Json<V2Run>(env, `${path}/runs/${encodeURIComponent(runId)}`);
+      run = await readRun();
       if (run.id !== runId || run.actor !== actor) {
         return Response.json({ error: "Event does not match a hosted v2 run" }, { status: 409 });
       }
@@ -190,6 +194,13 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
         const cron = env.WORKSPACE_CRON.get(env.WORKSPACE_CRON.idFromName(workspaceId));
         await cron.finishScheduledRun({ workspaceId, threadId, runId: run.idempotencyKey, error, completedAt: event.createdAt });
       }
+    }
+    if (event.type === "run.completed") {
+      await recordCompletedEditBaseline(env, org, { threadId, workspaceId, orgId }, usage?.startedAt, async () => {
+        if (!runId) return null;
+        const completed = run ?? await readRun();
+        return completed.id === runId && completed.actor === actor && completed.status === "completed" ? completed.startedAt : null;
+      });
     }
     const completedAt = thread.last_assistant_completed_at ?? 0;
     if (completedAt >= event.createdAt) return new Response(null, { status: 204 });

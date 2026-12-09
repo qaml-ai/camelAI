@@ -157,6 +157,7 @@ function ProjectCodeSession({
   const saveRequest = useRef<AbortController | null>(null);
   const refreshAfterSave = useRef(false);
   const [savedPaths, setSavedPaths] = useState<string[]>([]);
+  const [noticeMissing, setNoticeMissing] = useState(false);
   const [deployBar, setDeployBar] = useState<"saved" | "message_added" | "dismissed">("saved");
   const deployHandedOff = useRef(false);
   const [editMode, setEditMode] = useState(false);
@@ -432,6 +433,7 @@ function ProjectCodeSession({
         clearDraft();
         dispatch({ type: "save_success", ...saved });
         setSavedPaths((paths) => (paths.includes(path) ? paths : [...paths, path]));
+        setNoticeMissing(saved.notice_recorded === false);
         setDeployBar("saved");
         return current.current.draft === content;
       } else {
@@ -788,6 +790,7 @@ function ProjectCodeSession({
       {tree && savedPaths.length > 0 && deployBar !== "dismissed" && !state.comparing && (
         <ProjectSaveBar
           count={savedPaths.length}
+          noticeMissing={noticeMissing}
           unsavedFile={state.dirty || conflict || targetGone ? filename : undefined}
           conflict={conflict}
           messageAdded={deployBar === "message_added"}

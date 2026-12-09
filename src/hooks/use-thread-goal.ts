@@ -101,11 +101,20 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
   useEffect(() => {
     if (!url || !idleGoalId) return;
     let polls = 0;
-    const timer = window.setInterval(() => {
-      void refresh();
-      if (++polls >= 15) window.clearInterval(timer);
-    }, 4_000);
-    return () => window.clearInterval(timer);
+    let slowPollDeadline = 0;
+    let timer: number;
+    const poll = () => {
+      if (polls < 15) {
+        void refresh();
+        if (++polls === 15) slowPollDeadline = Date.now() + 600_000;
+      } else {
+        if (Date.now() > slowPollDeadline) return;
+        if (document.visibilityState === 'visible') void refresh();
+      }
+      timer = window.setTimeout(poll, polls < 15 ? 4_000 : 30_000);
+    };
+    timer = window.setTimeout(poll, 4_000);
+    return () => window.clearTimeout(timer);
   }, [url, refresh, idleGoalId]);
 
   const update = useCallback(async (action: Exclude<PendingAction, null>) => {

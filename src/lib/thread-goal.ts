@@ -34,9 +34,10 @@ export type ThreadGoalBlockedReason = 'agent' | 'input';
  * Why a goal is paused: the user paused it from the goal bar (`user`), pressed
  * Stop (`stopped`), its last run failed or was cancelled, it used all its
  * continuations (`cap`), or a continuation turn was refused (`refused`:
- * credits, spend or daily limits, access, a ban).
+ * credits, spend or daily limits, access, a ban). An idle agent with no
+ * recent goal activity pauses as `stalled`.
  */
-export type ThreadGoalPausedReason = 'user' | 'stopped' | 'run_failed' | 'run_cancelled' | 'cap' | 'refused';
+export type ThreadGoalPausedReason = 'user' | 'stopped' | 'run_failed' | 'run_cancelled' | 'cap' | 'refused' | 'stalled';
 
 export type ThreadGoalReason = ThreadGoalBlockedReason | ThreadGoalPausedReason;
 

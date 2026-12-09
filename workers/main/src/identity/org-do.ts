@@ -1342,12 +1342,45 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   private get threadGoals() { return new OrgThreadGoals(this.ctx.storage); }
 
+  private expireGoalReplacements(threadId: string, now: number) {
+    for (const goalId of this.threadGoals.expireReplacements(threadId, now)) {
+      recordObservabilityEvent(this.env, { component: "goal_mode", event: "goal_replacement_expired",
+        threadId, requestId: goalId });
+    }
+  }
+
   getThreadGoal(threadId: string, run?: { id: string; v1Started: boolean }) {
+    if (run) this.expireGoalReplacements(threadId, Date.now());
     return run ? this.threadGoals.getForEvent(threadId, run) : this.threadGoals.get(threadId);
   }
 
   startThreadGoal(input: Parameters<OrgThreadGoals["start"]>[0]) {
+    this.expireGoalReplacements(input.threadId, input.now);
     return this.threadGoals.start(input);
+  }
+
+  wasThreadGoalRunCancelled(threadId: string, runId: string) {
+    return this.threadGoals.wasCancelled(threadId, runId);
+  }
+
+  getThreadGoalPendingEnds(key: Parameters<OrgThreadGoals["pendingEnds"]>[0]) {
+    return this.threadGoals.pendingEnds(key);
+  }
+
+  finishThreadGoalEnd(key: Parameters<OrgThreadGoals["finishEnd"]>[0]) {
+    this.threadGoals.finishEnd(key);
+  }
+
+  getThreadGoalStallCandidate(threadId: string, now: number) {
+    this.expireGoalReplacements(threadId, now);
+    const goal = this.threadGoals.stallCandidate(threadId, now);
+    if (!goal) return null;
+    const runtime = this.getThreadRuntime(threadId);
+    return { goal, agentId: runtime?.agentId, runtimeVersion: runtime?.runtimeVersion ?? "v1" as const };
+  }
+
+  pauseStalledThreadGoal(key: Parameters<OrgThreadGoals["pauseIfStillStalled"]>[0]) {
+    return this.threadGoals.pauseIfStillStalled(key);
   }
 
   finishThreadGoalStart(input: Parameters<OrgThreadGoals["finishStart"]>[0]) {
@@ -1371,10 +1404,12 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   completeThreadGoal(input: Parameters<OrgThreadGoals["complete"]>[0]) {
+    this.expireGoalReplacements(input.threadId, input.now);
     return this.threadGoals.complete(input);
   }
 
   blockThreadGoal(input: Parameters<OrgThreadGoals["block"]>[0]) {
+    this.expireGoalReplacements(input.threadId, input.now);
     return this.threadGoals.block(input);
   }
 
@@ -2771,6 +2806,11 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (version < 57) {
       OrgThreadGoals.ensureSchema(this.sql);
     }
+    // Older goal-mode workspaces may already have the initial v57 tables.
+    this.ensureColumn("thread_goals", "replacement_started_at", "INTEGER");
+    this.ensureColumn("thread_goal_turns", "cancelled_at", "INTEGER");
+    this.ensureColumn("thread_goal_turns", "end_pending", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("thread_goal_turns", "end_outcome", "TEXT");
 
     const CURRENT_SCHEMA_VERSION = 57;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;

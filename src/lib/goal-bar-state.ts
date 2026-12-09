@@ -63,6 +63,11 @@ export function goalBarView(goal: ThreadGoal): GoalBarView {
         detail: 'camelAI won’t continue on its own until you resume. Messages you send get a normal reply.',
       };
       switch (goal.reason) {
+        case 'stalled':
+          return {
+            ...paused, tone: 'attention', statusLabel: 'Paused · stopped unexpectedly', autoExpand: true,
+            detail: 'camelAI stopped without finishing and nothing is running. Resume to keep going.',
+          };
         case 'stopped':
           return { ...paused, detail: 'You stopped camelAI. Resume to pick up where it left off.' };
         case 'run_cancelled':

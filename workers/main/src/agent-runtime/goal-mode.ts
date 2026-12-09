@@ -34,14 +34,14 @@ import { GOAL_DEFAULT_MAX_ITERATIONS, goalMarker, sanitizeGoalText, type GoalMes
   type ThreadGoal, type ThreadGoalReason } from "../../../../src/lib/thread-goal";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { OrgChatWebSocketAccessResult, ThreadRuntimeRecord } from "../identity/org-do";
-import { goalSupersededBy } from "../identity/org/thread-goals";
+import { goalSupersededBy, type GoalEndOutcome } from "../identity/org/thread-goals";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { isUserBanned } from "../ban-list";
 import { runtimeApi, RuntimeApiError } from "./runtime-api";
 import { RuntimeRunRefused } from "./run-gates";
 import { agentRunning } from "./scheduled-turns";
 import { abortRuntimeThread, startRuntimeTurn, type RuntimeThreadSender, type RuntimeTurnResult } from "./thread-runtime";
-import { v2AgentPath, v2Json, type V2Agent } from "./runtime-v2";
+import { v2AgentPath, v2Json, type V2Agent, type V2Run } from "./runtime-v2";
 
 type Scope = Pick<ChatContextState, "threadId" | "workspaceId" | "orgId"> & { userId?: string | null };
 type Turn = {
@@ -109,6 +109,10 @@ const changedMessage = "This goal changed since this turn started (it was paused
 type Refused = Extract<RuntimeTurnResult, { error: string }>;
 type Accepted = Extract<RuntimeTurnResult, { status: "accepted" }>;
 
+function endOutcome(status: string): GoalEndOutcome | undefined {
+  if (status === "completed" || status === "failed" || status === "cancelled") return status;
+}
+
 function goalKey(goal: ThreadGoal) {
   return { threadId: goal.threadId, goalId: goal.id, epoch: goal.epoch };
 }
@@ -133,9 +137,13 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
     objective: input.objective, maxIterations: GOAL_DEFAULT_MAX_ITERATIONS, now: Date.now(),
   });
   if (!goal) return { status: "error", error: "That goal was cancelled or replaced, so it wasn't started again." };
-  if (previousRun && input.row.agentId) return { status: "accepted", requestId: input.clientMessageId,
-    runId: previousRun, agentId: input.row.agentId, fallback: null };
-  const finish = (runId: string | null) => org.finishThreadGoalStart({ ...goalKey(goal), now: Date.now(), runId });
+  const v2 = input.row.runtimeVersion === "v2" || v2RuntimeConfigured(env);
+  if (previousRun && input.row.agentId) {
+    await drivePendingEnds(env, context, goal, input.row.agentId, v2 ? "v2" : "v1");
+    return { status: "accepted", requestId: input.clientMessageId, runId: previousRun, agentId: input.row.agentId, fallback: null };
+  }
+  const finish = (turn: Accepted | null) => org.finishThreadGoalStart({ ...goalKey(goal), now: Date.now(),
+    runId: turn?.runId ?? null, endOutcome: turn ? endOutcome(turn.runStatus) : undefined });
   let result: RuntimeTurnResult;
   try {
     result = await submitGoalTurn(env, { ...input, text: message(goal, { kind: "start" }, input.text), source: "web" });
@@ -143,12 +151,12 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
     if (definiteRefusal(error)) await finish(null);
     throw error;
   }
-  await finish(result.status === "accepted" ? result.runId : null);
+  await finish(result.status === "accepted" ? result : null);
   if (result.status !== "accepted") {
     record(env, context, goal, "goal_refused", "start", result.code ?? result.status);
   } else {
     if (created) record(env, context, goal, "goal_started", "start", "active");
-    await driveFinishedTurn(env, context, result, input.row.runtimeVersion === "v2");
+    await driveFinishedTurn(env, context, goal, result, v2);
   }
   return result;
 }
@@ -171,7 +179,7 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
       afterAccepted: async turn => {
         accepted = true;
         // A continuation already accepted and marked runs first. The runtime queues this message behind it.
-        await org.finishThreadGoalReply({ ...goalKey(goal), runId: turn.runId, now: Date.now() });
+        await org.finishThreadGoalReply({ ...goalKey(goal), runId: turn.runId, endOutcome: endOutcome(turn.runStatus), now: Date.now() });
         if (previous.status === "blocked") record(env, input.context, goal, "goal_resumed", "resume", "reply");
         return true;
       },
@@ -181,6 +189,7 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
     throw error;
   }
   if (result.status !== "accepted") await restore();
+  else await driveFinishedTurn(env, input.context, goal, result, input.row.runtimeVersion === "v2" || v2RuntimeConfigured(env));
   return result;
 }
 
@@ -219,6 +228,12 @@ async function terminalRunState(env: ChatEnv, event: GoalRunEvent, waiting: bool
   const { activeRunId, lastRun } = await v2Json<V2Agent>(env, v2AgentPath(event.agentId));
   // The unconfirmed continuation can itself be the latest run. Replay its stored key to recover the receipt.
   if (pendingContinuationKey && lastRun?.idempotencyKey === pendingContinuationKey) return "replay";
+  if (lastRun && lastRun.id !== event.runId && activeRunId === null &&
+      await orgFor(env, event).wasThreadGoalRunCancelled(event.threadId, lastRun.id)) {
+    const ownRun = await v2Json<V2Run>(env, v2AgentPath(event.agentId) + `/runs/${encodeURIComponent(event.runId)}`);
+    return ownRun.id === event.runId && ownRun.status === event.outcome && !ownRun.inputs.some(input => input.status === "pending")
+      ? "idle" : "busy";
+  }
   if (lastRun?.id !== event.runId || (activeRunId && activeRunId !== event.runId)) return "busy";
   if (event.outcome === "completed" && lastRun.inputs.some(input => input.status === "pending")) return "input_required";
   if (activeRunId !== null) return "busy";
@@ -229,16 +244,14 @@ async function terminalRunState(env: ChatEnv, event: GoalRunEvent, waiting: bool
 export class GoalRetryableError extends Error {}
 class GoalTurnSuperseded extends Error {}
 
-async function cancelSuperseded(env: ChatEnv, turn: Accepted, v2: boolean, changedEpochOrGoal: boolean) {
-  // A v1 row can be promoted during admission on a v2 deployment.
-  if (v2 || v2RuntimeConfigured(env)) {
+async function cancelSuperseded(env: ChatEnv, turn: Accepted, v2: boolean) {
+  if (v2) {
     try {
       await v2Json(env, v2AgentPath(turn.agentId) + `/runs/${encodeURIComponent(turn.runId)}/cancel`, { method: "POST", body: {} });
     } catch (error) {
       if (!(error instanceof RuntimeApiError && error.status === 409 && error.code === "run_changed")) throw error;
     }
-  } else if (changedEpochOrGoal) {
-    // A v1 steer into the user's turn cannot be undone without aborting their message.
+  } else {
     await abortRuntimeThread(env, turn.agentId);
   }
 }
@@ -248,14 +261,15 @@ function recordRunEventFailure(env: ChatEnv, event: GoalRunEvent, status: "faile
     status, requestId: event.runId, threadId: event.threadId, workspaceId: event.workspaceId, orgId: event.orgId, error: null });
 }
 
-export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, completion?: Promise<void>) {
+export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, completion?: Promise<void>, receiptGoal?: ThreadGoal) {
   if (!event.runId) return;
   let current;
   try {
     current = await orgFor(env, event).getThreadGoal(event.threadId, {
       id: event.runId, v1Started: event.runtimeVersion === "v1" && event.outcome === "started",
     });
-  } catch {
+  } catch (cause) {
+    if (receiptGoal) throw new GoalRetryableError("Could not read the recorded goal turn", { cause });
     // Goal lookup alone must never fail delivery on an ordinary thread.
     recordRunEventFailure(env, event, "failed");
     return;
@@ -263,18 +277,34 @@ export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, comp
   if (!current) return;
   try {
     if ("replacingTurn" in current) throw new GoalRetryableError("Waiting for goal replacement");
-    await driveGoalRunEvent(env, event, current, completion);
+    if (receiptGoal && (current.id !== receiptGoal.id || current.epoch !== receiptGoal.epoch)) return;
+    // A replay's successor can already be lastRun. Recover its receipt before checking the old run's freshness.
+    const acceptedReplay = event.outcome === "completed" && "acceptedContinuation" in current && current.acceptedContinuation;
+    const result = acceptedReplay ? "accepted_replay" : await driveGoalRunEvent(env, event, current, completion);
+    if (result === "busy") return;
+    if ("endPending" in current && current.endPending && (endOutcome(event.outcome) || event.outcome === "spend_limit")) {
+      await orgFor(env, event).finishThreadGoalEnd({ ...goalKey(current), runId: event.runId });
+    }
+    if (result === "accepted_replay" && !receiptGoal) await drivePendingEnds(env, event, current, event.agentId, event.runtimeVersion);
   } catch (error) {
     recordRunEventFailure(env, event, "retryable");
     throw error instanceof GoalRetryableError ? error : new GoalRetryableError("Could not process the goal run event", { cause: error });
   }
 }
 
-async function driveFinishedTurn(env: ChatEnv, scope: Scope, turn: Accepted, v2: boolean) {
-  const outcome = turn.runStatus;
-  if (outcome === "completed" || outcome === "failed" || outcome === "cancelled") {
+async function driveFinishedTurn(env: ChatEnv, scope: Scope, goal: ThreadGoal, turn: Accepted, v2: boolean) {
+  const outcome = endOutcome(turn.runStatus);
+  if (outcome) {
     await handleGoalRunEvent(env, { ...scope, agentId: turn.agentId, runId: turn.runId, outcome,
-      runtimeVersion: v2 || v2RuntimeConfigured(env) ? "v2" : "v1" });
+      runtimeVersion: v2 ? "v2" : "v1" }, undefined, goal);
+  }
+}
+
+async function drivePendingEnds(env: ChatEnv, scope: Scope, goal: ThreadGoal, agentId: string, runtimeVersion: "v1" | "v2") {
+  const turns = await orgFor(env, scope).getThreadGoalPendingEnds(goalKey(goal));
+  const { threadId, orgId, workspaceId, userId } = scope;
+  for (const turn of turns) {
+    await handleGoalRunEvent(env, { threadId, orgId, workspaceId, userId, ...turn, agentId, runtimeVersion }, undefined, goal);
   }
 }
 
@@ -297,7 +327,7 @@ async function driveGoalRunEvent(env: ChatEnv, event: GoalRunEvent,
     return;
   }
   const state = await terminalRunState(env, event, waiting, outcome === "completed" ? current.pendingContinuationKey : undefined);
-  if (state === "busy") return;
+  if (state === "busy") return "busy";
   if (state === "input_required") {
     if (!waiting) await eventTransition(env, event, current, "blocked", "input");
     return;
@@ -316,6 +346,7 @@ async function driveGoalRunEvent(env: ChatEnv, event: GoalRunEvent,
   const claim = await org.claimThreadGoalContinuation({ ...goalKey(current), userSeq: current.userSeq, runId, now: Date.now() });
   if (claim.action === "not_active") return;
   const { goal } = claim;
+  if (claim.action === "replay" && claim.row.turn_status === "accepted") return "accepted_replay";
   if (claim.action === "capped") {
     record(env, event, goal, "goal_capped", "continue", "cap", runId);
     return;
@@ -339,6 +370,7 @@ async function driveGoalRunEvent(env: ChatEnv, event: GoalRunEvent,
     const pending: Promise<unknown>[] = [];
     let accepted = false;
     let retained = false;
+    const v2 = event.runtimeVersion === "v2" || v2RuntimeConfigured(env);
     try {
       result = await submitGoalTurn(env, {
         context, row: access.runtime, sender, clientMessageId: continuationKey, source: "goal",
@@ -353,9 +385,10 @@ async function driveGoalRunEvent(env: ChatEnv, event: GoalRunEvent,
         },
         afterAccepted: async turn => {
           accepted = true;
-          const marked = await org.markThreadGoalContinuation({ ...key, acceptedRunId: turn.runId, turnStatus: "accepted", now: Date.now() });
+          const marked = await org.markThreadGoalContinuation({ ...key, acceptedRunId: turn.runId, turnStatus: "accepted",
+            endOutcome: endOutcome(turn.runStatus), v2, now: Date.now() });
           if (marked.stale) {
-            await cancelSuperseded(env, turn, event.runtimeVersion === "v2", marked.changedEpochOrGoal);
+            if (marked.cancel) await cancelSuperseded(env, turn, v2);
             await org.markThreadGoalContinuation({ ...key, turnStatus: "superseded", now: Date.now() });
             record(env, context, goal, "goal_continuation_superseded", "continue", marked.stale, runId);
             return false;
@@ -378,13 +411,37 @@ async function driveGoalRunEvent(env: ChatEnv, event: GoalRunEvent,
     }
     if (result.status === "accepted") {
       await Promise.all(pending);
-      if (retained) await driveFinishedTurn(env, context, result, event.runtimeVersion === "v2");
+      if (retained) await driveFinishedTurn(env, context, goal, result, v2);
       return;
     }
   }
   const marked = await org.markThreadGoalContinuation({ ...key, turnStatus: "refused", detail: result.error, now: Date.now() });
   if (marked.changed) record(env, context, goal, marked.stale ? "goal_continuation_superseded" : "goal_refused",
     "continue", marked.stale ?? result.code ?? result.status, runId);
+}
+
+export async function healStalledGoal(env: ChatEnv, context: Scope) {
+  try {
+    const org = orgFor(env, context);
+    const checkedAt = Date.now();
+    const candidate = await org.getThreadGoalStallCandidate(context.threadId, checkedAt);
+    if (!candidate) return;
+    const { goal, agentId, runtimeVersion } = candidate;
+    if (agentId) {
+      if (runtimeVersion === "v2") {
+        const { activeRunId, lastRun } = await v2Json<V2Agent>(env, v2AgentPath(agentId));
+        if (activeRunId || (lastRun && ["queued", "running", "input_required"].includes(lastRun.status) &&
+            !await org.wasThreadGoalRunCancelled(context.threadId, lastRun.id))) return;
+      } else if (await agentRunning(env, agentId, "v1")) return;
+      await drivePendingEnds(env, context, goal, agentId, runtimeVersion);
+    }
+    // Recovery or a concurrent webhook may have started a turn during the runtime read.
+    const paused = await org.pauseStalledThreadGoal({ ...goalKey(goal), checkedAt, now: Date.now() });
+    if (paused) record(env, context, paused, "goal_paused", "pause", "stalled");
+  } catch {
+    recordErrorEvent(env, { component: "goal_mode", event: "goal_stall_check_failed", operation: "stall_check",
+      status: "failed", threadId: context.threadId, workspaceId: context.workspaceId, orgId: context.orgId, error: null });
+  }
 }
 
 export async function pauseThreadGoal(env: ChatEnv, context: Scope, reason: "user" | "stopped", current?: ThreadGoal) {
@@ -407,20 +464,20 @@ export async function resumeThreadGoal(env: ChatEnv, input: Turn, current?: Thre
     turn: { status: "error" as const, error: "Only a paused or blocked goal can be resumed." }, applied: false };
   const key = { ...goalKey(resumed.goal), userSeq: resumed.goal.userSeq, requestId: resumed.pendingResumeKey ?? input.clientMessageId };
   const refuse = async (detail: string, status: string, unconfirmed = false) => {
-    if (await org.finishThreadGoalResume({ ...key, detail, unconfirmed, now: Date.now() }))
+    if ((await org.finishThreadGoalResume({ ...key, detail, unconfirmed, now: Date.now() })).paused)
       record(env, context, resumed.goal, "goal_refused", "resume", status);
   };
   let turn: RuntimeTurnResult;
   let accepted = false;
   let retained = false;
+  const v2 = input.row.runtimeVersion === "v2" || v2RuntimeConfigured(env);
   try {
     turn = await submitGoalTurn(env, { ...input, clientMessageId: key.requestId, source: "goal", text: message(resumed.goal, { kind: "resume" }),
       afterAccepted: async result => {
         accepted = true;
-        await org.finishThreadGoalResume({ ...key, runId: result.runId, now: Date.now() });
-        const latest = await org.getThreadGoal(context.threadId);
-        if (goalSupersededBy(latest, key)) {
-          await cancelSuperseded(env, result, input.row.runtimeVersion === "v2", latest?.id !== key.goalId || latest.epoch !== key.epoch);
+        const marked = await org.finishThreadGoalResume({ ...key, runId: result.runId, endOutcome: endOutcome(result.runStatus), v2, now: Date.now() });
+        if (marked.stale) {
+          if (marked.cancel) await cancelSuperseded(env, result, v2);
           return false;
         }
         record(env, context, resumed.goal, "goal_resumed", "resume", resumed.previous.reason ?? resumed.previous.status);
@@ -438,7 +495,7 @@ export async function resumeThreadGoal(env: ChatEnv, input: Turn, current?: Thre
     turn = refusal;
   }
   if (turn.status === "accepted") {
-    if (retained) await driveFinishedTurn(env, context, turn, input.row.runtimeVersion === "v2");
+    if (retained) await driveFinishedTurn(env, context, resumed.goal, turn, v2);
   } else await refuse(turn.error, turn.code ?? turn.status);
   return { goal: await org.getThreadGoal(context.threadId), turn, applied: true };
 }

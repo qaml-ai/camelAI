@@ -30,6 +30,10 @@ describe('goalBarView', () => {
       tone: 'paused', statusLabel: 'Paused', primaryAction: 'resume',
       detail: 'You stopped camelAI. Resume to pick up where it left off.',
     }],
+    ['paused', 'stalled', {
+      tone: 'attention', statusLabel: 'Paused · stopped unexpectedly', primaryAction: 'resume', autoExpand: true,
+      detail: 'camelAI stopped without finishing and nothing is running. Resume to keep going.',
+    }],
     ['paused', 'run_cancelled', {
       tone: 'paused', statusLabel: 'Paused', primaryAction: 'resume',
       detail: 'The last step was cancelled. Resume to pick up where it left off.',

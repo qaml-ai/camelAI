@@ -3,11 +3,12 @@ import { RUNTIME_REQUEST_ID } from "@/lib/agent-runtime-shared";
 import { requestWorkspaceId, requireRuntimeThread } from "@/lib/runtime-threads.server";
 import type { ThreadGoalAction } from "@/lib/thread-goal";
 import { waitUntil } from "@/lib/wait-until";
-import { endThreadGoal, pauseThreadGoal, resumeThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
+import { endThreadGoal, healStalledGoal, pauseThreadGoal, resumeThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
 import { abortRuntimeThread } from "../../../workers/main/src/agent-runtime/thread-runtime";
 
 export async function loader({ request, context, params }: LoaderFunctionArgs) {
   const { env, context: scope } = await requireRuntimeThread(request, context, params.id, requestWorkspaceId(request));
+  await healStalledGoal(env, scope);
   const goal = await env.ORG.get(env.ORG.idFromName(scope.orgId)).getThreadGoal(scope.threadId);
   return Response.json({ goal });
 }

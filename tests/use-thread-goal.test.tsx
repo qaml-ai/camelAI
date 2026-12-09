@@ -66,16 +66,28 @@ describe('useThreadGoal', () => {
     expect(result.current.goal).toEqual(goal);
   });
 
-  it('polls at most 15 times per active idle stretch and restarts after a run', async () => {
+  it('R5: polls quickly 15 times, then every 30 seconds while visible for up to ten minutes', async () => {
     const { rerender } = renderHook(useThreadGoal, { initialProps: options });
-    await tick(80_000);
+    await tick(60_000);
     expect(fetchGoal).toHaveBeenCalledTimes(16); // mount + 15 polls
-    rerender({ ...options, running: true });
-    await tick(8_000);
+    await tick(29_999);
+    expect(fetchGoal).toHaveBeenCalledTimes(16);
+    await tick(1);
     expect(fetchGoal).toHaveBeenCalledTimes(17);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await tick(60_000);
+    expect(fetchGoal).toHaveBeenCalledTimes(17);
+    visibility.mockReturnValue('visible');
+    await tick(510_000);
+    expect(fetchGoal).toHaveBeenCalledTimes(34);
+    await tick(90_000);
+    expect(fetchGoal).toHaveBeenCalledTimes(34);
+    rerender({ ...options, running: true });
+    await tick(60_000);
+    expect(fetchGoal).toHaveBeenCalledTimes(35);
     rerender(options);
     await tick(8_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(20);
+    expect(fetchGoal).toHaveBeenCalledTimes(38);
   });
 
   it('pauses optimistically and restores the goal when the POST fails', async () => {

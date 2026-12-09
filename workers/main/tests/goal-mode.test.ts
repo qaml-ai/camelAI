@@ -11,7 +11,7 @@ import { RUNTIME_REQUEST_ID } from "../../../src/lib/agent-runtime-shared";
 import { getThreadUserMessageSources } from "../../../src/lib/thread-title";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import { GoalRetryableError, goalAwareUserTurn, goalPromptBlock, pauseThreadGoal, resumeThreadGoal, startThreadGoal } from "../src/agent-runtime/goal-mode";
-import { GOAL_REPLACEMENT_TIMEOUT_MS, GOAL_STALL_MS } from "../src/identity/org/thread-goals";
+import { GOAL_REPLACEMENT_TIMEOUT_MS, GOAL_STALL_CONFIRM_MS, GOAL_STALL_MS } from "../src/identity/org/thread-goals";
 import { ChatThreadMetadata } from "../src/chat-thread/metadata";
 import { CAMEL_CODE_COMPACT_THRESHOLD_TOKENS, CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
@@ -82,8 +82,10 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterpr
     return { goal, created };
   };
 
-  const state = { activeRunId: null as string | null,
-    lastRun: { id: runId, status: "completed", inputs: [] as { status: string }[], idempotencyKey: null as string | null } };
+  type LastRun = { id: string; status: string; inputs: { status: string }[]; idempotencyKey: string | null;
+    startedAt?: number; endedAt?: number | null };
+  const state: { activeRunId: string | null; lastRun: LastRun } = { activeRunId: null,
+    lastRun: { id: runId, status: "completed", inputs: [], idempotencyKey: null } };
   const submissions: { actor: string; prompt: string; idempotencyKey: string; whileRunning: string; text: string; requestId: string }[] = [];
   const runtime = { responseStatus: 202, aborts: 0, cancelled: [] as string[],
     onSubmit: undefined as ((key: string) => Promise<void>) | undefined };
@@ -608,6 +610,12 @@ async function ageGoalActivity(s: Fixture) {
   });
 }
 
+function stallSuspectedAt(s: Fixture) {
+  return runInDurableObject(s.org, (_instance, ctx) =>
+    ctx.storage.sql.exec<{ stall_suspected_at: number | null }>(
+      "SELECT stall_suspected_at FROM thread_goals WHERE thread_id = ?", s.threadId).one().stall_suspected_at);
+}
+
 async function claimRows(s: Fixture) {
   return runInDurableObject(s.org, (_instance, ctx) =>
     ctx.storage.sql.exec<{ turn_status: string; iteration: number; epoch: number; user_seq: number }>(
@@ -734,12 +742,23 @@ describe("goal admission and lifecycle isolation", () => {
     expect(s.submissions.map(s => s.idempotencyKey)).toEqual(["replace", expect.stringMatching(/^goal_/)]);
   });
 
-  it.each(["v1", "v2"] as const)("R5: GET pauses a stalled goal and Resume submits a turn on %s", async version => {
+  it.each(["v1", "v2"] as const)("R5: GET confirms a stall after 60 seconds and Resume submits a turn on %s", async version => {
     const s = await setup(version);
     const { goal } = await s.start();
     await ageGoalActivity(s);
+    const firstCheck = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(firstCheck);
+    const checkActive = async () => expect(await (await readGoal(await routeRequest(s))).json())
+      .toMatchObject({ goal: { status: "active", epoch: goal.epoch } });
+    await checkActive();
+    expect(await stallSuspectedAt(s)).toBe(firstCheck);
+    clock.mockReturnValue(firstCheck + GOAL_STALL_CONFIRM_MS - 1);
+    await checkActive();
+    expect(await stallSuspectedAt(s)).toBe(firstCheck);
+    clock.mockReturnValue(firstCheck + GOAL_STALL_CONFIRM_MS);
     const read = await readGoal(await routeRequest(s));
     expect(await read.json()).toMatchObject({ goal: { status: "paused", reason: "stalled", epoch: goal.epoch + 1 } });
+    expect(await stallSuspectedAt(s)).toBeNull();
     expect(s.events().map(p => [p.blobs[0], p.blobs[4]])).toContainEqual(["goal_paused", "stalled"]);
     const resume = await controlGoal(await routeRequest(s, { action: "resume", goalId: goal.id, epoch: goal.epoch + 1, clientMessageId: "resume" }));
     expect(await resume.json()).toMatchObject({ turn: { status: "accepted" }, goal: { status: "active" } });
@@ -753,23 +772,87 @@ describe("goal admission and lifecycle isolation", () => {
     const check = async () => expect(await (await readGoal(await routeRequest(s))).json()).toMatchObject({ goal: { status: "active", epoch: goal.epoch } });
     await check();
     await ageGoalActivity(s);
+    await check();
+    expect(await stallSuspectedAt(s)).toEqual(expect.any(Number));
     s.state.activeRunId = runId;
     await check();
+    expect(await stallSuspectedAt(s)).toBeNull();
     s.state.activeRunId = null;
     for (const status of ["queued", "running", "input_required"]) {
       s.state.lastRun.status = status;
       await check();
     }
     s.state.lastRun.status = "completed";
+    s.state.lastRun.startedAt = Date.now();
+    await check();
+    expect(await stallSuspectedAt(s)).toBeNull();
+    s.state.lastRun.startedAt -= GOAL_STALL_MS + 1;
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({}, { status: 503 }));
     await check();
     expect(s.events().map(p => p.blobs[0])).toContain("goal_stall_check_failed");
     const key = { threadId: s.threadId, goalId: goal.id, epoch: goal.epoch, userSeq: 0, runId };
+    await check();
+    expect(await stallSuspectedAt(s)).toEqual(expect.any(Number));
     await s.org.recordThreadGoalTurn({ ...key, runId: "recent", kind: "reminder", now: Date.now() });
+    expect(await stallSuspectedAt(s)).toBeNull();
     await check();
     await ageGoalActivity(s);
-    await s.org.claimThreadGoalContinuation({ ...key, now: Date.now() });
     await check();
+    expect(await stallSuspectedAt(s)).toEqual(expect.any(Number));
+    await s.org.claimThreadGoalContinuation({ ...key, now: Date.now() });
+    expect(await stallSuspectedAt(s)).toBeNull();
+    await check();
+  });
+
+  it("R6: GET keeps a long v2 turn active while its completion webhook is pending", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    await ageGoalActivity(s);
+    s.state.lastRun.endedAt = Date.now();
+    s.state.lastRun.startedAt = s.state.lastRun.endedAt - GOAL_STALL_MS - 1;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(ChatThreadMetadata.prototype, "generateAndPersistThreadAssistantCompletionSummary").mockImplementation(() => {
+      started.resolve();
+      return release.promise;
+    });
+    const delivery = s.deliver(s.event("completed", { text: "Finished the first part." }));
+    await started.promise;
+    try {
+      const read = await readGoal(await routeRequest(s));
+      expect(await read.json()).toMatchObject({ goal: { status: "active", epoch: goal.epoch } });
+      expect(await stallSuspectedAt(s)).toBeNull();
+      expect(s.submissions).toHaveLength(0);
+    } finally {
+      release.resolve();
+      await delivery;
+    }
+    expect(s.submissions).toHaveLength(1);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: 1 });
+  });
+
+  it("R7: a duplicate user reply during admission leaves one accepted continuation", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    const send = () => goalAwareUserTurn(s.runEnv, { ...s.input, source: "web", text: "Check X", clientMessageId: "user_msg" });
+    const first = await send();
+    if (first.status !== "accepted") throw new Error("Expected an accepted user turn");
+    s.state.lastRun = { ...s.state.lastRun, id: first.runId, idempotencyKey: "user_msg" };
+    let retried = false;
+    overrideOrg(s, { getThreadGoal: async (threadId, run) => {
+      const beforePost = await s.org.getThreadGoal(threadId, run);
+      if (!run && !retried) {
+        retried = true;
+        expect(await send()).toMatchObject({ status: "accepted", runId: first.runId, runStatus: "completed" });
+      }
+      return beforePost;
+    } });
+    await s.deliver(s.event("completed", { runId: first.runId }));
+    expect(s.submissions.map(body => body.idempotencyKey)).toEqual(["user_msg", "user_msg", expect.stringMatching(/^goal_/)]);
+    expect(await claimRows(s)).toMatchObject([{ turn_status: "accepted" }]);
+    expect(await s.org.getThreadGoalPendingEnds({ threadId: s.threadId, goalId: goal.id, epoch: goal.epoch })).toEqual([]);
+    expect(s.runtime.cancelled).toEqual([]);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: 1, userSeq: 1 });
   });
 
   it("N1: redelivers a completion after a transient agent read failure", async () => {

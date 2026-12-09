@@ -174,12 +174,13 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
   };
   let result: RuntimeTurnResult;
   let accepted = false;
+  let driveEnd = false;
   try {
     result = await startRuntimeTurn(env, { ...input, text: message(goal, { kind: "reminder" }, input.text),
       afterAccepted: async turn => {
         accepted = true;
         // A continuation already accepted and marked runs first. The runtime queues this message behind it.
-        await org.finishThreadGoalReply({ ...goalKey(goal), runId: turn.runId, endOutcome: endOutcome(turn.runStatus), now: Date.now() });
+        driveEnd = await org.finishThreadGoalReply({ ...goalKey(goal), runId: turn.runId, endOutcome: endOutcome(turn.runStatus), now: Date.now() });
         if (previous.status === "blocked") record(env, input.context, goal, "goal_resumed", "resume", "reply");
         return true;
       },
@@ -189,7 +190,7 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
     throw error;
   }
   if (result.status !== "accepted") await restore();
-  else await driveFinishedTurn(env, input.context, goal, result, input.row.runtimeVersion === "v2" || v2RuntimeConfigured(env));
+  else if (driveEnd) await driveFinishedTurn(env, input.context, goal, result, input.row.runtimeVersion === "v2" || v2RuntimeConfigured(env));
   return result;
 }
 
@@ -282,7 +283,8 @@ export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, comp
     const acceptedReplay = event.outcome === "completed" && "acceptedContinuation" in current && current.acceptedContinuation;
     const result = acceptedReplay ? "accepted_replay" : await driveGoalRunEvent(env, event, current, completion);
     if (result === "busy") return;
-    if ("endPending" in current && current.endPending && (endOutcome(event.outcome) || event.outcome === "spend_limit")) {
+    // A duplicate reply may have recorded a pending end while this event was admitting its continuation.
+    if (endOutcome(event.outcome) || event.outcome === "spend_limit") {
       await orgFor(env, event).finishThreadGoalEnd({ ...goalKey(current), runId: event.runId });
     }
     if (result === "accepted_replay" && !receiptGoal) await drivePendingEnds(env, event, current, event.agentId, event.runtimeVersion);
@@ -427,16 +429,19 @@ export async function healStalledGoal(env: ChatEnv, context: Scope) {
     const candidate = await org.getThreadGoalStallCandidate(context.threadId, checkedAt);
     if (!candidate) return;
     const { goal, agentId, runtimeVersion } = candidate;
+    let running = false;
+    let lastRunActivity: number | undefined;
     if (agentId) {
       if (runtimeVersion === "v2") {
         const { activeRunId, lastRun } = await v2Json<V2Agent>(env, v2AgentPath(agentId));
-        if (activeRunId || (lastRun && ["queued", "running", "input_required"].includes(lastRun.status) &&
-            !await org.wasThreadGoalRunCancelled(context.threadId, lastRun.id))) return;
-      } else if (await agentRunning(env, agentId, "v1")) return;
-      await drivePendingEnds(env, context, goal, agentId, runtimeVersion);
+        lastRunActivity = lastRun?.endedAt ?? lastRun?.startedAt;
+        running = !!activeRunId || (!!lastRun && ["queued", "running", "input_required"].includes(lastRun.status) &&
+          !await org.wasThreadGoalRunCancelled(context.threadId, lastRun.id));
+      } else running = await agentRunning(env, agentId, "v1");
+      if (!running) await drivePendingEnds(env, context, goal, agentId, runtimeVersion);
     }
     // Recovery or a concurrent webhook may have started a turn during the runtime read.
-    const paused = await org.pauseStalledThreadGoal({ ...goalKey(goal), checkedAt, now: Date.now() });
+    const paused = await org.pauseStalledThreadGoal({ ...goalKey(goal), checkedAt, now: Date.now(), running, lastRunActivity });
     if (paused) record(env, context, paused, "goal_paused", "pause", "stalled");
   } catch {
     recordErrorEvent(env, { component: "goal_mode", event: "goal_stall_check_failed", operation: "stall_check",

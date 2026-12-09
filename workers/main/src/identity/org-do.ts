@@ -1373,10 +1373,10 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   getThreadGoalStallCandidate(threadId: string, now: number) {
     this.expireGoalReplacements(threadId, now);
-    const goal = this.threadGoals.stallCandidate(threadId, now);
-    if (!goal) return null;
+    const candidate = this.threadGoals.stallCandidate(threadId, now);
+    if (!candidate) return null;
     const runtime = this.getThreadRuntime(threadId);
-    return { goal, agentId: runtime?.agentId, runtimeVersion: runtime?.runtimeVersion ?? "v1" as const };
+    return { goal: candidate.goal, agentId: runtime?.agentId, runtimeVersion: runtime?.runtimeVersion ?? "v1" as const };
   }
 
   pauseStalledThreadGoal(key: Parameters<OrgThreadGoals["pauseIfStillStalled"]>[0]) {
@@ -2806,11 +2806,6 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (version < 57) {
       OrgThreadGoals.ensureSchema(this.sql);
     }
-    // Older goal-mode workspaces may already have the initial v57 tables.
-    this.ensureColumn("thread_goals", "replacement_started_at", "INTEGER");
-    this.ensureColumn("thread_goal_turns", "cancelled_at", "INTEGER");
-    this.ensureColumn("thread_goal_turns", "end_pending", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("thread_goal_turns", "end_outcome", "TEXT");
 
     const CURRENT_SCHEMA_VERSION = 57;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;

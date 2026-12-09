@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@cloudflare/puppeteer', () => ({ default: {} }));
 
@@ -22,10 +22,6 @@ const ORG_ID = 'org-1';
 const ORG_SLUG = 'acme85';
 const DISPATCH_NAME = `my-app--${ORG_SLUG}`;
 const APP_HOST = `${DISPATCH_NAME}.apps.camelai.dev`;
-
-beforeEach(async () => {
-  await caches.default.delete(`https://chiridion-app-public-access.internal/v1/${DISPATCH_NAME}`);
-});
 
 function dispatcherEnv(appFetch: ReturnType<typeof vi.fn>, isPublic: boolean) {
   return {

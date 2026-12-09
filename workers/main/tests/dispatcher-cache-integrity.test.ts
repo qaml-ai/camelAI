@@ -216,7 +216,7 @@ describe("dispatcher asset cache isolation", () => {
   it("ignores the legacy URL and serves subsequent GET and HEAD requests from the keyed URL", async () => {
     const { serve, assetFetch } = assetDispatcher(secret);
     const legacyUrl = `https://chiridion-asset-cache.internal/${app}/${sha}${assetPath}`;
-    const url = await (await openEdge()).url("asset", `${app}/${sha}${assetPath}`);
+    const url = await (await openEdge()).url("asset", `${app}/legacy/${sha}${assetPath}`);
     await cache.put(legacyUrl, new Response("legacy asset"));
     cache.put.mockClear();
 

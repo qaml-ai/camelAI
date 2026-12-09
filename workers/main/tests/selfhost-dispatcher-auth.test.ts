@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   createSessionCookie,
@@ -7,10 +7,6 @@ import {
 } from "../../dispatcher/src/index";
 
 describe("self-host dispatcher authentication", () => {
-  beforeEach(async () => {
-    await caches.default.delete("https://chiridion-app-public-access.internal/v1/demo--acme-85b");
-  });
-
   it("uses host-only dispatcher cookies for multi-label enterprise domains", () => {
     const cookie = createSessionCookie("session-1");
 

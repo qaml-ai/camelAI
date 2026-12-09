@@ -200,7 +200,7 @@ it('isolates cached edge assets by app instance for identical bundle SHAs', asyn
   const fetchAsset = vi.fn(async () => new Response('old', { headers: { 'Cache-Control': 'public, max-age=60' } }));
   const get = async (instance: string) => (await dispatchDynamicWorkerEdge({
     request: new Request('https://dynamic-test.example/assets/theme.css'),
-    env: {},
+    env: { TOKEN_SIGNING_SECRET: 'test-edge-asset-signing-secret' },
     ctx: {} as ExecutionContext,
     exports: { AssetsVirtualBinding: () => ({ fetch: fetchAsset }) },
     dispatchScriptName,

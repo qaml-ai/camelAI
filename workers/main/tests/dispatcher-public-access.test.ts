@@ -10,12 +10,13 @@ import {
   APP_PUBLIC_ACCESS_STREAM_RECHECK_MS, APP_SESSION_VALIDATION_TIMEOUT_MS,
 } from '../src/app-public-access';
 import { APP_PREVIEW_COOKIE, mintAppPreviewToken } from '../src/app-preview-token';
+import { PLATFORM_CACHE_SIGNATURE_HEADER, PlatformEdgeCache } from '../src/platform-edge-cache';
+import { SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET } from '../src/selfhost-placeholder-secrets.mjs';
 
 function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app-' + crypto.randomUUID(), slug = 'acme85') {
   const dispatchScriptName = scriptName + '--' + slug;
   const accessInfo = { org_id: 'org-1', org_slug: slug, is_public: kvPublic, app_instance_id: undefined as string | undefined };
   const input = { scriptName, dispatchScriptName, accessInfo };
-  const cacheKey = 'https://chiridion-app-public-access.internal/v1/' + dispatchScriptName;
   const getWorkerScript = vi.fn(async (_name: string): Promise<{ is_public: boolean; app_instance_id?: string | null } | null> => sqlPublic === null ? null : { is_public: sqlPublic });
   const appFetch = vi.fn(async () => new Response('app', {
     headers: { 'Cache-Control': 'public, max-age=31536000, immutable' },
@@ -24,7 +25,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
   const env = {
     CF_ACCOUNT_ID: 'selfhost',
     MAIN_APP_URL: 'https://main.example.test',
-    TOKEN_SIGNING_SECRET: '  test-public-access-secret  ',
+    TOKEN_SIGNING_SECRET: '  test-public-access-signing-secret  ',
     ORG: { idFromName: vi.fn((name: string) => name), get: () => ({ getWorkerScript, isMember: async () => true }) },
     USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => null }) },
     SESSIONS: { get: vi.fn(async () => ({
@@ -46,7 +47,13 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
     await waitOnExecutionContext(ctx);
     return response;
   }
-  return { input, cacheKey, env, getWorkerScript, appFetch, request, recordEvent };
+  async function visibilityCache() {
+    const edge = await PlatformEdgeCache.open(env.TOKEN_SIGNING_SECRET);
+    if (!edge) throw new Error('Expected a visibility cache for this fixture');
+    const url = await edge.url('visibility', JSON.stringify([accessInfo.org_id, dispatchScriptName]));
+    return { edge, url };
+  }
+  return { input, visibilityCache, env, getWorkerScript, appFetch, request, recordEvent };
 }
 
 describe('dispatcher public visibility', () => {
@@ -75,7 +82,8 @@ describe('dispatcher public visibility', () => {
     expect(app.env.ORG.idFromName).toHaveBeenCalledExactlyOnceWith(app.input.accessInfo.org_id);
     expect(app.recordEvent).not.toHaveBeenCalled();
 
-    const cached = await caches.default.match(app.cacheKey);
+    const { url } = await app.visibilityCache();
+    const cached = await caches.default.match(url);
     const { checkedAt } = await cached!.json() as { checkedAt: number };
     app.getWorkerScript.mockResolvedValue({ is_public: false });
     const confirmAt = (age: number) => resolveAppPublicAccess(app.env as never, undefined, app.input, {
@@ -113,7 +121,8 @@ describe('dispatcher public visibility', () => {
     expect(event.blobs[1]).toBe('warn');
     expect(event.blobs[4]).toBe('unavailable');
     expect(event.blobs[15]).toBe('TypeError');
-    expect(await caches.default.match(app.cacheKey)).toBeUndefined();
+    const { url } = await app.visibilityCache();
+    expect(await caches.default.match(url)).toBeUndefined();
     expect((await app.request()).status).toBe(200);
   });
 
@@ -138,29 +147,51 @@ describe('dispatcher public visibility', () => {
     expect(app.appFetch).toHaveBeenCalledTimes(recovers ? 1 : 0);
   });
 
-  it.each(['bad signature', 'another app', 'another org', 'expired', 'future', 'oversized body'])(
-    'ignores a public cache entry with %s', async (reason) => {
+  it.each(['unsigned', 'bad signature', 'padded after signing'])(
+    'consults OrgDO for an untrusted public confirmation (%s)', async (reason) => {
       const app = fixture(true, false);
+      const { edge, url } = await app.visibilityCache();
+      const now = Date.now();
+      const entry = {
+        v: 1, app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, instance: '', public: true, checkedAt: now,
+      };
+      const headers = new Headers({ 'Cache-Control': 'max-age=60' });
+      if (reason === 'bad signature') headers.set(PLATFORM_CACHE_SIGNATURE_HEADER, 'A'.repeat(43));
+      let body = JSON.stringify(entry);
+      if (reason === 'padded after signing') {
+        await edge.putSigned(url, body, { 'Cache-Control': 'max-age=60' });
+        const signed = await edge.cache.match(url);
+        headers.set(PLATFORM_CACHE_SIGNATURE_HEADER, signed!.headers.get(PLATFORM_CACHE_SIGNATURE_HEADER)!);
+        body = JSON.stringify({ ...entry, pad: 'x'.repeat(4096) });
+      }
+      await edge.cache.put(url, new Response(body, { headers }));
+      await expect(edge.matchSigned(url)).resolves.toEqual({
+        status: 'rejected', reason: reason === 'unsigned' ? 'unsigned' : 'bad_signature',
+      });
+      await expect(resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => now })).resolves.toBe('private');
+      expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith(app.input.scriptName);
+    },
+  );
+
+  it.each(['another app', 'another org', 'another instance', 'expired', 'future'])(
+    'consults OrgDO for a signed public confirmation with %s', async (reason) => {
+      const app = fixture(true, false);
+      const { edge, url } = await app.visibilityCache();
       const now = Date.now();
       const entry = {
         v: 1, app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, instance: '', public: true, checkedAt: now,
       };
       if (reason === 'another app') entry.app += '-another';
       if (reason === 'another org') entry.org = 'org-2';
+      if (reason === 'another instance') entry.instance = 'previous-instance';
       if (reason === 'expired') entry.checkedAt -= APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS + 1;
       if (reason === 'future') entry.checkedAt += APP_PUBLIC_ACCESS_CLOCK_SKEW_MS + 1;
-      const encoder = new TextEncoder();
-      const key = await crypto.subtle.importKey('raw', encoder.encode(app.env.TOKEN_SIGNING_SECRET.trim()),
-        { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-      const payload = 'camelai-app-public-access.v1.' + [entry.app, entry.org, entry.instance, 'public', entry.checkedAt].join('\n');
-      const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
-      const sig = reason === 'bad signature' ? 'A'.repeat(43) : Buffer.from(mac).toString('base64url');
-      // A genuine signature with a padded body: never parsed, since no dispatcher writes one that large.
-      const padding = reason === 'oversized body' ? { pad: 'x'.repeat(4096) } : {};
-      await caches.default.put(app.cacheKey, Response.json({ ...entry, ...padding, sig }, { headers: { 'Cache-Control': 'max-age=60' } }));
+      const body = JSON.stringify(entry);
+      await edge.putSigned(url, body, { 'Cache-Control': 'max-age=60' });
+      await expect(edge.matchSigned(url)).resolves.toEqual({ status: 'hit', text: body });
 
       await expect(resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => now })).resolves.toBe('private');
-      expect(app.getWorkerScript).toHaveBeenCalledOnce();
+      expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith(app.input.scriptName);
     },
   );
 
@@ -175,11 +206,11 @@ describe('dispatcher public visibility', () => {
     expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('name_mismatch');
   });
 
-  it('asks OrgDO directly without a signing secret and reports a missing binding', async () => {
+  it.each([' ', 'short-secret', SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET])('asks OrgDO directly with an unusable signing secret (%j) and reports a missing binding', async secret => {
     const app = fixture(true, true);
     await app.request();
     app.getWorkerScript.mockResolvedValue({ is_public: false });
-    app.env.TOKEN_SIGNING_SECRET = ' ';
+    app.env.TOKEN_SIGNING_SECRET = secret;
     expect((await app.request()).status).toBe(302);
     expect((await app.request()).status).toBe(302);
     expect(app.getWorkerScript).toHaveBeenCalledTimes(3);
@@ -198,7 +229,10 @@ describe('dispatcher public visibility', () => {
     await expect(resolveAppPublicAccess(app.env as never, undefined, app.input, { now: () => clock }))
       .resolves.toBe(twiceLate ? 'unavailable' : 'private');
     expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
-    if (twiceLate) expect(await caches.default.match(app.cacheKey)).toBeUndefined();
+    if (twiceLate) {
+      const { url } = await app.visibilityCache();
+      expect(await caches.default.match(url)).toBeUndefined();
+    }
   });
 
   it.each([false, true])('rejects a different registry instance even with a signed grant (warm=%s)', async warm => {
@@ -272,6 +306,7 @@ describe('dispatcher public visibility', () => {
     const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, options);
     const owner = confirm();
     try {
+      await vi.waitFor(() => expect(app.getWorkerScript).toHaveBeenCalledOnce());
       clock = APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS + 1;
       if (sweep) {
         const other = fixture(false, false);
@@ -281,7 +316,7 @@ describe('dispatcher public visibility', () => {
         clock = 0;
       }
       const next = confirm();
-      expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(app.getWorkerScript).toHaveBeenCalledTimes(2));
       await expect(next).resolves.toBe('public');
     } finally {
       stranded.resolve({ is_public: false });
@@ -368,7 +403,8 @@ describe('dispatcher public visibility', () => {
       expect(response.status).toBe(200);
       expect(app.getWorkerScript).toHaveBeenCalledTimes(anonymous ? 1 : 0);
       app.getWorkerScript.mockResolvedValue({ is_public: false });
-      await caches.default.delete(app.cacheKey);
+      const { url } = await app.visibilityCache();
+      await caches.default.delete(url);
       const reader = response.body!.getReader();
       const read = reader.read();
       if (anonymous) {

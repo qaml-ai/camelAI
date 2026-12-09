@@ -63,11 +63,7 @@ function setup(access: { is_public: boolean; [field: string]: unknown } = regist
   return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry, verify, recordEvent };
 }
 
-beforeEach(async () => {
-  clearBundleStoreCachesForTest();
-  // The worker pool retains Cache API entries across tests: drop this app's visibility confirmation.
-  await caches.default.delete(`https://chiridion-app-public-access.internal/v1/${appId}`);
-});
+beforeEach(clearBundleStoreCachesForTest);
 
 describe('dispatcher app agent tools', () => {
   const toolsUrl = appUrl + APP_AGENT_TOOLS_PATH;

@@ -119,13 +119,40 @@ async function coalescedRead(
   }
 }
 
+/**
+ * The OrgDO script name for a registry key `{script}--{org slug}`: the
+ * record's own `script_name` when it has one, else the key minus the record's
+ * `--{org_slug}`, else (legacy records without `org_slug`) the key minus its
+ * last `--` segment. Org slugs never contain "--" (generated slugs are
+ * alphanumeric; legacy slugs use single hyphens), while app names may.
+ * Null when the key and record disagree.
+ */
+export function resolveRegistryScriptName(
+  dispatchScriptName: string,
+  accessInfo: { org_slug?: unknown; script_name?: unknown },
+): string | null {
+  if (typeof accessInfo.script_name === 'string' && accessInfo.script_name.length > 0) {
+    return dispatchScriptName.startsWith(`${accessInfo.script_name}--`)
+      && dispatchScriptName.length > accessInfo.script_name.length + 2
+      ? accessInfo.script_name : null;
+  }
+  if (typeof accessInfo.org_slug === 'string' && accessInfo.org_slug.length > 0) {
+    const suffix = `--${accessInfo.org_slug}`;
+    return dispatchScriptName.endsWith(suffix) && dispatchScriptName.length > suffix.length
+      ? dispatchScriptName.slice(0, -suffix.length) : null;
+  }
+  const separator = dispatchScriptName.lastIndexOf('--');
+  return separator > 0 && separator + 2 < dispatchScriptName.length
+    ? dispatchScriptName.slice(0, separator) : null;
+}
+
 export async function resolveAppPublicAccess(
   env: PublicAccessEnv,
   ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
   { dispatchScriptName, scriptName, accessInfo }: {
     dispatchScriptName: string;
     scriptName: string;
-    accessInfo: Pick<WorkerAccessInfo, 'org_id' | 'org_slug' | 'is_public' | 'app_instance_id'>;
+    accessInfo: Pick<WorkerAccessInfo, 'org_id' | 'org_slug' | 'is_public' | 'app_instance_id'> & { script_name?: unknown };
   },
   options: { now?: () => number; random?: () => number; cache?: Cache | null } = {},
 ): Promise<AppPublicAccess> {
@@ -139,14 +166,15 @@ export async function resolveAppPublicAccess(
       orgId: org, sampleIndex: dispatchScriptName, durationMs: now() - start, errorName,
     });
   }
-  if (typeof accessInfo.org_slug === 'string' && accessInfo.org_slug.length > 0) {
-    const suffix = `--${accessInfo.org_slug}`;
-    if (!dispatchScriptName.endsWith(suffix) || dispatchScriptName.length === suffix.length) {
-      record('name_mismatch');
-      return 'private';
-    }
-    scriptName = dispatchScriptName.slice(0, -suffix.length);
+  // The OrgDO name comes from the exact registry key, never from the hostname
+  // parse, which splits "{script}--{org}" at the FIRST "--" and so cuts app
+  // names that contain "--" (e.g. "sales--q4").
+  const resolved = resolveRegistryScriptName(dispatchScriptName, accessInfo);
+  if (resolved === null) {
+    record('name_mismatch');
+    return 'private';
   }
+  scriptName = resolved;
 
   const instance = accessInfo.app_instance_id ?? null;
   const key = JSON.stringify([org, dispatchScriptName]);

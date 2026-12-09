@@ -1,7 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint, { applyAppResponseCachePolicy, handleWorkerRequest } from '../../dispatcher/src/index';
-import { resolveAppPublicAccess } from '../../dispatcher/src/public-access';
+import { resolveAppPublicAccess, resolveRegistryScriptName } from '../../dispatcher/src/public-access';
 import { APP_AGENT_TOOLS_PATH } from '../src/app-agent-tools';
 import { DISPATCHER_SESSION_COOKIE } from '../src/worker-auth';
 import {
@@ -259,6 +259,32 @@ describe('dispatcher public visibility', () => {
     app.input.scriptName = 'sales';
     expect(await (await app.request()).text()).toBe('app');
     expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith('sales--q4');
+  });
+
+  it('serves a legacy public "--" app whose record has no org_slug and a NULL instance', async () => {
+    const app = fixture(true, true, 'sales--q4', 'acme-85b');
+    // The hostname parse splits at the first "--"; the record predates org_slug.
+    app.input.scriptName = 'sales';
+    delete (app.input.accessInfo as { org_slug?: string }).org_slug;
+    app.getWorkerScript.mockResolvedValue({ is_public: true, app_instance_id: null });
+    const { edge, url } = await app.visibilityCache();
+    await edge.cache.delete(url);
+
+    const response = await app.request();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('app');
+    expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith('sales--q4');
+  });
+
+  it('resolves the OrgDO name from the exact registry key', () => {
+    const key = 'sales--q4--acme-85b';
+    expect(resolveRegistryScriptName(key, { script_name: 'sales--q4' })).toBe('sales--q4');
+    expect(resolveRegistryScriptName(key, { org_slug: 'acme-85b' })).toBe('sales--q4');
+    expect(resolveRegistryScriptName(key, {})).toBe('sales--q4');
+    expect(resolveRegistryScriptName(key, { script_name: 'sales' })).toBe('sales');
+    expect(resolveRegistryScriptName(key, { script_name: 'other' })).toBeNull();
+    expect(resolveRegistryScriptName(key, { org_slug: 'other' })).toBeNull();
+    expect(resolveRegistryScriptName('no-separator', {})).toBeNull();
   });
 
   it('coalesces 32 cold reads and discards the completed attempt', async () => {

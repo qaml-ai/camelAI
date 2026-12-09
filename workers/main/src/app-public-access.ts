@@ -17,8 +17,8 @@ export const APP_PUBLIC_ACCESS_LIVE_CONNECTION_MAX_MS = 300_000;
 export const APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS = 2_000;
 /** In the last part of a confirmation's life, a few requests refresh it in the background. */
 export const APP_PUBLIC_ACCESS_EARLY_REFRESH_MS = 1_500;
-/** Bound on validating a member's dispatcher session before admitting them. */
-export const APP_SESSION_VALIDATION_TIMEOUT_MS = 5_000;
+/** Bound on validating a member's dispatcher session; generous, so a slow but successful check still admits. */
+export const APP_SESSION_VALIDATION_TIMEOUT_MS = 15_000;
 
 /** Wait for pre-change confirmations to expire, allowing for clock skew and a one-second margin. */
 export const APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS =

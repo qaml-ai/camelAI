@@ -803,7 +803,8 @@ async function sendRuntimeTurn(
   const receipt = usedV2 && request.runId && request.runStatus
     ? { ...acceptedTurn, runId: request.runId, runStatus: request.runStatus } : null;
   const accepted = receipt && input.afterAccepted ? await input.afterAccepted(receipt) : true;
-  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, accepted));
+  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, accepted,
+    input.source === "goal" ? receipt?.runId : undefined));
   // v2 fallbacks are per-turn: preserve the picker so replenished credits
   // restore the chosen model. v1 retains its accepted-fallback persistence.
   const fallback = run.fallback;

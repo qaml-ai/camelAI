@@ -1366,6 +1366,17 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.threadGoals.wasCancelled(threadId, runId);
   }
 
+  getThreadGoalContinuationRuns(key: Parameters<OrgThreadGoals["continuationRuns"]>[0]) {
+    return this.threadGoals.continuationRuns(key);
+  }
+
+  cancelThreadGoalContinuation(input: Parameters<OrgThreadGoals["cancelContinuation"]>[0] & { clientMessageId: string }) {
+    this.ctx.storage.transactionSync(() => {
+      this.threadGoals.cancelContinuation(input);
+      this.refundAcceptedCamelCodeDailyMessage({ ...input, nowMs: input.now });
+    });
+  }
+
   getThreadGoalPendingEnds(key: Parameters<OrgThreadGoals["pendingEnds"]>[0]) {
     return this.threadGoals.pendingEnds(key);
   }
@@ -11298,8 +11309,20 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.camelCodeAllowance.claimLimitNotice(input);
   }
 
-  settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput): void {
+  settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput & { goalRunId?: string }): void {
+    // Resume can cancel the continuation after its turn is recorded but before this settlement arrives.
+    if (input.accepted && input.reservationId && input.goalRunId && this.threadGoals.wasCancelled(input.threadId, input.goalRunId)) {
+      this.ctx.storage.transactionSync(() => {
+        this.camelCodeAllowance.settle(input);
+        this.refundAcceptedCamelCodeDailyMessage(input);
+      });
+      return;
+    }
     this.camelCodeAllowance.settle(input);
+  }
+
+  refundAcceptedCamelCodeDailyMessage(input: Parameters<OrgCamelCodeAllowance["refundAccepted"]>[0]): boolean {
+    return this.camelCodeAllowance.refundAccepted(input);
   }
 
   getUserLlmUsageReport(query: UserLlmUsageReportQuery): UserLlmUsageReport {

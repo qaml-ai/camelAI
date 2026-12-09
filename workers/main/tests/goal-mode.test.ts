@@ -52,7 +52,7 @@ async function signed(event: { id: string }, version: "v1" | "v2") {
   return new Request("https://camel.test/events", { method: "POST", headers, body });
 }
 
-async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterprise" = "free") {
+async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "team" | "enterprise" = "free") {
   const { userId } = await createUser(testEnv, `goal-${crypto.randomUUID()}@example.com`, "password", "Goal starter");
   const { org: { id: orgId }, defaultWorkspaceId: workspaceId } = await createOrg(testEnv, "Goal org", userId, { billingPlan });
   const org = testEnv.ORG.get(testEnv.ORG.idFromName(orgId));
@@ -89,6 +89,7 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterpr
     lastRun: { id: runId, status: "completed", inputs: [], idempotencyKey: null } };
   const submissions: { actor: string; prompt: string; idempotencyKey: string; whileRunning: string; text: string; requestId: string }[] = [];
   const runtime = { responseStatus: 202, aborts: 0, cancelled: [] as string[],
+    cancelError: undefined as { status: number; code: string } | undefined,
     onSubmit: undefined as ((key: string) => Promise<void>) | undefined };
   const acceptedRuns = new Map<string, string>();
   const runs = new Map<string, typeof state.lastRun>();
@@ -118,7 +119,11 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterpr
     if (path.endsWith("/cancel")) {
       expect(init?.method).toBe("POST");
       runtime.cancelled.push(path);
-      return Response.json({});
+      if (runtime.cancelError) return Response.json({ error: { code: runtime.cancelError.code, message: "private runtime detail" } },
+        { status: runtime.cancelError.status });
+      const id = path.split("/").at(-2)!;
+      const idempotencyKey = [...acceptedRuns].find(([, run]) => run === id)?.[0];
+      return Response.json({ id, idempotencyKey, status: "cancelled" });
     }
     if (path.endsWith("/inputs") && url.searchParams.get("state") === "pending") return Response.json(state.lastRun.inputs);
     if (path.endsWith("/state")) return Response.json({ requests: [] });
@@ -622,6 +627,35 @@ function overrideOrg(s: Fixture, overrides: Partial<typeof s.org>) {
   s.runEnv.ORG = { idFromName: (id: string) => id, get: () => stub } as unknown as typeof s.runEnv.ORG;
 }
 
+async function resumeWithSlippedContinuation(cancelError?: Fixture["runtime"]["cancelError"]) {
+  const s = await setup("v2", "team");
+  s.runtime.cancelError = cancelError;
+  await s.org.updateBillingState({ billing_credit_grant_total_cents: 1000 });
+  const owner = await createUser(testEnv, `goal-owner-${crypto.randomUUID()}@example.com`, "password", "Previous owner");
+  await s.org.addMember(owner.userId, "member", s.context.userId);
+  const { goal } = await s.start(GOAL_DEFAULT_MAX_ITERATIONS, "goal_start", owner.userId);
+  const { count: before } = await s.org.getCamelCodeDailyAllowance();
+  overrideOrg(s, { resumeThreadGoal: async input => {
+    // The open-runs read has returned idle. Deliver the old run's end immediately before the epoch bump.
+    await s.deliver(s.event());
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(before + 1);
+    // The clicker resumes on a paid model so the daily count isolates the continuation's charge.
+    await s.org.updateThreadModel(s.threadId, "sonnet", s.context.userId);
+    return s.org.resumeThreadGoal(input);
+  } });
+  const result = await resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "resume_click" }, goal);
+  await s.flush();
+  const continuationKey = `goal_${goal.id}_${goal.epoch}_1_1`;
+  const continuationRun = s.acceptedRuns.get(continuationKey)!;
+  expect(s.submissions.map(({ actor, idempotencyKey }) => [actor, idempotencyKey])).toEqual([
+    [owner.userId, continuationKey], [s.context.userId, "resume_click"],
+  ]);
+  expect(result).toMatchObject({ turn: { status: "accepted", runId: s.acceptedRuns.get("resume_click") },
+    goal: { status: "active", startedBy: s.context.userId, epoch: goal.epoch + 1 } });
+  expect(s.runtime.cancelled).toEqual([`/v2/agents/${agentId}/runs/${continuationRun}/cancel`]);
+  return { s, before, continuationRun, continuationKey, resumed: result.goal };
+}
+
 function countOrgCalls(s: Fixture) {
   const calls: string[] = [];
   const stub = new Proxy(s.org, { get(target, prop) {
@@ -647,6 +681,64 @@ async function routeRequest(s: Fixture, body?: object) {
 }
 
 describe("goal admission and lifecycle isolation", () => {
+  it("X1: Resume cancels a continuation that slipped in before its epoch bump and refunds its camelCode message", async () => {
+    const { s, before, continuationRun, continuationKey, resumed } = await resumeWithSlippedContinuation();
+    expect(await s.org.wasThreadGoalRunCancelled(s.threadId, continuationRun)).toBe(true);
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(before);
+    expect(await s.org.getThreadGoal(s.threadId, s.acceptedRuns.get("resume_click")!)).toMatchObject({ epoch: resumed!.epoch });
+    expect(s.events().filter(p => p.blobs[0] === "goal_continuation_superseded").map(p => [p.blobs[4], p.blobs[12]]))
+      .toEqual([["resume", continuationRun]]);
+
+    const events = s.events();
+    s.state.lastRun = { id: continuationRun, status: "cancelled", inputs: [], idempotencyKey: continuationKey };
+    await s.deliver(s.event("cancelled", { runId: continuationRun }));
+    expect(await s.goal()).toEqual(resumed);
+    expect(s.events()).toEqual(events);
+    expect(s.submissions).toHaveLength(2);
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(before);
+  });
+
+  it("X1: a slipped continuation that already finished is left alone", async () => {
+    const { s, before, continuationRun } = await resumeWithSlippedContinuation({ status: 409, code: "run_changed" });
+    expect(await s.org.wasThreadGoalRunCancelled(s.threadId, continuationRun)).toBe(false);
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(before + 1);
+    expect(s.events().map(p => p.blobs[0])).toEqual(["goal_continued", "goal_resumed"]);
+  });
+
+  it("X1: a cancel failure records only identifiers and preserves the accepted resume", async () => {
+    const { s, before, continuationRun } = await resumeWithSlippedContinuation({ status: 503, code: "unavailable" });
+    expect(await s.org.wasThreadGoalRunCancelled(s.threadId, continuationRun)).toBe(false);
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(before + 1);
+    expect(s.events().filter(p => p.blobs[0] === "goal_resume_cleanup_failed").map(p => p.blobs[12])).toEqual([continuationRun]);
+    expect(JSON.stringify(s.events())).not.toContain("private runtime detail");
+  });
+
+  it("X1: a continuation settling its allowance after resume cleanup releases its reservation", async () => {
+    const s = await setup();
+    await s.start();
+    const settling = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    overrideOrg(s, { settleCamelCodeDailyMessage: async input => {
+      if (input.clientMessageId.startsWith("goal_")) {
+        settling.resolve();
+        await release.promise;
+      }
+      return s.org.settleCamelCodeDailyMessage(input);
+    } });
+    const continuation = s.deliver(s.event());
+    await settling.promise;
+    try {
+      const resume = await resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "resume_click" });
+      expect(resume.turn.status).toBe("accepted");
+      expect(await s.org.wasThreadGoalRunCancelled(s.threadId, s.acceptedRuns.get(s.submissions[0].idempotencyKey)!)).toBe(true);
+    } finally {
+      release.resolve();
+      await continuation;
+    }
+    await s.flush();
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(1);
+  });
+
   it("R1: a cancelled continuation cannot hide the user's completion or pause the goal", async () => {
     const s = await setup();
     await s.start();

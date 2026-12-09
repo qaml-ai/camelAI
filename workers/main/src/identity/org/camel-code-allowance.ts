@@ -202,6 +202,19 @@ export class OrgCamelCodeAllowance {
     });
   }
 
+  refundAccepted(input: Pick<SettleCamelCodeDailyMessageInput, "threadId" | "clientMessageId" | "nowMs">): boolean {
+    return this.context.transactionSync(() => {
+      const receipt = this.context.sql.exec<{ day_key: string }>(
+        `DELETE FROM camel_code_message_receipts WHERE thread_id = ? AND client_message_id = ? AND accepted = 1
+         RETURNING day_key`, input.threadId, input.clientMessageId,
+      ).toArray()[0];
+      if (!receipt) return false;
+      this.decrementUsage(receipt.day_key);
+      this.prune(input.nowMs ?? Date.now());
+      return true;
+    });
+  }
+
   deleteThread(threadId: string): void {
     this.context.transactionSync(() => {
       ignoreMissingAllowanceTable(() => this.context.sql.exec(
@@ -262,9 +275,13 @@ export class OrgCamelCodeAllowance {
     ).toArray();
     if (pending.length) return;
     this.context.sql.exec("DELETE FROM camel_code_message_receipts WHERE reservation_id = ?", receipt.reservation_id);
+    this.decrementUsage(receipt.day_key);
+  }
+
+  private decrementUsage(dayKey: string): void {
     this.context.sql.exec(
       "UPDATE camel_code_daily_usage SET used = MAX(used - 1, 0) WHERE day_key = ?",
-      receipt.day_key,
+      dayKey,
     );
   }
 }

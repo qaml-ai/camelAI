@@ -230,11 +230,12 @@ async function terminalRunState(env: ChatEnv, event: GoalRunEvent, pendingContin
 export class GoalRetryableError extends Error {}
 class GoalTurnSuperseded extends Error {}
 
-async function cancelSuperseded(env: ChatEnv, turn: V2TurnReceipt) {
+async function cancelSuperseded(env: ChatEnv, turn: Pick<V2TurnReceipt, "agentId" | "runId">) {
   try {
-    await v2Json(env, v2AgentPath(turn.agentId) + `/runs/${encodeURIComponent(turn.runId)}/cancel`, { method: "POST", body: {} });
+    return await v2Json<V2Run>(env, v2AgentPath(turn.agentId) + `/runs/${encodeURIComponent(turn.runId)}/cancel`, { method: "POST", body: {} });
   } catch (error) {
     if (!(error instanceof RuntimeApiError && error.status === 409 && error.code === "run_changed")) throw error;
+    return null;
   }
 }
 
@@ -429,6 +430,34 @@ export async function pauseThreadGoal(env: ChatEnv, context: Scope, reason: "use
   return paused;
 }
 
+async function cancelPreviousContinuations(env: ChatEnv, context: Scope, previous: ThreadGoal, resume: V2TurnReceipt) {
+  const org = orgFor(env, context);
+  const key = goalKey(previous);
+  const failed = (requestId: string) => recordErrorEvent(env, {
+    component: "goal_mode", event: "goal_resume_cleanup_failed", operation: "resume", status: "failed",
+    threadId: context.threadId, workspaceId: context.workspaceId, orgId: context.orgId, requestId, error: null,
+  });
+  let runs;
+  try {
+    runs = await org.getThreadGoalContinuationRuns(key);
+  } catch {
+    failed(resume.runId);
+    return;
+  }
+  for (const { runId } of runs) {
+    try {
+      const cancelled = await cancelSuperseded(env, { agentId: resume.agentId, runId });
+      if (!cancelled) continue;
+      // camelRun echoes the claim's continuation_key as the cancelled run's idempotency key.
+      if (!cancelled.idempotencyKey) throw new Error("Missing continuation request ID");
+      await org.cancelThreadGoalContinuation({ ...key, runId, clientMessageId: cancelled.idempotencyKey, now: Date.now() });
+      record(env, context, previous, "goal_continuation_superseded", "continue", "resume", runId);
+    } catch {
+      failed(runId);
+    }
+  }
+}
+
 export async function resumeThreadGoal(env: ChatEnv, input: Turn, current?: ThreadGoal) {
   const { context } = input;
   if (!goalModeEnabled(env)) return { applied: false, goal: current ?? null,
@@ -461,6 +490,7 @@ export async function resumeThreadGoal(env: ChatEnv, input: Turn, current?: Thre
           await cancelSuperseded(env, result);
           return false;
         }
+        await cancelPreviousContinuations(env, context, resumed.previous, result);
         record(env, context, resumed.goal, "goal_resumed", "resume", resumed.previous.reason ?? resumed.previous.status);
         retained = true;
         return true;

@@ -141,6 +141,24 @@ describe("OrgDO camelCode daily allowance", () => {
     await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ count: 1 });
   });
 
+  it("refunds an accepted camelCode message once on its original day and leaves an unaccepted receipt untouched", async () => {
+    const org = await fixture();
+    const charged = request("continuation", NOW - DAY);
+    const { reservationId } = await org.reserveCamelCodeDailyMessage(charged);
+    await org.settleCamelCodeDailyMessage({ ...charged, reservationId, accepted: true });
+    const pending = { ...request("continuation"), threadId: "another-thread" };
+    await org.reserveCamelCodeDailyMessage(pending);
+
+    await expect(org.refundAcceptedCamelCodeDailyMessage(pending)).resolves.toBe(false);
+    const refund = { ...charged, nowMs: NOW };
+    await expect(org.refundAcceptedCamelCodeDailyMessage(refund)).resolves.toBe(true);
+    await expect(org.refundAcceptedCamelCodeDailyMessage(refund)).resolves.toBe(false);
+    await expect(org.getCamelCodeDailyAllowance(NOW - DAY)).resolves.toMatchObject({ count: 0 });
+    await expect(org.reserveCamelCodeDailyMessage(pending)).resolves.toMatchObject({
+      alreadyCounted: true, count: 1, reservationId: expect.any(String),
+    });
+  });
+
   it("prunes seven-day counters and two-day receipts/attempts including orphaned workspaces", async () => {
     const org = await fixture();
     await org.reserveCamelCodeDailyMessage(request("old", NOW - 8 * DAY));

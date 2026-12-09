@@ -196,6 +196,18 @@ export class OrgThreadGoals {
       WHERE s.thread_id = ? AND t.run_id = ? AND t.cancelled_at IS NOT NULL LIMIT 1`, threadId, runId).toArray().length;
   }
 
+  continuationRuns({ threadId, goalId, epoch }: GoalKey) {
+    // A continuation turn gets its runtime run ID only after its POST is accepted.
+    return this.sql.exec<{ runId: string }>(`SELECT t.run_id AS runId
+      FROM thread_goal_turns t JOIN thread_goal_starts s USING (goal_id)
+      WHERE s.thread_id = ? AND t.goal_id = ? AND t.epoch = ? AND t.kind = 'continue' AND t.cancelled_at IS NULL`,
+      threadId, goalId, epoch).toArray();
+  }
+
+  cancelContinuation(input: GoalKey & { runId: string; now: number }) {
+    this.recordCancellation({ ...input, kind: "continue" });
+  }
+
   pendingEnds({ threadId, goalId, epoch }: GoalKey) {
     return this.sql.exec<{ runId: string; outcome: GoalEndOutcome }>(`SELECT t.run_id AS runId, t.end_outcome AS outcome
       FROM thread_goal_turns t JOIN thread_goals g USING (goal_id, epoch)

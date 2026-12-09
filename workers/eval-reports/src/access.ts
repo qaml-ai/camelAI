@@ -4,17 +4,18 @@
  * Cf-Access-Jwt-Assertion; we re-validate it at the worker so the API cannot be
  * reached with a bare workers.dev URL or a misconfigured route.
  *
- * Self-contained RS256 verifier modeled on workers/main/src/helpers/proxy-auth-core.ts
- * (WebCrypto + edge-cached JWKS with a kid-miss refetch); kept local so this worker
- * has no dependency on the main worker's auth stack.
+ * Self-contained RS256 verifier modeled on workers/main/src/helpers/proxy-auth-core.ts;
+ * kept local so this worker has no dependency on the main worker's auth stack.
+ *
+ * The JWKS is fetched on every verification and never kept in `caches.default`:
+ * deployed apps on *.apps.camelai.dev share this zone and may be able to write that
+ * cache, and this worker has no secret to sign entries with. The viewer's traffic is
+ * light enough for one certs fetch per request.
  */
 
 interface Jwk extends JsonWebKey {
 	kid?: string;
 }
-
-/** Keys rotate on the order of weeks; short TTL + kid-miss bypass keeps rotation safe. */
-const JWKS_CACHE_TTL_SECONDS = 3600;
 
 export interface AccessConfig {
 	/** Team domain, e.g. "https://qaml.cloudflareaccess.com". Also the JWT issuer. */
@@ -30,7 +31,7 @@ export interface AccessIdentity {
 	subject?: string;
 }
 
-function base64urlDecode(value: string): Uint8Array {
+function base64urlDecode(value: string): Uint8Array<ArrayBuffer> {
 	const padded = value.replace(/-/g, "+").replace(/_/g, "/");
 	const binary = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
 	return Uint8Array.from(binary, (c) => c.charCodeAt(0));
@@ -40,30 +41,35 @@ function decodeJwtPart<T>(part: string): T {
 	return JSON.parse(new TextDecoder().decode(base64urlDecode(part))) as T;
 }
 
-async function loadJwks(
-	jwksUrl: string,
-	options: { bypassCache: boolean },
-): Promise<{ keys?: Jwk[] }> {
-	const cache = caches.default;
-	if (!options.bypassCache) {
-		const cached = await cache.match(jwksUrl);
-		if (cached) return (await cached.json()) as { keys?: Jwk[] };
+/**
+ * Waits before each retry of a failed certs fetch. With no cache in front of the
+ * certs, a blip on Access's side would otherwise turn a valid caller (say, the
+ * second upload of a report) into a 403.
+ */
+export const JWKS_RETRY_DELAYS_MS = [100, 300];
+
+async function loadJwks(jwksUrl: string): Promise<{ keys?: Jwk[] }> {
+	for (let attempt = 0; ; attempt += 1) {
+		let response: Response | undefined;
+		let networkError: unknown;
+		try {
+			// no-store: never read the keys through this zone's HTTP cache either.
+			response = await fetch(jwksUrl, { cache: "no-store" });
+		} catch (error) {
+			networkError = error;
+		}
+		if (response?.ok) return (await response.json()) as { keys?: Jwk[] };
+
+		const failure = response
+			? new Error(`Access certs fetch failed (${response.status})`)
+			: networkError instanceof Error
+				? networkError
+				: new Error(String(networkError));
+		// A network error or 5xx may clear on retry; a 4xx will not.
+		const delay = response && response.status < 500 ? undefined : JWKS_RETRY_DELAYS_MS[attempt];
+		if (delay === undefined) throw failure;
+		await new Promise((resolve) => setTimeout(resolve, delay));
 	}
-	const response = await fetch(jwksUrl);
-	if (!response.ok) {
-		throw new Error(`Access certs fetch failed (${response.status})`);
-	}
-	const body = await response.text();
-	await cache.put(
-		jwksUrl,
-		new Response(body, {
-			headers: {
-				"content-type": "application/json",
-				"cache-control": `public, max-age=${JWKS_CACHE_TTL_SECONDS}`,
-			},
-		}),
-	);
-	return JSON.parse(body) as { keys?: Jwk[] };
 }
 
 /**
@@ -108,13 +114,8 @@ async function verifyAccessJwt(
 	}
 
 	const jwksUrl = `${issuer}/cdn-cgi/access/certs`;
-	let jwks = await loadJwks(jwksUrl, { bypassCache: false });
-	let jwk = jwks.keys?.find((key) => key.kid === header.kid);
-	if (!jwk) {
-		// Key rotation: the cached JWKS may predate this kid; refetch from origin.
-		jwks = await loadJwks(jwksUrl, { bypassCache: true });
-		jwk = jwks.keys?.find((key) => key.kid === header.kid);
-	}
+	const jwks = await loadJwks(jwksUrl);
+	const jwk = jwks.keys?.find((key) => key.kid === header.kid);
 	if (!jwk) throw new Error("Access signing key was not found");
 
 	const key = await crypto.subtle.importKey(

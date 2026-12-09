@@ -61,12 +61,7 @@ function setup(access: object = registry, options: { dynamic?: boolean; skipAuth
   return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry, verify, recordEvent };
 }
 
-beforeEach(async () => {
-  clearBundleStoreCachesForTest();
-  // The worker pool retains Cache API entries across tests independently of
-  // the in-isolate caches. Each fixture must exercise its own R2 response.
-  await caches.default.delete(`https://chiridion-bundle-cache.internal/${encodeURIComponent(bundleKey)}`);
-});
+beforeEach(clearBundleStoreCachesForTest);
 
 describe('dispatcher app agent tools', () => {
   const toolsUrl = appUrl + APP_AGENT_TOOLS_PATH;

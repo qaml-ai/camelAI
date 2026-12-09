@@ -18,6 +18,7 @@ import {
   parseList,
   parseOrgMap,
   type ProxyAuthConfig,
+  type ProxyAuthEnv,
   type ProxyAuthProvider,
   type ProxyIdentity,
 } from "./proxy-auth-core.js";
@@ -33,8 +34,7 @@ export const POMERIUM_ORG_LOCK_PREFIX = "pomerium:org_lock:";
 
 const POMERIUM_JWKS_PATH = "/.well-known/pomerium/jwks.json";
 
-export interface PomeriumEnv {
-  APP_KV: KVNamespace;
+export interface PomeriumEnv extends ProxyAuthEnv {
   /** Full JWKS URL. Takes precedence over POMERIUM_AUTHENTICATE_URL. */
   POMERIUM_JWKS_URL?: string;
   /** Authenticate service origin; the JWKS path is derived from it. */
@@ -77,6 +77,7 @@ export function getPomeriumConfig(env: PomeriumEnv): ProxyAuthConfig | null {
     kvPrefix: POMERIUM_ORG_KV_PREFIX,
     lockPrefix: POMERIUM_ORG_LOCK_PREFIX,
     jwksUrl,
+    jwksCacheSecret: env.TOKEN_SIGNING_SECRET?.trim() || undefined,
     allowedAlgs: ["ES256"],
     issuer,
     audiences,

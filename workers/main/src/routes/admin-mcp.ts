@@ -195,6 +195,8 @@ async function verifyAccessIdentityGrant(
   const assertion = req.headers.get(ACCESS_JWT_HEADER);
   if (!assertion) return null;
   const config = getAccessConfig({
+    APP_KV: env.APP_KV,
+    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
     CLOUDFLARE_ACCESS_TEAM_DOMAIN: env.ADMIN_MCP_ACCESS_TEAM_DOMAIN,
     CLOUDFLARE_ACCESS_AUD: env.ADMIN_MCP_ACCESS_AUD,
   });

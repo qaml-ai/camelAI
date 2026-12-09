@@ -16,6 +16,7 @@
  */
 
 import type { OrgDO } from "../auth.js";
+import { PlatformEdgeCache } from "../platform-edge-cache.js";
 import { base64urlDecode } from "../signed-session.js";
 
 type JsonObject = Record<string, unknown>;
@@ -50,6 +51,8 @@ const ALG_PARAMS: Record<
 
 export interface ProxyAuthEnv {
   APP_KV: KVNamespace;
+  /** Keys the signed JWKS cache entries (platform-edge-cache.ts); without it the JWKS is fetched on every verification. */
+  TOKEN_SIGNING_SECRET?: string;
 }
 
 export interface ProxyAuthValidationEnv extends ProxyAuthEnv {
@@ -68,6 +71,8 @@ export interface ProxyAuthConfig {
   lockPrefix: string;
   /** URL of the JWKS endpoint serving the provider's public signing keys. */
   jwksUrl: string;
+  /** Signs this provider's JWKS cache entries; absent means no JWKS cache. */
+  jwksCacheSecret?: string;
   /** Signing algorithms accepted for this provider (e.g. ["RS256"], ["ES256"]). */
   allowedAlgs: readonly string[];
   /** Expected `iss` claim. */
@@ -345,11 +350,12 @@ export async function verifyProxyJwt(
   }
   const { importParams, verifyParams } = ALG_PARAMS[alg];
 
-  let jwks = await loadJwks(config.jwksUrl, { bypassCache: false });
+  const cacheSecret = config.jwksCacheSecret;
+  let jwks = await loadJwks(config.jwksUrl, { bypassCache: false, cacheSecret });
   let jwk = jwks.keys?.find((key) => key.kid === header.kid);
   if (!jwk) {
     // Key rotation: the cached JWKS may predate this kid; refetch from origin.
-    jwks = await loadJwks(config.jwksUrl, { bypassCache: true });
+    jwks = await loadJwks(config.jwksUrl, { bypassCache: true, cacheSecret });
     jwk = jwks.keys?.find((key) => key.kid === header.kid);
   }
   if (!jwk) throw new Error("Proxy identity signing key was not found");
@@ -395,38 +401,29 @@ export async function verifyProxyJwt(
   return payload;
 }
 
-/** Edge cache for the JWKS; null outside the Workers runtime. */
-function defaultCache(): Cache | null {
-  try {
-    const cacheStorage = (globalThis as { caches?: { default?: Cache } }).caches;
-    return cacheStorage?.default ?? null;
-  } catch {
-    // Direct workerd self-host runs may expose CacheStorage without a configured
-    // default cache binding. Accessing caches.default throws "No Cache was
-    // configured" in that runtime; JWKS caching is an optimization, so fall
-    // back to fetching the certs directly.
-    return null;
-  }
-}
-
 async function loadJwks(
   jwksUrl: string,
-  options: { bypassCache: boolean },
+  { bypassCache, cacheSecret }: { bypassCache: boolean; cacheSecret?: string },
 ): Promise<{ keys?: JsonObject[] }> {
-  const cache = defaultCache();
-  if (cache && !options.bypassCache) {
-    try {
-      const cached = await cache.match(jwksUrl);
-      if (cached) return (await cached.json()) as { keys?: JsonObject[] };
-    } catch {
-      // Direct workerd self-host may expose a Cache object whose operations
-      // throw when no default cache binding is configured. Treat cache as an
-      // optional optimization and continue to origin fetch.
+  const edge = await PlatformEdgeCache.open(cacheSecret);
+  const cacheUrl = edge ? await edge.url("jwks", jwksUrl) : null;
+  if (edge && cacheUrl && !bypassCache) {
+    const read = await edge.matchSigned(cacheUrl);
+    if (read.status === "hit") {
+      try {
+        return JSON.parse(read.text) as { keys?: JsonObject[] };
+      } catch {
+        // Fetch fresh keys when the signed response was invalid JSON.
+      }
+    } else if (read.status === "rejected") {
+      console.warn("[proxy-auth] rejected a JWKS cache entry", { reason: read.reason });
     }
   }
   let response: Response;
   try {
-    response = await fetch(jwksUrl);
+    // no-store: never read the keys through this zone's HTTP cache, which app
+    // code may share (an origin outside Cloudflare is cached under its URL here).
+    response = await fetch(jwksUrl, { cache: "no-store" });
   } catch (error) {
     throw new ProxyAuthUnavailableError(
       `Unable to load proxy identity signing keys: ${
@@ -440,21 +437,11 @@ async function loadJwks(
     );
   }
   const body = await response.text();
-  if (cache) {
-    try {
-      await cache.put(
-        jwksUrl,
-        new Response(body, {
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": `public, max-age=${JWKS_CACHE_TTL_SECONDS}`,
-          },
-        }),
-      );
-    } catch {
-      // Cache writes are best-effort only; self-host direct workerd may not
-      // configure Cache API storage.
-    }
+  if (edge && cacheUrl) {
+    await edge.putSigned(cacheUrl, body, {
+      "Content-Type": "application/json",
+      "Cache-Control": `public, max-age=${JWKS_CACHE_TTL_SECONDS}`,
+    });
   }
   return JSON.parse(body) as { keys?: JsonObject[] };
 }

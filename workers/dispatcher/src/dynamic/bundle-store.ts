@@ -1,5 +1,5 @@
 /**
- * Immutable R2 bundle loader with in-isolate LRU + Cache API caching,
+ * Immutable R2 bundle loader with in-isolate LRU + signed Cache API entries,
  * live secret and managed env overlays, and WorkerLoader option assembly.
  */
 
@@ -11,7 +11,8 @@ import {
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
 } from '../../../main/src/dynamic-worker-registry';
-import { recordErrorEvent, type ObservabilityEnv } from '../../../main/src/observability';
+import { recordErrorEvent, recordObservabilityEvent, type ObservabilityEnv } from '../../../main/src/observability';
+import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
@@ -285,22 +286,31 @@ export async function loadDynamicBundleRecord(
     return cached.record;
   }
 
-  // Try Cloudflare edge Cache API (immutable bundle key).
-  const cacheUrl = `https://chiridion-bundle-cache.internal/${encodeURIComponent(bundleR2Key)}`;
-  let cache: Cache | null = null;
-  try {
-    cache = caches.default;
-    const hit = await cache.match(cacheUrl);
-    if (hit) {
-      const text = await hit.text();
-      const parsed = JSON.parse(text) as DynamicWorkerBundleRecord;
-      if (parsed && parsed.schemaVersion === 2) {
-        setBundleLru(bundleR2Key, parsed, text);
+  const edge = await PlatformEdgeCache.open(env.TOKEN_SIGNING_SECRET);
+  const cacheUrl = edge ? await edge.url('bundle', bundleR2Key) : null;
+  if (edge && cacheUrl) {
+    const read = await edge.matchSigned(cacheUrl);
+    if (read.status === 'hit') {
+      let parsed: DynamicWorkerBundleRecord | undefined;
+      try {
+        parsed = JSON.parse(read.text);
+      } catch {
+        // Reload invalid cached JSON from R2.
+      }
+      if (parsed?.schemaVersion === 2) {
+        setBundleLru(bundleR2Key, parsed, read.text);
         return parsed;
       }
+    } else if (read.status === 'rejected') {
+      recordObservabilityEvent(env, {
+        event: 'platform_cache_entry_rejected',
+        severity: 'error',
+        component: 'dispatcher_bundle_store',
+        operation: 'bundle',
+        status: read.reason,
+        path: bundleR2Key,
+      });
     }
-  } catch {
-    // Cache API unavailable in unit test / miniflare contexts without caches.default.
   }
 
   const bucket = env.R2_BUCKET;
@@ -313,20 +323,11 @@ export async function loadDynamicBundleRecord(
   if (!parsed || parsed.schemaVersion !== 2) return null;
 
   setBundleLru(bundleR2Key, parsed, text);
-  if (cache) {
-    try {
-      await cache.put(
-        cacheUrl,
-        new Response(text, {
-          headers: {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'public, max-age=86400, immutable',
-          },
-        }),
-      );
-    } catch {
-      // Best-effort cache fill.
-    }
+  if (edge && cacheUrl) {
+    await edge.putSigned(cacheUrl, text, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'public, max-age=86400, immutable',
+    });
   }
   return parsed;
 }

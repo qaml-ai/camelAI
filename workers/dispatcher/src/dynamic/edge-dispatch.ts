@@ -8,6 +8,7 @@
 
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
+import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
 import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
 import type { WorkerAccessInfo } from '../access-control';
 import {
@@ -69,25 +70,29 @@ async function tryServeEdgeStaticAsset(
   dispatchScriptName: string,
   bundleSha: string | undefined,
   exports: DynamicRuntimeExports,
+  secret: string | undefined,
 ): Promise<Response | null> {
   if (!shouldTryEdgeStaticAsset(request, url)) return null;
   if (!exports.AssetsVirtualBinding) return null;
 
-  const cacheKey = new Request(
-    `https://chiridion-asset-cache.internal/${encodeURIComponent(dispatchScriptName)}/${bundleSha ?? 'v0'}${url.pathname}`,
+  // Only a holder of the secret can address this URL to write it. Signing the
+  // body as well would require buffering every streamed asset hit.
+  const edge = await PlatformEdgeCache.open(secret);
+  const cacheKey = edge ? new Request(
+    await edge.url('asset', `${encodeURIComponent(dispatchScriptName)}/${bundleSha ?? 'v0'}${url.pathname}`),
     { method: 'GET' },
-  );
-  let cache: Cache | null = null;
-  try {
-    cache = caches.default;
-    const hit = await cache.match(cacheKey);
-    if (hit) {
-      return request.method === 'HEAD'
-        ? new Response(null, { status: hit.status, headers: hit.headers })
-        : hit;
+  ) : null;
+  if (edge && cacheKey) {
+    try {
+      const hit = await edge.cache.match(cacheKey);
+      if (hit) {
+        return request.method === 'HEAD'
+          ? new Response(null, { status: hit.status, headers: hit.headers })
+          : hit;
+      }
+    } catch {
+      // Fall through to the asset binding on a cache read failure.
     }
-  } catch {
-    // Cache API unavailable in unit test contexts.
   }
 
   const binding = exports.AssetsVirtualBinding({
@@ -97,9 +102,9 @@ async function tryServeEdgeStaticAsset(
 
   const response = await binding.fetch(request);
   if (response.status !== 404) {
-    if (cache && response.ok && request.method === 'GET') {
+    if (edge && cacheKey && response.ok && request.method === 'GET') {
       try {
-        await cache.put(cacheKey, response.clone());
+        await edge.cache.put(cacheKey, response.clone());
       } catch {
         // Best-effort cache fill.
       }
@@ -132,6 +137,7 @@ export async function dispatchDynamicWorkerEdge(input: {
       dispatchScriptName,
       accessInfo.bundle_sha,
       exports,
+      env.TOKEN_SIGNING_SECRET,
     );
     if (assetResponse) {
       emitAppUsageMetric(env.APP_USAGE_AE, {

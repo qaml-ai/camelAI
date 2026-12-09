@@ -244,6 +244,34 @@ export function getOidcConnectionTestErrorMessage(error: unknown): string {
   return "The provider login or token exchange could not be verified";
 }
 
+const MICROSOFT_ENTRA_LOGIN_HOST = "login.microsoftonline.com";
+
+function isMicrosoftEntraIssuer(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    return new URL(value).hostname.toLowerCase() === MICROSOFT_ENTRA_LOGIN_HOST;
+  } catch {
+    return false;
+  }
+}
+
+// Entra discovery for a domain or `common` path reports the tenant-GUID (or a
+// `{tenantid}` template) issuer, so the mismatch is almost always a
+// misconfigured issuer; say which form Entra expects.
+function oidcIssuerMismatchMessage(
+  configuredIssuer: string,
+  discoveredIssuer: unknown,
+): string {
+  const message = "OIDC discovery issuer does not match the configured issuer";
+  if (
+    !isMicrosoftEntraIssuer(configuredIssuer) &&
+    !isMicrosoftEntraIssuer(discoveredIssuer)
+  ) {
+    return message;
+  }
+  return `${message}. For Microsoft Entra, use the issuer https://login.microsoftonline.com/<tenant ID>/v2.0 (your Directory (tenant) ID, not a domain or 'common')`;
+}
+
 export async function discoverOidcConfiguration(
   config: Pick<OrgSsoConfig, "issuer" | "client_id" | "client_auth_method">,
   clientSecret: string,
@@ -263,7 +291,7 @@ export async function discoverOidcConfiguration(
   const metadata = resolved.serverMetadata();
   if (normalizeSsoIssuer(metadata.issuer) !== issuer) {
     throw new OidcProviderValidationError(
-      "OIDC discovery issuer does not match the configured issuer",
+      oidcIssuerMismatchMessage(issuer, metadata.issuer),
     );
   }
   validateProviderEndpoint(
@@ -277,7 +305,17 @@ export async function discoverOidcConfiguration(
       "OIDC provider does not support the authorization code flow",
     );
   }
-  if (!metadata.code_challenge_methods_supported?.includes("S256")) {
+  const pkceMethods = metadata.code_challenge_methods_supported;
+  // Microsoft Entra supports S256, but its v2 tenant discovery can omit the
+  // capability field. This only adjusts discovery: every authorization request
+  // still sends an S256 challenge, and code exchange still requires its verifier.
+  // https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow
+  const entraOmitsPkceMetadata =
+    pkceMethods === undefined &&
+    /^https:\/\/login\.microsoftonline\.com\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/v2\.0$/.test(
+      issuer,
+    );
+  if (!pkceMethods?.includes("S256") && !entraOmitsPkceMetadata) {
     throw new OidcProviderValidationError(
       "OIDC provider does not advertise PKCE S256 support",
     );

@@ -87,10 +87,10 @@ export function WorkspaceSwitcher() {
 
     setPendingWorkspaceId(workspaceId)
     try {
-      await switchWorkspace(workspaceId)
-      if (location.pathname.startsWith("/chat/")) {
-        navigate("/chat")
-      }
+      // Leave the old thread before revalidation can follow its workspace.
+      await switchWorkspace(workspaceId, location.pathname.startsWith("/chat/")
+        ? () => navigate("/chat")
+        : undefined)
     } catch (error) {
       if (isWorkspaceSwitchSupersededError(error)) return
       console.error("Failed to switch workspace:", error)

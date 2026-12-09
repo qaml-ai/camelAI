@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import { redirect } from "react-router";
 import type { Route } from "./+types/auth.enterprise-oidc.callback";
 import { getEnv } from "@/lib/cloudflare.server";
@@ -189,6 +190,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   const headers = new Headers({
+    ...tabWorkspaceHeaders(result.session.org_id, result.session.workspace_id),
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
   });

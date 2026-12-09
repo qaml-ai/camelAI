@@ -1,3 +1,4 @@
+import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Outlet, redirect, useLoaderData, useNavigate } from "react-router";
@@ -17,6 +18,8 @@ import { Button } from "@/components/ui/button";
 import { trackMarketingEventOnce } from "@/lib/marketing-attribution.client";
 
 interface OnboardingLoaderData {
+  orgId: string;
+  workspaceId: string | null;
   userEmail: string;
   teamMode: boolean;
   onboardingComplete: boolean;
@@ -112,6 +115,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   return {
+    orgId: sessionContext.session.org_id,
+    workspaceId: sessionContext.session.workspace_id,
     userEmail: authBootstrap.profile.email,
     teamMode,
     onboardingComplete,
@@ -123,6 +128,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export default function OnboardingRoute() {
   const loaderData = useLoaderData<typeof loader>() as OnboardingLoaderData;
+  useTabWorkspaceFromLoader(loaderData, loaderData.orgId, loaderData.workspaceId);
   const navigate = useNavigate();
   const [autoCompleteError, setAutoCompleteError] = useState<string | null>(
     null,

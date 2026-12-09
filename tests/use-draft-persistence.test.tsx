@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render } from '@testing-library/react';
+import { act, render, renderHook } from '@testing-library/react';
 import { useEffect } from 'react';
 import type { Attachment } from '@/components/attachment-list';
 import {
   deliveryDraftKey,
   draftKey,
+  isComposerVisiblyEmpty,
   loadDeliveryDraft,
+  loadOwnDeliveryDraft,
   loadDraft,
   markDeliveryDraftAccepted,
   removeDeliveryDraft,
   removeDraft,
+  rememberDeliverySend,
+  replaceSubmittedDraft,
   useDraftPersistence,
   writeDeliveryDraft,
   writeDraft,
@@ -50,13 +54,18 @@ function DraftSaveThenClear({
 
   useEffect(() => {
     saveDraft(text, attachments);
-    clearDraft();
+    clearDraft(text);
   }, [attachments, clearDraft, saveDraft, text]);
 
   return null;
 }
 
 describe('use-draft-persistence', () => {
+  it("can restore a queued message only into a composer with no visible text or attachments", () => {
+    expect(isComposerVisiblyEmpty(' \n ', [])).toBe(true);
+    expect(isComposerVisiblyEmpty('next', [])).toBe(false);
+    expect(isComposerVisiblyEmpty('', [{ id: 'a', name: 'a.csv', path: 'a.csv', status: 'complete' }])).toBe(false);
+  });
   beforeEach(() => {
     localStorage.clear();
   });
@@ -290,7 +299,62 @@ describe('use-draft-persistence', () => {
       acceptedAt: expect.any(Number),
     });
 
-    removeDeliveryDraft('ws-1', 'thread-1');
+    removeDeliveryDraft('ws-1', 'thread-1', 'client-1');
     expect(localStorage.getItem(deliveryDraftKey('ws-1', 'thread-1'))).toBeNull();
+  });
+
+  it("only restores, acknowledges and removes the matching tab's delivery backup", () => {
+    rememberDeliverySend('my-send');
+    writeDeliveryDraft('ws', 'thread', 'my-send', 'mine', []);
+    expect(loadOwnDeliveryDraft('ws', 'thread')?.text).toBe('mine');
+    writeDeliveryDraft('ws', 'thread', 'peer-send', 'theirs', []);
+    expect(loadOwnDeliveryDraft('ws', 'thread')).toBeNull();
+    expect(markDeliveryDraftAccepted('ws', 'thread', 'my-send')).toBeNull();
+    removeDeliveryDraft('ws', 'thread', 'my-send');
+    expect(loadDeliveryDraft('ws', 'thread')).toMatchObject({ clientMessageId: 'peer-send', acceptedAt: null });
+  });
+
+  it.each(['thread', null])('compares the exact submitted text before removing or replacing draft %s', thread => {
+    writeDraft('ws', thread, ' a ', []);
+    replaceSubmittedDraft('ws', thread, 'a', '', []);
+    replaceSubmittedDraft('ws', thread, 'a', 'other', []);
+    expect(loadDraft('ws', thread)?.text).toBe(' a ');
+    replaceSubmittedDraft('ws', thread, ' a ', 'next', []);
+    expect(loadDraft('ws', thread)?.text).toBe('next');
+    replaceSubmittedDraft('ws', thread, 'next', '', []);
+    expect(loadDraft('ws', thread)).toBeNull();
+  });
+
+  it("preserves the other tab's newer new-chat draft when cancelling a pending save", () => {
+    writeDraft('ws', null, 'newer', []);
+    const page = render(<DraftSaveThenClear workspaceId="ws" threadId={null} text="sent" attachments={[]} />);
+    page.unmount();
+    expect(loadDraft('ws', null)?.text).toBe('newer');
+  });
+
+  it.each([false, true])('clears its saved prefix on submit unless a peer replaced it: %s', peerEdited => {
+    vi.useFakeTimers();
+    const { result, unmount } = renderHook(() => useDraftPersistence('ws', null));
+    act(() => {
+      result.current.saveDraft('first', []);
+      vi.advanceTimersByTime(500);
+      result.current.saveDraft('first and last', []);
+    });
+    expect(loadDraft('ws', null)?.text).toBe('first');
+    if (peerEdited) writeDraft('ws', null, 'from another tab', []);
+    act(() => result.current.clearDraft('first and last'));
+    unmount();
+    expect(loadDraft('ws', null)?.text ?? null).toBe(peerEdited ? 'from another tab' : null);
+  });
+
+  it('removes a restored draft edited and submitted before its first debounced write', () => {
+    writeDraft('ws', null, 'restored', []);
+    const { result } = renderHook(() => useDraftPersistence('ws', null));
+    act(() => {
+      result.current.saveDraft('restored', []);
+      result.current.saveDraft('restored with edits', []);
+      result.current.clearDraft('restored with edits');
+    });
+    expect(loadDraft('ws', null)).toBeNull();
   });
 });

@@ -10,6 +10,7 @@ import {
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
+import { MemoryRouter } from "react-router";
 
 const mockNavigate = vi.fn();
 const mockRevalidate = vi.fn();
@@ -47,7 +48,7 @@ vi.mock("react-router", async () => {
   };
 });
 
-const mockToast = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn() }));
+const mockToast = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn(), success: vi.fn() }));
 
 vi.mock("sonner", () => ({
   toast: mockToast,
@@ -115,7 +116,7 @@ vi.mock("@/components/ask-user-question", () => ({
 }));
 
 vi.mock("@/components/message-bubble", () => ({
-  MessageBubble: () => null,
+  MessageBubble: ({ message }: { message: { clientMessageId?: string } }) => <span>{message.clientMessageId}</span>,
   isInterruptMessage: () => false,
   parseSlashCommand: () => null,
   parseLocalCommandStdout: () => null,
@@ -202,6 +203,7 @@ const agentRuntime = vi.hoisted(() => {
     enabled?: boolean;
     onOpen?: () => void;
     onStateUpdate?: (state: unknown) => void;
+    onSendAborted?: (id: string, text: string) => void;
   };
 
   class MockAgentClient {
@@ -252,7 +254,7 @@ const agentRuntime = vi.hoisted(() => {
   function useRuntimeThread(options: {
     threadId?: string;
     enabled: boolean;
-    callbacks: { current: { onOpen(): void; onStateUpdate(state: unknown): void } };
+    callbacks: { current: { onOpen(): void; onStateUpdate(state: unknown): void; onSendAborted?(id: string, text: string): void } };
   }) {
     const key = options.threadId ?? "none";
     const clientOptions: AgentOptions = {
@@ -261,6 +263,7 @@ const agentRuntime = vi.hoisted(() => {
       enabled: options.enabled,
       onOpen: () => options.callbacks.current.onOpen(),
       onStateUpdate: (state) => options.callbacks.current.onStateUpdate(state),
+      onSendAborted: (id, text) => options.callbacks.current.onSendAborted?.(id, text),
     };
     let instance = registry.get(key);
     if (!instance) {
@@ -276,9 +279,10 @@ const agentRuntime = vi.hoisted(() => {
   function reset() {
     registry.clear();
     MockAgentClient.instances = [];
+    chat.isStreaming = false;
   }
 
-  return { useRuntimeThread, reset, MockAgentClient };
+  return { useRuntimeThread, reset, MockAgentClient, chat };
 });
 
 vi.mock("@/lib/use-runtime-thread", () => ({
@@ -287,6 +291,7 @@ vi.mock("@/lib/use-runtime-thread", () => ({
 }));
 
 import Chat from "@/components/Chat";
+import { loadDraft, writeDraft, writeDeliveryDraft, loadDeliveryDraft } from "@/hooks/use-draft-persistence";
 import { readOnlyMoveNotice } from "@/components/chat/chat-moving-notice";
 
 const RATE_LIMIT_ERROR =
@@ -333,6 +338,22 @@ describe("Chat AskUserQuestion composer focus", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("reloads the mounted app iframe after an identical agent re-open at run end", async () => {
+    const app = { kind: "app", scriptName: "shop", isPublic: false } as const;
+    const props = { threadId: "thread-1", workspaceId: "ws-1", initialMessages: [], initialPreviewTabs: [app] };
+    const fetcher = vi.fn(async () => Response.json({
+      preview: { tabs: [app], activeTabId: "app:shop" }, previewVersion: 1, agentAdditions: { "app:shop": 1 },
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    agentRuntime.chat.isStreaming = true;
+    const page = render(<Chat {...props} />);
+    const iframe = screen.getByTitle("Deployed App Preview");
+    agentRuntime.chat.isStreaming = false;
+    page.rerender(<Chat {...props} />);
+    await waitFor(() => expect(screen.getByTitle("Deployed App Preview")).not.toBe(iframe));
+    expect(fetcher).toHaveBeenCalledWith("/api/threads/thread-1/preview?workspaceId=ws-1", expect.anything());
   });
 
   it("returns focus to the composer after sending a question response", async () => {
@@ -507,6 +528,80 @@ describe("Chat AskUserQuestion composer focus", () => {
     expect(prompt).toHaveValue("");
   });
 
+  it.each([false, true])("recovers an aborted message when the composer has newer text: %s", async occupied => {
+    const user = userEvent.setup();
+    render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} />);
+    const agent = getMainAgent();
+    agent.call.mockResolvedValueOnce({ status: "accepted" });
+    act(() => agent.emitOpen());
+    const prompt = screen.getByLabelText("Prompt");
+    await user.type(prompt, "queued");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(prompt).toHaveValue(""));
+    if (occupied) await user.type(prompt, "new work");
+    const args = agent.call.mock.calls.find(([method]) => method === "sendMessage")![1]!;
+    expect(screen.getByText(String(args[1]))).toBeInTheDocument();
+    act(() => agent.options.onSendAborted!(String(args[1]), String(args[0])));
+    expect(screen.queryByText(String(args[1]))).not.toBeInTheDocument();
+    const notice = "Your queued message didn't run because the chat was stopped.";
+    if (occupied) {
+      expect(prompt).toHaveValue("new work");
+      expect(mockToast.info).toHaveBeenCalledWith(notice, { action: { label: "Copy", onClick: expect.any(Function) } });
+      await mockToast.info.mock.lastCall![1].action.onClick();
+      expect(await navigator.clipboard.readText()).toBe("queued");
+      expect(mockToast.success).toHaveBeenCalledWith("Copied");
+    } else {
+      expect(prompt).toHaveValue("queued");
+      expect(mockToast.info).toHaveBeenCalledWith(`${notice} It's back in the message box.`);
+    }
+  });
+
+  it.each(["accepted", "lost"])("ignores a late %s delivery response after Stop and preserves a newer shared draft", async result => {
+    const user = userEvent.setup();
+    const page = render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} />);
+    const agent = getMainAgent();
+    let settle!: () => void;
+    agent.call.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      settle = () => result === "accepted" ? resolve({ status: "accepted" }) : reject(new Error("Response lost"));
+    }));
+    act(() => agent.emitOpen());
+    const prompt = screen.getByLabelText("Prompt");
+    await user.type(prompt, "queued");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await user.clear(prompt);
+    writeDraft("ws-1", "thread-1", "peer editing", []);
+    const args = agent.call.mock.calls.find(([method]) => method === "sendMessage")![1]!;
+    await act(async () => {
+      agent.options.onSendAborted!(String(args[1]), String(args[0]));
+      settle();
+    });
+    expect(prompt).toHaveValue("queued");
+    expect(agent.reconnect).not.toHaveBeenCalled();
+    page.unmount();
+    expect(loadDraft("ws-1", "thread-1")?.text).toBe("peer editing");
+  });
+
+  it("clears the submitted composer while preserving another tab's drafts through ack and error", async () => {
+    const user = userEvent.setup();
+    render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} />);
+    const agent = getMainAgent();
+    let accept!: (result: unknown) => void;
+    agent.call.mockImplementationOnce(() => new Promise(resolve => { accept = resolve; }));
+    act(() => agent.emitOpen());
+    const prompt = screen.getByLabelText("Prompt");
+    await user.type(prompt, "sent");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    writeDraft("ws-1", "thread-1", "peer editing", []);
+    writeDeliveryDraft("ws-1", "thread-1", "peer", "peer sending", []);
+    await act(async () => accept({ status: "accepted" }));
+    expect(prompt).toHaveValue("");
+    act(() => agent.emitStateUpdate({ lastError: { id: "first", error: "runtime error" } }));
+    act(() => agent.emitStateUpdate({ lastError: { id: "second", error: "runtime error" } }));
+    expect(prompt).toHaveValue("");
+    expect(loadDeliveryDraft("ws-1", "thread-1")).toMatchObject({ clientMessageId: "peer", acceptedAt: null });
+    expect(loadDraft("ws-1", "thread-1")?.text).toBe("peer editing");
+  });
+
   it("sends a new thread's first message from the page, under its initial id, once", async () => {
     render(
       <Chat
@@ -542,6 +637,7 @@ describe("Chat AskUserQuestion composer focus", () => {
         initialMessages={[]}
         initialSend={{ clientMessageId: "initial_thread-1", text: "Build a dashboard" }}
       />,
+      { wrapper: MemoryRouter },
     );
 
     const agent = getMainAgent();

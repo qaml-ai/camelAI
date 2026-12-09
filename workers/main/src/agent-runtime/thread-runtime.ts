@@ -948,7 +948,7 @@ export async function answerRuntimeInput(
     return { status: 200, body };
   } catch (error) {
     if (error instanceof RuntimeApiError && [400, 403, 404, 409, 410].includes(error.status)) {
-      return { status: error.status, body: { error: error.message } };
+      return { status: error.status, body: { error: error.message, ...(error.code && { code: error.code }) } };
     }
     throw error;
   }

@@ -60,7 +60,7 @@ export async function validateAndConsumeIntegrationOAuthState(
   kv: KVNamespace,
   state: string,
   context: { req: Request; env: Env },
-): Promise<IntegrationOAuthState | null> {
+): Promise<IntegrationOAuthState | Response | null> {
   const key = stateKey(state);
   const data = (await kv.get(key, 'json')) as IntegrationOAuthState | null;
 
@@ -68,8 +68,14 @@ export async function validateAndConsumeIntegrationOAuthState(
     return null;
   }
 
-  const auth = await requireSession(context.req, context.env);
-  if ('error' in auth || auth.session.user_id !== data.user_id) return null;
+  // The browser default (and even the signed login source) can change at the
+  // provider. Authorize the workspace chosen at start before consuming state.
+  const auth = await requireSession(context.req, context.env, { explicitWorkspaceId: data.workspace_id });
+  if ('error' in auth) {
+    if (auth.error.status === 503 || auth.error.headers.get('Location') === '/banned') return auth.error;
+    return null;
+  }
+  if (auth.session.user_id !== data.user_id) return null;
   const consumed = await getUserStub(context.env, data.user_id).consumeOAuthNonce(
     `integration:${state}`, data.created_at + INTEGRATION_OAUTH_STATE_TTL_SECONDS * 1000,
   );

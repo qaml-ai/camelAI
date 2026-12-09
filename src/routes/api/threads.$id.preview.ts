@@ -1,16 +1,15 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { requestWorkspaceId, requireRuntimeThread } from "@/lib/runtime-threads.server";
 import type { OrgDO } from "../../../workers/main/src/identity/org-do";
-import { normalizePreviewTabs } from "../../../workers/main/src/chat-thread/preview-state";
+import { agentPreviewAdditions, normalizePreviewTabs, parsePreviewOperation } from "../../../workers/main/src/chat-thread/preview-state";
 
 const MAX_BODY_BYTES = 64 * 1024;
 
 /**
- * PUT /api/threads/:id/preview {tabs, activeTabId}: a runtime thread's open
- * preview tabs, kept in OrgDO (thread_ui_state) for the next load.
+ * PATCH edits the shared tab list. Older clients use PUT to replace the session.
  */
 export async function action({ request, context, params }: ActionFunctionArgs) {
-  if (request.method !== "PUT") {
+  if (request.method !== "PUT" && request.method !== "PATCH") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
   }
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) {
@@ -27,7 +26,13 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
     params.id,
     requestWorkspaceId(request, body),
   );
-  const org = env.ORG.get(env.ORG.idFromName(threadContext.orgId)) as unknown as Pick<OrgDO, "setThreadUiState">;
+  const org = env.ORG.get(env.ORG.idFromName(threadContext.orgId)) as unknown as Pick<OrgDO, "setThreadUiState" | "applyThreadPreviewOperation">;
+  if (request.method === "PATCH") {
+    const operation = parsePreviewOperation(body);
+    if (!operation) return Response.json({ error: "Invalid preview operation" }, { status: 400 });
+    const saved = await org.applyThreadPreviewOperation(threadContext.threadId, operation);
+    return saved ? Response.json(saved) : Response.json({ error: "Thread not found" }, { status: 404 });
+  }
   // Tabs render as iframes and links: keep only well-formed targets, and
   // files only from this thread's workspace.
   const preview = normalizePreviewTabs(body?.tabs, body?.activeTabId, threadContext.workspaceId, threadContext.threadId);
@@ -46,7 +51,7 @@ export async function loader({ request, context, params }: LoaderFunctionArgs) {
   const saved = await org.getThreadUiState(threadContext.threadId);
   const preview = normalizePreviewTabs(saved?.preview?.tabs, saved?.preview?.activeTabId, threadContext.workspaceId, threadContext.threadId);
   return Response.json(
-    { preview, previewVersion: saved?.previewVersion ?? 0 },
+    { preview, previewVersion: saved?.previewVersion ?? 0, agentAdditions: agentPreviewAdditions(saved?.preview) },
     { headers: { "Cache-Control": "private, no-store" } },
   );
 }

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { setTabWorkspace } from "@/lib/tab-workspace.client";
 import { ConnectionSetupPrompt } from "@/components/connection-setup-prompt";
 
 describe("ConnectionSetupPrompt", () => {
@@ -91,6 +92,7 @@ describe("ConnectionSetupPrompt", () => {
 
   it("starts the managed GA4 OAuth flow with chat completion context", async () => {
     const user = userEvent.setup();
+    setTabWorkspace("org", "workspace-a");
     const originalLocation = window.location;
     const location = {
       ...originalLocation,
@@ -125,10 +127,12 @@ describe("ConnectionSetupPrompt", () => {
 
       const oauthUrl = new URL(location.href, "http://localhost");
       expect(oauthUrl.pathname).toBe("/api/integrations/google_analytics/oauth");
+      expect(oauthUrl.searchParams.get("workspaceId")).toBe("workspace-a");
       expect(oauthUrl.searchParams.get("redirect")).toBe("/chat/thread-123");
       expect(oauthUrl.searchParams.get("chat_request_id")).toBe("setup-ga4");
       expect(oauthUrl.searchParams.get("chat_thread_id")).toBe("thread-123");
     } finally {
+      setTabWorkspace(null, null);
       Object.defineProperty(window, "location", {
         configurable: true,
         value: originalLocation,

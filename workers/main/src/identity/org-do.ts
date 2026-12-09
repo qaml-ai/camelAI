@@ -144,7 +144,7 @@ import { usageCost, usageInteger, usageText } from "./usage";
 import { generateEmailHandle } from "../../../../src/lib/workspace-email";
 import type { EmailHandleDO } from "../email-handle-registry";
 import type { WorkspaceIntegrationDefinitionRecord } from "../../../../src/lib/integration-definition";
-import { getPreviewTabId } from "../chat-thread/preview-state";
+import { applyPreviewOperation, normalizePreviewTabs, retainedAgentPreviewAdditions, type PreviewOperation } from "../chat-thread/preview-state";
 import type { PreviewTarget } from "../chat-thread/types";
 import {
   getCustomDomain as getOrgCustomDomain,
@@ -9967,10 +9967,18 @@ export class OrgDO extends DurableObject<DOEnv> {
     threadId: string,
     preview: Record<string, unknown> | null,
   ): ThreadUiStateRecord | null {
-    if (!this.getThread(threadId)) return null;
+    const thread = this.getThread(threadId);
+    if (!thread) return null;
     const current = this.getThreadUiState(threadId);
+    if (preview && current?.preview?.agentAdditions) {
+      const { tabs } = normalizePreviewTabs(preview.tabs, preview.activeTabId, thread.workspace_id, threadId);
+      preview = { ...preview, agentAdditions: retainedAgentPreviewAdditions(current.preview, tabs) };
+    }
+    return this.#writeThreadUiState(threadId, preview, (current?.previewVersion ?? 0) + 1);
+  }
+
+  #writeThreadUiState(threadId: string, preview: Record<string, unknown> | null, version: number) {
     const now = Date.now();
-    const version = (current?.previewVersion ?? 0) + 1;
     this.sql.exec(
       `INSERT INTO thread_ui_state (thread_id, preview_json, preview_version, updated_at)
          VALUES (?, ?, ?, ?)
@@ -9986,18 +9994,33 @@ export class OrgDO extends DurableObject<DOEnv> {
     return { threadId, preview, previewVersion: version, updatedAt: now };
   }
 
-  /**
-   * A runtime thread's agent opened a preview (set_preview): add or replace
-   * its tab and make it active, as ChatThreadDO.setPreviewTarget does.
-   */
+  /** Apply a single edit to the latest stored list without yielding the DO. */
+  applyThreadPreviewOperation(threadId: string, operation: PreviewOperation) {
+    const result = this.#updateThreadPreview(threadId, operation, false);
+    return result && { preview: result.record.preview, previewVersion: result.record.previewVersion, changed: result.changed };
+  }
+
   upsertThreadPreviewTarget(threadId: string, target: PreviewTarget): ThreadUiStateRecord | null {
-    const current = this.getThreadUiState(threadId)?.preview ?? null;
-    const tabs = Array.isArray(current?.tabs) ? (current.tabs as PreviewTarget[]) : [];
-    const id = getPreviewTabId(target);
-    const next = tabs.some((tab) => getPreviewTabId(tab) === id)
-      ? tabs.map((tab) => (getPreviewTabId(tab) === id ? target : tab))
-      : [...tabs, target];
-    return this.setThreadUiState(threadId, { tabs: next, activeTabId: id });
+    return this.#updateThreadPreview(threadId, { op: "open", target, activate: true }, true)?.record ?? null;
+  }
+
+  #updateThreadPreview(threadId: string, operation: PreviewOperation, fromAgent: boolean) {
+    const thread = this.getThread(threadId);
+    if (!thread) return null;
+    const saved = this.getThreadUiState(threadId);
+    const version = saved?.previewVersion ?? 0;
+    const current = normalizePreviewTabs(saved?.preview?.tabs, saved?.preview?.activeTabId, thread.workspace_id, threadId);
+    const preview = applyPreviewOperation(current, operation, thread.workspace_id, threadId, fromAgent);
+    if (preview === current) {
+      return { changed: false, record: { threadId, preview, previewVersion: version, updatedAt: saved?.updatedAt ?? 0 } };
+    }
+
+    const additions = retainedAgentPreviewAdditions(saved?.preview, preview.tabs);
+    if (fromAgent && preview.activeTabId) {
+      additions[preview.activeTabId] = version + 1;
+    }
+    const record = this.#writeThreadUiState(threadId, { ...preview, agentAdditions: additions }, version + 1);
+    return { changed: true, record: { ...record, preview } };
   }
 
   /** An app's visibility changed: update it on a runtime thread's open app tabs. */

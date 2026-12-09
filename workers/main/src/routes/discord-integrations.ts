@@ -152,8 +152,10 @@ export async function handleDiscordOAuthStart({
   ) {
     return text("Discord channel is not configured", 503);
   }
-  const auth = await requireSession(req, env);
-  if ("error" in auth) return redirect(`${url.origin}/login?error=unauthorized`);
+  const auth = await requireSession(req, env, { explicitWorkspaceId: url.searchParams.get("workspaceId") });
+  if ("error" in auth) {
+    return auth.error.status === 401 ? redirect(`${url.origin}/login?error=unauthorized`) : auth.error;
+  }
   const { session } = auth;
   if (!session.workspace_id) return callbackRedirect(url, "no_workspace");
   const access = await verifyWorkspaceManageConnectionsAccess(
@@ -213,6 +215,7 @@ export async function handleDiscordOAuthCallback({
     return recoverableProviderFailureRedirect(env, url, "oauth_invalid", state);
   }
   const stateData = await validateAndConsumeIntegrationOAuthState(env.SESSIONS, state, { req, env });
+  if (stateData instanceof Response) return stateData;
   if (!stateData || stateData.integration_type !== "discord_channel") {
     return oauthFailureRedirect(env, url, "oauth_state_invalid");
   }

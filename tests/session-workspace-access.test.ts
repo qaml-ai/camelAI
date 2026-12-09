@@ -129,6 +129,18 @@ describe("requireSessionWorkspaceAccess", () => {
     expect(orgStub.isMember).toHaveBeenCalledWith("user_123");
   });
 
+  it("reuses the validated pin without reading the other tab's cookie workspace", async () => {
+    const request = await makeRequest();
+    request.headers.set("X-Camel-Org", "org_123");
+    request.headers.set("X-Camel-Workspace", "pinned");
+    orgStub.getWorkspaceAccessContext.mockResolvedValue({
+      workspace: { id: "pinned", org_id: "org_123", archived: false }, access: "full",
+    });
+    await expect(requireSessionWorkspaceAccess(request, {})).resolves.toMatchObject({ workspaceId: "pinned" });
+    expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledExactlyOnceWith("pinned", "user_123");
+    expect(orgStub.isMember).toHaveBeenCalledTimes(1);
+  });
+
   it("fails when the workspace access bootstrap RPC is missing", async () => {
     const error = new Error("No such RPC method getWorkspaceAccessContext");
     orgStub.getWorkspaceAccessContext.mockRejectedValueOnce(error);

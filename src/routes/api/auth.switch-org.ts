@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from "./+types/auth.switch-org";
 import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
 import {
@@ -28,6 +29,8 @@ function getAuthEnv(env: CloudflareEnv): AuthEnv {
 }
 
 export const loader = actionOnlyLoader('POST');
+
+export { tabWorkspaceActionHeaders as headers } from "@/lib/tab-workspace";
 
 export async function action({ request, context }: Route.ActionArgs) {
   if (request.method !== "POST") {
@@ -116,9 +119,10 @@ export async function action({ request, context }: Route.ActionArgs) {
     );
 
     return Response.json(
-      { success: true },
+      { success: true, orgId, workspaceId },
       {
         headers: {
+          ...tabWorkspaceHeaders(orgId, workspaceId),
           "Set-Cookie": createSessionCookieHeader(
             signedToken,
             request,

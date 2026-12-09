@@ -130,6 +130,7 @@ function renderPanel({
         element: (
           <TooltipProvider>
             <ConnectionPanel
+              workspaceId="workspace-1"
               item={item}
               isAdmin={isAdmin}
               otherWorkspacesCount={0}
@@ -296,7 +297,7 @@ describe("DiscordDestination setup state", () => {
     });
     expect(reinstall).toHaveAttribute(
       "href",
-      "/api/integrations/discord/oauth?integration_id=discord_1&redirect=%2Fconnections",
+      "/api/integrations/discord/oauth?workspaceId=workspace-1&integration_id=discord_1&redirect=%2Fconnections",
     );
   });
 

@@ -24,8 +24,15 @@ export function encodePathSegments(path: string) {
     .join('/');
 }
 
+/** Keep a native download, iframe or image on its originating thread workspace. */
+export function withScratchWorkspace(href: string, workspaceId?: string | null) {
+  if (!workspaceId || !href.startsWith('/api/threads/')) return href;
+  const separator = href.includes('?') ? '&' : '?';
+  return `${href}${separator}workspaceId=${encodeURIComponent(workspaceId)}`;
+}
+
 export function buildRawFilePreviewRoute(descriptor: FilePreviewUrlDescriptor): string {
-  if (descriptor.source === 'scratch') return scratchFileRoute(descriptor);
+  if (descriptor.source === 'scratch') return withScratchWorkspace(scratchFileRoute(descriptor), descriptor.workspaceId);
   const normalizedPath = descriptor.path.replace(/^\/+/, '');
   const encodedPath = encodePathSegments(normalizedPath);
   if (descriptor.source === 'project') {
@@ -45,7 +52,7 @@ export function buildTextPreviewUrls(
 ): { initialUrl: string; fullUrl: string } {
   const buildUrl = (mode: 'initial' | 'full') => {
     if (descriptor.source === 'scratch') {
-      const params = new URLSearchParams({ text: mode });
+      const params = new URLSearchParams({ workspaceId: descriptor.workspaceId, text: mode });
       if (mode === 'initial') {
         params.set('maxLines', String(opts.maxLines ?? PREVIEW_INITIAL_MAX_LINES));
         if (typeof opts.refreshKey === 'number') params.set('v', String(opts.refreshKey));

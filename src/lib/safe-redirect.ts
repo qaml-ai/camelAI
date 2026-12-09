@@ -10,3 +10,9 @@ export function safeRedirectPath(input: string | null | undefined, fallback = "/
     return fallback;
   }
 }
+
+/** Auth and API endpoints need a document request to reach the Worker. */
+export function requiresDocumentNavigation(target: string): boolean {
+  const [pathname] = target.split(/[?#]/, 1);
+  return /^\/(?:auth|api)(?:\/|$)/.test(pathname);
+}

@@ -9,17 +9,18 @@
  * preview panel) reads the thread through two seams: a `client` shaped like a
  * connection (`call(method)`), and a `chat` whose `messages` are the Pi
  * messages projected by pi-render. Agent state (pending question, todos,
- * errors, preview) is derived here and handed to Chat's `onStateUpdate`.
+ * errors) is derived here and handed to Chat's `onStateUpdate`. A new tool
+ * result can open a preview through `onPreviewOpen`.
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { AgentMessage } from "@/lib/agent-messages";
 import type { Message, PreviewTarget } from "@/types";
+import { normalizePreviewTarget } from "../../workers/main/src/chat-thread/preview-state";
 import { localToolName, runtimeInputAppSecrets, runtimeInputQuestions, runtimeSpendLimitError, V2_BROWSER_SESSION, type RuntimeAppSecretsPrompt, type RuntimeInput } from "@/lib/agent-runtime-shared";
 import { latestRuntimeTodos, piRender, type PiRenderMemo } from "@/lib/pi-render";
-import { getPreviewTabId } from "@/components/preview-panel/preview-utils";
 import { watchAgent, type AgentView, type Watcher } from "@camelai/run/watch";
 import { stripSystemMessageTags } from "@/lib/turn-utils";
-import { trackRuntimeViewMissedReply, trackRuntimeWatchError, trackRuntimeWatchLifecycle } from "@/lib/chat-sse-telemetry";
+import { runtimeWatchProtocol, trackRuntimeViewMissedReply, trackRuntimeWatchError, trackRuntimeWatchLifecycle } from "@/lib/chat-sse-telemetry";
 import { toast } from "sonner";
 
 /** What the loader read server-side for first paint: a token, and the newest page of history. */
@@ -31,6 +32,7 @@ export interface RuntimeThreadSeed {
   page: { entries: Array<{ index: number; message: unknown }>; next: number | null } | null;
   previewTabs: PreviewTarget[];
   activeTabId: string | null;
+  previewVersion: number;
   /** The first message was refused before any agent ran (limits, credits, a ban): shown as a turn error. */
   startError?: { id: string; error: string } | null;
 }
@@ -53,10 +55,6 @@ export interface RuntimeThreadChat {
 }
 
 export interface RuntimeThreadState {
-  previewTabs: PreviewTarget[];
-  previewActiveTabId: string | null;
-  previewVersion: number;
-  previewRefreshTabId: string | null;
   currentTodos: unknown[];
   contextUsedPercent: number | null;
   pendingQuestion: { questionId: string; questions: unknown[] } | null;
@@ -69,6 +67,8 @@ export interface RuntimeThreadState {
 export interface RuntimeThreadCallbacks {
   onOpen(): void;
   onStateUpdate(state: RuntimeThreadState): void;
+  onPreviewOpen?(target: PreviewTarget): void;
+  onSendAborted?(clientMessageId: string, text: string): void;
 }
 
 /** A connection's readyState while it takes calls (as a WebSocket's OPEN). */
@@ -90,10 +90,37 @@ const RECONNECTING_NOTICE_MS = 3_000;
 /** How long after a run ends its messages may take to reach the view before it counts as missed. */
 const MISSED_REPLY_GRACE_MS = 3_000;
 
-/** A hidden page's watcher pauses (the SDK closes its stream): not a stall, and nothing is missed. */
+/** Set this on the SDK watcher too, so the resume decision uses the same grace. */
+export const WATCH_HIDDEN_GRACE_MS = 30_000;
+export function needsFreshWatch(hiddenAt: number | null, now: number): boolean {
+  return hiddenAt !== null && now - hiddenAt >= WATCH_HIDDEN_GRACE_MS;
+}
+
 const pageHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
 
-type View = Pick<AgentView, "messages" | "partial" | "progress" | "indexes" | "running" | "pendingInputs" | "lastOutcome" | "hasOlder" | "loaded">;
+type BrowserToken = { token: string; expiresAt: number; url: string; agentId: string };
+type ThreadActivity = { isRunning: boolean; activityAt: number; lastActiveAt?: number };
+
+export function hasNewThreadActivity(previous: ThreadActivity | undefined, next: ThreadActivity | undefined): boolean {
+  if (!next) return false;
+  return (next.isRunning && !previous?.isRunning)
+    || next.activityAt > (previous?.activityAt ?? 0)
+    || (previous?.lastActiveAt !== undefined && (next.lastActiveAt ?? 0) > previous.lastActiveAt);
+}
+
+export function isAlreadyAnswered(status: number, code: unknown): boolean {
+  // The v1 route can return a bare conflict. Only v2 distinguishes agent_deleting.
+  return status === 409 && (code == null || code === "input_already_resolved");
+}
+
+export function abortedLocalSendId(
+  outcome: AgentView["lastOutcome"], pending: readonly { clientMessageId: string }[],
+): string | null {
+  return outcome?.stopped === "aborted" && pending.some(send => send.clientMessageId === outcome.id)
+    ? outcome.id : null;
+}
+
+type View = Pick<AgentView, "messages" | "partial" | "progress" | "indexes" | "running" | "pendingInputs" | "lastOutcome" | "hasOlder" | "loaded"> & { abortedSendIds: string[] };
 
 function seedView(seed: RuntimeThreadSeed | null | undefined): View {
   const entries = [...(seed?.page?.entries ?? [])].sort((a, b) => a.index - b.index);
@@ -105,6 +132,7 @@ function seedView(seed: RuntimeThreadSeed | null | undefined): View {
     running: false,
     pendingInputs: [],
     lastOutcome: null,
+    abortedSendIds: [],
     hasOlder: Boolean(seed?.page?.next),
     // What the loader read is what the page shows until the watcher has read history itself.
     loaded: Boolean(seed?.page),
@@ -122,7 +150,7 @@ export function olderPageHasPrompt(messages: readonly unknown[], indexes: readon
 
 const maxIndex = (indexes: number[]) => (indexes.length > 0 ? indexes[indexes.length - 1] : -1);
 
-function snapshot(state: AgentView): View {
+function snapshot(state: AgentView, abortedSendIds: Set<string>): View {
   return {
     messages: [...state.messages],
     indexes: [...state.indexes],
@@ -131,6 +159,7 @@ function snapshot(state: AgentView): View {
     running: state.running,
     pendingInputs: [...state.pendingInputs],
     lastOutcome: state.lastOutcome,
+    abortedSendIds: [...abortedSendIds],
     hasOlder: state.hasOlder,
     loaded: state.loaded,
   };
@@ -170,7 +199,7 @@ function extractPreviewTarget(toolName: string | undefined, payload: unknown): P
     ? payload
     : isRecord(payload.preview) && payload.preview.success !== false ? payload.preview : null;
   const target = opened?.target;
-  return isRecord(target) && typeof target.kind === "string" ? target as unknown as PreviewTarget : null;
+  return normalizePreviewTarget(target as PreviewTarget | null);
 }
 
 /**
@@ -205,6 +234,7 @@ export function useRuntimeThread(options: {
   workspaceId: string | null | undefined;
   seed: RuntimeThreadSeed | null | undefined;
   enabled: boolean;
+  activity?: ThreadActivity;
   callbacks: { current: RuntimeThreadCallbacks };
 }): {
   client: RuntimeThreadClient;
@@ -214,7 +244,7 @@ export function useRuntimeThread(options: {
   /** The watcher has been down a while and is being re-created. */
   reconnecting: boolean;
 } {
-  const { threadId, workspaceId, seed, enabled, callbacks } = options;
+  const { threadId, workspaceId, seed, enabled, callbacks, activity } = options;
   const [view, setView] = useState<View>(() => seedView(seed));
   const [agentId, setAgentId] = useState<string | null>(seed?.agentId ?? null);
   const agentIdRef = useRef(agentId);
@@ -225,45 +255,88 @@ export function useRuntimeThread(options: {
   const [sends, countSend] = useReducer((count: number) => count + 1, 0);
   /** Where the running run's first message goes (its turn_opened), until it ends. */
   const runStartRef = useRef<number | undefined>(undefined);
-  const [preview, setPreview] = useState(() => ({
-    tabs: seed?.previewTabs ?? [],
-    activeTabId: seed?.activeTabId ?? null,
-    version: 0,
-    refreshTabId: null as string | null,
-  }));
   const [fallbackNotice, setFallbackNotice] = useState<RuntimeThreadState["modelFallbackNotice"]>(null);
   const watcherRef = useRef<Watcher | null>(null);
   const watcherAgentRef = useRef<string | null>(null);
   /** Messages this tab sent and has not seen come back, oldest first. */
   const sentRef = useRef<Array<{ clientMessageId: string; text: string; sentAt: number; afterIndex: number }>>([]);
+  const abortedSendIds = useRef(new Set<string>());
   /** The client message id of each user message this tab matched to its send, by history index. */
   const [clientMessageIds, setClientMessageIds] = useState<ReadonlyMap<number, string>>(() => new Map());
   /** The newest index seen: its preview results, and any older ones, are history, not news. */
   const newestSeenIndexRef = useRef<number | null>(null);
   const cancelledInputsRef = useRef<Set<string>>(new Set());
+  const [answeredQuestions, setAnsweredQuestions] = useState<ReadonlySet<string>>(() => new Set());
   const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
   const base = threadId ? `/api/threads/${encodeURIComponent(threadId)}` : "";
 
-  // The loader's seed can resolve after mount (deferred data): take it once.
+  // Seed history once. A revalidation can discover the agent of an empty thread.
   const seededRef = useRef(Boolean(seed));
   useEffect(() => {
-    if (!seed || seededRef.current) return;
-    seededRef.current = true;
-    setView(seedView(seed));
+    if (!seed) return;
+    if (!seededRef.current) {
+      seededRef.current = true;
+      setView(seedView(seed));
+    }
     setAgentId((current) => current ?? seed.agentId);
-    setPreview((current) => current.tabs.length > 0 ? current : { tabs: seed.previewTabs, activeTabId: seed.activeTabId, version: current.version + 1, refreshTabId: null });
   }, [seed]);
 
+  const discoveredToken = useRef<BrowserToken | null>(null);
   const getToken = useCallback(async () => {
     const requestedAgent = agentIdRef.current;
     const minted = await postJson(`${base}/token${query}`);
     if (!minted.ok) throw Object.assign(new Error(minted.data?.error ?? `token: HTTP ${minted.status}`), { status: minted.status });
-    const token = minted.data as { token: string; expiresAt: number; url: string; agentId: string };
+    const token = minted.data as BrowserToken;
+    if (!requestedAgent) discoveredToken.current = token;
     // A handoff changes the agent behind this thread. Retire the old watcher;
     // a token request started before a newer placement must not switch it back.
     setAgentId((current) => current === requestedAgent ? token.agentId : current);
     return token;
   }, [base, query]);
+
+  const discoveryInFlight = useRef(false);
+  const activityDuringDiscovery = useRef(false);
+  const discover = useCallback(async (fromActivity = false) => {
+    if (!enabled || !threadId || agentIdRef.current) return;
+    if (discoveryInFlight.current) {
+      if (fromActivity) activityDuringDiscovery.current = true;
+      return;
+    }
+    discoveryInFlight.current = true;
+    try {
+      do {
+        activityDuringDiscovery.current = false;
+        try {
+          await getToken();
+          return;
+        } catch (error) {
+          if ((error as { status?: number }).status !== 404) {
+            trackRuntimeWatchError(threadId, error, "start");
+            return;
+          }
+        }
+        // The 404 may predate a status update received during this request.
+      } while (activityDuringDiscovery.current && !agentIdRef.current);
+    } finally {
+      discoveryInFlight.current = false;
+    }
+  }, [enabled, threadId, getToken]);
+  const previousActivity = useRef<ThreadActivity | undefined>(undefined);
+  useEffect(() => {
+    if (hasNewThreadActivity(previousActivity.current, activity)) void discover(true);
+    previousActivity.current = activity;
+  }, [activity, discover]);
+  useEffect(() => {
+    if (!enabled || !threadId || agentId) return;
+    const onVisibility = () => { if (!pageHidden()) void discover(); };
+    const onFocus = () => { void discover(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [enabled, threadId, agentId, discover]);
 
   // Watch the agent once it exists; its first send creates it.
   useEffect(() => {
@@ -276,6 +349,7 @@ export function useRuntimeThread(options: {
     let restart: number | null = null;
     let stall: number | null = null;
     let notice: number | null = null;
+    let hiddenAt = pageHidden() ? Date.now() : null;
     // Which watcher is current: a replaced one's late changes are ignored.
     let generation = 0;
     let restartDelay = RECONNECT_DELAY_MS;
@@ -284,7 +358,7 @@ export function useRuntimeThread(options: {
       // Until the watcher has read history its messages are empty only because
       // they are on their way: keep what is on screen (the seed, or the last
       // watcher's view) rather than flash an empty chat.
-      if (!cancelled && latest?.loaded) setView(snapshot(latest));
+      if (!cancelled && latest?.loaded) setView(snapshot(latest, abortedSendIds.current));
     };
     const rewatch = () => {
       if (restart !== null || cancelled) return;
@@ -301,9 +375,9 @@ export function useRuntimeThread(options: {
     };
     // A watcher down a while is watched again, unless the page is hidden
     // (its watcher waits for it to show, then catches up by itself).
-    const armStall = () => {
+    const armStall = (showNotice = true) => {
       if (stall !== null || pageHidden()) return;
-      notice ??= window.setTimeout(() => {
+      if (showNotice) notice ??= window.setTimeout(() => {
         notice = null;
         if (!cancelled) setReconnecting(true);
       }, RECONNECTING_NOTICE_MS);
@@ -316,20 +390,40 @@ export function useRuntimeThread(options: {
     };
     const onVisibility = () => {
       if (pageHidden()) {
+        hiddenAt ??= Date.now();
         if (stall !== null) window.clearTimeout(stall);
         if (notice !== null) window.clearTimeout(notice);
         stall = notice = null;
-      } else if (latest && !latest.connected) {
-        armStall();
+      } else {
+        const fresh = needsFreshWatch(hiddenAt, Date.now());
+        hiddenAt = null;
+        if (fresh) {
+          if (restart !== null) window.clearTimeout(restart);
+          restart = null;
+          runStartRef.current = undefined;
+          autoOlderRef.current = null;
+          setReconnecting(false);
+          start(true, true).catch(error => {
+            trackRuntimeWatchError(threadId, error, "rewatch");
+            rewatch();
+          });
+        } else if (latest && !latest.connected) {
+          armStall();
+        }
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
-    const start = async (fresh = false) => {
-      const initial = !fresh && seed?.token && seed.agentId === agentId && seed.url && (seed.expiresAt ?? 0) - Date.now() > 60_000
-        ? { token: seed.token, expiresAt: seed.expiresAt ?? undefined, url: seed.url, agentId: seed.agentId }
-        : await getToken();
-      if (cancelled || initial.agentId !== agentId) return;
+    const start = async (fresh = false, resumed = false) => {
       const mine = ++generation;
+      watcherRef.current?.close();
+      watcherRef.current = null;
+      latest = null;
+      const cached = discoveredToken.current ?? seed;
+      discoveredToken.current = null;
+      const initial = !fresh && cached?.token && cached.agentId === agentId && cached.url && (cached.expiresAt ?? 0) - Date.now() > 60_000
+        ? { token: cached.token, expiresAt: cached.expiresAt ?? undefined, url: cached.url, agentId: cached.agentId }
+        : await getToken();
+      if (cancelled || mine !== generation || initial.agentId !== agentId) return;
       let opened = false;
       watcherRef.current = watchAgent({
         url: initial.url,
@@ -338,6 +432,7 @@ export function useRuntimeThread(options: {
         transport: initial.token === V2_BROWSER_SESSION ? "sse" : undefined,
         expiresAt: initial.expiresAt ?? undefined,
         getToken,
+        hiddenGraceMs: WATCH_HIDDEN_GRACE_MS,
         onEvent: (event: { type?: string; index?: unknown }) => {
           if (cancelled || mine !== generation) return;
           if (event?.type === "turn_opened" && typeof event.index === "number") runStartRef.current = event.index;
@@ -359,7 +454,10 @@ export function useRuntimeThread(options: {
           if (state.connected) {
             if (!opened) {
               opened = true;
-              trackRuntimeWatchLifecycle(threadId, "open", { transport: state.transport, agentId, generation: mine });
+              trackRuntimeWatchLifecycle(threadId, "open", {
+                transport: state.transport, agentId, generation: mine,
+                nextHopProtocol: runtimeWatchProtocol(initial.url, agentId, state.transport),
+              });
             }
             if (stall !== null) window.clearTimeout(stall);
             stall = null;
@@ -367,8 +465,12 @@ export function useRuntimeThread(options: {
             notice = null;
             setReconnecting(false);
           } else {
-            armStall();
+            armStall(!resumed || opened);
           }
+          // Several response frames can arrive before the next render. Keep each
+          // local cancellation until the history matcher has consumed the echoes.
+          const aborted = abortedLocalSendId(state.lastOutcome, sentRef.current);
+          if (aborted) abortedSendIds.current.add(aborted);
           latest = state;
           // Deltas arrive per token: render at most once a frame.
           if (frame === null) frame = requestAnimationFrame(flush);
@@ -422,23 +524,24 @@ export function useRuntimeThread(options: {
       next.set(index, sent.clientMessageId);
       changed = true;
     };
-    // Only messages that arrived after the oldest pending send can be it.
+    // An explicit echo can already be on screen when the tab retries its send.
+    // Only consider later messages for legacy matches by text or timestamp.
     const after = Math.min(...sentRef.current.map((sent) => sent.afterIndex));
     const unmatched = view.messages.flatMap((message, position) => {
       const index = view.indexes[position];
-      return (message as { role?: string }).role === "user" && index > after && !next.has(index) ? [{ message, index }] : [];
+      if (message.role !== "user") return [];
+      const requestId = (message as { requestId?: unknown }).requestId;
+      if (typeof requestId === "string" && requestId) {
+        const byId = sentRef.current.findIndex(sent => sent.clientMessageId === requestId);
+        if (byId >= 0) sentRef.current.splice(byId, 1);
+        return [];
+      }
+      return index > after && !next.has(index) ? [{ message, index }] : [];
     });
     const rest: typeof unmatched = [];
     for (const entry of unmatched) {
-      const requestId = (entry.message as { requestId?: unknown }).requestId;
-      if (typeof requestId === "string" && requestId) {
-        // It names its own send (pi-render uses it); done with ours if it is one.
-        const byId = sentRef.current.findIndex((sent) => sent.clientMessageId === requestId);
-        if (byId >= 0) sentRef.current.splice(byId, 1);
-        continue;
-      }
       const text = comparableText(userText(entry.message));
-      const byText = sentRef.current.findIndex((sent) => entry.index > sent.afterIndex && (text === sent.text || text.endsWith(sent.text)));
+      const byText = sentRef.current.findIndex((sent) => entry.index > sent.afterIndex && text.endsWith(comparableText(sent.text)));
       if (byText >= 0) take(entry.index, byText);
       else rest.push(entry);
     }
@@ -449,7 +552,15 @@ export function useRuntimeThread(options: {
       if (entry.index > oldest.afterIndex && typeof at === "number" && at >= oldest.sentAt - 2_000) take(entry.index, 0);
     }
     if (changed) setClientMessageIds(next);
-  }, [view, clientMessageIds]);
+    for (const id of view.abortedSendIds) {
+      abortedSendIds.current.delete(id);
+      const at = sentRef.current.findIndex(sent => sent.clientMessageId === id);
+      if (at < 0) continue;
+      const [send] = sentRef.current.splice(at, 1);
+      callbacks.current.onSendAborted?.(id, send.text);
+      countSend();
+    }
+  }, [view, clientMessageIds, callbacks]);
 
   useEffect(() => {
     if (view.running || view.lastOutcome) setSubmittedAt(null);
@@ -513,51 +624,18 @@ export function useRuntimeThread(options: {
       return;
     }
     let newest = newestSeenIndexRef.current;
-    let opened: PreviewTarget | null = null;
     view.messages.forEach((message, position) => {
       const index = view.indexes[position];
       if (index <= newest) return;
       newest = index;
-      opened = previewTargetOf(message) ?? opened;
+      const target = previewTargetOf(message);
+      if (target) callbacks.current.onPreviewOpen?.(target);
     });
     newestSeenIndexRef.current = newest;
-    if (!opened) return;
-    const target: PreviewTarget = opened;
-    const id = getPreviewTabId(target);
-    setPreview((current) => {
-      const tabs = current.tabs.some((tab) => getPreviewTabId(tab) === id)
-        ? current.tabs.map((tab) => (getPreviewTabId(tab) === id ? target : tab))
-        : [...current.tabs, target];
-      return { tabs, activeTabId: id, version: current.version + 1, refreshTabId: current.activeTabId === id ? id : null };
-    });
-  }, [view]);
+  }, [view, callbacks]);
 
   // Rows that did not change keep their objects between events (see PiRenderMemo).
   const renderMemoRef = useRef<PiRenderMemo>(new Map());
-  // When a run ends, take the preview the thread saved: tools called from
-  // js_exec (a deploy in code) open their tab server-side only.
-  const wasRunningRef = useRef(false);
-  useEffect(() => {
-    const ended = wasRunningRef.current && !view.running;
-    wasRunningRef.current = view.running;
-    if (!ended || !enabled || !base) return;
-    let cancelled = false;
-    fetch(`${base}/preview${query}`, { credentials: "same-origin" })
-      .then((response) => (response.ok ? response.json() as Promise<{ preview?: { tabs?: unknown; activeTabId?: unknown } | null }> : null))
-      .then((saved) => {
-        if (cancelled || !saved?.preview) return;
-        const tabs = Array.isArray(saved.preview.tabs) ? saved.preview.tabs as PreviewTarget[] : [];
-        const activeTabId = typeof saved.preview.activeTabId === "string" ? saved.preview.activeTabId : null;
-        setPreview((current) => (
-          JSON.stringify([current.tabs, current.activeTabId]) === JSON.stringify([tabs, activeTabId])
-            ? current
-            : { tabs, activeTabId, version: current.version + 1, refreshTabId: activeTabId }
-        ));
-      })
-      .catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [view.running, enabled, base, query]);
-
   const rendered = useMemo(() => {
     const echoed = new Set<string>(clientMessageIds.values());
     for (const message of view.messages) {
@@ -597,6 +675,7 @@ export function useRuntimeThread(options: {
   // The agent state Chat.tsx's panels read, derived from the transcript and the stream.
   const agentState = useMemo<RuntimeThreadState>(() => {
     const question = (view.pendingInputs as RuntimeInput[])
+      .filter(input => !answeredQuestions.has(input.id))
       .map((input) => ({ input, card: runtimeInputQuestions(input) }))
       .find((entry) => entry.card);
     const appSecretsPrompt = (view.pendingInputs as RuntimeInput[])
@@ -623,10 +702,6 @@ export function useRuntimeThread(options: {
       lastError = { id: seed.startError.id, error: seed.startError.error, billingSource: null, provider: null, status: null, errorType: null };
     }
     return {
-      previewTabs: preview.tabs,
-      previewActiveTabId: preview.activeTabId,
-      previewVersion: preview.version,
-      previewRefreshTabId: preview.refreshTabId,
       currentTodos: latestRuntimeTodos(view.messages) ?? [],
       contextUsedPercent: null,
       pendingQuestion: question ? { questionId: question.input.id, questions: question.card!.questions } : null,
@@ -635,7 +710,7 @@ export function useRuntimeThread(options: {
       lastError,
       modelFallbackNotice: fallbackNotice ?? null,
     };
-  }, [view, preview, fallbackNotice, seed]);
+  }, [view, fallbackNotice, seed, answeredQuestions]);
 
   // Deltas re-derive the state every frame; hand it on only when it changed.
   const lastStateRef = useRef<string | null>(null);
@@ -666,7 +741,7 @@ export function useRuntimeThread(options: {
           const known = viewRef.current.indexes;
           sentRef.current.push({
             clientMessageId,
-            text: comparableText(text),
+            text,
             sentAt: Date.now(),
             afterIndex: known.length > 0 ? known[known.length - 1] : -1,
           });
@@ -682,7 +757,7 @@ export function useRuntimeThread(options: {
         sendFailuresRef.current = 0;
         const result = sent.data;
         if (result.status === "accepted") {
-          setSubmittedAt(Date.now());
+          if (sentRef.current.some(entry => entry.clientMessageId === clientMessageId)) setSubmittedAt(Date.now());
           if (typeof result.agentId === "string") {
             setAgentId((current) => current === requestedAgent ? result.agentId as string : current);
           }
@@ -703,7 +778,11 @@ export function useRuntimeThread(options: {
         if (!card) return undefined;
         const answered = await postJson(`${base}/inputs/${encodeURIComponent(questionId)}${query}`, card.answer(answers));
         // Only the turn's actor (or the input's audience) may answer: say so.
-        if (!answered.ok) {
+        if (isAlreadyAnswered(answered.status, answered.data?.code)) {
+          // Chat suppresses this card on submit. Drop it from the local view, too.
+          setAnsweredQuestions(current => new Set(current).add(questionId));
+          toast.info("This question was already answered in another tab.");
+        } else if (!answered.ok) {
           toast.error(answered.status === 403
             ? "Only the person who started this turn can answer this question."
             : typeof answered.data?.error === "string" ? answered.data.error : "Could not send your answer.");
@@ -721,17 +800,6 @@ export function useRuntimeThread(options: {
             ? "Only the person who started this turn can respond to this prompt."
             : typeof answered.data?.error === "string" ? answered.data.error : "Could not resume the agent.");
         }
-        return undefined;
-      }
-      case "setPreviewTabsState": {
-        const [tabs, activeTabId] = args as [PreviewTarget[], string | null];
-        setPreview((current) => ({ tabs, activeTabId, version: current.version + 1, refreshTabId: null }));
-        await fetch(`${base}/preview${query}`, {
-          method: "PUT",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tabs, activeTabId }),
-        }).catch(() => undefined);
         return undefined;
       }
       // The next send configures the agent with the thread's model.

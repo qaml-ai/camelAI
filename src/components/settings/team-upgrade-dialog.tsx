@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef } from "react"
-import { Link, useFetcher } from "react-router"
+import { Link, useFetcher, useNavigate } from "react-router"
 import { toast } from "sonner"
 
 import { PlanPickerCard } from "@/components/billing/plan-picker-card"
@@ -40,6 +40,7 @@ export function TeamUpgradeDialog({
   currentPlan,
   stripeConfigured,
 }: TeamUpgradeDialogProps) {
+  const navigate = useNavigate()
   const isMobile = useIsMobile()
   const fetcher = useFetcher<{
     checkoutUrl?: string
@@ -68,13 +69,13 @@ export function TeamUpgradeDialog({
     }
     if (fetcher.data.planChanged || fetcher.data.success) {
       onOpenChange(false)
-      window.location.assign("/settings/organization/team")
+      void navigate("/settings/organization/team")
       return
     }
     if (fetcher.data.error) {
       toast.error(fetcher.data.error)
     }
-  }, [fetcher.data, fetcher.state, onOpenChange])
+  }, [fetcher.data, fetcher.state, onOpenChange, navigate])
 
   const handleClose = (next: boolean) => {
     if (!next && fetcher.state !== "idle") {

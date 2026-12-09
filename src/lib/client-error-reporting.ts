@@ -1,3 +1,4 @@
+import { getTabWorkspace } from "./tab-workspace.client";
 type ClientErrorSource =
   | 'window_error'
   | 'unhandled_rejection'
@@ -193,7 +194,7 @@ function reportClientTelemetry(
   const body = JSON.stringify(payload);
   const blob = new Blob([body], { type: 'application/json' });
 
-  if (typeof navigator.sendBeacon === 'function') {
+  if (!getTabWorkspace() && typeof navigator.sendBeacon === 'function') {
     const queued = navigator.sendBeacon(CLIENT_ERROR_ENDPOINT, blob);
     if (queued) return;
   }

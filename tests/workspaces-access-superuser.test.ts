@@ -186,7 +186,15 @@ describe('requireWorkspaceAccess superuser override', () => {
     ).rejects.toMatchObject({ status: 403 });
   });
 
-  it('rejects cross-org access for non-superusers', async () => {
+  it('rejects cross-org access for a non-member even when the file URL supplies the workspace', async () => {
+    getEnvMock.mockReturnValue({
+      USER: { idFromName: userIdFromNameMock, get: userGetMock },
+      ORG: { idFromName: (id: string) => id, get: () => ({
+        isMember: async () => false,
+        getWorkspaceAccessContext: getWorkspaceAccessContextMock,
+      }) },
+      APP_KV: { get: async () => null },
+    });
     getWorkspaceAccessContextMock.mockResolvedValue({
       workspace: {
         id: 'ws_foreign',

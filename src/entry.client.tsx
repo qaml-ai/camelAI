@@ -7,6 +7,9 @@ import {
   scheduleClientErrorReload,
 } from '@/lib/client-error-reporting';
 
+import { installTabWorkspaceFetch } from '@/lib/tab-workspace.client';
+
+installTabWorkspaceFetch();
 initClientErrorReporting();
 
 startTransition(() => {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
+import { createPomeriumJwt } from "../../../tests/helpers/access-jwt";
 import {
   createAuthState,
   createDispatcherSession,
@@ -13,12 +14,22 @@ import {
   validateWorkerSessionForOrg,
 } from "../src/worker-auth";
 import { handleWorkerAuth } from "../src/routes/worker-auth";
+import { createSignedSessionCookie } from "../src/cookies";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
-import type { OrgSsoConfig } from "../src/org-sso";
+import { getSafeSsoRedirect, type OrgSsoConfig } from "../src/org-sso";
+import type { SignedSessionData } from "../src/signed-session";
+import type { RouteContext } from "../src/types";
 
 const testEnv = env as unknown as TestEnv;
+const MAIN_APP_ORIGIN = "https://camel.example.test";
+const SIGNING_SECRET = "test-secret";
+const appAuthState = {
+  return_url: "https://private-app.example.test",
+  script_name: "private-app",
+  required_org_id: "org-1",
+};
 
-function constraints(expiresAt: number | null = Date.now() + 60 * 60 * 1000) {
+function constraints(expiresAt = Date.now() + 60 * 60 * 1000) {
   return {
     auth_source: "enterprise_oidc" as const,
     user_email: "person@example.com",
@@ -28,13 +39,84 @@ function constraints(expiresAt: number | null = Date.now() + 60 * 60 * 1000) {
   };
 }
 
+async function continueWorkerAuth(
+  state: string | null,
+  session: Partial<SignedSessionData> = {},
+  envOverrides: Record<string, unknown> = {},
+  headers: Record<string, string> = {},
+) {
+  const url = new URL("https://incoming.example.test/auth/worker");
+  if (state !== null) url.searchParams.set("state", state);
+  const sessionCookie = await createSignedSessionCookie({
+    user_id: "user-1",
+    org_id: "org-2",
+    workspace_id: null,
+    created_at: Date.now() - 1_000,
+    ...session,
+  }, SIGNING_SECRET, new Request(url));
+  const req = new Request(url, { headers: { ...headers, Cookie: sessionCookie.split(";", 1)[0] } });
+  return handleWorkerAuth({
+    req,
+    url,
+    env: {
+      APP_KV: testEnv.APP_KV,
+      ORG: testEnv.ORG,
+      USER: testEnv.USER,
+      TOKEN_SIGNING_SECRET: SIGNING_SECRET,
+      WORKER_BASE_URL: `${MAIN_APP_ORIGIN}/`,
+      ...envOverrides,
+    } as RouteContext["env"],
+    ctx: {} as ExecutionContext,
+    match: url.pathname.match(/^\/auth\/worker$/)!,
+  });
+}
+
+async function expectAuthErrorPage(
+  response: Response,
+  status: number,
+  copy: string[],
+  action: { href: string; label: string } = { href: MAIN_APP_ORIGIN, label: "Go to camelAI" },
+) {
+  expect(response.status).toBe(status);
+  expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  expect(response.headers.has("Location")).toBe(false);
+  const body = await response.text();
+  for (const line of copy) expect(body).toContain(line);
+  expect(body.match(/<a\s[^>]*>/g)).toEqual([
+    `<a href="${action.href}" class="btn btn-primary">`,
+  ]);
+  expect(body).toContain(`>${action.label}</a>`);
+}
+
+const wrongOrgTitle = [
+  "DIFFERENT ORGANIZATION",
+  "You’re signed in to a different organization",
+];
+const wrongOrgSsoCopy = [
+  ...wrongOrgTitle,
+  "Your current sign-in doesn’t include the organization this app belongs to. To open the app without signing out here, open it in a private window and sign in to that organization there, or ask your admin for access.",
+];
+const wrongOrgProxyCopy = [
+  ...wrongOrgTitle,
+  "Your account isn’t linked to the organization this app belongs to. Ask your admin to give you access.",
+];
+
+const expiredCopy = [
+  "SIGN-IN TIMED OUT",
+  "Your sign-in timed out",
+  "Reopen the app from its link or bookmark. If you’ve signed in from another tab, it will open right away.",
+  "Sign-in requests expire after 15 minutes.",
+];
+const expiredAction = { href: `${MAIN_APP_ORIGIN}/apps`, label: "View apps" };
+
 describe("private-app constrained sessions", () => {
-  it("keeps auth state available until the authenticated continuation consumes it", async () => {
-    const state = await createAuthState(testEnv.APP_KV, {
-      return_url: "https://private-app.example.test",
-      script_name: "private-app",
-      required_org_id: "org-1",
-    });
+  it("keeps auth state available past one minute until the authenticated continuation consumes it", async () => {
+    const state = crypto.randomUUID();
+    await testEnv.APP_KV.put(`wauth_state:${state}`, JSON.stringify({
+      ...appAuthState,
+      created_at: Date.now() - 61_000,
+    }));
 
     await expect(getAuthState(testEnv.APP_KV, state)).resolves.toMatchObject({
       script_name: "private-app",
@@ -64,6 +146,120 @@ describe("private-app constrained sessions", () => {
       "/auth/worker?state=state-1",
     );
     expect(kvGet).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing", "unknown", "expired"])("shows a recovery page for %s state", async (problem) => {
+    const state = problem === "missing" ? null : crypto.randomUUID();
+    if (problem === "expired") {
+      await testEnv.APP_KV.put(`wauth_state:${state}`, JSON.stringify({
+        ...appAuthState,
+        created_at: Date.now() - 901_000,
+      }));
+    }
+
+    await expectAuthErrorPage(await continueWorkerAuth(state), 400, expiredCopy, expiredAction);
+  });
+
+  it.each([true, false])("checks target SSO for a member of a different enterprise org (enabled: %s)", async (enabled) => {
+    const state = await createAuthState(testEnv.APP_KV, appAuthState);
+    const isMember = vi.fn(async () => true);
+    const getOrg = vi.fn(() => ({
+      isMember,
+      getInfo: async () => ({ slug: "app-org", billing_status: "enterprise" }),
+      getSsoConfig: async () => ({ enabled }),
+    }));
+    const response = await continueWorkerAuth(state, constraints(), {
+      ORG: { idFromName: (id: string) => id, get: getOrg },
+    });
+
+    expect(getOrg).toHaveBeenCalledWith(appAuthState.required_org_id);
+    expect(isMember).toHaveBeenCalledExactlyOnceWith("user-1");
+    if (enabled) {
+      expect(response.status).toBe(302);
+      const location = new URL(response.headers.get("Location")!);
+      expect(location.origin).toBe("https://incoming.example.test");
+      expect(location.pathname).toBe("/sso/app-org");
+      expect(getSafeSsoRedirect(location.searchParams.get("redirect"))).toBe(`/auth/worker?state=${state}`);
+    } else {
+      await expectAuthErrorPage(response, 403, wrongOrgSsoCopy);
+    }
+    await expect(getAuthState(testEnv.APP_KV, state)).resolves.toMatchObject(appAuthState);
+  });
+
+  it.each(["non-member", "lookup error"])("uses the wrong-organization page on %s", async problem => {
+    const state = await createAuthState(testEnv.APP_KV, appAuthState);
+    const target = {
+      isMember: vi.fn(async () => problem !== "non-member"),
+      getInfo: vi.fn(async () => ({ slug: "private-org", billing_status: "enterprise" })),
+      getSsoConfig: vi.fn(async () => {
+        if (problem === "lookup error") throw new Error("SSO config unavailable");
+        return { enabled: true };
+      }),
+    };
+    const response = await continueWorkerAuth(state, constraints(), {
+      ORG: {
+        idFromName: (id: string) => id,
+        get: (id: string) => id === appAuthState.required_org_id ? target : { getInfo: async () => ({ name: "My org" }) },
+      },
+    });
+    await expectAuthErrorPage(response, 403, [...wrongOrgSsoCopy, "My org"]);
+    expect(target.isMember).toHaveBeenCalledExactlyOnceWith("user-1");
+    expect(target.getInfo).toHaveBeenCalledTimes(problem === "non-member" ? 0 : 1);
+    expect(target.getSsoConfig).toHaveBeenCalledTimes(problem === "non-member" ? 0 : 1);
+    await expect(getAuthState(testEnv.APP_KV, state)).resolves.toMatchObject(appAuthState);
+  });
+
+  it("shows the wrong-organization page for a proxy identity mapped to another org", async () => {
+    const state = await createAuthState(testEnv.APP_KV, appAuthState);
+    const issuer = "pomerium.example.test";
+    const email = "person@example.com";
+    const mappingKey = `pomerium:org:${issuer}:group:other-org`;
+    await testEnv.APP_KV.put(mappingKey, "org-2");
+    const { token, publicJwk } = await createPomeriumJwt({
+      iss: issuer,
+      aud: issuer,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      sub: "person",
+      email,
+      groups: ["camelai-office-other-org"],
+    });
+    const jwksUrl = `https://${issuer}/jwks`;
+    const get = vi.fn((key: string, type?: "json") =>
+      type === "json" ? testEnv.APP_KV.get(key, type) : testEnv.APP_KV.get(key));
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ keys: [publicJwk] })));
+    try {
+      const response = await continueWorkerAuth(state, {
+        auth_source: "pomerium",
+        user_email: email,
+      }, {
+        APP_KV: { get },
+        POMERIUM_ISSUER: issuer,
+        POMERIUM_AUDIENCE: issuer,
+        POMERIUM_JWKS_URL: jwksUrl,
+        POMERIUM_ORG_GROUP_PREFIX: "camelai-office-",
+      }, { "X-Pomerium-Jwt-Assertion": token });
+      expect(get).toHaveBeenCalledWith(mappingKey);
+      await expectAuthErrorPage(response, 403, wrongOrgProxyCopy);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await expect(getAuthState(testEnv.APP_KV, state)).resolves.toMatchObject(appAuthState);
+  });
+
+  it("sends an invalidated session to login even when it belongs to another organization", async () => {
+    const state = await createAuthState(testEnv.APP_KV, appAuthState);
+    const response = await continueWorkerAuth(state, constraints(), {
+      USER: {
+        idFromName: (id: string) => id,
+        get: () => ({ getSessionInvalidatedAt: async () => Date.now() }),
+      },
+    });
+
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("Location")!);
+    expect(location.pathname).toBe("/login");
+    expect(location.searchParams.get("redirect")).toBe(`/auth/worker?state=${state}`);
+    await expect(getAuthState(testEnv.APP_KV, state)).resolves.toMatchObject(appAuthState);
   });
 
   it("binds one-time tokens to the exact dispatcher callback origin", () => {
@@ -96,6 +292,19 @@ describe("private-app constrained sessions", () => {
       sso_config_version: 3,
     });
     await expect(validateAndConsumeAuthToken(testEnv.APP_KV, token)).resolves.toBeNull();
+  });
+
+  it("sets the one-time token KV lifetime to 60 seconds", async () => {
+    const put = vi.fn();
+    const token = await createWorkerAuthToken({ put } as unknown as KVNamespace, {
+      user_id: "user-1",
+      org_id: "org-1",
+      state: "state-1",
+      script_name: "private-app",
+      callback_origin: "https://private-app.example.test",
+      ...constraints(),
+    });
+    expect(put).toHaveBeenCalledWith(`wauth_token:${token}`, expect.any(String), { expirationTtl: 60 });
   });
 
   it("rejects legacy unversioned and expired dispatcher sessions", async () => {

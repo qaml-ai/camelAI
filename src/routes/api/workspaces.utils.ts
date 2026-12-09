@@ -1,3 +1,4 @@
+import { canSelectTabWorkspace, requestTabWorkspace } from "@/lib/tab-workspace.server";
 import type { AppLoadContext } from 'react-router';
 import { getSession } from '@/lib/auth.server';
 import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
@@ -118,6 +119,13 @@ export async function requireWorkspaceAccess(
   const isCrossOrgWorkspace = workspace.org_id !== sessionContext.session.org_id;
   if (isCrossOrgWorkspace) {
     if (!(await isSuperuser())) {
+      // A native file/image GET names the workspace in its path. A tab
+      // pinned through fetch already has an effective org and must match it.
+      if (!options.requireWrite && (request.method === "GET" || request.method === "HEAD") &&
+          !requestTabWorkspace(request) &&
+          await canSelectTabWorkspace(request, env, sessionContext.session, workspace.org_id, workspaceId)) {
+        return { userId: sessionContext.session.user_id, orgId: workspace.org_id, workspaceId, access };
+      }
       throw Response.json({ error: 'Workspace not found' }, { status: 404 });
     }
     if (options.requireWrite) {

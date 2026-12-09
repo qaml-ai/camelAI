@@ -754,6 +754,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       );
       if (integrationType === 'remote_mcp' && config.auth_type === 'oauth') {
         const params = new URLSearchParams({
+          workspaceId,
           integration_id: integrationId,
           redirect: '/connections',
         });
@@ -873,6 +874,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         );
         if (authType === 'oauth2') {
           const params = new URLSearchParams({
+            workspaceId,
             integration_id: integrationId,
             redirect: '/connections',
           });

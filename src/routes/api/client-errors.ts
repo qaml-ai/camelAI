@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
+import { requestTabWorkspace } from "@/lib/tab-workspace.server";
 import { getSession } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
 import {
@@ -59,7 +60,10 @@ export async function action({ request, context }: ActionFunctionArgs) {
   }
 
   const env = getEnv(context);
-  const session = await getSession(request, context).catch(() => null);
+  const session = await getSession(request, context).catch((error: unknown) => {
+    if (error instanceof Response && requestTabWorkspace(request)) throw error;
+    return null;
+  });
   if (!session?.session) {
     return new Response(null, { status: 204 });
   }

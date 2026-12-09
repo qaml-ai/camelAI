@@ -39,7 +39,14 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("runtime thread seed", () => {
   it("keeps successful token and history", async () => {
-    expect(await load()).toMatchObject({ seed: { token: token.token, page }, error: null });
+    expect(await load()).toMatchObject({ seed: { token: token.token, page, previewVersion: 0 }, error: null });
+  });
+  it("includes the version read with the saved preview, even without an agent", async () => {
+    const getThreadUiState = vi.fn(async () => ({ preview: { tabs: [], activeTabId: null }, previewVersion: 13 }));
+    const org = { ...env.ORG, get: () => ({ getThreadUiState, getThread: async () => null }) };
+    const { seed } = await loadRuntimeThreadSeed({ ORG: org } as never, { ...input, row: { agentId: null } } as never);
+    expect(seed.previewVersion).toBe(13);
+    expect(getThreadUiState).toHaveBeenCalledTimes(1);
   });
   it("retries a timed out GET once immediately within the 12s budget", async () => {
     history.mockImplementationOnce((_env, _id, options) => waitForAbort(options.signal));

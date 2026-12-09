@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from './+types/invitations.$orgId.$invitationId';
 import { getEnv } from '@/lib/cloudflare.server';
 import { getAuthEnv } from '@/lib/auth-helpers';
@@ -10,6 +11,8 @@ import {
   switchSessionOrg,
 } from '@/lib/auth-do';
 import { requireAccessMappedOrg } from '@/lib/cloudflare-access-auth.server';
+
+export { tabWorkspaceActionHeaders as headers } from "@/lib/tab-workspace";
 
 export async function loader({ params, context }: Route.LoaderArgs) {
   try {
@@ -115,7 +118,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         org: { id: invitation.org.id, name: invitation.org.name },
         workspace: workspaceId ? { id: workspaceId } : null,
       },
-      { headers: { 'Set-Cookie': createSessionCookieHeader(signedToken, request) } }
+      { headers: { ...tabWorkspaceHeaders(orgId, workspaceId), 'Set-Cookie': createSessionCookieHeader(signedToken, request) } }
     );
   } catch (error) {
     if (error instanceof Response) return error;

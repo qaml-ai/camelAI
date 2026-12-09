@@ -11,10 +11,10 @@ const target: Extract<PreviewTarget, { kind: "file" }> = {
 describe("scratch files in the preview panel", () => {
   it("previews through the thread's files route, raw and as text, on chiridion's origin", () => {
     const descriptor = getFilePreviewUrlDescriptor(target);
-    expect(buildRawFilePreviewRoute(descriptor)).toBe("/api/threads/t1/files/workspace/out/q3%20report.html");
+    expect(buildRawFilePreviewRoute(descriptor)).toBe("/api/threads/t1/files/workspace/out/q3%20report.html?workspaceId=ws1");
     const text = buildTextPreviewUrls(descriptor, { refreshKey: 2, maxLines: 50 });
-    expect(text.initialUrl).toBe("/api/threads/t1/files/workspace/out/q3%20report.html?text=initial&maxLines=50&v=2");
-    expect(text.fullUrl).toBe("/api/threads/t1/files/workspace/out/q3%20report.html?text=full");
+    expect(text.initialUrl).toBe("/api/threads/t1/files/workspace/out/q3%20report.html?workspaceId=ws1&text=initial&maxLines=50&v=2");
+    expect(text.fullUrl).toBe("/api/threads/t1/files/workspace/out/q3%20report.html?workspaceId=ws1&text=full");
   });
 
   it("keeps a scratch target through the panel's coercion, and gives it its own tab id", () => {

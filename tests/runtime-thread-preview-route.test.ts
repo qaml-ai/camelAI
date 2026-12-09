@@ -34,12 +34,13 @@ describe("GET /api/threads/:id/preview", () => {
         activeTabId: "app:shop",
       },
       previewVersion: 4,
+      agentAdditions: {},
     });
   });
 
   it("answers no tabs for a thread that saved none", async () => {
     getThreadUiState.mockResolvedValue(null);
     const response = await loader({ request: new Request("https://camelai.test/api/threads/t1/preview"), context: {}, params: { id: "t1" } } as never) as Response;
-    expect(await response.json()).toEqual({ preview: { tabs: [], activeTabId: null }, previewVersion: 0 });
+    expect(await response.json()).toEqual({ preview: { tabs: [], activeTabId: null }, previewVersion: 0, agentAdditions: {} });
   });
 });

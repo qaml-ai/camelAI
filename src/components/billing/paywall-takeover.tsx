@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useFetcher } from "react-router";
+import { useFetcher, useNavigate } from "react-router";
 import {
   PlanPicker,
   type PlanPickerCta,
@@ -63,6 +63,7 @@ export function PaywallTakeover({
   const [byokDialogOpen, setByokDialogOpen] = useState(false);
   const [paygChoiceOpen, setPaygChoiceOpen] = useState(false);
   const [showProviderError, setShowProviderError] = useState(true);
+  const navigate = useNavigate();
   const checkoutFetcher = useFetcher<{
     checkoutUrl?: string;
     redirectTo?: string;
@@ -102,11 +103,9 @@ export function PaywallTakeover({
     if (checkoutFetcher.state !== "idle") {
       return;
     }
-    const nextUrl =
-      checkoutFetcher.data?.checkoutUrl ?? checkoutFetcher.data?.redirectTo;
-    if (!nextUrl) return;
-    window.location.assign(nextUrl);
-  }, [checkoutFetcher.data, checkoutFetcher.state]);
+    if (checkoutFetcher.data?.checkoutUrl) window.location.assign(checkoutFetcher.data.checkoutUrl);
+    else if (checkoutFetcher.data?.redirectTo) void navigate(checkoutFetcher.data.redirectTo);
+  }, [checkoutFetcher.data, checkoutFetcher.state, navigate]);
 
   useEffect(() => {
     if (providerFetcher.state !== "idle" || !providerFetcher.data?.success) {

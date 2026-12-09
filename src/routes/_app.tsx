@@ -1,3 +1,4 @@
+import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
 import {
   Outlet,
   redirect,
@@ -275,6 +276,7 @@ export default function AppLayout() {
     embedMode,
   } =
     useLoaderData<typeof loader>();
+  useTabWorkspaceFromLoader(authState, authState.currentOrg?.id, authState.currentWorkspace?.id);
   return (
     <SidebarProvider defaultOpen={defaultSidebarOpen}>
       <ChatGroupsProvider disableLiveStatus={embedMode}>

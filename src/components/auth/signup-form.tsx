@@ -13,6 +13,7 @@ import { FullLogo } from "@/components/ui/logo";
 import { OAuthButtons, OAuthDivider } from "@/components/auth/oauth-buttons";
 import { TurnstileWidget } from "@/components/auth/turnstile-widget";
 import { trackMarketingEventOnce } from "@/lib/marketing-attribution.client";
+import { requiresDocumentNavigation } from "@/lib/safe-redirect";
 
 const inspirationalPrompts = [
   "Alert me in Slack whenever someone signs up with a .edu email address",
@@ -59,17 +60,18 @@ export function SignupForm({
 
   // Navigate on successful signup
   useEffect(() => {
-    const redirectTarget = fetcher.data?.redirect as string | undefined;
-    if (fetcher.state === "idle" && redirectTarget) {
-      navigate(redirectTarget);
-      return;
-    }
-    if (fetcher.state === "idle" && fetcher.data && !fetcher.data.error) {
+    if (fetcher.state !== "idle" || !fetcher.data) return;
+    const redirectTarget = fetcher.data.redirect as string | undefined;
+    if (!redirectTarget) {
+      if (fetcher.data.error) return;
       void trackMarketingEventOnce("sign_up", signupAttemptId.current, {
         method: "email",
       });
-      navigate(redirectTo);
     }
+
+    const target = redirectTarget || redirectTo;
+    if (requiresDocumentNavigation(target)) window.location.assign(target);
+    else navigate(target);
   }, [fetcher.state, fetcher.data, navigate, redirectTo]);
 
   useLayoutEffect(() => {

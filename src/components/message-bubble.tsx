@@ -1,5 +1,6 @@
 'use client';
 
+import { withScratchWorkspace } from "@/components/chat-file-preview/file-preview-urls";
 import { AlertCircle, Copy, Check, GitFork } from 'lucide-react';
 import type { AtMentionEntity, Message, ContentBlock, ToolResultBlock, ToolUseBlock, LlmModel, LlmProvider } from '@/types';
 import { Button } from '@/components/ui/button';
@@ -389,7 +390,7 @@ export function ContentBlockRenderer({
           <div className="flex flex-col items-start gap-1">
             <FilePreviewChip
               filename={block.name}
-              previewUrl={block.href}
+              previewUrl={withScratchWorkspace(block.href, workspaceId)}
               contentType={block.contentType}
               fileSize={block.size}
               previewTarget={

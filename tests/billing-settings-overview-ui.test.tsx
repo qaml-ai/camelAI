@@ -12,12 +12,14 @@ const testState = vi.hoisted(() => ({
     submit: vi.fn(),
   },
   revalidate: vi.fn(),
+  navigate: vi.fn(),
 }));
 
 vi.mock("react-router", () => ({
   Form: (props: ComponentProps<"form">) => <form {...props} />,
   redirect: vi.fn(),
   useFetcher: () => testState.fetcher,
+  useNavigate: () => testState.navigate,
   useLoaderData: () => testState.loaderData.current,
   useRevalidator: () => ({
     state: "idle",

@@ -35,6 +35,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertCircle, ExternalLink, Key } from 'lucide-react';
 
 interface EditConnectionDialogProps {
+  workspaceId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   connection: Integration;
@@ -81,6 +82,7 @@ const applyDefaults = (
 };
 
 export function EditConnectionDialog({
+  workspaceId,
   open,
   onOpenChange,
   connection,
@@ -419,6 +421,7 @@ export function EditConnectionDialog({
                 type="button"
                 onClick={() => {
                   window.location.href = `/api/integrations/remote_mcp/oauth?${new URLSearchParams({
+                    workspaceId,
                     integration_id: connection.id,
                     redirect: '/connections',
                   }).toString()}`;

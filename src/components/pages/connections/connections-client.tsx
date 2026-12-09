@@ -191,7 +191,7 @@ export default function ConnectionsClient({
   workspaceCreatedAt,
 }: ConnectionsClientProps) {
   const navigate = useNavigate();
-  const { currentOrg, currentWorkspace, orgs } = useAuthData();
+  const { currentOrg, orgs } = useAuthData();
   const revalidator = useRevalidator();
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -387,12 +387,12 @@ export default function ConnectionsClient({
   const startReauth = useCallback(
     (connection: ConnectionListItem) => {
       window.location.href = `/api/integrations/${encodeURIComponent(oauthRouteType(connection.integration_type))}/oauth?${new URLSearchParams({
-        workspace_id: currentWorkspace?.id ?? "",
+        workspaceId,
         integration_id: connection.id,
         redirect: "/connections",
       }).toString()}`;
     },
-    [currentWorkspace?.id],
+    [workspaceId],
   );
 
   useLayoutEffect(() => {
@@ -533,7 +533,7 @@ export default function ConnectionsClient({
   const handleAddClick = (type: string) => {
     const definition = connectionTypes.find((candidate) => candidate.type === type);
     if (hasManagedOAuthFlow(definition) && type !== "discord_channel") {
-      window.location.href = `/api/integrations/${encodeURIComponent(oauthRouteType(type))}/oauth?redirect=/connections`;
+      window.location.href = `/api/integrations/${encodeURIComponent(oauthRouteType(type))}/oauth?${new URLSearchParams({ workspaceId, redirect: "/connections" })}`;
       return;
     }
 
@@ -802,6 +802,7 @@ export default function ConnectionsClient({
         >
           {selectedItem ? (
             <ConnectionPanel
+              workspaceId={workspaceId}
               item={selectedItem}
               isAdmin={isAdmin}
               otherWorkspacesCount={otherWorkspaces.length}
@@ -844,6 +845,7 @@ export default function ConnectionsClient({
           </SheetDescription>
           {selectedItem ? (
             <ConnectionPanel
+              workspaceId={workspaceId}
               item={selectedItem}
               isAdmin={isAdmin}
               otherWorkspacesCount={otherWorkspaces.length}
@@ -970,6 +972,7 @@ export default function ConnectionsClient({
 
       {selectedType ? (
         <AddConnectionDialog
+          workspaceId={workspaceId}
           open={addDialogOpen}
           onOpenChange={handleAddDialogOpenChange}
           connectionType={selectedType}
@@ -980,6 +983,7 @@ export default function ConnectionsClient({
 
       {selectedConnection ? (
         <EditConnectionDialog
+          workspaceId={workspaceId}
           open={editDialogOpen}
           onOpenChange={handleEditDialogOpenChange}
           connection={selectedConnection}

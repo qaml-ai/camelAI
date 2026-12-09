@@ -127,3 +127,73 @@ export function normalizePreviewTabs(
     : (byId.keys().next().value ?? null);
   return { tabs: [...byId.values()], activeTabId: active };
 }
+
+export type PreviewSession = ReturnType<typeof normalizePreviewTabs>;
+
+export type PreviewOperation =
+  | { op: "open"; target: PreviewTarget; activate: boolean }
+  | { op: "close" | "select"; tabId: string }
+  | { op: "clear" };
+
+export function parsePreviewOperation(body: unknown): PreviewOperation | null {
+  if (!body || typeof body !== "object") return null;
+  const fields = body as Record<string, unknown>;
+  switch (fields.op) {
+    case "open":
+      return fields.target && typeof fields.target === "object" && typeof fields.activate === "boolean"
+        ? { op: "open", target: fields.target as PreviewTarget, activate: fields.activate }
+        : null;
+    case "close":
+    case "select":
+      return typeof fields.tabId === "string" ? { op: fields.op, tabId: fields.tabId } : null;
+    case "clear":
+      return { op: "clear" };
+    default:
+      return null;
+  }
+}
+
+/** Both the optimistic browser edit and the synchronous OrgDO edit use the same rules. */
+export function applyPreviewOperation(
+  current: PreviewSession, operation: PreviewOperation, workspaceId: string, threadId: string,
+  fromAgent = false,
+): PreviewSession {
+  if (operation.op === "clear") return { tabs: [], activeTabId: null };
+  if (operation.op === "open") {
+    const [target] = normalizePreviewTabs([operation.target], null, workspaceId, threadId).tabs;
+    if (!target) return current;
+    const id = getPreviewTabId(target);
+    const existing = current.tabs.find(tab => getPreviewTabId(tab) === id);
+    if (!existing && current.tabs.length >= MAX_PREVIEW_TABS) return current;
+    const activeTabId = operation.activate ? id : current.activeTabId ?? id;
+    if (!fromAgent && activeTabId === current.activeTabId && existing && JSON.stringify(existing) === JSON.stringify(target)) {
+      return current;
+    }
+    const tabs = existing
+      ? current.tabs.map(tab => getPreviewTabId(tab) === id ? target : tab)
+      : [...current.tabs, target];
+    return { tabs, activeTabId };
+  }
+  const index = current.tabs.findIndex(tab => getPreviewTabId(tab) === operation.tabId);
+  if (index < 0) return current;
+  if (operation.op === "select") {
+    return current.activeTabId === operation.tabId ? current : { ...current, activeTabId: operation.tabId };
+  }
+  const tabs = current.tabs.filter((_, i) => i !== index);
+  const neighbor = tabs[index] ?? tabs[index - 1];
+  const fallback = neighbor ? getPreviewTabId(neighbor) : null;
+  return { tabs, activeTabId: current.activeTabId === operation.tabId ? fallback : current.activeTabId };
+}
+
+/** Addition versions let a run-end read distinguish a js_exec deploy from another user's open. */
+export function agentPreviewAdditions(preview: Record<string, unknown> | null | undefined): Record<string, number> {
+  const additions = preview?.agentAdditions;
+  if (!additions || typeof additions !== "object") return {};
+  return Object.fromEntries(Object.entries(additions).filter((entry): entry is [string, number] =>
+    typeof entry[1] === "number" && Number.isSafeInteger(entry[1])));
+}
+
+export function retainedAgentPreviewAdditions(preview: Record<string, unknown> | null | undefined, tabs: PreviewTarget[]) {
+  const ids = new Set(tabs.map(getPreviewTabId));
+  return Object.fromEntries(Object.entries(agentPreviewAdditions(preview)).filter(([id]) => ids.has(id)));
+}

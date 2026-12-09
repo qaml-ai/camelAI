@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   redirect,
   useFetcher,
+  useNavigate,
   useLoaderData,
   useSearchParams,
 } from "react-router";
@@ -768,6 +769,7 @@ function ManagePlanView({
   byokProviderLabel: string | null;
   onBack: () => void;
 }) {
+  const navigate = useNavigate();
   const fetcher = useFetcher<{
     checkoutUrl?: string;
     billingPortalUrl?: string;
@@ -815,24 +817,14 @@ function ManagePlanView({
 
   useEffect(() => {
     if (fetcher.state !== "idle") return;
-    const nextUrl =
-      fetcher.data?.checkoutUrl ??
-      fetcher.data?.billingPortalUrl ??
-      fetcher.data?.redirectTo;
-    if (nextUrl) {
-      window.location.assign(nextUrl);
-      return;
+    const externalUrl = fetcher.data?.checkoutUrl ?? fetcher.data?.billingPortalUrl;
+    if (externalUrl) {
+      window.location.assign(externalUrl);
+    } else if (fetcher.data?.redirectTo || fetcher.data?.planChanged || fetcher.data?.success) {
+      onBack();
+      void navigate(fetcher.data.redirectTo ?? "/settings/organization/billing");
     }
-    if (fetcher.data?.planChanged) {
-      window.location.assign(
-        fetcher.data.redirectTo ?? "/settings/organization/billing",
-      );
-      return;
-    }
-    if (fetcher.data?.success) {
-      window.location.assign("/settings/organization/billing");
-    }
-  }, [fetcher.data, fetcher.state]);
+  }, [fetcher.data, fetcher.state, navigate, onBack]);
 
   return (
     <div className="space-y-6">

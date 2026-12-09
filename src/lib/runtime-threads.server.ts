@@ -5,6 +5,8 @@
  * access, thread in workspace) and returns its runtime row.
  */
 import type { AppLoadContext } from "react-router";
+import { requestTabWorkspace, resolveTabWorkspace } from "./tab-workspace.server";
+import { getWorkspaceOrgId } from "./workspace-org.server";
 import { requireSession } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
@@ -52,11 +54,18 @@ export async function requireRuntimeThreadAccess(
   const { session } = await requireSession(request, loadContext);
   const id = threadId?.trim();
   if (!id) throw json("Thread ID required", 400);
-  const orgId = session.org_id;
+  let orgId = session.org_id;
   const workspace = workspaceId?.trim() || session.workspace_id;
   if (!orgId || !workspace) throw json("No workspace selected", 400);
   const env = getEnv(loadContext);
   const authEnv = getAuthEnv(env);
+  // Native file links and private-runtime reads carry their workspace in the
+  // URL. A different org's cookie still has to authorize that target.
+  if (request.method === "GET" && workspaceId && workspaceId !== session.workspace_id && !requestTabWorkspace(request)) {
+    const targetOrg = await getWorkspaceOrgId(env, workspaceId);
+    const effective = await resolveTabWorkspace(request, env, session, { orgId: targetOrg, workspaceId });
+    orgId = effective.org_id;
+  }
   const access = (await authEnv.ORG.get(authEnv.ORG.idFromName(orgId))
     .validateChatWebSocketAccess(session.user_id, workspace, id)) as OrgChatWebSocketAccessResult;
   if (!access.ok) {
@@ -115,7 +124,7 @@ export async function loadRuntimeThreadSeed(
   input: { orgId: string; workspaceId: string; threadId: string; userId: string; row: ThreadRuntimeRecord },
 ): Promise<{ seed: RuntimeThreadSeed; error: string | null }> {
   const org = env.ORG.get(env.ORG.idFromName(input.orgId)) as unknown as {
-    getThreadUiState(threadId: string): Promise<{ preview: Record<string, unknown> | null } | null>;
+    getThreadUiState(threadId: string): Promise<{ preview: Record<string, unknown> | null; previewVersion: number } | null>;
   };
   const row = input.row.runtimeVersion === "v2" || !input.row.agentId || typeof ensureLegacyThreadPromotedToV2 !== "function"
     ? input.row
@@ -169,6 +178,7 @@ export async function loadRuntimeThreadSeed(
       page: reads.page ? { entries: reads.page.entries, next: reads.page.next } : null,
       previewTabs,
       activeTabId,
+      previewVersion: uiState?.previewVersion ?? 0,
       startError: startErrorStillCurrent(startError, reads.page?.entries ?? []),
     },
     error: reads.error,

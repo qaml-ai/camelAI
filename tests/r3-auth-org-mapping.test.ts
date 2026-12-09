@@ -61,7 +61,7 @@ vi.mock("../workers/main/src/workspace-status-stream.js", () => ({
   bridgeWorkspaceStatusStream: bridgeWorkspaceStatusStreamMock,
 }));
 
-const { requireOrgAdmin } = await import("@/lib/auth.server");
+const { getAuthContext, requireOrgAdmin } = await import("@/lib/auth.server");
 const { handleWorkspaceStatusStream } = await import(
   "../workers/main/src/routes/status-stream"
 );
@@ -97,6 +97,10 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
     };
 
     const makeOrgStub = (orgId: string) => ({
+      isMember: async () => true,
+      getWorkspaceAccessContext: async (id: string) => ({
+        workspace: { id, org_id: orgId, archived: false }, access: "full",
+      }),
       getAuthContextBootstrap: vi.fn(async () => ({
         info: { id: orgId, name: `Org ${orgId}`, slug: orgId, archived: false },
         member: { user_id: "user_1", role: "admin", joined_at: Date.now() },
@@ -129,6 +133,20 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
     vi.clearAllMocks();
     validateSessionMapsToOrgMock.mockResolvedValue("valid");
     requireAccessMappedOrgMock.mockResolvedValue(null);
+  });
+
+  it("uses the cookie default if a validated workspace disappears during bootstrap", async () => {
+    setupEnv({ user_id: "user_1", org_id: "org_1", workspace_id: "ws_1", created_at: Date.now() },
+      [{ org_id: "org_1", role: "admin" }]);
+    // The targeted RPC sees ws_removed. The full bootstrap and subsequent
+    // workspace record read see only ws_1, as after a concurrent archival.
+    const request = new Request("https://camelai.test/settings", {
+      headers: { "X-Camel-Org": "org_1", "X-Camel-Workspace": "ws_removed" },
+    });
+    const auth = await getAuthContext(request, {} as never);
+    expect(auth?.session.workspace_id).toBe("ws_1");
+    expect(auth?.currentWorkspace?.id).toBe("ws_1");
+    expect(auth?.resignedSessionCookie).toBeUndefined();
   });
 
   it("enforces requireAccessMappedOrg when targeting a non-current org", async () => {

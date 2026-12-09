@@ -1415,22 +1415,40 @@ export async function handleWorkerRequest(
   }
 
   // Private worker - check session
+  // Only a navigation (a page, an iframe, a top-level form post) can follow the
+  // sign-in redirect. fetch/XHR/EventSource get a 401 instead, with no KV writes:
+  // N open tabs polling after a session expiry would otherwise mint N sign-in
+  // states per poll and still fail as an opaque cross-origin redirect. Older
+  // browsers omit Sec-Fetch-Mode, including on form posts that accept HTML.
+  const fetchMode = request.headers.get('Sec-Fetch-Mode');
+  const canRedirectToAuth = fetchMode === 'navigate' ||
+    (fetchMode === null && (request.method === 'GET' || request.method === 'HEAD' ||
+      (request.headers.get('Accept') ?? '').toLowerCase().includes('text/html')));
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
   if (dispatcherSessionId) {
     // Validate dispatcher session
-    const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
+    const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId, {
+      deleteInvalid: canRedirectToAuth,
+    });
     if (session && session.org_id === accessInfo.org_id) {
       try {
         if (await validateWorkerSessionForOrg(env, session, accessInfo.org_id)) {
           return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
         }
-        await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
+        if (canRedirectToAuth) await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
       } catch (error) {
         console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
         return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
       }
     }
+  }
+
+  if (!canRedirectToAuth) {
+    return Response.json({ error: 'Sign in required' }, {
+      status: 401,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   }
 
   // No valid app session - redirect through the main app to mint a host-only

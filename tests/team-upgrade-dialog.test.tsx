@@ -7,6 +7,7 @@ const { toastErrorMock } = vi.hoisted(() => ({
   toastErrorMock: vi.fn(),
 }))
 
+const navigateMock = vi.fn()
 const fetcherSubmitMock = vi.fn()
 const fetcherStateRef: { state: "idle" | "submitting"; data: unknown } = {
   state: "idle",
@@ -14,6 +15,7 @@ const fetcherStateRef: { state: "idle" | "submitting"; data: unknown } = {
 }
 
 vi.mock("react-router", () => ({
+  useNavigate: () => navigateMock,
   useFetcher: () => ({
     state: fetcherStateRef.state,
     data: fetcherStateRef.data,
@@ -49,6 +51,7 @@ function resetFetcher() {
   fetcherStateRef.state = "idle"
   fetcherStateRef.data = undefined
   fetcherSubmitMock.mockClear()
+  navigateMock.mockClear()
   toastErrorMock.mockClear()
 }
 
@@ -152,12 +155,6 @@ describe("TeamUpgradeDialog", () => {
 
   it("redirects back to /settings/organization/team when the fetcher returns planChanged", () => {
     const onOpenChange = vi.fn()
-    const assignMock = vi.fn()
-    const originalLocation = window.location
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: { ...originalLocation, assign: assignMock },
-    })
 
     fetcherStateRef.state = "idle"
     fetcherStateRef.data = { planChanged: true }
@@ -172,22 +169,12 @@ describe("TeamUpgradeDialog", () => {
     )
 
     expect(onOpenChange).toHaveBeenCalledWith(false)
-    expect(assignMock).toHaveBeenCalledWith("/settings/organization/team")
+    expect(navigateMock).toHaveBeenCalledWith("/settings/organization/team")
 
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: originalLocation,
-    })
   })
 
   it("redirects back to /settings/organization/team when the update succeeds", () => {
     const onOpenChange = vi.fn()
-    const assignMock = vi.fn()
-    const originalLocation = window.location
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: { ...originalLocation, assign: assignMock },
-    })
 
     fetcherStateRef.state = "idle"
     fetcherStateRef.data = { success: true }
@@ -202,12 +189,8 @@ describe("TeamUpgradeDialog", () => {
     )
 
     expect(onOpenChange).toHaveBeenCalledWith(false)
-    expect(assignMock).toHaveBeenCalledWith("/settings/organization/team")
+    expect(navigateMock).toHaveBeenCalledWith("/settings/organization/team")
 
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: originalLocation,
-    })
   })
 
   it("toasts the error message when the fetcher returns an error", () => {

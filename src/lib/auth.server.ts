@@ -1,3 +1,11 @@
+import {
+  canSelectTabWorkspace,
+  readRequestWorkspaceAccess,
+  requestTabWorkspace,
+  resolveTabWorkspace,
+  tabWorkspaceUnavailable,
+} from "./tab-workspace.server";
+import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
 import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
 import { redirect, type AppLoadContext } from "react-router";
 import { getEnv } from "./cloudflare.server";
@@ -11,7 +19,6 @@ import type { OrgAuthContextBootstrap } from "../../workers/main/src/auth";
 import type {
   Organization,
   OrgMembership,
-  Workspace,
   WorkspaceAccessLevel,
   WorkspaceWithAccess,
 } from "@/types";
@@ -66,6 +73,7 @@ export interface SessionContext {
   sessionId: string;
   session: Session;
   createdSessionCookie?: string;
+  tabWorkspaceApplied?: boolean;
 }
 
 export interface UserContext extends SessionContext {
@@ -175,16 +183,24 @@ async function getSessionUncached(
   context: AppLoadContext,
   options: { checkInvalidation: boolean },
 ): Promise<SessionContext | null> {
-  const env = getEnv(context);
-  const localBypassSession = await getLocalAuthBypassSession(request, context);
-  if (localBypassSession) {
-    return localBypassSession;
-  }
+  const cookie = await readDefaultSession(request, context, options);
+  if (!cookie) return null;
+  const session = await resolveTabWorkspace(request, getEnv(context), cookie.session);
+  return session === cookie.session ? cookie : { ...cookie, session, tabWorkspaceApplied: true };
+}
 
-  const signedSession = await getSignedSessionFromRequest(
-    request,
-    env.TOKEN_SIGNING_SECRET,
-  );
+async function readDefaultSession(
+  request: Request,
+  context: AppLoadContext,
+  options: { checkInvalidation: boolean },
+): Promise<SessionContext | null> {
+  const env = getEnv(context);
+  const signedSession = await getSignedSessionFromRequest(request, env.TOKEN_SIGNING_SECRET);
+  // An explicit switch signs a real cookie for the local dev user, too.
+  if (signedSession?.user_id !== LOCAL_AUTH_USER_ID) {
+    const bypass = await getLocalAuthBypassSession(request, context);
+    if (bypass) return bypass;
+  }
   if (!signedSession) {
     return tryCreateProxyAuthSessionContext(request, context, env);
   }
@@ -218,13 +234,17 @@ async function getSessionUncached(
   // The ban check (KV) and the logout-invalidation check (UserDO) are
   // independent reads: run them together, then apply them in the same order
   // (a ban redirects even when the session was also invalidated).
+  const pin = requestTabWorkspace(request);
+  // Full auth normally checks invalidation in its bundled bootstrap. A different
+  // pin must be resolved only after the original session is validated.
+  const differentPin = pin && (pin.orgId !== signedSession.org_id || pin.workspaceId !== signedSession.workspace_id);
   const [banCheck, invalidationCheck] = await Promise.allSettled([
     redirectIfBannedSession(request, context, {
       userId: signedSession.user_id,
       userEmail: signedSession.user_email,
       orgId: signedSession.org_id,
     }),
-    options.checkInvalidation
+    options.checkInvalidation || differentPin
       ? (() => {
           // Check if this session was created before a logout invalidation.
           const authEnv = getAuthEnv(env);
@@ -456,32 +476,6 @@ async function getOrgAuthContextBootstrap(
   );
 }
 
-async function getWorkspaceAccessBootstrap(
-  orgStub: ReturnType<AuthEnv["ORG"]["get"]>,
-  workspaceId: string,
-  userId: string,
-): Promise<{
-  workspaceInfo: Workspace | null;
-  access: WorkspaceAccessLevel;
-}> {
-  const result = await retryTransientDurableObjectRead(
-    "OrgDO.getWorkspaceAccessContext",
-    () =>
-      (
-        orgStub as unknown as {
-          getWorkspaceAccessContext(
-            workspaceId: string,
-            userId: string,
-          ): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }>;
-        }
-      ).getWorkspaceAccessContext(workspaceId, userId),
-  );
-  return {
-    workspaceInfo: result.workspace,
-    access: result.access,
-  };
-}
-
 /**
  * Require authentication - redirects to login if not authenticated
  */
@@ -515,15 +509,6 @@ export async function requireSessionWorkspaceAccess(
 ): Promise<SessionWorkspaceAccessContext> {
   const startedAt = Date.now();
   const env = getEnv(context);
-  const authEnv = getAuthEnv(env);
-  const readWorkspaceAccess = (orgId: string, workspaceId: string, userId: string) => {
-    const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    return Promise.all([
-      getWorkspaceAccessBootstrap(orgStub, workspaceId, userId),
-      orgStub.isMember(userId),
-    ]);
-  };
-
   // The workspace reads only need the ids the signed cookie names, so they
   // start alongside the session's own checks (ban, logout invalidation, SSO)
   // instead of after them. Nothing is decided from them until the session is
@@ -531,12 +516,12 @@ export async function requireSessionWorkspaceAccess(
   // same org, workspace and user; otherwise they are read again.
   const peeked = await getSignedSessionFromRequest(request, env.TOKEN_SIGNING_SECRET).catch(() => null);
   const peekedWorkspaceId = workspaceIdOverride ?? peeked?.workspace_id;
-  const speculative =
-    peeked?.org_id && peeked.user_id && peekedWorkspaceId
-      ? readWorkspaceAccess(peeked.org_id, peekedWorkspaceId, peeked.user_id)
-      : null;
-  // Settled below when used; never an unhandled rejection when not.
-  speculative?.catch(() => {});
+  const pin = requestTabWorkspace(request);
+  if (peeked && peekedWorkspaceId && (!pin || (pin.orgId === peeked.org_id && pin.workspaceId === peeked.workspace_id))) {
+    // The validated path below reuses the request-scoped promise if all ids
+    // match. Only speculate for the cookie default, never an unvalidated pin.
+    void readRequestWorkspaceAccess(request, env, peeked.org_id, peekedWorkspaceId, peeked.user_id).catch(() => {});
+  }
 
   const sessionContext = await requireSession(request, context);
   if (options.timings) options.timings.session = Date.now() - startedAt;
@@ -552,28 +537,8 @@ export async function requireSessionWorkspaceAccess(
     throw Response.json({ error: "No workspace selected" }, { status: 400 });
   }
 
-  const [workspaceAccess, isMember] = await (
-    speculative &&
-    peeked?.org_id === orgId &&
-    peekedWorkspaceId === workspaceId &&
-    peeked?.user_id === userId
-      ? speculative
-      : readWorkspaceAccess(orgId, workspaceId, userId)
-  );
+  const access = await readRequestWorkspaceAccess(request, env, orgId, workspaceId, userId);
   if (options.timings) options.timings.access = Date.now() - startedAt;
-  const { workspaceInfo, access } = workspaceAccess;
-
-  if (
-    !workspaceInfo ||
-    workspaceInfo.archived ||
-    workspaceInfo.org_id !== orgId
-  ) {
-    throw Response.json({ error: "Workspace not found" }, { status: 404 });
-  }
-  if (!isMember) {
-    throw Response.json({ error: "Workspace not found" }, { status: 404 });
-  }
-
   if (access === "none") {
     throw Response.json({ error: "Workspace not found" }, { status: 404 });
   }
@@ -823,7 +788,7 @@ async function getAuthContextUncached(
   if (sessionWorkspaceId && !sessionWorkspaceStillValid) {
     try {
       const sessionWorkspace = await getWorkspace(authEnv, sessionWorkspaceId);
-      if (sessionWorkspace?.org_id === currentOrg.id) {
+      if (sessionWorkspace?.org_id === currentOrg.id && !sessionWorkspace.archived) {
         const accessLevel = await retryTransientDurableObjectRead(
           "OrgDO.getWorkspaceAccess",
           () =>
@@ -874,6 +839,17 @@ async function getAuthContextUncached(
   const newWorkspaceId = currentWorkspace?.id ?? null;
   let resignedSessionCookie: string | undefined =
     sessionContext.createdSessionCookie;
+  if (newWorkspaceId !== sessionWorkspaceId && requestTabWorkspace(request)) {
+    if (request.method !== "GET" && request.method !== "HEAD") throw tabWorkspaceUnavailable();
+    if (sessionContext.tabWorkspaceApplied) {
+      // Access changed between the pin check and the bootstrap. Restart the
+      // read from the browser default before selecting or signing a fallback.
+      const headers = new Headers(request.headers);
+      headers.delete(TAB_ORG_HEADER);
+      headers.delete(TAB_WORKSPACE_HEADER);
+      return getAuthContext(new Request(request, { headers }), context);
+    }
+  }
   if (newWorkspaceId !== sessionWorkspaceId) {
     resignedSessionCookie = await createSignedSession(
       env.TOKEN_SIGNING_SECRET,
@@ -1029,6 +1005,10 @@ export async function requireWorkspaceAccess(
   }
 
   const env = getEnv(context);
+  if (workspace.org_id !== authContext.session.org_id &&
+      !await canSelectTabWorkspace(request, env, authContext.session, workspace.org_id, workspaceId)) {
+    throw redirect("/");
+  }
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
   const accessLevel = await retryTransientDurableObjectRead(
     "OrgDO.getWorkspaceAccess",

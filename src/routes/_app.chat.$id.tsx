@@ -46,8 +46,8 @@ import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import { modelCatalogEntriesForIds } from "@/lib/model-catalog";
 import { getOrg } from "@/lib/auth-do";
 import { switchSessionOrg, switchSessionWorkspace } from "@/lib/auth-do";
-import { validateSessionIdentityMapsToOrg } from "../../workers/main/src/helpers/proxy-auth-providers";
-import type { ProxyAuthValidationEnv } from "../../workers/main/src/helpers/proxy-auth-core";
+import { canSelectTabWorkspace } from "@/lib/tab-workspace.server";
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import { getChatDebugFlags } from "@/lib/chat-debug-flags";
 import { shouldRevalidateActiveChatRoute } from "@/lib/chat-route-revalidation";
 import { resolveMessageAuthorDisplayName } from "@/lib/message-author";
@@ -621,6 +621,28 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     authContext.user?.id ?? authContext.session?.user_id ?? null;
   const requestedGroupId = url.searchParams.get("group")?.trim() || null;
 
+  async function redirectToWorkspace(targetOrgId: string, targetWorkspaceId: string, destination: URL) {
+    const session = authContext.session;
+    try {
+      if (!await canSelectTabWorkspace(request, env, session, targetOrgId, targetWorkspaceId)) return;
+    } catch (error) {
+      if (!(error instanceof Response) || error.status !== 503) throw error;
+      console.warn("Skipping chat workspace switch while identity proxy validation is unavailable");
+      return;
+    }
+    const token = targetOrgId === session.org_id
+      ? await switchSessionWorkspace(authEnv, session, targetWorkspaceId)
+      : await switchSessionOrg(authEnv, session, targetOrgId, targetWorkspaceId);
+    // React Router's generateSingleFetchRedirectResponse copies these headers
+    // onto the 202 .data response before the client follows the redirect.
+    throw redirect(destination.pathname + destination.search, {
+      headers: {
+        ...tabWorkspaceHeaders(targetOrgId, targetWorkspaceId),
+        "Set-Cookie": createSessionCookieHeader(token, request, getRemainingSessionCookieMaxAge(session)),
+      },
+    });
+  }
+
   if (requestedGroupId && actingUserId) {
     const groupWorkspace = await findAccessibleGroupWorkspace(
       context,
@@ -631,49 +653,12 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       console.error("Failed to resolve chat group workspace:", error);
       return null;
     });
-    if (groupWorkspace && groupWorkspace.id !== workspaceId) {
-      let canSwitch = true;
-      if (groupWorkspace.org_id !== authContext.session.org_id) {
-        // Proxy-backed and enterprise OIDC sessions can be restricted to a
-        // subset of the user's orgs. Never mint a cross-org cookie unless the
-        // identity validator explicitly accepts the target.
-        const proxyValidation = await validateSessionIdentityMapsToOrg(
-          request,
-          env as unknown as ProxyAuthValidationEnv,
-          authContext.session,
-          groupWorkspace.org_id,
-        );
-        if (proxyValidation !== "valid") {
-          canSwitch = false;
-          console.warn(
-            "[proxy-auth] skipped chat group org switch for unmapped org",
-            { orgId: groupWorkspace.org_id, validation: proxyValidation },
-          );
-        }
-      }
-      if (canSwitch) {
-        const signedToken =
-          groupWorkspace.org_id !== authContext.session.org_id
-            ? await switchSessionOrg(
-                authEnv,
-                authContext.session,
-                groupWorkspace.org_id,
-                groupWorkspace.id,
-              )
-            : await switchSessionWorkspace(
-                authEnv,
-                authContext.session,
-                groupWorkspace.id,
-              );
-        throw redirect(`${url.pathname}${url.search}`, {
-          headers: {
-            "Set-Cookie": createSessionCookieHeader(
-              signedToken,
-              request,
-              getRemainingSessionCookieMaxAge(authContext.session),
-            ),
-          },
-        });
+    if (groupWorkspace && groupWorkspace.org_id !== orgId) {
+      // The thread lookup below handles every same-org link. A cross-org
+      // group is a hint only when that workspace contains this thread.
+      const groupOrg = authEnv.ORG.get(authEnv.ORG.idFromName(groupWorkspace.org_id));
+      if ((await groupOrg.getThread(params.id))?.workspace_id === groupWorkspace.id) {
+        await redirectToWorkspace(groupWorkspace.org_id, groupWorkspace.id, url);
       }
     }
   }
@@ -763,6 +748,11 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   // Even for newly created threads, load the persisted thread record so the UI
   // reflects the actual saved model instead of the Sonnet default.
   if (!thread) {
+    const org = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
+    const target = await org.getThread(params.id);
+    if (target && target.workspace_id !== workspaceId) {
+      await redirectToWorkspace(orgId, target.workspace_id, url);
+    }
     throw redirect("/chat");
   }
   const effectiveLlmProviderConfig = getEffectiveLlmProviderConfig(

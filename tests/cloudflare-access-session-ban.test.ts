@@ -22,6 +22,7 @@ const pomeriumAuthMocks = vi.hoisted(() => ({
 const proxyProviderMocks = vi.hoisted(() => ({
   isProxyAuthSource: vi.fn(),
   validateSessionMapsToOrg: vi.fn(),
+  requireProxyMappedOrg: vi.fn(),
 }));
 const banMocks = vi.hoisted(() => ({
   redirectIfBannedSession: vi.fn(),
@@ -187,6 +188,29 @@ describe("Cloudflare Access session ban checks", () => {
       status: 503,
     });
     expect(banMocks.redirectIfBannedSession).not.toHaveBeenCalled();
+  });
+
+  it.each([[403, 409], [503, 503]])("preserves the cookie identity when a different pinned org fails proxy mapping (%i)", async (status, expected) => {
+    const signed = { user_id: "me", org_id: "mapped", workspace_id: "first", created_at: 10, auth_source: "pomerium" };
+    cookiesMocks.getSignedSessionFromRequest.mockResolvedValue(signed);
+    proxyProviderMocks.validateSessionMapsToOrg.mockResolvedValue("valid");
+    proxyProviderMocks.requireProxyMappedOrg.mockResolvedValue(new Response(null, { status }));
+    const env = {
+      USER: { idFromName: String, get: () => ({ getSessionInvalidatedAt: async () => null }) },
+      ORG: { idFromName: String, get: () => ({
+        isMember: async () => true,
+        getWorkspaceAccessContext: async () => ({ workspace: { id: "second", org_id: "other" }, access: "full" }),
+      }) },
+      APP_KV: { get: async () => null },
+    };
+    cloudflareMocks.getEnv.mockReturnValue(env);
+    authHelpersMocks.getAuthEnv.mockReturnValue(env);
+    const request = new Request("https://app.example.com/settings", {
+      method: "POST", headers: { "X-Camel-Org": "other", "X-Camel-Workspace": "second" },
+    });
+    const { getSession } = await import("@/lib/auth.server");
+    await expect(getSession(request, {} as never)).rejects.toMatchObject({ status: expected });
+    expect(proxyProviderMocks.requireProxyMappedOrg).toHaveBeenCalledWith(request, env, expect.objectContaining(signed), "other");
   });
 
   it("accepts Access-created signed sessions that pass read-only revalidation", async () => {

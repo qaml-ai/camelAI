@@ -192,10 +192,12 @@ function translateEvents(env: ChatEnv, agentId: string, viewer: string, signal: 
         { type: "response", id, outcome: { stopped: "input_required" } },
       ];
     }
-    return [snapshot, { type: "response", id, outcome: {
-      ...(type === "run_failed" ? { error: run.error ? userFacingRunError(env, run.error, run.error.message, { operation: "v2_thread_read" }, false) : undefined } : {}),
-      ...(type === "run_cancelled" ? { stopped: "aborted" } : {}),
-    } }];
+    // A stop before the prompt is accepted can finish as run_failed/cancelled.
+    const aborted = type === "run_cancelled" || (type === "run_failed" && run.error?.code === "cancelled");
+    const outcome = aborted ? { stopped: "aborted" }
+      : type === "run_failed" && run.error ? { error: userFacingRunError(env, run.error, run.error.message, { operation: "v2_thread_read" }, false) }
+      : {};
+    return [snapshot, { type: "response", id, outcome }];
   };
 }
 

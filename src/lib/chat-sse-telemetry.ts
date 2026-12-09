@@ -503,6 +503,16 @@ export function trackChatSendDispatched(opts: {
   };
 }
 
+/** An open SSE request may enter Resource Timing only after it ends. */
+export function runtimeWatchProtocol(base: string, agentId: string, transport: string | null): string | null {
+  const path = transport === "poll" ? "events?poll=1&wait=25&snapshot=1" : "events?snapshot=1";
+  const url = new URL(`${base.replace(/\/+$/, "")}/v1/agents/${encodeURIComponent(agentId)}/${path}`, window.location.href);
+  const timing = window.performance;
+  const resource = timing?.getEntriesByName?.(url.href, "resource").at(-1) as PerformanceResourceTiming | undefined;
+  const navigation = timing?.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
+  return resource?.nextHopProtocol || navigation?.nextHopProtocol || null;
+}
+
 /**
  * `runtime_watch_open` / `runtime_watch_expired`: a runtime-thread watcher
  * (use-runtime-thread) first connected, on which transport, or stopped on a
@@ -511,7 +521,7 @@ export function trackChatSendDispatched(opts: {
 export function trackRuntimeWatchLifecycle(
   threadId: string,
   phase: "open" | "expired",
-  details: { transport: string | null; agentId: string; generation: number },
+  details: { transport: string | null; agentId: string; generation: number; nextHopProtocol?: string | null },
 ): void {
   reportClientEvent({
     source: "runtime_watch",

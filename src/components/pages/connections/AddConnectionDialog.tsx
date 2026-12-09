@@ -36,6 +36,7 @@ import { SnowflakeCredentialsForm } from '@/components/snowflake-credentials-for
 import { SandboxIpNotice } from '@/components/connections/sandbox-ip-notice';
 
 interface AddConnectionDialogProps {
+  workspaceId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   connectionType: string;
@@ -75,6 +76,7 @@ const applyDefaults = (
 };
 
 export function AddConnectionDialog({
+  workspaceId,
   open,
   onOpenChange,
   connectionType,
@@ -377,7 +379,7 @@ export function AddConnectionDialog({
                 onClick={() => {
                   // Redirect to OAuth flow
                   const oauthType = connectionType === 'discord_channel' ? 'discord' : connectionType;
-                  const params = new URLSearchParams({ redirect: '/connections' });
+                  const params = new URLSearchParams({ workspaceId, redirect: '/connections' });
                   if (connectionType === 'discord_channel') {
                     params.set('security_acknowledged', 'true');
                   }

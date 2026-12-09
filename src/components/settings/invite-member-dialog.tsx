@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
-import { useFetcher } from "react-router"
+import { Link, useFetcher } from "react-router"
 import { useForm, getFormProps, type SubmissionResult } from "@conform-to/react"
 import { parseWithZod } from "@conform-to/zod/v4"
 import { toast } from "sonner"
@@ -269,7 +269,7 @@ export function InviteMemberDialog({
           </AlertDescription>
           <AlertAction>
             <Button asChild variant="outline" size="sm">
-              <a href="/settings/organization/billing">Open billing</a>
+              <Link to="/settings/organization/billing">Open billing</Link>
             </Button>
           </AlertAction>
         </Alert>

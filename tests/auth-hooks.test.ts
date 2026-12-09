@@ -123,6 +123,18 @@ describe('useSwitchWorkspace', () => {
     expect(mockRevalidate).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves the previous chat before its authoritative URL can revalidate', async () => {
+    const { useSwitchWorkspace } = await import('@/hooks/use-auth-actions');
+    mockFetch.mockResolvedValue(Response.json({ success: true }));
+    const leave = vi.fn(async () => {
+      expect(mockRevalidate).not.toHaveBeenCalled();
+    });
+    const { result } = renderHook(() => useSwitchWorkspace());
+    await act(() => result.current.switchWorkspace('new-workspace', leave));
+    expect(leave).toHaveBeenCalledOnce();
+    expect(mockRevalidate).toHaveBeenCalledOnce();
+  });
+
   it('should return a Promise that resolves on success', async () => {
     const { useSwitchWorkspace } = await import('@/hooks/use-auth-actions');
     mockFetch.mockResolvedValue({

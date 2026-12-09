@@ -127,7 +127,7 @@ export function useSwitchWorkspace() {
   const [error, setError] = useState<string | undefined>();
 
   const switchWorkspace = useCallback(
-    async (workspaceId: string): Promise<void> => {
+    async (workspaceId: string, leaveOldChat?: () => void | Promise<void>): Promise<void> => {
       const requestId = requestIdRef.current + 1;
       requestIdRef.current = requestId;
       setIsSwitching(true);
@@ -156,6 +156,7 @@ export function useSwitchWorkspace() {
           throw new Error(data.error ?? 'Failed to switch workspace');
         }
 
+        if (leaveOldChat) await leaveOldChat();
         await revalidator.revalidate();
         if (controller.signal.aborted || requestIdRef.current !== requestId) {
           throw new WorkspaceSwitchSupersededError();

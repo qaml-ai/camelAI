@@ -69,7 +69,16 @@ export const RUNTIME_MODEL_ENDPOINT = "chiridion";
  * CAMEL_CODE_RUNTIME_MODEL): a credit-free compat route that falls through
  * here, and usage.ts still treats its usage as free for runs in flight at the switch.
  */
-export const FREE_TIER_RUNTIME_MODEL = "openrouter/openai/gpt-6-luna";
+export const FREE_TIER_RUNTIME_MODEL = "openai/gpt-6-luna";
+
+/**
+ * GPT-6 Luna runs on camelRun's platform OpenAI credential, not through
+ * OpenRouter: hosted threads that pick it and the free tier both route here.
+ * The OpenRouter route stays listed so late usage from runs started on it
+ * stays credit-free.
+ */
+export const LUNA_RUNTIME_MODEL = FREE_TIER_RUNTIME_MODEL;
+export const PREVIOUS_FREE_TIER_RUNTIME_MODEL = "openrouter/openai/gpt-6-luna";
 
 /**
  * camelCode uses camelRun's platform Azure deployment. The hosted key scope
@@ -92,6 +101,7 @@ export const PREVIOUS_CAMEL_CODE_RUNTIME_MODELS = [
   PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL,
   PREVIOUS_CAMEL_CODE_RUNTIME_MODEL,
   FREE_TIER_RUNTIME_MODEL,
+  PREVIOUS_FREE_TIER_RUNTIME_MODEL,
 ] as const;
 
 export function isPreviousCamelCodeRuntimeModel(model: string | null | undefined): model is typeof PREVIOUS_CAMEL_CODE_RUNTIME_MODELS[number] {
@@ -171,6 +181,7 @@ export function runtimeModelRoute(
     }
     // The hosted scope holds OpenRouter through the gateway.
     if (config.usageProvider !== "openrouter") return null;
+    if (model.id === "openai/gpt-6-luna") return { kind: "scope", model: LUNA_RUNTIME_MODEL, keyScope: HOSTED_KEY_SCOPE };
     return { kind: "scope", model: `openrouter/${model.id}`, keyScope: HOSTED_KEY_SCOPE };
   }
   if (config.billingSource !== "byok" || !config.apiKey) return null;

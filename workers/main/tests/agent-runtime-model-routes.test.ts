@@ -111,7 +111,7 @@ describe("runtimeModelRoute", () => {
     ["haiku", "openrouter/anthropic/claude-haiku-5.5:nitro"],
     ["haiku-5.5", "openrouter/anthropic/claude-haiku-5.5:nitro"],
     ["gpt-6.1-sol", "openrouter/openai/gpt-6.1-sol:nitro"],
-    ["gpt-6-luna", "openrouter/openai/gpt-6-luna"],
+    ["gpt-6-luna", "openai/gpt-6-luna"],
     ["gemini-3.8-flash", "openrouter/google/gemini-3.8-flash"],
     ["deepseek-v4.1-flash", "openrouter/deepseek/deepseek-v4.1-flash"],
     ["kimi-k3", "openrouter/moonshotai/kimi-k3:nitro"],
@@ -128,7 +128,7 @@ describe("runtimeModelRoute", () => {
 
   it("runs the free tier as GPT-6 Luna, and no other dynamic route", () => {
     const free = config({ billingSource: "hosted", usageProvider: "compat", model: { provider: "cloudflare-ai-gateway", id: "dynamic/luna-muse-fallback", baseUrl: `${GATEWAY}/compat` } });
-    expect(runtimeModelRoute(free, { ...org, freeTier: true })).toEqual({ kind: "scope", model: "openrouter/openai/gpt-6-luna", keyScope: "hosted" });
+    expect(runtimeModelRoute(free, { ...org, freeTier: true })).toEqual({ kind: "scope", model: "openai/gpt-6-luna", keyScope: "hosted" });
     expect(runtimeModelRoute(free, org)).toBeNull();
   });
 

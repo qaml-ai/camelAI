@@ -44,6 +44,8 @@ import {
 } from "@/hooks/use-billing-credit-status";
 import { useOptionalChatGroups } from "@/hooks/use-chat-groups";
 import { useChatCompaction } from "@/hooks/use-chat-compaction";
+import { useThreadGoal } from "@/hooks/use-thread-goal";
+import { GoalBar } from "@/components/goal-bar";
 import {
   useChatTranscriptProjection,
   useInitialChatTranscript,
@@ -57,6 +59,7 @@ import { useCamelCodeAllowance } from "@/hooks/use-camel-code-allowance";
 import { APP_BUILD_ID } from "@/lib/app-build-id";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PromptInput, type PromptInputAutocompleteConfig } from "@/components/prompt-input";
+import { ComposerSlashCommandsContext } from "@/components/slash-command-menu";
 import { useChatAutocomplete } from "@/hooks/use-chat-autocomplete";
 import {
   buildAutocompleteAdditionalContext,
@@ -184,6 +187,7 @@ import {
 import { uploadWorkspaceFile } from "@/lib/workspace-upload.client";
 import { optimizeImageForUpload } from "@/lib/image-upload-resize.client";
 import { isManualCompactCommand } from "@/lib/slash-commands";
+import { parseGoalCommand, parseGoalMessage } from "@/lib/thread-goal";
 import { buildAppThreadFallbackTitle } from "@/lib/thread-title";
 import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";
 import { normalizeThreadPreviewUserMessage } from "@/lib/thread-preview";
@@ -386,6 +390,7 @@ interface ChatBaseProps {
    * unconnected, until the loader says the thread is there.
    */
   backend?: "runtime" | "pending";
+  goalModeEnabled?: boolean;
   /** A runtime thread's first-paint data from the loader. */
   runtimeSeed?: RuntimeThreadSeed | null;
   /**
@@ -724,6 +729,7 @@ function ChatBody({
   projects,
   onSnapshotChange,
   backend = "runtime",
+  goalModeEnabled = false,
   runtimeSeed = null,
   initialSend = null,
   welcomeData,
@@ -2899,6 +2905,7 @@ function ChatBody({
     [bumpFilePreviewKey, bumpIframeKey, setLocalPreviewSessionState],
   );
 
+  const [acceptedGoalThread, setAcceptedGoalThread] = useState<string | null>(null);
   const sendPendingMessageToAgent = useCallback(
     (message: Message, activeThreadId: string) => {
       const agent = chatAgentRef.current;
@@ -2935,6 +2942,7 @@ function ChatBody({
             return;
           }
           if (result.status === "accepted") {
+            if (parseGoalCommand(content)) setAcceptedGoalThread(activeThreadId);
             markPendingDeliveryDraftAccepted(clientMessageId);
             return;
           }
@@ -3456,6 +3464,21 @@ function ChatBody({
     isStreaming,
     isRunning: activeThreadRunningState.isRunning,
     lastMessage,
+  });
+  const hasGoalMessage = useMemo(() => goalModeEnabled && piChat.messages.some(message => {
+    if (message.role !== "user") return false;
+    return typeof message.content === "string" ? !!parseGoalMessage(message.content)
+      : message.content.some(block => block.type === "text" && !!parseGoalMessage(block.text));
+  }), [goalModeEnabled, piChat.messages]);
+  const threadGoal = useThreadGoal({
+    threadId: threadId ?? null,
+    workspaceId: resolvedWorkspaceId ?? null,
+    initialGoal: runtimeSeed?.goal,
+    running: loading || isStreaming || isAwaitingAssistant,
+    transcriptKey: `${piChat.messages.length}:${pendingQuestion?.questionId ?? ""}`,
+    enabled: goalModeEnabled && agentEnabled,
+    hasGoalMessage,
+    sentGoal: !!threadId && acceptedGoalThread === threadId,
   });
   const turnSettled = deriveTurnSettled(lastMessage);
   const assistantTurnActive =
@@ -4250,6 +4273,11 @@ function ChatBody({
     if (hasUploadingAttachments) return;
 
     const userMessage = currentWelcomeInput.trim();
+    const goalCommand = parseGoalCommand(userMessage);
+    if (goalCommand && "error" in goalCommand) {
+      toast.error(goalCommand.error);
+      return;
+    }
     let finalContent: string;
     try {
       finalContent = buildMessageContent(userMessage, currentAttachments);
@@ -4475,6 +4503,12 @@ function ChatBody({
       !threadId ||
       noModelsMessage
     ) {
+      return false;
+    }
+
+    const goalCommand = parseGoalCommand(rawContent);
+    if (goalCommand && "error" in goalCommand) {
+      toast.error(goalCommand.error);
       return false;
     }
 
@@ -4824,6 +4858,17 @@ function ChatBody({
           <div className="bg-background">
             <div className="pt-2 px-4 [--safe-area-padding-bottom:1rem] pb-safe">
               <div className="max-w-3xl mx-auto w-full flex flex-col max-h-[calc(100dvh-2rem)]">
+                {!readOnly && threadGoal.goal && (
+                  <GoalBar
+                    key={threadGoal.goal.id}
+                    goal={threadGoal.goal}
+                    possiblyStalled={threadGoal.possiblyStalled}
+                    onAction={threadGoal.act}
+                    onDismiss={threadGoal.dismiss}
+                    pendingAction={threadGoal.pendingAction}
+                    className="mb-2 shrink-0"
+                  />
+                )}
                 {(pendingQuestion || currentTodos.length > 0) && (
                   <div className="min-h-0 shrink overflow-y-auto">
                     {pendingQuestion && (
@@ -4935,6 +4980,7 @@ function ChatBody({
                   model={selectedThreadModel}
                 />
                 <PromptInput
+                  slashCommands={goalModeEnabled}
                   className="shrink-0"
                   value={input}
                   onChange={setInput}
@@ -5079,7 +5125,7 @@ function ChatBody({
               startedAt={pendingNewChat.startedAt}
             />
           ) : (
-            <>
+            <ComposerSlashCommandsContext.Provider value={goalModeEnabled}>
               {/* Welcome Screen */}
               <div
                 className="flex-1 flex flex-col items-center px-4 py-8 relative overflow-y-auto"
@@ -5152,7 +5198,7 @@ function ChatBody({
                   autocomplete={welcomeComposerAutocomplete}
                 />
               </div>
-            </>
+            </ComposerSlashCommandsContext.Provider>
           )}
         </>
       </ChatPreviewProvider>

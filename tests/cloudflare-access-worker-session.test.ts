@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { validateAccessBackedSignedSession } from "../workers/main/src/helpers/access-session";
+import { PlatformEdgeCache } from "../workers/main/src/platform-edge-cache";
 import type { SignedSessionData } from "../workers/main/src/signed-session";
 import type { Env } from "../workers/main/src/types";
 import { createAccessJwt, jsonResponse } from "./helpers/access-jwt";
-
+import { createMemoryCache } from "./helpers/memory-cache";
 
 function accessEnv(
   orgMappings: Record<string, string>,
@@ -252,52 +253,67 @@ describe("Worker Cloudflare Access session validation", () => {
     ).resolves.toBe("invalid");
   });
 
-  it("caches the JWKS across validations", async () => {
-    const { token, publicJwk } = await createAccessJwt({
-      aud: "aud",
-      email: "access@example.com",
-      exp: Math.floor(Date.now() / 1000) + 60,
-      iss: "https://team.cloudflareaccess.com",
-      sub: "access-user",
-    });
-    stubAccessFetch(publicJwk, {
-      user_uuid: "access-user",
-      idp: { groups: ["camelai-office-austin"] },
-    });
-    const cacheStore = new Map<string, string>();
-    vi.stubGlobal("caches", {
-      default: {
-        match: vi.fn(async (key: string) => {
-          const body = cacheStore.get(key);
-          return body === undefined ? undefined : new Response(body);
-        }),
-        put: vi.fn(async (key: string, response: Response) => {
-          cacheStore.set(key, await response.text());
-        }),
-      },
-    });
-    const env = accessEnv({
-      "cloudflare_access:org:https://team.cloudflareaccess.com:group:austin":
-        "org-austin",
-    });
+  describe("JWKS cache", () => {
+    const issuer = "https://team.cloudflareaccess.com";
+    const certsUrl = `${issuer}/cdn-cgi/access/certs`;
+    const cacheSecret = "test-jwks-platform-cache-secret";
 
-    for (let run = 0; run < 2; run += 1) {
-      await expect(
-        validateAccessBackedSignedSession(
-          new Request("https://app.example.com/api", {
-            headers: { "Cf-Access-Jwt-Assertion": token },
-          }),
-          env,
-          accessSession,
-        ),
-      ).resolves.toBe("valid");
+    async function setup(cacheSecret?: string) {
+      const claims = {
+        aud: "aud",
+        email: accessSession.user_email,
+        exp: Math.floor(Date.now() / 1000) + 60,
+        iss: issuer,
+        sub: "access-user",
+      };
+      const { token, publicJwk } = await createAccessJwt(claims);
+      stubAccessFetch(publicJwk, { idp: { groups: ["camelai-office-austin"] } });
+      const cache = createMemoryCache();
+      vi.stubGlobal("caches", { default: cache });
+      const env = accessEnv(
+        { [`cloudflare_access:org:${issuer}:group:austin`]: "org-austin" },
+        { TOKEN_SIGNING_SECRET: cacheSecret },
+      );
+      const validate = (assertion = token) => validateAccessBackedSignedSession(
+        new Request("https://app.example.com/api", { headers: { "Cf-Access-Jwt-Assertion": assertion } }),
+        env,
+        accessSession,
+      );
+      const certsCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === certsUrl);
+      return { cache, claims, validate, certsCalls };
     }
 
-    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
-    const certsCalls = fetchMock.mock.calls.filter(([url]) =>
-      String(url instanceof Request ? url.url : url).includes("certs"),
-    );
-    expect(certsCalls).toHaveLength(1);
+    it("caches the JWKS across validations", async () => {
+      const { validate, certsCalls, cache } = await setup(cacheSecret);
+      expect(await validate()).toBe("valid");
+      expect(await validate()).toBe("valid");
+      expect(certsCalls()).toHaveLength(1);
+      expect(cache.put).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["legacy", "keyed"])("ignores an unsigned JWKS at the %s URL", async (location) => {
+      const { validate, certsCalls, cache, claims } = await setup(cacheSecret);
+      // The fixture issues both test tokens with the same kid and different key pairs.
+      const other = await createAccessJwt(claims);
+      const edge = await PlatformEdgeCache.open(cacheSecret);
+      const keyedUrl = await edge!.url("jwks", certsUrl);
+      await cache.put(location === "legacy" ? certsUrl : keyedUrl, jsonResponse({ keys: [other.publicJwk] }));
+
+      expect(await validate(other.token)).toBe("invalid");
+      expect(certsCalls()).toHaveLength(1);
+      expect(cache.match).toHaveBeenCalledExactlyOnceWith(keyedUrl);
+      expect(await validate()).toBe("valid");
+      expect(certsCalls()).toHaveLength(1);
+    });
+
+    it("fetches the certs on every validation without a secret", async () => {
+      const { validate, certsCalls, cache } = await setup();
+      expect(await validate()).toBe("valid");
+      expect(await validate()).toBe("valid");
+      expect(certsCalls()).toHaveLength(2);
+      expect(cache.match).not.toHaveBeenCalled();
+      expect(cache.put).not.toHaveBeenCalled();
+    });
   });
 
   it("memoizes the identity fetch per request", async () => {

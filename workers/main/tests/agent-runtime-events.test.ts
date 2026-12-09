@@ -121,27 +121,6 @@ describe("POST /agent-runtime/events/v2", () => {
     return { ...fixture, event, send };
   }
 
-  it("advances v2 edit notices only on completion using the run start and ignores older completions", async () => {
-    const { runEnv, agentId, threadId, metadata, userId, orgStub } = await setup({ v2: true });
-    const configured = { ...runEnv, AGENT_RUNTIME_V2_TENANT: tenant, AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret, AGENT_RUNTIME_V2_API_TOKEN: "test" };
-    const startedAt = Date.now() - 1_000;
-    const fetchRun = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ id: "run1", actor: userId, status: "completed", startedAt }));
-    const sendEvent = async (type: string, extra: object = {}) => handleAgentRuntimeV2Events({ env: configured,
-      req: await signedRequest({ id: eventId(), tenantId: tenant, type, createdAt: Date.now(),
-        data: { agentId, runId: "run1", actor: userId, context: metadata, ...extra } }) });
-    for (const type of ["run.queued", "run.started", "run.input_required", "run.failed", "run.cancelled"]) {
-      await sendEvent(type, { startedAt: startedAt + 10 });
-      expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBeNull();
-    }
-    expect((await sendEvent("run.completed")).status).toBe(204);
-    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBe(startedAt);
-    expect(fetchRun.mock.calls.filter(([url]) => String(url).endsWith("/runs/run1"))).toHaveLength(1);
-    expect((await sendEvent("run.completed", { startedAt: startedAt - 100 })).status).toBe(204);
-    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBe(startedAt);
-    expect((await sendEvent("run.completed", { startedAt: startedAt + 20 })).status).toBe(204);
-    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBe(startedAt + 20);
-  });
-
   it("records a hosted search fee once without renewing the thread lease", async () => {
     const { event, send, orgStub, streaming, threadId, workspaceId, userId } = await setupToolUsage();
     const before = await orgStub.getCreditChargeableSpendUsd();
@@ -517,7 +496,6 @@ describe("POST /agent-runtime/events", () => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.origin !== RUNTIME) return original(input, init);
       reads.push(`${url.pathname}${url.search}`);
-      if (url.pathname.endsWith("/requests/r2")) return Response.json({ id: "r2", startedAt: 125 });
       return Response.json({ entries: [{ index: 3, message: { role: "assistant", content: [{ type: "text", text: "Deployed the dashboard." }] } }], next: null });
     });
     const created = Math.floor(Date.now() / 1000);
@@ -526,29 +504,10 @@ describe("POST /agent-runtime/events", () => {
       data: { agentId, requestId: "r2", method: "prompt", metadata, replyIndex: 3, messageCount: 4, usage: null },
     });
     expect(response.status).toBe(204);
-    expect(reads).toEqual([`/v1/agents/${agentId}/requests/r2`, `/v1/agents/${agentId}/history?limit=1&before=4`]);
-    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBe(125);
+    expect(reads).toEqual([`/v1/agents/${agentId}/history?limit=1&before=4`]);
     expect(streaming).toHaveBeenCalledWith(threadId, false, expect.objectContaining({ clearOnlyIfRunning: true }));
     const thread = await orgStub.getThread(threadId);
     expect(thread?.last_assistant_completed_at).toBeGreaterThanOrEqual(created * 1000);
-  });
-
-  it("keeps the v1 baseline on stopped runs and warns when a completion has no start", async () => {
-    const { runEnv, agentId, metadata, threadId, orgStub } = await setup();
-    const writeDataPoint = vi.fn();
-    const configured = { ...runEnv, OBSERVABILITY_EVENTS: { writeDataPoint } } as unknown as Env;
-    const fetchRun = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ id: "req" }));
-    const send = (data: object) => deliver(configured, { id: eventId(), type: "run.completed", created: Date.now() / 1000,
-      data: { agentId, requestId: "req", metadata, ...data } });
-    for (const extra of [{ stopped: "input_required" }, { stopped: "spend_limit" }, { steeredInto: "active" }, { batchedInto: "active" }]) {
-      expect((await send({ ...extra, startedAt: 900 })).status).toBe(204);
-      expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBeNull();
-    }
-    expect((await send({ startedAt: 100 })).status).toBe(204);
-    expect(fetchRun).not.toHaveBeenCalled();
-    expect((await send({})).status).toBe(204);
-    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBe(100);
-    expect(writeDataPoint.mock.calls.some(([point]) => point.blobs[0] === "runtime_edit_notice_start_missing" && point.blobs[1] === "warn")).toBe(true);
   });
 
   it("finishes a scheduled prompt's run when its turn ends, and only that run", async () => {

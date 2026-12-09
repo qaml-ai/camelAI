@@ -109,6 +109,7 @@ export interface V2Run {
   status: "queued" | "running" | "input_required" | "completed" | "failed" | "cancelled";
   inputs: V2Input[];
   startedAt: number;
+  endedAt?: number | null;
   error: { code: string; message: string } | null;
 }
 

@@ -73,7 +73,6 @@ describe('chat fork route', () => {
       id: 'thread_source',
       workspace_id: 'ws_123',
       title: 'Legacy Opus thread',
-      created_at: 123,
       first_user_message: 'Build the prototype',
       model: 'opus-4.7',
     });
@@ -128,7 +127,7 @@ describe('chat fork route', () => {
 
     expect(response.status).toBe(200);
     expect(forkRuntimeThreadMock).toHaveBeenCalledWith(expect.anything(), {
-      source: { ...source, threadCreatedAt: 123 },
+      source,
       target: { orgId: 'org_123', workspaceId: 'ws_123', threadId: 'thread_fork', userId: 'user_123', userName: null, userEmail: null },
       forkEntryId: 'rt:3',
     });
@@ -151,7 +150,7 @@ describe('chat fork route', () => {
 
     expect(response.status).toBe(200);
     expect(forkRuntimeThreadMock).toHaveBeenCalledWith(expect.anything(), {
-      source: { ...source, threadCreatedAt: 123 },
+      source,
       target: { orgId: 'org_123', workspaceId: 'ws_123', threadId: 'thread_fork', userId: 'user_123', userName: null, userEmail: null },
       forkEntryId: 'rt:7',
     });

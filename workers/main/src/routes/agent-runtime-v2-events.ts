@@ -1,6 +1,8 @@
-import { recordCompletedEditBaseline } from "../agent-runtime/edit-notice.js";
+import { goalModeEnabled } from "../../../../src/lib/agent-runtime-shared";
+import { handleGoalRunEvent, type GoalRunEvent } from "../agent-runtime/goal-mode";
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
 import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
+import { RUNTIME_FUNDING_ERROR_CODES } from "../../../../src/lib/runtime-funding-errors";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import { v2AgentPath, v2Json, type V2Run } from "../agent-runtime/runtime-v2.js";
 import { runtimeThreadMetadata } from "../agent-runtime/thread-metadata.js";
@@ -38,7 +40,6 @@ interface RuntimeEvent {
   data?: {
     agentId?: unknown;
     runId?: unknown;
-    startedAt?: unknown;
     actor?: unknown;
     model?: unknown;
     provider?: unknown;
@@ -175,13 +176,11 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     const scheduled = thread.source === "scheduled";
     const terminal = event.type === "run.completed" || event.type === "run.failed" || event.type === "run.cancelled";
     const unattendedInput = (scheduled || thread.source === "channel") && event.type === "run.input_required";
-    const runId = text(usage?.runId);
-    const path = v2AgentPath(agentId);
-    const readRun = () => v2Json<V2Run>(env, `${path}/runs/${encodeURIComponent(runId)}`);
-    let run: V2Run | undefined;
     if (unattendedInput || (scheduled && terminal && env.WORKSPACE_CRON)) {
+      const runId = text(usage?.runId);
       if (!runId) return Response.json({ error: "Run event is missing its run id" }, { status: 400 });
-      run = await readRun();
+      const path = v2AgentPath(agentId);
+      const run = await v2Json<V2Run>(env, `${path}/runs/${encodeURIComponent(runId)}`);
       if (run.id !== runId || run.actor !== actor) {
         return Response.json({ error: "Event does not match a hosted v2 run" }, { status: 409 });
       }
@@ -195,33 +194,43 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
         await cron.finishScheduledRun({ workspaceId, threadId, runId: run.idempotencyKey, error, completedAt: event.createdAt });
       }
     }
-    if (event.type === "run.completed") {
-      await recordCompletedEditBaseline(env, org, { threadId, workspaceId, orgId }, usage?.startedAt, async () => {
-        if (!runId) return null;
-        const completed = run ?? await readRun();
-        return completed.id === runId && completed.actor === actor && completed.status === "completed" ? completed.startedAt : null;
-      });
-    }
     const completedAt = thread.last_assistant_completed_at ?? 0;
-    if (completedAt >= event.createdAt) return new Response(null, { status: 204 });
-    if (event.type === "run.started" || event.type === "run.resumed") {
-      await recordWorkspaceThreadStreaming(env, workspaceId, threadId, true, { startedAt: event.createdAt });
-    } else if (event.type === "run.input_required" || event.type === "run.cancelled") {
-      await recordWorkspaceThreadStreaming(env, workspaceId, threadId, false, {
-        clearOnlyIfRunning: true, clearRunningStartedAtOrBefore: event.createdAt,
-      });
-    } else if (event.type === "run.completed" || event.type === "run.failed") {
-      if (event.type === "run.failed") {
-        await org.recordThreadError(threadId, {
-          message: userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }),
-          source: "agent_runtime", errorKind: "run_failed", createdAt: event.createdAt,
+    const code = text(usage?.error?.code);
+    const failedDetail = event.type === "run.failed"
+      ? userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }, completedAt < event.createdAt)
+      : undefined;
+    if (completedAt < event.createdAt) {
+      if (event.type === "run.started" || event.type === "run.resumed") {
+        await recordWorkspaceThreadStreaming(env, workspaceId, threadId, true, { startedAt: event.createdAt });
+      } else if (event.type === "run.input_required" || event.type === "run.cancelled") {
+        await recordWorkspaceThreadStreaming(env, workspaceId, threadId, false, {
+          clearOnlyIfRunning: true, clearRunningStartedAtOrBefore: event.createdAt,
         });
+      } else if (event.type === "run.completed" || event.type === "run.failed") {
+        if (failedDetail) {
+          await org.recordThreadError(threadId, {
+            message: failedDetail,
+            source: "agent_runtime", errorKind: "run_failed", createdAt: event.createdAt,
+          });
+        }
+        const context = { orgId, workspaceId, threadId, userId: actor, userName: null, userEmail: null };
+        await runtimeThreadMetadata(env, context, (promise) => ctx?.waitUntil(promise))
+          .recordThreadAssistantCompletion(context, event.createdAt, text(usage?.text) || null);
+      } else {
+        return Response.json({ error: "Unsupported v2 thread event" }, { status: 400 });
       }
-      const context = { orgId, workspaceId, threadId, userId: actor, userName: null, userEmail: null };
-      await runtimeThreadMetadata(env, context, (promise) => ctx?.waitUntil(promise))
-        .recordThreadAssistantCompletion(context, event.createdAt, text(usage?.text) || null);
-    } else {
-      return Response.json({ error: "Unsupported v2 thread event" }, { status: 400 });
+    }
+    if (runtime.goalId && goalModeEnabled(env)) {
+      // A previous delivery can finish bookkeeping and then fail to start the continuation.
+      const outcomes: Record<string, GoalRunEvent["outcome"] | undefined> = {
+        "run.started": "started", "run.resumed": "resumed", "run.completed": "completed",
+        "run.failed": code === "run_spend_limit_exceeded" || code === "spend_limit_exceeded" || RUNTIME_FUNDING_ERROR_CODES.has(code)
+          ? "spend_limit" : "failed",
+        "run.cancelled": "cancelled", "run.input_required": "input_required",
+      };
+      const outcome = outcomes[text(event.type)];
+      if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor,
+        runId: text(usage?.runId), createdAt: event.createdAt, outcome, code, detail: outcome === "spend_limit" ? failedDetail : undefined });
     }
     return new Response(null, { status: 204 });
   }

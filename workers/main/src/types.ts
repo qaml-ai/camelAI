@@ -128,6 +128,7 @@ export interface Env
   // must name, and the audience to expect when sitting behind a proxy.
   // AGENT_RUNTIME_URL (its JWKS) is on ChatEnv.
   AGENT_RUNTIME_TENANT?: string;
+  GOAL_MODE_ENABLED?: string;
   AGENT_RUNTIME_V2_TENANT?: string;
   AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET?: string;
   // "1" tells the agent deployed apps can run camelRun agents even though this

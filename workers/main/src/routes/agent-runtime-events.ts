@@ -24,7 +24,6 @@
  * A run's thread comes from the metadata chiridion put on the message that
  * started it (runtimeMessageMetadata), else from the agent's remembered thread.
  */
-import { recordCompletedEditBaseline } from "../agent-runtime/edit-notice.js";
 import { runtimeSpendLimitError } from "../../../../src/lib/agent-runtime-shared";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import type { Env, RouteContext } from "../types.js";
@@ -143,7 +142,6 @@ export async function handleRuntimeEvent(
   const ref = await threadOf(env, data);
   if (!agentId || !ref) return false;
   const org = env.ORG.get(env.ORG.idFromName(ref.org)) as unknown as {
-    recordThreadRunCompleted(threadId: string, runStartedAt: number): Promise<void>;
     getThreadRuntime(threadId: string): Promise<ThreadRuntimeRecord | null>;
     getThread(threadId: string): Promise<{ source?: string | null } | null>;
     recordThreadError(threadId: string, input: { message: string; source?: string; errorKind?: string }): Promise<unknown>;
@@ -179,16 +177,6 @@ export async function handleRuntimeEvent(
   if (event.type === "run.completed" && data.stopped === "input_required") {
     await recordWorkspaceThreadStreaming(env, ref.workspace, ref.thread, false, { clearOnlyIfRunning: true });
     return true;
-  }
-  if (event.type === "run.completed" && !data.stopped && !data.stoppedReason && !text(data.batchedInto)) {
-    await recordCompletedEditBaseline(env, org, context, data.startedAt, async () => {
-      const id = text(data.requestId);
-      if (!id) return null;
-      const record = await runtimeApi(env, "GET", `/v1/agents/${encodeURIComponent(agentId)}/requests/${encodeURIComponent(id)}`) as {
-        id: string; startedAt?: number;
-      };
-      return record.id === id ? record.startedAt : null;
-    });
   }
   const completedAt = Math.round((Number.isFinite(event.created) ? event.created : Date.now() / 1000) * 1000);
   // A person stopped the agent: the stopped turn ends "aborted", the runs

@@ -271,7 +271,7 @@ describe("Pomerium auth", () => {
     // Groups are inline in the signed JWT: no get-identity-style endpoint is
     // ever fetched, only the JWKS.
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith(JWKS_URL);
+    expect(fetchMock).toHaveBeenCalledWith(JWKS_URL, { cache: "no-store" });
     expect(env.APP_KV.get).toHaveBeenCalledWith(
       `pomerium:org:${ISSUER}:group:austin`,
     );

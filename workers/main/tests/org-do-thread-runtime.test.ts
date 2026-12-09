@@ -45,19 +45,6 @@ describe('OrgDO thread_runtime', () => {
     expect(await orgStub.pinThreadRuntime('missing-thread')).toBe(false);
   });
 
-  it("pins the thread creation time and atomically claims a fork's origin and baseline once", async () => {
-    const { orgStub, threadId } = await freshThread();
-    const thread = await orgStub.getThread(threadId);
-    await orgStub.pinThreadRuntime(threadId);
-    expect(await orgStub.getThreadRuntime(threadId)).toMatchObject({ editNoticeSince: null, editNoticeOrigin: thread!.created_at });
-    const baseline = { origin: 100, since: 200 };
-    const claim = () => orgStub.claimThreadRuntimeAgent(threadId, "child", undefined, "v2", baseline);
-    expect(await claim()).toMatchObject({ claimed: true, row: { runtimeVersion: "v2", editNoticeOrigin: 100, editNoticeSince: 200 } });
-    await orgStub.recordThreadRunCompleted(threadId, 400);
-    await orgStub.recordThreadRunCompleted(threadId, 300);
-    expect(await claim()).toMatchObject({ row: { editNoticeOrigin: 100, editNoticeSince: 400 } });
-  });
-
   it('keeps a new thread\'s first message until a send clears it, across its agent being recorded', async () => {
     const { orgStub, threadId } = await freshThread();
     expect(await orgStub.pinThreadRuntime(threadId, 'Build me a dashboard')).toBe(true);

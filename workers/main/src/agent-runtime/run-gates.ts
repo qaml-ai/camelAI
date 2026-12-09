@@ -104,7 +104,6 @@ export interface ThreadModelFallback {
 }
 
 export interface ThreadRuntimeRoute {
-  threadCreatedAt?: number;
   /** The thread's model after any credit fallback. */
   threadModel: LlmModel;
   config: PiResolvedModelConfig;
@@ -115,7 +114,7 @@ export interface ThreadRuntimeRoute {
 }
 
 type OrgStub = {
-  getThread(id: string): Promise<{ created_at?: number; model?: unknown; workspace_id?: unknown } | null>;
+  getThread(id: string): Promise<{ model?: unknown; workspace_id?: unknown } | null>;
   getLlmProviderConfig(capability: string): Promise<LlmProviderConfigRecord>;
   getInfo(): Promise<Organization | null>;
   updateThreadModel(id: string, model: LlmModel, actorId?: string, expectedModel?: LlmModel): Promise<{ model: string } | null>;
@@ -200,7 +199,7 @@ export async function resolveThreadRuntimeRoute(
     freeTier: isCreditFreeHostedModel(threadModel),
     operatorEndpointOrigin: selfhostOperatorEndpointOrigin(env),
   });
-  return { threadModel, threadCreatedAt: thread?.created_at, config, route, fallback, llmProviderRecord, orgInfo };
+  return { threadModel, config, route, fallback, llmProviderRecord, orgInfo };
 }
 
 export class RuntimeRunRefused extends Error {
@@ -211,7 +210,6 @@ export class RuntimeRunRefused extends Error {
 }
 
 export interface PreparedRuntimeRun extends RuntimeRunConfig {
-  threadCreatedAt?: number;
   threadModel: LlmModel;
   thinkingLevel: RuntimeAgentModel["thinkingLevel"];
   fallback: ThreadModelFallback | null;
@@ -250,6 +248,7 @@ export async function prepareThreadRuntimeRun(
   userId: string | null,
   placement: Pick<ThreadRuntimeRecord, "agentId" | "runtimeVersion" | "model" | "keyScope">,
   timings?: SendTimings,
+  allowFallback = true,
 ): Promise<PreparedRuntimeRun> {
   const { runtimeVersion } = placement;
   let resolved: ThreadRuntimeRoute;
@@ -258,6 +257,7 @@ export async function prepareThreadRuntimeRun(
       // A rejected send must preserve the model the user selected. Persist
       // a credit fallback only after the runtime accepts the turn.
       persistFallback: false,
+      allowFallback,
       configuredModel: placement.agentId && placement.keyScope === HOSTED_KEY_SCOPE ? placement.model : undefined,
     }));
   } catch (error) {
@@ -313,7 +313,6 @@ export async function prepareThreadRuntimeRun(
     fallback,
     camelCodeHosted: config.billingSource === "hosted" && isCreditFreeHostedModel(threadModel),
     orgInfo: resolved.orgInfo,
-    threadCreatedAt: resolved.threadCreatedAt,
   };
 }
 

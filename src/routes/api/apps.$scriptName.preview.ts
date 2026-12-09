@@ -4,6 +4,9 @@ import { type AuthEnv } from '@/lib/auth-helpers';
 import { getSession } from '@/lib/auth.server';
 import { isOrgMember } from '@/lib/auth-do';
 
+// Screenshots are app content behind a session. Only browsers may cache them briefly.
+const PREVIEW_CACHE_CONTROL = 'private, max-age=300';
+
 interface R2Env extends AuthEnv {
   R2_BUCKET: R2Bucket;
 }
@@ -68,7 +71,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return new Response(null, {
         status: 304,
         headers: {
-          'Cache-Control': object.httpMetadata?.cacheControl ?? 'public, max-age=300',
+          'Cache-Control': PREVIEW_CACHE_CONTROL,
           ...(etag ? { ETag: etag } : {}),
         },
       });
@@ -77,7 +80,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     return new Response(object.body, {
       headers: {
         'Content-Type': object.httpMetadata?.contentType ?? 'image/jpeg',
-        'Cache-Control': object.httpMetadata?.cacheControl ?? 'public, max-age=300',
+        'Cache-Control': PREVIEW_CACHE_CONTROL,
         ...(object.size > 0 ? { 'Content-Length': object.size.toString() } : {}),
         ...(etag ? { ETag: etag } : {}),
       },

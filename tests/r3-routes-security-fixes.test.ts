@@ -410,7 +410,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     expect(r2GetMock).not.toHaveBeenCalled();
   });
 
-  it("serves a private app preview when caller has workspace access and a public app preview without workspace access", async () => {
+  it.each([200, 304])("keeps an authorized private preview response private on a %i", async (status) => {
     getWorkerScriptMock.mockResolvedValueOnce({
       script_name: "private-app",
       workspace_id: "ws_allowed",
@@ -423,18 +423,23 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       body: "jpeg-bytes",
       size: 10,
       etag: '"etag-1"',
-      httpMetadata: { contentType: "image/jpeg" },
+      httpMetadata: { contentType: "image/jpeg", cacheControl: "public, max-age=300" },
     });
 
     const privateRes = await appPreviewRoute.loader({
-      request: new Request("https://camelai.test/api/apps/private-app/preview"),
+      request: new Request("https://camelai.test/api/apps/private-app/preview", {
+        headers: status === 304 ? { "If-None-Match": '"etag-1"' } : {},
+      }),
       context: {},
       params: { scriptName: "private-app" },
     } as never);
-    expect(privateRes.status).toBe(200);
+    expect(privateRes.status).toBe(status);
+    expect(privateRes.headers.get("Cache-Control")).toBe("private, max-age=300");
+    expect(privateRes.headers.get("ETag")).toBe('"etag-1"');
     expect(getWorkspaceAccessMock).toHaveBeenCalledWith("ws_allowed", "user_1");
+  });
 
-    getWorkspaceAccessMock.mockClear();
+  it("serves a public app preview without workspace access", async () => {
     getWorkerScriptMock.mockResolvedValueOnce({
       script_name: "public-app",
       workspace_id: "ws_secret",
@@ -455,6 +460,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       params: { scriptName: "public-app" },
     } as never);
     expect(publicRes.status).toBe(200);
+    expect(publicRes.headers.get("Cache-Control")).toBe("private, max-age=300");
     expect(getWorkspaceAccessMock).not.toHaveBeenCalled();
   });
 });

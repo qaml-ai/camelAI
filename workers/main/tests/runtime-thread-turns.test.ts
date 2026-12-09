@@ -6,13 +6,10 @@
  * Run with: bun run test:workers
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { env, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
-import { handleRuntimeEvent } from "../src/routes/agent-runtime-events";
-import type { Env } from "../src/types";
-import { WorkspaceFilesystemClient } from "../src/workspace-filesystem-do";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
@@ -47,9 +44,6 @@ const runtimeEnv = {
   AGENT_RUNTIME_TENANT: "chiridion-test",
   AGENT_RUNTIME_DEFINITION: "def_test",
 } as ChatEnv;
-
-const v2EditEnv = { ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
-  AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret" };
 
 type Call = { method: string; path: string; body: any; raw?: string; headers: Headers };
 
@@ -96,14 +90,14 @@ afterEach(() => {
 const testEmail = () => `rt-turn-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`;
 
 /** A BYOK (Anthropic) org with one runtime thread. */
-async function runtimeThread(version: "v1" | "v2" = "v1") {
+async function runtimeThread() {
   const { userId } = await createUser(testEnv, testEmail(), "password123", "Runtime Sender");
   const { org, defaultWorkspaceId } = await createOrg(testEnv, "Runtime Org", userId);
   const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
   const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
   await orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), userId);
   const thread = await orgStub.createThread(defaultWorkspaceId as string, "Runtime thread", userId);
-  await orgStub.pinThreadRuntime(thread.id, null, version);
+  await orgStub.pinThreadRuntime(thread.id);
   const context = {
     orgId: org.id,
     workspaceId: defaultWorkspaceId as string,
@@ -115,10 +109,10 @@ async function runtimeThread(version: "v1" | "v2" = "v1") {
   return { orgStub, context, sender: { userId, userName: "Runtime Sender", userEmail: null }, threadId: thread.id };
 }
 
-async function send(setup: Awaited<ReturnType<typeof runtimeThread>>, text: string, clientMessageId: string, source?: string, sendEnv = runtimeEnv) {
+async function send(setup: Awaited<ReturnType<typeof runtimeThread>>, text: string, clientMessageId: string, source?: string) {
   const pending: Promise<unknown>[] = [];
   const row = (await setup.orgStub.getThreadRuntime(setup.threadId))!;
-  const result = await startRuntimeTurn(sendEnv, {
+  const result = await startRuntimeTurn(runtimeEnv, {
     context: setup.context,
     row,
     sender: setup.sender,
@@ -182,112 +176,6 @@ describe("startRuntimeTurn", () => {
     fakeRuntime(agent);
     expect(await send(next, "Hello runtime", `initial_${fresh.id}`)).toMatchObject({ status: "accepted" });
     expect(await setup.orgStub.getThreadRuntime(fresh.id)).toMatchObject({ pendingFirstMessage: null });
-  });
-
-  it("lists edits at or after thread creation on a prewarmed first send", async () => {
-    const setup = await runtimeThread();
-    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
-    const project = await fs.createProject({ name: "my-app", description: "Project with user edits" });
-    const edit = { projectId: project.id, projectName: project.name, path: "/old", userId: setup.sender.userId };
-    const old = await fs.recordUserCodeEdit(edit);
-    const recent = await fs.recordUserCodeEdit({ ...edit, path: "/first.ts" });
-    const thread = (await setup.orgStub.getThread(setup.threadId))!;
-    const stub = runtimeEnv.WORKSPACE_FS.get(runtimeEnv.WORKSPACE_FS.idFromName(setup.context.workspaceId));
-    await runInDurableObject(stub, async (_, state) => {
-      const sql = state.storage.sql;
-      sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at - 1, old.seq);
-      sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", thread.created_at, recent.seq);
-    });
-    const first = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_code_edits" }, { status: 201 }) });
-    expect(await prewarmThreadAgent(runtimeEnv, setup.context, setup.sender.userId)).toBe("agt_code_edits");
-    expect(await send(setup, "hello", "cm_first")).toMatchObject({ status: "accepted" });
-    const firstText = first.find(call => call.path.endsWith("/prompt"))?.body.text;
-    expect(firstText).toContain('project "my-app": "first.ts".');
-    expect(firstText).not.toContain('"old"');
-  });
-
-  it("repeats edits after cancellation and same-ID retries until a completion moves the baseline to its start", async () => {
-    const setup = await runtimeThread();
-    const { threadId, orgStub, context } = setup;
-    const fs = new WorkspaceFilesystemClient(runtimeEnv, context.workspaceId);
-    const project = await fs.createProject({ name: "demo", description: "Edited project" });
-    const edit = { projectId: project.id, projectName: project.name, userId: setup.sender.userId };
-    const before = await fs.recordUserCodeEdit({ ...edit, path: "/before" });
-    const startedAt = Date.now() + 10;
-    const calls = fakeRuntime({
-      "POST /v1/agents": () => Response.json({ id: "agt_repeat" }),
-      "POST /v1/agents/agt_repeat/prompt": body => Response.json({ id: body.body.requestId, state: "completed", startedAt }),
-    });
-    const turn = async (id: string) => {
-      expect(await send(setup, "hello", id)).toMatchObject({ status: "accepted" });
-      return calls.filter(call => call.path.endsWith("/prompt")).at(-1)?.body.text;
-    };
-    const metadata = { org: context.orgId, workspace: context.workspaceId, thread: threadId };
-    const deliver = async (type: string, extra: object) => {
-      const pending: Promise<unknown>[] = [];
-      await handleRuntimeEvent(runtimeEnv as Env, { id: crypto.randomUUID(), type, created: (startedAt + 100) / 1000,
-        data: { requestId: "original", agentId: "agt_repeat", metadata, startedAt, ...extra } }, task => pending.push(task));
-      await Promise.all(pending);
-    };
-    expect(await turn("original")).toContain('"before"');
-    await deliver("run.failed", { code: "cancelled" });
-    expect(await turn("original")).toContain('"before"');
-    expect(await turn("another")).toContain('"before"');
-    expect((await orgStub.getThreadRuntime(threadId))?.editNoticeSince).toBeNull();
-    const during = await fs.recordUserCodeEdit({ ...edit, path: "/during" });
-    await runInDurableObject(runtimeEnv.WORKSPACE_FS.get(runtimeEnv.WORKSPACE_FS.idFromName(context.workspaceId)), async (_, state) => {
-      state.storage.sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", startedAt - 1, before.seq);
-      state.storage.sql.exec("UPDATE user_code_edits SET at = ? WHERE seq = ?", startedAt + 1, during.seq);
-    });
-    await deliver("run.completed", {});
-    const next = await turn("after-completion");
-    expect(next).toContain('"during"');
-    expect(next).not.toContain('"before"');
-  });
-
-  it("lists edits again on a deduplicated v2 retry", async () => {
-    const setup = await runtimeThread("v2");
-    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
-    const project = await fs.createProject({ name: "demo", description: "Edited project" });
-    await fs.recordUserCodeEdit({ projectId: project.id, projectName: project.name, path: "/edit", userId: setup.sender.userId });
-    const calls = fakeRuntime({
-      [`PUT /v2/agents/chiridion-thread-${setup.threadId}`]: () => Response.json({ id: "agt_edits" }),
-      "POST /v2/agents/agt_edits/runs": () => Response.json({ id: "same-run", status: "queued", startedAt: Date.now() - 500 }),
-    }, "https://run.camelai.com");
-    for (let i = 0; i < 2; i++) expect(await send(setup, "hello", "same-id", undefined, v2EditEnv)).toMatchObject({ status: "accepted" });
-    const prompts = calls.filter(call => call.path.endsWith("/runs")).map(call => call.body.prompt);
-    expect(prompts).toHaveLength(2);
-    for (const prompt of prompts) expect(prompt).toContain('"edit"');
-    expect((await setup.orgStub.getThreadRuntime(setup.threadId))?.editNoticeSince).toBeNull();
-  });
-
-  it.each([false, true])("omits a deleted project's edits when retrying a 429-rejected send (recreated=%s)", async recreate => {
-    const setup = await runtimeThread();
-    const fs = new WorkspaceFilesystemClient(runtimeEnv, setup.context.workspaceId);
-    const project = await fs.createProject({ name: "gone", description: "Deleted after rejection" });
-    await fs.recordUserCodeEdit({ projectId: project.id, projectName: project.name, path: "/file", userId: setup.sender.userId });
-    const busy = fakeRuntime({
-      "POST /v1/agents": () => Response.json({ id: "agt_deleted_project" }),
-      "POST /v1/agents/agt_deleted_project/prompt": () => Response.json({ error: "busy" }, { status: 429 }),
-    });
-    expect(await send(setup, "hello", "retry")).toMatchObject({ status: "busy" });
-    expect(busy.at(-1)?.body.text).toContain('project "gone"');
-    await fs.removeProjects([project.id]);
-    if (recreate) {
-      const replacement = await fs.createProject({ name: "gone", description: "Replacement project" });
-      expect(replacement.id).toBe(project.id);
-    }
-    const retry = fakeRuntime();
-    expect(await send(setup, "hello", "retry")).toMatchObject({ status: "accepted" });
-    expect(retry.at(-1)?.body.text).toBe("hello");
-  });
-
-  it("sends the original prompt when the edit log is unavailable", async () => {
-    const setup = await runtimeThread();
-    vi.spyOn(WorkspaceFilesystemClient.prototype, "listUserCodeEditsSince").mockRejectedValue(new Error("storage unavailable"));
-    const calls = fakeRuntime({ "POST /v1/agents": () => Response.json({ id: "agt_missing_log" }, { status: 201 }) });
-    expect(await send(setup, "hello", "cm_missing_log")).toMatchObject({ status: "accepted" });
-    expect(calls.find(call => call.path.endsWith("/prompt"))?.body.text).toBe("hello");
   });
 
   it("creates the thread's agent on the first send and prompts it as the sender", async () => {
@@ -804,7 +692,6 @@ describe("the runtime prompt's two filesystems", () => {
     expect(append).toContain("/workspace/tool-results/");
     expect(append).not.toMatch(/not fs\b/);
     expect(RUNTIME_PROMPT_VERSION).toBe(8);
-    expect(append).toContain("Users can also edit project files directly in camelCode's Code view");
     expect(append).toContain("web_search, ask_human, and human-interactive tools");
     expect(append).toContain("`codemode` has no default 30-second timeout");
     expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION } });

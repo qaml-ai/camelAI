@@ -8,16 +8,12 @@
  * point in a turn still running.
  */
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
-import { runStart } from "./edit-notice.js";
-import { recordErrorEvent } from "../observability.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import { RuntimeApiError, runtimeApi } from "./runtime-api.js";
 import { runtimeSystemPromptAppend, type RuntimeAgentModel } from "./run-gates.js";
 import { HOSTED_KEY_SCOPE, hostedModelHeaders } from "./key-scopes.js";
 import { RUNTIME_PROMPT_VERSION } from "./runtime-prompt.js";
 import { v2AgentPath, v2Fetch, v2Json } from "./runtime-v2.js";
-
-type ForkSource = ThreadRuntimeRecord & { agentId: string; threadCreatedAt: number };
 
 export type RuntimeForkResult =
   | { status: "forked"; row: ThreadRuntimeRecord }
@@ -33,7 +29,7 @@ function forkIndex(forkEntryId: string): number | null {
 
 export async function forkRuntimeThread(
   env: ChatEnv,
-  input: { source: ForkSource; target: ChatContextState; forkEntryId: string },
+  input: { source: ThreadRuntimeRecord & { agentId: string }; target: ChatContextState; forkEntryId: string },
 ): Promise<RuntimeForkResult> {
   const { source, target } = input;
   const isV2 = source.runtimeVersion === "v2";
@@ -44,12 +40,11 @@ export async function forkRuntimeThread(
     getThread(threadId: string): Promise<{ created_by?: string | null } | null>;
     getThreadUiState(threadId: string): Promise<{ preview?: { tabs?: unknown[]; activeTabId?: string | null } | null } | null>;
     setThreadUiState(threadId: string, preview: Record<string, unknown> | null): Promise<unknown>;
+    pinThreadRuntime(threadId: string, pendingFirstMessage?: string | null, runtimeVersion?: "v1" | "v2"): Promise<boolean>;
     claimThreadRuntimeAgent(
       threadId: string,
       agentId: string,
-      configuration: { model: string | null; keyScope: string | null; configured: Record<string, unknown> | null } | undefined,
-      version: "v1" | "v2",
-      baseline: { origin: number; since: number },
+      configuration?: { model: string | null; keyScope: string | null; configured: Record<string, unknown> | null },
     ): Promise<{ row: ThreadRuntimeRecord; claimed: boolean } | null>;
   };
   // The fork runs its source's model on its key scope, as the runtime copies
@@ -74,18 +69,16 @@ export async function forkRuntimeThread(
     if (preview?.tabs?.length) {
       await org.setThreadUiState(target.threadId, { tabs: preview.tabs, activeTabId: preview.activeTabId ?? null });
     }
-    const origin = source.editNoticeOrigin ?? source.threadCreatedAt;
-    const start = await forkPointRunStart(env, source, index).catch(error => {
-      recordErrorEvent(env, { event: "runtime_user_code_edits_failed", component: "runtime_thread", operation: "fork_history", ...target, error });
-      return null;
-    });
+    if (isV2) {
+      await org.pinThreadRuntime(target.threadId, null, "v2");
+    }
     const claim = await org.claimThreadRuntimeAgent(target.threadId, agentId, agentModel
       ? {
         model: agentModel.model,
         keyScope: agentModel.keyScope,
         configured: { thinkingLevel: agentModel.thinkingLevel, promptVersion: RUNTIME_PROMPT_VERSION },
       }
-      : undefined, source.runtimeVersion ?? "v1", { origin, since: start ?? origin });
+      : undefined);
     if (!claim) throw new Error("Thread not found");
     // A retry finds the same agent recorded already: that is this fork.
     if (!claim.claimed && claim.row.agentId !== agentId) throw new Error("The fork already has an agent");
@@ -100,27 +93,6 @@ export async function forkRuntimeThread(
     }
     return { status: "failed", error: error instanceof Error ? error.message : String(error) };
   }
-}
-
-async function forkPointRunStart(env: ChatEnv, source: ForkSource, index: number): Promise<number | null> {
-  if (source.runtimeVersion === "v2") {
-    const path = v2AgentPath(source.agentId);
-    // The existing single-entry history read identifies the run. Its enqueue time
-    // lives on the run record, so this needs at most one additional runtime read.
-    const page = await v2Json<{ messages: { seq: number; runId: string | null }[] }>(
-      env, `${path}/history?before=${index + 1}&limit=1`);
-    const id = page.messages.find(entry => entry.seq === index)?.runId;
-    if (!id) return null;
-    const run = await v2Json<{ id: string; startedAt: number }>(env, `${path}/runs/${encodeURIComponent(id)}`);
-    return run.id === id ? runStart(run.startedAt) : null;
-  }
-  // v1 state pairs each final reply index with the request that produced it.
-  const state = await runtimeApi(env, "GET", `/v1/agents/${encodeURIComponent(source.agentId)}/state`) as {
-    requests: { startedAt?: number; batchedInto?: string; outcome?: { result?: { replyIndex?: number } } }[];
-  };
-  // A batched request can copy the lead turn's reply index but has its own start.
-  const lead = state.requests.find(request => !request.batchedInto && request.outcome?.result?.replyIndex === index);
-  return runStart(lead?.startedAt);
 }
 
 async function forkV2Agent(

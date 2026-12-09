@@ -2,6 +2,8 @@
 // CodeModeToolsBinding WorkerEntrypoint that runs them, for runtime agents
 // (over MCP, routes/agent-mcp.ts) and deterministic workflows (env.TOOLS).
 // A thread's UI state (preview tabs, todos) lives in OrgDO or the result.
+import { goalTool } from "./agent-runtime/goal-mode";
+import { GOAL_SUMMARY_MAX_CHARS, GOAL_BLOCK_REASON_MAX_CHARS } from "../../../src/lib/thread-goal";
 import {
   buildWorkspaceAppHostIndex,
   isWorkspaceAppHostname,
@@ -100,6 +102,7 @@ import type {
 } from "./chat-thread/types";
 
 export interface CodeModeToolsProps {
+  runId?: string;
   orgId: string;
   workspaceId: string;
   threadId?: string;
@@ -1542,6 +1545,18 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     }),
     { category: "ai_media" },
   ),
+  codeModePassthroughTool(
+    "complete_goal",
+    "Goal mode only: mark the user's active goal (set with /goal) as done. Call it only after you have verified the goal is met: re-read the goal, run the tests or checks that prove it, and confirm anything you deployed works. camelAI then stops sending continuation messages and shows your summary to the user. Arguments: { summary }: what you did and how you verified it.",
+    Type.Object({ summary: Type.String({ minLength: 1, maxLength: GOAL_SUMMARY_MAX_CHARS }) }, { additionalProperties: false }),
+    { category: "user_interaction", sideEffect: true },
+  ),
+  codeModePassthroughTool(
+    "block_goal",
+    "Goal mode only: pause the user's active goal because you cannot continue without them (a decision only they can make, access or a credential you don't have, or a requirement you cannot resolve). camelAI stops sending continuation messages until the user replies. Arguments: { reason }: exactly what you need from the user.",
+    Type.Object({ reason: Type.String({ minLength: 1, maxLength: GOAL_BLOCK_REASON_MAX_CHARS }) }, { additionalProperties: false }),
+    { category: "user_interaction", sideEffect: true },
+  ),
   codeModeTool(
     "report_automation_outcome",
     "Required final status of the scheduled automation run in progress: call it exactly once before your final response. Report success only if the requested objective actually completed and was verified; otherwise failed, partial, or needs_attention. Arguments: { status, summary }.",
@@ -2316,6 +2331,8 @@ class CodeModeToolsExecutor {
     generate_image: (binding, args) => binding.generateImageTool(args),
     transcribe_audio: (binding, args) => binding.transcribeAudioTool(args),
     http_request: (binding, args) => binding.httpRequest(args),
+    complete_goal: (binding, args) => binding.updateGoal("complete_goal", args.summary),
+    block_goal: (binding, args) => binding.updateGoal("block_goal", args.reason),
     report_automation_outcome: (binding, args) => binding.reportAutomationOutcome(args),
   };
 
@@ -4228,6 +4245,12 @@ class CodeModeToolsExecutor {
     const buffer = file.bytes.buffer.slice(file.bytes.byteOffset, file.bytes.byteOffset + file.bytes.byteLength) as ArrayBuffer;
     const result = await transcribeAudioBytes(ai, buffer);
     return { text: result.text, location: endpoint.location, path: file.path, bytes: file.bytes.byteLength };
+  }
+
+  private updateGoal(name: "complete_goal" | "block_goal", text: unknown) {
+    const { threadId, orgId, workspaceId, userId } = this.ctx.props;
+    if (!threadId) throw new Error(`${name} requires chat thread scope`);
+    return goalTool(this.env, { orgId, workspaceId, threadId, userId, runId: this.ctx.props.runId }, name, text);
   }
 
   /** The thread's scheduled-run outcome, kept on its WorkspaceCronDO run (which validates it). */

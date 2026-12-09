@@ -154,7 +154,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   if (!sourceRuntime.agentId) return await failed(404, 'Fork target not found in the thread\'s history');
   const { forkRuntimeThread } = await import('../../../workers/main/src/agent-runtime/thread-fork');
   const forked = await forkRuntimeThread(env as never, {
-    source: { ...sourceRuntime, agentId: sourceRuntime.agentId, threadCreatedAt: sourceThread.created_at },
+    source: { ...sourceRuntime, agentId: sourceRuntime.agentId },
     target: { orgId, workspaceId, threadId: targetThread.id, userId, userName: null, userEmail: null },
     forkEntryId: messageId,
   }).catch((error: unknown) => ({ status: 'failed' as const, error: normalizeForkError(error) }));

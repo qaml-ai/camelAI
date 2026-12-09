@@ -160,7 +160,6 @@ export async function requireWorkspaceAccess(
     workspaceId,
     canWrite: access === 'full',
     access,
-    canWrite: access === 'full',
   };
 }
 

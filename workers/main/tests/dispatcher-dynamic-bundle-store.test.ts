@@ -19,6 +19,8 @@ import {
   secretsMasterKeyId,
 } from "../../dispatcher/src/dynamic/secret-crypto";
 import type { DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
+import { PlatformEdgeCache } from "../src/platform-edge-cache";
+import { createMemoryCache } from "../../../tests/helpers/memory-cache";
 import { observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from "../../dispatcher/src/dynamic/quota-policy";
 
 const SCRIPT = "demo--acme85";
@@ -119,19 +121,15 @@ describe("dispatcher bundle cache bounds", () => {
     const object = makeBundleObject("é".repeat(2 * MIB));
     const smallObject = makeBundleObject("");
     const get = vi.fn(async (key: string) => key === "oversized" ? object : smallObject);
-    const env = { R2_BUCKET: { get } as unknown as R2Bucket };
-    let edgeBody: string | undefined;
-    const match = vi.fn(async (url: string) =>
-      url.endsWith("/oversized") && edgeBody ? new Response(edgeBody) : undefined,
-    );
-    const put = vi.fn(async (url: string, response: Response) => {
-      if (url.endsWith("/oversized")) edgeBody = await response.text();
-    });
-    vi.stubGlobal("caches", { default: { match, put } });
+    const env = { R2_BUCKET: { get } as unknown as R2Bucket, TOKEN_SIGNING_SECRET: "test-cache-secret" };
+    const cache = createMemoryCache();
+    vi.stubGlobal("caches", { default: cache });
+    const edge = await PlatformEdgeCache.open(env.TOKEN_SIGNING_SECRET);
+    const cacheUrl = await edge!.url("bundle", "oversized");
     await loadDynamicBundleRecord(env, "small");
     get.mockClear();
-    match.mockClear();
-    put.mockClear();
+    cache.match.mockClear();
+    cache.put.mockClear();
 
     for (let request = 0; request < 3; request++) {
       const loaded = await loadDynamicBundleRecord(env, "oversized");
@@ -140,8 +138,8 @@ describe("dispatcher bundle cache bounds", () => {
     await loadDynamicBundleRecord(env, "small");
 
     expect(get).toHaveBeenCalledExactlyOnceWith("oversized");
-    expect(match).toHaveBeenCalledTimes(3);
-    expect(put).toHaveBeenCalledTimes(1);
+    expect(cache.match.mock.calls).toEqual([[cacheUrl], [cacheUrl], [cacheUrl]]);
+    expect(cache.put).toHaveBeenCalledExactlyOnceWith(cacheUrl, expect.any(Response));
   });
 });
 

@@ -9,7 +9,6 @@ import {
   PROJECT_CODE_TREE_LIMIT,
   PROJECT_CODE_TREE_MAX_LIMIT,
   isProjectCodeArchiveIgnored,
-  shouldIgnoreProjectSnapshotPath,
   parseProjectCodePath,
   sha256HexOfBytes,
   type ProjectCodeArchiveResult,
@@ -17,8 +16,6 @@ import {
   type ProjectCodeTreeEntry,
   type ProjectCodeWriteInput,
   type ProjectCodeWriteResult,
-  type UserCodeEdit,
-  type UserCodeEditInput,
 } from "./project-code-access";
 import { createZipStream, type ZipStreamEntry } from "./zip-stream";
 import { normalizeGlobalProjectId } from "./project-vm-protocol.js";
@@ -41,7 +38,7 @@ type StoredFileRow = {
 };
 
 type ArchiveFile = Pick<FileInfo, "path" | "updatedAt">;
-type UserCodeEditQuery = { since: number; limit: number };
+type RegisteredCodeSaveResult = ProjectCodeWriteResult | { ok: false; code: "project_not_found" };
 type ProjectIdentity = { createdAt: string } | { deleted: true };
 const PROJECT_IDENTITY_KEY = "project-identity:v1";
 
@@ -520,22 +517,23 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   async editTextFile(path: string, edits: TextEdit[]): Promise<WorkspaceEditFileResponse> {
     const normalized = normalizeWorkspacePath(path);
     return this.withFileMutationQueue("workspace", normalized, () =>
-      this.editTextFileIn(this.workspace, normalized, edits));
+      this.editTextFileIn(this.workspace, path, normalized, edits));
   }
 
   async projectEditTextFile(path: string, edits: TextEdit[]): Promise<WorkspaceEditFileResponse> {
     const normalized = normalizeWorkspacePath(path);
     return this.withFileMutationQueue("project", normalized, () =>
-      this.editTextFileIn(this.projectWorkspace, normalized, edits));
+      this.editTextFileIn(this.projectWorkspace, path, normalized, edits));
   }
 
   private async editTextFileIn(
     files: Workspace,
     path: string,
+    normalized: string,
     edits: TextEdit[],
   ): Promise<WorkspaceEditFileResponse> {
     try {
-      const bytes = await files.readFileBytes(path);
+      const bytes = await files.readFileBytes(normalized);
       if (!bytes) return { success: false, error: `File not found: ${path}`, code: "ENOENT" };
       const decoded = decodeMaybeText(bytes);
       if (decoded.isBinary) {
@@ -564,7 +562,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       const details = after === applied.after
         ? applied
         : generateTextEditDetails(path, applied.before, after);
-      await files.writeFile(path, after);
+      await files.writeFile(normalized, after);
       return {
         success: true,
         before: applied.before,
@@ -732,7 +730,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       const ensuredDirs = new Set<string>(["/"]);
       let registered = 0;
       for (const object of listing.objects) {
-        const path = normalizeWorkspacePath("." + object.key.slice(keyPrefix.length));
+        const path = normalizeWorkspacePath(object.key.slice(keyPrefix.length));
         if (path === "/") continue;
         const lastSlash = path.lastIndexOf("/");
         const parentPath = lastSlash === 0 ? "/" : path.slice(0, lastSlash);
@@ -1054,6 +1052,51 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return this.deleteFileFrom("project", this.projectWorkspace, normalizeWorkspacePath(path), options);
   }
 
+  deleteFileIfUnchanged(path: string, sha256: string) {
+    return this.#deleteFileIfUnchanged("workspace", this.workspace, normalizeWorkspacePath(path), sha256);
+  }
+
+  projectDeleteFileIfUnchanged(path: string, sha256: string) {
+    return this.#deleteFileIfUnchanged("project", this.projectWorkspace, normalizeWorkspacePath(path), sha256);
+  }
+
+  #deleteFileIfUnchanged(scope: FileStoreScope, files: Workspace, path: string, sha256: string): Promise<WorkspaceWriteResponse> {
+    return this.withFileMutationQueue(scope, path, async () => {
+      try {
+        const stat = await files.stat(path);
+        if (!stat) return { success: false, code: "ENOENT" };
+        if (stat.type !== "file") return { success: false, code: "conflict" };
+        const bytes = await files.readFileBytes(path);
+        if (!bytes) return { success: false, code: "ENOENT" };
+        if (await sha256HexOfBytes(bytes) !== sha256) return { success: false, code: "conflict" };
+        await files.rm(path);
+        return { success: true };
+      } catch (error) {
+        return { success: false, code: "EDELETE", error: errorMessage(error) };
+      }
+    });
+  }
+
+  removeEmptyDirectory(path: string) {
+    return this.#removeEmptyDirectory("workspace", this.workspace, normalizeWorkspacePath(path));
+  }
+
+  projectRemoveEmptyDirectory(path: string) {
+    return this.#removeEmptyDirectory("project", this.projectWorkspace, normalizeWorkspacePath(path));
+  }
+
+  #removeEmptyDirectory(scope: FileStoreScope, files: Workspace, path: string): Promise<WorkspaceWriteResponse> {
+    // Child creation uses a different path queue. Exclude it across the empty check and unlink.
+    return this.mutationGates[scope].run("exclusive", async () => {
+      const stat = await files.lstat(path);
+      if (!stat) return { success: true };
+      if (stat.type !== "directory") return { success: false, code: "conflict" };
+      if ((await files.readDir(path, { limit: 1 })).length) return { success: false, code: "ENOTEMPTY" };
+      await files.rm(path, { recursive: false });
+      return { success: true };
+    });
+  }
+
   private async deleteFileFrom(
     scope: FileStoreScope,
     files: Workspace,
@@ -1318,8 +1361,20 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   }
   async readOrgExportFile(path: string, scope: "workspace" | "project") {
     if (!path.startsWith("/") || !safeExportKey(path.slice(1))) return null;
-    if (!exportTableExists(this.ctx.storage.sql, WORKSPACE_STORE_TABLE)) return null;
-    return this.#readStoredFileStream(path, scope);
+    const sql = this.ctx.storage.sql;
+    if (!exportTableExists(sql, WORKSPACE_STORE_TABLE)) return null;
+    const row = sql.exec<{ type: string; storage_backend: string; r2_key: string | null; content: string | null; content_encoding: string; mime_type: string }>(
+      `SELECT type, storage_backend, r2_key, content, content_encoding, mime_type FROM ${WORKSPACE_STORE_TABLE} WHERE path = ?`, path).toArray()[0];
+    if (!row || row.type !== "file") return null;
+    if (row.storage_backend === "r2") {
+      const prefix = `${fileStoreR2Prefix(scope, this.ctx.id.toString())}/${WORKSPACE_STORE_NAMESPACE}/`;
+      if (!row.r2_key || !safeExportKey(row.r2_key) || !row.r2_key.startsWith(prefix)) throw new Error("File backing key outside export scope");
+      const object = await this.env.R2_BUCKET.get(row.r2_key);
+      if (!object) throw new Error("File backing object missing");
+      return { stream: object.body, mimeType: row.mime_type };
+    }
+    const bytes = row.content_encoding === "base64" ? Uint8Array.from(atob(row.content ?? ""), c => c.charCodeAt(0)) : new TextEncoder().encode(row.content ?? "");
+    return { stream: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } }), mimeType: row.mime_type };
   }
 
   #storedFileRow(path: string, scope: FileStoreScope) {
@@ -1384,35 +1439,14 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return project ? { id: project.id, name: project.name, createdAt: project.createdAt } : null;
   }
 
-  #userCodeEditStorage() {
-    const sql = this.ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS user_code_edits (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, project_name TEXT NOT NULL,
-      path TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL)`);
-    return sql;
-  }
-
-  async recordUserCodeEdit(input: UserCodeEditInput): Promise<{ seq: number }> {
-    const sql = this.#userCodeEditStorage();
-    return this.ctx.storage.transactionSync(() => {
-      const now = Date.now();
-      sql.exec("DELETE FROM user_code_edits WHERE project_id = ? AND path = ?", input.projectId, input.path);
-      const inserted = sql.exec<{ seq: number }>(
-        "INSERT INTO user_code_edits (project_id, project_name, path, user_id, at) VALUES (?, ?, ?, ?, ?) RETURNING seq",
-        input.projectId, input.projectName, input.path, input.userId, now,
-      ).one();
-      sql.exec("DELETE FROM user_code_edits WHERE seq NOT IN (SELECT seq FROM user_code_edits ORDER BY seq DESC LIMIT 200)");
-      return inserted;
+  saveRegisteredCodeFile(ref: string, input: ProjectCodeWriteInput): Promise<RegisteredCodeSaveResult> {
+    // A removal must drain accepted saves before it commits, even if a later tombstone RPC fails.
+    return this.projectRegistryGate.run("shared", async () => {
+      const project = await this.findProject(ref);
+      if (!project) return { ok: false, code: "project_not_found" } as const;
+      if (project.createdAt !== input.projectCreatedAt) return { ok: false, code: "project_changed" } as const;
+      return this.#projectStub(project.id).projectWriteCodeFile(input);
     });
-  }
-
-  listUserCodeEditsSince({ since, limit }: UserCodeEditQuery) {
-    const sql = this.ctx.storage.sql;
-    if (!exportTableExists(sql, "user_code_edits")) return { edits: [], total: 0 };
-    const projects = new Set(this.readProjects().map(project => project.id));
-    const edits = sql.exec<UserCodeEdit>(`SELECT seq, project_id AS projectId, project_name AS projectName, path, user_id AS userId, at
-      FROM user_code_edits WHERE at >= ? ORDER BY seq`, since).toArray().filter(edit => projects.has(edit.projectId));
-    return { edits: edits.slice(0, Math.max(0, Math.min(limit, 20))), total: edits.length };
   }
 
   async getProjectByName(project: unknown): Promise<WorkspaceProject | null> {
@@ -1427,27 +1461,29 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   }
 
   async removeProjects(projectIds: string[]): Promise<{ deleted: WorkspaceProject[]; retained: WorkspaceProject[] }> {
-    const ids = new Set(projectIds.map(id => id.trim()).filter(Boolean));
+    const ids = new Set(projectIds.filter(id => typeof id === "string").map(id => id.trim()).filter(Boolean));
     return this.projectRegistryGate.run("exclusive", () => this.#removeProjects(ids));
   }
 
   async #removeProjects(ids: Set<string> | null) {
     const projects = this.readProjects();
     const deleted = projects.filter(project => !ids || ids.has(project.id));
-    const tombstones = await Promise.allSettled(deleted.map(project => this.#projectStub(project.id).setProjectIdentity({ deleted: true })));
-    for (const result of tombstones) if (result.status === "rejected") throw result.reason;
-    // Metadata updates can finish while the project DOs are draining active saves.
-    const retained = this.readProjects().filter(project => ids && !ids.has(project.id));
-    const sql = this.#userCodeEditStorage();
+    const retained = projects.filter(project => ids && !ids.has(project.id));
+    if (!deleted.length) return { deleted: [], retained: retained.map(toPublicProject) };
     this.ctx.storage.transactionSync(() => {
       // Legacy registrations predate the creation timestamp counter.
       const previous = this.ctx.storage.kv.get<number>(PROJECT_LAST_CREATED_AT_KEY) ?? 0;
       const latest = deleted.reduce((at, project) => Math.max(at, Date.parse(project.createdAt) || 0), previous);
       if (latest > previous) this.ctx.storage.kv.put(PROJECT_LAST_CREATED_AT_KEY, latest);
       this.ctx.storage.kv.put(PROJECTS_KEY, retained);
-      if (!ids) sql.exec("DELETE FROM user_code_edits");
-      else for (const project of deleted) sql.exec("DELETE FROM user_code_edits WHERE project_id = ?", project.id);
     });
+    await Promise.all(deleted.map(async project => {
+      try {
+        await this.#projectStub(project.id).setProjectIdentity({ deleted: true });
+      } catch {
+        console.error("Failed to persist project identity tombstone");
+      }
+    }));
     return { deleted: deleted.map(toPublicProject), retained: retained.map(toPublicProject) };
   }
 
@@ -1719,7 +1755,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     const entries = await filesStore.readDir(dir, { limit: options.limit });
     for (const entry of entries) {
       if (files.length >= options.limit) return;
-      const relativePath = relativeStoredPath(root, entry.path);
+      const relativePath = relativeUnderRoot(root, entry.path);
       if (!options.includeHidden && isHiddenPath(relativePath)) continue;
       files.push(toListEntry(entry, root, entry.path));
       if (options.recursive && entry.type === "directory") {
@@ -1774,6 +1810,14 @@ export class WorkspaceFilesystemClient implements WorkspaceFilesystemLike {
     return this.stub.mkdir(path, options);
   }
 
+  removeEmptyDirectory(path: string) {
+    return this.stub.removeEmptyDirectory(path);
+  }
+
+  deleteFileIfUnchanged(path: string, sha256: string) {
+    return this.stub.deleteFileIfUnchanged(path, sha256);
+  }
+
   deleteFile(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<WorkspaceWriteResponse> {
     return this.stub.deleteFile(path, options);
   }
@@ -1794,12 +1838,8 @@ export class WorkspaceFilesystemClient implements WorkspaceFilesystemLike {
     return this.stub.findProject(ref);
   }
 
-  async recordUserCodeEdit(input: UserCodeEditInput) {
-    return this.stub.recordUserCodeEdit(input);
-  }
-
-  listUserCodeEditsSince(input: UserCodeEditQuery) {
-    return this.stub.listUserCodeEditsSince(input);
+  saveRegisteredCodeFile(ref: string, input: ProjectCodeWriteInput): Promise<RegisteredCodeSaveResult> {
+    return this.stub.saveRegisteredCodeFile(ref, input);
   }
 
   getProjectByName(project: unknown): Promise<WorkspaceProject | null> {
@@ -1914,6 +1954,14 @@ export class ProjectFilesystemClient implements WorkspaceFileStoreLike {
 
   mkdir(path: string, options?: { recursive?: boolean }): Promise<WorkspaceWriteResponse> {
     return this.stub.projectMkdir(path, options);
+  }
+
+  removeEmptyDirectory(path: string) {
+    return this.stub.projectRemoveEmptyDirectory(path);
+  }
+
+  deleteFileIfUnchanged(path: string, sha256: string) {
+    return this.stub.projectDeleteFileIfUnchanged(path, sha256);
   }
 
   deleteFile(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<WorkspaceWriteResponse> {
@@ -2283,6 +2331,17 @@ function normalizeProjectSnapshotPath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter((part) => part && part !== "." && part !== "..").join("/");
 }
 
+function shouldIgnoreProjectSnapshotPath(path: string): boolean {
+  return path.split("/").some((part) =>
+    part === "node_modules" ||
+    part === ".git" ||
+    part === ".wrangler" ||
+    part === ".cache" ||
+    part === "dist" ||
+    part === "build"
+  );
+}
+
 function requireSnapshotId(value: unknown): string {
   if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value.trim())) {
     throw new Error("snapshot id is required");
@@ -2301,10 +2360,8 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 }
 
 export function relativeUnderRoot(root: string, path: string): string {
-  return relativeStoredPath(normalizeWorkspacePath(root), normalizeWorkspacePath(path));
-}
-
-function relativeStoredPath(normalizedRoot: string, normalizedPath: string): string {
+  const normalizedRoot = normalizeWorkspacePath(root).replace(/\/+$/, "") || "/";
+  const normalizedPath = normalizeWorkspacePath(path);
   if (normalizedRoot === "/") return normalizedPath.replace(/^\/+/, "");
   if (normalizedPath === normalizedRoot) return "";
   if (normalizedPath.startsWith(`${normalizedRoot}/`)) {
@@ -2319,8 +2376,8 @@ function toListEntry(entry: FileInfo, root: string, absolutePath: string): Works
     type: entry.type === "directory" ? "directory" : "file",
     size: entry.size,
     modifiedAt: new Date(entry.updatedAt).toISOString(),
-    relativePath: relativeStoredPath(root, absolutePath || entry.path),
-    absolutePath: absolutePath || entry.path,
+    relativePath: relativeUnderRoot(root, absolutePath || entry.path),
+    absolutePath: normalizeWorkspacePath(absolutePath || entry.path),
     mimeType: entry.mimeType,
   };
 }

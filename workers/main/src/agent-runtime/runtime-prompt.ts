@@ -32,7 +32,7 @@ export const RUNTIME_PROMPT_PREAMBLE = [
  * (RUNTIME_PROMPT_PREAMBLE and the prompt after it). Bump it when they change
  * in a way existing threads must get: their next send re-sends them.
  */
-export const RUNTIME_PROMPT_VERSION = 8;
+export const RUNTIME_PROMPT_VERSION = 9;
 
 /** A run's configuration: a Pi model id (or the Codex forwarder's), its key scope, and its spend limit. */
 export interface RuntimeRunConfig {

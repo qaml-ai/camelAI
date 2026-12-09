@@ -4,12 +4,11 @@ import { PROJECT_CODE_MAX_FILE_BYTES } from "../workers/main/src/project-code-ac
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
     findProject = workspace.findProject;
-    recordUserCodeEdit = workspace.recordUserCodeEdit;
+    saveRegisteredCodeFile = workspace.saveRegisteredCodeFile;
   },
   ProjectFilesystemClient: class {
     codeTree = project.projectCodeTree;
     readCodeFile = project.projectReadCodeFile;
-    writeCodeFile = project.projectWriteCodeFile;
     codeArchive = project.projectCodeArchive;
     readFileStream = project.projectReadFileStream;
   },
@@ -28,8 +27,8 @@ import { loader as archive } from "@/routes/api/workspaces.$id.projects.$project
 import { loader as app } from "@/routes/api/workspaces.$id.apps.$scriptName.project";
 import { loader as raw } from "@/routes/api/workspaces.$id.projects.$project.code.raw";
 
-const workspace = { findProject: vi.fn(), recordUserCodeEdit: vi.fn() };
-const project = { projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectWriteCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadFileStream: vi.fn() };
+const workspace = { findProject: vi.fn(), saveRegisteredCodeFile: vi.fn() };
+const project = { projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadFileStream: vi.fn() };
 const writeDataPoint = vi.fn();
 const context = { cloudflare: { env: {
   OBSERVABILITY_EVENTS: { writeDataPoint },
@@ -56,7 +55,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(requireWorkspaceAccess).mockResolvedValue(auth);
   workspace.findProject.mockResolvedValue(ref);
-  project.projectWriteCodeFile.mockResolvedValue({ ok: true, ...saved });
+  workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: true, ...saved });
 });
 
 describe("project code reads", () => {
@@ -73,14 +72,13 @@ describe("project code reads", () => {
   it("returns the storage error message on both read and save", async () => {
     const result = { ok: false, code: "storage_error" };
     project.projectReadCodeFile.mockResolvedValue(result);
-    project.projectWriteCodeFile.mockResolvedValue(result);
+    workspace.saveRegisteredCodeFile.mockResolvedValue(result);
     for (const response of [await file(args("?path=/x")), await save(put(input))]) {
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual({
         code: "storage_error", error: "This file's storage is inconsistent, so it can't be opened or saved here.",
       });
     }
-    expect(workspace.recordUserCodeEdit).not.toHaveBeenCalled();
   });
 
   it("reports missing projects and unexpected storage errors", async () => {
@@ -124,32 +122,30 @@ describe("project code saves", () => {
     expect(await save(put(input))).toBe(denied);
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws", { requireWrite: true });
     expect(workspace.findProject).not.toHaveBeenCalled();
-    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+    expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
   });
 
-  it("rejects a save for a recreated project before writing", async () => {
+  it("returns a conflict for a recreated project", async () => {
+    workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: false, code: "project_changed" });
     const res = await save(put({ ...input, projectCreatedAt: "another creation time" }));
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ code: "project_changed", error: "This project was deleted and recreated since you opened it, so your edits can't be saved here." });
-    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
-    expect(workspace.recordUserCodeEdit).not.toHaveBeenCalled();
   });
 
   it.each([undefined, 42])("requires a string project creation time (%s)", async projectCreatedAt => {
     const res = await save(put({ ...input, projectCreatedAt }));
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ code: "invalid_request" });
-    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+    expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
   });
 
   it("returns the latest version on conflict", async () => {
-    project.projectWriteCodeFile.mockResolvedValue({ ok: false, code: "conflict", currentVersion: version });
+    workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: false, code: "conflict", currentVersion: version });
     const res = await save(put(input));
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ code: "conflict", error: "This file changed since you opened it.", currentVersion: version });
     expect(writeDataPoint).toHaveBeenCalledOnce();
     expect(writeDataPoint.mock.calls[0][0].blobs[4]).toBe("conflict");
-    expect(workspace.recordUserCodeEdit).not.toHaveBeenCalled();
   });
 
   it.each([null, [], { ...input, path: 1 }, { ...input, content: null }, { ...input, baseVersion: "short" }, { ...input, baseVersion: version.toUpperCase() }])(
@@ -157,7 +153,7 @@ describe("project code saves", () => {
       const res = await save(put(body));
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ code: "invalid_request" });
-      expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+      expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
     },
   );
 
@@ -173,7 +169,7 @@ describe("project code saves", () => {
     const overFileLimit = await save(put({ ...input, content: "é".repeat(PROJECT_CODE_MAX_FILE_BYTES / 2 + 1) }));
     expect(overFileLimit.status).toBe(413);
     expect(await overFileLimit.json()).toEqual({ code: "too_large", limit: PROJECT_CODE_MAX_FILE_BYTES });
-    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+    expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
   });
 
   it("accepts a sub-MiB file that expands beyond 1.5 MiB in JSON", async () => {
@@ -181,40 +177,29 @@ describe("project code saves", () => {
     const body = { ...input, content };
     expect(JSON.stringify(body).length).toBeGreaterThan(PROJECT_CODE_MAX_FILE_BYTES * 1.5);
     expect((await save(put(body))).status).toBe(200);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...input, content });
+    expect(workspace.saveRegisteredCodeFile).toHaveBeenCalledWith("My App", { ...input, content });
   });
 
-  it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413], ["project_changed", 409]])(
+  it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413], ["project_changed", 409], ["project_not_found", 404]])(
     "maps save failure %s", async (code, status) => {
-      project.projectWriteCodeFile.mockResolvedValue({ ok: false, code });
+      workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: false, code });
       const res = await save(put(input));
       expect(res.status).toBe(status);
       expect(await res.json()).toMatchObject(code === "too_large" ? { code, limit: PROJECT_CODE_MAX_FILE_BYTES } : { code });
     },
   );
 
-  it.each([false, true])("retries the edit log three times and reports whether the notice was recorded (fails=%s)", async fail => {
-    workspace.recordUserCodeEdit.mockRejectedValueOnce(new Error("transient")).mockRejectedValueOnce(new Error("transient"));
-    if (fail) workspace.recordUserCodeEdit.mockRejectedValue(new Error("storage failure"));
+  it("returns the saved version and records one save event", async () => {
     const res = await save(put(input));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ...saved, notice_recorded: !fail });
-    expect(workspace.recordUserCodeEdit).toHaveBeenCalledTimes(3);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(input);
-    expect(workspace.recordUserCodeEdit).toHaveBeenCalledWith({ projectId: "p", projectName: "My App", path: "/x", userId: "u" });
-    expect(project.projectWriteCodeFile.mock.invocationCallOrder[0]).toBeLessThan(workspace.recordUserCodeEdit.mock.invocationCallOrder[0]);
+    expect(await res.json()).toEqual(saved);
+    expect(workspace.saveRegisteredCodeFile).toHaveBeenCalledWith("My App", input);
     const points = writeDataPoint.mock.calls.map(([point]) => point);
     const saves = points.filter(point => point.blobs[0] === "project_code_file_saved");
     expect(saves).toHaveLength(1);
     expect(saves[0].blobs.slice(2, 5)).toEqual(["project_code", "save", "ok"]);
     expect(saves[0].blobs.slice(9, 12)).toEqual(["ws", "org", "u"]);
     expect(saves[0].doubles[4]).toBe(2);
-    const warnings = points.filter(point => point.blobs[0] === "project_code_edit_log_failed");
-    expect(warnings).toHaveLength(fail ? 1 : 0);
-    if (fail) {
-      expect(warnings[0].blobs[1]).toBe("warning");
-      expect(warnings[0].blobs.slice(9, 12)).toEqual(["ws", "org", "u"]);
-    }
   });
 });
 

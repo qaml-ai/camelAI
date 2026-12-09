@@ -19,7 +19,7 @@ export type CodeTreeResponse = {
   entries: CodeTreeEntry[];
   truncated: boolean;
 };
-export type CodeSaveResponse = { notice_recorded: boolean; path: string; version: string; size: number; modifiedAt: string };
+export type CodeSaveResponse = { path: string; version: string; size: number; modifiedAt: string };
 export type CodeFile = { path: string; modifiedAt: string } & (
   | { kind: "text"; content: string; version: string; size: number }
   | { kind: "binary"; size: number }
@@ -260,7 +260,7 @@ type CodeFileAction =
   | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null }
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
-  | ({ type: "save_success" } & Omit<CodeSaveResponse, "path" | "notice_recorded">)
+  | ({ type: "save_success" } & Omit<CodeSaveResponse, "path">)
   | { type: "save_project_changed"; message: string }
   | { type: "save_conflict"; currentVersion: string }
   | { type: "save_error"; message: string; retryable: boolean }

@@ -302,6 +302,20 @@ describe("deployWorkerModulesDirect", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("uploads replacement assets even when KV returns the previous manifest", async () => {
+    const { environment, r2 } = dynamicEnv();
+    const request = {
+      scriptName: "replacement", hostname: "camelai.dev", identity,
+      metadata: { main_module: "index.js", assets: { directory: "../client" } },
+      modules: [{ name: "index.js", contentType: "application/javascript+module", content: "export default {};" }],
+      assets: [lazyAsset("style.css", "same contents")],
+    };
+    await deployWorkerModulesDirect(environment, request);
+    r2.clear(); // The previous instance was deleted, but KV still has its manifest.
+    await deployWorkerModulesDirect(environment, { ...request, expectedInstance: { exists: false, instanceId: null } });
+    expect([...r2.keys()].filter(key => key.startsWith("selfhost-assets/"))).toHaveLength(1);
+  });
+
   it("streams Dynamic Worker assets in a single read pass and skips unchanged R2 uploads on redeploy", async () => {
     const kv = new Map<string, string>();
     const r2Puts: string[] = [];

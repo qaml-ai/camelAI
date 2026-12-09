@@ -1005,7 +1005,9 @@ describe.sequential("deploy eligibility", () => {
         JSON.stringify({ org_id: org.id, org_slug: org.slug, is_public: true, usage_guard_status: registryStatus }),
       );
 
+      const script = await orgStub.getWorkerScript(scriptName);
       await refreshAppRegistryAfterDeploy(testEnv as unknown as Env, {
+        expectedInstance: { exists: true, instanceId: script!.app_instance_id },
         ...identity,
         orgSlug: org.slug,
         hostname: "camelai.dev",

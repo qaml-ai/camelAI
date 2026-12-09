@@ -23,6 +23,7 @@ function makeEnv(input: {
   namespace: string;
   apiToken?: string;
   kv?: Map<string, string>;
+  objectKeys?: string[];
   deletedObjects?: string[];
 }): CloudflareEnv {
   const kv = input.kv ?? new Map<string, string>();
@@ -38,6 +39,9 @@ function makeEnv(input: {
       }),
     },
     R2_BUCKET: {
+      list: vi.fn(async ({ prefix }: { prefix: string }) => ({
+        truncated: false, objects: (input.objectKeys ?? []).filter(key => key.startsWith(prefix)).map(key => ({ key })),
+      })),
       delete: vi.fn(async (keys: string | string[]) => {
         deletedObjects.push(...(Array.isArray(keys) ? keys : [keys]));
       }),
@@ -79,6 +83,7 @@ describe("deployed app runtime deletion", () => {
       accountId: "selfhost",
       namespace: "selfhost",
       kv,
+      objectKeys: ["hash-a", "hash-b"].map(hash => selfhostAssetObjectKey(dispatchScriptName, hash)),
       deletedObjects,
     });
 
@@ -122,12 +127,24 @@ describe("deployed app runtime deletion", () => {
     expect(kv.has(assetsKey)).toBe(true);
   });
 
-  it("deletes the canonical namespaced script in hosted environments", async () => {
+  it("deletes the hosted dispatch script, static asset objects and manifest", async () => {
     deleteDispatchScriptMock.mockResolvedValue(true);
+    const appId = "token-trail--valmark";
+    const assetsKey = selfhostAssetsKey(appId);
+    const kv = new Map([[assetsKey, JSON.stringify({ schemaVersion: 1, appId,
+      manifest: { "old.css": { hash: "old" }, "alias.css": { hash: "old" } },
+    })]]);
+    const deletedObjects: string[] = [];
     const env = makeEnv({
       accountId: "account-1",
       namespace: "production",
       apiToken: "secret",
+      kv, deletedObjects,
+      objectKeys: [
+        selfhostAssetObjectKey(appId, "old"),
+        selfhostAssetObjectKey(appId, "older-manifest-only"),
+        selfhostAssetObjectKey(appId + "-other", "keep"),
+      ],
     });
 
     await deleteDeployedAppRuntime(env, {
@@ -135,6 +152,8 @@ describe("deployed app runtime deletion", () => {
       orgSlug: "valmark",
     });
 
+    expect(kv.has(assetsKey)).toBe(false);
+    expect(deletedObjects).toEqual([selfhostAssetObjectKey(appId, "old"), selfhostAssetObjectKey(appId, "older-manifest-only")]);
     expect(deleteDispatchScriptMock).toHaveBeenCalledWith(
       "account-1",
       "production",

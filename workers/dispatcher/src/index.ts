@@ -46,7 +46,7 @@ import {
 } from './access-control';
 import { resolveAppPublicAccess, withAppAccessTimeout } from './public-access';
 import { makeRevocablePublicResponse } from './revocable-response';
-import { APP_PUBLIC_ACCESS_STREAM_RECHECK_MS, APP_SESSION_VALIDATION_TIMEOUT_MS } from '../../main/src/app-public-access';
+import { APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS, APP_SESSION_VALIDATION_TIMEOUT_MS } from '../../main/src/app-public-access';
 import {
   errorResponse,
   error404Page,
@@ -1418,6 +1418,7 @@ export async function handleWorkerRequest(
   // Private worker - check session
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
+  let sessionCheckFailed = false;
   if (dispatcherSessionId) {
     const orgId = accessInfo.org_id;
     const validate = async () => {
@@ -1433,7 +1434,7 @@ export async function handleWorkerRequest(
       }
     } catch (error) {
       console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
-      return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
+      sessionCheckFailed = true;
     }
   }
 
@@ -1444,9 +1445,9 @@ export async function handleWorkerRequest(
   if (publicAccess === 'public') {
     const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
     // An app can take longer than the entire revocation window to return its headers.
-    if (Date.now() - checkedAt >= APP_PUBLIC_ACCESS_STREAM_RECHECK_MS) publicAccess = await resolveAccess();
+    if (Date.now() - checkedAt >= APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS) publicAccess = await resolveAccess();
     if (publicAccess === 'public') {
-      return makeRevocablePublicResponse(response, async () => (await resolveAccess()) === 'public');
+      return makeRevocablePublicResponse(response, async () => (await resolveAccess()) === 'public', { method: request.method });
     }
     if (response.webSocket) {
       response.webSocket.accept();
@@ -1456,7 +1457,7 @@ export async function handleWorkerRequest(
       ctx?.waitUntil?.(canceled);
     }
   }
-  if (publicAccess === 'unavailable') {
+  if (publicAccess === 'unavailable' || sessionCheckFailed) {
     const response = errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
     response.headers.set('Retry-After', '5');
     response.headers.set('Cache-Control', 'no-store');

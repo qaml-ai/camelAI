@@ -238,22 +238,55 @@ describe('dispatcher public visibility', () => {
     expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
   });
 
-  it('times out a hanging shared read and permits a fresh attempt', async () => {
+  it.each([true, false])('gives a timed-out joiner one fresh read with a full timeout (recovers=%s)', async recovers => {
     vi.useFakeTimers();
     try {
       const app = fixture(true, true);
-      app.getWorkerScript.mockImplementationOnce(() => new Promise(() => {}));
+      const hang = () => new Promise<never>(() => {});
+      app.getWorkerScript.mockImplementationOnce(hang);
+      const retry = Promise.withResolvers<{ is_public: boolean }>();
+      app.getWorkerScript.mockReturnValueOnce(retry.promise);
       const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, { cache: null });
       const first = confirm();
       await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS / 2);
-      const second = confirm();
+      const joiner = confirm();
       await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS / 2);
       await expect(first).resolves.toBe('unavailable');
       expect(app.getWorkerScript).toHaveBeenCalledOnce();
-      await expect(confirm()).resolves.toBe('public');
       await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS / 2);
-      await expect(second).resolves.toBe('unavailable');
+      expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS - 1);
+      if (recovers) retry.resolve({ is_public: true });
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(joiner).resolves.toBe(recovers ? 'public' : 'unavailable');
+      expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('replaces a stranded read after its deadline (swept by another insert=%s)', async sweep => {
+    const app = fixture(true, true);
+    const stranded = Promise.withResolvers<{ is_public: boolean }>();
+    app.getWorkerScript.mockReturnValueOnce(stranded.promise);
+    let clock = 0;
+    const options = { cache: null, now: () => clock };
+    const confirm = () => resolveAppPublicAccess(app.env as never, undefined, app.input, options);
+    const owner = confirm();
+    try {
+      clock = APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS + 1;
+      if (sweep) {
+        const other = fixture(false, false);
+        await resolveAppPublicAccess(other.env as never, undefined, other.input, options);
+        // The lookup itself now sees a pre-deadline clock. Only the sweep
+        // could have removed the original entry.
+        clock = 0;
+      }
+      const next = confirm();
+      expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
+      await expect(next).resolves.toBe('public');
+    } finally {
+      stranded.resolve({ is_public: false });
+      await owner;
+    }
   });
 
   it('serves a valid confirmation while refreshing it in the background', async () => {
@@ -273,16 +306,31 @@ describe('dispatcher public visibility', () => {
     expect(app.getWorkerScript).toHaveBeenCalledTimes(2);
   });
 
-  it('returns 503 at the session validation deadline', async () => {
+  it('serves a public app after the session validation deadline', async () => {
     vi.useFakeTimers();
     try {
       const app = fixture(true, true);
       app.env.USER.get = () => ({ getSessionInvalidatedAt: () => new Promise(() => {}) });
       const response = app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member' });
       await vi.advanceTimersByTimeAsync(APP_SESSION_VALIDATION_TIMEOUT_MS);
-      expect((await response).status).toBe(503);
-      expect(app.getWorkerScript).not.toHaveBeenCalled();
+      expect(await (await response).text()).toBe('app');
+      expect(app.getWorkerScript).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])('checks visibility after a session store error (public=%s)', async isPublic => {
+    const app = fixture(true, isPublic);
+    app.env.SESSIONS.get.mockRejectedValueOnce(new Error('session store unavailable'));
+    const response = await app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member' });
+    expect(app.getWorkerScript).toHaveBeenCalledOnce();
+    if (isPublic) {
+      expect(await response.text()).toBe('app');
+    } else {
+      expect(response.status).toBe(503);
+      expect(response.headers.get('Retry-After')).toBe('5');
+      expect(response.headers.get('Cache-Control')).toBe('no-store');
+      expect(app.appFetch).not.toHaveBeenCalled();
+    }
   });
 
   it('rechecks a slow app response before sending its first byte', async () => {
@@ -300,10 +348,12 @@ describe('dispatcher public visibility', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(['member', 'preview', 'public'])('rechecks only publicly admitted streams (admission=%s)', async admission => {
+  it.each(['member', 'preview', 'public', 'session error'])('rechecks only publicly admitted streams (admission=%s)', async admission => {
     const app = fixture(true, true);
     let cookie = '';
-    if (admission === 'member') cookie = DISPATCHER_SESSION_COOKIE + '=member';
+    if (admission === 'session error') app.env.SESSIONS.get.mockRejectedValueOnce(new Error('unavailable'));
+    const anonymous = admission === 'public' || admission === 'session error';
+    if (admission === 'member' || admission === 'session error') cookie = DISPATCHER_SESSION_COOKIE + '=member';
     if (admission === 'preview') {
       const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {
         app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, ws: 'workspace-1',
@@ -311,17 +361,17 @@ describe('dispatcher public visibility', () => {
       cookie = APP_PREVIEW_COOKIE + '=' + token;
     }
     let source!: ReadableStreamDefaultController<Uint8Array>;
-    app.appFetch.mockResolvedValue(new Response(new ReadableStream({ start(c) { source = c; } })));
+    app.appFetch.mockResolvedValue(new Response(new ReadableStream({ start(c) { source = c; } }), { headers: { 'Content-Type': 'text/event-stream' } }));
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       const response = await app.request('/', { Cookie: cookie });
       expect(response.status).toBe(200);
-      expect(app.getWorkerScript).toHaveBeenCalledTimes(admission === 'public' ? 1 : 0);
+      expect(app.getWorkerScript).toHaveBeenCalledTimes(anonymous ? 1 : 0);
       app.getWorkerScript.mockResolvedValue({ is_public: false });
       await caches.default.delete(app.cacheKey);
       const reader = response.body!.getReader();
       const read = reader.read();
-      if (admission === 'public') {
+      if (anonymous) {
         const ended = expect(read).rejects.toThrow();
         await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_STREAM_RECHECK_MS);
         await ended;

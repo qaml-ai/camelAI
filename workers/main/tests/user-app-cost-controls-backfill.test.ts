@@ -2,6 +2,7 @@ import { env as testEnv } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { backfillUserAppCostControls } from "../src/user-app-cost-controls-backfill";
+import type { TestEnv } from "./test-helpers";
 import { ensureUsageGuardSchema } from "../src/usage-guard-state";
 
 const db = (testEnv as unknown as { APP_DB: D1Database }).APP_DB;
@@ -53,6 +54,7 @@ function backfillEnv() {
     CF_DISPATCH_NAMESPACE: "dispatch-ns",
     WORKER_BASE_URL: "https://camelai.dev",
     APP_DB: db,
+    ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ app_instance_id: "original" }) }) } as unknown as TestEnv["ORG"],
     APP_KV: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) } as unknown as KVNamespace,
     R2_BUCKET: artifactBucket() as unknown as R2Bucket,
   };
@@ -100,6 +102,7 @@ describe.sequential("backfillUserAppCostControls", () => {
     expect(onDeploySideEffects).toHaveBeenCalledWith(expect.objectContaining({
       dispatchScriptName,
       orgId: "org-1",
+      expectedInstance: { exists: true, instanceId: "original" },
       scriptVersion: result.scriptVersion,
       artifactCacheKey,
     }));

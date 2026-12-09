@@ -110,7 +110,11 @@ type ReadOutcome =
 
 // Exception to the module-cache rule (also see dynamic/bundle-store): only pending
 // reads are shared. No results survive settlement and each waiter checks freshness.
-const pendingReads = new Map<string, Promise<ReadOutcome>>();
+interface PendingRead {
+  promise: Promise<ReadOutcome>;
+  deadline: number;
+}
+const pendingReads = new Map<string, PendingRead>();
 
 export async function withAppAccessTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -141,19 +145,34 @@ async function readScript(env: PublicAccessEnv, org: string, scriptName: string,
 async function coalescedRead(
   env: PublicAccessEnv, key: string, org: string, scriptName: string, now: () => number,
 ): Promise<ReadOutcome> {
-  let pending = pendingReads.get(key);
-  if (!pending) {
-    pending = readScript(env, org, scriptName, now);
-    pendingReads.set(key, pending);
+  function startRead(): PendingRead {
+    const created = now();
+    // An owner's request (and its timers) may disappear without settling its RPC.
+    for (const [name, entry] of pendingReads) {
+      if (entry.deadline <= created) pendingReads.delete(name);
+    }
+    const entry = { deadline: created + APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS, promise: readScript(env, org, scriptName, now) };
+    if (!pendingReads.has(key)) pendingReads.set(key, entry);
+    return entry;
+  }
+  async function wait(entry: PendingRead): Promise<ReadOutcome> {
+    try {
+      return await withAppAccessTimeout(entry.promise, APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS);
+    } finally {
+      if (pendingReads.get(key) === entry) pendingReads.delete(key);
+    }
+  }
+
+  const existing = pendingReads.get(key);
+  if (existing && existing.deadline > now()) {
+    try {
+      return await wait(existing);
+    } catch { /* The shared read timed out. Give this request one full attempt of its own. */ }
   }
   try {
-    // A canceled owner can strand its RPC. Every waiter owns its timeout and
-    // can evict that attempt without disturbing a newer read.
-    return await withAppAccessTimeout(pending, APP_PUBLIC_ACCESS_RPC_TIMEOUT_MS);
+    return await wait(startRead());
   } catch {
     return { ok: false, errorName: 'TimeoutError', retryable: false };
-  } finally {
-    if (pendingReads.get(key) === pending) pendingReads.delete(key);
   }
 }
 

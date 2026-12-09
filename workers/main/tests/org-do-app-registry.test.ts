@@ -61,6 +61,54 @@ describe("OrgDO app registry writes", () => {
     await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ app_instance_id: replacement.app_instance_id });
   });
 
+  it("returns the registered UUID through the worker_scripts fallback query", async () => {
+    const { orgStub, userId, defaultWorkspaceId } = await registerApp();
+    await runInDurableObject(orgStub, (_, state) => {
+      state.storage.sql.exec("ALTER TABLE worker_scripts DROP COLUMN preview_error");
+    });
+    await evictDurableObject(orgStub);
+    const script = await orgStub.registerWorkerScript("fallback-app", defaultWorkspaceId, userId);
+    expect(script.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    await expect(orgStub.getWorkerScript("fallback-app")).resolves.toMatchObject({
+      app_instance_id: script.app_instance_id, preview_status: null,
+    });
+  });
+
+  it.each(["deleted", "replaced", "created"] as const)("rejects registration when the app was %s during the deploy", async change => {
+    const { orgStub, userId, defaultWorkspaceId } = await registerApp();
+    const original = await orgStub.getWorkerScript(scriptName);
+    const expectedInstance = change === "created" ? { exists: false, instanceId: null }
+      : { exists: true, instanceId: original!.app_instance_id };
+    if (change !== "created") await orgStub.deleteWorkerScript(scriptName, userId);
+    if (change === "replaced") await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    const before = await orgStub.getWorkerScript(scriptName);
+    await runInDurableObject(orgStub, async instance => {
+      await expect(instance.registerWorkerScript(scriptName, defaultWorkspaceId, userId,
+        undefined, undefined, "stale", undefined, { expectedInstance })).rejects.toThrow(
+        `App '${scriptName}' was deleted or replaced while this deploy was running. Deploy again.`,
+      );
+    });
+    await expect(orgStub.getWorkerScript(scriptName)).resolves.toEqual(before);
+  });
+
+  it("rejects a stale registry publication without changing KV or registry_json", async () => {
+    const { orgStub, key } = await registerApp();
+    const script = await orgStub.getWorkerScript(scriptName);
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, {
+      expectedAppInstanceId: script!.app_instance_id, dynamicBundle: deployBundle,
+    });
+    const before = await testEnv.APP_KV.get(key);
+    expect(before).toBeTruthy();
+    await runInDurableObject(orgStub, async (instance, state) => {
+      await expect(instance.writeAppRegistryAfterDeploy(scriptName, {
+        expectedAppInstanceId: null, dynamicBundle: { ...deployBundle, bundle_sha: "stale" },
+      })).rejects.toThrow("was deleted or replaced");
+      expect(state.storage.sql.exec("SELECT registry_json FROM worker_scripts WHERE script_name = ?", scriptName).one().registry_json)
+        .toBe(before);
+    });
+    expect(await testEnv.APP_KV.get(key)).toBe(before);
+  });
+
   it("omits the instance when writing a legacy NULL registration", async () => {
     const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
     await runInDurableObject(orgStub, (_, state) => {

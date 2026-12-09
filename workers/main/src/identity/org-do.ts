@@ -108,6 +108,7 @@ import {
 } from "./d1-mirror-outbox";
 import { normalizeOrgBillingFields } from "./billing-state";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
+import type { ExpectedAppInstance } from "../cf-api-proxy";
 import { SCRIPT_PREFIX } from "../types";
 import {
   orgBillingToQuotaTier,
@@ -211,7 +212,12 @@ const APP_ENV_VAR_MAX_VALUE_LENGTH = 16_384;
 
 type AppRegistryRecord = DynamicWorkerRegistryFields & UsageGuardRegistryFields & Record<string, unknown>;
 
+function deployInstanceChanged(scriptName: string): Error {
+  return new Error(`App '${scriptName}' was deleted or replaced while this deploy was running. Deploy again.`);
+}
+
 interface AppRegistryDeployFields {
+  expectedAppInstanceId?: string | null;
   artifactCacheKey?: string;
   scriptVersion?: string;
   dynamicBundle?: DynamicWorkerRegistryFields;
@@ -1224,7 +1230,7 @@ export class OrgDO extends DurableObject<DOEnv> {
                   custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                   custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
              FROM worker_scripts WHERE script_name = ?`,
-          `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
+          `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                   NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                   NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                   NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6664,9 +6670,14 @@ export class OrgDO extends DurableObject<DOEnv> {
     projectId?: string,
     commitSha?: string,
     artifactCacheKey?: string,
+    { expectedInstance }: { expectedInstance?: ExpectedAppInstance } = {},
   ): Promise<WorkerScript> {
     const now = Date.now();
-    const existing = await this.getWorkerScript(scriptName);
+    const existing = this.#getWorkerScriptSync(scriptName);
+    if (expectedInstance && (expectedInstance.exists !== (existing !== null)
+      || (existing && existing.app_instance_id !== expectedInstance.instanceId))) {
+      throw deployInstanceChanged(scriptName);
+    }
 
     if (existing) {
       // Check if script belongs to a different workspace - prevent name collisions
@@ -6916,12 +6927,16 @@ export class OrgDO extends DurableObject<DOEnv> {
   }
 
   async getWorkerScript(scriptName: string): Promise<WorkerScript | null> {
+    return this.#getWorkerScriptSync(scriptName);
+  }
+
+  #getWorkerScriptSync(scriptName: string): WorkerScript | null {
     const queryWithPreview = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                                      preview_key, preview_updated_at, preview_status, preview_error, config_path, project_id, commit_sha, artifact_cache_key,
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts WHERE script_name = ?`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6939,7 +6954,7 @@ export class OrgDO extends DurableObject<DOEnv> {
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts ORDER BY updated_at DESC`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6973,7 +6988,7 @@ export class OrgDO extends DurableObject<DOEnv> {
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts ${whereClause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -6997,7 +7012,7 @@ export class OrgDO extends DurableObject<DOEnv> {
                                      custom_domain_hostname, custom_domain_cf_hostname_id, custom_domain_status,
                                      custom_domain_ssl_status, custom_domain_error, custom_domain_updated_at
                               FROM worker_scripts WHERE workspace_id = ? ORDER BY updated_at DESC`;
-    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, NULL AS app_instance_id,
+    const queryBase = `SELECT script_name, workspace_id, created_by, created_at, updated_at, is_public, app_instance_id,
                               NULL AS preview_key, NULL AS preview_updated_at, NULL AS preview_status, NULL AS preview_error, NULL AS config_path, NULL AS project_id, NULL AS commit_sha, NULL AS artifact_cache_key,
                               NULL AS custom_domain_hostname, NULL AS custom_domain_cf_hostname_id, NULL AS custom_domain_status,
                               NULL AS custom_domain_ssl_status, NULL AS custom_domain_error, NULL AS custom_domain_updated_at
@@ -7120,10 +7135,13 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   async writeAppRegistryAfterDeploy(
     scriptName: string,
-    { artifactCacheKey, scriptVersion, dynamicBundle }: AppRegistryDeployFields,
+    { artifactCacheKey, scriptVersion, dynamicBundle, expectedAppInstanceId }: AppRegistryDeployFields,
   ): Promise<void> {
     await this.withAppRegistryLock(scriptName, async () => {
-      const script = await this.getWorkerScript(scriptName);
+      const script = this.#getWorkerScriptSync(scriptName);
+      if (expectedAppInstanceId !== undefined && script?.app_instance_id !== expectedAppInstanceId) {
+        throw deployInstanceChanged(scriptName);
+      }
       const org = await this.getInfo();
       if (!script || !org?.slug) {
         throw new Error(`Cannot publish app registry for unregistered script "${scriptName}"`);

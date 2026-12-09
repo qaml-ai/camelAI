@@ -1,8 +1,9 @@
-import type { DeploySideEffectsInfo } from "./cf-api-proxy.js";
+import { appInstanceAtDeployStart, type DeploySideEffectsInfo } from "./cf-api-proxy.js";
 import {
   rollbackWorkerDeployFromArtifactCache,
   type DirectDispatchDeployEnv,
 } from "./direct-dispatch-deploy.js";
+import type { Env } from "./types";
 import { ensureUsageGuardSchema, operationLeaseName } from "./usage-guard-state.js";
 import {
   classifyCostControlsBackfill,
@@ -21,6 +22,7 @@ import {
 // version, which restarts the app's Durable Object instances.
 
 export interface CostControlsBackfillEnv extends DirectDispatchDeployEnv {
+  ORG: Env["ORG"];
   WORKER_BASE_URL?: string;
 }
 
@@ -75,6 +77,10 @@ export async function backfillUserAppCostControls(
 
   await ensureUsageGuardSchema(env.APP_DB);
   const { guardState, leaseExpiresAt } = await readCostControlsBackfillGuardState(env.APP_DB, dispatchScriptName);
+  const app = guardState
+    ? await env.ORG.get(env.ORG.idFromName(guardState.org_id)).getWorkerScript(guardState.script_name)
+    : null;
+  const expectedInstance = appInstanceAtDeployStart(app);
   const api = { accountId, dispatchNamespace, scriptName: dispatchScriptName, apiToken, fetcher };
   const settings = await readDispatchScriptSettings(api);
   const entrypoint = settings && scriptNeedsAlarmGuard(settings) ? await readDispatchScriptEntrypoint(api) : null;
@@ -89,6 +95,7 @@ export async function backfillUserAppCostControls(
   });
   if (decision.action === "skip") return skipped(decision.reason);
   const state = guardState!;
+  if (!app) throw new Error(`Cannot re-upload unregistered app '${state.script_name}'`);
   const artifactCacheKey = state.artifact_cache_key!;
 
   let hostname = "camelai.dev";
@@ -98,6 +105,7 @@ export async function backfillUserAppCostControls(
   let deploy;
   try {
     deploy = await rollbackWorkerDeployFromArtifactCache(env, {
+      expectedInstance,
       artifactCacheKey,
       hostname,
       expected: { orgId: state.org_id, workspaceId: state.workspace_id, scriptName: state.script_name },

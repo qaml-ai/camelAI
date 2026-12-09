@@ -5,9 +5,10 @@ import { ShareStatusButton } from '@/components/chat-share-status-button';
 import { expect, it, vi } from 'vitest';
 import { APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS, waitForAppPublicAccessRevocation } from '../workers/main/src/app-public-access';
 
-it('waits for public confirmations to expire and connections to recheck', async () => {
+it('waits seven seconds for pre-change public confirmations to expire', async () => {
   const sleep = vi.fn(async (_ms: number) => {});
   await waitForAppPublicAccessRevocation(sleep);
+  expect(APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS).toBe(7_000);
   expect(sleep).toHaveBeenCalledExactlyOnceWith(APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS);
 });
 

@@ -467,8 +467,10 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
 
   it("creates a chat and starts another in the open group", async () => {
     const { context, org, ws, actor, form, wsScope } = await fixture(pinned);
+    // The hosted model route needs a gateway; CI has no .dev.vars, so supply one here.
     Object.assign(context.cloudflare.env, { AGENT_RUNTIME_V2_TENANT: "fixture", AGENT_RUNTIME_V2_API_TOKEN: "fixture",
-      AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "fixture" });
+      AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "fixture",
+      CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "gw-token" });
     const created = await form(createChat, "/chat", { ...wsScope, intent: "createThread", initialTitle: "First" });
     const first = created.thread as { id: string };
     const groupId = String(created.groupId);

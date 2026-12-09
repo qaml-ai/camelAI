@@ -1,6 +1,6 @@
 /** Under the chat's Private/Public menu. */
 export const APP_VISIBILITY_MENU_NOTE =
-  "Switching to Private takes effect as soon as it's saved. Switching to Public can take a few seconds.";
+  "Private takes effect as soon as it's saved. Public can take a few seconds.";
 
 /** Under the Public Access switch in App Settings. */
 export const APP_VISIBILITY_SWITCH_NOTE =

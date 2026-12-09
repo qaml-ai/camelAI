@@ -65,10 +65,11 @@ export function ShareStatusButton({
   useSettledFetcherResult(fetcher.state, fetcher.data, (result) => {
     if (result.success && confirmedValue !== null) {
       onStatusChange?.(confirmedValue);
-      toast.success(appVisibilitySavedMessage(scriptName, confirmedValue));
+      // Bottom right: the default corner covers the preview toolbar and this button.
+      toast.success(appVisibilitySavedMessage(scriptName, confirmedValue), { position: "bottom-right" });
     } else if (result.error) {
       pendingValueRef.current = null;
-      toast.error(result.error);
+      toast.error(result.error, { position: "bottom-right" });
       reloadVisibility();
     }
   });

@@ -161,6 +161,8 @@ export function AppSettingsDialog({
   };
 
   const handleDialogOpenChange = (nextOpen: boolean) => {
+    // A visibility save keeps running if the dialog closes; stay open until it answers.
+    if (!nextOpen && submitting) return;
     if (!nextOpen) {
       handleClose();
     }

@@ -816,11 +816,13 @@ async function sendRuntimeTurn(
         .catch((error: unknown) => console.error("[runtime-thread] failed to clear the thread's pending first message", error)),
     );
   }
-  input.waitUntil(
-    threadMetadata(env, context, input.waitUntil).updateThreadMetadataForUserMessage(text, input.source ?? "web").catch((error) => {
-      console.error("[runtime-thread] failed to update thread metadata after a user message", error);
-    }),
-  );
+  if (input.source !== "goal") {
+    input.waitUntil(
+      threadMetadata(env, context, input.waitUntil).updateThreadMetadataForUserMessage(text, input.source ?? "web").catch((error) => {
+        console.error("[runtime-thread] failed to update thread metadata after a user message", error);
+      }),
+    );
+  }
   return {
     status: "accepted",
     requestId: typeof request?.id === "string" ? request.id : input.clientMessageId,

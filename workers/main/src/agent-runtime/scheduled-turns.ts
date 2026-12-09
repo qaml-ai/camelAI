@@ -48,7 +48,7 @@ export type ScheduledTurnResult =
   | { status: "unmovable"; reason: UnmovableReason };
 
 /** Whether the agent is in a turn, which a scheduled run must not steer into. */
-async function agentRunning(env: ChatEnv, agentId: string, runtimeVersion?: "v1" | "v2"): Promise<boolean> {
+export async function agentRunning(env: ChatEnv, agentId: string, runtimeVersion?: "v1" | "v2"): Promise<boolean> {
   if (runtimeVersion === "v2") {
     const path = v2AgentPath(agentId);
     const state = await v2Json<V2Agent>(env, path);

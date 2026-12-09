@@ -1,3 +1,4 @@
+import { handleGoalRunEvent, type GoalRunEvent } from "../agent-runtime/goal-mode";
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
 import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
@@ -192,26 +193,35 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
       }
     }
     const completedAt = thread.last_assistant_completed_at ?? 0;
-    if (completedAt >= event.createdAt) return new Response(null, { status: 204 });
-    if (event.type === "run.started" || event.type === "run.resumed") {
-      await recordWorkspaceThreadStreaming(env, workspaceId, threadId, true, { startedAt: event.createdAt });
-    } else if (event.type === "run.input_required" || event.type === "run.cancelled") {
-      await recordWorkspaceThreadStreaming(env, workspaceId, threadId, false, {
-        clearOnlyIfRunning: true, clearRunningStartedAtOrBefore: event.createdAt,
-      });
-    } else if (event.type === "run.completed" || event.type === "run.failed") {
-      if (event.type === "run.failed") {
-        await org.recordThreadError(threadId, {
-          message: userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }),
-          source: "agent_runtime", errorKind: "run_failed", createdAt: event.createdAt,
+    if (completedAt < event.createdAt) {
+      if (event.type === "run.started" || event.type === "run.resumed") {
+        await recordWorkspaceThreadStreaming(env, workspaceId, threadId, true, { startedAt: event.createdAt });
+      } else if (event.type === "run.input_required" || event.type === "run.cancelled") {
+        await recordWorkspaceThreadStreaming(env, workspaceId, threadId, false, {
+          clearOnlyIfRunning: true, clearRunningStartedAtOrBefore: event.createdAt,
         });
+      } else if (event.type === "run.completed" || event.type === "run.failed") {
+        if (event.type === "run.failed") {
+          await org.recordThreadError(threadId, {
+            message: userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }),
+            source: "agent_runtime", errorKind: "run_failed", createdAt: event.createdAt,
+          });
+        }
+        const context = { orgId, workspaceId, threadId, userId: actor, userName: null, userEmail: null };
+        await runtimeThreadMetadata(env, context, (promise) => ctx?.waitUntil(promise))
+          .recordThreadAssistantCompletion(context, event.createdAt, text(usage?.text) || null);
+      } else {
+        return Response.json({ error: "Unsupported v2 thread event" }, { status: 400 });
       }
-      const context = { orgId, workspaceId, threadId, userId: actor, userName: null, userEmail: null };
-      await runtimeThreadMetadata(env, context, (promise) => ctx?.waitUntil(promise))
-        .recordThreadAssistantCompletion(context, event.createdAt, text(usage?.text) || null);
-    } else {
-      return Response.json({ error: "Unsupported v2 thread event" }, { status: 400 });
     }
+    // A previous delivery can finish bookkeeping and then fail to start the continuation.
+    const outcomes: Record<string, GoalRunEvent["outcome"] | undefined> = {
+      "run.started": "started", "run.resumed": "resumed", "run.completed": "completed",
+      "run.failed": "failed", "run.cancelled": "cancelled", "run.input_required": "input_required",
+    };
+    const outcome = outcomes[text(event.type)];
+    if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor,
+      runId: text(usage?.runId), createdAt: event.createdAt, runtimeVersion: "v2", outcome, code: text(usage?.error?.code) });
     return new Response(null, { status: 204 });
   }
   return recordUsageEvent(env, event, runtime.keyScope ?? HOSTED_KEY_SCOPE);

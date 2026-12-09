@@ -325,7 +325,7 @@ describe("OrgDO camelCode daily allowance", () => {
     await evictDurableObject(org);
     await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ count: 1 });
     await runInDurableObject(org, (_instance, state) => {
-      expect(state.storage.kv.get("schemaVersion")).toBe(56);
+      expect(state.storage.kv.get("schemaVersion")).toBe(57);
     });
   });
 
@@ -362,7 +362,7 @@ describe("OrgDO camelCode daily allowance", () => {
     await evictDurableObject(org);
     await expect(org.getCamelCodeDailyAllowance(NOW)).resolves.toMatchObject({ count: 0, limit: 25 });
     await runInDurableObject(org, (_instance, state) => {
-      expect(state.storage.kv.get("schemaVersion")).toBe(56);
+      expect(state.storage.kv.get("schemaVersion")).toBe(57);
     });
   });
 });

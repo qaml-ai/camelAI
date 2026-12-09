@@ -691,7 +691,7 @@ describe("the runtime prompt's two filesystems", () => {
     expect(append).toContain("camel__import_file");
     expect(append).toContain("/workspace/tool-results/");
     expect(append).not.toMatch(/not fs\b/);
-    expect(RUNTIME_PROMPT_VERSION).toBe(7);
+    expect(RUNTIME_PROMPT_VERSION).toBe(8);
     expect(append).toContain("web_search, ask_human, and human-interactive tools");
     expect(append).toContain("`codemode` has no default 30-second timeout");
     expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION } });

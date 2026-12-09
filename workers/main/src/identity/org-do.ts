@@ -181,6 +181,7 @@ import {
   type ReserveCamelCodeDailyMessageInput,
   type SettleCamelCodeDailyMessageInput,
 } from "./org/camel-code-allowance";
+import { OrgThreadGoals } from "./org/thread-goals";
 
 // Re-export for consumers that import from this module
 export type { OrgRole, BillingStatus } from "../../../../src/types";
@@ -1337,6 +1338,44 @@ export class OrgDO extends DurableObject<DOEnv> {
         this.sql.exec("SELECT 1 FROM members WHERE user_id = ?", userId).toArray().length > 0,
       transactionSync: (callback) => this.ctx.storage.transactionSync(callback),
     }));
+  }
+
+  private get threadGoals() { return new OrgThreadGoals(this.ctx.storage); }
+
+  getThreadGoal(threadId: string) {
+    return this.threadGoals.get(threadId);
+  }
+
+  startThreadGoal(input: Parameters<OrgThreadGoals["start"]>[0]) {
+    return this.threadGoals.start(input);
+  }
+
+  setThreadGoalStatus(input: Parameters<OrgThreadGoals["setStatus"]>[0]) {
+    return this.threadGoals.setStatus(input);
+  }
+
+  completeThreadGoal(input: Parameters<OrgThreadGoals["complete"]>[0]) {
+    return this.threadGoals.complete(input);
+  }
+
+  blockThreadGoal(input: Parameters<OrgThreadGoals["block"]>[0]) {
+    return this.threadGoals.block(input);
+  }
+
+  resumeThreadGoal(input: Parameters<OrgThreadGoals["resume"]>[0]) {
+    return this.threadGoals.resume(input);
+  }
+
+  endThreadGoal(input: Parameters<OrgThreadGoals["end"]>[0]) {
+    return this.threadGoals.end(input);
+  }
+
+  claimThreadGoalContinuation(input: Parameters<OrgThreadGoals["claim"]>[0]) {
+    return this.threadGoals.claim(input);
+  }
+
+  markThreadGoalContinuation(input: Parameters<OrgThreadGoals["mark"]>[0]) {
+    return this.threadGoals.mark(input);
   }
 
   private get camelCodeAllowance(): OrgCamelCodeAllowance {
@@ -2709,7 +2748,11 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.ensureColumn("worker_scripts", "registry_json", "TEXT");
     }
 
-    const CURRENT_SCHEMA_VERSION = 56;
+    if (version < 57) {
+      OrgThreadGoals.ensureSchema(this.sql);
+    }
+
+    const CURRENT_SCHEMA_VERSION = 57;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -8838,6 +8881,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         "SELECT agent_id, runtime_version FROM thread_runtime WHERE agent_id IS NOT NULL",
       ).toArray().map((row) => ({ agentId: row.agent_id, runtimeVersion: row.runtime_version })),
     );
+    this.threadGoals.purge();
     this.sql.exec("DELETE FROM thread_runtime");
     this.sql.exec("DELETE FROM thread_ui_state");
     this.sql.exec("DELETE FROM proxy_usage");
@@ -9701,6 +9745,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!existing) return false;
     const runtime = this.getThreadRuntime(id);
     const agentId = runtime?.agentId;
+    this.threadGoals.end({ threadId: id });
     this.camelCodeAllowance.deleteThread(id);
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     this.markMirrorDirty("thread", id);

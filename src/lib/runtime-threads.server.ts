@@ -18,6 +18,7 @@ import {
   prewarmThreadAgent,
   type RuntimeThreadSender,
 } from "../../workers/main/src/agent-runtime/thread-runtime";
+import type { ThreadGoal } from "@/lib/thread-goal";
 import type { RuntimeThreadSeed } from "@/lib/use-runtime-thread";
 import { recordRuntimeMigration, recordRuntimePromotionFailure, recordRuntimeTokenMintFailure, recordRuntimeSeedHistoryFailure } from "../../workers/main/src/agent-runtime/runtime-thread-telemetry";
 import { classifyMove, migrateThreadToRuntime, type UnmovableReason } from "../../workers/main/src/agent-runtime/thread-migration";
@@ -115,6 +116,7 @@ export async function loadRuntimeThreadSeed(
   input: { orgId: string; workspaceId: string; threadId: string; userId: string; row: ThreadRuntimeRecord },
 ): Promise<{ seed: RuntimeThreadSeed; error: string | null }> {
   const org = env.ORG.get(env.ORG.idFromName(input.orgId)) as unknown as {
+    getThreadGoal(threadId: string): Promise<ThreadGoal | null>;
     getThreadUiState(threadId: string): Promise<{ preview: Record<string, unknown> | null } | null>;
   };
   const row = input.row.runtimeVersion === "v2" || !input.row.agentId || typeof ensureLegacyThreadPromotedToV2 !== "function"
@@ -138,7 +140,7 @@ export async function loadRuntimeThreadSeed(
         return input.row;
       })) ?? input.row;
   const agentId = row.agentId;
-  const [uiState, reads, startError] = await Promise.all([
+  const [uiState, reads, startError, goal] = await Promise.all([
     org.getThreadUiState(input.threadId).catch(() => null),
     agentId
       ? Promise.all([
@@ -153,6 +155,11 @@ export async function loadRuntimeThreadSeed(
         ]).then(([tokenResult, page]) => ({ ...tokenResult, page }))
       : Promise.resolve({ token: null, page: null, error: null }),
     runtimeStartError(org, input.threadId),
+    // The goal bar refetches on its own; a failed read must not fail the page.
+    org.getThreadGoal(input.threadId).catch((error: unknown) => {
+      console.warn("[runtime-thread] could not read the thread's goal for the page seed", error);
+      return null;
+    }),
   ]);
   const { tabs: previewTabs, activeTabId } = normalizePreviewTabs(
     uiState?.preview?.tabs,
@@ -162,6 +169,7 @@ export async function loadRuntimeThreadSeed(
   );
   return {
     seed: {
+      goal,
       agentId,
       token: reads.token?.token ?? null,
       expiresAt: reads.token?.expiresAt ?? null,

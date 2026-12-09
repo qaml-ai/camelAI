@@ -85,4 +85,16 @@ describe('thread title helpers', () => {
     ).toBeNull();
     expect(getThreadUserMessageSources('[Jane Doe]: /compact')).toBeNull();
   });
+
+  it('titles a /goal thread from its objective', () => {
+    expect(
+      getThreadUserMessageSources(
+        '<camelai system message>[camelai goal: start]\nGoal mode</camelai system message>\n\n/goal Make the signup tests pass',
+      ),
+    ).toEqual({
+      metadataSourceMessage: '/goal Make the signup tests pass',
+      titleSourceMessage: 'Make the signup tests pass',
+    });
+    expect(getThreadUserMessageSources('/goal')).toBeNull();
+  });
 });

@@ -44,6 +44,8 @@ import {
 } from "@/hooks/use-billing-credit-status";
 import { useOptionalChatGroups } from "@/hooks/use-chat-groups";
 import { useChatCompaction } from "@/hooks/use-chat-compaction";
+import { useThreadGoal } from "@/hooks/use-thread-goal";
+import { GoalBar } from "@/components/goal-bar";
 import {
   useChatTranscriptProjection,
   useInitialChatTranscript,
@@ -57,6 +59,7 @@ import { useCamelCodeAllowance } from "@/hooks/use-camel-code-allowance";
 import { APP_BUILD_ID } from "@/lib/app-build-id";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PromptInput, type PromptInputAutocompleteConfig } from "@/components/prompt-input";
+import { ComposerSlashCommandsContext } from "@/components/slash-command-menu";
 import { useChatAutocomplete } from "@/hooks/use-chat-autocomplete";
 import {
   buildAutocompleteAdditionalContext,
@@ -181,6 +184,7 @@ import {
 import { uploadWorkspaceFile } from "@/lib/workspace-upload.client";
 import { optimizeImageForUpload } from "@/lib/image-upload-resize.client";
 import { isManualCompactCommand } from "@/lib/slash-commands";
+import { parseGoalCommand } from "@/lib/thread-goal";
 import { buildAppThreadFallbackTitle } from "@/lib/thread-title";
 import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";
 import { normalizeThreadPreviewUserMessage } from "@/lib/thread-preview";
@@ -3434,6 +3438,14 @@ export default function Chat({
     isRunning: activeThreadRunningState.isRunning,
     lastMessage,
   });
+  const threadGoal = useThreadGoal({
+    threadId: threadId ?? null,
+    workspaceId: resolvedWorkspaceId ?? null,
+    initialGoal: runtimeSeed?.goal,
+    running: loading || isStreaming || isAwaitingAssistant,
+    transcriptKey: `${piChat.messages.length}:${pendingQuestion?.questionId ?? ""}`,
+    enabled: agentEnabled,
+  });
   const turnSettled = deriveTurnSettled(lastMessage);
   const assistantTurnActive =
     !turnSettled &&
@@ -4227,6 +4239,11 @@ export default function Chat({
     if (hasUploadingAttachments) return;
 
     const userMessage = currentWelcomeInput.trim();
+    const goalCommand = parseGoalCommand(userMessage);
+    if (goalCommand && "error" in goalCommand) {
+      toast.error(goalCommand.error);
+      return;
+    }
     let finalContent: string;
     try {
       finalContent = buildMessageContent(userMessage, currentAttachments);
@@ -4451,6 +4468,12 @@ export default function Chat({
       !threadId ||
       noModelsMessage
     ) {
+      return false;
+    }
+
+    const goalCommand = parseGoalCommand(rawContent);
+    if (goalCommand && "error" in goalCommand) {
+      toast.error(goalCommand.error);
       return false;
     }
 
@@ -4772,6 +4795,16 @@ export default function Chat({
           <div className="bg-background">
             <div className="pt-2 px-4 [--safe-area-padding-bottom:1rem] pb-safe">
               <div className="max-w-3xl mx-auto w-full flex flex-col max-h-[calc(100dvh-2rem)]">
+                {!readOnly && threadGoal.goal && (
+                  <GoalBar
+                    key={threadGoal.goal.id}
+                    goal={threadGoal.goal}
+                    onAction={threadGoal.act}
+                    onDismiss={threadGoal.dismiss}
+                    pendingAction={threadGoal.pendingAction}
+                    className="mb-2 shrink-0"
+                  />
+                )}
                 {(pendingQuestion || currentTodos.length > 0) && (
                   <div className="min-h-0 shrink overflow-y-auto">
                     {pendingQuestion && (
@@ -4883,6 +4916,7 @@ export default function Chat({
                   model={selectedThreadModel}
                 />
                 <PromptInput
+                  slashCommands
                   className="shrink-0"
                   value={input}
                   onChange={setInput}
@@ -5027,7 +5061,7 @@ export default function Chat({
               startedAt={pendingNewChat.startedAt}
             />
           ) : (
-            <>
+            <ComposerSlashCommandsContext.Provider value>
               {/* Welcome Screen */}
               <div
                 className="flex-1 flex flex-col items-center px-4 py-8 relative overflow-y-auto"
@@ -5100,7 +5134,7 @@ export default function Chat({
                   autocomplete={welcomeComposerAutocomplete}
                 />
               </div>
-            </>
+            </ComposerSlashCommandsContext.Provider>
           )}
         </>
       </ChatPreviewProvider>

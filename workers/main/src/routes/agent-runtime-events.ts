@@ -24,6 +24,7 @@
  * A run's thread comes from the metadata chiridion put on the message that
  * started it (runtimeMessageMetadata), else from the agent's remembered thread.
  */
+import { handleGoalRunEvent, type GoalRunEvent } from "../agent-runtime/goal-mode";
 import { runtimeSpendLimitError } from "../../../../src/lib/agent-runtime-shared";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import type { Env, RouteContext } from "../types.js";
@@ -166,8 +167,12 @@ export async function handleRuntimeEvent(
     userEmail: null,
   };
 
+  const goalEvent = (outcome: GoalRunEvent["outcome"], bookkeeping?: Promise<void>) => handleGoalRunEvent(env, {
+    ...context, agentId, runId: text(data.requestId), runtimeVersion: "v1", outcome, code: text(data.code),
+  }, bookkeeping);
   if (event.type === "run.started") {
     await recordWorkspaceThreadStreaming(env, ref.workspace, ref.thread, true);
+    if (!text(data.steeredInto)) await goalEvent("started");
     return true;
   }
   if (event.type !== "run.completed" && event.type !== "run.failed") return true;
@@ -176,6 +181,7 @@ export async function handleRuntimeEvent(
   // The turn waits on a person: not running, and not finished either.
   if (event.type === "run.completed" && data.stopped === "input_required") {
     await recordWorkspaceThreadStreaming(env, ref.workspace, ref.thread, false, { clearOnlyIfRunning: true });
+    await goalEvent("input_required");
     return true;
   }
   const completedAt = Math.round((Number.isFinite(event.created) ? event.created : Date.now() / 1000) * 1000);
@@ -206,12 +212,16 @@ export async function handleRuntimeEvent(
   }
   // A cancelled run never began: the stopped turn's own event settles the
   // thread, and one arriving late must not end a run started since.
-  if (code === "cancelled") return true;
+  if (code === "cancelled") {
+    await goalEvent("failed");
+    return true;
+  }
   const summarySource = event.type === "run.completed" ? await replyText(env, agentId, data.replyIndex) : null;
   // Clears the running row, then records the completion; its summary (a model
   // call) finishes after the runtime has its acknowledgement.
   const done = runtimeThreadMetadata(env, context, waitUntil).recordThreadAssistantCompletion(context, completedAt, summarySource);
   waitUntil(done.catch((error) => console.error("[agent-runtime-events] completion bookkeeping failed", error)));
+  await goalEvent(event.type === "run.completed" ? "completed" : "failed", done);
   return true;
 }
 

@@ -150,6 +150,8 @@ export interface OrgIntegrationRecord {
 export type WorkerScriptPreviewStatus = "pending" | "ready" | "failed";
 
 export interface WorkerScript {
+  /** Identity of this registration; null for apps registered before schema 57. */
+  app_instance_id?: string | null;
   script_name: string;
   workspace_id: string;
   created_by: string;

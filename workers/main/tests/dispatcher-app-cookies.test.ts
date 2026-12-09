@@ -27,6 +27,7 @@ function dispatcherEnv(appFetch: ReturnType<typeof vi.fn>, isPublic: boolean) {
   return {
     CF_ACCOUNT_ID: 'selfhost',
     TOKEN_SIGNING_SECRET: SECRET,
+    ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: isPublic }) }) },
     APP_KV: {
       get: vi.fn(async (key: string) =>
         key === `script:${DISPATCH_NAME}`

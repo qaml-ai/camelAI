@@ -67,6 +67,7 @@ export interface WorkspaceAuth {
 }
 
 export interface WorkspaceAccessAuth {
+  canWrite: boolean;
   userId: string;
   orgId: string;
   workspaceId: string;
@@ -129,6 +130,7 @@ export async function requireWorkspaceAccess(
       orgId: workspace.org_id,
       workspaceId,
       access: 'full',
+      canWrite: false,
     };
   }
 
@@ -145,6 +147,7 @@ export async function requireWorkspaceAccess(
       orgId: workspace.org_id,
       workspaceId,
       access: 'full',
+      canWrite: false,
     };
   }
   if (options.requireWrite && access !== 'full') {
@@ -155,6 +158,7 @@ export async function requireWorkspaceAccess(
     userId: sessionContext.session.user_id,
     orgId: workspace.org_id,
     workspaceId,
+    canWrite: access === 'full',
     access,
   };
 }

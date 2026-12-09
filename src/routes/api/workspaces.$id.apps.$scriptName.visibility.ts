@@ -23,6 +23,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     return Response.json({
       script_name: script.script_name,
       is_public: script.is_public,
+      can_change: auth.canWrite,
     });
   } catch (error) {
     if (error instanceof Response) return error;

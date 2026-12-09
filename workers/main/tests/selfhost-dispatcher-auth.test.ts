@@ -37,6 +37,8 @@ describe("self-host dispatcher authentication", () => {
     const appFetch = vi.fn(async () => new Response("app"));
     const kvPut = vi.fn(async () => undefined);
     const env = {
+      TOKEN_SIGNING_SECRET: "test-selfhost-secret",
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: true }) }) },
       CF_ACCOUNT_ID: "selfhost",
       MAIN_APP_URL: "https://camel.example.test",
       APP_KV: {
@@ -74,6 +76,8 @@ describe("self-host dispatcher authentication", () => {
     const appFetch = vi.fn(async () => new Response("app"));
     const kvPut = vi.fn(async () => undefined);
     const env = {
+      TOKEN_SIGNING_SECRET: "test-selfhost-secret",
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: false }) }) },
       CF_ACCOUNT_ID: "selfhost",
       MAIN_APP_URL: "https://camel.example.test",
       APP_KV: {

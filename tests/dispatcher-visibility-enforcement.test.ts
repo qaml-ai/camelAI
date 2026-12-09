@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  getWorkerAccessInfo,
-  isPublicAppRequest,
-} from '../workers/dispatcher/src/access-control';
+import { getWorkerAccessInfo } from '../workers/dispatcher/src/access-control';
 
 function createKv(seed: Record<string, string>) {
   return {
@@ -40,39 +37,4 @@ describe('dispatcher visibility enforcement', () => {
     ).resolves.toBeNull();
   });
 
-  it('honors configurable visibility for self-host deployments', () => {
-    expect(
-      isPublicAppRequest(
-        { is_public: true },
-        { CF_ACCOUNT_ID: 'selfhost' },
-      ),
-    ).toBe(true);
-    expect(
-      isPublicAppRequest(
-        { is_public: true },
-        { CF_DISPATCH_NAMESPACE: 'selfhost' },
-      ),
-    ).toBe(true);
-    expect(
-      isPublicAppRequest(
-        { is_public: false },
-        { CF_ACCOUNT_ID: 'selfhost' },
-      ),
-    ).toBe(false);
-  });
-
-  it('preserves configurable visibility for hosted deployments', () => {
-    expect(
-      isPublicAppRequest(
-        { is_public: true },
-        { CF_ACCOUNT_ID: 'hosted-account' },
-      ),
-    ).toBe(true);
-    expect(
-      isPublicAppRequest(
-        { is_public: false },
-        { CF_ACCOUNT_ID: 'hosted-account' },
-      ),
-    ).toBe(false);
-  });
 });

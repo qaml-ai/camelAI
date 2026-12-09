@@ -11,7 +11,7 @@
  * - Every entry lives at an unguessable URL, an HMAC of (namespace, logical
  *   key): app code can neither find an entry to read nor address one to
  *   overwrite.
- * - An entry the platform turns into code or keys (bundles, JWKS) also carries
+ * - Each bundle, JWKS document, or visibility confirmation also carries
  *   an HMAC of (URL, body hash), checked on every hit with WebCrypto's constant-time
  *   verify. A missing, malformed or wrong signature is a miss.
  *
@@ -23,7 +23,7 @@ import { bytesToBase64 } from "./base64-codec.js";
 import { SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET } from "./selfhost-placeholder-secrets.mjs";
 import { base64urlDecode } from "./signed-session.js";
 
-export type PlatformCacheNamespace = "bundle" | "asset" | "jwks";
+export type PlatformCacheNamespace = "bundle" | "asset" | "jwks" | "visibility";
 export const PLATFORM_CACHE_SIGNATURE_HEADER = "X-Chiridion-Cache-Signature";
 
 export type SignedCacheRead =

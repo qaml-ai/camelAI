@@ -236,6 +236,7 @@ Important DOs and runtime classes live primarily in `workers/main/src/`:
 - `*-mcp.ts` / `connections-runtime.ts` - Per-provider connection MCP wrappers and shared connection runtime (candidate for an `integrations/` folder).
 - `observability.ts` - Shared Cloudflare Analytics Engine event/error writer. New structured instrumentation should go through this helper instead of calling `writeDataPoint` directly.
 - `lake-streams.ts` - Tool-call telemetry export (one row per CodeModeToolsBinding call) to an Iceberg table in R2 Data Catalog via Cloudflare Pipelines. The binding is optional and the helper no-ops without it. Setup and queries: `config/pipelines/README.md`.
+- `platform-edge-cache.ts` - The only way platform code (main worker or dispatcher) may use the zone Cache API: deployed apps may share `caches.default`, so entries live at secret-keyed URLs, and entries that become code or keys (app bundles, JWKS) are HMAC-signed and verified on every hit. Never `caches.default.match/put` platform data directly. Tests: `bun run test:workers -- dispatcher-cache-integrity`.
 
 Durable Objects use SQLite-backed storage. Prefer:
 

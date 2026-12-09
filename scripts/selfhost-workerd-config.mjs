@@ -6,6 +6,7 @@ import process from 'node:process';
 import { spawn } from 'node:child_process';
 import { loadSelfhostAgentPack } from './selfhost-agent-pack.mjs';
 import { readSelfhostEnv } from './selfhost-common.mjs';
+import { SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET } from '../workers/main/src/selfhost-placeholder-secrets.mjs';
 import {
   AGENT_RUNTIME_PRIVATE_KEYS,
   chiridionLoopbackUrl,
@@ -67,7 +68,7 @@ const SELFHOST_DEFAULT_VARS = {
   CF_WORKER_NAME: 'chiridion-selfhost',
   EMAIL_FROM_ADDRESS: 'no-reply@localhost',
   WORKSPACE_EMAIL_DOMAIN: 'localhost',
-  TOKEN_SIGNING_SECRET: 'selfhost-token-signing-secret-change-me',
+  TOKEN_SIGNING_SECRET: SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET,
   // Fail closed: no built-in key (see assertIntegrationSecretConfigured).
   INTEGRATION_SECRET_KEY: '',
   // Optional key ring (src/lib/integration-crypto.ts): JSON {"<kid>":"<base64

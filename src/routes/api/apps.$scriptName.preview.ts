@@ -3,6 +3,9 @@ import { getEnv } from '@/lib/cloudflare.server';
 import { getSession } from '@/lib/auth.server';
 import { orgEntryDenial } from '@/lib/org-entry.server';
 
+// Screenshots are app content behind a session. Only browsers may cache them briefly.
+const PREVIEW_CACHE_CONTROL = 'private, max-age=300';
+
 export async function loader({ request, context, params }: Route.LoaderArgs) {
   try {
     const scriptName = params.scriptName;
@@ -48,7 +51,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return new Response(null, {
         status: 304,
         headers: {
-          'Cache-Control': 'private, no-cache',
+          'Cache-Control': PREVIEW_CACHE_CONTROL,
           ...(etag ? { ETag: etag } : {}),
         },
       });
@@ -57,7 +60,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     return new Response(object.body, {
       headers: {
         'Content-Type': object.httpMetadata?.contentType ?? 'image/jpeg',
-        'Cache-Control': 'private, no-cache',
+        'Cache-Control': PREVIEW_CACHE_CONTROL,
         ...(object.size > 0 ? { 'Content-Length': object.size.toString() } : {}),
         ...(etag ? { ETag: etag } : {}),
       },

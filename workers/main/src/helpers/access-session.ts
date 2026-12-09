@@ -23,6 +23,7 @@ import {
   ProxyAuthUnavailableError,
   validateProxyIdentityMapsToOrg,
   type ProxyAuthConfig,
+  type ProxyAuthEnv,
   type ProxyAuthProvider,
   type ProxyAuthValidationEnv,
   type ProxyIdentity,
@@ -38,8 +39,7 @@ const ACCESS_COOKIE_NAME = "CF_Authorization";
 export const ORG_KV_PREFIX = "cloudflare_access:org:";
 export const ORG_LOCK_PREFIX = "cloudflare_access:org_lock:";
 
-export interface CloudflareAccessEnv {
-  APP_KV: KVNamespace;
+export interface CloudflareAccessEnv extends ProxyAuthEnv {
   CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
   CLOUDFLARE_ACCESS_AUD?: string;
   CLOUDFLARE_ACCESS_AUDS?: string;
@@ -71,6 +71,7 @@ export function getAccessConfig(
     kvPrefix: ORG_KV_PREFIX,
     lockPrefix: ORG_LOCK_PREFIX,
     jwksUrl: `${teamDomain}/cdn-cgi/access/certs`,
+    jwksCacheSecret: env.TOKEN_SIGNING_SECRET?.trim() || undefined,
     allowedAlgs: ["RS256"],
     issuer: teamDomain,
     audiences: uniqueAudiences,

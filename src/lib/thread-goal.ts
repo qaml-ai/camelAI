@@ -41,6 +41,7 @@ export type ThreadGoalPausedReason = 'user' | 'stopped' | 'run_failed' | 'run_ca
 export type ThreadGoalReason = ThreadGoalBlockedReason | ThreadGoalPausedReason;
 
 export interface ThreadGoal {
+  epoch: number;
   id: string;
   threadId: string;
   objective: string;

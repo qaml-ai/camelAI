@@ -15,32 +15,36 @@ export async function loader({ request, context, params }: LoaderFunctionArgs) {
 export async function action({ request, context, params }: ActionFunctionArgs) {
   if (request.method !== "POST") return Response.json({ error: "Method not allowed" }, { status: 405 });
   const body = await request.json().catch(() => null) as
-    { action?: ThreadGoalAction; clientMessageId?: unknown; workspaceId?: unknown } | null;
+    { action?: ThreadGoalAction; goalId?: unknown; epoch?: number; clientMessageId?: unknown; workspaceId?: unknown } | null;
   if (!body || typeof body !== "object" || Array.isArray(body) ||
-      Object.keys(body).some(key => !["action", "clientMessageId", "workspaceId"].includes(key)) ||
+      Object.keys(body).some(key => !["action", "goalId", "epoch", "clientMessageId", "workspaceId"].includes(key)) ||
+      typeof body.goalId !== "string" || !Number.isInteger(body.epoch) ||
       (body.workspaceId !== undefined && typeof body.workspaceId !== "string") ||
       !["pause", "end", "resume"].includes(body.action ?? "") ||
       ((body.action === "resume" || body.clientMessageId !== undefined) &&
        (typeof body.clientMessageId !== "string" || !RUNTIME_REQUEST_ID.test(body.clientMessageId)))) {
-    return Response.json({ error: "Invalid goal action or clientMessageId" }, { status: 400 });
+    return Response.json({ error: "Invalid goal action, goalId, epoch or clientMessageId" }, { status: 400 });
   }
   const { env, context: scope, sender, row } = await requireRuntimeThread(request, context, params.id, requestWorkspaceId(request, body));
-  const missing = () => Response.json({ error: "No goal in this chat" }, { status: 404 });
+  const org = env.ORG.get(env.ORG.idFromName(scope.orgId));
+  const conflict = (goal: Awaited<ReturnType<typeof org.getThreadGoal>>) =>
+    Response.json({ error: "This goal changed. Showing its latest state.", goal }, { status: 409 });
   if (body.action === "end") {
-    const deleted = await endThreadGoal(env, scope);
-    if (!deleted) return missing();
+    const deleted = await endThreadGoal(env, scope, body.goalId, body.epoch!);
+    if (!deleted) return conflict(await org.getThreadGoal(scope.threadId));
     if (deleted.status === "active" && row.agentId) await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
     return Response.json({ goal: null });
   }
-  const previous = await env.ORG.get(env.ORG.idFromName(scope.orgId)).getThreadGoal(scope.threadId);
-  if (!previous) return missing();
+  const previous = await org.getThreadGoal(scope.threadId);
+  if (!previous || previous.id !== body.goalId || previous.epoch !== body.epoch) return conflict(previous);
   if (body.action === "resume") {
-    const result = await resumeThreadGoal(env, { context: scope, sender, row, waitUntil, clientMessageId: body.clientMessageId as string }, previous);
-    return result.goal ? Response.json(result) : missing();
+    const { applied, goal, turn } = await resumeThreadGoal(env, { context: scope, sender, row, waitUntil, clientMessageId: body.clientMessageId as string }, previous);
+    if (!applied && (goal?.id !== previous.id || goal.epoch !== previous.epoch)) return conflict(goal);
+    return Response.json({ goal, turn });
   }
   const goal = await pauseThreadGoal(env, scope, "user", previous);
-  if (!goal) return missing();
-  if (previous.status === "active" && goal.id === previous.id && goal.status === "paused" && row.agentId) {
+  if (!goal) return conflict(await org.getThreadGoal(scope.threadId));
+  if (previous.status === "active" && goal.status === "paused" && row.agentId) {
     await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
   }
   return Response.json({ goal });

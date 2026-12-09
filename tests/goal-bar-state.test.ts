@@ -3,6 +3,7 @@ import { goalBarView, goalDisplayObjective, type GoalBarView } from '@/lib/goal-
 import { GOAL_RESUME_EXTRA_ITERATIONS, type ThreadGoal } from '@/lib/thread-goal';
 
 const goal: ThreadGoal = {
+  epoch: 1,
   id: 'g', threadId: 't', status: 'active', reason: null, objective: 'Fix the tests',
   detail: 'From the agent', summary: 'All green', startedBy: 'u', iterations: 3,
   maxIterations: 40, createdAt: 1, updatedAt: 2, completedAt: null,

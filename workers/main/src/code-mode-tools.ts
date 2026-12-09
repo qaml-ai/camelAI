@@ -102,6 +102,7 @@ import type {
 } from "./chat-thread/types";
 
 export interface CodeModeToolsProps {
+  runId?: string;
   orgId: string;
   workspaceId: string;
   threadId?: string;
@@ -4249,7 +4250,7 @@ class CodeModeToolsExecutor {
   private updateGoal(name: "complete_goal" | "block_goal", text: unknown) {
     const { threadId, orgId, workspaceId, userId } = this.ctx.props;
     if (!threadId) throw new Error(`${name} requires chat thread scope`);
-    return goalTool(this.env, { orgId, workspaceId, threadId, userId }, name, text);
+    return goalTool(this.env, { orgId, workspaceId, threadId, userId, runId: this.ctx.props.runId }, name, text);
   }
 
   /** The thread's scheduled-run outcome, kept on its WorkspaceCronDO run (which validates it). */

@@ -5,6 +5,7 @@ import { GoalBar } from '@/components/goal-bar';
 import type { ThreadGoal } from '@/lib/thread-goal';
 
 const goal: ThreadGoal = {
+  epoch: 1,
   id: 'g', threadId: 't', status: 'active', reason: null, objective: 'Fix the tests',
   detail: null, summary: null, startedBy: 'u', iterations: 3, maxIterations: 20,
   createdAt: 1, updatedAt: 1, completedAt: null,

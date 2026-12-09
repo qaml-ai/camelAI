@@ -72,8 +72,12 @@ export interface RuntimeThreadSender {
   userEmail: string | null;
 }
 
+type AcceptedRuntimeTurn = {
+  status: "accepted"; requestId: string; runId: string; runStatus: V2Run["status"]; agentId: string; fallback: ThreadModelFallback | null;
+};
+
 export type RuntimeTurnResult =
-  | { status: "accepted"; requestId: string; agentId: string; fallback: ThreadModelFallback | null }
+  | AcceptedRuntimeTurn
   | { status: "busy" | "error"; error: string; code?: string; details?: CamelCodeAllowanceSnapshot };
 
 /** Whether threads run on the runtime here: either CamelRun v2 or self-host v1 is configured. */
@@ -615,6 +619,10 @@ type RuntimeTurnInput = {
   source?: string;
   /** Trusted scheduler only: clock-triggered runs have separate plan bounds. */
   skipCamelCodeAllowance?: boolean;
+  beforeSubmit?(): Promise<void>;
+  /** Release the allowance when the caller cancels a superseded turn. */
+  afterAccepted?(result: AcceptedRuntimeTurn): Promise<boolean>;
+  allowModelFallback?: boolean;
   waitUntil(promise: Promise<unknown>): void;
 };
 
@@ -656,7 +664,7 @@ async function sendRuntimeTurn(
   if (!text) return { status: "error", error: "Empty message" };
   const [banned, prepared] = await Promise.all([
     timed(timings, "ban", () => isOrgBanned(env.APP_KV, { orgId: context.orgId })),
-    timed(timings, "prepare", () => prepareThreadRuntimeRun(env, context, sender.userId, input.row, timings)).then(
+    timed(timings, "prepare", () => prepareThreadRuntimeRun(env, context, sender.userId, input.row, timings, input.allowModelFallback)).then(
       (run) => ({ run }),
       (error: unknown) => {
         if (error instanceof RuntimeRunRefused) return { refused: error };
@@ -683,7 +691,7 @@ async function sendRuntimeTurn(
   // run's own events can end the mark but a quick run never finds it after.
   const marked = markThreadRunning(env, context, startedAt);
   let agentId: string;
-  let request: { id?: unknown; state?: unknown; steeredInto?: unknown };
+  let request: { runId?: string; runStatus?: V2Run["status"]; id?: unknown; state?: unknown; steeredInto?: unknown };
   let usedV2 = input.row.runtimeVersion === "v2";
   let promptStarted = false;
   try {
@@ -706,6 +714,7 @@ async function sendRuntimeTurn(
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
     const startV2Run = async (runFiles: typeof attached) => {
+      if (input.beforeSubmit) await input.beforeSubmit();
       promptStarted = true;
       return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
         method: "POST",
@@ -743,16 +752,25 @@ async function sendRuntimeTurn(
               agentId: id,
               droppedImages: attached.length - nonImageFiles.length,
             });
+            promptStarted = false;
             return await startV2Run(nonImageFiles);
           }
           throw error;
         }
       }).then((result) => ({
+        runId: result.id,
+        runStatus: result.status,
         id: result.idempotencyKey ?? result.id,
         state: ["completed", "failed", "cancelled"].includes(result.status) ? "completed" : result.status,
       }))
       : await timed(timings, "prompt", () => {
-        promptStarted = true;
+        // runtimeApi may retry a definite 503. Recheck admission immediately before each POST.
+        const submit: typeof fetch = async (url, init) => {
+          promptStarted = false;
+          if (input.beforeSubmit) await input.beforeSubmit();
+          promptStarted = true;
+          return fetch(url, init);
+        };
         return runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
           text: promptText,
           ...(attached.length > 0 ? { files: attached } : {}),
@@ -768,7 +786,7 @@ async function sendRuntimeTurn(
           whileRunning: "steer",
           // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
           metadata: runtimeMessageMetadata(context, input.source ?? "web"),
-        });
+        }, {}, submit);
       }) as { id?: unknown; state?: unknown; steeredInto?: unknown };
   } catch (error) {
     // A failure before sending, or a definite runtime refusal, consumed no
@@ -783,7 +801,16 @@ async function sendRuntimeTurn(
     }
     throw error;
   }
-  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, true));
+  const requestId = typeof request?.id === "string" ? request.id : input.clientMessageId;
+  const finished = request?.state === "completed" && !request.steeredInto;
+  const result: AcceptedRuntimeTurn = {
+    status: "accepted",
+    runId: request?.runId ?? (typeof request?.steeredInto === "string" ? request.steeredInto : requestId),
+    runStatus: request?.runStatus ?? (finished ? "completed" : "running"),
+    requestId, agentId, fallback: run.fallback,
+  };
+  const accepted = input.afterAccepted ? await input.afterAccepted(result) : true;
+  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, accepted));
   // v2 fallbacks are per-turn: preserve the picker so replenished credits
   // restore the chosen model. v1 retains its accepted-fallback persistence.
   const fallback = run.fallback;
@@ -803,7 +830,7 @@ async function sendRuntimeTurn(
   // A retry of a request that already finished starts no run, whose events
   // would end the mark. A steer the running turn already read completes at
   // once while that turn goes on: its events end the mark.
-  if (request?.state === "completed" && !request.steeredInto && await marked) await unmarkThreadRunning(env, context, startedAt);
+  if (finished && await marked) await unmarkThreadRunning(env, context, startedAt);
   // Running/idle in the sidebar and end-of-turn work come from the runtime's
   // run events (routes/agent-runtime-events.ts), for every run however started;
   // runs no message of ours started (a resume after an input) find the thread here.
@@ -823,12 +850,7 @@ async function sendRuntimeTurn(
       }),
     );
   }
-  return {
-    status: "accepted",
-    requestId: typeof request?.id === "string" ? request.id : input.clientMessageId,
-    agentId,
-    fallback,
-  };
+  return result;
 }
 
 /** Thread titles and first-message bookkeeping, as ChatThreadDO does them, without its live state. */

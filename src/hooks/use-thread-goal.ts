@@ -50,6 +50,8 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
   }
 
   const sequence = useRef(0);
+  const resumeIntent = useRef<string | null>(null);
+  useLayoutEffect(() => { resumeIntent.current = null; }, [endpoint, goal?.id, goal?.epoch]);
   const posting = useRef(false);
   const refreshAfterPost = useRef(false);
   const currentUrl = useRef(url);
@@ -115,18 +117,25 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
     if (action === 'pause') setGoal({ ...goal, status: 'paused', reason: 'user' });
     if (action === 'end' || action === 'dismiss') setGoal(null);
     try {
-      const body = action === 'resume'
-        ? { action, clientMessageId: resumeRequestId() }
-        : { action: action === 'dismiss' ? 'end' : action };
-      const result = await readGoalResponse(await fetch(url, {
+      if (action === 'resume' && !resumeIntent.current) {
+        resumeIntent.current = resumeRequestId();
+      }
+      const body = { action: action === 'dismiss' ? 'end' : action, goalId: goal.id, epoch: goal.epoch,
+        ...(action === 'resume' && { clientMessageId: resumeIntent.current }) };
+      const response = await fetch(url, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-      }));
+      });
+      const result: GoalResponse = response.status === 409 ? await response.json() : await readGoalResponse(response);
       if (request !== sequence.current) return;
       setGoal(result.goal);
-      if (action === 'resume' && result.turn && result.turn.status !== 'accepted') toast.error(result.turn.error);
+      if (response.status === 409) return;
+      if (action === 'resume' && result.turn) {
+        if (result.turn.status === 'accepted') resumeIntent.current = null;
+        else toast.error(result.turn.error);
+      }
     } catch (error) {
       if (request !== sequence.current) return;
       console.warn('Couldn’t update the thread goal.', error);

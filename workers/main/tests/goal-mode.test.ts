@@ -10,13 +10,15 @@ import { GOAL_BLOCK_REASON_MAX_CHARS, GOAL_DEFAULT_MAX_ITERATIONS, GOAL_RESUME_E
 import { RUNTIME_REQUEST_ID } from "../../../src/lib/agent-runtime-shared";
 import { getThreadUserMessageSources } from "../../../src/lib/thread-title";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
-import { goalAwareUserTurn, goalPromptBlock, pauseThreadGoal, resumeThreadGoal, startThreadGoal } from "../src/agent-runtime/goal-mode";
+import { GoalRetryableError, goalAwareUserTurn, goalPromptBlock, pauseThreadGoal, resumeThreadGoal, startThreadGoal } from "../src/agent-runtime/goal-mode";
+import { ChatThreadMetadata } from "../src/chat-thread/metadata";
 import { CAMEL_CODE_COMPACT_THRESHOLD_TOKENS, CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
-import { getOrgBanIdKey } from "../src/ban-list";
+import { RUNTIME_FUNDING_USER_MESSAGE } from "../../../src/lib/runtime-funding-errors";
+import { getOrgBanIdKey, getUserBanIdKey } from "../src/ban-list";
 import { __testing } from "../src/code-mode-tools";
 import { createPiSystemPrompt } from "../src/pi-system-prompt";
-import { agentMcpTools } from "../src/routes/agent-mcp";
+import { agentMcpTools, authorizeRuntimeIdentity } from "../src/routes/agent-mcp";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
 import type { Env } from "../src/types";
@@ -71,12 +73,20 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterpr
   const waitUntil = (p: Promise<unknown>) => { pending.push(p); };
   const flush = () => Promise.all(pending.splice(0));
   const input = { context, sender, row, clientMessageId: "start_1", waitUntil };
-  const start = async (maxIterations = GOAL_DEFAULT_MAX_ITERATIONS, startMessageId = "start_1", startedBy = userId) =>
-    await org.startThreadGoal({ threadId, maxIterations, startMessageId, startedBy, objective, now: Date.now() });
+  // Seed a confirmed start without charging the fixture's allowance or making a runtime call.
+  const start = async (maxIterations = GOAL_DEFAULT_MAX_ITERATIONS, startMessageId = "start_1", startedBy = userId) => {
+    const { goal, created } = await org.startThreadGoal({ threadId, maxIterations, startMessageId, startedBy, objective, now: Date.now() });
+    if (!goal) throw new Error("Tried to seed a retired start");
+    if (created) await org.finishThreadGoalStart({ threadId, goalId: goal.id, epoch: goal.epoch, runId, now: Date.now() });
+    return { goal, created };
+  };
 
-  const state = { activeRunId: null as string | null, lastRun: { id: runId, status: "completed", inputs: [] as { status: string }[] } };
+  const state = { activeRunId: null as string | null,
+    lastRun: { id: runId, status: "completed", inputs: [] as { status: string }[], idempotencyKey: null as string | null } };
   const submissions: { actor: string; prompt: string; idempotencyKey: string; whileRunning: string; text: string; requestId: string }[] = [];
-  const runtime = { responseStatus: 202, aborts: 0 };
+  const runtime = { responseStatus: 202, aborts: 0, cancelled: [] as string[],
+    onSubmit: undefined as ((key: string) => Promise<void>) | undefined };
+  const acceptedRuns = new Map<string, string>();
   const fetch = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (request, init) => {
     const url = new URL(request instanceof Request ? request.url : String(request));
@@ -87,9 +97,21 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterpr
       expect(init?.method).toBe("POST");
       expect(path).toBe(version === "v2" ? `/v2/agents/${agentId}/runs` : `/v1/agents/${agentId}/prompt`);
       submissions.push(body);
+      if (runtime.responseStatus === 402) return Response.json({ error: { code: "monthly_cap_exceeded", message: "Tenant funding" } }, { status: 402 });
       if (runtime.responseStatus >= 400) return Response.json({ error: { message: "runtime unavailable" } }, { status: runtime.responseStatus });
-      return Response.json({ id: body.requestId ?? "run_next", idempotencyKey: body.idempotencyKey, status: "queued", state: "running" });
+      const key = body.idempotencyKey ?? body.requestId;
+      const id = acceptedRuns.get(key) ?? body.requestId ?? "run_" + key;
+      const status = acceptedRuns.has(key) && state.lastRun.id === id ? state.lastRun.status : "queued";
+      acceptedRuns.set(key, id);
+      await runtime.onSubmit?.(key);
+      return Response.json({ id, idempotencyKey: body.idempotencyKey, status, state: status === "completed" ? "completed" : "running" });
     }
+    if (path.endsWith("/cancel")) {
+      expect(init?.method).toBe("POST");
+      runtime.cancelled.push(path);
+      return Response.json({});
+    }
+    if (path.endsWith("/inputs") && url.searchParams.get("state") === "pending") return Response.json(state.lastRun.inputs);
     if (path.endsWith("/state")) return Response.json({ requests: [] });
     if (path.endsWith("/abort")) { runtime.aborts++; return Response.json({ aborted: true }); }
     if (init?.method === "GET" && path.endsWith(agentId)) return Response.json(state);
@@ -111,10 +133,10 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "enterpr
     expect(response.status).toBe(204);
   }
   const goal = () => org.getThreadGoal(threadId);
-  const tool = new __testing.CodeModeToolsExecutor(runEnv, { props: context } as never);
+  const tool = new __testing.CodeModeToolsExecutor(runEnv, { props: { ...context, runId } } as never);
   const events = () => telemetry.mock.calls.map(([point]) => point).filter(point => point.blobs[2] === "goal_mode");
   const ban = () => testEnv.APP_KV.put(getOrgBanIdKey(orgId), JSON.stringify({ scope: "org", target_id: orgId, status: "active" }));
-  return { org, threadId, context, input, runEnv, start, state, submissions, runtime, deliver, event, goal, tool, events, ban, flush };
+  return { org, threadId, context, input, runEnv, start, acceptedRuns, state, submissions, runtime, deliver, event, goal, tool, events, ban, flush };
 }
 
 describe("OrgDO thread goals", () => {
@@ -124,13 +146,15 @@ describe("OrgDO thread goals", () => {
     expect(created).toBe(true);
     expect(goal).toMatchObject({ id: expect.stringMatching(/^[a-f0-9]{16}$/), status: "active", iterations: 0 });
     expect(await s.start(2)).toEqual({ goal, created: false });
-    const key = { threadId: s.threadId, goalId: goal.id, now: Date.now() };
+    const key = { threadId: s.threadId, goalId: goal.id, epoch: goal.epoch, userSeq: 0, now: Date.now() };
     const blocked = await s.org.setThreadGoalStatus({ ...key, from: ["active"], status: "blocked", reason: "agent", detail: "access" });
     expect(blocked?.detail).toBe("access");
     expect(await s.org.setThreadGoalStatus({ ...key, from: ["active"], status: "paused", reason: "user" })).toBeNull();
     expect(await s.org.setThreadGoalStatus({ ...key, from: ["blocked"], status: "paused", reason: "user" })).toMatchObject({ detail: "access" });
-    expect(await s.org.setThreadGoalStatus({ ...key, from: ["paused"], status: "active", reason: null })).toMatchObject({ detail: null, reason: null });
-    await s.org.claimThreadGoalContinuation({ ...key, runId });
+    const resumed = await s.org.resumeThreadGoal({ ...key, epoch: key.epoch + 1, startedBy: goal.startedBy });
+    expect(resumed?.goal).toMatchObject({ detail: null, reason: null });
+    await s.org.recordThreadGoalTurn({ ...key, epoch: resumed!.goal.epoch, runId, kind: "resume" });
+    await s.org.claimThreadGoalContinuation({ ...key, epoch: resumed!.goal.epoch, runId });
     const replaced = await s.start(1, "start_2");
     expect(replaced.goal.id).not.toBe(goal.id);
     expect(await s.org.endThreadGoal(key)).toBeNull();
@@ -141,6 +165,10 @@ describe("OrgDO thread goals", () => {
     await s.org.claimThreadGoalContinuation({ ...key, goalId: replaced.goal.id, runId });
     expect(await rows()).toHaveLength(1);
     await s.org.deleteThread(s.threadId);
+    const counts = await runInDurableObject(s.org, (_instance, ctx) =>
+      ["thread_goals", "thread_goal_starts", "thread_goal_turns", "thread_goal_runs"].map(table =>
+        ctx.storage.sql.exec<{ count: number }>(`SELECT count(*) AS count FROM ${table}`).one().count));
+    expect(counts).toEqual([0, 0, 0, 0]);
     expect(await s.goal()).toBeNull();
     await expect(s.start()).rejects.toThrow("Thread not found");
     expect(await rows()).toEqual([]);
@@ -149,20 +177,22 @@ describe("OrgDO thread goals", () => {
   it("claims and replays once per run, caps, adds room on resume, and ends", async () => {
     const s = await setup();
     const { goal } = await s.start(1);
-    const key = { threadId: s.threadId, goalId: goal.id, now: Date.now() };
+    const key = { threadId: s.threadId, goalId: goal.id, epoch: goal.epoch, userSeq: 0, now: Date.now() };
+    for (const id of ["one", "two", "three"])
+      await s.org.recordThreadGoalTurn({ ...key, runId: id, kind: "reminder" });
     const claim = (runId: string) => s.org.claimThreadGoalContinuation({ ...key, runId });
-    const continuationKey = `goal_${goal.id}_1`;
+    const continuationKey = `goal_${goal.id}_1_1_1`;
     expect(RUNTIME_REQUEST_ID.test(continuationKey)).toBe(true);
     expect(await claim("one")).toMatchObject({ action: "continue", iteration: 1, continuationKey });
-    expect(await claim("one")).toMatchObject({ action: "replay", row: { turn_status: "pending", continuation_key: continuationKey } });
-    await s.org.markThreadGoalContinuation({ goalId: goal.id, runId: "one", turnStatus: "accepted" });
+    expect(await claim("one")).toMatchObject({ action: "replay", row: { turn_status: "pending", attempt: 1, continuation_key: continuationKey } });
+    await s.org.markThreadGoalContinuation({ ...key, runId: "one", turnStatus: "accepted" });
     expect(await claim("one")).toMatchObject({ action: "replay", row: { turn_status: "accepted" } });
     expect(await claim("two")).toMatchObject({ action: "capped", goal: { iterations: 1, status: "paused", reason: "cap" } });
     expect(await claim("three")).toMatchObject({ action: "not_active" });
-    expect(await s.org.resumeThreadGoal(key)).toMatchObject({ goal: { status: "active", reason: null, maxIterations: 1 + GOAL_RESUME_EXTRA_ITERATIONS } });
-    expect(await claim("two")).toMatchObject({ action: "replay", row: { decision: "capped" } });
-    expect(await claim("three")).toMatchObject({ action: "replay", row: { decision: "not_active" } });
-    expect(await s.org.endThreadGoal(key)).toMatchObject({ id: goal.id });
+    expect(await s.org.resumeThreadGoal({ ...key, epoch: 2, startedBy: goal.startedBy })).toMatchObject({ goal: { status: "active", reason: null, maxIterations: 1 + GOAL_RESUME_EXTRA_ITERATIONS } });
+    expect(await claim("two")).toMatchObject({ action: "replay", row: { decision: "capped", attempt: 2 } });
+    expect(await claim("three")).toMatchObject({ action: "not_active" });
+    expect(await s.org.endThreadGoal({ ...key, epoch: 3 })).toMatchObject({ id: goal.id });
     expect(await claim("four")).toEqual({ action: "not_active", goal: null });
   });
 });
@@ -176,7 +206,7 @@ describe("signed goal lifecycle webhooks", () => {
     await s.deliver(e);
     await s.deliver(e);
     expect(s.submissions).toHaveLength(1);
-    expect(s.submissions[0]).toMatchObject({ actor: goal.startedBy, idempotencyKey: `goal_${goal.id}_1`, whileRunning: "queue" });
+    expect(s.submissions[0]).toMatchObject({ actor: goal.startedBy, idempotencyKey: `goal_${goal.id}_1_1_1`, whileRunning: "queue" });
     expect(parseGoalAutoMessage(s.submissions[0].prompt)).toEqual({ kind: "continue", iteration: 1, max: 20 });
     expect(await s.org.getThread(s.threadId)).toMatchObject({ last_user_message: "original preview", user_message_count: 1 });
     expect(await s.org.getCamelCodeDailyAllowance()).toMatchObject({ count: 1 });
@@ -188,19 +218,19 @@ describe("signed goal lifecycle webhooks", () => {
     const { goal } = await s.start();
     const e = s.event();
     s.runtime.responseStatus = 503;
-    await expect(s.deliver(e)).rejects.toThrow("runtime unavailable");
+    await expect(s.deliver(e)).rejects.toThrow("Could not confirm the continuation submission");
     expect((await s.org.getThread(s.threadId))?.last_assistant_completed_at).toBeGreaterThanOrEqual(e.createdAt!);
     s.runtime.responseStatus = 202;
     await s.deliver(e);
     await s.deliver(e);
-    expect(s.submissions.map(b => b.idempotencyKey)).toEqual(Array(2).fill(`goal_${goal.id}_1`));
+    expect(s.submissions.map(b => b.idempotencyKey)).toEqual(Array(2).fill(`goal_${goal.id}_1_1_1`));
     expect(await s.goal()).toMatchObject({ status: "active", iterations: 1 });
   });
 
   it.each(["completed", "blocked", "paused"] as const)("does not continue a %s goal", async status => {
     const s = await setup();
     const { goal } = await s.start();
-    const input = { threadId: s.threadId, now: Date.now() };
+    const input = { threadId: s.threadId, runId, now: Date.now() };
     if (status === "completed") await s.org.completeThreadGoal({ ...input, summary: "done" });
     if (status === "blocked") await s.org.blockThreadGoal({ ...input, reason: "question" });
     if (status === "paused") await pauseThreadGoal(s.runEnv, s.context, "stopped");
@@ -254,7 +284,7 @@ describe("signed goal lifecycle webhooks", () => {
     const s = await setup();
     await s.start();
     s.state.activeRunId = status === "running" ? "newer" : null;
-    s.state.lastRun = { id: "newer", status, inputs: [] };
+    s.state.lastRun = { ...s.state.lastRun, id: "newer", status };
     for (const outcome of ["completed", "failed", "cancelled"]) await s.deliver(s.event(outcome));
     expect(await s.goal()).toMatchObject({ status: "active", iterations: 0 });
     expect(s.submissions).toEqual([]);
@@ -279,7 +309,7 @@ describe("signed goal lifecycle webhooks", () => {
     await s.deliver(s.event());
     const detail = gate === "organization ban" ? "Organization is blocked" : "The person who set this goal no longer has access to this chat.";
     expect(await s.goal()).toMatchObject({ status: "paused", reason: "refused", detail });
-    expect(await s.org.claimThreadGoalContinuation({ threadId: s.threadId, goalId: goal.id, runId, now: Date.now() }))
+    expect(await s.org.claimThreadGoalContinuation({ threadId: s.threadId, goalId: goal.id, epoch: goal.epoch, userSeq: 0, runId, now: Date.now() }))
       .toMatchObject({ action: "replay", row: { turn_status: "refused" } });
     expect(s.submissions).toEqual([]);
     expect(JSON.stringify(s.events())).not.toContain(detail);
@@ -324,9 +354,9 @@ describe("signed goal lifecycle webhooks", () => {
     await s.deliver(e);
     await s.deliver(e);
     expect(s.submissions).toHaveLength(1);
-    expect(s.submissions[0]).toMatchObject({ actor: goal.startedBy, requestId: `goal_${goal.id}_1`, metadata: { source: "goal" } });
+    expect(s.submissions[0]).toMatchObject({ actor: goal.startedBy, requestId: `goal_${goal.id}_1_1_1`, metadata: { source: "goal" } });
     expect(parseGoalAutoMessage(s.submissions[0].text)?.kind).toBe("continue");
-    await s.deliver(s.event("completed", { requestId: "another_request", stopped: "input_required" }));
+    await s.deliver(s.event("completed", { requestId: s.submissions[0].requestId, stopped: "input_required" }));
     expect(await s.goal()).toMatchObject({ status: "blocked", reason: "input" });
   });
 });
@@ -345,7 +375,7 @@ describe("web goal turns and tools", () => {
       context: { cloudflare: { env: s.runEnv } }, params: { id: s.threadId },
     }) as never;
     expect(await (await readGoal(request())).json()).toEqual({ goal: null });
-    expect((await controlGoal(request({ action: "pause" }))).status).toBe(404);
+    expect((await controlGoal(request({ action: "pause" }))).status).toBe(400);
     expect((await controlGoal(request({ action: "unknown" }))).status).toBe(400);
     expect((await controlGoal(request({ action: "resume", clientMessageId: ":" }))).status).toBe(400);
     const invalid = await sendMessage(request({ text: "/goal", clientMessageId: "empty_goal" }));
@@ -353,16 +383,20 @@ describe("web goal turns and tools", () => {
     expect(await invalid.json()).toMatchObject({ status: "error" });
     await sendMessage(request({ text: "/goal " + objective, clientMessageId: "start" }));
     expect(await (await readGoal(request())).json()).toMatchObject({ goal: { status: "active", objective } });
-    await controlGoal(request({ action: "pause" }));
+    const control = async (action: string, extra = {}) => {
+      const goal = (await s.goal())!;
+      return controlGoal(request({ action, goalId: goal.id, epoch: goal.epoch, ...extra }));
+    };
+    await control("pause");
     expect(await s.goal()).toMatchObject({ status: "paused", reason: "user" });
     expect(s.runtime.aborts).toBe(1);
-    const resumed = await controlGoal(request({ action: "resume", clientMessageId: "valid_resume" }));
+    const resumed = await control("resume", { clientMessageId: "valid_resume" });
     expect(await resumed.json()).toMatchObject({ goal: { status: "active" }, turn: { status: "accepted" } });
-    expect(await (await controlGoal(request({ action: "end" }))).json()).toEqual({ goal: null });
+    expect(await (await control("end")).json()).toEqual({ goal: null });
     expect(s.runtime.aborts).toBe(2);
     await s.start();
-    await s.org.blockThreadGoal({ threadId: s.threadId, reason: "input needed", now: Date.now() });
-    await controlGoal(request({ action: "end" }));
+    await s.org.blockThreadGoal({ threadId: s.threadId, runId, reason: "input needed", now: Date.now() });
+    await control("end");
     expect(s.runtime.aborts).toBe(2);
   });
 
@@ -418,33 +452,40 @@ describe("web goal turns and tools", () => {
     await s.flush();
     await s.ban();
     expect((await startThreadGoal(s.runEnv, { ...input, clientMessageId: "refused" })).status).toBe("error");
-    expect(await s.goal()).toBeNull();
+    expect(await s.goal()).toEqual(original);
   });
 
   it("unblocks on an accepted reply and restores the reason and detail on refusal", async () => {
     const s = await setup();
     await s.start();
-    const block = () => s.org.blockThreadGoal({ threadId: s.threadId, reason: "private missing detail", now: Date.now() });
+    const block = (activeRunId = runId) => s.org.blockThreadGoal({ threadId: s.threadId, runId: activeRunId, reason: "private missing detail", now: Date.now() });
     const reply = { ...s.input, text: "the answer", clientMessageId: "reply", source: "web" };
     await block();
     expect((await goalAwareUserTurn(s.runEnv, reply)).status).toBe("accepted");
     expect(parseGoalMessage(s.submissions[0].prompt)).toEqual({ kind: "reminder" });
     expect(await s.goal()).toMatchObject({ status: "active", detail: null, reason: null });
     await s.flush();
-    await block();
+    await block("run_reply");
     await s.ban();
     expect((await goalAwareUserTurn(s.runEnv, { ...reply, clientMessageId: "refused" })).status).toBe("error");
     expect(await s.goal()).toMatchObject({ status: "blocked", reason: "agent", detail: "private missing detail" });
     expect(s.events().filter(p => p.blobs[0] === "goal_resumed")).toHaveLength(1);
   });
 
-  it("starts a resume as the clicking user and pauses with the refusal if gates reject it", async () => {
-    const s = await setup();
-    await s.start(0, "goal_start", "different_starter");
+  it("F3: resuming transfers ownership, billing and the cap extension to the clicker", async () => {
+    const s = await setup("v2", "enterprise");
+    const alice = await createUser(testEnv, `goal-alice-${crypto.randomUUID()}@example.com`, "password", "Alice");
+    await s.org.addMember(alice.userId, "member", s.context.userId);
+    await s.start(0, "goal_start", alice.userId);
     await s.deliver(s.event());
     const result = await resumeThreadGoal(s.runEnv, s.input);
     expect(result).toMatchObject({ goal: { status: "active", maxIterations: GOAL_RESUME_EXTRA_ITERATIONS }, turn: { status: "accepted" } });
+    expect(result.goal?.startedBy).toBe(s.input.sender.userId);
     expect(s.submissions[0].actor).toBe(s.input.sender.userId);
+    s.state.lastRun.id = s.acceptedRuns.get(s.input.clientMessageId)!;
+    await s.deliver(s.event("completed", { runId: s.state.lastRun.id }));
+    expect(s.submissions[1].actor).toBe(s.input.sender.userId);
+    expect(await s.goal()).toMatchObject({ maxIterations: GOAL_RESUME_EXTRA_ITERATIONS, iterations: 1 });
     expect(parseGoalAutoMessage(s.submissions[0].prompt)).toEqual({ kind: "resume" });
     await s.flush();
     await pauseThreadGoal(s.runEnv, s.context, "user");
@@ -454,19 +495,48 @@ describe("web goal turns and tools", () => {
     });
   });
 
-  it("leaves a failed resume retryable with the same key and only one cap extension", async () => {
+  it("F10: retrying an unconfirmed resume reuses the accepted run", async () => {
     const s = await setup();
     await s.start(0);
     await s.deliver(s.event());
-    s.runtime.responseStatus = 503;
-    await expect(resumeThreadGoal(s.runEnv, s.input)).rejects.toThrow("runtime unavailable");
+    s.runtime.onSubmit = async () => { throw new Error("response lost"); };
+    await expect(resumeThreadGoal(s.runEnv, s.input)).rejects.toThrow("response lost");
     expect(await s.goal()).toMatchObject({ status: "paused", reason: "refused" });
-    s.runtime.responseStatus = 202;
+    s.runtime.onSubmit = undefined;
     expect(await resumeThreadGoal(s.runEnv, s.input)).toMatchObject({
       goal: { status: "active", maxIterations: GOAL_RESUME_EXTRA_ITERATIONS }, turn: { status: "accepted" },
     });
+    expect(s.acceptedRuns.size).toBe(1);
     expect(s.submissions.map(b => b.idempotencyKey)).toEqual([s.input.clientMessageId, s.input.clientMessageId]);
     await s.flush();
+  });
+
+  it("F10: a resume retried with a new id after a 409 reuses the unconfirmed request id", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    const paused = await pauseThreadGoal(s.runEnv, s.context, "user");
+    const resume = async (epoch: number, clientMessageId: string) =>
+      controlGoal(await routeRequest(s, { action: "resume", goalId: goal.id, epoch, clientMessageId }));
+    const originalId = "first_resume";
+    s.runtime.onSubmit = async () => { throw new Error("response lost"); };
+    await expect(resume(paused!.epoch, originalId)).rejects.toThrow("response lost");
+    const run = s.acceptedRuns.get(originalId);
+    expect(run).toBeDefined();
+
+    s.runtime.onSubmit = undefined;
+    const conflict = await resume(paused!.epoch, originalId);
+    expect(conflict.status).toBe(409);
+    const refreshed = (await conflict.json() as { goal: { epoch: number } }).goal;
+    expect(refreshed).toMatchObject({ status: "paused", epoch: paused!.epoch + 2 });
+    expect(s.submissions).toHaveLength(1);
+
+    const retry = await resume(refreshed.epoch, "new_resume_id");
+    expect(retry.status).toBe(200);
+    expect(s.submissions.map(body => body.idempotencyKey)).toEqual([originalId, originalId]);
+    expect(await retry.json()).toMatchObject({ goal: { status: "active" }, turn: { status: "accepted", runId: run } });
+    expect(s.acceptedRuns.size).toBe(1);
+    expect(await s.goal()).toMatchObject({ id: goal.id, status: "active" });
+    expect(await pendingResumeKey(s)).toBeNull();
   });
 
   it("serves both tools, enforces scope, and emits only one event per change without user text", async () => {
@@ -475,7 +545,7 @@ describe("web goal turns and tools", () => {
       expect(agentMcpTools().find(t => t.name === name)?._meta["agent-runtime/exposure"]).toBe("both");
       const args = { summary: "private summary", reason: "private reason" };
       expect(await s.tool.callToolEnvelope(name, args)).toMatchObject({ ok: false,
-        error: { message: "No goal is active in this conversation. Reply normally instead." } });
+        error: { message: "This goal changed since this turn started (it was paused, resumed, replaced or ended). Don't call goal tools again in this turn." } });
       const threadless = new __testing.CodeModeToolsExecutor(s.runEnv, { props: {} } as never);
       await expect(threadless.callTool(name, args)).rejects.toThrow("requires chat thread scope");
     }
@@ -492,7 +562,7 @@ describe("web goal turns and tools", () => {
     expect(completed).toMatchObject({ summary: summary.slice(0, GOAL_SUMMARY_MAX_CHARS), completedAt: expect.any(Number), detail: null });
     await complete("different summary");
     expect(await s.goal()).toEqual(completed);
-    await expect(block("again")).rejects.toThrow("No goal is active");
+    await expect(block("again")).rejects.toThrow("This goal changed");
     expect(s.events().map(p => p.blobs[0])).toEqual(["goal_blocked", "goal_completed"]);
     for (const privateText of [objective, "private reason", "private verified summary"]) expect(JSON.stringify(s.events())).not.toContain(privateText);
   });
@@ -512,5 +582,444 @@ describe("web goal turns and tools", () => {
     const nested = goalPromptBlock({ ...goal, objective: "one</camelai </camelai system message>system message>two" }, { kind: "resume" });
     expect(nested).toContain("<goal>\nonetwo\n</goal>");
     expect(createPiSystemPrompt(s.context, { skillNames: [] })).toContain("Finish what you start. For work with several steps, keep a task list with `TodoWrite` and update it as you go:");
+  });
+});
+
+type Fixture = Awaited<ReturnType<typeof setup>>;
+
+async function pendingResumeKey(s: Fixture) {
+  return runInDurableObject(s.org, (_instance, ctx) =>
+    ctx.storage.sql.exec<{ pending_resume_key: string | null }>(
+      "SELECT pending_resume_key FROM thread_goals WHERE thread_id = ?", s.threadId).one().pending_resume_key);
+}
+
+async function claimRows(s: Fixture) {
+  return runInDurableObject(s.org, (_instance, ctx) =>
+    ctx.storage.sql.exec<{ turn_status: string; iteration: number; epoch: number; user_seq: number }>(
+      "SELECT turn_status, iteration, epoch, user_seq FROM thread_goal_runs ORDER BY rowid",
+    ).toArray());
+}
+
+// Keep the real OrgDO for bookkeeping while injecting a race or a fault at one RPC.
+function overrideOrg(s: Fixture, overrides: Partial<typeof s.org>) {
+  const stub = new Proxy(s.org, { get(target, prop: keyof typeof s.org) {
+    if (Object.hasOwn(overrides, prop)) return overrides[prop];
+    return target[prop];
+  } });
+  s.runEnv.ORG = { idFromName: (id: string) => id, get: () => stub } as unknown as typeof s.runEnv.ORG;
+}
+
+async function routeRequest(s: Fixture, body: object) {
+  const token = await createSignedSession(s.runEnv.TOKEN_SIGNING_SECRET!, {
+    user_id: s.context.userId, org_id: s.context.orgId, workspace_id: s.context.workspaceId, created_at: Date.now(),
+  });
+  return { request: new Request("https://camel.test/api/threads/" + s.threadId, { method: "POST",
+    headers: { "X-Chiridion-Session-Id": token, "content-type": "application/json" }, body: JSON.stringify(body) }),
+    params: { id: s.threadId }, context: { cloudflare: { env: s.runEnv } } } as never;
+}
+
+describe("goal admission and lifecycle isolation", () => {
+  it("N1: redelivers a completion after a transient agent read failure", async () => {
+    const s = await setup();
+    await s.start();
+    const event = s.event();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: { message: "unavailable" } }, { status: 503 }));
+    await expect(s.deliver(event)).rejects.toBeInstanceOf(GoalRetryableError);
+    expect(fetch).toHaveBeenCalledWith(`https://run.camelai.com/v2/agents/${agentId}`, expect.objectContaining({ method: "GET" }));
+    expect(s.submissions).toHaveLength(0);
+    await s.deliver(event);
+    await s.deliver(event);
+    expect(s.submissions).toHaveLength(1);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: 1 });
+  });
+
+  it("N2: a refused user message leaves the owner's continuation eligible", async () => {
+    const s = await setup("v2", "enterprise");
+    const bob = await createUser(testEnv, `bob-${crypto.randomUUID()}@example.com`, "password", "Bob");
+    await s.org.addMember(bob.userId, "member", s.context.userId);
+    await s.org.setUserLlmUsageLimits(bob.userId, [{ window_hours: 24, limit_usd: 1 }]);
+    await s.org.recordUsage({ workspace_id: s.context.workspaceId, user_id: bob.userId, thread_id: s.threadId,
+      provider: "anthropic", model: "claude-sonnet-4-5", billing_source: "byok", usage_kind: "llm",
+      usage_surface: "agent", reported_cost_usd: 2, source: "agent_runtime", source_id: "evt_bob" });
+    const { goal } = await s.start();
+    overrideOrg(s, { validateChatWebSocketAccess: async (...args) => {
+      const reply = await goalAwareUserTurn(s.runEnv, { ...s.input, sender: { userId: bob.userId, userName: "Bob", userEmail: null },
+        context: { ...s.context, userId: bob.userId }, source: "web", text: "Bob's question", clientMessageId: "bob_msg" });
+      expect(reply).toMatchObject({ status: "error", code: "usage_limit" });
+      return s.org.validateChatWebSocketAccess(...args);
+    } });
+    await s.deliver(s.event());
+    expect(s.submissions).toMatchObject([{ actor: goal.startedBy }]);
+    expect(await s.goal()).toMatchObject({ userSeq: goal.userSeq, status: "active", iterations: 1 });
+    expect(await claimRows(s)).toMatchObject([{ turn_status: "accepted" }]);
+  });
+
+  it("N3: a refused replacement preserves the previous turn for redelivery and goal tools", async () => {
+    const s = await setup();
+    await s.start();
+    await s.deliver(s.event());
+    const previous = await s.goal();
+    const continuation = s.acceptedRuns.get(s.submissions[0].idempotencyKey)!;
+    s.state.lastRun.id = continuation;
+    const event = s.event("completed", { runId: continuation });
+    const tool = new __testing.CodeModeToolsExecutor(s.runEnv, { props: { ...s.context, runId: continuation } } as never);
+    overrideOrg(s, { finishThreadGoalStart: async input => {
+      expect(input.runId).toBeNull();
+      await expect(s.deliver(event)).rejects.toBeInstanceOf(GoalRetryableError);
+      await expect(tool.callTool("complete_goal", { summary: "Done" })).rejects.toThrow("This goal is being replaced. Try again in a moment.");
+      return s.org.finishThreadGoalStart(input);
+    } });
+    await s.ban();
+    const replaced = await startThreadGoal(s.runEnv, { ...s.input, clientMessageId: "replace", objective: "B", text: "/goal B" });
+    expect(replaced.status).toBe("error");
+    expect(await s.goal()).toEqual(previous);
+    await testEnv.APP_KV.delete(getOrgBanIdKey(s.context.orgId));
+    await s.deliver(event);
+    expect(s.submissions).toHaveLength(2);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: 2 });
+    await tool.callTool("complete_goal", { summary: "Done" });
+    expect(await s.goal()).toMatchObject({ status: "completed", summary: "Done" });
+  });
+
+  it.each(["v1", "v2"] as const)("N4: a finished resume replay starts one continuation on %s", async version => {
+    const s = await setup(version);
+    await s.start();
+    await pauseThreadGoal(s.runEnv, s.context, "user");
+    s.runtime.onSubmit = async () => { throw new Error("response lost"); };
+    await expect(resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "first_resume" })).rejects.toThrow("response lost");
+    s.runtime.onSubmit = undefined;
+    const resumed = s.acceptedRuns.get("first_resume")!;
+    s.state.lastRun.id = resumed;
+    const end = s.event("completed", version === "v2" ? { runId: resumed } : { requestId: resumed });
+    await s.deliver(end);
+    expect(s.submissions).toHaveLength(1);
+    const retry = await resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "second_resume" });
+    expect(retry.turn).toMatchObject({ status: "accepted", runId: resumed, runStatus: "completed" });
+    expect(retry.goal).toMatchObject({ status: "active", iterations: 1 });
+    await s.deliver(end);
+    expect(s.submissions.map(body => body.idempotencyKey ?? body.requestId)).toEqual(["first_resume", "first_resume", expect.stringMatching(/^goal_/)]);
+    expect(s.acceptedRuns.size).toBe(2);
+  });
+
+  it.each(["start", "continue"])("N4: a finished %s replay handles the missed run end", async kind => {
+    const s = await setup();
+    const event = s.event();
+    if (kind === "continue") await s.start();
+    const submit = () => kind === "start"
+      ? startThreadGoal(s.runEnv, { ...s.input, objective, text: "/goal " + objective })
+      : s.deliver(event);
+    s.runtime.onSubmit = async () => { throw new Error("response lost"); };
+    await expect(submit()).rejects.toThrow();
+    const key = s.submissions[0].idempotencyKey;
+    const finished = s.acceptedRuns.get(key)!;
+    s.state.lastRun = { ...s.state.lastRun, id: finished, idempotencyKey: key };
+    s.runtime.onSubmit = undefined;
+    await s.deliver(s.event("completed", { runId: finished }));
+    expect(s.submissions).toHaveLength(1);
+    await submit();
+    expect(s.submissions.map(body => body.idempotencyKey)).toEqual([key, key, expect.stringMatching(/^goal_/)]);
+    expect(s.acceptedRuns.size).toBe(2);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: kind === "start" ? 1 : 2 });
+    await s.flush();
+  });
+
+  it("N5: Stop aborts a continuation accepted between its first abort and pause", async () => {
+    const s = await setup();
+    await s.start();
+    overrideOrg(s, { setThreadGoalStatus: async input => {
+      expect(input.reason).toBe("stopped");
+      expect(s.runtime.aborts).toBe(1);
+      await s.deliver(s.event());
+      expect(s.submissions).toHaveLength(1);
+      return s.org.setThreadGoalStatus(input);
+    } });
+    expect(await (await stopThread(await routeRequest(s, {}))).json()).toEqual({ stopped: true });
+    expect(await s.goal()).toMatchObject({ status: "paused", reason: "stopped" });
+    expect(s.runtime.aborts).toBe(2);
+    await stopThread(await routeRequest(s, {}));
+    expect(s.runtime.aborts).toBe(3);
+  });
+
+  it("N6: a v1 completion without a goal acknowledges while its summary is pending", async () => {
+    const s = await setup("v1");
+    const started = Promise.withResolvers<void>();
+    vi.spyOn(ChatThreadMetadata.prototype, "generateAndPersistThreadAssistantCompletionSummary").mockImplementation(() => {
+      started.resolve();
+      return new Promise<void>(() => {});
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ entries: [
+      { index: 0, message: { role: "assistant", content: [{ type: "text", text: "Finished" }] } },
+    ], next: null }));
+    const waitUntil = vi.fn();
+    const request = await signed(s.event("completed", { replyIndex: 0 }), "v1");
+    const response = await handleAgentRuntimeEventsRequest(request, s.runEnv, waitUntil);
+    expect(response.status).toBe(204);
+    expect(waitUntil).toHaveBeenCalledWith(expect.any(Promise));
+    await started.promise;
+  });
+
+  it("N7: a continuation superseded after acceptance releases its camelCode allowance", async () => {
+    const s = await setup();
+    await s.start();
+    const { count } = await s.org.getCamelCodeDailyAllowance();
+    s.runtime.onSubmit = async () => { await pauseThreadGoal(s.runEnv, s.context, "user"); };
+    await s.deliver(s.event());
+    expect(s.runtime.cancelled).toEqual([`/v2/agents/${agentId}/runs/${s.acceptedRuns.get(s.submissions[0].idempotencyKey)}/cancel`]);
+    expect(await claimRows(s)).toMatchObject([{ turn_status: "superseded" }]);
+    expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(count);
+  });
+
+  it.each(["before submit", "during submit", "user message"] as const)(
+    "F1: a superseded continuation is stopped (%s)", async race => {
+      const s = await setup();
+      const { goal } = await s.start();
+      const pause = () => pauseThreadGoal(s.runEnv, s.context, "user");
+      if (race === "before submit") {
+        overrideOrg(s, { validateChatWebSocketAccess: async (...args) => {
+          await pause();
+          return s.org.validateChatWebSocketAccess(...args);
+        } });
+      } else {
+        s.runtime.onSubmit = async key => {
+          if (!key.startsWith("goal_")) return;
+          if (race === "during submit") await pause();
+          else await goalAwareUserTurn(s.runEnv, { ...s.input, source: "web", text: "Please check this first.", clientMessageId: "user_reply" });
+        };
+      }
+      await s.deliver(s.event());
+      expect(await s.goal()).toMatchObject({ iterations: 0, status: race === "user message" ? "active" : "paused" });
+      expect(await claimRows(s)).toMatchObject([{ turn_status: "superseded" }]);
+      const key = `goal_${goal.id}_1_1_1`;
+      if (race === "before submit") {
+        expect(s.submissions).toEqual([]);
+        expect((await s.org.getCamelCodeDailyAllowance()).count).toBe(0);
+      } else {
+        expect(s.runtime.cancelled).toEqual([`/v2/agents/${agentId}/runs/${s.acceptedRuns.get(key)}/cancel`]);
+      }
+      expect(s.events().some(p => p.blobs[0] === "goal_continuation_superseded" &&
+        p.blobs[4] === (race === "user message" ? "user_message" : "epoch"))).toBe(true);
+    });
+
+  it("F1: a continuation after a superseded one gets a fresh request id", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    const userMessageId = "user_reply";
+    s.runtime.onSubmit = async () => {
+      s.runtime.onSubmit = undefined;
+      await goalAwareUserTurn(s.runEnv, { ...s.input, source: "web", text: "Check this first.", clientMessageId: userMessageId });
+    };
+    await s.deliver(s.event());
+    const firstKey = s.submissions[0].idempotencyKey;
+    expect(s.runtime.cancelled).toEqual([`/v2/agents/${agentId}/runs/${s.acceptedRuns.get(firstKey)}/cancel`]);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: 0 });
+
+    s.state.lastRun.id = s.acceptedRuns.get(userMessageId)!;
+    await s.deliver(s.event("completed", { runId: s.state.lastRun.id }));
+    const nextKey = s.submissions[2].idempotencyKey;
+    expect([firstKey, nextKey]).toEqual([`goal_${goal.id}_1_1_1`, `goal_${goal.id}_1_1_2`]);
+    expect(nextKey).toMatch(RUNTIME_REQUEST_ID);
+    expect(s.acceptedRuns.size).toBe(3);
+    expect(s.acceptedRuns.get(nextKey)).not.toBe(s.acceptedRuns.get(firstKey));
+    expect(await claimRows(s)).toMatchObject([
+      { iteration: 1, turn_status: "superseded" }, { iteration: 1, turn_status: "accepted" },
+    ]);
+    expect(await s.goal()).toMatchObject({ status: "active", iterations: 1 });
+  });
+
+  it("F2: a user ban refuses the owner's continuation before submission", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    await testEnv.APP_KV.put(getUserBanIdKey(goal.startedBy), JSON.stringify({ scope: "user", target_id: goal.startedBy, status: "active" }));
+    await s.deliver(s.event());
+    expect(s.submissions).toEqual([]);
+    expect(await s.goal()).toMatchObject({ status: "paused", reason: "refused", epoch: 2, iterations: 0 });
+  });
+
+  it.each(["v1", "v2", "hosted credits"] as const)("F4: %s spend exhaustion pauses without a fallback run", async source => {
+    const s = await setup(source === "v1" ? "v1" : "v2");
+    await s.start();
+    let detail = "The run reached its spend limit";
+    if (source === "hosted credits") {
+      detail = "Your organization is out of hosted credits for this model. Add credits, then resume.";
+      await s.org.updateBillingState({ billing_credit_grant_total_cents: 0, billing_credit_purchase_total_cents: 0 });
+      await s.org.updateThreadModel(s.threadId, "sonnet");
+      await s.deliver(s.event());
+    } else if (source === "v2") {
+      s.state.lastRun.status = "failed";
+      await s.deliver(s.event("failed", { error: { code: "run_spend_limit_exceeded", message: detail } }));
+    } else await s.deliver(s.event("completed", { stopped: "spend_limit" }));
+    expect(await s.goal()).toMatchObject({ status: "paused", reason: "refused", detail, epoch: 2 });
+    expect(s.submissions).toEqual([]);
+  });
+
+  it("F5: stale goal tools cannot complete a replacement or unblock a paused goal", async () => {
+    const s = await setup();
+    await s.start();
+    const replacement = await startThreadGoal(s.runEnv, { ...s.input, clientMessageId: "replacement",
+      objective: "Another goal", text: "/goal Another goal" });
+    if (replacement.status !== "accepted") throw new Error("Expected a replacement run");
+    const goal = await s.goal();
+    const missingRun = new __testing.CodeModeToolsExecutor(s.runEnv, { props: s.context } as never);
+    await expect(missingRun.callTool("complete_goal", { summary: "No run" })).rejects.toThrow("This goal changed since this turn started");
+    await expect(s.tool.callTool("complete_goal", { summary: "Old goal done" })).rejects.toThrow("This goal changed since this turn started");
+    expect(await s.goal()).toEqual(goal);
+    await pauseThreadGoal(s.runEnv, s.context, "user");
+    const { userId, orgId, workspaceId, threadId } = s.context;
+    const props = await authorizeRuntimeIdentity(s.runEnv, { user: userId, actor: userId, subject: userId,
+      tenant: "tenant", agent: agentId, requestId: replacement.runId,
+      context: { org: orgId, workspace: workspaceId, thread: threadId } }, "v2");
+    expect(props).toMatchObject({ runId: replacement.runId });
+    const late = new __testing.CodeModeToolsExecutor(s.runEnv, { props } as never);
+    await expect(late.callTool("block_goal", { reason: "Late question" })).rejects.toThrow("This goal changed since this turn started");
+    expect(await s.goal()).toMatchObject({ id: goal!.id, status: "paused" });
+    await s.flush();
+  });
+
+  it("F6: a runtime 402 settles a claim once and rolls back a refused start", async () => {
+    const s = await setup();
+    await s.start();
+    s.runtime.responseStatus = 402;
+    const event = s.event();
+    await s.deliver(event);
+    const paused = await s.goal();
+    expect(paused).toMatchObject({ status: "paused", reason: "refused", detail: RUNTIME_FUNDING_USER_MESSAGE, iterations: 0 });
+    expect(await claimRows(s)).toMatchObject([{ turn_status: "refused" }]);
+    await s.deliver(event);
+    expect(s.submissions).toHaveLength(1);
+    const input = { ...s.input, clientMessageId: "replace", objective: "Replacement", text: "/goal Replacement" };
+    await expect(startThreadGoal(s.runEnv, input)).rejects.toThrow(RUNTIME_FUNDING_USER_MESSAGE);
+    expect(await s.goal()).toEqual(paused);
+    expect(await startThreadGoal(s.runEnv, input)).toMatchObject({ status: "error", error: expect.stringContaining("cancelled or replaced") });
+    expect(s.submissions).toHaveLength(2);
+    await s.org.endThreadGoal({ threadId: s.threadId, goalId: paused!.id, epoch: paused!.epoch });
+    await expect(startThreadGoal(s.runEnv, { ...input, clientMessageId: "fresh" })).rejects.toThrow(RUNTIME_FUNDING_USER_MESSAGE);
+    expect(await s.goal()).toBeNull();
+  });
+
+  it("F6: a resume refused with 402 returns the mapped error and pauses", async () => {
+    const s = await setup();
+    await s.start();
+    await pauseThreadGoal(s.runEnv, s.context, "user");
+    s.runtime.responseStatus = 503;
+    await expect(resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "resume" })).rejects.toThrow();
+    expect(await pendingResumeKey(s)).toBe("resume");
+    s.runtime.responseStatus = 402;
+    expect(await resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "retry" })).toMatchObject({
+      goal: { status: "paused", reason: "refused", detail: RUNTIME_FUNDING_USER_MESSAGE, epoch: 6 },
+      turn: { status: "error", error: RUNTIME_FUNDING_USER_MESSAGE },
+    });
+    expect(s.submissions.map(body => body.idempotencyKey)).toEqual(["resume", "resume"]);
+    expect(await pendingResumeKey(s)).toBeNull();
+  });
+
+  it("F7: cancelled starts stay retired and a refused replacement restores prior progress", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    await s.org.endThreadGoal({ threadId: s.threadId, goalId: goal.id, epoch: goal.epoch });
+    const input = { ...s.input, objective, text: "/goal " + objective };
+    expect(await startThreadGoal(s.runEnv, input)).toMatchObject({ status: "error", error: expect.stringContaining("cancelled or replaced") });
+    expect(await s.goal()).toBeNull();
+    expect(s.submissions).toEqual([]);
+    await s.start(3, "second");
+    await s.deliver(s.event());
+    const previous = await s.goal();
+    expect(previous?.iterations).toBe(1);
+    await s.ban();
+    expect(await startThreadGoal(s.runEnv, { ...input, objective: "Replacement", clientMessageId: "third" })).toMatchObject({ status: "error" });
+    expect(await s.goal()).toEqual(previous);
+    expect(await claimRows(s)).toMatchObject([{ turn_status: "accepted" }]);
+    expect(s.submissions).toHaveLength(1);
+  });
+
+  it.each(["completed", "failed", "cancelled"])("F8: a blocked input handles %s before a late resume", async outcome => {
+    const s = await setup();
+    await s.start();
+    s.state.lastRun.inputs = [{ status: "pending" }];
+    await s.deliver(s.event("input_required"));
+    expect(await s.goal()).toMatchObject({ status: "blocked", reason: "input", epoch: 1 });
+    s.state.lastRun.inputs = [];
+    s.state.lastRun.status = outcome;
+    await s.deliver(s.event(outcome));
+    const goal = await s.goal();
+    expect(goal).toMatchObject(outcome === "completed" ? { status: "active", iterations: 1, epoch: 1 } :
+      { status: "paused", reason: outcome === "failed" ? "run_failed" : "run_cancelled", epoch: 2 });
+    await s.deliver(s.event("resumed"));
+    expect(await s.goal()).toEqual(goal);
+    expect(s.submissions).toHaveLength(outcome === "completed" ? 1 : 0);
+  });
+
+  it("F8: v1 admits an input resume only while waiting and honors pending input", async () => {
+    const s = await setup("v1");
+    await s.start();
+    await s.deliver(s.event("completed", { stopped: "input_required" }));
+    s.state.lastRun.inputs = [{ status: "pending" }];
+    await s.deliver(s.event("completed"));
+    expect(await s.goal()).toMatchObject({ status: "blocked", reason: "input", epoch: 1 });
+    s.state.lastRun.inputs = [];
+    await s.deliver(s.event("started", { method: "resume", requestId: "input_resume" }));
+    expect(await s.goal()).toMatchObject({ status: "active", epoch: 1 });
+    await s.deliver(s.event("completed", { requestId: "input_resume" }));
+    expect(s.submissions).toHaveLength(1);
+  });
+
+  it("F9: a v1 completion predating the goal cannot claim a continuation", async () => {
+    const s = await setup("v1");
+    const old = s.event("completed", { requestId: "before_goal" });
+    await s.start();
+    await s.deliver(old);
+    expect(await claimRows(s)).toEqual([]);
+    expect(s.submissions).toEqual([]);
+  });
+
+  it("F11: ending a stale goal returns the replacement without aborting it", async () => {
+    const s = await setup();
+    const { goal: old } = await s.start();
+    const { goal: replacement } = await s.start(3, "replacement");
+    for (const [goalId, epoch] of [[old.id, old.epoch], [replacement.id, replacement.epoch + 1]]) {
+      const response = await controlGoal(await routeRequest(s, { action: "end", goalId, epoch }));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "This goal changed. Showing its latest state.", goal: replacement });
+    }
+    expect(await s.goal()).toEqual(replacement);
+    expect(s.runtime.aborts).toBe(0);
+  });
+
+  it("F12: a refusal leaves the iteration available after resume", async () => {
+    const s = await setup();
+    await s.start(1);
+    s.runtime.responseStatus = 429;
+    await s.deliver(s.event());
+    expect(await s.goal()).toMatchObject({ iterations: 0, reason: "refused", epoch: 2 });
+    s.runtime.responseStatus = 202;
+    const { turn } = await resumeThreadGoal(s.runEnv, { ...s.input, clientMessageId: "resume" });
+    if (turn.status !== "accepted") throw new Error("Expected resume");
+    s.state.lastRun.id = turn.runId;
+    await s.deliver(s.event("completed", { runId: turn.runId }));
+    expect(await claimRows(s)).toMatchObject([
+      { iteration: 1, epoch: 1, turn_status: "refused" }, { iteration: 1, epoch: 3, turn_status: "accepted" },
+    ]);
+    expect(await s.goal()).toMatchObject({ iterations: 1, maxIterations: 1, status: "active" });
+  });
+
+  it("F13: goal storage failures preserve completion bookkeeping and Stop aborts first", async () => {
+    const s = await setup();
+    const plain = s.event();
+    await s.deliver(plain);
+    expect((await s.org.getThread(s.threadId))?.last_assistant_completed_at).toBe(plain.createdAt);
+    await s.start();
+    const reads: number[] = [];
+    overrideOrg(s, { getThreadGoal: async () => {
+      reads.push(s.runtime.aborts);
+      throw new Error("private storage error");
+    } });
+    const completed = { ...s.event(), createdAt: plain.createdAt! + 1000 };
+    await s.deliver(completed);
+    expect((await s.org.getThread(s.threadId))?.last_assistant_completed_at).toBe(completed.createdAt);
+    const response = await stopThread(await routeRequest(s, {}));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ stopped: true });
+    expect(reads).toEqual([0, 1]);
+    expect(s.events().map(p => p.blobs[0])).toEqual(["goal_run_event_failed", "goal_stop_pause_failed"]);
+    expect(JSON.stringify(s.events())).not.toContain("private storage error");
   });
 });

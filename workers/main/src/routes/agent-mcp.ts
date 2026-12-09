@@ -111,6 +111,7 @@ export async function authorizeRuntimeIdentity(
     workspaceId,
     threadId,
     userId,
+    runId: identity.requestId ?? undefined,
   };
 }
 

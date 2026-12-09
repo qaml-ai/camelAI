@@ -57,7 +57,7 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
     };
     const result = command ? await startThreadGoal(env, { ...input, objective: command.objective })
       : await goalAwareUserTurn(env, input);
-    recordRuntimeSendFailure(env, threadContext, "send", { result });
+    if (result.status !== "accepted") recordRuntimeSendFailure(env, threadContext, "send", { result });
     return Response.json(result);
   } catch (error) {
     console.error("[runtime-thread] send failed", error);

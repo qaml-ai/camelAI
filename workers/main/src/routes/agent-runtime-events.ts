@@ -167,9 +167,9 @@ export async function handleRuntimeEvent(
     userEmail: null,
   };
 
-  const goalEvent = (outcome: GoalRunEvent["outcome"], bookkeeping?: Promise<void>) => handleGoalRunEvent(env, {
-    ...context, agentId, runId: text(data.requestId), runtimeVersion: "v1", outcome, code: text(data.code),
-  }, bookkeeping);
+  const goalEvent = (outcome: GoalRunEvent["outcome"], detail?: string, completion?: Promise<void>) => handleGoalRunEvent(env, {
+    ...context, agentId, runId: text(data.requestId), runtimeVersion: "v1", outcome, code: text(data.code), detail,
+  }, completion);
   if (event.type === "run.started") {
     await recordWorkspaceThreadStreaming(env, ref.workspace, ref.thread, true);
     if (!text(data.steeredInto)) await goalEvent("started");
@@ -191,7 +191,7 @@ export async function handleRuntimeEvent(
   const stopped = code === "aborted" || code === "cancelled";
   const runError = event.type === "run.failed"
     ? userFacingRunError(env, { code, message: text(data.error) }, "The agent run failed", { operation: "v1_run_failed", workspaceId: ref.workspace, threadId: ref.thread })
-    : runtimeSpendLimitError(text(data.stopped) || text(data.stoppedReason));
+    : (runtimeSpendLimitError(text(data.stopped)) ?? runtimeSpendLimitError(text(data.stoppedReason)));
   if (runError && !stopped) {
     await org.recordThreadError(ref.thread, {
       message: runError,
@@ -221,7 +221,8 @@ export async function handleRuntimeEvent(
   // call) finishes after the runtime has its acknowledgement.
   const done = runtimeThreadMetadata(env, context, waitUntil).recordThreadAssistantCompletion(context, completedAt, summarySource);
   waitUntil(done.catch((error) => console.error("[agent-runtime-events] completion bookkeeping failed", error)));
-  await goalEvent(event.type === "run.completed" ? "completed" : "failed", done);
+  if (event.type === "run.completed" && runError) await goalEvent("spend_limit", runError, done);
+  else await goalEvent(event.type === "run.completed" ? "completed" : "failed", undefined, done);
   return true;
 }
 

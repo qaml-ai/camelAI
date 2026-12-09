@@ -1342,12 +1342,28 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   private get threadGoals() { return new OrgThreadGoals(this.ctx.storage); }
 
-  getThreadGoal(threadId: string) {
-    return this.threadGoals.get(threadId);
+  getThreadGoal(threadId: string, run?: { id: string; v1Started: boolean }) {
+    return run ? this.threadGoals.getForEvent(threadId, run) : this.threadGoals.get(threadId);
   }
 
   startThreadGoal(input: Parameters<OrgThreadGoals["start"]>[0]) {
     return this.threadGoals.start(input);
+  }
+
+  finishThreadGoalStart(input: Parameters<OrgThreadGoals["finishStart"]>[0]) {
+    return this.threadGoals.finishStart(input);
+  }
+
+  recordThreadGoalTurn(input: Parameters<OrgThreadGoals["recordTurn"]>[0]) {
+    return this.threadGoals.recordTurn(input);
+  }
+
+  beginThreadGoalReply(threadId: string, now: number) {
+    return this.threadGoals.beginReply(threadId, now);
+  }
+
+  finishThreadGoalReply(input: Parameters<OrgThreadGoals["finishReply"]>[0]) {
+    return this.threadGoals.finishReply(input);
   }
 
   setThreadGoalStatus(input: Parameters<OrgThreadGoals["setStatus"]>[0]) {
@@ -1364,6 +1380,10 @@ export class OrgDO extends DurableObject<DOEnv> {
 
   resumeThreadGoal(input: Parameters<OrgThreadGoals["resume"]>[0]) {
     return this.threadGoals.resume(input);
+  }
+
+  finishThreadGoalResume(input: Parameters<OrgThreadGoals["finishResume"]>[0]) {
+    return this.threadGoals.finishResume(input);
   }
 
   endThreadGoal(input: Parameters<OrgThreadGoals["end"]>[0]) {
@@ -9745,7 +9765,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!existing) return false;
     const runtime = this.getThreadRuntime(id);
     const agentId = runtime?.agentId;
-    this.threadGoals.end({ threadId: id });
+    this.threadGoals.deleteThread(id);
     this.camelCodeAllowance.deleteThread(id);
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     this.markMirrorDirty("thread", id);

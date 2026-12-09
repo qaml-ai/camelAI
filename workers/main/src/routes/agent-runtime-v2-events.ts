@@ -1,6 +1,7 @@
 import { handleGoalRunEvent, type GoalRunEvent } from "../agent-runtime/goal-mode";
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
 import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
+import { RUNTIME_FUNDING_ERROR_CODES } from "../../../../src/lib/runtime-funding-errors";
 import { userFacingRunError } from "../agent-runtime/runtime-funding.js";
 import { v2AgentPath, v2Json, type V2Run } from "../agent-runtime/runtime-v2.js";
 import { runtimeThreadMetadata } from "../agent-runtime/thread-metadata.js";
@@ -193,6 +194,10 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
       }
     }
     const completedAt = thread.last_assistant_completed_at ?? 0;
+    const code = text(usage?.error?.code);
+    const failedDetail = event.type === "run.failed"
+      ? userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }, completedAt < event.createdAt)
+      : undefined;
     if (completedAt < event.createdAt) {
       if (event.type === "run.started" || event.type === "run.resumed") {
         await recordWorkspaceThreadStreaming(env, workspaceId, threadId, true, { startedAt: event.createdAt });
@@ -201,9 +206,9 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
           clearOnlyIfRunning: true, clearRunningStartedAtOrBefore: event.createdAt,
         });
       } else if (event.type === "run.completed" || event.type === "run.failed") {
-        if (event.type === "run.failed") {
+        if (failedDetail) {
           await org.recordThreadError(threadId, {
-            message: userFacingRunError(env, usage?.error, "The v2 run failed", { operation: "v2_run_failed", orgId, workspaceId, threadId, userId: actor }),
+            message: failedDetail,
             source: "agent_runtime", errorKind: "run_failed", createdAt: event.createdAt,
           });
         }
@@ -217,11 +222,13 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     // A previous delivery can finish bookkeeping and then fail to start the continuation.
     const outcomes: Record<string, GoalRunEvent["outcome"] | undefined> = {
       "run.started": "started", "run.resumed": "resumed", "run.completed": "completed",
-      "run.failed": "failed", "run.cancelled": "cancelled", "run.input_required": "input_required",
+      "run.failed": code === "run_spend_limit_exceeded" || code === "spend_limit_exceeded" || RUNTIME_FUNDING_ERROR_CODES.has(code)
+        ? "spend_limit" : "failed",
+      "run.cancelled": "cancelled", "run.input_required": "input_required",
     };
     const outcome = outcomes[text(event.type)];
     if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor,
-      runId: text(usage?.runId), createdAt: event.createdAt, runtimeVersion: "v2", outcome, code: text(usage?.error?.code) });
+      runId: text(usage?.runId), createdAt: event.createdAt, runtimeVersion: "v2", outcome, code, detail: outcome === "spend_limit" ? failedDetail : undefined });
     return new Response(null, { status: 204 });
   }
   return recordUsageEvent(env, event, runtime.keyScope ?? HOSTED_KEY_SCOPE);

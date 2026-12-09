@@ -7,7 +7,7 @@
  * webhooks (v1 and v2) and the two tools call in here; OrgDO
  * (`identity/org/thread-goals.ts`) holds the goal and one claim per run end.
  * It is shaped to be replaced by a camelRun-native goal primitive with the
- * same tool names and semantics (qaml-ai/run issue linked from the PR).
+ * same tool names and semantics (proposed in qaml-ai/run#1781).
  *
  * After a run of the thread completes normally, with the goal `active` and
  * neither tool called, `handleGoalRunEvent` starts a continuation turn through

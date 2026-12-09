@@ -55,8 +55,14 @@ async function jwtFixture(claims: Record<string, unknown>) {
 describe("enterprise OIDC protocol", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  async function setup(expectedNonce = "nonce-1") {
-    const issuer = "https://idp.example.com";
+  const entraIssuer =
+    "https://login.microsoftonline.com/00000000-0000-4000-8000-000000000001/v2.0";
+
+  async function setup(
+    expectedNonce = "nonce-1",
+    issuer = "https://idp.example.com",
+    pkceMethods: string[] | null = ["S256"],
+  ) {
     const now = Math.floor(Date.now() / 1000);
     const jwt = await jwtFixture({
       iss: issuer,
@@ -82,7 +88,9 @@ describe("enterprise OIDC protocol", () => {
             subject_types_supported: ["public"],
             id_token_signing_alg_values_supported: ["RS256"],
             token_endpoint_auth_methods_supported: ["client_secret_post"],
-            code_challenge_methods_supported: ["S256"],
+            ...(pkceMethods === null
+              ? {}
+              : { code_challenge_methods_supported: pkceMethods }),
           });
         }
         if (url === `${issuer}/token`) {
@@ -128,6 +136,87 @@ describe("enterprise OIDC protocol", () => {
       email: "person@example.com",
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("accepts tenant-specific Microsoft Entra discovery that omits the PKCE field", async () => {
+    const { config } = await setup("nonce-1", entraIssuer, null);
+    expect(config.serverMetadata().issuer).toBe(entraIssuer);
+  });
+
+  it("still requires S256 advertisement for other providers", async () => {
+    await expect(setup("nonce-1", "https://idp.example.com", null)).rejects.toThrow(
+      "OIDC provider does not advertise PKCE S256 support",
+    );
+  });
+
+  it("rejects explicit Entra metadata that does not include S256", async () => {
+    await expect(setup("nonce-1", entraIssuer, ["plain"])).rejects.toThrow(
+      "OIDC provider does not advertise PKCE S256 support",
+    );
+  });
+
+  async function discoverWithReportedIssuer(
+    configuredIssuer: string,
+    reportedIssuer: string,
+  ) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url !== `${configuredIssuer}/.well-known/openid-configuration`) {
+        throw new Error(`Unexpected OIDC request: ${url}`);
+      }
+      return Response.json({
+        issuer: reportedIssuer,
+        authorization_endpoint: `${configuredIssuer}/authorize`,
+        token_endpoint: `${configuredIssuer}/token`,
+        jwks_uri: `${configuredIssuer}/jwks`,
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["RS256"],
+        token_endpoint_auth_methods_supported: ["client_secret_post"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    });
+    return discoverOidcConfiguration(
+      {
+        issuer: configuredIssuer,
+        client_id: "client-1",
+        client_auth_method: "client_secret_post",
+      },
+      "client-secret",
+    );
+  }
+
+  const entraIssuerHint =
+    "OIDC discovery issuer does not match the configured issuer. For Microsoft Entra, use the issuer https://login.microsoftonline.com/<tenant ID>/v2.0 (your Directory (tenant) ID, not a domain or 'common')";
+
+  it("explains the tenant-ID issuer form when an Entra domain issuer is configured", async () => {
+    const error = await discoverWithReportedIssuer(
+      "https://login.microsoftonline.com/contoso.onmicrosoft.com/v2.0",
+      entraIssuer,
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).name).toBe("OidcProviderValidationError");
+    expect((error as Error).message).toBe(entraIssuerHint);
+    expect(getOidcDiscoveryErrorMessage(error)).toBe(entraIssuerHint);
+  });
+
+  it("explains the tenant-ID issuer form when the Entra 'common' issuer is configured", async () => {
+    await expect(
+      discoverWithReportedIssuer(
+        "https://login.microsoftonline.com/common/v2.0",
+        "https://login.microsoftonline.com/{tenantid}/v2.0",
+      ),
+    ).rejects.toThrow(entraIssuerHint);
+  });
+
+  it("keeps the generic issuer mismatch message for other providers", async () => {
+    const error = await discoverWithReportedIssuer(
+      "https://idp.example.com",
+      "https://idp.example.com/",
+    ).catch((caught: unknown) => caught);
+    expect(getOidcDiscoveryErrorMessage(error)).toBe(
+      "OIDC discovery issuer does not match the configured issuer",
+    );
   });
 
   it("loads and validates the discovered JWKS before an interactive connection test", async () => {

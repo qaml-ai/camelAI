@@ -1,3 +1,4 @@
+import { parseGoalCommand } from './thread-goal';
 import { isSupportedSlashCommand } from './slash-commands';
 import {
   normalizeThreadUserMessageText,
@@ -89,13 +90,16 @@ export function getThreadUserMessageSources(content: string): {
   metadataSourceMessage: string;
   titleSourceMessage: string;
 } | null {
-  const metadataSourceMessage = normalizeThreadUserMessageText(content);
-  if (!metadataSourceMessage) {
+  const messageText = normalizeThreadUserMessageText(content);
+  if (!messageText) {
     return null;
   }
 
-  const titleSourceMessage = truncateThreadPreviewText(metadataSourceMessage, 500);
-  if (!titleSourceMessage || isSupportedSlashCommand(titleSourceMessage)) {
+  // A `/goal` message titles the thread from its objective (previews show it as "Goal: …").
+  const goal = parseGoalCommand(messageText);
+  const metadataSourceMessage = messageText;
+  const titleSourceMessage = truncateThreadPreviewText(goal && 'objective' in goal ? goal.objective : messageText, 500);
+  if (!titleSourceMessage || isSupportedSlashCommand(messageText)) {
     return null;
   }
 

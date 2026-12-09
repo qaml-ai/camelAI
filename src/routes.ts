@@ -186,6 +186,7 @@ export default [
     "api/threads/:id/runtime/:workspaceId/v1/agents/:agentId/:read",
     "routes/api/threads.$id.runtime.ts",
   ),
+  route("api/threads/:id/goal", "routes/api/threads.$id.goal.ts"),
   route("api/threads/:id/messages", "routes/api/threads.$id.messages.ts"),
   route("api/workspaces/:id/camel-code-allowance", "routes/api/workspaces.$id.camel-code-allowance.ts"),
   route(

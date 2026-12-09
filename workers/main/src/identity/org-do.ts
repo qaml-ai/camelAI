@@ -181,6 +181,7 @@ import {
   type ReserveCamelCodeDailyMessageInput,
   type SettleCamelCodeDailyMessageInput,
 } from "./org/camel-code-allowance";
+import { OrgThreadGoals } from "./org/thread-goals";
 
 // Re-export for consumers that import from this module
 export type { OrgRole, BillingStatus } from "../../../../src/types";
@@ -705,6 +706,7 @@ export interface CreateThreadOptions {
 
 /** A direct runtime thread (plans/runtime-threads-direct.md): its agent, once created, and the configuration last applied. */
 export interface ThreadRuntimeRecord {
+  goalId: string | null;
   threadId: string;
   runtimeVersion?: "v2";
   agentId: string | null;
@@ -742,6 +744,7 @@ export interface ThreadUiStateRecord {
 }
 
 type ThreadRuntimeRow = {
+  goal_id: string | null;
   thread_id: string;
   runtime_version: "v1" | "v2";
   agent_id: string | null;
@@ -766,6 +769,7 @@ function parseJsonObject(text: string | null): Record<string, unknown> | null {
 function threadRuntimeRecord(row: ThreadRuntimeRow): ThreadRuntimeRecord {
   return {
     threadId: row.thread_id,
+    goalId: row.goal_id,
     ...(row.runtime_version === "v2" ? { runtimeVersion: "v2" } : {}),
     agentId: row.agent_id,
     model: row.model,
@@ -1337,6 +1341,102 @@ export class OrgDO extends DurableObject<DOEnv> {
         this.sql.exec("SELECT 1 FROM members WHERE user_id = ?", userId).toArray().length > 0,
       transactionSync: (callback) => this.ctx.storage.transactionSync(callback),
     }));
+  }
+
+  private get threadGoals() { return new OrgThreadGoals(this.ctx.storage); }
+
+  private expireGoalReplacements(threadId: string, now: number) {
+    for (const goalId of this.threadGoals.expireReplacements(threadId, now)) {
+      recordObservabilityEvent(this.env, { component: "goal_mode", event: "goal_replacement_expired",
+        threadId, requestId: goalId });
+    }
+  }
+
+  getThreadGoal(threadId: string, runId?: string) {
+    if (runId) this.expireGoalReplacements(threadId, Date.now());
+    return runId ? this.threadGoals.getForEvent(threadId, runId) : this.threadGoals.get(threadId);
+  }
+
+  startThreadGoal(input: Parameters<OrgThreadGoals["start"]>[0]) {
+    this.expireGoalReplacements(input.threadId, input.now);
+    return this.threadGoals.start(input);
+  }
+
+  wasThreadGoalRunCancelled(threadId: string, runId: string) {
+    return this.threadGoals.wasCancelled(threadId, runId);
+  }
+
+  getThreadGoalContinuationRuns(key: Parameters<OrgThreadGoals["continuationRuns"]>[0]) {
+    return this.threadGoals.continuationRuns(key);
+  }
+
+  cancelThreadGoalContinuation(input: Parameters<OrgThreadGoals["cancelContinuation"]>[0] & { clientMessageId: string }) {
+    this.ctx.storage.transactionSync(() => {
+      this.threadGoals.cancelContinuation(input);
+      this.refundAcceptedCamelCodeDailyMessage({ ...input, nowMs: input.now });
+    });
+  }
+
+  getThreadGoalPendingEnds(key: Parameters<OrgThreadGoals["pendingEnds"]>[0]) {
+    return this.threadGoals.pendingEnds(key);
+  }
+
+  finishThreadGoalEnd(key: Parameters<OrgThreadGoals["finishEnd"]>[0]) {
+    this.threadGoals.finishEnd(key);
+  }
+
+  getThreadGoalView(threadId: string, now: number) {
+    return this.threadGoals.view(threadId, now);
+  }
+
+  finishThreadGoalStart(input: Parameters<OrgThreadGoals["finishStart"]>[0]) {
+    return this.threadGoals.finishStart(input);
+  }
+
+  recordThreadGoalTurn(input: Parameters<OrgThreadGoals["recordTurn"]>[0]) {
+    return this.threadGoals.recordTurn(input);
+  }
+
+  beginThreadGoalReply(threadId: string, now: number) {
+    return this.threadGoals.beginReply(threadId, now);
+  }
+
+  finishThreadGoalReply(input: Parameters<OrgThreadGoals["finishReply"]>[0]) {
+    return this.threadGoals.finishReply(input);
+  }
+
+  setThreadGoalStatus(input: Parameters<OrgThreadGoals["setStatus"]>[0]) {
+    return this.threadGoals.setStatus(input);
+  }
+
+  completeThreadGoal(input: Parameters<OrgThreadGoals["complete"]>[0]) {
+    this.expireGoalReplacements(input.threadId, input.now);
+    return this.threadGoals.complete(input);
+  }
+
+  blockThreadGoal(input: Parameters<OrgThreadGoals["block"]>[0]) {
+    this.expireGoalReplacements(input.threadId, input.now);
+    return this.threadGoals.block(input);
+  }
+
+  resumeThreadGoal(input: Parameters<OrgThreadGoals["resume"]>[0]) {
+    return this.threadGoals.resume(input);
+  }
+
+  finishThreadGoalResume(input: Parameters<OrgThreadGoals["finishResume"]>[0]) {
+    return this.threadGoals.finishResume(input);
+  }
+
+  endThreadGoal(input: Parameters<OrgThreadGoals["end"]>[0]) {
+    return this.threadGoals.end(input);
+  }
+
+  claimThreadGoalContinuation(input: Parameters<OrgThreadGoals["claim"]>[0]) {
+    return this.threadGoals.claim(input);
+  }
+
+  markThreadGoalContinuation(input: Parameters<OrgThreadGoals["mark"]>[0]) {
+    return this.threadGoals.mark(input);
   }
 
   private get camelCodeAllowance(): OrgCamelCodeAllowance {
@@ -2709,7 +2809,12 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.ensureColumn("worker_scripts", "registry_json", "TEXT");
     }
 
-    const CURRENT_SCHEMA_VERSION = 56;
+    if (version < 57) {
+      this.ensureColumn("thread_runtime", "goal_id", "TEXT");
+      OrgThreadGoals.ensureSchema(this.sql);
+    }
+
+    const CURRENT_SCHEMA_VERSION = 57;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -8838,6 +8943,7 @@ export class OrgDO extends DurableObject<DOEnv> {
         "SELECT agent_id, runtime_version FROM thread_runtime WHERE agent_id IS NOT NULL",
       ).toArray().map((row) => ({ agentId: row.agent_id, runtimeVersion: row.runtime_version })),
     );
+    this.threadGoals.purge();
     this.sql.exec("DELETE FROM thread_runtime");
     this.sql.exec("DELETE FROM thread_ui_state");
     this.sql.exec("DELETE FROM proxy_usage");
@@ -9701,6 +9807,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     if (!existing) return false;
     const runtime = this.getThreadRuntime(id);
     const agentId = runtime?.agentId;
+    this.threadGoals.deleteThread(id);
     this.camelCodeAllowance.deleteThread(id);
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     this.markMirrorDirty("thread", id);
@@ -9760,7 +9867,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   getThreadRuntime(threadId: string): ThreadRuntimeRecord | null {
     const row = this.sql
       .exec<ThreadRuntimeRow>(
-        "SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at FROM thread_runtime WHERE thread_id = ?",
+        "SELECT thread_id, goal_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at FROM thread_runtime WHERE thread_id = ?",
         threadId,
       )
       .toArray()[0];
@@ -9916,7 +10023,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const size = Math.max(1, Math.min(Math.floor(limit) || 1, 200));
     return this.sql
       .exec<ThreadRuntimeRow>(
-        `SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at
+        `SELECT thread_id, goal_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at
          FROM thread_runtime
          WHERE runtime_version = 'v2' AND agent_id IS NOT NULL AND configured_json LIKE '%"migratedFromV1AgentId"%' AND thread_id > ?
          ORDER BY thread_id LIMIT ?`,
@@ -11202,8 +11309,20 @@ export class OrgDO extends DurableObject<DOEnv> {
     return this.camelCodeAllowance.claimLimitNotice(input);
   }
 
-  settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput): void {
+  settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput & { goalRunId?: string }): void {
+    // Resume can cancel the continuation after its turn is recorded but before this settlement arrives.
+    if (input.accepted && input.reservationId && input.goalRunId && this.threadGoals.wasCancelled(input.threadId, input.goalRunId)) {
+      this.ctx.storage.transactionSync(() => {
+        this.camelCodeAllowance.settle(input);
+        this.refundAcceptedCamelCodeDailyMessage(input);
+      });
+      return;
+    }
     this.camelCodeAllowance.settle(input);
+  }
+
+  refundAcceptedCamelCodeDailyMessage(input: Parameters<OrgCamelCodeAllowance["refundAccepted"]>[0]): boolean {
+    return this.camelCodeAllowance.refundAccepted(input);
   }
 
   getUserLlmUsageReport(query: UserLlmUsageReportQuery): UserLlmUsageReport {

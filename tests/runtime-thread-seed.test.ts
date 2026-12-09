@@ -19,7 +19,7 @@ import { loadRuntimeThreadSeed } from "@/lib/runtime-threads.server";
 const token = { token: "browser-token", expiresAt: 1234, url: "https://runtime.test" };
 const page = { entries: [{ index: 0, message: { role: "user", content: "hello" } }], next: null };
 const input = { orgId: "o", workspaceId: "w", threadId: "t", userId: "u", row: { agentId: "agent" } };
-const env = { ORG: { idFromName: (id: string) => id, get: () => ({ getThreadUiState: async () => null, getThread: async () => null }) } };
+const env = { ORG: { idFromName: (id: string) => id, get: () => ({ getThreadUiState: async () => null, getThread: async () => null, getThreadGoal: async () => null }) } };
 const load = () => loadRuntimeThreadSeed(env as never, input as never);
 function waitForAbort(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));

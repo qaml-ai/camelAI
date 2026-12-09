@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, useMemo, useRef, useState, useCallback, useEffect } from 'react';
+import { memo, useContext, useMemo, useRef, useState, useCallback, useEffect } from 'react';
 import type {
   AvailabilityProvider,
   ChatMessage,
@@ -32,6 +32,8 @@ import type {
 import type { RecentModelScope } from '@/lib/recent-model';
 import type { AtMentionEntity, LlmModel } from '@/types';
 import { AtMentionMenu, mentionItemValue } from '@/components/at-mention-menu';
+import { ComposerSlashCommandsContext, SlashCommandMenu } from '@/components/slash-command-menu';
+import { composerSlashQuery, matchComposerSlashCommands, type ComposerSlashCommand } from '@/lib/slash-commands';
 import { ComposerMentionDecorations } from '@/components/at-mention-menu/composer-mention-overlay';
 import { useMentionTrigger } from '@/components/at-mention-menu/use-mention-trigger';
 import {
@@ -93,6 +95,7 @@ interface PromptInputProps {
   onMentionAddNewClick?: () => void;
   mentionMenuSide?: 'top' | 'bottom';
   onMentionMenuOpenChange?: (open: boolean) => void;
+  slashCommands?: boolean;
   // Predictive text inline autocomplete (wraps textarea only)
   autocomplete?: PromptInputAutocompleteConfig | null;
 }
@@ -172,6 +175,7 @@ export function PromptInput({
   onMentionAddNewClick,
   mentionMenuSide = 'top',
   onMentionMenuOpenChange,
+  slashCommands,
   autocomplete = null,
 }: PromptInputProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -187,6 +191,9 @@ export function PromptInput({
   const [isFocused, setIsFocused] = useState(false);
   const [isComposing, setIsComposing] = useState(false);
   const [activeMentionValue, setActiveMentionValue] = useState<string | null>(null);
+  const inheritedSlashCommands = useContext(ComposerSlashCommandsContext);
+  const [activeCommandValue, setActiveCommandValue] = useState('');
+  const [dismissedSlashValue, setDismissedSlashValue] = useState<string | null>(null);
   const textareaWrapperRef = useRef<HTMLDivElement | null>(null);
   const [textareaScroll, setTextareaScroll] = useState({ top: 0, left: 0 });
   // Touch-only autocomplete accept pill renders here, out of the toolbar's flow.
@@ -278,6 +285,7 @@ export function PromptInput({
 
   const handleAutocompleteValueChange = useCallback((nextValue: string) => {
     onChange(nextValue);
+    setDismissedSlashValue(null);
     requestAnimationFrame(updateCaretPos);
     mentionLockoutValueRef.current = null;
     mentionLockoutCaretRef.current = -1;
@@ -319,12 +327,30 @@ export function PromptInput({
   const effectivePlaceholder = animatedPlaceholder ?? placeholder;
   const hasUploadingAttachments = attachments.some(a => a.status === 'uploading');
   const hasCompletedAttachments = attachments.some(a => a.status === 'complete');
+  const slashQuery = (slashCommands ?? inheritedSlashCommands) && isFocused && !isComposing
+    && !disabled && !isActiveRecording && !effectiveMenuOpen && dismissedSlashValue !== value
+    ? composerSlashQuery(value, caretPos)
+    : null;
+  const commands = slashQuery ? matchComposerSlashCommands(slashQuery.query) : [];
+  const activeCommand = commands.find((item) => item.command === activeCommandValue) ?? commands[0];
+  const slashMenuOpen = Boolean(activeCommand);
+
+  function insertCommand(item: ComposerSlashCommand) {
+    onChange(item.insertText);
+    requestAnimationFrame(() => {
+      const caret = item.insertText.length;
+      effectiveTextareaRef.current?.setSelectionRange(caret, caret);
+      setCaretPos(caret);
+    });
+  }
+
   const isAutocompleteEnabled = Boolean(
     autocomplete?.enabled
     && !disabled
     && !isActiveRecording
     && !isTranscribing
     && !effectiveMenuOpen
+    && !slashMenuOpen
   );
 
   function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
@@ -348,6 +374,25 @@ export function PromptInput({
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     // Menu key handling — ↑/↓/Enter/Tab/Escape are intercepted while open.
+    if (activeCommand) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const direction = e.key === 'ArrowDown' ? 1 : -1;
+        const index = (commands.indexOf(activeCommand) + direction + commands.length) % commands.length;
+        setActiveCommandValue(commands[index]!.command);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        insertCommand(activeCommand);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedSlashValue(value);
+        return;
+      }
+    }
     if (effectiveMenuOpen && rankedMentionables.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -543,6 +588,16 @@ export function PromptInput({
             onAddNewClick={() => onMentionAddNewClick?.()}
           />
         )}
+        {activeCommand && (
+          <SlashCommandMenu
+            anchorRef={anchorRef}
+            items={commands}
+            activeValue={activeCommand.command}
+            onActiveValueChange={setActiveCommandValue}
+            onSelect={insertCommand}
+            onClose={() => setDismissedSlashValue(value)}
+          />
+        )}
         {/* Drag overlay */}
         {isDragOver && (
           <div className="absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-primary/10 border-2 border-dashed border-primary">
@@ -580,6 +635,7 @@ export function PromptInput({
                   value={value}
                   onChange={(e) => {
                     onChange(e.target.value);
+                    setDismissedSlashValue(null);
                     // Caret state needs to track value changes — onChange fires before selectionStart settles.
                     requestAnimationFrame(updateCaretPos);
                     // Any text edit clears the lockout from a previous Escape.

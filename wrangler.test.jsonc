@@ -18,6 +18,7 @@
 	"send_email": [{ "name": "EMAIL" }],
 	"services": [],
 	"vars": {
+		"GOAL_MODE_ENABLED": "1",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
 		"DISCORD_CHANNEL_ENABLED": "false",
 		"CF_ACCOUNT_ID": "85bbd288051330fb51ee1c86031a299b",

@@ -1,6 +1,7 @@
 import type { ContentBlock } from '@/types';
 import { stripMentionAnnotations } from '@/lib/mentions';
 import { stripUploadAnnotations } from '@/lib/chat-attachment-refs';
+import { parseGoalCommand } from '@/lib/thread-goal';
 
 const AUTHOR_PREFIX_WITH_EMAIL_REGEX = /^\[([^\]]+)\s+\(([^)]+)\)\]:\s*/;
 const AUTHOR_PREFIX_SIMPLE_REGEX = /^\[([^\]]+)\]:\s*/;
@@ -76,10 +77,13 @@ export function truncateThreadPreviewText(
   value: string | null | undefined,
   limit = MAX_THREAD_PREVIEW_TEXT_LENGTH,
 ): string | null {
-  const text = value?.trim();
-  if (!text) {
+  const trimmed = value?.trim();
+  if (!trimmed) {
     return null;
   }
+  // A `/goal` message previews as its goal.
+  const goal = parseGoalCommand(trimmed);
+  const text = goal && 'objective' in goal ? `Goal: ${goal.objective}` : trimmed;
   const boundedLimit = Number.isFinite(limit) && limit > 0
     ? Math.floor(limit)
     : MAX_THREAD_PREVIEW_TEXT_LENGTH;

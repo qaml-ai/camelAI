@@ -248,6 +248,7 @@ export async function prepareThreadRuntimeRun(
   userId: string | null,
   placement: Pick<ThreadRuntimeRecord, "agentId" | "runtimeVersion" | "model" | "keyScope">,
   timings?: SendTimings,
+  allowFallback = true,
 ): Promise<PreparedRuntimeRun> {
   const { runtimeVersion } = placement;
   let resolved: ThreadRuntimeRoute;
@@ -256,6 +257,7 @@ export async function prepareThreadRuntimeRun(
       // A rejected send must preserve the model the user selected. Persist
       // a credit fallback only after the runtime accepts the turn.
       persistFallback: false,
+      allowFallback,
       configuredModel: placement.agentId && placement.keyScope === HOSTED_KEY_SCOPE ? placement.model : undefined,
     }));
   } catch (error) {

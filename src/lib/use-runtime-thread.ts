@@ -13,6 +13,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { AgentMessage } from "@/lib/agent-messages";
+import type { ThreadGoal } from "@/lib/thread-goal";
 import type { Message, PreviewTarget } from "@/types";
 import { localToolName, runtimeInputAppSecrets, runtimeInputQuestions, runtimeSpendLimitError, V2_BROWSER_SESSION, type RuntimeAppSecretsPrompt, type RuntimeInput } from "@/lib/agent-runtime-shared";
 import { latestRuntimeTodos, piRender, type PiRenderMemo } from "@/lib/pi-render";
@@ -24,6 +25,7 @@ import { toast } from "sonner";
 
 /** What the loader read server-side for first paint: a token, and the newest page of history. */
 export interface RuntimeThreadSeed {
+  goal?: ThreadGoal | null;
   agentId: string | null;
   token: string | null;
   expiresAt: number | null;
@@ -693,9 +695,11 @@ export function useRuntimeThread(options: {
         }
         return result;
       }
-      case "requestStop":
-        await postJson(`${base}/stop${query}`);
+      case "requestStop": {
+        const stopped = await postJson(`${base}/stop${query}`);
+        if (!stopped.ok) toast.error(typeof stopped.data?.error === "string" ? stopped.data.error : "Could not stop camelAI.");
         return undefined;
+      }
       case "answerQuestion": {
         const [questionId, answers] = args as [string, Record<string, unknown>];
         const input = (viewRef.current.pendingInputs as RuntimeInput[]).find((entry) => entry.id === questionId);

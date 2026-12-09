@@ -23,6 +23,21 @@ describe('normalizeThreadPreviewUserMessage', () => {
     expect(normalizeThreadPreviewUserMessage(content)).toBe('Hello there');
   });
 
+  it('formats a normalized goal objective before truncating the preview', () => {
+    const objective = 'Fix the tests. '.repeat(40).trim();
+    const content = [
+      { type: 'text' as const, text: '<camelai system message>[camelai goal: start]</camelai system message>' },
+      { type: 'text' as const, text: `[Alex]: /goal  ${objective}` },
+    ];
+    expect(normalizeThreadPreviewUserMessage(content)).toBe(`Goal: ${objective}`.slice(0, 500));
+    expect(normalizeThreadUserMessageText(content)).toBe(`/goal  ${objective}`);
+  });
+
+  it('previews a stored /goal first message as its goal', () => {
+    expect(truncateThreadPreviewText('/goal Make the signup tests pass')).toBe('Goal: Make the signup tests pass');
+    expect(truncateThreadPreviewText('/goals are nice')).toBe('/goals are nice');
+  });
+
   it('strips connection mention annotations', () => {
     const content = 'Hello @camel ⟦ref: other "Camel" id=conn_123⟧';
     expect(normalizeThreadPreviewUserMessage(content)).toBe('Hello @camel');

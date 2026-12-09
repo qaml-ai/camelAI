@@ -40,7 +40,7 @@ it('refreshes the preview on mount and open, and keeps the submitted value throu
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Public/ }));
     await waitFor(() => expect(action).toHaveBeenCalledOnce());
     expect(trigger).toBeDisabled();
-    expect(trigger).toHaveTextContent('Public');
+    expect(trigger).toHaveTextContent('Making public…');
     expect(trigger.querySelector('.animate-spin')).toBeTruthy();
 
     const revalidation = Promise.withResolvers<{ is_public: boolean }>();
@@ -48,7 +48,7 @@ it('refreshes the preview on mount and open, and keeps the submitted value throu
     await act(async () => save.resolve());
     await waitFor(() => expect(loader).toHaveBeenCalledTimes(3));
     expect(trigger).toBeDisabled();
-    expect(trigger).toHaveTextContent('Public');
+    expect(trigger).toHaveTextContent('Making public…');
     await act(async () => revalidation.resolve({ is_public: true }));
     await waitFor(() => expect(trigger).toBeEnabled());
     expect(trigger).toHaveTextContent('Public');

@@ -9,6 +9,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -16,7 +17,11 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { APP_VISIBILITY_PROPAGATION_NOTE, buildSetAppPublicPayload } from "@/lib/app-visibility";
+import {
+  APP_VISIBILITY_MENU_NOTE,
+  appVisibilitySavedMessage,
+  buildSetAppPublicPayload,
+} from "@/lib/app-visibility";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 import { cn } from "@/lib/utils";
 
@@ -53,13 +58,14 @@ export function ShareStatusButton({
   const isPending = fetcher.state !== "idle";
   const savedValue = typeof fetcher.data?.isPublic === "boolean" ? fetcher.data.isPublic : pendingValueRef.current;
   const confirmedValue = fetcher.data?.success && pendingValueRef.current !== null ? savedValue : null;
-  const optimisticIsPublic = isPending && fetcher.formData
-    ? fetcher.formData.get("isPublic") === "true"
-    : confirmedValue ?? isPublic;
+  // While saving, name the change in progress rather than a state that is not true yet.
+  const savingIsPublic = isPending && fetcher.formData ? fetcher.formData.get("isPublic") === "true" : null;
+  const optimisticIsPublic = savingIsPublic ?? confirmedValue ?? isPublic;
 
   useSettledFetcherResult(fetcher.state, fetcher.data, (result) => {
     if (result.success && confirmedValue !== null) {
       onStatusChange?.(confirmedValue);
+      toast.success(appVisibilitySavedMessage(scriptName, confirmedValue));
     } else if (result.error) {
       pendingValueRef.current = null;
       toast.error(result.error);
@@ -105,22 +111,27 @@ export function ShareStatusButton({
               variant="ghost"
               size="sm"
               disabled={disabled || isPending}
+              aria-busy={isPending || undefined}
               className={cn(
                 "h-6 gap-1.5 rounded-md border px-2 text-xs font-medium",
-                optimisticIsPublic
-                  ? "border-primary/20 bg-primary/5 text-primary hover:bg-primary/10 dark:border-primary/30 dark:bg-primary/10 dark:text-primary dark:hover:bg-primary/20"
-                  : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                savingIsPublic !== null
+                  ? "border-border text-foreground disabled:opacity-100"
+                  : optimisticIsPublic
+                    ? "border-primary/20 bg-primary/5 text-primary hover:bg-primary/10 dark:border-primary/30 dark:bg-primary/10 dark:text-primary dark:hover:bg-primary/20"
+                    : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
               )}
             >
-              {isPending ? (
+              {savingIsPublic !== null ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : optimisticIsPublic ? (
                 <Globe className="h-3.5 w-3.5" />
               ) : (
                 <Lock className="h-3.5 w-3.5" />
               )}
-              {optimisticIsPublic ? "Public" : "Private"}
-              <ChevronDown className="h-3 w-3 opacity-60" />
+              {savingIsPublic !== null
+                ? savingIsPublic ? "Making public…" : "Making private…"
+                : optimisticIsPublic ? "Public" : "Private"}
+              {savingIsPublic === null ? <ChevronDown className="h-3 w-3 opacity-60" /> : null}
             </Button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
@@ -157,8 +168,9 @@ export function ShareStatusButton({
             </div>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
-        <p className="px-2 py-1.5 text-xs text-muted-foreground">
-          {APP_VISIBILITY_PROPAGATION_NOTE}
+        <DropdownMenuSeparator />
+        <p className="px-2 py-1.5 text-[10px] leading-snug text-muted-foreground">
+          {APP_VISIBILITY_MENU_NOTE}
         </p>
       </DropdownMenuContent>
     </DropdownMenu>

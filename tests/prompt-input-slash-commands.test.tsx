@@ -1,29 +1,99 @@
 import { useState } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { PromptInput, type PromptInputAutocompleteConfig } from '@/components/prompt-input';
 import { goalModeEnabled } from '@/lib/agent-runtime-shared';
 import { ComposerSlashCommandsContext } from '@/components/slash-command-menu';
+import type { WorkspaceSkillMenuItem } from '@/lib/workspace-skills';
 
-function Composer({ slashCommands, onSubmit = vi.fn(), autocomplete }: {
+function Composer({ slashCommands, skills, onSubmit = vi.fn(), autocomplete }: {
   slashCommands?: boolean;
+  skills?: WorkspaceSkillMenuItem[];
   onSubmit?: () => void;
   autocomplete?: PromptInputAutocompleteConfig;
 }) {
   const [value, setValue] = useState('');
-  return <PromptInput value={value} onChange={setValue} onSubmit={onSubmit} slashCommands={slashCommands} autocomplete={autocomplete} enableVoiceRecording={false} />;
+  return <PromptInput value={value} onChange={setValue} onSubmit={onSubmit} slashCommands={slashCommands} skills={skills} autocomplete={autocomplete} enableVoiceRecording={false} />;
 }
 
 describe('PromptInput slash commands', () => {
+  const skills = [{ name: 'goal-review', description: 'Review current goals' }];
+
+  it('lists commands first and moves the highlight across both sections', async () => {
+    const user = userEvent.setup();
+    render(<Composer slashCommands skills={skills} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/');
+    const menu = within(await screen.findByRole('listbox'));
+    const groups = menu.getAllByRole('group');
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toHaveAccessibleName('Commands');
+    expect(groups[1]).toHaveAccessibleName('Workspace skills');
+    const [command, skill] = menu.getAllByRole('option');
+    expect(command).toHaveAttribute('data-value', 'command:/goal');
+    expect(skill).toHaveAttribute('data-value', 'skill:goal-review');
+    expect(command).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{ArrowDown}');
+    expect(skill).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Enter}');
+    expect(input).toHaveValue('/goal-review ');
+    await user.clear(input);
+    await user.type(input, '/');
+    expect(await screen.findByRole('option', { selected: true })).toHaveAttribute('data-value', 'command:/goal');
+  });
+
+  it('accepts /goal with Enter when a skill also matches', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    render(<Composer slashCommands skills={skills} onSubmit={submit} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/goal');
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    await user.keyboard('{Enter}');
+    expect(input).toHaveValue('/goal ');
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('submits /compact even when a skill starts with the command name', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    render(<Composer slashCommands skills={[{ name: 'compact-report', description: 'Short report' }]} onSubmit={submit} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/compact');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    await user.keyboard('{Enter}');
+    expect(submit).toHaveBeenCalledOnce();
+    expect(input).toHaveValue('/compact');
+  });
+
+  it('shows only workspace skills when commands are disabled and leaves /goal available to submit', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    render(<ComposerSlashCommandsContext.Provider value>
+      <Composer slashCommands={false} skills={skills} onSubmit={submit} />
+    </ComposerSlashCommandsContext.Provider>);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/');
+    const menu = within(await screen.findByRole('listbox'));
+    expect(menu.getByRole('group')).toHaveAccessibleName('Workspace skills');
+    expect(menu.getByRole('option')).toHaveAttribute('data-value', 'skill:goal-review');
+    await user.keyboard('goal');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    await user.keyboard('{Enter}');
+    expect(submit).toHaveBeenCalledOnce();
+    expect(input).toHaveValue('/goal');
+  });
+
   it.each(['{ArrowDown}{Enter}', '{ArrowUp}{Tab}', 'click'])('inserts the active command with %s without submitting', async (selection) => {
     const user = userEvent.setup();
     const submit = vi.fn();
     render(<Composer slashCommands onSubmit={submit} />);
     const input = screen.getByRole('textbox');
     await user.type(input, '/');
-    const option = await screen.findByRole('option', { name: /\/goal/ });
-    expect(option).toHaveTextContent('Work until a task is done');
+    const commands = await screen.findByRole('group', { name: 'Commands' });
+    const option = within(commands).getByRole('option', { name: /\/goal/ });
+    expect(within(option).getByText('Work until a task is done')).toHaveAttribute('title', 'Work until a task is done');
     if (selection === 'click') await user.click(option);
     else await user.keyboard(selection);
     expect(input).toHaveFocus();

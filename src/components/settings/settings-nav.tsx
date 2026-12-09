@@ -48,6 +48,8 @@ const navGroups: NavGroup[] = [
     label: "Workspace",
     items: [
       { label: "General", href: "/settings/workspace/general" },
+      { label: "Instructions", href: "/settings/workspace/instructions" },
+      { label: "Skills", href: "/settings/workspace/skills" },
       { label: "Connections", href: "/settings/workspace/connections", adminOnly: true },
       { label: "Chats", href: "/settings/workspace/chats", adminOnly: true },
       { label: "Apps", href: "/settings/workspace/apps", adminOnly: true },

@@ -14,6 +14,7 @@ import {
   HoverCardContent,
   HoverCardTrigger,
 } from '@/components/ui/hover-card';
+import type { WorkspaceSkillMenuItem } from '@/lib/workspace-skills';
 import { parseMentions } from '@/lib/mentions';
 import { MentionTargetHoverPreview } from '@/components/at-mention-menu/mention-target-hover-preview';
 import type { AtMentionEntity } from '@/types';
@@ -21,6 +22,7 @@ import type { AtMentionEntity } from '@/types';
 interface ComposerMentionDecorationsProps {
   value: string;
   slugMap: Map<string, AtMentionEntity>;
+  skills?: WorkspaceSkillMenuItem[];
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   wrapperRef: RefObject<HTMLDivElement | null>;
   scrollTop: number;
@@ -31,7 +33,7 @@ interface ComposerMentionDecorationsProps {
 interface MentionMeasurement {
   key: string;
   slug: string;
-  target: AtMentionEntity;
+  target: AtMentionEntity | null;
   startIndex: number;
   endIndex: number;
 }
@@ -82,8 +84,8 @@ function rectsEqual(
     if (!rightRect) return false;
     return leftRect.rectKey === rightRect.rectKey &&
       leftRect.slug === rightRect.slug &&
-      leftRect.target.kind === rightRect.target.kind &&
-      leftRect.target.id === rightRect.target.id &&
+      leftRect.target?.kind === rightRect.target?.kind &&
+      leftRect.target?.id === rightRect.target?.id &&
       leftRect.startIndex === rightRect.startIndex &&
       leftRect.endIndex === rightRect.endIndex &&
       Math.abs(leftRect.left - rightRect.left) < RECT_EPSILON &&
@@ -137,6 +139,7 @@ function renderMirrorTokens(
 export function ComposerMentionDecorations({
   value,
   slugMap,
+  skills,
   textareaRef,
   wrapperRef,
   scrollTop,
@@ -148,7 +151,7 @@ export function ComposerMentionDecorations({
   const [measurementVersion, setMeasurementVersion] = useState(0);
 
   const mentions = useMemo<MentionMeasurement[]>(() => {
-    return parseMentions(value, slugMap)
+    const tokens: MentionMeasurement[] = parseMentions(value, slugMap)
       .filter((match) => match.target !== null)
       .map((match) => ({
         key: `${match.index}-${match.length}-${match.slug}`,
@@ -157,7 +160,12 @@ export function ComposerMentionDecorations({
         startIndex: match.index,
         endIndex: match.index + match.length,
       }));
-  }, [value, slugMap]);
+    const name = /^\/([a-z0-9-]+)(?=\s|$)/.exec(value)?.[1];
+    if (name && skills?.some((skill) => skill.name === name)) {
+      tokens.unshift({ key: `skill:${name}`, slug: name, target: null, startIndex: 0, endIndex: name.length + 1 });
+    }
+    return tokens;
+  }, [value, slugMap, skills]);
 
   const mentionByKey = useMemo(() => {
     return new Map(mentions.map((mention) => [mention.key, mention]));
@@ -251,7 +259,7 @@ export function ComposerMentionDecorations({
           {rects.map((rect) => (
             <span
               key={rect.rectKey}
-              className="absolute rounded-md bg-muted"
+              className={`absolute rounded-md ${rect.target ? 'bg-muted' : 'bg-foreground/10'}`}
               style={{
                 left: rect.left,
                 top: rect.top,
@@ -268,7 +276,7 @@ export function ComposerMentionDecorations({
           className="absolute left-0 top-0"
           style={{ transform: planeTransform }}
         >
-          {rects.map((rect) => (
+          {rects.map((rect) => rect.target && (
             <HoverCard key={`hit-${rect.rectKey}`} openDelay={200} closeDelay={100}>
               <HoverCardTrigger asChild>
                 <span

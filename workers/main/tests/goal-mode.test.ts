@@ -1350,7 +1350,8 @@ describe("goal mode scope", () => {
   });
 
   // Pre-goal OrgDO budgets at de23a98d, including the send's deferred metadata and allowance writes.
-  it.each([["web send", 12], ["run.started", 2], ["run.completed", 3], ["Stop", 1], ["page seed", 2]] as const)(
+  // A web send has one more since workspace guidance (getWorkspaceAgentGuidance, in the run gates' parallel round).
+  it.each([["web send", 13], ["run.started", 2], ["run.completed", 3], ["Stop", 1], ["page seed", 2]] as const)(
     "S3: %s on an ordinary thread makes zero goal RPCs and preserves the baseline", async (path, total) => {
       const s = await setup();
       const calls = countOrgCalls(s);

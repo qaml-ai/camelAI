@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
+import { stripSystemMessageTagsOnly } from "../../../src/lib/message-author";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
@@ -20,6 +21,8 @@ import {
   PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL,
   V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS,
 } from "../src/agent-runtime/model-routes";
+import { startChannelRuntimeTurn } from "../src/agent-runtime/channel-turns";
+import { startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns";
 import { getOrCreateChannelThread } from "../src/channels";
 import {
   abortRuntimeThread,
@@ -33,7 +36,7 @@ import {
   threadScratchVolume,
   startRuntimeTurn,
 } from "../src/agent-runtime/thread-runtime";
-import { createOrg, createUser, type TestEnv } from "./test-helpers";
+import { createOrg, createUser, createWorkspace, type TestEnv } from "./test-helpers";
 
 const testEnv = env as unknown as TestEnv;
 const RUNTIME = "https://runtime.test";
@@ -675,6 +678,191 @@ describe("the usual send", () => {
   });
 });
 
+describe("workspace guidance on runtime sends", () => {
+  it("repairs overlapping v2 PUTs that complete and record in different orders", async () => {
+    const { orgStub, context, sender } = await runtimeThread();
+    const thread = await orgStub.createThread(context.workspaceId, "Race", sender.userId);
+    await orgStub.pinThreadRuntime(thread.id, null, "v2");
+    const target = { ...context, threadId: thread.id };
+    const v2 = { ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
+      AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret" };
+    const oldEntered = Promise.withResolvers<void>();
+    const newWritten = Promise.withResolvers<void>();
+    const oldRecorded = Promise.withResolvers<void>();
+    let installed = "";
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/chiridion-thread-${thread.id}`]: async ({ body }) => {
+        if (body.instructions.includes("Older convention")) {
+          oldEntered.resolve();
+          await newWritten.promise;
+          installed = "older";
+        } else if (body.instructions.includes("Newer convention")) {
+          installed = "newer";
+          newWritten.resolve();
+          await oldRecorded.promise;
+        }
+        return Response.json({ id: "agt_1" });
+      },
+      "POST /v2/agents/agt_1/runs": () => Response.json({ id: "run_1", status: "queued" }),
+    }, "https://run.camelai.com");
+    async function turn() {
+      const pending: Promise<unknown>[] = [];
+      const result = await startRuntimeTurn(v2, { sender, context: target, row: (await orgStub.getThreadRuntime(thread.id))!,
+        text: "hello", clientMessageId: crypto.randomUUID(), waitUntil: p => { pending.push(p); } });
+      await Promise.all(pending);
+      expect(result.status).toBe("accepted");
+    }
+    await turn();
+    const before = await orgStub.setWorkspaceInstructions(context.workspaceId, "Older convention", sender.userId, null);
+    if (!before.ok) throw new Error(before.message);
+    const older = turn();
+    await oldEntered.promise;
+    expect((await orgStub.setWorkspaceInstructions(context.workspaceId, "Newer convention", sender.userId, before.value.updatedAt)).ok).toBe(true);
+    const newer = turn();
+    await older;
+    oldRecorded.resolve();
+    await newer;
+    const revision = async () => (await orgStub.getThreadRuntime(thread.id))!.configured?.workspaceGuidance;
+    expect(installed).toBe("older");
+    expect(await revision()).toBe("stale");
+    calls.length = 0;
+    await turn();
+    expect(installed).toBe("newer");
+    expect(await revision()).toMatch(/^2:[a-f0-9]{16}$/);
+    await turn();
+    expect(calls.filter(c => c.method === "PUT")).toHaveLength(1);
+  });
+
+  it("reloads the guidance when an older snapshot reaches begin after a newer apply", async () => {
+    const setup = await runtimeThread();
+    const { orgStub, context, sender } = setup;
+    const first = await orgStub.setWorkspaceInstructions(context.workspaceId, "Initial", sender.userId, null);
+    if (!first.ok) throw new Error(first.message);
+    fakeRuntime();
+    await send(setup, "first", "first");
+    const older = await orgStub.setWorkspaceInstructions(context.workspaceId, "Older snapshot", sender.userId, first.value.updatedAt);
+    if (!older.ok) throw new Error(older.message);
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const calls = fakeRuntime({
+      "GET /v1/agents/agt_1/requests/slow": async () => {
+        ready.resolve();
+        await release.promise;
+        return Response.json({ error: "Unknown request" }, { status: 404 });
+      },
+    });
+    const slow = send(setup, "/weekly-report", "slow");
+    await ready.promise;
+    expect((await orgStub.setWorkspaceInstructions(context.workspaceId, "Newest snapshot", sender.userId, older.value.updatedAt)).ok).toBe(true);
+    expect((await orgStub.createWorkspaceSkill(context.workspaceId, {
+      name: "weekly-report", description: "New skill", body: "Report weekly",
+    }, sender.userId)).ok).toBe(true);
+    expect((await send(setup, "other", "other")).status).toBe("accepted");
+    release.resolve();
+    expect((await slow).status).toBe("accepted");
+    const patches = calls.filter(c => c.method === "PATCH");
+    expect(patches).toHaveLength(2);
+    for (const patch of patches) expect(patch.body.systemPromptAppend).toContain("<workspace_instructions>\nNewest snapshot");
+    expect(calls.find(c => c.path.endsWith("/prompt") && c.body.requestId === "slow")!.body.text)
+      .toContain('call `camel__read_skill({ skill: "weekly-report" })`');
+    expect((await orgStub.getThreadRuntime(context.threadId))!.configured?.workspaceGuidance).toMatch(/^4:[a-f0-9]{16}$/);
+  });
+
+  it.each(["channel", "scheduled"] as const)("uses the author's skill invocation on %s turns", async surface => {
+    const { orgStub, context } = await runtimeThread();
+    const saved = await orgStub.createWorkspaceSkill(context.workspaceId, {
+      name: "weekly-report", description: "Weekly reports", body: "Write a report.",
+    }, context.userId);
+    expect(saved.ok).toBe(true);
+    const calls = fakeRuntime();
+    for (const message of ["/weekly-report this week", "/unknown"]) {
+      const result = surface === "channel"
+        ? await startChannelRuntimeTurn(runtimeEnv, { ...context, channelKind: "slack", message,
+          systemMessage: "<camelai system message>Reply in Slack.</camelai system message>" })
+        : await startScheduledRuntimeTurn(runtimeEnv, { ...context, runId: crypto.randomUUID(), trigger: "schedule",
+          message: `<camelai system message>Scheduled report fired.</camelai system message>\n\n${message}`, invocationText: message });
+      expect(result?.status).toBe("accepted");
+      const text = calls.filter(c => c.path.endsWith("/prompt")).at(-1)!.body.text;
+      expect(text).toContain(surface === "channel" ? "Reply in Slack." : "Scheduled Automation Outcome");
+      expect(text).toContain(message);
+      const readSkill = 'call `camel__read_skill({ skill: "weekly-report" })`';
+      if (message.startsWith("/weekly-report")) expect(text).toContain(readSkill);
+      else expect(text).not.toContain("The user started this message with /");
+    }
+  });
+
+  it.each(["v1", "v2"] as const)("applies, refreshes, and removes the prompt on %s and invokes only local skills", async version => {
+    const { orgStub, context, sender } = await runtimeThread();
+    const workspace = context.workspaceId;
+    const other = await createWorkspace(testEnv, context.orgId, "Other team", sender.userId);
+    const thread = await orgStub.createThread(workspace, "Guidance", sender.userId);
+    const v2 = version === "v2";
+    const agentKey = `chiridion-thread-${thread.id}`;
+    await orgStub.pinThreadRuntime(thread.id, null, version);
+    const targetEnv = v2 ? {
+      ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
+      AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+    } : runtimeEnv;
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/${agentKey}`]: () => Response.json({ id: "agt_1" }),
+      "POST /v2/agents/agt_1/runs": () => Response.json({ id: "run_1", status: "queued" }),
+    }, v2 ? "https://run.camelai.com" : RUNTIME);
+    const row = async () => (await orgStub.getThreadRuntime(thread.id))!;
+    async function turn(text: string) {
+      calls.length = 0;
+      const pending: Promise<unknown>[] = [];
+      expect(await startRuntimeTurn(targetEnv, {
+        context: { ...context, threadId: thread.id }, row: await row(), sender, text,
+        clientMessageId: crypto.randomUUID(), waitUntil: p => { pending.push(p); },
+      })).toMatchObject({ status: "accepted" });
+      await Promise.all(pending);
+      const configure = calls.find(call => call.path === (v2 ? `/v2/agents/${agentKey}` : "/v1/agents") || call.path.endsWith("/configuration"));
+      const prompt = calls.find(call => call.path.endsWith(v2 ? "/runs" : "/prompt"))!;
+      return { method: configure?.method, instructions: v2 ? configure?.body.instructions : configure?.body.systemPromptAppend, text: v2 ? prompt.body.prompt : prompt.body.text };
+    }
+
+    const input = { name: "weekly-report", description: "Team report description.", body: "Team body marker." };
+    const skill = await orgStub.createWorkspaceSkill(workspace, input, sender.userId);
+    const onlyOther = await orgStub.createWorkspaceSkill(other.id, { ...input, name: "other-team" }, sender.userId);
+    const instructions = await orgStub.setWorkspaceInstructions(workspace, "First team convention.", sender.userId, null);
+    if (!skill.ok || !onlyOther.ok || !instructions.ok) throw new Error("Could not seed workspace guidance");
+    const first = await turn("/weekly-report do X");
+    expect(first.method).toBe(v2 ? "PUT" : "POST");
+    expect(first.instructions).toContain("<workspace_instructions>\nFirst team convention.");
+    expect(first.instructions).toContain('- weekly-report — Team report description.');
+    expect(first.instructions).not.toContain(input.body);
+    expect(first.text).toBe([
+      "/weekly-report do X", "", "<camelai system message>",
+      'The user started this message with /weekly-report, a skill written by this workspace\'s members. Before doing anything else, call `camel__read_skill({ skill: "weekly-report" })` and follow it for this request. The rest of the message, if any, is the input for the skill.',
+      "</camelai system message>",
+    ].join("\n"));
+    expect(stripSystemMessageTagsOnly(first.text)).toBe("/weekly-report do X");
+    const firstRevision = (await row()).configured?.workspaceGuidance;
+    expect(firstRevision).toMatch(/^2:[a-f0-9]{16}$/);
+    const edited = await orgStub.updateWorkspaceSkill(workspace, skill.value.id, { ...input, body: "Revised body." }, sender.userId, skill.value.updatedAt);
+    expect(edited.ok).toBe(true);
+    expect(await turn("/other-team do X")).toEqual({ method: undefined, instructions: undefined, text: "/other-team do X" });
+
+    const revised = await orgStub.setWorkspaceInstructions(workspace, "Second team convention.", sender.userId, instructions.value.updatedAt);
+    if (!revised.ok) throw new Error(revised.message);
+    const second = await turn("/unknown");
+    expect(second.method).toBe(v2 ? "PUT" : "PATCH");
+    expect(second.instructions).toContain("Second team convention.");
+    expect(second.instructions).not.toContain("First team convention.");
+    expect(second.text).toBe("/unknown");
+    expect((await row()).configured?.workspaceGuidance).not.toBe(firstRevision);
+
+    expect((await orgStub.deleteWorkspaceSkill(workspace, skill.value.id, sender.userId)).ok).toBe(true);
+    expect((await orgStub.setWorkspaceInstructions(workspace, "", sender.userId, revised.value.updatedAt)).ok).toBe(true);
+    const cleared = await turn("/weekly-report");
+    expect(cleared.method).toBe(v2 ? "PUT" : "PATCH");
+    expect(cleared.instructions).not.toMatch(/<workspace_(instructions|skills)>/);
+    expect(cleared.text).toBe("/weekly-report");
+    expect((await row()).configured?.workspaceGuidance).toMatch(/^5:[a-f0-9]{16}$/);
+    expect((await turn("again")).method).toBeUndefined();
+  });
+});
+
 describe("the runtime prompt's two filesystems", () => {
   it("tells the model /workspace is this thread's scratch and camelAI's workspace is durable, without forbidding fs", async () => {
     const setup = await runtimeThread();
@@ -692,6 +880,7 @@ describe("the runtime prompt's two filesystems", () => {
     expect(append).toContain("/workspace/tool-results/");
     expect(append).not.toMatch(/not fs\b/);
     expect(RUNTIME_PROMPT_VERSION).toBe(8);
+    expect(append).toContain("camel__save_workspace_skill");
     expect(append).toContain("web_search, ask_human, and human-interactive tools");
     expect(append).toContain("`codemode` has no default 30-second timeout");
     expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION } });
@@ -723,10 +912,13 @@ describe("threadScratchVolume", () => {
       "GET /v1/agents/agt_1": () => Response.json({ id: "agt_1", mounts: [{ volumeId: "vol_scratch", path: "/workspace", mode: "rw" }] }),
     });
     const row = (await setup.orgStub.getThreadRuntime(setup.threadId))!;
+    // The mount lookup began with the old row before the workspace guidance changed.
+    expect((await setup.orgStub.setWorkspaceInstructions(setup.context.workspaceId, "new", setup.sender.userId, null)).ok).toBe(true);
+    await send(setup, "refresh", "refresh");
     expect(await threadScratchVolume(runtimeEnv, setup.context, row)).toBe("vol_scratch");
     expect(calls.filter((call) => call.path === "/v1/agents/agt_1")).toHaveLength(1);
     const saved = (await setup.orgStub.getThreadRuntime(setup.threadId))!;
-    expect(saved.configured).toMatchObject({ scratchVolumeId: "vol_scratch", promptVersion: RUNTIME_PROMPT_VERSION });
+    expect(saved.configured).toMatchObject({ scratchVolumeId: "vol_scratch", promptVersion: RUNTIME_PROMPT_VERSION, workspaceGuidance: expect.stringMatching(/^1:/) });
     calls = fakeRuntime();
     expect(await threadScratchVolume(runtimeEnv, setup.context, saved)).toBe("vol_scratch");
     expect(calls).toHaveLength(0);
@@ -861,6 +1053,7 @@ describe("a v1 thread promoted to camelRun v2", () => {
     const { userId } = await createUser(testEnv, `promote-${crypto.randomUUID()}@example.com`, "password", "Promoted");
     const { org, defaultWorkspaceId } = await createOrg(testEnv, "Promote Org", userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    expect((await orgStub.setWorkspaceInstructions(defaultWorkspaceId, "Promotion convention.", userId, null)).ok).toBe(true);
     const thread = await orgStub.createThread(defaultWorkspaceId as string, "Old v1 thread", userId);
     await orgStub.setThreadRuntimeAgent(thread.id, { agentId: "client_old", model: CAMEL_CODE_RUNTIME_MODEL, keyScope: "hosted", configured: { thinkingLevel: "low", promptVersion: RUNTIME_PROMPT_VERSION } });
     const hostedEnv = {
@@ -880,9 +1073,11 @@ describe("a v1 thread promoted to camelRun v2", () => {
     expect(promoted.configured).toMatchObject({
       agentKey: `chiridion-thread-${thread.id}-v2`,
       migratedFromV1AgentId: "client_old",
+      workspaceGuidance: expect.stringMatching(/^1:[a-f0-9]{16}$/),
       historySeed: { status: "empty" },
     });
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([`PUT /v2/agents/chiridion-thread-${thread.id}-v2`]);
+    expect(calls[0].body.instructions).toContain("<workspace_instructions>\nPromotion convention.");
     expect(await orgStub.getThreadRuntime(thread.id)).toMatchObject({ runtimeVersion: "v2", agentId: "agt_promoted" });
   });
 });

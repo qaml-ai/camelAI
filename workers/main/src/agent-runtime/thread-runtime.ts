@@ -8,8 +8,10 @@
  * token after the caller checked access.
  */
 import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
+import { parseSkillInvocation } from "../../../../src/lib/workspace-skills";
 import { resolveMessageAuthorDisplayName } from "../../../../src/lib/message-author";
 import {
+  RUNTIME_TOOL_PREFIX,
   SCRATCH_MOUNT,
   V2_BROWSER_SESSION,
   runtimeDirectThreadsEnabled as directThreadsEnabled,
@@ -17,9 +19,9 @@ import {
   type RuntimeInputAnswer,
 } from "../../../../src/lib/agent-runtime-shared";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
-import type { ThreadRuntimeRecord } from "../identity/org-do";
+import type { ThreadRuntimeAgentUpdate, ThreadRuntimeRecord } from "../identity/org-do";
 import { ChatThreadMetadata, type ChatThreadMetadataEnv } from "../chat-thread/metadata";
-import { RUNTIME_PROMPT_VERSION } from "./runtime-prompt";
+import { RUNTIME_PROMPT_VERSION, runtimePromptConfiguration } from "./runtime-prompt";
 import { isOrgBanned } from "../ban-list";
 import { injectFileSafetyMessage, isUnsafeUploadPath } from "../file-safety";
 import { parseUploadRefs } from "../../../../src/lib/chat-attachment-refs";
@@ -32,6 +34,7 @@ import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry
 import { RuntimeApiError, runtimeApi, runtimeUrl } from "./runtime-api";
 import { attachV2Uploads, createV2ThreadAgent, isV2NativeImageContentType, v2AgentPath, v2Json, type V2Run } from "./runtime-v2";
 import {
+  loadWorkspaceAgentGuidance,
   prepareThreadRuntimeRun,
   resolveThreadRuntimeRoute,
   RuntimeRunRefused,
@@ -39,6 +42,7 @@ import {
   timed,
   type PreparedRuntimeRun,
   type SendTimings,
+  type WorkspaceAgentGuidance,
   type ThreadModelFallback,
 } from "./run-gates";
 import { recordRuntimeAgentPrewarm, recordRuntimeSendTiming } from "./runtime-thread-telemetry";
@@ -151,11 +155,13 @@ export async function ensureLegacyThreadPromotedToV2(
   thinkingLevel ||= model === CAMEL_CODE_RUNTIME_MODEL ? "low" : "medium";
   const v1AgentId = row.agentId?.startsWith("client_") ? row.agentId : null;
   const agentKey = v1AgentId ? `chiridion-thread-${context.threadId}-v2` : `chiridion-thread-${context.threadId}`;
+  const guidance = preparedRun?.workspaceGuidance ?? await loadWorkspaceAgentGuidance(env, context);
   const agentId = await createV2ThreadAgent(
     env,
     context,
     subject,
     model,
+    guidance,
     agentKey,
     v2WireKeyScope(keyScope),
   );
@@ -171,7 +177,7 @@ export async function ensureLegacyThreadPromotedToV2(
       keyScope,
       configured: {
         thinkingLevel,
-        promptVersion: RUNTIME_PROMPT_VERSION,
+        ...runtimePromptConfiguration(guidance.revision),
         agentKey,
         historySeed,
         ...(v1AgentId ? { migratedFromV1AgentId: v1AgentId } : {}),
@@ -238,18 +244,6 @@ function orgStub(env: ChatEnv, orgId: string) {
     getThreadRuntime(threadId: string): Promise<ThreadRuntimeRecord | null>;
     pinThreadRuntime(threadId: string, pendingFirstMessage?: string | null, version?: "v1" | "v2"): Promise<boolean>;
     clearThreadPendingFirstMessage(threadId: string): Promise<void>;
-    claimThreadRuntimeAgent(threadId: string, agentId: string, configuration?: {
-      model: string | null;
-      keyScope: string | null;
-      configured?: Record<string, unknown> | null;
-    }, runtimeVersion?: "v1" | "v2"): Promise<{ row: ThreadRuntimeRecord; claimed: boolean } | null>;
-    setThreadRuntimeAgent(threadId: string, update: {
-      agentId: string;
-      model: string | null;
-      keyScope: string | null;
-      configured?: Record<string, unknown> | null;
-      runtimeVersion?: "v1" | "v2";
-    }): Promise<ThreadRuntimeRecord | null>;
     promoteLegacyThreadToV2(threadId: string, update: {
       agentId: string;
       model: string | null;
@@ -315,9 +309,7 @@ async function attachUploads(
   return files;
 }
 
-/** The user's text as the model gets it: the file-safety notice and @-mention context, when they apply. */
-async function modelText(env: ChatEnv, context: ChatContextState, text: string): Promise<string> {
-  const safe = injectFileSafetyMessage(text);
+async function withMentions(env: ChatEnv, context: ChatContextState, safe: string): Promise<string> {
   if (!safe.includes("@")) return safe;
   const [integrations, projects] = await Promise.all([
     onceMore("mention_integrations", async () => orgStub(env, context.orgId).getWorkspaceIntegrations(context.workspaceId, await mintDoRpcCapability(env, "OrgDO.getWorkspaceIntegrations"))).catch((error) => {
@@ -330,6 +322,19 @@ async function modelText(env: ChatEnv, context: ChatContextState, text: string):
     }),
   ]);
   return applyMentionContext(safe, { integrations, projects }).content;
+}
+
+function modelText(content: string, invocationText: string, guidance: WorkspaceAgentGuidance): string {
+  const invocation = parseSkillInvocation(invocationText);
+  if (!invocation || !guidance.skills.some(skill => skill.name === invocation.name)) return content;
+  const { name } = invocation;
+  return [
+    content,
+    "",
+    "<camelai system message>",
+    `The user started this message with /${name}, a skill written by this workspace's members. Before doing anything else, call \`${RUNTIME_TOOL_PREFIX}read_skill({ skill: "${name}" })\` and follow it for this request. The rest of the message, if any, is the input for the skill.`,
+    "</camelai system message>",
+  ].join("\n");
 }
 
 /**
@@ -357,6 +362,38 @@ async function rememberAgentThread(env: ChatEnv, agentId: string, context: ChatC
   })).catch((error: unknown) => console.error("[runtime-thread] failed to remember an agent's thread", error));
 }
 
+type ConfiguredThreadAgent = { agentId: string; guidance: WorkspaceAgentGuidance };
+
+// Fork, migration and promotion create one-off agents and record their initial
+// guidance with their existing claim protocol. Sends and prewarms can upsert
+// the same agent, so they complete their ticket together with the row write.
+async function applyRuntimeGuidance(
+  env: ChatEnv, context: ChatContextState, guidance: WorkspaceAgentGuidance,
+  write: (guidance: WorkspaceAgentGuidance) => Promise<ThreadRuntimeAgentUpdate>, claimOnly = false,
+): Promise<ConfiguredThreadAgent> {
+  const org = env.ORG.get(env.ORG.idFromName(context.orgId));
+  const begin = (snapshot: WorkspaceAgentGuidance) =>
+    org.beginGuidanceApply(context.threadId, Number.parseInt(snapshot.revision ?? "0", 10));
+  let apply = await begin(guidance);
+  if (!apply.proceed) {
+    guidance = await loadWorkspaceAgentGuidance(env, context);
+    apply = await begin(guidance);
+    if (!apply.proceed) throw new RuntimeApiError("The workspace guidance changed again. Retry the message.", 409, "runtime_changed");
+  }
+
+  let update: ThreadRuntimeAgentUpdate;
+  try {
+    update = await write(guidance);
+  } catch (error) {
+    await org.endGuidanceApply(context.threadId, apply.ticket);
+    throw error;
+  }
+  update.configured = { ...update.configured, ...runtimePromptConfiguration(guidance.revision) };
+  const { recorded } = await org.endGuidanceApply(context.threadId, apply.ticket, update, claimOnly);
+  if (recorded === false) throw new RuntimeApiError("The chat runtime changed. Refresh and retry the message.", 409, "runtime_changed");
+  return { agentId: update.agentId, guidance };
+}
+
 /**
  * Create the thread's agent, idempotently per thread. The runtime's create is
  * an upsert per Idempotency-Key: the same key always answers the same agent,
@@ -367,28 +404,35 @@ async function createThreadAgent(
   context: ChatContextState,
   run: PreparedRuntimeRun,
   runtimeVersion?: "v2",
-): Promise<string> {
+  claimOnly = false,
+): Promise<ConfiguredThreadAgent> {
   const thread = await orgStub(env, context.orgId).getThread(context.threadId);
   const subject = thread?.created_by?.trim() || context.userId || "";
-  if (runtimeVersion === "v2") return await createV2ThreadAgent(env, context, subject, run.model, undefined, run.keyScope);
-  const runLimits = runtimeRunLimits(run.model);
-  const created = await runtimeApi(env, "POST", "/v1/agents", {
-    definition: env.AGENT_RUNTIME_DEFINITION,
-    name: context.threadId,
-    type: "camelai-thread",
-    ttlSeconds: null,
-    model: run.model,
-    ...(run.keyScope ? { keyScope: run.keyScope } : {}),
-    ...(run.modelHeaders ? { modelHeaders: run.modelHeaders } : {}),
-    thinkingLevel: run.thinkingLevel,
-    ...(runLimits ? { runLimits } : {}),
-    systemPromptAppend: runtimeSystemPromptAppend(env, context),
-    fileTools: false,
-    ...(subject ? { subject } : {}),
-    context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId },
-  }, { "Idempotency-Key": `thread_${context.threadId}` }) as { id?: unknown };
-  if (typeof created?.id !== "string") throw new Error("Agent runtime returned no agent id");
-  return created.id;
+  return applyRuntimeGuidance(env, context, run.workspaceGuidance, async guidance => {
+    const made = madeConfiguration(run);
+    if (runtimeVersion === "v2") {
+      const agentId = await createV2ThreadAgent(env, context, subject, run.model, guidance, undefined, run.keyScope);
+      return { ...made, agentId, runtimeVersion, configured: { ...made.configured, agentKey: v2ThreadAgentKey(context.threadId) } };
+    }
+    const runLimits = runtimeRunLimits(run.model);
+    const created = await runtimeApi(env, "POST", "/v1/agents", {
+      definition: env.AGENT_RUNTIME_DEFINITION,
+      name: context.threadId,
+      type: "camelai-thread",
+      ttlSeconds: null,
+      model: run.model,
+      ...(run.keyScope ? { keyScope: run.keyScope } : {}),
+      ...(run.modelHeaders ? { modelHeaders: run.modelHeaders } : {}),
+      thinkingLevel: run.thinkingLevel,
+      ...(runLimits ? { runLimits } : {}),
+      systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance),
+      fileTools: false,
+      ...(subject ? { subject } : {}),
+      context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId },
+    }, { "Idempotency-Key": `thread_${context.threadId}` }) as { id?: unknown };
+    if (typeof created?.id !== "string") throw new Error("Agent runtime returned no agent id");
+    return { ...made, agentId: created.id };
+  }, claimOnly);
 }
 
 /**
@@ -402,7 +446,6 @@ function madeConfiguration(run: PreparedRuntimeRun) {
     keyScope: run.keyScope,
     configured: {
       thinkingLevel: run.thinkingLevel,
-      promptVersion: RUNTIME_PROMPT_VERSION,
       ...(compactThresholdTokens !== undefined ? { compactThresholdTokens } : {}),
     },
   };
@@ -440,18 +483,8 @@ export async function prewarmThreadAgent(
       return null;
     }
     const createStartedAt = Date.now();
-    const agentId = await onceMore("prewarm_agent", () => createThreadAgent(env, context, run, row.runtimeVersion));
+    const { agentId } = await onceMore("prewarm_agent", () => createThreadAgent(env, context, run, row.runtimeVersion, true));
     createMs = Date.now() - createStartedAt;
-    // Recorded compare-and-set: a send that recorded the agent first keeps its
-    // row as it wrote it.
-    const made = madeConfiguration(run);
-    await onceMore("prewarm_record_agent", () =>
-      org.claimThreadRuntimeAgent(
-        context.threadId,
-        agentId,
-        row.runtimeVersion === "v2" ? { ...made, configured: { ...made.configured, agentKey: v2ThreadAgentKey(context.threadId) } } : made,
-        row.runtimeVersion ?? "v1",
-      ));
     recordRuntimeAgentPrewarm(env, context, { status: "created", durationMs: Date.now() - startedAt, createMs });
     return agentId;
   } catch (error) {
@@ -483,21 +516,12 @@ async function ensureConfiguredAgent(
   run: PreparedRuntimeRun,
   requestId: string,
   timings: SendTimings,
-): Promise<string> {
-  const org = orgStub(env, context.orgId);
-  if (!row.agentId) {
-    const agentId = await createThreadAgent(env, context, run, row.runtimeVersion);
-    const made = madeConfiguration(run);
-    await org.setThreadRuntimeAgent(context.threadId, {
-      agentId,
-      ...made,
-      ...(row.runtimeVersion === "v2"
-        ? { runtimeVersion: "v2", configured: { ...made.configured, agentKey: v2ThreadAgentKey(context.threadId) } }
-        : {}),
-    });
-    return agentId;
-  }
+): Promise<ConfiguredThreadAgent> {
+  if (!row.agentId) return createThreadAgent(env, context, run, row.runtimeVersion);
   const id = row.agentId;
+  const current = { agentId: id, guidance: run.workspaceGuidance };
+  const promptChanged = row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION
+    || (row.configured?.workspaceGuidance ?? null) !== run.workspaceGuidance.revision;
   if (row.runtimeVersion === "v2") {
     // camelCode's context cap (v2CompactThresholdTokens): an agent made before
     // chiridion sent it gets it on its next send; one that leaves camelCode
@@ -505,7 +529,7 @@ async function ensureConfiguredAgent(
     const recordedThreshold = typeof row.configured?.compactThresholdTokens === "number" ? row.configured.compactThresholdTokens : undefined;
     const threshold = v2CompactThresholdTokens(run.model);
     const thresholdChanged = recordedThreshold !== threshold;
-    if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION || thresholdChanged) {
+    if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || promptChanged || thresholdChanged) {
       const clearScope = Boolean(v2WireKeyScope(row.keyScope)) && !v2WireKeyScope(run.keyScope);
       // PUT under the key the agent was made with: the row's, or (a row from
       // before rows recorded it, such as a recovered thread's `-v1rec-<ms>`)
@@ -522,63 +546,63 @@ async function ensureConfiguredAgent(
           threadId: context.threadId,
         });
       }
-      const updated = await createV2ThreadAgent(
-        env,
-        context,
-        context.userId ?? context.orgId,
-        run.model,
-        key,
-        clearScope ? null : (v2WireKeyScope(run.keyScope) ?? undefined),
-        threshold === undefined && recordedThreshold !== undefined
-          ? { compactThresholdTokens: V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS }
-          : {},
-      );
-      if (updated !== id) {
-        console.error("[runtime-thread] the v2 key of the thread's agent names another agent", { threadId: context.threadId, key, pinned: id, returned: updated });
-        throw new RuntimeApiError("Chiridion's pinned v2 agent changed", 409, "v2_agent_mismatch");
-      }
-      const made = madeConfiguration(run);
-      await org.setThreadRuntimeAgent(context.threadId, {
-        agentId: id,
-        ...made,
-        configured: { ...carriedConfiguration(row), ...made.configured, agentKey: key },
-        runtimeVersion: "v2",
+      return applyRuntimeGuidance(env, context, run.workspaceGuidance, async guidance => {
+        const updated = await createV2ThreadAgent(
+          env,
+          context,
+          context.userId ?? context.orgId,
+          run.model,
+          guidance,
+          key,
+          clearScope ? null : (v2WireKeyScope(run.keyScope) ?? undefined),
+          threshold === undefined && recordedThreshold !== undefined
+            ? { compactThresholdTokens: V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS }
+            : {},
+        );
+        if (updated !== id) {
+          console.error("[runtime-thread] the v2 key of the thread's agent names another agent", { threadId: context.threadId, key, pinned: id, returned: updated });
+          throw new RuntimeApiError("Chiridion's pinned v2 agent changed", 409, "v2_agent_mismatch");
+        }
+        const made = madeConfiguration(run);
+        return {
+          agentId: id,
+          ...made,
+          configured: { ...carriedConfiguration(row), ...made.configured, agentKey: key },
+          runtimeVersion: "v2",
+        };
       });
     }
-    return id;
+    return current;
   }
   const modelChanged = row.model !== run.model;
   // A model with run limits of chiridion's own (camelCode's context cap) sets
   // them; leaving it removes them, so they never outlive the model.
   const limitsChanged = modelChanged && (runtimeRunLimits(run.model) !== null || runtimeRunLimits(row.model) !== null);
   const scopeChanged = (row.keyScope ?? null) !== run.keyScope;
-  const { spendLimitUsd: agentLimit, spendLimitSetAt: _setAt, ...configured } = row.configured ?? {};
+  const { spendLimitUsd: agentLimit, spendLimitSetAt: _setAt, workspaceGuidance: _oldGuidance, ...configured } = row.configured ?? {};
   // A limit an earlier release set on the agent itself (each run carries its own now).
   const limitLeft = agentLimit !== undefined && agentLimit !== null;
-  // Instructions from an earlier version (or none recorded): send the current ones.
-  const promptChanged = row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION;
-  if (!modelChanged && !scopeChanged && !limitLeft && !promptChanged) return id;
-  if (await timed(timings, "activity", () => retriedRequest(env, id, requestId))) return id;
-  await timed(timings, "patch", () => runtimeApi(env, "PATCH", `/v1/agents/${encodeURIComponent(id)}/configuration`, {
-    requestId: `run_${crypto.randomUUID()}`,
-    ...(limitLeft ? { spendLimit: null } : {}),
-    ...(modelChanged ? { model: run.model, thinkingLevel: run.thinkingLevel } : {}),
-    ...(limitsChanged ? { runLimits: runtimeRunLimits(run.model) } : {}),
-    ...(scopeChanged ? { keyScope: run.keyScope, modelHeaders: run.modelHeaders } : {}),
-    ...(promptChanged ? { systemPromptAppend: runtimeSystemPromptAppend(env, context) } : {}),
-  }));
-  const saved = await org.setThreadRuntimeAgent(context.threadId, {
-    agentId: id,
-    model: run.model,
-    keyScope: run.keyScope,
-    configured: {
-      ...configured,
-      thinkingLevel: modelChanged ? run.thinkingLevel : row.configured?.thinkingLevel ?? run.thinkingLevel,
-      promptVersion: RUNTIME_PROMPT_VERSION,
-    },
+  if (!modelChanged && !scopeChanged && !limitLeft && !promptChanged) return current;
+  if (await timed(timings, "activity", () => retriedRequest(env, id, requestId))) return current;
+  return applyRuntimeGuidance(env, context, run.workspaceGuidance, async guidance => {
+    await timed(timings, "patch", () => runtimeApi(env, "PATCH", `/v1/agents/${encodeURIComponent(id)}/configuration`, {
+      requestId: `run_${crypto.randomUUID()}`,
+      ...(limitLeft ? { spendLimit: null } : {}),
+      ...(modelChanged ? { model: run.model, thinkingLevel: run.thinkingLevel } : {}),
+      ...(limitsChanged ? { runLimits: runtimeRunLimits(run.model) } : {}),
+      ...(scopeChanged ? { keyScope: run.keyScope, modelHeaders: run.modelHeaders } : {}),
+      systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance),
+    }));
+    return {
+      agentId: id,
+      model: run.model,
+      keyScope: run.keyScope,
+      configured: {
+        ...configured,
+        thinkingLevel: modelChanged ? run.thinkingLevel : row.configured?.thinkingLevel ?? run.thinkingLevel,
+      },
+    };
   });
-  if (!saved) throw new RuntimeApiError("The chat runtime changed. Refresh and retry the message.", 409, "runtime_changed");
-  return id;
 }
 
 /**
@@ -617,6 +641,7 @@ type RuntimeTurnInput = {
   row: ThreadRuntimeRecord;
   sender: RuntimeThreadSender;
   text: string;
+  invocationText?: string;
   clientMessageId: string;
   source?: string;
   /** Trusted scheduler only: clock-triggered runs have separate plan bounds. */
@@ -710,9 +735,12 @@ async function sendRuntimeTurn(
     const v2 = row.runtimeVersion === "v2";
     usedV2 = v2;
     const attach = v2 ? attachV2Uploads : attachUploads;
-    const files = (row.agentId ? Promise.resolve(row.agentId) : configured)
+    const files = (row.agentId ? Promise.resolve(row.agentId) : configured.then(agent => agent.agentId))
       .then((id) => timed(timings, "uploads", () => attach(env, context, id, input.clientMessageId, text)));
-    const [id, attached, promptText] = await Promise.all([configured, files, modelText(env, context, text), marked]);
+    const [{ agentId: id, guidance }, attached, content] = await Promise.all([
+      configured, files, withMentions(env, context, injectFileSafetyMessage(text)), marked,
+    ]);
+    const promptText = modelText(content, input.invocationText ?? text, guidance);
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
     const startV2Run = async (runFiles: typeof attached) => {
@@ -1003,12 +1031,7 @@ export async function threadScratchVolume(
   };
   const volumeId = agent.mounts?.find((mount) => mount.path === SCRATCH_MOUNT && typeof mount.volumeId === "string")?.volumeId;
   if (!volumeId) return null;
-  await orgStub(env, context.orgId).setThreadRuntimeAgent(context.threadId, {
-    agentId: row.agentId,
-    model: row.model,
-    keyScope: row.keyScope,
-    configured: { ...row.configured, scratchVolumeId: volumeId },
-  });
+  await env.ORG.get(env.ORG.idFromName(context.orgId)).setThreadScratchVolume(context.threadId, row.agentId, volumeId);
   return volumeId;
 }
 

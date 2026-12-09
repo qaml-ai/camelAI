@@ -31,8 +31,8 @@ import { Buffer } from "node:buffer";
 import { RuntimeApiError, provisionedAgentId, retryAfterMs, runtimeApi, runtimeUrl } from "../agent-runtime/runtime-api.js";
 import { createV2ThreadAgent, v2AgentPath, v2Json } from "../agent-runtime/runtime-v2.js";
 import { V2_ARCHIVE_DIR, importV2History, toV2ImportMessages, type DoHistorySeedResult } from "../agent-runtime/v2-history.js";
-import { runtimeSystemPromptAppend, type RuntimeAgentModel } from "../agent-runtime/run-gates.js";
-import { RUNTIME_PROMPT_VERSION } from "../agent-runtime/runtime-prompt.js";
+import { loadWorkspaceAgentGuidance, runtimeSystemPromptAppend, type RuntimeAgentModel, type WorkspaceAgentGuidance } from "../agent-runtime/run-gates.js";
+import { runtimePromptConfiguration } from "../agent-runtime/runtime-prompt.js";
 import {
   ARCHIVE_FILE_NAME,
   ARCHIVE_REQUEST_ID,
@@ -106,6 +106,7 @@ export type RuntimeMigrationRecord =
     attempts: number;
     /** What the agent was made with, recorded on the runtime row it is claimed under. */
     agentModel?: RuntimeAgentModel;
+    workspaceGuidance?: string;
     stats?: Extract<DoMigrationResult, { status: "migrated" }>["stats"];
     archived?: boolean;
     /** Why the archive the import names is not the original (the runtime would not keep it). */
@@ -385,11 +386,12 @@ export class ChatThreadRuntimeMigration {
       // Nothing here holds the history while it is sent: createAgent keeps only its bytes.
       const held = { messages: withImportNote(converted.messages, archived) };
       converted.messages = [];
-      const agentId = await this.createAgent(leaseId, request, held);
+      const guidance = await withTimeout(loadWorkspaceAgentGuidance(this.deps.env, context));
+      const agentId = await this.createAgent(leaseId, request, held, guidance);
       if (!agentId) return { status: "failed", error: "the move's lease ran out" };
       const archive = archived ? await this.archive(leaseId, agentId) : null;
 
-      const prepared = this.prepare(leaseId, agentId, context.orgId, context.threadId, request.agentModel);
+      const prepared = this.prepare(leaseId, agentId, context.orgId, context.threadId, guidance.revision, request.agentModel);
       if (typeof prepared === "string") {
         this.fail(leaseId, prepared);
         return { status: "busy", reason: prepared };
@@ -514,7 +516,7 @@ export class ChatThreadRuntimeMigration {
    * commit: the lease is still ours and live, no turn runs, and the
    * transcript is the one exported. Returns why not otherwise.
    */
-  private prepare(leaseId: string, agentId: string, orgId: string, threadId: string, agentModel?: RuntimeAgentModel): Committing | string {
+  private prepare(leaseId: string, agentId: string, orgId: string, threadId: string, workspaceGuidance: string | null, agentModel?: RuntimeAgentModel): Committing | string {
     const record = this.lease(leaseId);
     if (!record || record.agentId !== agentId) return "the move's lease ran out";
     const busy = this.deps.busyReason();
@@ -535,6 +537,7 @@ export class ChatThreadRuntimeMigration {
       previewActiveTabId: activeTabId,
       attempts: 0,
       ...(agentModel ? { agentModel } : {}),
+      ...(workspaceGuidance ? { workspaceGuidance } : {}),
     };
     this.write(committing);
     return committing;
@@ -562,7 +565,7 @@ export class ChatThreadRuntimeMigration {
           keyScope: record.agentModel.keyScope,
           configured: {
             thinkingLevel: record.agentModel.thinkingLevel,
-            promptVersion: RUNTIME_PROMPT_VERSION,
+            ...runtimePromptConfiguration(record.workspaceGuidance ?? null),
             ...(record.runtimeVersion === "v2" ? { agentKey: v2MoveAgentKey(record.threadId) } : {}),
           },
         }
@@ -764,8 +767,8 @@ export class ChatThreadRuntimeMigration {
    * gets the same agent back, a create cut off anywhere can be found and
    * deleted exactly, and no two attempts ever share an agent.
    */
-  private async createAgent(leaseId: string, request: DoMigrationRequest, held: { messages: AgentMessage[] }): Promise<string | null> {
-    if ((request.runtimeVersion ?? "v1") === "v2") return await this.createV2Agent(leaseId, request, held);
+  private async createAgent(leaseId: string, request: DoMigrationRequest, held: { messages: AgentMessage[] }, guidance: WorkspaceAgentGuidance): Promise<string | null> {
+    if ((request.runtimeVersion ?? "v1") === "v2") return await this.createV2Agent(leaseId, request, held, guidance);
     const { env } = this.deps;
     const { context } = request;
     // The history is serialized and encoded once, then only its bytes are kept.
@@ -787,7 +790,7 @@ export class ChatThreadRuntimeMigration {
       ...(agentModel.keyScope ? { keyScope: agentModel.keyScope } : {}),
       ...(agentModel.modelHeaders ? { modelHeaders: agentModel.modelHeaders } : {}),
       thinkingLevel: agentModel.thinkingLevel,
-      systemPromptAppend: runtimeSystemPromptAppend(env, context),
+      systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance),
       fileTools: false,
       ...(request.subject ? { subject: request.subject } : {}),
       context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId },
@@ -864,7 +867,7 @@ export class ChatThreadRuntimeMigration {
    * recorded in the lease before the create, like a v1 attempt's: a create
    * cut off is found by it and deleted before the next attempt makes one.
    */
-  private async createV2Agent(leaseId: string, request: DoMigrationRequest, held: { messages: AgentMessage[] }): Promise<string | null> {
+  private async createV2Agent(leaseId: string, request: DoMigrationRequest, held: { messages: AgentMessage[] }, guidance: WorkspaceAgentGuidance): Promise<string | null> {
     const { env } = this.deps;
     const { context } = request;
     const agentModel = request.agentModel;
@@ -872,7 +875,7 @@ export class ChatThreadRuntimeMigration {
     const key = v2MoveAgentKey(context.threadId);
     if (!this.renew(leaseId, { pendingKey: key })) return null;
     const subject = request.subject ?? context.userId ?? context.orgId;
-    const agentId = await createV2ThreadAgent(env, context, subject, agentModel.model, key, agentModel.keyScope, {
+    const agentId = await createV2ThreadAgent(env, context, subject, agentModel.model, guidance, key, agentModel.keyScope, {
       signal: AbortSignal.timeout(RUNTIME_MIGRATION_CALL_TIMEOUT_MS),
     });
     if (!this.renew(leaseId, { agentId })) return null;

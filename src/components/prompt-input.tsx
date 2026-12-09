@@ -32,9 +32,11 @@ import type {
 import type { RecentModelScope } from '@/lib/recent-model';
 import type { AtMentionEntity, LlmModel } from '@/types';
 import { AtMentionMenu, mentionItemValue } from '@/components/at-mention-menu';
-import { ComposerSlashCommandsContext, SlashCommandMenu } from '@/components/slash-command-menu';
-import { composerSlashQuery, matchComposerSlashCommands, type ComposerSlashCommand } from '@/lib/slash-commands';
+import { ComposerSlashCommandsContext, SlashCommandMenu, slashItemValue, type SlashMenuItem } from '@/components/slash-command-menu';
+import { composerSlashQuery, matchComposerSlashCommands } from '@/lib/slash-commands';
 import { ComposerMentionDecorations } from '@/components/at-mention-menu/composer-mention-overlay';
+import { rankWorkspaceSkills } from '@/lib/workspace-skill-menu';
+import type { WorkspaceSkillMenuItem } from '@/lib/workspace-skills';
 import { useMentionTrigger } from '@/components/at-mention-menu/use-mention-trigger';
 import {
   buildSlugMap,
@@ -92,8 +94,10 @@ interface PromptInputProps {
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   // @-mention menu for configured connections and projects
   mentionables?: AtMentionEntity[];
+  skills?: WorkspaceSkillMenuItem[];
   onMentionAddNewClick?: () => void;
   mentionMenuSide?: 'top' | 'bottom';
+  slashMenuSide?: 'top' | 'bottom';
   onMentionMenuOpenChange?: (open: boolean) => void;
   slashCommands?: boolean;
   // Predictive text inline autocomplete (wraps textarea only)
@@ -172,8 +176,10 @@ export function PromptInput({
   recentModelScope,
   textareaRef,
   mentionables,
+  skills,
   onMentionAddNewClick,
   mentionMenuSide = 'top',
+  slashMenuSide = 'top',
   onMentionMenuOpenChange,
   slashCommands,
   autocomplete = null,
@@ -192,7 +198,7 @@ export function PromptInput({
   const [isComposing, setIsComposing] = useState(false);
   const [activeMentionValue, setActiveMentionValue] = useState<string | null>(null);
   const inheritedSlashCommands = useContext(ComposerSlashCommandsContext);
-  const [activeCommandValue, setActiveCommandValue] = useState('');
+  const [activeSlashValue, setActiveSlashValue] = useState('');
   const [dismissedSlashValue, setDismissedSlashValue] = useState<string | null>(null);
   const textareaWrapperRef = useRef<HTMLDivElement | null>(null);
   const [textareaScroll, setTextareaScroll] = useState({ top: 0, left: 0 });
@@ -210,8 +216,6 @@ export function PromptInput({
     caretPos,
     enabled: mentionsEnabled && isFocused && !isComposing && !disabled,
   });
-  const mentionMenuOpen = mentionTrigger.open;
-
   const slugMap = useMemo(
     () => buildSlugMap(mentionableItems),
     [mentionableItems],
@@ -227,26 +231,20 @@ export function PromptInput({
   // Escape (or outside-click) closes the menu but the trigger conditions
   // still hold, so we lock out re-opening until the user types or moves the
   // caret away.
-  const mentionLockoutValueRef = useRef<string | null>(null);
-  const mentionLockoutCaretRef = useRef<number>(-1);
-
+  const [menuLockout, setMenuLockout] = useState<{ value: string; caret: number } | null>(null);
   const closeMentionMenu = useCallback(() => {
     setActiveMentionValue(null);
     const ta = effectiveTextareaRef.current;
-    if (ta) {
-      mentionLockoutValueRef.current = ta.value;
-      mentionLockoutCaretRef.current = ta.selectionStart ?? 0;
-    }
+    if (ta) setMenuLockout({ value: ta.value, caret: ta.selectionStart });
   }, [effectiveTextareaRef]);
-  const isLockedOut = mentionLockoutValueRef.current === value
-    && mentionLockoutCaretRef.current === caretPos;
+  const isLockedOut = menuLockout?.value === value && menuLockout.caret === caretPos;
   const hasAnyItems = mentionableItems.length > 0;
   const hasMatches = rankedMentionables.length > 0;
   // When the user has mentionable items but no match for their current query, hide
   // the menu — Slack-style.
   const matchesAvailable = !hasAnyItems || hasMatches;
-  const effectiveMenuOpen = mentionMenuOpen && !isLockedOut && matchesAvailable;
-  const mentionRefreshActive = mentionMenuOpen && !isLockedOut;
+  const mentionMenuOpen = mentionTrigger.open && !isLockedOut && matchesAvailable;
+  const mentionRefreshActive = mentionTrigger.open && !isLockedOut;
 
   const lastReportedMentionRefreshActiveRef = useRef(false);
   useEffect(() => {
@@ -255,40 +253,36 @@ export function PromptInput({
     onMentionMenuOpenChange?.(mentionRefreshActive);
   }, [mentionRefreshActive, onMentionMenuOpenChange]);
 
-  const insertMention = useCallback((item: AtMentionEntity) => {
-    if (!mentionTrigger.open) return;
-    const computedSlug = slugForMentionable(item, slugMap);
-    if (!computedSlug) return;
-    const before = value.slice(0, mentionTrigger.triggerStart);
-    const after = value.slice(mentionTrigger.triggerEnd);
-    const insertion = `@${computedSlug} `;
-    const nextValue = `${before}${insertion}${after}`;
+  const insertToken = useCallback((start: number, end: number, token: string) => {
+    const nextValue = value.slice(0, start) + token + value.slice(end);
+    const nextCaret = start + token.length;
     onChange(nextValue);
-
-    const nextCaret = before.length + insertion.length;
-    mentionLockoutValueRef.current = nextValue;
-    mentionLockoutCaretRef.current = nextCaret;
+    setMenuLockout({ value: nextValue, caret: nextCaret });
+    setCaretPos(nextCaret);
     requestAnimationFrame(() => {
-      const ta = effectiveTextareaRef.current;
-      if (!ta) return;
-      ta.selectionStart = nextCaret;
-      ta.selectionEnd = nextCaret;
-      setCaretPos(nextCaret);
+      effectiveTextareaRef.current?.setSelectionRange(nextCaret, nextCaret);
     });
-  }, [mentionTrigger, slugMap, value, onChange, effectiveTextareaRef]);
+  }, [value, onChange, effectiveTextareaRef]);
+
+  function insertMention(item: AtMentionEntity) {
+    const slug = slugForMentionable(item, slugMap);
+    if (mentionTrigger.open && slug) {
+      insertToken(mentionTrigger.triggerStart, mentionTrigger.triggerEnd, `@${slug} `);
+    }
+  }
 
   const updateCaretPos = useCallback(() => {
     const ta = effectiveTextareaRef.current;
     if (!ta) return;
-    setCaretPos(ta.selectionStart ?? 0);
+    const caret = ta.selectionStart;
+    setCaretPos(caret);
+    setMenuLockout((lock) => lock?.caret === caret ? lock : null);
   }, [effectiveTextareaRef]);
 
   const handleAutocompleteValueChange = useCallback((nextValue: string) => {
     onChange(nextValue);
-    setDismissedSlashValue(null);
     requestAnimationFrame(updateCaretPos);
-    mentionLockoutValueRef.current = null;
-    mentionLockoutCaretRef.current = -1;
+    setMenuLockout(null);
   }, [onChange, updateCaretPos]);
 
   // Track latest value for voice recording callback
@@ -327,21 +321,39 @@ export function PromptInput({
   const effectivePlaceholder = animatedPlaceholder ?? placeholder;
   const hasUploadingAttachments = attachments.some(a => a.status === 'uploading');
   const hasCompletedAttachments = attachments.some(a => a.status === 'complete');
-  const slashQuery = (slashCommands ?? inheritedSlashCommands) && isFocused && !isComposing
-    && !disabled && !isActiveRecording && !effectiveMenuOpen && dismissedSlashValue !== value
-    ? composerSlashQuery(value, caretPos)
+  const commandsEnabled = slashCommands ?? inheritedSlashCommands;
+  const slashTrigger = (commandsEnabled || skills?.length) && isFocused && !isComposing
+    && !disabled && !isActiveRecording && !mentionMenuOpen && dismissedSlashValue !== value
+    ? composerSlashQuery(value, caretPos, commandsEnabled)
     : null;
-  const commands = slashQuery ? matchComposerSlashCommands(slashQuery.query) : [];
-  const activeCommand = commands.find((item) => item.command === activeCommandValue) ?? commands[0];
-  const slashMenuOpen = Boolean(activeCommand);
+  const query = slashTrigger?.query;
+  const commands = commandsEnabled && query !== undefined ? matchComposerSlashCommands(query) : [];
+  const rankedSkills = useMemo(
+    () => skills && query !== undefined ? rankWorkspaceSkills(skills, query) : [],
+    [skills, query],
+  );
+  const slashItems = [...commands, ...rankedSkills];
+  const activeSlashItem = slashItems.find((item) => slashItemValue(item) === activeSlashValue) ?? slashItems[0];
+  const slashMenuOpen = Boolean(activeSlashItem);
+  const navigatedSlashMenu = useRef(false);
+  useEffect(() => {
+    if (!slashMenuOpen) {
+      setActiveSlashValue('');
+      navigatedSlashMenu.current = false;
+    }
+  }, [slashMenuOpen]);
+  useEffect(() => {
+    setDismissedSlashValue(null);
+  }, [value]);
 
-  function insertCommand(item: ComposerSlashCommand) {
-    onChange(item.insertText);
-    requestAnimationFrame(() => {
-      const caret = item.insertText.length;
-      effectiveTextareaRef.current?.setSelectionRange(caret, caret);
-      setCaretPos(caret);
-    });
+  function insertSlashItem(item: SlashMenuItem) {
+    if ('command' in item) {
+      insertToken(0, value.length, item.insertText);
+    } else if (slashTrigger) {
+      // Reuse an existing space and keep any remaining text after the token.
+      const end = slashTrigger.end + (value[slashTrigger.end] === ' ' ? 1 : 0);
+      insertToken(0, end, `/${item.name} `);
+    }
   }
 
   const isAutocompleteEnabled = Boolean(
@@ -349,7 +361,7 @@ export function PromptInput({
     && !disabled
     && !isActiveRecording
     && !isTranscribing
-    && !effectiveMenuOpen
+    && !mentionMenuOpen
     && !slashMenuOpen
   );
 
@@ -373,71 +385,56 @@ export function PromptInput({
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    // Menu key handling — ↑/↓/Enter/Tab/Escape are intercepted while open.
-    if (activeCommand) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const direction = e.key === 'ArrowDown' ? 1 : -1;
-        const index = (commands.indexOf(activeCommand) + direction + commands.length) % commands.length;
-        setActiveCommandValue(commands[index]!.command);
-        return;
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault();
-        insertCommand(activeCommand);
-        return;
-      }
+    if (isComposing || e.nativeEvent.isComposing) return;
+    if (activeSlashItem && slashTrigger) {
       if (e.key === 'Escape') {
         e.preventDefault();
         setDismissedSlashValue(value);
         return;
       }
-    }
-    if (effectiveMenuOpen && rankedMentionables.length > 0) {
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        const idx = rankedMentionables.findIndex((item) =>
-          mentionItemValue(item) === activeMentionValue
-        );
-        const nextIdx = idx === -1 ? 0 : (idx + 1) % rankedMentionables.length;
-        setActiveMentionValue(mentionItemValue(rankedMentionables[nextIdx]!));
+        navigatedSlashMenu.current = true;
+        const direction = e.key === 'ArrowDown' ? 1 : -1;
+        const index = (slashItems.indexOf(activeSlashItem) + direction + slashItems.length) % slashItems.length;
+        setActiveSlashValue(slashItemValue(slashItems[index]!));
         return;
       }
-      if (e.key === 'ArrowUp') {
+      if (e.key === 'Tab' || (e.key === 'Enter' && (
+        'command' in activeSlashItem || navigatedSlashMenu.current || activeSlashItem.name.startsWith(slashTrigger.query)
+      ))) {
         e.preventDefault();
-        const idx = rankedMentionables.findIndex((item) =>
-          mentionItemValue(item) === activeMentionValue
-        );
-        const prevIdx = idx <= 0 ? rankedMentionables.length - 1 : idx - 1;
-        setActiveMentionValue(mentionItemValue(rankedMentionables[prevIdx]!));
-        return;
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        const target = rankedMentionables.find((item) =>
-          mentionItemValue(item) === activeMentionValue
-        ) ?? rankedMentionables[0]!;
-        e.preventDefault();
-        insertMention(target);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeMentionMenu();
+        insertSlashItem(activeSlashItem);
         return;
       }
     }
 
-    if (effectiveMenuOpen && mentionableItems.length === 0) {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        onMentionAddNewClick?.();
-        closeMentionMenu();
-        return;
-      }
+    if (mentionMenuOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
         closeMentionMenu();
         return;
+      }
+      if (rankedMentionables.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        const index = rankedMentionables.findIndex((item) => mentionItemValue(item) === activeMentionValue);
+        const next = e.key === 'ArrowDown' ? index + 1 : (index <= 0 ? rankedMentionables.length : index) - 1;
+        setActiveMentionValue(mentionItemValue(rankedMentionables[next % rankedMentionables.length]!));
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        const mention = rankedMentionables.find((item) => mentionItemValue(item) === activeMentionValue) ?? rankedMentionables[0];
+        if (mention) {
+          e.preventDefault();
+          insertMention(mention);
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          onMentionAddNewClick?.();
+          closeMentionMenu();
+          return;
+        }
       }
     }
 
@@ -576,7 +573,7 @@ export function PromptInput({
       >
         {mentionsEnabled && (
           <AtMentionMenu
-            open={effectiveMenuOpen}
+            open={mentionMenuOpen}
             query={mentionTrigger.query}
             items={mentionableItems}
             anchorRef={anchorRef}
@@ -588,13 +585,15 @@ export function PromptInput({
             onAddNewClick={() => onMentionAddNewClick?.()}
           />
         )}
-        {activeCommand && (
+        {activeSlashItem && (
           <SlashCommandMenu
             anchorRef={anchorRef}
-            items={commands}
-            activeValue={activeCommand.command}
-            onActiveValueChange={setActiveCommandValue}
-            onSelect={insertCommand}
+            side={slashMenuSide}
+            commands={commands}
+            skills={rankedSkills}
+            activeValue={slashItemValue(activeSlashItem)}
+            onActiveValueChange={setActiveSlashValue}
+            onSelect={insertSlashItem}
             onClose={() => setDismissedSlashValue(value)}
           />
         )}
@@ -622,6 +621,7 @@ export function PromptInput({
             <ComposerMentionDecorations
               value={value}
               slugMap={slugMap}
+              skills={skills}
               textareaRef={effectiveTextareaRef}
               wrapperRef={textareaWrapperRef}
               scrollTop={textareaScroll.top}
@@ -635,12 +635,10 @@ export function PromptInput({
                   value={value}
                   onChange={(e) => {
                     onChange(e.target.value);
-                    setDismissedSlashValue(null);
                     // Caret state needs to track value changes — onChange fires before selectionStart settles.
                     requestAnimationFrame(updateCaretPos);
                     // Any text edit clears the lockout from a previous Escape.
-                    mentionLockoutValueRef.current = null;
-                    mentionLockoutCaretRef.current = -1;
+                    setMenuLockout(null);
                   }}
                   onScroll={(e) => {
                     const nextTop = e.currentTarget.scrollTop;

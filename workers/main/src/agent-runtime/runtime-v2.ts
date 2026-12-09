@@ -12,7 +12,7 @@ import {
 } from "../image-tool-content";
 import { RuntimeApiError, v2RuntimeUrl } from "./runtime-api";
 import { v2CompactThresholdTokens, v2WireKeyScope } from "./model-routes";
-import { runtimeSystemPromptAppend } from "./run-gates";
+import { runtimeSystemPromptAppend, type WorkspaceAgentGuidance } from "./run-gates";
 
 const MAX_ATTACHMENTS = 20;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -169,6 +169,7 @@ export async function createV2ThreadAgent(
   context: ChatContextState,
   subject: string,
   model: string,
+  guidance: WorkspaceAgentGuidance,
   key = `chiridion-thread-${context.threadId}`,
   keyScope?: string | null,
   options: {
@@ -189,7 +190,7 @@ export async function createV2ThreadAgent(
     body: {
       model,
       ...(wireKeyScope ? { keyScope: wireKeyScope } : keyScope === null ? { keyScope: null } : {}),
-      instructions: runtimeSystemPromptAppend(env, context, "v2"),
+      instructions: runtimeSystemPromptAppend(env, context, guidance, "v2"),
       builtins: ["codemode", "web_search", "web_fetch", "human"],
       mcpServers: [{ name: RUNTIME_TOOL_SERVER, url, audience: url, auth: { type: "runtime" } }],
       toolIdentity: { subject, context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId } },

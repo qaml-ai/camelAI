@@ -5,6 +5,10 @@ import { RuntimeApiError, runtimeApi } from "../agent-runtime/runtime-api";
 import { v2AgentPath, v2Fetch } from "../agent-runtime/runtime-v2";
 import type { ChatEnv } from "../chat-thread/types";
 import type { DOEnv } from "./env";
+import * as workspaceGuidance from "./org/workspace-guidance";
+import { builtInSkillNames } from "../selfhost-agent-pack";
+import type { WorkspaceSkillInput } from "../../../../src/lib/workspace-skills";
+import type { WorkspaceGuidanceOrgStub } from "../../../../src/lib/workspace-agent-guidance.server";
 import {
   WorkspaceDO,
   type WorkspaceIntegrationAuthStatus,
@@ -1064,7 +1068,7 @@ export interface OrgSsoIdentityRecord {
  */
 
 // User Durable Object - one per user
-export class OrgDO extends DurableObject<DOEnv> {
+export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgStub {
   private sql: SqlStorage;
   private usageControlsInstance?: OrgUsageControls;
   private workerScriptsHasPreviewColumns = true;
@@ -2823,7 +2827,31 @@ export class OrgDO extends DurableObject<DOEnv> {
       this.ensureColumn("worker_scripts", "app_instance_id", "TEXT");
     }
 
-    const CURRENT_SCHEMA_VERSION = 58;
+    if (version < 59) {
+      // V59: workspace instructions and skills (identity/org/workspace-guidance.ts).
+      this.ensureColumn("workspaces", "guidance_revision", "INTEGER NOT NULL DEFAULT 0");
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS workspace_instructions (
+        workspace_id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`);
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS workspace_skills (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (workspace_id, name)
+      )`);
+      this.sql.exec("CREATE INDEX IF NOT EXISTS idx_workspace_skills_workspace ON workspace_skills(workspace_id, name)");
+    }
+
+    const CURRENT_SCHEMA_VERSION = 59;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -7713,6 +7741,73 @@ export class OrgDO extends DurableObject<DOEnv> {
     return result;
   }
 
+  async rememberToolConfirmation(key: string, fingerprint: string): Promise<string> {
+    const kv = this.ctx.storage.kv;
+    const prefix = "tool-confirmation:";
+    const now = Date.now();
+    type Entry = { fingerprint: string; expires: number };
+    // Advance a bounded sweep even when the earliest keys are long-lived.
+    const cursorKey = "tool-confirmation-sweep";
+    const startAfter = kv.get<string>(cursorKey);
+    let last: string | undefined;
+    for (const [storedKey, entry] of kv.list<Entry>({ prefix, ...(startAfter && { startAfter }), limit: 8 })) {
+      if (entry.expires <= now) kv.delete(storedKey);
+      last = storedKey;
+    }
+    if (last) kv.put(cursorKey, last);
+    else kv.delete(cursorKey);
+    const storedKey = prefix + key;
+    const entry = kv.get<Entry>(storedKey);
+    if (entry && entry.expires > now) return entry.fingerprint;
+    kv.put(storedKey, { fingerprint, expires: now + 24 * 60 * 60_000 });
+    return fingerprint;
+  }
+
+  async forgetToolConfirmation(key: string): Promise<void> {
+    this.ctx.storage.kv.delete("tool-confirmation:" + key);
+  }
+
+  #workspaceGuidanceContext() {
+    return { sql: this.sql, reservedSkillNames: builtInSkillNames(this.env), log: this.log.bind(this) };
+  }
+
+  // The settings routes and agent MCP entry authorize the caller before using these workspace guidance RPCs.
+  async getWorkspaceInstructions(workspaceId: string) {
+    return workspaceGuidance.getWorkspaceInstructions(this.#workspaceGuidanceContext(), workspaceId);
+  }
+
+  async setWorkspaceInstructions(workspaceId: string, content: string, actorId: string, expectedUpdatedAt: number | null) {
+    return this.ctx.storage.transactionSync(() => workspaceGuidance.setWorkspaceInstructions(this.#workspaceGuidanceContext(), workspaceId, content, actorId, expectedUpdatedAt));
+  }
+
+  async listWorkspaceSkills(workspaceId: string) {
+    return workspaceGuidance.listWorkspaceSkills(this.#workspaceGuidanceContext(), workspaceId);
+  }
+
+  async getWorkspaceSkill(workspaceId: string, skillId: string) {
+    return workspaceGuidance.getWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId);
+  }
+
+  async createWorkspaceSkill(workspaceId: string, input: WorkspaceSkillInput, actorId: string) {
+    return this.ctx.storage.transactionSync(() => workspaceGuidance.createWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, input, actorId));
+  }
+
+  async updateWorkspaceSkill(workspaceId: string, skillId: string, input: WorkspaceSkillInput, actorId: string, expectedUpdatedAt: number) {
+    return this.ctx.storage.transactionSync(() => workspaceGuidance.updateWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId, input, actorId, expectedUpdatedAt));
+  }
+
+  async deleteWorkspaceSkill(workspaceId: string, skillId: string, actorId: string) {
+    return this.ctx.storage.transactionSync(() => workspaceGuidance.deleteWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId, actorId));
+  }
+
+  async getWorkspaceAgentGuidance(workspaceId: string) {
+    return workspaceGuidance.getWorkspaceAgentGuidance(this.#workspaceGuidanceContext(), workspaceId);
+  }
+
+  async getWorkspaceSkillByName(workspaceId: string, name: string) {
+    return workspaceGuidance.getWorkspaceSkillByName(this.#workspaceGuidanceContext(), workspaceId, name);
+  }
+
   // ── Legacy Org Custom Domains ───────────────────────────────────────
 
   async setCustomDomain(
@@ -8964,6 +9059,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec("DELETE FROM invitations");
     this.sql.exec("DELETE FROM integrations");
     this.sql.exec("DELETE FROM integration_definitions");
+    this.sql.exec("DELETE FROM workspace_instructions");
+    this.sql.exec("DELETE FROM workspace_skills");
     this.sql.exec("DELETE FROM workspaces");
     this.sql.exec("DELETE FROM audit_log");
     this.sql.exec("DELETE FROM worker_scripts");
@@ -8980,6 +9077,10 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.threadGoals.purge();
     this.sql.exec("DELETE FROM thread_runtime");
     this.sql.exec("DELETE FROM thread_ui_state");
+    for (const prefix of ["guidance-apply:", "tool-confirmation:"]) {
+      for (const [key] of this.ctx.storage.kv.list({ prefix })) this.ctx.storage.kv.delete(key);
+    }
+    this.ctx.storage.kv.delete("tool-confirmation-sweep");
     this.sql.exec("DELETE FROM proxy_usage");
     this.sql.exec("DELETE FROM openai_subscription");
     // Nothing left to mirror: drop queued rows, then purge (and tombstone) the
@@ -9846,6 +9947,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     this.markMirrorDirty("thread", id);
     this.sql.exec("DELETE FROM thread_runtime WHERE thread_id = ?", id);
+    this.ctx.storage.kv.delete("guidance-apply:" + id);
     this.sql.exec("DELETE FROM thread_ui_state WHERE thread_id = ?", id);
     if (actorId) {
       this.log("thread_deleted", actorId, id, {
@@ -9963,6 +10065,53 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.sql.exec(
       "UPDATE thread_runtime SET pending_first_message = NULL WHERE thread_id = ? AND pending_first_message IS NOT NULL",
       threadId,
+    );
+  }
+
+  #recordGuidanceRevision(threadId: string, revision: string | null) {
+    this.sql.exec(
+      `UPDATE thread_runtime SET configured_json = json_patch(COALESCE(configured_json, '{}'), ?)
+       WHERE thread_id = ? AND agent_id IS NOT NULL`, JSON.stringify({ workspaceGuidance: revision }), threadId,
+    );
+  }
+
+  beginGuidanceApply(threadId: string, revision: number) {
+    const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, revision);
+    // Invalidate before issuing the write, including if its response is lost.
+    if (begin.proceed) this.#recordGuidanceRevision(threadId, "stale");
+    return begin;
+  }
+
+  endGuidanceApply(threadId: string, ticket: string, update?: ThreadRuntimeAgentUpdate, claimOnly = false) {
+    // Finish and record in the same transaction. The row may under-report the
+    // runtime's guidance (one extra reconfigure), but must never over-report it.
+    return this.ctx.storage.transactionSync(() => {
+      const clean = workspaceGuidance.endGuidanceApply(this.ctx.storage.kv, threadId, ticket);
+      if (update) {
+        if (!clean) update.configured = { ...update.configured, workspaceGuidance: "stale" };
+        if (claimOnly) {
+          const claim = this.claimThreadRuntimeAgent(threadId, update.agentId, update, update.runtimeVersion);
+          // A prewarm can upsert an agent that a concurrent send already claimed.
+          if (!claim?.claimed) return { clean, recorded: false };
+          const applied = update.configured?.workspaceGuidance;
+          if (claim.row.configured?.workspaceGuidance !== applied) {
+            this.#recordGuidanceRevision(threadId, typeof applied === "string" ? applied : null);
+          }
+        } else if (!this.setThreadRuntimeAgent(threadId, update)) {
+          return { clean, recorded: false };
+        }
+      } else if (!clean) {
+        this.#recordGuidanceRevision(threadId, "stale");
+      }
+      return { clean };
+    });
+  }
+
+  setThreadScratchVolume(threadId: string, agentId: string, volumeId: string) {
+    // A slow mount lookup must not overwrite a guidance apply with an older row snapshot.
+    this.sql.exec(
+      `UPDATE thread_runtime SET configured_json = json_set(COALESCE(configured_json, '{}'), '$.scratchVolumeId', ?),
+       updated_at = ? WHERE thread_id = ? AND agent_id = ?`, volumeId, Date.now(), threadId, agentId,
     );
   }
 

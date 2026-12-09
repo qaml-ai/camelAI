@@ -14,7 +14,7 @@ import { RUNTIME_TOOL_PREFIX as TOOL_PREFIX } from "../../../../src/lib/agent-ru
 export const RUNTIME_PROMPT_PREAMBLE = [
   "# camelAI tools on this runtime",
   "Your code tool is `codemode` (`js_exec` on older runtimes). Where the instructions, skills, tool descriptions or messages below say js_exec, use your code tool.",
-  `camelAI's tools are named ${TOOL_PREFIX}<tool> (for example ${TOOL_PREFIX}read, ${TOOL_PREFIX}deploy_project, ${TOOL_PREFIX}set_preview). Most ${TOOL_PREFIX}* tools and web_fetch run inside \`codemode\` (\`await tools.${TOOL_PREFIX}<tool>(args)\` / \`await tools.web_fetch(args)\`); web_search, ask_human, and human-interactive tools (${TOOL_PREFIX}prompt_app_secrets, ${TOOL_PREFIX}prompt_connection_setup, ${TOOL_PREFIX}delete_app, ${TOOL_PREFIX}delete_project, ${TOOL_PREFIX}delete_connection) are direct top-level tools.`,
+  `camelAI's tools are named ${TOOL_PREFIX}<tool> (for example ${TOOL_PREFIX}read, ${TOOL_PREFIX}deploy_project, ${TOOL_PREFIX}set_preview). Most ${TOOL_PREFIX}* tools and web_fetch run inside \`codemode\` (\`await tools.${TOOL_PREFIX}<tool>(args)\` / \`await tools.web_fetch(args)\`); web_search, ask_human, and human-interactive tools (${TOOL_PREFIX}prompt_app_secrets, ${TOOL_PREFIX}prompt_connection_setup, ${TOOL_PREFIX}delete_app, ${TOOL_PREFIX}delete_project, ${TOOL_PREFIX}delete_connection, ${TOOL_PREFIX}save_workspace_skill) are direct top-level tools.`,
   `Your code tool has no env bindings, connections object or network here: query or call a connection with ${TOOL_PREFIX}connections_query / ${TOOL_PREFIX}connections_invoke, drive a browser with ${TOOL_PREFIX}browser_launch / ${TOOL_PREFIX}browser_action, generate images or transcribe audio with ${TOOL_PREFIX}generate_image / ${TOOL_PREFIX}transcribe_audio, call a deployed app with ${TOOL_PREFIX}http_request, and read the web with web_fetch / web_search.`,
   [
     "There are two filesystems.",
@@ -33,6 +33,13 @@ export const RUNTIME_PROMPT_PREAMBLE = [
  * in a way existing threads must get: their next send re-sends them.
  */
 export const RUNTIME_PROMPT_VERSION = 8;
+
+export function runtimePromptConfiguration(workspaceGuidance: string | null) {
+  return {
+    promptVersion: RUNTIME_PROMPT_VERSION,
+    ...(workspaceGuidance === null ? {} : { workspaceGuidance }),
+  };
+}
 
 /** A run's configuration: a Pi model id (or the Codex forwarder's), its key scope, and its spend limit. */
 export interface RuntimeRunConfig {

@@ -74,6 +74,7 @@ describe("ChatThreadDO exporter: a thread in today's storage format", () => {
       })),
       getThreadRuntime: vi.fn(async () => null),
       setThreadUiState: vi.fn(async () => ({})),
+      getWorkspaceAgentGuidance: vi.fn(async () => ({ instructions: "", skills: [], revision: 0 })),
     };
 
     await runInDurableObject(stub, async (instance: any, state: DurableObjectState) => {

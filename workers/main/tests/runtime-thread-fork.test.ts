@@ -33,6 +33,7 @@ const forkCall = () => runtimeApiMock.mock.calls.find((call) => call[1] === "POS
 
 function fakeEnv() {
   const org = {
+    getWorkspaceAgentGuidance: vi.fn(async () => ({ instructions: "", skills: [], revision: 0 })),
     getThread: vi.fn(async () => ({ created_by: "u1" })),
     getThreadUiState: vi.fn(async () => ({ preview: { tabs: [{ kind: "app", scriptName: "shop", isPublic: true }], activeTabId: "app:shop" } })),
     setThreadUiState: vi.fn(async () => ({})),
@@ -63,6 +64,7 @@ beforeEach(() => {
 describe("forkRuntimeThread", () => {
   it("forks the source's agent through the fork point in one call, for the new thread, with its preview", async () => {
     const { env, org } = fakeEnv();
+    org.getWorkspaceAgentGuidance.mockResolvedValueOnce({ instructions: "Fork convention.", skills: [], revision: 1 });
     const result = await forkRuntimeThread(env, { source: SOURCE, target, forkEntryId: "rt:3" });
     expect(result).toMatchObject({ status: "forked", row: { threadId: "fork1", agentId: "agt_fork" } });
     expect(runtimeApiMock).toHaveBeenCalledTimes(1);
@@ -70,12 +72,14 @@ describe("forkRuntimeThread", () => {
     expect(path).toBe("/v1/agents/agt_src/fork");
     expect(body).toMatchObject({ key: "fork_fork1", name: "fork1", atMessage: 3, ttlSeconds: null, subject: "u1", context: { org: "org1", workspace: "ws1", thread: "fork1" } });
     expect(body.systemPromptAppend).toContain("Thread ID: fork1");
+    expect(body.systemPromptAppend).toContain("<workspace_instructions>\nFork convention.");
+    expect(org.getWorkspaceAgentGuidance).toHaveBeenCalledWith(target.workspaceId);
     expect(body.modelHeaders).toBeNull();
     expect(org.setThreadUiState).toHaveBeenCalledWith("fork1", { tabs: [{ kind: "app", scriptName: "shop", isPublic: true }], activeTabId: "app:shop" });
     expect(org.claimThreadRuntimeAgent).toHaveBeenCalledWith("fork1", "agt_fork", {
       model: "anthropic/claude-sonnet-5-5",
       keyScope: "org_org1",
-      configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION },
+      configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION, workspaceGuidance: expect.stringMatching(/^1:[a-f0-9]{16}$/) },
     });
   });
 

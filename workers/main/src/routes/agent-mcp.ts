@@ -5,7 +5,7 @@
  * (the runtime SDK) verifies the identity token the runtime signs for every
  * request (EdDSA, two minutes, audience = this URL). Its `context` is the
  * { org, workspace, thread } chiridion gave the agent at creation, and
- * `identity.user` (act ?? sub) is who is acting. Nothing is stored here: each
+ * `identity.user` (act ?? sub) is who is acting. Each
  * call is authorized against OrgDO and answered by a fresh
  * CodeModeToolsBinding scoped to that org/workspace/thread/user, the same
  * implementation js_exec's `tools.<name>()` calls use today.
@@ -13,8 +13,8 @@
 import { serveTools, type RuntimeIdentity } from "@camelai/run/server";
 import { InputRequired, type CallToolResult, type ToolContext, type ToolServer } from "@camelai/run";
 import { errorToObservabilityFields, recordObservabilityEvent } from "../observability.js";
-import { CODE_MODE_PI_PASSTHROUGH_TOOL_DEFINITIONS, CODE_MODE_TOOL_DEFINITIONS } from "../code-mode-tools.js";
-import type { CodeModeToolsProps } from "../code-mode-tools.js";
+import { changedToolConfirmation, CODE_MODE_PI_PASSTHROUGH_TOOL_DEFINITIONS, CODE_MODE_TOOL_DEFINITIONS } from "../code-mode-tools.js";
+import type { CodeModeToolsProps, DestructiveConfirmation } from "../code-mode-tools.js";
 import type { Env, RouteContext } from "../types.js";
 import { getOrgStub } from "../helpers/stubs.js";
 import { recordWorkspaceThreadStreaming } from "../thread-status.js";
@@ -30,7 +30,7 @@ import { v2RuntimeUrl } from "../agent-runtime/runtime-api.js";
 export const AGENT_MCP_EXCLUDED_TOOL_NAMES: ReadonlySet<string> = new Set<string>([]);
 
 /**
- * Destructive tools that confirm with the user first: over MCP the question
+ * Tools that confirm with the user first: over MCP the question
  * goes through the runtime (ctx.confirm, the turn waits), then the tool runs
  * preconfirmed.
  */
@@ -38,6 +38,7 @@ export const AGENT_MCP_CONFIRMED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "delete_app",
   "delete_project",
   "delete_connection",
+  "save_workspace_skill",
 ]);
 
 export const AGENT_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(
@@ -47,7 +48,7 @@ export const AGENT_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(
 );
 
 type ToolsBinding = {
-  describeDestructiveConfirmation(name: string, args: unknown): Promise<string | null>;
+  describeDestructiveConfirmation(name: string, args: unknown): Promise<DestructiveConfirmation | null>;
   callToolEnvelope(
     name: string,
     args: unknown,
@@ -220,6 +221,38 @@ function runningHeartbeat(env: Env, workspaceId: string, threadId: string | unde
   return () => clearInterval(timer);
 }
 
+async function callConfirmedTool(
+  env: Env, tools: ToolsFactory, props: CodeModeToolsProps, name: string, args: Record<string, unknown>, context: ToolContext,
+): Promise<CallToolResult> {
+  const org = getOrgStub(env, props.orgId);
+  const key = context.idempotencyKey;
+  // A resumed call describes the current state again. Keep the original fingerprint
+  // across InputRequired and clear it on terminal errors, even if description fails.
+  let forget = true;
+  try {
+    const description = await tools(props).describeDestructiveConfirmation(name, args);
+    forget = description?.fingerprint !== undefined;
+    if (description?.fingerprint !== undefined) {
+      const remembered = await org.rememberToolConfirmation(key, description.fingerprint);
+      if (remembered !== description.fingerprint) {
+        return toMcpResult({ ok: true, data: changedToolConfirmation(description.changedMessage) });
+      }
+    }
+    if (description && !await context.confirm(description.question)) {
+      const message = name === "save_workspace_skill" ? "Skill not saved." : "The user declined.";
+      return toMcpResult({ ok: true, data: { success: false, cancelled: true, message } });
+    }
+    return toMcpResult(await tools({
+      ...props, preconfirmed: true, ...(description?.fingerprint !== undefined && { confirmedFingerprint: description.fingerprint }),
+    }).callToolEnvelope(name, args));
+  } catch (error) {
+    if (error instanceof InputRequired) forget = false;
+    throw error;
+  } finally {
+    if (forget) await org.forgetToolConfirmation(key);
+  }
+}
+
 export function agentToolServer(env: Env, tools: ToolsFactory, version?: "v2"): ToolServer {
   return {
     listTools: agentMcpTools,
@@ -237,12 +270,7 @@ export function agentToolServer(env: Env, tools: ToolsFactory, version?: "v2"): 
       const stopHeartbeat = runningHeartbeat(env, props.workspaceId, props.threadId);
       try {
         if (AGENT_MCP_CONFIRMED_TOOL_NAMES.has(name)) {
-          // Ask first: everything before an ask runs again when the user answers.
-          const question = await tools(props).describeDestructiveConfirmation(name, args);
-          if (question && !await context.confirm(question)) {
-            return toMcpResult({ ok: true, data: { success: false, cancelled: true, message: "The user declined." } });
-          }
-          return toMcpResult(await tools({ ...scoped, preconfirmed: true }).callToolEnvelope(name, args));
+          return await callConfirmedTool(env, tools, scoped, name, args, context);
         }
         if (name === "prompt_app_secrets") {
           return await handlePromptAppSecrets(env, props, args, context);

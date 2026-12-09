@@ -10,9 +10,9 @@
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import { RuntimeApiError, runtimeApi } from "./runtime-api.js";
-import { runtimeSystemPromptAppend, type RuntimeAgentModel } from "./run-gates.js";
+import { loadWorkspaceAgentGuidance, runtimeSystemPromptAppend, type RuntimeAgentModel, type WorkspaceAgentGuidance } from "./run-gates.js";
 import { HOSTED_KEY_SCOPE, hostedModelHeaders } from "./key-scopes.js";
-import { RUNTIME_PROMPT_VERSION } from "./runtime-prompt.js";
+import { runtimePromptConfiguration } from "./runtime-prompt.js";
 import { v2AgentPath, v2Fetch, v2Json } from "./runtime-v2.js";
 
 export type RuntimeForkResult =
@@ -60,11 +60,14 @@ export async function forkRuntimeThread(
     : null;
   let agentId: string | null = null;
   try {
-    const thread = await org.getThread(target.threadId);
+    const [thread, guidance] = await Promise.all([
+      org.getThread(target.threadId),
+      loadWorkspaceAgentGuidance(env, target),
+    ]);
     const subject = thread?.created_by?.trim() || target.userId || null;
     agentId = isV2
-      ? await forkV2Agent(env, source.agentId, target, subject, index)
-      : await forkAgent(env, source.agentId, target, subject, index, agentModel);
+      ? await forkV2Agent(env, source.agentId, target, subject, index, guidance)
+      : await forkAgent(env, source.agentId, target, subject, index, guidance, agentModel);
     const preview = (await org.getThreadUiState(source.threadId))?.preview;
     if (preview?.tabs?.length) {
       await org.setThreadUiState(target.threadId, { tabs: preview.tabs, activeTabId: preview.activeTabId ?? null });
@@ -76,7 +79,7 @@ export async function forkRuntimeThread(
       ? {
         model: agentModel.model,
         keyScope: agentModel.keyScope,
-        configured: { thinkingLevel: agentModel.thinkingLevel, promptVersion: RUNTIME_PROMPT_VERSION },
+        configured: { thinkingLevel: agentModel.thinkingLevel, ...runtimePromptConfiguration(guidance.revision) },
       }
       : undefined);
     if (!claim) throw new Error("Thread not found");
@@ -101,6 +104,7 @@ async function forkV2Agent(
   context: ChatContextState,
   subject: string | null,
   atSeq: number,
+  guidance: WorkspaceAgentGuidance,
 ): Promise<string> {
   const forked = await v2Json<{ id?: unknown }>(env, `${v2AgentPath(sourceAgentId)}/fork`, {
     method: "POST",
@@ -108,7 +112,7 @@ async function forkV2Agent(
       key: `chiridion-thread-${context.threadId}`,
       atSeq,
       forkRepo: true,
-      instructions: runtimeSystemPromptAppend(env, context, "v2"),
+      instructions: runtimeSystemPromptAppend(env, context, guidance, "v2"),
       toolIdentity: {
         subject: subject || context.userId || "unknown",
         context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId },
@@ -132,6 +136,7 @@ async function forkAgent(
   context: ChatContextState,
   subject: string | null,
   atMessage: number,
+  guidance: WorkspaceAgentGuidance,
   agentModel: RuntimeAgentModel | null,
 ): Promise<string> {
   const forked = await runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(sourceAgentId)}/fork`, {
@@ -141,7 +146,7 @@ async function forkAgent(
     ttlSeconds: null,
     ...(subject ? { subject } : {}),
     context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId },
-    systemPromptAppend: runtimeSystemPromptAppend(env, context),
+    systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance),
     ...(agentModel ? { modelHeaders: agentModel.modelHeaders } : {}),
   }) as { id?: unknown };
   if (typeof forked?.id !== "string") throw new Error("Agent runtime returned no agent id");

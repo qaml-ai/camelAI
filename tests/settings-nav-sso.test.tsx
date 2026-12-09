@@ -14,6 +14,15 @@ describe("settings navigation SSO access", () => {
     expect(screen.getAllByRole("link", { name: "SSO" })).not.toHaveLength(0);
   });
 
+  it("shows workspace instructions and skills to regular members", () => {
+    render(<MemoryRouter><SettingsNav isOrgAdmin={false} /></MemoryRouter>);
+    for (const label of ["Instructions", "Skills"]) {
+      for (const link of screen.getAllByRole("link", { name: label })) {
+        expect(link).toHaveAttribute("href", "/settings/workspace/" + label.toLowerCase());
+      }
+    }
+  });
+
   it("hides SSO from regular organization members", () => {
     render(
       <MemoryRouter initialEntries={["/settings/profile"]}>

@@ -274,14 +274,14 @@ describe("destructive confirmations for the agent runtime", () => {
     });
     return { instance, deleteAppDeployment, askUserQuestion };
   }
-  type Describe = (this: unknown, name: string, args: Record<string, unknown>) => Promise<string | null>;
+  type Describe = (this: unknown, name: string, args: Record<string, unknown>) => Promise<{ question: string } | null>;
   const describeConfirmation = (CodeModeToolsExecutor.prototype as unknown as { describeDestructiveConfirmation: Describe })
     .describeDestructiveConfirmation;
 
   it("describes the question without deleting or asking in chat", async () => {
     const { instance, deleteAppDeployment, askUserQuestion } = deleteAppBinding();
     const question = await describeConfirmation.call(instance, "delete_app", { script_name: "shop" });
-    expect(question).toMatch(/Delete deployed app "shop"/);
+    expect(question).toEqual({ question: expect.stringMatching(/Delete deployed app "shop"/) });
     expect(deleteAppDeployment).not.toHaveBeenCalled();
     expect(askUserQuestion).not.toHaveBeenCalled();
   });

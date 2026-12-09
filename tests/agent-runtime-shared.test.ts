@@ -66,6 +66,11 @@ vi.mock("@/lib/runtime-threads.server", () => ({
 vi.mock("@/lib/wait-until", () => ({ waitUntil: vi.fn() }));
 const startRuntimeTurnMock = vi.fn();
 vi.mock("../workers/main/src/agent-runtime/thread-runtime", () => ({ startRuntimeTurn: startRuntimeTurnMock }));
+// A thread with no goal: the route's goal-aware send is a plain turn (goal mode has its own worker tests).
+vi.mock("../workers/main/src/agent-runtime/goal-mode", () => ({
+  goalAwareUserTurn: (env: unknown, input: unknown) => startRuntimeTurnMock(env, input),
+  startThreadGoal: vi.fn(),
+}));
 
 describe("POST /api/threads/:id/messages", () => {
   it("refuses a client message id the runtime would refuse", async () => {

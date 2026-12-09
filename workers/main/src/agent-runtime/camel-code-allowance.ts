@@ -85,6 +85,7 @@ export async function settleCamelCodeRuntimeTurn(
   clientMessageId: string,
   reservation: CamelCodeDailyMessageReservation | null,
   accepted: boolean,
+  goalRunId?: string,
 ): Promise<void> {
   if (!reservation) return;
   try {
@@ -93,6 +94,7 @@ export async function settleCamelCodeRuntimeTurn(
       clientMessageId,
       reservationId: reservation.reservationId,
       accepted,
+      goalRunId,
     }));
   } catch {
     recordCounterFailure(env, context, accepted ? "confirm" : "release");

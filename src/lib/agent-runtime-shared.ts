@@ -30,6 +30,16 @@ export function v2RuntimeConfigured(env: {
   );
 }
 
+type GoalModeEnv = Parameters<typeof v2RuntimeConfigured>[0] & { GOAL_MODE_ENABLED?: string };
+
+export function goalModeEnabled(env: GoalModeEnv): boolean {
+  return env.GOAL_MODE_ENABLED !== "0" && v2RuntimeConfigured(env);
+}
+
+export function goalUnavailableMessage(env: GoalModeEnv): string {
+  return v2RuntimeConfigured(env) ? "Goals are turned off right now." : "Goals aren't available on self-hosted camelAI yet.";
+}
+
 /**
  * Whether this deployment runs threads on the hosted agent runtime: either
  * CamelRun v2 (`AGENT_RUNTIME_V2_*`) or self-host v1 (`AGENT_RUNTIME_*`) is

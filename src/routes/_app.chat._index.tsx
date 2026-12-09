@@ -1,5 +1,6 @@
 import { chatGroupHref } from "@/lib/workspace-location";
 import { staleScopeResponse } from "@/lib/settings-scope";
+import { goalModeEnabled } from "@/lib/agent-runtime-shared";
 import { Suspense } from "react";
 import {
   Await,
@@ -616,6 +617,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   })();
 
   return {
+    goalModeEnabled: goalModeEnabled(env),
     workspaceId: workspaceId ?? null,
     orgSlug: authContext.currentOrg.slug,
     initialChatError: getDevChatInitialError(url.searchParams),
@@ -1023,6 +1025,7 @@ function ChatWelcomeContent({
     workspaceId,
     orgSlug,
     initialChatError,
+    goalModeEnabled: goalsEnabled,
     hostname,
     userId,
     userName,
@@ -1221,6 +1224,7 @@ function ChatWelcomeContent({
       )}
       <div className="flex min-h-0 flex-1 flex-col">
         <Chat
+          goalModeEnabled={goalsEnabled}
           workspaceId={workspaceId}
           hostname={hostname}
           orgSlug={orgSlug}

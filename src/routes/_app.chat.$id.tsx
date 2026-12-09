@@ -46,7 +46,7 @@ import { getOrg } from "@/lib/auth-do";
 import { getChatDebugFlags } from "@/lib/chat-debug-flags";
 import { shouldRevalidateActiveChatRoute } from "@/lib/chat-route-revalidation";
 import { resolveMessageAuthorDisplayName } from "@/lib/message-author";
-import { initialRuntimeRequestId } from "@/lib/agent-runtime-shared";
+import { goalModeEnabled, initialRuntimeRequestId } from "@/lib/agent-runtime-shared";
 import {
   saveChatGroupRename,
   type ChatGroupRenameInput,
@@ -519,6 +519,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const org = await getOrg(authEnv, threadContext.org_id);
 
     return {
+      goalModeEnabled: false,
       threadId: params.id,
       workspaceId: threadContext.workspace_id,
       chatData: await buildChatData(context, params.id, {
@@ -562,6 +563,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 
   if (!authContext.currentWorkspace?.id) {
     return {
+      goalModeEnabled: false,
       threadId: params.id,
       workspaceId: null,
       chatData: EMPTY_CHAT_DATA,
@@ -830,6 +832,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   );
 
   return {
+    goalModeEnabled: goalModeEnabled(env),
     threadId: params.id,
     workspaceId,
     chatData,
@@ -918,6 +921,7 @@ export default function ChatPage() {
     activeGroupId,
     moveChatGroups = [],
     chatDataSeed = EMPTY_CHAT_DATA,
+    goalModeEnabled: goalsEnabled,
     runtimeThread = false,
     initialSend = null,
   } = useLoaderData<typeof loader>();
@@ -1290,6 +1294,7 @@ export default function ChatPage() {
               readOnly={readOnly || readOnlyMove !== null}
               readOnlyNotice={readOnlyMove ? readOnlyMoveNotice(readOnlyMove.reason, readOnlyMove.truncated) : null}
               backend={displayBackend}
+              goalModeEnabled={goalsEnabled}
               runtimeSeed={isDisplayingLoaderThread ? resolvedChatData.runtime ?? null : null}
               initialSend={isDisplayingLoaderThread && !readOnly ? initialSend : null}
             />

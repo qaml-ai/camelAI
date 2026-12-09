@@ -73,6 +73,10 @@ export interface CloudflareEnv {
   CF_ZONE_ID?: string;
   CF_CUSTOM_HOSTNAME_FALLBACK?: string;
   CF_CUSTOM_HOSTNAME_CNAME_TARGET?: string;
+  GOAL_MODE_ENABLED?: string;
+  AGENT_RUNTIME_V2_TENANT?: string;
+  AGENT_RUNTIME_V2_API_TOKEN?: string;
+  AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET?: string;
   WORKER_BASE_URL: string;
   TOKEN_SIGNING_SECRET: string;
   INTEGRATION_SECRET_KEY: string;

@@ -1,7 +1,7 @@
 'use client';
 
 import { withScratchWorkspace } from "@/components/chat-file-preview/file-preview-urls";
-import { AlertCircle, Copy, Check, GitFork } from 'lucide-react';
+import { AlertCircle, Copy, Check, GitFork, Play, Target } from 'lucide-react';
 import type { AtMentionEntity, Message, ContentBlock, ToolResultBlock, ToolUseBlock, LlmModel, LlmProvider } from '@/types';
 import { Button } from '@/components/ui/button';
 import {
@@ -27,6 +27,7 @@ import {
   ChatApiErrorNotice,
 } from '@/components/chat-api-error-notice';
 import { isSupportedSlashCommand } from '@/lib/slash-commands';
+import { GOAL_COMMAND, parseGoalAutoMessage, parseGoalCommand } from '@/lib/thread-goal';
 import {
   getChatApiErrorPresentation,
 } from '@/lib/chat-api-errors';
@@ -104,12 +105,15 @@ const BARE_SLASH_COMMAND_REGEX = /^(\/\w[\w-]*)$/;
 
 const LOCAL_COMMAND_STDOUT_REGEX = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>$/;
 
-/** Extract raw text from content, stripping author prefix and system tags. */
-function extractRawText(content: string | ContentBlock[]): string {
-  const text = typeof content === 'string'
+function messageText(content: string | ContentBlock[]): string {
+  return typeof content === 'string'
     ? content
     : content.map(b => (b.type === 'text' ? b.text : '')).filter(Boolean).join('\n');
-  return stripSystemMessageTags(parseMessageAuthor(text).content);
+}
+
+/** Extract raw text from content, stripping author prefix and system tags. */
+function extractRawText(content: string | ContentBlock[]): string {
+  return stripSystemMessageTags(parseMessageAuthor(messageText(content)).content);
 }
 
 /** True when the message is the SDK's "[Request interrupted by user]" sentinel. */
@@ -267,6 +271,7 @@ export function userFacingContentToString(content: string | ContentBlock[]): str
 }
 interface ContentBlockRendererProps {
   content: string | ContentBlock[];
+  isGoalCommand?: boolean;
   messageId?: string;
   isStreaming?: boolean;
   workspaceId?: string;
@@ -278,6 +283,7 @@ interface ContentBlockRendererProps {
 
 export function ContentBlockRenderer({
   content,
+  isGoalCommand = false,
   messageId,
   isStreaming = false,
   workspaceId,
@@ -286,19 +292,29 @@ export function ContentBlockRenderer({
   llmProvider,
   threadModel,
 }: ContentBlockRendererProps) {
-  // String content - render as markdown
-  if (typeof content === 'string') {
-    const { displayText: displayContent, annotatedMentions } = prepareDisplayText(content);
-    if (!displayContent) return null;
+  function renderText(text: string, annotatedMentions: AnnotatedMentionRef[], startsGoal: boolean) {
     return (
-      <MarkdownRenderer
-        content={displayContent}
-        isStreaming={isStreaming}
-        workspaceId={workspaceId}
-        mentionSlugMap={mentionSlugMap}
-        annotatedMentions={annotatedMentions}
-      />
+      <>
+        {startsGoal && (
+          <span className="mr-1.5 inline-flex items-center gap-1 rounded-md border border-border/60 bg-background px-1.5 py-0.5 align-[-0.125em] text-xs font-medium text-muted-foreground">
+            <Target className="size-3" aria-hidden="true" />Goal
+          </span>
+        )}
+        <MarkdownRenderer
+          content={startsGoal ? text.slice(GOAL_COMMAND.length).trimStart() : text}
+          className={startsGoal ? 'inline [&>p:first-child]:inline' : undefined}
+          isStreaming={isStreaming}
+          workspaceId={workspaceId}
+          mentionSlugMap={mentionSlugMap}
+          annotatedMentions={annotatedMentions}
+        />
+      </>
     );
+  }
+
+  if (typeof content === 'string') {
+    const { displayText, annotatedMentions } = prepareDisplayText(content);
+    return displayText ? renderText(displayText, annotatedMentions, isGoalCommand) : null;
   }
 
   // Empty content
@@ -346,6 +362,7 @@ export function ContentBlockRenderer({
     }
   }
   const items: Array<{ kind: 'trace' | 'other'; node: ReactNode; key: string }> = [];
+  let goalTokenPending = isGoalCommand;
 
   content.forEach((block, index) => {
     if (block.type === 'text') {
@@ -369,16 +386,11 @@ export function ContentBlockRenderer({
         key: `text-${index}`,
         node: (
           <div className="max-w-none">
-            <MarkdownRenderer
-              content={displayText}
-              isStreaming={isStreaming}
-              workspaceId={workspaceId}
-              mentionSlugMap={mentionSlugMap}
-              annotatedMentions={annotatedMentions}
-            />
+            {renderText(displayText, annotatedMentions, goalTokenPending)}
           </div>
         ),
       });
+      goalTokenPending = false;
       return;
     }
 
@@ -668,6 +680,29 @@ function MessageBubbleBase({
   // ── Special user-role messages with distinct rendering ──
 
   if (message.role === 'user') {
+    const auto = parseGoalAutoMessage(messageText(message.content));
+    if (auto) {
+      const Icon = auto.kind === 'continue' ? Target : Play;
+      const label = auto.kind === 'continue'
+        ? `Kept going on its own · follow-up ${auto.iteration}`
+        : 'Goal resumed';
+      const tooltip = auto.kind === 'continue'
+        ? 'Sent automatically because the goal isn’t done yet.'
+        : 'The goal was resumed, so camelAI picked up where it left off.';
+      return (
+        <div className="flex justify-center pb-3 pt-1">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span role="note" tabIndex={0} className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs text-muted-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <Icon className="size-3.5" aria-hidden="true" />
+                {label}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>{tooltip}</TooltipContent>
+          </Tooltip>
+        </div>
+      );
+    }
     // "[Request interrupted by user]" → grey italic "Stopped by user"
     if (isInterruptMessage(displayContent)) {
       return (
@@ -744,6 +779,7 @@ function MessageBubbleBase({
 
     const previewRefs = uploadInfo.refs;
     const cleanedContent = uploadInfo.cleanContent;
+    const goalCommand = parseGoalCommand(userFacingContentToString(cleanedContent));
     const hasCleanContent = typeof cleanedContent === 'string'
       ? cleanedContent.length > 0
       : cleanedContent.length > 0;
@@ -774,6 +810,7 @@ function MessageBubbleBase({
             <CollapsibleUserMessage>
               <ContentBlockRenderer
                 content={cleanedContent}
+                isGoalCommand={!!goalCommand && 'objective' in goalCommand}
                 messageId={message.id}
                 workspaceId={workspaceId}
                 skillSheets={skillSheets}

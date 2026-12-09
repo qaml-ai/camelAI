@@ -277,7 +277,17 @@ export async function discoverOidcConfiguration(
       "OIDC provider does not support the authorization code flow",
     );
   }
-  if (!metadata.code_challenge_methods_supported?.includes("S256")) {
+  const pkceMethods = metadata.code_challenge_methods_supported;
+  // Microsoft Entra supports S256, but its v2 tenant discovery can omit the
+  // capability field. This only adjusts discovery: every authorization request
+  // still sends an S256 challenge, and code exchange still requires its verifier.
+  // https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow
+  const entraOmitsPkceMetadata =
+    pkceMethods === undefined &&
+    /^https:\/\/login\.microsoftonline\.com\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/v2\.0$/.test(
+      issuer,
+    );
+  if (!pkceMethods?.includes("S256") && !entraOmitsPkceMetadata) {
     throw new OidcProviderValidationError(
       "OIDC provider does not advertise PKCE S256 support",
     );

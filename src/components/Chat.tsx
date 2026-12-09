@@ -184,7 +184,7 @@ import {
 import { uploadWorkspaceFile } from "@/lib/workspace-upload.client";
 import { optimizeImageForUpload } from "@/lib/image-upload-resize.client";
 import { isManualCompactCommand } from "@/lib/slash-commands";
-import { parseGoalCommand } from "@/lib/thread-goal";
+import { parseGoalCommand, parseGoalMessage } from "@/lib/thread-goal";
 import { buildAppThreadFallbackTitle } from "@/lib/thread-title";
 import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";
 import { normalizeThreadPreviewUserMessage } from "@/lib/thread-preview";
@@ -387,6 +387,7 @@ interface ChatBaseProps {
    * unconnected, until the loader says the thread is there.
    */
   backend?: "runtime" | "pending";
+  goalModeEnabled?: boolean;
   /** A runtime thread's first-paint data from the loader. */
   runtimeSeed?: RuntimeThreadSeed | null;
   /**
@@ -721,6 +722,7 @@ export default function Chat({
   projects,
   onSnapshotChange,
   backend = "runtime",
+  goalModeEnabled = false,
   runtimeSeed = null,
   initialSend = null,
   welcomeData,
@@ -2880,6 +2882,7 @@ export default function Chat({
     [bumpFilePreviewKey, bumpIframeKey, setLocalPreviewSessionState],
   );
 
+  const [acceptedGoalThread, setAcceptedGoalThread] = useState<string | null>(null);
   const sendPendingMessageToAgent = useCallback(
     (message: Message, activeThreadId: string) => {
       const agent = chatAgentRef.current;
@@ -2916,6 +2919,7 @@ export default function Chat({
             return;
           }
           if (result.status === "accepted") {
+            if (parseGoalCommand(content)) setAcceptedGoalThread(activeThreadId);
             markPendingDeliveryDraftAccepted(clientMessageId);
             return;
           }
@@ -3438,13 +3442,20 @@ export default function Chat({
     isRunning: activeThreadRunningState.isRunning,
     lastMessage,
   });
+  const hasGoalMessage = useMemo(() => goalModeEnabled && piChat.messages.some(message => {
+    if (message.role !== "user") return false;
+    return typeof message.content === "string" ? !!parseGoalMessage(message.content)
+      : message.content.some(block => block.type === "text" && !!parseGoalMessage(block.text));
+  }), [goalModeEnabled, piChat.messages]);
   const threadGoal = useThreadGoal({
     threadId: threadId ?? null,
     workspaceId: resolvedWorkspaceId ?? null,
     initialGoal: runtimeSeed?.goal,
     running: loading || isStreaming || isAwaitingAssistant,
     transcriptKey: `${piChat.messages.length}:${pendingQuestion?.questionId ?? ""}`,
-    enabled: agentEnabled,
+    enabled: goalModeEnabled && agentEnabled,
+    hasGoalMessage,
+    sentGoal: !!threadId && acceptedGoalThread === threadId,
   });
   const turnSettled = deriveTurnSettled(lastMessage);
   const assistantTurnActive =
@@ -4799,6 +4810,7 @@ export default function Chat({
                   <GoalBar
                     key={threadGoal.goal.id}
                     goal={threadGoal.goal}
+                    possiblyStalled={threadGoal.possiblyStalled}
                     onAction={threadGoal.act}
                     onDismiss={threadGoal.dismiss}
                     pendingAction={threadGoal.pendingAction}
@@ -4916,7 +4928,7 @@ export default function Chat({
                   model={selectedThreadModel}
                 />
                 <PromptInput
-                  slashCommands
+                  slashCommands={goalModeEnabled}
                   className="shrink-0"
                   value={input}
                   onChange={setInput}
@@ -5061,7 +5073,7 @@ export default function Chat({
               startedAt={pendingNewChat.startedAt}
             />
           ) : (
-            <ComposerSlashCommandsContext.Provider value>
+            <ComposerSlashCommandsContext.Provider value={goalModeEnabled}>
               {/* Welcome Screen */}
               <div
                 className="flex-1 flex flex-col items-center px-4 py-8 relative overflow-y-auto"

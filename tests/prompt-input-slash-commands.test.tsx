@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { PromptInput, type PromptInputAutocompleteConfig } from '@/components/prompt-input';
+import { goalModeEnabled } from '@/lib/agent-runtime-shared';
 import { ComposerSlashCommandsContext } from '@/components/slash-command-menu';
 
 function Composer({ slashCommands, onSubmit = vi.fn(), autocomplete }: {
@@ -45,6 +46,17 @@ describe('PromptInput slash commands', () => {
     await user.keyboard(' ');
     expect(screen.queryByRole('option')).toBeNull();
   });
+  it.each(['welcome', 'thread'])('S2: the kill switch hides /goal in the %s composer', async composer => {
+    const user = userEvent.setup();
+    const enabled = goalModeEnabled({ GOAL_MODE_ENABLED: '0', WORKER_BASE_URL: 'https://camel.test',
+      AGENT_RUNTIME_V2_TENANT: 'tenant', AGENT_RUNTIME_V2_API_TOKEN: 'token', AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: 'secret' });
+    render(<ComposerSlashCommandsContext.Provider value={enabled}>
+      <Composer slashCommands={composer === 'thread' ? enabled : undefined} />
+    </ComposerSlashCommandsContext.Provider>);
+    await user.type(screen.getByRole('textbox'), '/goal');
+    expect(screen.queryByRole('option')).toBeNull();
+  });
+
   it('defaults to disabled and honors the welcome composer context', async () => {
     const user = userEvent.setup();
     const { rerender } = render(<Composer />);

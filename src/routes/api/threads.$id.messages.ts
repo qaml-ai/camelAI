@@ -1,8 +1,9 @@
 import type { ActionFunctionArgs } from "react-router";
 import { requestWorkspaceId, requireRuntimeThread } from "@/lib/runtime-threads.server";
 import { waitUntil } from "@/lib/wait-until";
-import { RUNTIME_REQUEST_ID } from "@/lib/agent-runtime-shared";
+import { goalModeEnabled, goalUnavailableMessage, RUNTIME_REQUEST_ID } from "@/lib/agent-runtime-shared";
 import { parseGoalCommand } from "@/lib/thread-goal";
+import { startRuntimeTurn } from "../../../workers/main/src/agent-runtime/thread-runtime";
 import { goalAwareUserTurn, startThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
 import { RuntimeApiError } from "../../../workers/main/src/agent-runtime/runtime-api";
 import { recordRuntimeSendFailure } from "../../../workers/main/src/agent-runtime/runtime-thread-telemetry";
@@ -41,6 +42,7 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
   );
   try {
     const command = parseGoalCommand(text);
+    if (command && !goalModeEnabled(env)) return Response.json({ status: "error", error: goalUnavailableMessage(env) });
     if (command && "error" in command) {
       const result = { status: "error", error: command.error } as const;
       recordRuntimeSendFailure(env, threadContext, "send", { result });
@@ -56,7 +58,7 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
       waitUntil,
     };
     const result = command ? await startThreadGoal(env, { ...input, objective: command.objective })
-      : await goalAwareUserTurn(env, input);
+      : row.goalId && goalModeEnabled(env) ? await goalAwareUserTurn(env, input) : await startRuntimeTurn(env, input);
     if (result.status !== "accepted") recordRuntimeSendFailure(env, threadContext, "send", { result });
     return Response.json(result);
   } catch (error) {

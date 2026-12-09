@@ -48,7 +48,7 @@ export type ScheduledTurnResult =
   | { status: "unmovable"; reason: UnmovableReason };
 
 /** Whether the agent is in a turn, which a scheduled run must not steer into. */
-export async function agentRunning(env: ChatEnv, agentId: string, runtimeVersion?: "v1" | "v2", replayV1RequestId?: string): Promise<boolean> {
+async function agentRunning(env: ChatEnv, agentId: string, runtimeVersion?: "v1" | "v2"): Promise<boolean> {
   if (runtimeVersion === "v2") {
     const path = v2AgentPath(agentId);
     const state = await v2Json<V2Agent>(env, path);
@@ -60,11 +60,10 @@ export async function agentRunning(env: ChatEnv, agentId: string, runtimeVersion
     return runs.length > 0;
   }
   const state = await runtimeApi(env, "GET", `/v1/agents/${encodeURIComponent(agentId)}/state`) as {
-    requests?: Array<{ id?: string; state?: string; method?: string }>;
+    requests?: Array<{ state?: string; method?: string }>;
   } | null;
   return (state?.requests ?? []).some((request) =>
-    request.state === "running" && ["prompt", "continue", "resume"].includes(request.method ?? "") &&
-    (!replayV1RequestId || request.id !== replayV1RequestId));
+    request.state === "running" && ["prompt", "continue", "resume"].includes(request.method ?? ""));
 }
 
 /**

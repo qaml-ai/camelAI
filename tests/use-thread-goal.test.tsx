@@ -66,28 +66,38 @@ describe('useThreadGoal', () => {
     expect(result.current.goal).toEqual(goal);
   });
 
-  it('R5: polls quickly 15 times, then every 30 seconds while visible for up to ten minutes', async () => {
-    const { rerender } = renderHook(useThreadGoal, { initialProps: options });
-    await tick(60_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(16); // mount + 15 polls
+  it('S4: polls active goals every 30 seconds only in a visible tab', async () => {
+    const { result } = renderHook(useThreadGoal, { initialProps: { ...options, running: true } });
+    fetchGoal.mockImplementation(async () => Response.json({ goal, possiblyStalled: true }));
     await tick(29_999);
-    expect(fetchGoal).toHaveBeenCalledTimes(16);
+    expect(fetchGoal).toHaveBeenCalledTimes(1);
     await tick(1);
-    expect(fetchGoal).toHaveBeenCalledTimes(17);
+    expect(fetchGoal).toHaveBeenCalledTimes(2);
+    expect(result.current.possiblyStalled).toBe(true);
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
-    await tick(60_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(17);
-    visibility.mockReturnValue('visible');
-    await tick(510_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(34);
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
     await tick(90_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(34);
-    rerender({ ...options, running: true });
+    expect(fetchGoal).toHaveBeenCalledTimes(2);
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    fetchGoal.mockResolvedValueOnce(Response.json({ goal: { ...goal, status: 'paused' } }));
+    await tick(30_000);
+    expect(fetchGoal).toHaveBeenCalledTimes(4);
     await tick(60_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(35);
-    rerender(options);
-    await tick(8_000);
-    expect(fetchGoal).toHaveBeenCalledTimes(38);
+    expect(fetchGoal).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(['sentGoal', 'hasGoalMessage'] as const)('S3: no requests until a goal is known through %s', async signal => {
+    const initialProps: typeof options = { ...options, initialGoal: null };
+    const { result, rerender } = renderHook(useThreadGoal, { initialProps });
+    await tick(90_000);
+    rerender({ ...initialProps, running: true, transcriptKey: '1:' });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await result.current.refresh(); });
+    await tick(300);
+    expect(fetchGoal).not.toHaveBeenCalled();
+    rerender({ ...initialProps, [signal]: true });
+    await tick(300);
+    expect(fetchGoal).toHaveBeenCalledOnce();
   });
 
   it('pauses optimistically and restores the goal when the POST fails', async () => {
@@ -170,7 +180,7 @@ describe('useThreadGoal', () => {
     expect(result.current.goal).toBeNull();
   });
 
-  it('coalesces reads requested during a POST and keeps the latest result while disabled', async () => {
+  it('coalesces reads requested during a POST and hides the goal while disabled', async () => {
     const { result, rerender } = renderHook(useThreadGoal, { initialProps: options });
     const post = Promise.withResolvers<Response>();
     fetchGoal.mockReturnValueOnce(post.promise);
@@ -187,6 +197,6 @@ describe('useThreadGoal', () => {
     rerender({ ...options, enabled: false });
     await tick(8_000);
     expect(fetchGoal).toHaveBeenCalledTimes(2);
-    expect(result.current.goal).toEqual(completed);
+    expect(result.current.goal).toBeNull();
   });
 });

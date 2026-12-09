@@ -695,9 +695,11 @@ export function useRuntimeThread(options: {
         }
         return result;
       }
-      case "requestStop":
-        await postJson(`${base}/stop${query}`);
+      case "requestStop": {
+        const stopped = await postJson(`${base}/stop${query}`);
+        if (!stopped.ok) toast.error(typeof stopped.data?.error === "string" ? stopped.data.error : "Could not stop camelAI.");
         return undefined;
+      }
       case "answerQuestion": {
         const [questionId, answers] = args as [string, Record<string, unknown>];
         const input = (viewRef.current.pendingInputs as RuntimeInput[]).find((entry) => entry.id === questionId);

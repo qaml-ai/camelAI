@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils';
 
 interface GoalBarProps {
   goal: ThreadGoal;
+  possiblyStalled?: boolean;
   onAction(action: ThreadGoalAction): Promise<void>;
   onDismiss(): Promise<void>;
   pendingAction: ThreadGoalAction | 'dismiss' | null;
@@ -40,9 +41,9 @@ const actions = {
   },
 };
 
-export function GoalBar({ goal, onAction, onDismiss, pendingAction, className }: GoalBarProps) {
+export function GoalBar({ goal, possiblyStalled, onAction, onDismiss, pendingAction, className }: GoalBarProps) {
   const [open, setOpen] = useState(false);
-  const view = goalBarView(goal);
+  const view = goalBarView(goal, { possiblyStalled });
   const { status, reason } = goal;
   const previous = useRef({ status, reason });
   useEffect(() => {

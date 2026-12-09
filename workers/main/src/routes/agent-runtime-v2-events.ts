@@ -1,3 +1,4 @@
+import { goalModeEnabled } from "../../../../src/lib/agent-runtime-shared";
 import { handleGoalRunEvent, type GoalRunEvent } from "../agent-runtime/goal-mode";
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
 import { RuntimeApiError } from "../agent-runtime/runtime-api.js";
@@ -219,16 +220,18 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
         return Response.json({ error: "Unsupported v2 thread event" }, { status: 400 });
       }
     }
-    // A previous delivery can finish bookkeeping and then fail to start the continuation.
-    const outcomes: Record<string, GoalRunEvent["outcome"] | undefined> = {
-      "run.started": "started", "run.resumed": "resumed", "run.completed": "completed",
-      "run.failed": code === "run_spend_limit_exceeded" || code === "spend_limit_exceeded" || RUNTIME_FUNDING_ERROR_CODES.has(code)
-        ? "spend_limit" : "failed",
-      "run.cancelled": "cancelled", "run.input_required": "input_required",
-    };
-    const outcome = outcomes[text(event.type)];
-    if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor,
-      runId: text(usage?.runId), createdAt: event.createdAt, runtimeVersion: "v2", outcome, code, detail: outcome === "spend_limit" ? failedDetail : undefined });
+    if (runtime.goalId && goalModeEnabled(env)) {
+      // A previous delivery can finish bookkeeping and then fail to start the continuation.
+      const outcomes: Record<string, GoalRunEvent["outcome"] | undefined> = {
+        "run.started": "started", "run.resumed": "resumed", "run.completed": "completed",
+        "run.failed": code === "run_spend_limit_exceeded" || code === "spend_limit_exceeded" || RUNTIME_FUNDING_ERROR_CODES.has(code)
+          ? "spend_limit" : "failed",
+        "run.cancelled": "cancelled", "run.input_required": "input_required",
+      };
+      const outcome = outcomes[text(event.type)];
+      if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor,
+        runId: text(usage?.runId), createdAt: event.createdAt, outcome, code, detail: outcome === "spend_limit" ? failedDetail : undefined });
+    }
     return new Response(null, { status: 204 });
   }
   return recordUsageEvent(env, event, runtime.keyScope ?? HOSTED_KEY_SCOPE);

@@ -111,7 +111,7 @@ export async function authorizeRuntimeIdentity(
     workspaceId,
     threadId,
     userId,
-    runId: identity.requestId ?? undefined,
+    ...(version === "v2" && access.runtime?.goalId ? { runId: identity.requestId ?? undefined } : {}),
   };
 }
 

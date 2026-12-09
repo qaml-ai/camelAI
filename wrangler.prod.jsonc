@@ -34,6 +34,7 @@
   "routes": [{ "pattern": "camelai.dev", "custom_domain": true }],
   "vpc_services": [],
   "vars": {
+    "GOAL_MODE_ENABLED": "1",
     // Integration key ring write kid (src/lib/integration-crypto.ts). Empty = legacy
     // sealing. Set only after INTEGRATION_KEYRING is on every dispatcher AND main.
     "INTEGRATION_KEY_PRIMARY": "",

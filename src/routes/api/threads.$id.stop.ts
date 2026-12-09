@@ -14,18 +14,27 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
   }
   const { env, row, context: threadContext } = await requireRuntimeThread(request, context, params.id, requestWorkspaceId(request));
   if (row.agentId) await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
-  let paused = false;
-  try {
-    const goal = await env.ORG.get(env.ORG.idFromName(threadContext.orgId)).getThreadGoal(threadContext.threadId);
-    if (goal?.status === "active" || goal?.status === "blocked") {
-      paused = !!await pauseThreadGoal(env, threadContext, "stopped", goal);
+  if (row.goalId) {
+    const org = env.ORG.get(env.ORG.idFromName(threadContext.orgId));
+    let sawPausableGoal = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const goal = await org.getThreadGoal(threadContext.threadId);
+        if (goal?.status !== "active" && goal?.status !== "blocked") break;
+        sawPausableGoal = true;
+        if (await pauseThreadGoal(env, threadContext, "stopped", goal)) break;
+      } catch {
+        // Retry a failed read/write with the latest goal, just like a lost epoch race.
+      }
+      if (attempt === 1) {
+        const { orgId, workspaceId, threadId, userId } = threadContext;
+        recordErrorEvent(env, { event: "goal_stop_pause_failed", component: "goal_mode", operation: "stop", status: "failed",
+          orgId, workspaceId, threadId, userId, error: null });
+        return Response.json({ error: "camelAI stopped, but the goal couldn't be paused. Pause it from the goal bar." }, { status: 500 });
+      }
     }
-  } catch {
-    const { orgId, workspaceId, threadId, userId } = threadContext;
-    recordErrorEvent(env, { event: "goal_stop_pause_failed", component: "goal_mode", operation: "stop", status: "failed",
-      orgId, workspaceId, threadId, userId, error: null });
+    // Cover a continuation admitted between the abort and the pause.
+    if (sawPausableGoal && row.agentId) await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
   }
-  // A continuation admitted after the first abort can already be running when the goal pauses.
-  if (paused && row.agentId) await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
   return Response.json({ stopped: !!row.agentId });
 }

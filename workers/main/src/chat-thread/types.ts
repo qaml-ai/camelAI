@@ -102,6 +102,7 @@ export interface ChatEnv extends WorkspaceFilesystemEnv {
   AGENT_RUNTIME_TENANT?: string;
   AGENT_RUNTIME_API_TOKEN?: string;
   AGENT_RUNTIME_DEFINITION?: string;
+  GOAL_MODE_ENABLED?: string;
   AGENT_RUNTIME_V2_TENANT?: string;
   AGENT_RUNTIME_V2_API_TOKEN?: string;
   AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET?: string;

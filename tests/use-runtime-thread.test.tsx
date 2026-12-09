@@ -412,6 +412,15 @@ describe("useRuntimeThread", () => {
     expect(fetchCalls.at(-1)).toMatchObject({ url: "/api/threads/t1/stop?workspaceId=w1", method: "POST" });
   });
 
+  it("S6: Stop shows the server's pause error", async () => {
+    const error = "camelAI stopped, but the goal couldn't be paused. Pause it from the goal bar.";
+    responses["/api/threads/t1/stop"] = { error };
+    statuses["/api/threads/t1/stop"] = 500;
+    const { result } = mount();
+    await act(async () => { await result.current.client.call("requestStop"); });
+    expect(toastError).toHaveBeenCalledWith(error);
+  });
+
   it("shows a refused first message as the turn's error until the thread has an agent", async () => {
     const refused = { ...seed, agentId: null, token: null, url: null, expiresAt: null, page: null, startError: { id: "rt-start:5", error: "LLM usage limit reached." } };
     const { callbacks } = mount(refused);

@@ -24,7 +24,7 @@ import { recordRuntimeMigration, recordRuntimePromotionFailure, recordRuntimeTok
 import { classifyMove, migrateThreadToRuntime, type UnmovableReason } from "../../workers/main/src/agent-runtime/thread-migration";
 import type { ChatThreadReadOnlyHistory } from "../../workers/main/src/chat-thread-do";
 import { normalizePreviewTabs } from "../../workers/main/src/chat-thread/preview-state";
-import { requireSameOriginJson, runtimeReadProxyBase, startErrorStillCurrent } from "@/lib/agent-runtime-shared";
+import { goalModeEnabled, requireSameOriginJson, runtimeReadProxyBase, startErrorStillCurrent } from "@/lib/agent-runtime-shared";
 import { v2HistoryPage } from "../../workers/main/src/agent-runtime/v2-thread-read";
 
 export interface RuntimeThreadAccess {
@@ -156,10 +156,10 @@ export async function loadRuntimeThreadSeed(
       : Promise.resolve({ token: null, page: null, error: null }),
     runtimeStartError(org, input.threadId),
     // The goal bar refetches on its own; a failed read must not fail the page.
-    org.getThreadGoal(input.threadId).catch((error: unknown) => {
+    row.goalId && goalModeEnabled(env) ? org.getThreadGoal(input.threadId).catch((error: unknown) => {
       console.warn("[runtime-thread] could not read the thread's goal for the page seed", error);
       return null;
-    }),
+    }) : null,
   ]);
   const { tabs: previewTabs, activeTabId } = normalizePreviewTabs(
     uiState?.preview?.tabs,

@@ -9,11 +9,14 @@ interface ThreadGoalOptions {
   running: boolean;
   transcriptKey: string;
   enabled: boolean;
+  hasGoalMessage?: boolean;
+  sentGoal?: boolean;
 }
 
 type PendingAction = ThreadGoalAction | 'dismiss' | null;
 
 interface ThreadGoalControls {
+  possiblyStalled: boolean;
   goal: ThreadGoal | null;
   pendingAction: PendingAction;
   act(action: ThreadGoalAction): Promise<void>;
@@ -22,6 +25,7 @@ interface ThreadGoalControls {
 }
 
 interface GoalResponse {
+  possiblyStalled?: boolean;
   goal: ThreadGoal | null;
   turn?: { status: 'accepted' } | { status: 'busy' | 'error'; error: string };
 }
@@ -36,15 +40,17 @@ function resumeRequestId(): string {
   return 'goal-resume-' + Array.from(bytes, (byte) => (byte % 36).toString(36)).join('');
 }
 
-export function useThreadGoal({ threadId, workspaceId, initialGoal, running, transcriptKey, enabled }: ThreadGoalOptions): ThreadGoalControls {
+export function useThreadGoal({ threadId, workspaceId, initialGoal, running, transcriptKey, enabled, hasGoalMessage, sentGoal }: ThreadGoalOptions): ThreadGoalControls {
   const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
   const endpoint = threadId ? `/api/threads/${encodeURIComponent(threadId)}/goal${query}` : null;
-  const url = enabled ? endpoint : null;
+  const url = enabled && (initialGoal || hasGoalMessage || sentGoal) ? endpoint : null;
   const [goal, setGoal] = useState(initialGoal ?? null);
+  const [possiblyStalled, setPossiblyStalled] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [source, setSource] = useState(endpoint);
   if (source !== endpoint) {
     setSource(endpoint);
+    setPossiblyStalled(false);
     setGoal(initialGoal ?? null);
     setPendingAction(null);
   }
@@ -67,7 +73,7 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
   }, [endpoint]);
 
   const refresh = useCallback(async () => {
-    if (!url || url !== currentUrl.current) return;
+    if (!url || url !== currentUrl.current || document.visibilityState !== 'visible') return;
     // A refresh requested during a write must read the result of that write.
     if (posting.current) {
       refreshAfterPost.current = true;
@@ -76,7 +82,10 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
     const request = ++sequence.current;
     try {
       const result = await readGoalResponse(await fetch(url, { credentials: 'same-origin' }));
-      if (request === sequence.current) setGoal(result.goal);
+      if (request === sequence.current) {
+        setGoal(result.goal);
+        setPossiblyStalled(result.possiblyStalled === true);
+      }
     } catch (error) {
       if (request === sequence.current) console.warn('Couldn’t fetch the thread goal.', error);
     }
@@ -88,34 +97,25 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
     return () => window.clearTimeout(timer);
   }, [url, refresh, running, transcriptKey]);
 
+  const active = goal?.status === 'active';
   useEffect(() => {
     if (!url) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearInterval(timer);
+      if (active && document.visibilityState === 'visible') timer = window.setInterval(() => void refresh(), 30_000);
+    };
     const onVisibilityChange = () => {
+      schedule();
       if (document.visibilityState === 'visible') void refresh();
     };
+    schedule();
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [url, refresh]);
-
-  const idleGoalId = !running && goal?.status === 'active' ? goal.id : null;
-  useEffect(() => {
-    if (!url || !idleGoalId) return;
-    let polls = 0;
-    let slowPollDeadline = 0;
-    let timer: number;
-    const poll = () => {
-      if (polls < 15) {
-        void refresh();
-        if (++polls === 15) slowPollDeadline = Date.now() + 600_000;
-      } else {
-        if (Date.now() > slowPollDeadline) return;
-        if (document.visibilityState === 'visible') void refresh();
-      }
-      timer = window.setTimeout(poll, polls < 15 ? 4_000 : 30_000);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-    timer = window.setTimeout(poll, 4_000);
-    return () => window.clearTimeout(timer);
-  }, [url, refresh, idleGoalId]);
+  }, [url, refresh, active]);
 
   const update = useCallback(async (action: Exclude<PendingAction, null>) => {
     if (!url || url !== currentUrl.current || !goal || posting.current) return;
@@ -140,6 +140,7 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
       const result: GoalResponse = response.status === 409 ? await response.json() : await readGoalResponse(response);
       if (request !== sequence.current) return;
       setGoal(result.goal);
+      setPossiblyStalled(false);
       if (response.status === 409) return;
       if (action === 'resume' && result.turn) {
         if (result.turn.status === 'accepted') resumeIntent.current = null;
@@ -163,7 +164,8 @@ export function useThreadGoal({ threadId, workspaceId, initialGoal, running, tra
   }, [url, goal, refresh]);
 
   return {
-    goal,
+    goal: enabled ? goal : null,
+    possiblyStalled,
     pendingAction,
     act: update,
     dismiss: () => update('dismiss'),

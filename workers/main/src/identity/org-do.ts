@@ -706,6 +706,7 @@ export interface CreateThreadOptions {
 
 /** A direct runtime thread (plans/runtime-threads-direct.md): its agent, once created, and the configuration last applied. */
 export interface ThreadRuntimeRecord {
+  goalId: string | null;
   threadId: string;
   runtimeVersion?: "v2";
   agentId: string | null;
@@ -743,6 +744,7 @@ export interface ThreadUiStateRecord {
 }
 
 type ThreadRuntimeRow = {
+  goal_id: string | null;
   thread_id: string;
   runtime_version: "v1" | "v2";
   agent_id: string | null;
@@ -767,6 +769,7 @@ function parseJsonObject(text: string | null): Record<string, unknown> | null {
 function threadRuntimeRecord(row: ThreadRuntimeRow): ThreadRuntimeRecord {
   return {
     threadId: row.thread_id,
+    goalId: row.goal_id,
     ...(row.runtime_version === "v2" ? { runtimeVersion: "v2" } : {}),
     agentId: row.agent_id,
     model: row.model,
@@ -1349,9 +1352,9 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
   }
 
-  getThreadGoal(threadId: string, run?: { id: string; v1Started: boolean }) {
-    if (run) this.expireGoalReplacements(threadId, Date.now());
-    return run ? this.threadGoals.getForEvent(threadId, run) : this.threadGoals.get(threadId);
+  getThreadGoal(threadId: string, runId?: string) {
+    if (runId) this.expireGoalReplacements(threadId, Date.now());
+    return runId ? this.threadGoals.getForEvent(threadId, runId) : this.threadGoals.get(threadId);
   }
 
   startThreadGoal(input: Parameters<OrgThreadGoals["start"]>[0]) {
@@ -1371,16 +1374,8 @@ export class OrgDO extends DurableObject<DOEnv> {
     this.threadGoals.finishEnd(key);
   }
 
-  getThreadGoalStallCandidate(threadId: string, now: number) {
-    this.expireGoalReplacements(threadId, now);
-    const candidate = this.threadGoals.stallCandidate(threadId, now);
-    if (!candidate) return null;
-    const runtime = this.getThreadRuntime(threadId);
-    return { goal: candidate.goal, agentId: runtime?.agentId, runtimeVersion: runtime?.runtimeVersion ?? "v1" as const };
-  }
-
-  pauseStalledThreadGoal(key: Parameters<OrgThreadGoals["pauseIfStillStalled"]>[0]) {
-    return this.threadGoals.pauseIfStillStalled(key);
+  getThreadGoalView(threadId: string, now: number) {
+    return this.threadGoals.view(threadId, now);
   }
 
   finishThreadGoalStart(input: Parameters<OrgThreadGoals["finishStart"]>[0]) {
@@ -2804,6 +2799,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     }
 
     if (version < 57) {
+      this.ensureColumn("thread_runtime", "goal_id", "TEXT");
       OrgThreadGoals.ensureSchema(this.sql);
     }
 
@@ -9860,7 +9856,7 @@ export class OrgDO extends DurableObject<DOEnv> {
   getThreadRuntime(threadId: string): ThreadRuntimeRecord | null {
     const row = this.sql
       .exec<ThreadRuntimeRow>(
-        "SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at FROM thread_runtime WHERE thread_id = ?",
+        "SELECT thread_id, goal_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at FROM thread_runtime WHERE thread_id = ?",
         threadId,
       )
       .toArray()[0];
@@ -10016,7 +10012,7 @@ export class OrgDO extends DurableObject<DOEnv> {
     const size = Math.max(1, Math.min(Math.floor(limit) || 1, 200));
     return this.sql
       .exec<ThreadRuntimeRow>(
-        `SELECT thread_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at
+        `SELECT thread_id, goal_id, runtime_version, agent_id, model, key_scope, configured_json, pending_first_message, created_at, updated_at
          FROM thread_runtime
          WHERE runtime_version = 'v2' AND agent_id IS NOT NULL AND configured_json LIKE '%"migratedFromV1AgentId"%' AND thread_id > ?
          ORDER BY thread_id LIMIT ?`,

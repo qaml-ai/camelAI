@@ -73,8 +73,10 @@ export interface RuntimeThreadSender {
 }
 
 type AcceptedRuntimeTurn = {
-  status: "accepted"; requestId: string; runId: string; runStatus: V2Run["status"]; agentId: string; fallback: ThreadModelFallback | null;
+  status: "accepted"; requestId: string; agentId: string; fallback: ThreadModelFallback | null;
+  runId?: string; runStatus?: V2Run["status"];
 };
+export type V2TurnReceipt = AcceptedRuntimeTurn & { runId: string; runStatus: V2Run["status"] };
 
 export type RuntimeTurnResult =
   | AcceptedRuntimeTurn
@@ -621,7 +623,7 @@ type RuntimeTurnInput = {
   skipCamelCodeAllowance?: boolean;
   beforeSubmit?(): Promise<void>;
   /** Release the allowance when the caller cancels a superseded turn. */
-  afterAccepted?(result: AcceptedRuntimeTurn): Promise<boolean>;
+  afterAccepted?(result: V2TurnReceipt): Promise<boolean>;
   allowModelFallback?: boolean;
   waitUntil(promise: Promise<unknown>): void;
 };
@@ -764,13 +766,7 @@ async function sendRuntimeTurn(
         state: ["completed", "failed", "cancelled"].includes(result.status) ? "completed" : result.status,
       }))
       : await timed(timings, "prompt", () => {
-        // runtimeApi may retry a definite 503. Recheck admission immediately before each POST.
-        const submit: typeof fetch = async (url, init) => {
-          promptStarted = false;
-          if (input.beforeSubmit) await input.beforeSubmit();
-          promptStarted = true;
-          return fetch(url, init);
-        };
+        promptStarted = true;
         return runtimeApi(env, "POST", `/v1/agents/${encodeURIComponent(id)}/prompt`, {
           text: promptText,
           ...(attached.length > 0 ? { files: attached } : {}),
@@ -786,7 +782,7 @@ async function sendRuntimeTurn(
           whileRunning: "steer",
           // On the message and on the run's webhook events (routes/agent-runtime-events.ts).
           metadata: runtimeMessageMetadata(context, input.source ?? "web"),
-        }, {}, submit);
+        });
       }) as { id?: unknown; state?: unknown; steeredInto?: unknown };
   } catch (error) {
     // A failure before sending, or a definite runtime refusal, consumed no
@@ -803,13 +799,10 @@ async function sendRuntimeTurn(
   }
   const requestId = typeof request?.id === "string" ? request.id : input.clientMessageId;
   const finished = request?.state === "completed" && !request.steeredInto;
-  const result: AcceptedRuntimeTurn = {
-    status: "accepted",
-    runId: request?.runId ?? (typeof request?.steeredInto === "string" ? request.steeredInto : requestId),
-    runStatus: request?.runStatus ?? (finished ? "completed" : "running"),
-    requestId, agentId, fallback: run.fallback,
-  };
-  const accepted = input.afterAccepted ? await input.afterAccepted(result) : true;
+  const acceptedTurn: AcceptedRuntimeTurn = { status: "accepted", requestId, agentId, fallback: run.fallback };
+  const receipt = usedV2 && request.runId && request.runStatus
+    ? { ...acceptedTurn, runId: request.runId, runStatus: request.runStatus } : null;
+  const accepted = receipt && input.afterAccepted ? await input.afterAccepted(receipt) : true;
   input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, accepted));
   // v2 fallbacks are per-turn: preserve the picker so replenished credits
   // restore the chosen model. v1 retains its accepted-fallback persistence.
@@ -850,7 +843,7 @@ async function sendRuntimeTurn(
       }),
     );
   }
-  return result;
+  return receipt ?? acceptedTurn;
 }
 
 /** Thread titles and first-message bookkeeping, as ChatThreadDO does them, without its live state. */

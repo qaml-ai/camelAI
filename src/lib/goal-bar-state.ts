@@ -22,7 +22,7 @@ function followUps(count: number): string {
   return count === 1 ? '1 automatic follow-up' : `${count} automatic follow-ups`;
 }
 
-export function goalBarView(goal: ThreadGoal): GoalBarView {
+export function goalBarView(goal: ThreadGoal, { possiblyStalled = false } = {}): GoalBarView {
   const { iterations, maxIterations } = goal;
   const common = {
     progressLabel: null,
@@ -34,6 +34,10 @@ export function goalBarView(goal: ThreadGoal): GoalBarView {
   };
   switch (goal.status) {
     case 'active': {
+      if (possiblyStalled) return {
+        ...common, tone: 'attention', statusLabel: 'Seems stuck?', primaryAction: 'resume',
+        detail: "camelAI hasn't made progress on this goal for a few minutes. Resume to nudge it, or cancel the goal.",
+      };
       const remaining = maxIterations - iterations;
       return {
         ...common, tone: 'working', statusLabel: 'Working', primaryAction: 'pause',
@@ -63,11 +67,6 @@ export function goalBarView(goal: ThreadGoal): GoalBarView {
         detail: 'camelAI won’t continue on its own until you resume. Messages you send get a normal reply.',
       };
       switch (goal.reason) {
-        case 'stalled':
-          return {
-            ...paused, tone: 'attention', statusLabel: 'Paused · stopped unexpectedly', autoExpand: true,
-            detail: 'camelAI stopped without finishing and nothing is running. Resume to keep going.',
-          };
         case 'stopped':
           return { ...paused, detail: 'You stopped camelAI. Resume to pick up where it left off.' };
         case 'run_cancelled':

@@ -10,6 +10,13 @@ const goal: ThreadGoal = {
 };
 
 describe('goalBarView', () => {
+  it('S4: a possibly stalled active goal offers Resume without expanding', () => {
+    expect(goalBarView(goal, { possiblyStalled: true })).toMatchObject({
+      tone: 'attention', statusLabel: 'Seems stuck?', primaryAction: 'resume', canCancel: true, autoExpand: false,
+      detail: "camelAI hasn't made progress on this goal for a few minutes. Resume to nudge it, or cancel the goal.",
+    });
+  });
+
   const rows: Array<[ThreadGoal['status'], ThreadGoal['reason'], Partial<GoalBarView>]> = [
     ['active', null, {
       tone: 'working', statusLabel: 'Working', primaryAction: 'pause', progressLabel: '2 follow-ups left',
@@ -29,10 +36,6 @@ describe('goalBarView', () => {
     ['paused', 'stopped', {
       tone: 'paused', statusLabel: 'Paused', primaryAction: 'resume',
       detail: 'You stopped camelAI. Resume to pick up where it left off.',
-    }],
-    ['paused', 'stalled', {
-      tone: 'attention', statusLabel: 'Paused · stopped unexpectedly', primaryAction: 'resume', autoExpand: true,
-      detail: 'camelAI stopped without finishing and nothing is running. Resume to keep going.',
     }],
     ['paused', 'run_cancelled', {
       tone: 'paused', statusLabel: 'Paused', primaryAction: 'resume',

@@ -12,7 +12,7 @@
  *   key): app code can neither find an entry to read nor address one to
  *   overwrite.
  * - An entry the platform turns into code or keys (bundles, JWKS) also carries
- *   an HMAC of (URL, body), checked on every hit with WebCrypto's constant-time
+ *   an HMAC of (URL, body hash), checked on every hit with WebCrypto's constant-time
  *   verify. A missing, malformed or wrong signature is a miss.
  *
  * Both MACs use a key derived (HKDF-SHA256) from TOKEN_SIGNING_SECRET for this
@@ -47,11 +47,13 @@ function base64url(mac: ArrayBuffer): string {
   return bytesToBase64(new Uint8Array(mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function signedBytes(url: string, body: Uint8Array) {
+/** What a body MAC covers: the entry's URL and the body's SHA-256, so a multi-MiB bundle is never copied to sign it. */
+async function signedBytes(url: string, body: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
   const prefix = utf8(`body\n${url}\n`);
-  const bytes = new Uint8Array(prefix.length + body.length);
+  const bytes = new Uint8Array(prefix.length + digest.length);
   bytes.set(prefix);
-  bytes.set(body, prefix.length);
+  bytes.set(digest, prefix.length);
   return bytes;
 }
 
@@ -97,7 +99,7 @@ export class PlatformEdgeCache {
         return { status: "rejected", reason: sig === null ? "unsigned" : "malformed_signature" };
       }
       const body = new Uint8Array(await response.arrayBuffer());
-      const valid = await crypto.subtle.verify("HMAC", this.key, base64urlDecode(sig), signedBytes(url, body));
+      const valid = await crypto.subtle.verify("HMAC", this.key, base64urlDecode(sig), await signedBytes(url, body));
       if (!valid) return { status: "rejected", reason: "bad_signature" };
       return { status: "hit", text: new TextDecoder().decode(body) };
     } catch {
@@ -109,7 +111,7 @@ export class PlatformEdgeCache {
   async putSigned(url: string, text: string, headers: Record<string, string>): Promise<void> {
     try {
       const bytes = utf8(text);
-      const mac = await crypto.subtle.sign("HMAC", this.key, signedBytes(url, bytes));
+      const mac = await crypto.subtle.sign("HMAC", this.key, await signedBytes(url, bytes));
       await this.cache.put(url, new Response(bytes, {
         headers: { ...headers, [PLATFORM_CACHE_SIGNATURE_HEADER]: base64url(mac) },
       }));

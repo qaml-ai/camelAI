@@ -421,7 +421,9 @@ async function loadJwks(
   }
   let response: Response;
   try {
-    response = await fetch(jwksUrl);
+    // no-store: never read the keys through this zone's HTTP cache, which app
+    // code may share (an origin outside Cloudflare is cached under its URL here).
+    response = await fetch(jwksUrl, { cache: "no-store" });
   } catch (error) {
     throw new ProxyAuthUnavailableError(
       `Unable to load proxy identity signing keys: ${

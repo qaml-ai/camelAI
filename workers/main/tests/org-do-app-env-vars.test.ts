@@ -14,15 +14,18 @@ describe('OrgDO app runtime secrets & environment variables', () => {
     const { org, defaultWorkspaceId } = await createOrg(testEnv, 'Secrets Org', userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
-    await orgStub.registerWorkerScript('inventreetracker', defaultWorkspaceId as string, userId);
+    const registered = await orgStub.registerWorkerScript('inventreetracker', defaultWorkspaceId as string, userId);
 
     // Seed the dispatcher KV registry entry so env_version bumps can be verified.
+    // OrgDO stamps every registry record with the app instance; a record from
+    // another instance (a reused name) is never used as a base.
     const kvKey = `script:inventreetracker--${org.slug}`;
     await testEnv.APP_KV.put(
       kvKey,
       JSON.stringify({
         org_id: org.id,
         org_slug: org.slug,
+        app_instance_id: registered.app_instance_id,
         is_public: true,
         runtime_mode: 'dynamic',
         env_version: 2,

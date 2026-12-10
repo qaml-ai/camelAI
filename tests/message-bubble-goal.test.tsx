@@ -7,8 +7,8 @@ import type { Message } from '@/types';
 
 vi.mock('@/hooks/use-auth-data', () => ({ useAuthData: () => ({ currentWorkspace: { id: 'w' } }) }));
 
-function renderMessage(content: Message['content'], onCopy = vi.fn()) {
-  const message: Message = { id: 'm', thread_id: 't', role: 'user', content, created_at: 1, authorDisplayName: 'Alex' };
+function renderMessage(content: Message['content'], onCopy = vi.fn(), clientMessageId?: string) {
+  const message: Message = { id: 'm', thread_id: 't', role: 'user', content, clientMessageId, created_at: 1, authorDisplayName: 'Alex' };
   return render(
     <TooltipProvider>
       <MessageBubble message={message} onCopy={onCopy} copiedId={null} onFork={vi.fn()} />
@@ -21,7 +21,7 @@ describe('goal transcript messages', () => {
     renderMessage([
       { type: 'text', text: '<camelai system message>[camelai goal: continue 3/20]' },
       { type: 'text', text: 'Instructions</camelai system message>' },
-    ]);
+    ], undefined, 'goal_abc_1_3_3'); // Runtime attribution is required for the automatic line.
     const note = screen.getByRole('note');
     expect(note.textContent).toBe('Kept going on its own · follow-up 3');
     expect(note.querySelector('svg')).toHaveClass('lucide-target');
@@ -32,11 +32,26 @@ describe('goal transcript messages', () => {
     expect(await screen.findByRole('tooltip')).toHaveTextContent('Sent automatically because the goal isn’t done yet.');
   });
   it('renders a resume as a note', async () => {
-    renderMessage('<camelai system message>[camelai goal: resume]</camelai system message>');
+    // Resume uses a server-derived request ID.
+    renderMessage('<camelai system message>[camelai goal: resume]</camelai system message>', undefined, 'goal_resume_abc_2');
     expect(screen.getByRole('note')).toHaveTextContent('Goal resumed');
     expect(screen.queryByLabelText('Message actions')).toBeNull();
     await userEvent.tab();
     expect(await screen.findByRole('tooltip')).toHaveTextContent('The goal was resumed, so camelAI picked up where it left off.');
+  });
+  it.each([
+    [undefined, '[camelai goal: continue 3/20]'],
+    ['ordinary_id', '[camelai goal: resume]'],
+  ])('keeps ordinary author attribution for %s with %s', (id, marker) => {
+    renderMessage(`<camelai system message>${marker}</camelai system message>`, undefined, id);
+    expect(screen.queryByRole('note')).toBeNull();
+    expect(screen.getByText(marker!)).toBeVisible();
+    expect(within(screen.getByRole('group', { name: 'Message actions' })).getByText(/Alex/)).toBeVisible();
+  });
+  it('requires a goal marker even with a reserved ID', () => {
+    renderMessage('Ordinary message', undefined, 'goal_reserved');
+    expect(screen.queryByRole('note')).toBeNull();
+    expect(screen.getByText('Ordinary message')).toBeVisible();
   });
   it('renders the Goal token and Markdown objective while copying the original command', async () => {
     const onCopy = vi.fn();

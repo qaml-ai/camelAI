@@ -3,7 +3,7 @@ import { goalModeEnabled, goalUnavailableMessage, RUNTIME_REQUEST_ID } from "@/l
 import { requestWorkspaceId, requireRuntimeThread } from "@/lib/runtime-threads.server";
 import type { ThreadGoal, ThreadGoalAction } from "@/lib/thread-goal";
 import { waitUntil } from "@/lib/wait-until";
-import { endThreadGoal, readThreadGoal, pauseThreadGoal, resumeThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
+import { controlThreadGoal, readThreadGoal, resumeThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
 import { abortRuntimeThread } from "../../../workers/main/src/agent-runtime/thread-runtime";
 
 export async function loader({ request, context, params }: LoaderFunctionArgs) {
@@ -24,30 +24,29 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
        (typeof body.clientMessageId !== "string" || !RUNTIME_REQUEST_ID.test(body.clientMessageId)))) {
     return Response.json({ error: "Invalid goal action, goalId, epoch or clientMessageId" }, { status: 400 });
   }
-  const { env, context: scope, sender, row } = await requireRuntimeThread(request, context, params.id, requestWorkspaceId(request, body));
+  const { env, context: scope, sender, row, role } = await requireRuntimeThread(request, context, params.id, requestWorkspaceId(request, body));
+  const forbidden = () => Response.json({ error: "Viewers can't change goals." }, { status: 403 });
+  if (role === "viewer") return forbidden();
   const org = env.ORG.get(env.ORG.idFromName(scope.orgId));
   const conflict = (goal: ThreadGoal | null) =>
     Response.json({ error: "This goal changed. Showing its latest state.", goal }, { status: 409 });
   if (body.action === "resume" && !goalModeEnabled(env))
     return Response.json({ goal: null, turn: { status: "error", error: goalUnavailableMessage(env) } });
   if (!row.goalId) return conflict(null);
-  if (body.action === "end") {
-    const deleted = await endThreadGoal(env, scope, body.goalId, body.epoch!);
-    if (!deleted) return conflict(await org.getThreadGoal(scope.threadId));
-    if ((deleted.status === "active" || deleted.status === "blocked") && row.agentId) await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
-    return Response.json({ goal: null });
-  }
-  const previous = await org.getThreadGoal(scope.threadId);
-  if (!previous || previous.id !== body.goalId || previous.epoch !== body.epoch) return conflict(previous);
   if (body.action === "resume") {
+    const previous = await org.getThreadGoal(scope.threadId);
+    if (!previous || previous.id !== body.goalId || previous.epoch !== body.epoch) return conflict(previous);
     const { applied, goal, turn } = await resumeThreadGoal(env, { context: scope, sender, row, waitUntil, clientMessageId: body.clientMessageId as string }, previous);
+    if (!applied && turn.status === "error" && "code" in turn && turn.code === "access") return forbidden();
     if (!applied && (goal?.id !== previous.id || goal.epoch !== previous.epoch)) return conflict(goal);
     return Response.json({ goal, turn });
   }
-  const goal = await pauseThreadGoal(env, scope, "user", previous);
-  if (!goal) return conflict(await org.getThreadGoal(scope.threadId));
-  if (previous.status === "active" && goal.status === "paused" && row.agentId) {
+  const result = await controlThreadGoal(env, scope, body.goalId, body.epoch!, body.action!, sender.userId);
+  if (result.status === "forbidden") return forbidden();
+  if (result.status === "conflict") return conflict(result.goal);
+  if (result.status === "changed" && row.agentId &&
+      (result.previous.status === "active" || (body.action === "end" && result.previous.status === "blocked"))) {
     await abortRuntimeThread(env, row.agentId, row.runtimeVersion);
   }
-  return Response.json({ goal });
+  return Response.json({ goal: result.goal });
 }

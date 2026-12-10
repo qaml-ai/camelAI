@@ -2,7 +2,7 @@ import type { ActionFunctionArgs } from "react-router";
 import { requestWorkspaceId, requireRuntimeThread } from "@/lib/runtime-threads.server";
 import { waitUntil } from "@/lib/wait-until";
 import { goalModeEnabled, goalUnavailableMessage, RUNTIME_REQUEST_ID } from "@/lib/agent-runtime-shared";
-import { parseGoalCommand } from "@/lib/thread-goal";
+import { isGoalRequestId, parseGoalCommand } from "@/lib/thread-goal";
 import { startRuntimeTurn } from "../../../workers/main/src/agent-runtime/thread-runtime";
 import { goalAwareUserTurn, startThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
 import { RuntimeApiError } from "../../../workers/main/src/agent-runtime/runtime-api";
@@ -33,6 +33,9 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
       { status: "error", error: "clientMessageId must be 1-80 letters, digits, _ or -" },
       { status: 400 },
     );
+  }
+  if (isGoalRequestId(clientMessageId)) {
+    return Response.json({ status: "error", error: "The goal_ clientMessageId prefix is reserved." }, { status: 400 });
   }
   const { env, context: threadContext, sender, row } = await requireRuntimeThread(
     request,

@@ -5,6 +5,7 @@
  * access, thread in workspace) and returns its runtime row.
  */
 import type { AppLoadContext } from "react-router";
+import type { OrgRole } from "@/types";
 import { requestTabWorkspace, resolveTabWorkspace } from "./tab-workspace.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
 import { isOrgMember } from "./org-entry.server";
@@ -31,6 +32,7 @@ import { goalModeEnabled, requireSameOriginJson, runtimeReadProxyBase, startErro
 import { v2HistoryPage } from "../../workers/main/src/agent-runtime/v2-thread-read";
 
 export interface RuntimeThreadAccess {
+  role: OrgRole;
   env: ChatEnv;
   context: ChatContextState;
   sender: RuntimeThreadSender;
@@ -92,6 +94,7 @@ export async function requireRuntimeThreadAccess(
   }
   return {
     env: env as unknown as ChatEnv,
+    role: access.role,
     context: {
       threadId: id,
       workspaceId: access.workspaceId,

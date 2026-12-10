@@ -855,9 +855,14 @@ async function sendRuntimeTurn(
   const acceptedTurn: AcceptedRuntimeTurn = { status: "accepted", requestId, agentId, fallback: run.fallback };
   const receipt = usedV2 && request.runId && request.runStatus
     ? { ...acceptedTurn, runId: request.runId, runStatus: request.runStatus } : null;
-  const accepted = receipt && input.afterAccepted ? await input.afterAccepted(receipt) : true;
-  input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, accepted,
-    input.source === "goal" ? receipt?.runId : undefined));
+  // camelRun accepted it. Keep the charge even if goal bookkeeping or cancellation fails.
+  let charge = true;
+  try {
+    if (receipt && input.afterAccepted) charge = await input.afterAccepted(receipt);
+  } finally {
+    input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, charge,
+      input.afterAccepted ? receipt?.runId : undefined));
+  }
   // v2 fallbacks are per-turn: preserve the picker so replenished credits
   // restore the chosen model. v1 retains its accepted-fallback persistence.
   const fallback = run.fallback;

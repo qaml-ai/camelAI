@@ -103,7 +103,8 @@ describe("OrgDO app registry writes", () => {
     await evictDurableObject(orgStub);
     const legacy = await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
     await runInDurableObject(orgStub, (_, state) => {
-      expect(state.storage.kv.get("schemaVersion")).toBe(59);
+      // The goal cancellation confirmation migration advances OrgDO to v60.
+      expect(state.storage.kv.get("schemaVersion")).toBe(60);
       expect(state.storage.sql.exec("SELECT app_instance_id FROM worker_scripts WHERE script_name = ?", scriptName).one())
         .toEqual({ app_instance_id: null });
     });

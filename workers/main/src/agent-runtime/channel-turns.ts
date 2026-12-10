@@ -14,7 +14,9 @@
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import { formatAttributedUserMessage } from "../chat-author-attribution.js";
 import { recordErrorEvent } from "../observability.js";
-import { RUNTIME_REQUEST_ID } from "../../../../src/lib/agent-runtime-shared.js";
+import { goalModeEnabled, RUNTIME_REQUEST_ID } from "../../../../src/lib/agent-runtime-shared.js";
+import { isGoalRequestId } from "../../../../src/lib/thread-goal.js";
+import { pauseGoalForOtherSender } from "./goal-mode.js";
 import { runtimeDirectThreadsEnabled, startRuntimeTurn } from "./thread-runtime.js";
 import { directRuntimeRow, moveThreadForSend, type UnmovableReason } from "./thread-migration.js";
 
@@ -109,6 +111,7 @@ async function restoreChannelHistoryNotes(env: Pick<ChatEnv, "APP_KV">, threadId
  */
 export function channelRequestId(clientMessageId: string | null | undefined): string {
   const safe = (clientMessageId ?? "").trim().replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 80);
+  if (isGoalRequestId(safe)) return `c_${safe.slice(0, 78)}`;
   return safe && RUNTIME_REQUEST_ID.test(safe) ? safe : crypto.randomUUID();
 }
 
@@ -155,6 +158,7 @@ export async function startChannelRuntimeTurn(env: ChatEnv, request: ChannelTurn
     invocationText: request.message,
     text,
     clientMessageId: channelRequestId(request.clientMessageId),
+    beforeSubmit: row.goalId && goalModeEnabled(env) ? () => pauseGoalForOtherSender(env, context, request.userId!) : undefined,
     source: request.channelKind,
     waitUntil: (promise) => { pending.push(promise); },
   });

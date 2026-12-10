@@ -15,11 +15,13 @@ export interface ComposerSlashCommand {
   description: string;
   /** What selecting it puts in the composer. */
   insertText: string;
+  /** Shown after the command while nothing follows it (`/goal ` → "describe the task to finish"). */
+  argumentHint?: string;
 }
 
 /** The commands the composer's "/" menu offers on runtime threads. */
 export const COMPOSER_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
-  { command: '/goal', description: 'Work until a task is done', insertText: '/goal ' },
+  { command: '/goal', description: 'Work until a task is done', insertText: '/goal ', argumentHint: 'describe the task to finish' },
 ];
 
 /** Match the whole leading token, but filter suggestions only up to the caret. */
@@ -31,6 +33,17 @@ export function composerSlashQuery(value: string, caretPos: number, commandsEnab
     return null;
   }
   return { query: value.slice(1, caretPos).toLowerCase(), end: token.length };
+}
+
+/**
+ * The composer command that still waits for its argument: the text is exactly
+ * the command plus whitespace (`/goal `). Sending it would only get an error,
+ * so the composer shows the command's hint and holds the send.
+ */
+export function composerCommandAwaitingArgument(value: string, commandsEnabled: boolean): ComposerSlashCommand | null {
+  if (!commandsEnabled) return null;
+  return COMPOSER_SLASH_COMMANDS.find(({ command, argumentHint }) =>
+    argumentHint && value.startsWith(command) && /^\s+$/.test(value.slice(command.length))) ?? null;
 }
 
 export function matchComposerSlashCommands(query: string): ComposerSlashCommand[] {

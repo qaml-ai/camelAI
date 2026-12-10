@@ -1,12 +1,14 @@
 import { chatGroupHref } from "@/lib/workspace-location";
 import { staleScopeResponse } from "@/lib/settings-scope";
 import { goalModeEnabled } from "@/lib/agent-runtime-shared";
+import { useComposerPrefill } from "@/hooks/use-composer-prefill";
 import { Suspense } from "react";
 import {
   Await,
   redirect,
   useActionData,
   useLoaderData,
+  useLocation,
   useNavigate,
   useRevalidator,
 } from "react-router";
@@ -1066,6 +1068,8 @@ function ChatWelcomeContent({
     moveChatGroups,
   } = interactive;
   const navigate = useNavigate();
+  const location = useLocation();
+  const composerPrefill = useComposerPrefill(workspaceId, location.key);
   const revalidator = useRevalidator();
   const { groups: liveChatGroups } = useChatGroups();
   const actionError =
@@ -1265,7 +1269,7 @@ function ChatWelcomeContent({
           billingCreditStatus={billingCreditStatus}
           initialError={actionError ?? initialChatError}
           newChatActionError={actionError}
-          initialWelcomeInput={salesPrompt}
+          initialWelcomeInput={salesPrompt ?? composerPrefill}
         />
       </div>
     </div>

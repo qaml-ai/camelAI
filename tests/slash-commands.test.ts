@@ -23,7 +23,7 @@ describe('composer slash commands', () => {
     expect(composerSlashQuery('/COMPACT later', 2, true)).toBeNull();
   });
   it('offers only catalog commands matching the case-insensitive prefix', () => {
-    const goal = [{ command: '/goal', description: 'Work until a task is done', insertText: '/goal ' }];
+    const goal = [{ command: '/goal', description: 'Work until a task is done', insertText: '/goal ', argumentHint: 'describe the task to finish' }];
     expect(matchComposerSlashCommands('')).toEqual(goal);
     expect(matchComposerSlashCommands('GO')).toEqual(goal);
     expect(matchComposerSlashCommands('oal')).toEqual([]);

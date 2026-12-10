@@ -25,6 +25,7 @@ import { BillingDialogPresenceProvider } from "@/hooks/use-billing-dialog-presen
 import type { AuthState } from "@/types";
 import type { ChatGroupView } from "@/types";
 import { StreamPurchaseTracker } from "@/components/stream-purchase-tracker";
+import { WhatsNewHost } from "@/components/whats-new-host";
 import {
   isOrgBillingAccessReady,
   resolveOrgBillingAccess,
@@ -300,6 +301,12 @@ export default function AppLayout() {
                 <PaywallTakeover paywallContext={paywallContext} />
               ) : null}
             </SidebarInset>
+            {!embedMode && appRouteAccessible ? (
+              <WhatsNewHost
+                userId={authState.user?.id ?? null}
+                workspaceId={authState.currentWorkspace?.id ?? null}
+              />
+            ) : null}
           </ChatThreadSnapshotsProvider>
         </BillingDialogPresenceProvider>
       </ChatGroupsProvider>

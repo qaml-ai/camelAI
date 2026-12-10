@@ -219,6 +219,7 @@ runs evals concurrently must set `EVAL_MANAGED_CLEANUP=1` to skip it and own cle
 - For UI work, use the `shadcn-components` skill and existing primitives in `src/components/ui/`.
 - Use `cn()` from `@/lib/utils` for class composition.
 - Use Lucide icons where appropriate.
+- One-time "What's new" announcements: add an entry to `src/lib/announcements.ts` (registry, eligibility, per-feature availability). Seen state is per user in UserDO (`seen_announcements`) behind `GET/POST /api/announcements`; `src/components/whats-new-host.tsx` shows it at most once per load and never over another dialog. Tests: `bun run test:run -- announcements whats-new`, `bun run test:workers -- user-announcements`.
 - Keep app surfaces work-focused and dense. Avoid marketing-style pages unless the task explicitly asks for one.
 
 ## Worker And Durable Object Conventions

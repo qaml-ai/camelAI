@@ -33,7 +33,7 @@ import type { RecentModelScope } from '@/lib/recent-model';
 import type { AtMentionEntity, LlmModel } from '@/types';
 import { AtMentionMenu, mentionItemValue } from '@/components/at-mention-menu';
 import { ComposerSlashCommandsContext, SlashCommandMenu, slashItemToken, slashItemValue, type SlashMenuItem } from '@/components/slash-command-menu';
-import { composerSlashQuery, matchComposerSlashCommands } from '@/lib/slash-commands';
+import { composerCommandAwaitingArgument, composerSlashQuery, matchComposerSlashCommands } from '@/lib/slash-commands';
 import { ComposerMentionDecorations } from '@/components/at-mention-menu/composer-mention-overlay';
 import { rankWorkspaceSkills } from '@/lib/workspace-skill-menu';
 import type { WorkspaceSkillMenuItem } from '@/lib/workspace-skills';
@@ -322,6 +322,8 @@ export function PromptInput({
   const hasUploadingAttachments = attachments.some(a => a.status === 'uploading');
   const hasCompletedAttachments = attachments.some(a => a.status === 'complete');
   const commandsEnabled = slashCommands ?? inheritedSlashCommands;
+  // A bare `/goal ` is not a message yet: hold the send until its argument is typed.
+  const hasSendableText = Boolean(value.trim()) && !composerCommandAwaitingArgument(value, commandsEnabled);
   const slashTrigger = (commandsEnabled || skills?.length) && isFocused && !isComposing
     && !disabled && !isActiveRecording && !mentionMenuOpen && dismissedSlashValue !== value
     ? composerSlashQuery(value, caretPos, commandsEnabled)
@@ -444,7 +446,7 @@ export function PromptInput({
       e.preventDefault();
       if (showStopButton) {
         onStopRef.current?.();
-      } else if ((value.trim() || hasCompletedAttachments) && !disabled) {
+      } else if ((hasSendableText || hasCompletedAttachments) && !disabled) {
         onSubmit();
       }
     }
@@ -454,7 +456,7 @@ export function PromptInput({
     e.preventDefault();
     if (showStopButton) {
       onStopRef.current?.();
-    } else if ((value.trim() || hasCompletedAttachments) && !disabled) {
+    } else if ((hasSendableText || hasCompletedAttachments) && !disabled) {
       onSubmit();
     }
   }
@@ -518,7 +520,7 @@ export function PromptInput({
     || isLoading
     || hasUploadingAttachments
     || isTranscribing
-    || (!showStopButton && !value.trim() && !hasCompletedAttachments);
+    || (!showStopButton && !hasSendableText && !hasCompletedAttachments);
   const showFileUpload = !!onFilesSelected;
 
   useEffect(() => {
@@ -624,6 +626,7 @@ export function PromptInput({
               value={value}
               slugMap={slugMap}
               skills={skills}
+              slashCommands={commandsEnabled}
               textareaRef={effectiveTextareaRef}
               wrapperRef={textareaWrapperRef}
               scrollTop={textareaScroll.top}

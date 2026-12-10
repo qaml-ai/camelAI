@@ -23,10 +23,10 @@ describe("UserDO chat groups", () => {
     };
   }
 
-  it("migrates UserDO to schema V12", async () => {
+  it("migrates UserDO to schema V13", async () => {
     const { userId } = await createUserStub();
 
-    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(12);
+    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(13);
   });
 
   it("adds pinned_at to V11 rows idempotently without losing group data", async () => {
@@ -54,7 +54,7 @@ describe("UserDO chat groups", () => {
       ).toContain("pinned_at");
     });
 
-    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(12);
+    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(13);
     await expect(userStub.getChatGroup(group.id)).resolves.toMatchObject({
       name: "Existing group",
       pinned_at: null,
@@ -65,7 +65,7 @@ describe("UserDO chat groups", () => {
       instance.ctx.storage.kv.put("schemaVersion", 11);
       (instance as unknown as { migrate(): void }).migrate();
     });
-    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(12);
+    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(13);
   });
 
   it("classifies V10 avatar rows without changing group recency", async () => {
@@ -146,7 +146,7 @@ describe("UserDO chat groups", () => {
       (instance as unknown as { migrate(): void }).migrate();
     });
 
-    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(12);
+    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(13);
     await expect(userStub.getChatGroup(generatedEmoji.id)).resolves.toMatchObject({
       updated_at: originalUpdatedAt,
       avatar: {
@@ -221,7 +221,7 @@ describe("UserDO chat groups", () => {
       (instance as unknown as { migrate(): void }).migrate();
     });
 
-    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(12);
+    await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(13);
     await expect(userStub.getChatGroup(legacyEmoji.id)).resolves.toMatchObject({
       avatar: { content: DEFAULT_CHAT_GROUP_ICON, status: "pending" },
     });
@@ -237,7 +237,7 @@ describe("UserDO chat groups", () => {
         instance.ctx.storage.kv.put("schemaVersion", 10);
         (instance as unknown as { migrate(): void }).migrate();
       });
-      await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(12);
+      await expect(getUserSchemaVersion(testEnv, userId)).resolves.toBe(13);
       await expect(userStub.getChatGroup(legacyEmoji.id)).resolves.toMatchObject({
         avatar: { content: DEFAULT_CHAT_GROUP_ICON, status: "pending" },
       });

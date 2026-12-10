@@ -6,6 +6,7 @@ type ClientErrorSource =
   | 'react_recoverable_error';
 
 export type ClientEventSource =
+  | 'announcement'
   | 'chat_runner'
   | 'chat_sse'
   | 'chat_new_thread'

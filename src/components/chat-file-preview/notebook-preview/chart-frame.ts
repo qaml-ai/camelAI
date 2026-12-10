@@ -56,6 +56,8 @@ export interface ChartSvg {
   svg: string;
   width: number;
   height: number;
+  /** The chart's linked data or images were refused, so the SVG may be incomplete. */
+  blocked: boolean;
 }
 
 export async function requestChartSvg(frame: HTMLIFrameElement): Promise<ChartSvg> {
@@ -67,7 +69,7 @@ export async function requestChartSvg(frame: HTMLIFrameElement): Promise<ChartSv
       port1.onmessage = ({ data }) => {
         if (typeof data?.svg === 'string' && Number.isFinite(data.width) && data.width > 0
           && Number.isFinite(data.height) && data.height > 0) {
-          resolve({ svg: data.svg, width: data.width, height: data.height });
+          resolve({ svg: data.svg, width: data.width, height: data.height, blocked: data.blocked === true });
         } else {
           reject(new Error(typeof data?.error === 'string' ? data.error : 'Invalid chart SVG response.'));
         }

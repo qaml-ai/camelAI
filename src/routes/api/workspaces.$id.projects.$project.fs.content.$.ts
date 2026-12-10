@@ -119,7 +119,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const headers: Record<string, string> = {
       'Content-Type': contentType,
       'Cache-Control': 'private, no-store',
-      ...untrustedFileHeaders(filename, displayInline),
+      ...untrustedFileHeaders(filename, displayInline, contentType),
     };
     if (contentLength) {
       headers['Content-Length'] = contentLength;

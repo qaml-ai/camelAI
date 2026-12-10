@@ -166,6 +166,16 @@ describe('chart export utils', () => {
     }
   });
 
+  it('takes a refusal reported with the SVG, whatever the window message order', async () => {
+    stubRasterization();
+    const pending = renderVegaLitePngForPdf({ mark: 'bar' }, 'Forecast');
+    const frame = document.querySelector<HTMLIFrameElement>(chartFrameSelector)!;
+    const { post, notify } = frameMessages(frame, { ...svgResult, blocked: true });
+    notify({ type: 'ready' });
+    notify({ type: 'rendered', renderId: post.mock.calls[0][0].renderId });
+    await expect(pending).resolves.toMatchObject({ linkedResourcesMissing: true });
+  });
+
   it.each(['libraries', 'render', 'svg', 'timeout'])('removes the PDF frame on %s failure', async (failure) => {
     vi.useFakeTimers();
     const pending = renderVegaLitePngForPdf({});

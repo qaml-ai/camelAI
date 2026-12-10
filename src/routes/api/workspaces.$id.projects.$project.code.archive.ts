@@ -23,7 +23,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     recordObservabilityEvent(env, { event: "project_code_archive_exported", component: "project_code",
       workspaceId: auth.workspaceId, orgId: auth.orgId, userId: auth.userId, count: archive.fileCount, size: archive.totalBytes });
     return new Response(archive.stream, { headers: {
-      "Content-Type": "application/zip", "Cache-Control": cacheControl, ...untrustedFileHeaders(slug + ".zip", false),
+      "Content-Type": "application/zip", "Cache-Control": cacheControl, ...untrustedFileHeaders(slug + ".zip", false, "application/zip"),
     } });
   } catch (error) {
     return codeRouteError(error, "Failed to export project archive");

@@ -252,7 +252,7 @@ async function getPdfChartSvg(spec: Record<string, unknown>, title: string) {
       linkedResourcesMissing = true;
     } else if (data.type === 'rendered' && data.renderId === renderId && !requested) {
       requested = true;
-      void requestChartSvg(frame).then((chart) => resolve({ ...chart, linkedResourcesMissing }), reject);
+      void requestChartSvg(frame).then((chart) => resolve({ ...chart, linkedResourcesMissing: linkedResourcesMissing || chart.blocked }), reject);
     } else if (data.type === 'error' && (data.renderId === undefined || data.renderId === renderId)) {
       reject(new Error(String(data.message)));
     }

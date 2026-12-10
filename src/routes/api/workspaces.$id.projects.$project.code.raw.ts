@@ -36,7 +36,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const headers: Record<string, string> = {
       "Content-Type": contentType,
       "Cache-Control": cacheControl,
-      ...untrustedFileHeaders(filename, inline),
+      ...untrustedFileHeaders(filename, inline, contentType),
     };
     if (typeof result.size === "number") headers["Content-Length"] = String(result.size);
     return new Response(result.stream, { headers });

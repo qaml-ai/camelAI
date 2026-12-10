@@ -79,13 +79,21 @@ const JAVASCRIPT_MIME_TYPES = new Set([
   'text/javascript1.5', 'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript',
 ]);
 
-/** Whether a file is, or could be, served with a type a browser runs as a script. */
-export function servesAsScript(filename: string): boolean {
-  if (/\.[cm]?js$/i.test(filename)) return true;
-  return JAVASCRIPT_MIME_TYPES.has(getMimeType(filename).split(';')[0].trim().toLowerCase());
+const isJavaScriptMimeType = (type: string) =>
+  JAVASCRIPT_MIME_TYPES.has(type.split(';')[0].trim().toLowerCase());
+
+/**
+ * Whether a response could run as a script: its served Content-Type (which
+ * may come from stored metadata, not the name) or its name says JavaScript.
+ */
+export function servesAsScript(filename: string, contentType: string): boolean {
+  return /\.[cm]?js$/i.test(filename)
+    || isJavaScriptMimeType(contentType)
+    || isJavaScriptMimeType(getMimeType(filename));
 }
 
-export function untrustedFileHeaders(filename: string, inline: boolean): Record<string, string> {
+/** `contentType` is the Content-Type the response is actually served with. */
+export function untrustedFileHeaders(filename: string, inline: boolean, contentType: string): Record<string, string> {
   const safeName = filename.replace(/["\\\p{Cc}]/gu, "_");
   return {
     "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${safeName}"`,
@@ -93,7 +101,7 @@ export function untrustedFileHeaders(filename: string, inline: boolean): Record<
     // A sibling app host is same-site, so a page there could run a private
     // script as the signed-in reader: only camelAI's own pages may load one.
     // Images, media and stylesheets stay loadable by sandboxed HTML previews.
-    ...(servesAsScript(filename) ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
+    ...(servesAsScript(filename, contentType) ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   };

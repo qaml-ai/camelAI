@@ -160,6 +160,10 @@ describe('sandboxed Vega runtime', () => {
     await expect(loader.load('data:text/plain;charset=utf-8,caf%C3%A9 %F0%9F%90%AA', {})).resolves.toBe('café 🐪');
     const buffer = await loader.load('data:application/octet-stream;base64,AAEC', { response: 'arrayBuffer' });
     expect(Array.from(new Uint8Array(buffer as ArrayBuffer))).toEqual([0, 1, 2]);
+    // As Fetch reads them: the fragment is dropped and the body percent-decoded before base64.
+    await expect(loader.load('data:application/json;base64,WzQyXQ%3D%3D', {})).resolves.toBe('[42]');
+    await expect(loader.load('data:application/json,%5B42%5D#rows', {})).resolves.toBe('[42]');
+    await expect(loader.load('data:application/json; base64 ,WzQy XQ==', {})).resolves.toBe('[42]');
     await expect(loader.load('data:text/plain;base64,@@@', {})).rejects.toThrow();
     await expect(loader.load('data:no-comma', {})).rejects.toThrow();
     expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'blocked' }), '*');
@@ -237,8 +241,26 @@ describe('sandboxed Vega runtime', () => {
     send(request, window, [port]);
     expect(port.postMessage).not.toHaveBeenCalled();
     send(request, parent, [port]);
-    await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ svg: '<svg/>', width: 640, height: 240 }));
+    await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ svg: '<svg/>', width: 640, height: 240, blocked: false }));
     expect(parent.postMessage.mock.calls.some(([msg]) => 'svg' in msg)).toBe(false);
+  });
+
+  it('returns the refusal with the SVG on the same port, and ignores empty image URLs', async () => {
+    const { send, renderSpec, parent } = startRuntime();
+    const [, , { loader }] = await renderSpec();
+    // Vega asks for an empty image field's URL: refuse it, but nothing linked was dropped.
+    for (const uri of ['', '  ', null, undefined]) {
+      await expect(loader.sanitize(uri, { context: 'image' })).rejects.toThrow();
+    }
+    expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'blocked' }), '*');
+    const first = { postMessage: vi.fn(), close: vi.fn() };
+    send({ type: 'svg', requestId: 'a' }, parent, [first]);
+    await waitFor(() => expect(first.postMessage).toHaveBeenCalledWith(expect.objectContaining({ blocked: false })));
+
+    await expect(loader.sanitize('https://example.com/x.png', { context: 'image' })).rejects.toThrow();
+    const second = { postMessage: vi.fn(), close: vi.fn() };
+    send({ type: 'svg', requestId: 'b' }, parent, [second]);
+    await waitFor(() => expect(second.postMessage).toHaveBeenCalledWith(expect.objectContaining({ blocked: true })));
   });
 
   it('reports embed errors and returns an error on the port when no chart is ready', async () => {

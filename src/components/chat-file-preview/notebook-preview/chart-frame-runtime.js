@@ -4,6 +4,7 @@
   const post = (message) => window.parent.postMessage(message, '*');
   let activeId;
   let current;
+  let currentState;
   let observer;
 
   function isInlineRasterImage(uri) {
@@ -14,32 +15,37 @@
     return padding ? (data.length + padding.length) % 4 === 0 : data.length % 4 !== 1;
   }
 
-  // A data: URL carries its bytes inline, so reading it makes no request. Decode it here: the
-  // frame's CSP refuses even data: fetches.
+  // Percent-decode to bytes (not decodeURIComponent, which rejects non-UTF-8 escapes).
+  function percentDecode(text) {
+    const encoder = new TextEncoder();
+    const out = [];
+    for (let i = 0; i < text.length;) {
+      const hex = text.slice(i + 1, i + 3);
+      if (text[i] === '%' && /^[0-9a-f]{2}$/i.test(hex)) {
+        out.push(parseInt(hex, 16));
+        i += 3;
+      } else {
+        const char = String.fromCodePoint(text.codePointAt(i));
+        for (const byte of encoder.encode(char)) out.push(byte);
+        i += char.length;
+      }
+    }
+    return Uint8Array.from(out);
+  }
+
+  // A data: URL carries its bytes inline, so reading it makes no request. Decode it here, as
+  // the Fetch data: URL processor does (the frame's CSP refuses even data: fetches).
   function readDataUri(uri, options) {
-    const match = /^data:([^,]*),(.*)$/is.exec(uri);
+    const match = /^data:([^,]*),(.*)$/is.exec(uri.replace(/#.*$/s, ''));
     if (!match) throw new Error('Malformed data URL.');
     const [, meta, payload] = match;
-    let bytes;
-    if (/;base64$/i.test(meta)) {
-      const binary = atob(payload.replace(/\s+/g, ''));
-      bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    } else {
-      // Percent-decode to bytes (not decodeURIComponent, which rejects non-UTF-8 escapes).
-      const encoder = new TextEncoder();
-      const out = [];
-      for (let i = 0; i < payload.length;) {
-        const hex = payload.slice(i + 1, i + 3);
-        if (payload[i] === '%' && /^[0-9a-f]{2}$/i.test(hex)) {
-          out.push(parseInt(hex, 16));
-          i += 3;
-        } else {
-          const char = String.fromCodePoint(payload.codePointAt(i));
-          for (const byte of encoder.encode(char)) out.push(byte);
-          i += char.length;
-        }
+    let bytes = percentDecode(payload);
+    if (/;\s*base64\s*$/i.test(meta)) {
+      let encoded = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        encoded += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
       }
-      bytes = Uint8Array.from(out);
+      bytes = Uint8Array.from(atob(encoded.replace(/[\t\n\f\r ]+/g, '')), (char) => char.charCodeAt(0));
     }
     const response = options?.response;
     if (response === 'arrayBuffer') return bytes.buffer;
@@ -48,11 +54,13 @@
     return response === 'json' ? JSON.parse(text) : text;
   }
 
-  function offlineLoader(renderId) {
-    let reported = false;
-    async function block(_uri, options) {
-      if (!reported && options?.context !== 'href' && renderId === activeId) {
-        reported = true;
+  // `state.blocked` records that this render refused linked data or an image, for the note.
+  function offlineLoader(renderId, state) {
+    async function block(uri, options) {
+      // Vega asks for an image mark's URL even when the field is empty: nothing was linked.
+      const linked = !(uri == null || (typeof uri === 'string' && uri.trim() === ''));
+      if (linked && !state.blocked && options?.context !== 'href' && renderId === activeId) {
+        state.blocked = true;
         post({ type: 'blocked', renderId });
       }
       // Vega uses error.url as a fallback image source. Leave it unset.
@@ -119,9 +127,10 @@
     const mount = document.createElement('div');
     root.replaceChildren(mount);
     root.classList.toggle('fill', fill);
+    const state = { blocked: false };
     try {
       const options = {
-        actions: false, renderer: 'svg', loader: offlineLoader(renderId), tooltip: { formatTooltip },
+        actions: false, renderer: 'svg', loader: offlineLoader(renderId, state), tooltip: { formatTooltip },
       };
       let target = mount;
       if (!fill && spec.height === 'container' && Number.isFinite(minHeight) && minHeight > 0) {
@@ -147,6 +156,7 @@
         return;
       }
       current = result;
+      currentState = state;
       for (const element of mount.querySelectorAll('div')) {
         Object.assign(element.style, { background: 'transparent', width: '100%', minWidth: '0' });
       }
@@ -187,10 +197,12 @@
   async function exportSvg(port) {
     try {
       const result = current;
+      const state = currentState;
       if (!result) throw new Error('Chart is not ready.');
       const svg = await result.view.toSVG();
       if (current !== result) throw new Error('Chart changed during export.');
-      port.postMessage({ svg, ...dimensions(root.querySelector('svg')) });
+      // Report refusals on this port too: it is not ordered with window messages.
+      port.postMessage({ svg, ...dimensions(root.querySelector('svg')), blocked: state.blocked });
     } catch (error) {
       port.postMessage({ error: String(error.message || error) });
     } finally {

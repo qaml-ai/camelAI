@@ -41,21 +41,23 @@ beforeEach(() => {
 describe("untrusted file headers", () => {
   it.each([true, false])("let only camelAI's own pages load a private script (inline %s)", inline => {
     for (const name of ["a.js", "A.JS", "mod.mjs", "lib.cjs"]) {
-      expect(untrustedFileHeaders(name, inline)).toMatchObject({
+      expect(untrustedFileHeaders(name, inline, "application/octet-stream")).toMatchObject({
         "Cross-Origin-Resource-Policy": "same-origin",
         "Content-Security-Policy": expect.stringContaining("sandbox"),
         "X-Content-Type-Options": "nosniff",
       });
     }
-    expect(servesAsScript("a.js")).toBe(true);
+    expect(servesAsScript("a.js", "application/octet-stream")).toBe(true);
+    expect(servesAsScript("payload", "text/javascript; charset=utf-8")).toBe(true);
+    expect(untrustedFileHeaders("payload", false, "application/x-javascript")).toHaveProperty("Cross-Origin-Resource-Policy", "same-origin");
   });
 
   it("keep images, media, stylesheets and documents loadable by sandboxed HTML previews", () => {
     for (const name of ["figure.png", "photo.jpg", "clip.mp4", "style.css", "font.woff2", "report.html", "icon.svg", "data.json", "notes.ts"]) {
-      const headers = untrustedFileHeaders(name, true);
+      const headers = untrustedFileHeaders(name, true, "application/octet-stream");
       expect(headers).not.toHaveProperty("Cross-Origin-Resource-Policy");
       expect(headers["X-Content-Type-Options"]).toBe("nosniff");
-      expect(servesAsScript(name)).toBe(false);
+      expect(servesAsScript(name, "image/png")).toBe(false);
     }
   });
 

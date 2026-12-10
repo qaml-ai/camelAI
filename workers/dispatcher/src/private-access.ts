@@ -27,9 +27,13 @@ export async function checkMemberAdmission(
   env: PrivateAccessEnv, app: AppBinding, sessionId: string, deleteInvalid: boolean,
 ): Promise<WorkerSessionAppAccess> {
   const session = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid });
-  if (!session || session.org_id !== app.orgId || session.app_origin !== app.origin) return 'invalid_session';
+  if (!session || session.org_id !== app.orgId || session.app_origin !== app.origin) {
+    return { allowed: false, reason: 'invalid_session' };
+  }
   const access = await validateWorkerSessionForApp(env, session, app);
-  if (access === 'invalid_session' && deleteInvalid) await destroyDispatcherSession(env.SESSIONS, sessionId);
+  if (!access.allowed && access.reason === 'invalid_session' && deleteInvalid) {
+    await destroyDispatcherSession(env.SESSIONS, sessionId);
+  }
   return access;
 }
 

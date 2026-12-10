@@ -1,6 +1,6 @@
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, expect, it, vi } from 'vitest';
-import DispatcherEntrypoint, { applyAppResponseCachePolicy, handleWorkerRequest } from '../../dispatcher/src/index';
+import DispatcherEntrypoint, { applyAppResponseCachePolicy, handleWorkerRequest, selfhostRecordMismatch } from '../../dispatcher/src/index';
 import { resolveAppPublicAccess, resolveRegistryScriptName } from '../../dispatcher/src/public-access';
 import { isSameOriginCredentialedRequest } from '../../dispatcher/src/app-request-origin';
 import { APP_DOWNLOAD_RECHECK_MS, APP_PRIVATE_ACCESS_RECHECK_MS } from '../../dispatcher/src/revocable-response';
@@ -602,12 +602,51 @@ describe('dispatcher public visibility', () => {
   });
 
   it.each([
-    [{ Origin: 'https://app.test', 'X-Forwarded-Proto': 'https' }, true],
-    [{ Origin: 'https://app.test' }, false],
-    [{ Origin: 'https://other.test', 'X-Forwarded-Proto': 'https' }, false],
-  ] as const)('accepts the external HTTPS origin behind a TLS-terminating ingress %j', (headers, expected) => {
+    ['http://app.test/', { Origin: 'https://app.test', 'X-Forwarded-Proto': 'https' }, true],
+    ['http://app.test:443/', { Origin: 'https://app.test', 'X-Forwarded-Proto': 'https' }, true],
+    ['http://app.test:443/', { Origin: 'https://app.test:443', 'X-Forwarded-Proto': 'https' }, true],
+    ['http://app.test/', { Origin: 'https://app.test', 'CF-Visitor': '{"scheme":"https"}' }, true],
+    ['http://app.test:8443/', { Origin: 'https://app.test:8443', 'X-Forwarded-Proto': 'https' }, true],
+    ['http://app.test/', { Origin: 'https://app.test' }, false],
+    ['http://app.test/', { Origin: 'https://app.test', 'CF-Visitor': '{"scheme":"http"}' }, false],
+    ['http://app.test/', { Origin: 'https://app.test', 'CF-Visitor': 'not json' }, false],
+    ['http://app.test/', { Origin: 'https://other.test', 'X-Forwarded-Proto': 'https' }, false],
+    ['http://app.test:8443/', { Origin: 'https://app.test', 'X-Forwarded-Proto': 'https' }, false],
+  ] as const)('accepts the external HTTPS origin behind a TLS-terminating ingress (%s, %j)', (url, headers, expected) => {
     // Self-host: the ingress forwards plain HTTP and states the external scheme.
-    expect(isSameOriginCredentialedRequest(new Request('http://app.test/', { method: 'POST', headers: headers as HeadersInit }))).toBe(expected);
+    expect(isSameOriginCredentialedRequest(new Request(url, { method: 'POST', headers: headers as HeadersInit }))).toBe(expected);
+  });
+
+  it.each(['member', 'public'])('tells the self-host runner which workspace and instance it may run (%s)', async admission => {
+    const app = fixture(admission === 'public', admission === 'public');
+    const headers = new Headers({
+      // A client cannot choose the expectation itself.
+      'x-camelai-selfhost-expected-workspace': 'workspace-evil',
+      'x-camelai-selfhost-expected-instance': 'instance-evil',
+    });
+    if (admission === 'member') headers.set('Cookie', DISPATCHER_SESSION_COOKIE + '=member');
+    expect((await app.request('/', headers)).status).toBe(200);
+    const forwarded = app.appFetch.mock.calls[0][0].headers;
+    if (admission === 'member') {
+      expect(forwarded.get('x-camelai-selfhost-expected-workspace')).toBe('workspace-1');
+      expect(forwarded.get('x-camelai-selfhost-expected-instance')).toBe('');
+    } else {
+      expect(forwarded.has('x-camelai-selfhost-expected-workspace')).toBe(false);
+      expect(forwarded.has('x-camelai-selfhost-expected-instance')).toBe(false);
+    }
+  });
+
+  it('refuses a self-host record that is not the app the dispatcher authorized', () => {
+    const record = { workspaceId: 'workspace-1' } as never;
+    const expect_ = (headers: Record<string, string>) => selfhostRecordMismatch(record, new Headers(headers));
+    expect(expect_({})).toBe(false);
+    expect(expect_({ 'x-camelai-selfhost-expected-workspace': 'workspace-1' })).toBe(false);
+    expect(expect_({ 'x-camelai-selfhost-expected-workspace': 'workspace-2' })).toBe(true);
+    const withInstance = { workspaceId: 'workspace-1', appInstanceId: 'instance-1' } as never;
+    const headers = new Headers({ 'x-camelai-selfhost-expected-workspace': 'workspace-1', 'x-camelai-selfhost-expected-instance': 'instance-2' });
+    expect(selfhostRecordMismatch(withInstance, headers)).toBe(true);
+    headers.set('x-camelai-selfhost-expected-instance', 'instance-1');
+    expect(selfhostRecordMismatch(withInstance, headers)).toBe(false);
   });
 
   it('admits a session only on the app origin that created it', async () => {

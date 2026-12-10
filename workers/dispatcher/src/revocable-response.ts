@@ -48,11 +48,14 @@ export function makeRevocableResponse(
   if (method === 'HEAD' || status === 204 || status === 304) return response;
   const upstream = status === 101 ? response.webSocket : null;
   const eventStream = headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
-  const hasLength = /^\d+$/.test(headers.get('Content-Length') ?? '');
-  // A declared length (200 or 206 alike) bounds the body to bytes the app
-  // committed to when access was confirmed. Streams of unknown length and SSE
-  // can keep producing new data, so they are rechecked.
-  if (!upstream && (!response.body || (!eventStream && hasLength))) return response;
+  // Every other body, with or without a declared length, holds the lease too:
+  // an app can declare a total and keep producing bytes long after admission.
+  if (!upstream && !response.body) return response;
+  const encoding = headers.get('Content-Encoding')?.trim().toLowerCase();
+  const encoded = encoding !== undefined && encoding !== '' && encoding !== 'identity';
+  // Reading a body back decodes it, and a range of an encoded representation is
+  // not decodable on its own: a compressed partial response passes untouched.
+  if (!upstream && !eventStream && status === 206 && encoded) return response;
 
   let lastConfirmed = confirmedAt ?? now();
   let pending: Promise<void> | undefined;
@@ -126,8 +129,13 @@ export function makeRevocableResponse(
     return new Response(null, { status: 101, statusText, headers, webSocket: client });
   }
 
+  // A download keeps its declared length when the bytes it relays are the ones
+  // that length counts (no Content-Encoding: the runtime re-encodes what it reads).
+  const rawLength = headers.get('Content-Length') ?? '';
+  const length = /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
+  const keepLength = !eventStream && !encoded && Number.isSafeInteger(length);
   const source = response.body!.getReader();
-  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const stream = keepLength ? new FixedLengthStream(length) : new TransformStream<Uint8Array, Uint8Array>();
   const writer = stream.writable.getWriter();
   function finish(error?: unknown) {
     if (stopped) return;
@@ -136,7 +144,8 @@ export function makeRevocableResponse(
     void source.cancel(error).catch(() => {});
     void (error === undefined ? writer.close() : writer.abort(error)).catch(() => {});
   }
-  // Revoking aborts: a clean end would make a partial download look complete.
+  // Revoking aborts (a declared-length body ends short): a clean end would make
+  // a partial download look complete.
   revoke = () => finish(new Error(revokedReason));
   reconnect = () => finish();
   void writer.closed.catch(finish);
@@ -152,6 +161,6 @@ export function makeRevocableResponse(
   })().catch(finish);
   // A reconnect can end an event stream before an upstream's declared length.
   const streamHeaders = new Headers(headers);
-  streamHeaders.delete('Content-Length');
+  if (!keepLength) streamHeaders.delete('Content-Length');
   return new Response(stream.readable, { status, statusText, headers: streamHeaders });
 }

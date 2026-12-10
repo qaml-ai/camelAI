@@ -45,14 +45,17 @@ describe('revocable public responses', () => {
     await ended;
   });
 
-  it('passes a gzip download through byte-for-byte', async () => {
+  it('relays a gzip download byte-for-byte under the lease, leaving its length to the runtime', async () => {
     const compressed = await new Response(new Blob(['a'.repeat(4096)]).stream().pipeThrough(new CompressionStream('gzip'))).bytes();
     const response = new Response(compressed, {
       headers: { 'Content-Encoding': 'gzip', 'Content-Length': String(compressed.byteLength) },
       encodeBody: 'manual',
     });
-    const result = makeRevocablePublicResponse(response, async () => false);
-    expect(result).toBe(response);
+    const result = makeRevocablePublicResponse(response, async () => true);
+    expect(result).not.toBe(response);
+    expect(result.headers.get('Content-Encoding')).toBe('gzip');
+    // The runtime encodes what it is given, so the encoded length is its to set.
+    expect(result.headers.get('Content-Length')).toBeNull();
     expect(await result.bytes()).toEqual(compressed);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -65,10 +68,61 @@ describe('revocable public responses', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([200, 206])('leaves a %i body with a declared length untouched', status => {
-    const response = new Response(new ReadableStream(), { status, headers: { 'Content-Length': '10' } });
-    expect(makeRevocablePublicResponse(response, async () => false)).toBe(response);
+  it.each([200, 206])('keeps a %i body\'s declared length and its bytes, and truncates it on revocation', async status => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const cancel = vi.fn();
+    const headers = new Headers({ 'Content-Length': '8' });
+    if (status === 206) headers.set('Content-Range', 'bytes 0-7/64');
+    const response = new Response(new ReadableStream({ start(c) { source = c; }, cancel }), { status, headers });
+    const check = vi.fn(async () => true);
+    const wrapped = makeRevocablePublicResponse(response, check, { recheckMs });
+    expect(wrapped.status).toBe(status);
+    expect(wrapped.headers.get('Content-Length')).toBe('8');
+    expect(wrapped.headers.get('Content-Range')).toBe(status === 206 ? 'bytes 0-7/64' : null);
+    const reader = wrapped.body!.getReader();
+    source.enqueue(new Uint8Array([1, 2, 3, 4]));
+    expect((await reader.read()).value).toEqual(new Uint8Array([1, 2, 3, 4]));
+    // The app declared eight bytes but keeps producing them slowly; access ends meanwhile.
+    check.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS);
+    await expect(reader.read()).rejects.toThrow(revoked);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('delivers a complete declared-length body unchanged and stops its timers', async () => {
+    const bytes = new Uint8Array(64 * 1024).map((_, i) => i % 251);
+    const response = new Response(bytes, { headers: { 'Content-Length': String(bytes.byteLength) } });
+    const wrapped = makeRevocablePublicResponse(response, async () => true, { recheckMs });
+    expect(new Uint8Array(await wrapped.arrayBuffer())).toEqual(bytes);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('passes a compressed range through untouched', async () => {
+    // Relaying reads (decodes) a body, and a slice of a gzip stream is not decodable on its own.
+    const gzipSlice = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x99, 0x42, 0x07, 0x13]);
+    const response = new Response(gzipSlice, { status: 206, encodeBody: 'manual', headers: {
+      'Content-Encoding': 'gzip', 'Content-Length': '8', 'Content-Range': 'bytes 100-107/900',
+    } });
+    expect(makeRevocablePublicResponse(response, async () => false, { recheckMs })).toBe(response);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a long media range open for hours while access holds, rechecking once a minute', async () => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream({ start(c) { source = c; } }), {
+      status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 0-1/2', 'Content-Type': 'video/mp4' },
+    });
+    const check = vi.fn(async () => true);
+    const reader = makeRevocablePublicResponse(response, check, { recheckMs, maxLifetimeMs: 1 }).body!.getReader();
+    source.enqueue(new Uint8Array([7]));
+    expect((await reader.read()).value).toEqual(new Uint8Array([7]));
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+    // 180 checks in three hours: a few KV or Cache API operations each, well inside one invocation's budget.
+    expect(check).toHaveBeenCalledTimes(180);
+    source.enqueue(new Uint8Array([8]));
+    source.close();
+    expect((await reader.read()).value).toEqual(new Uint8Array([8]));
+    expect((await reader.read()).done).toBe(true);
   });
 
   it.each([

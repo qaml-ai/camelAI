@@ -141,7 +141,9 @@ export async function validateWorkerSessionForOrg(
   return admitted && ssoValid && !userBan;
 }
 
-export type WorkerSessionAppAccess = 'allowed' | 'invalid_session' | AppViewerDenial;
+export type WorkerSessionAppAccess =
+  | { allowed: true; workspaceId: string; appInstanceId: string | null }
+  | { allowed: false; reason: 'invalid_session' | AppViewerDenial };
 
 /**
  * Private-app admission for a dispatcher session: the session, ban and org
@@ -165,9 +167,11 @@ export async function validateWorkerSessionForApp(
     });
   // Only a valid session waits for the viewer result or surfaces its error.
   void viewer.catch(() => {});
-  if (!(await validateWorkerSessionForOrg(env, session, app.orgId))) return 'invalid_session';
+  if (!(await validateWorkerSessionForOrg(env, session, app.orgId))) return { allowed: false, reason: 'invalid_session' };
   const access = await viewer;
-  return access.allowed ? 'allowed' : access.reason;
+  return access.allowed
+    ? { allowed: true, workspaceId: access.workspaceId, appInstanceId: access.appInstanceId }
+    : { allowed: false, reason: access.reason };
 }
 
 /**

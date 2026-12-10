@@ -22,9 +22,13 @@ async function fixture() {
     expires_at: null, sso_connection_id: null, sso_config_version: null,
   });
   const app = { orgId: org.id, scriptName: input.scriptName as string | null, expectedInstanceId: row.app_instance_id ?? null };
-  const admit = (user?: string, overrides: Partial<typeof app> = {}) =>
+  const admitted = (user?: string, overrides: Partial<typeof app> = {}) =>
     validateWorkerSessionForApp(bindings, session(user), { ...app, ...overrides });
-  return { check, admit, stub, input, row, workspaceId, userEmail };
+  const admit = async (user?: string, overrides: Partial<typeof app> = {}) => {
+    const result = await admitted(user, overrides);
+    return result.allowed ? 'allowed' : result.reason;
+  };
+  return { check, admit, admitted, stub, input, row, workspaceId, userEmail };
 }
 
 describe('app viewer policy (app level)', () => {
@@ -54,8 +58,8 @@ describe('app viewer policy (app level)', () => {
 
 describe('private-app session admission (session, bans, org, then app)', () => {
   it('admits a workspace member and refuses an org member without workspace access', async () => {
-    const { admit, stub, input } = await fixture();
-    expect(await admit()).toBe('allowed');
+    const { admit, admitted, stub, input, row, workspaceId } = await fixture();
+    expect(await admitted()).toEqual({ allowed: true, workspaceId, appInstanceId: row.app_instance_id });
     const restricted = crypto.randomUUID();
     await stub.addMember(restricted, 'member', input.userId, { workspaceAccessDefault: 'none' });
     expect(await admit(restricted)).toBe('no_workspace_access');

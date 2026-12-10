@@ -178,6 +178,48 @@ describe("private-app constrained sessions", () => {
     },
   );
 
+  it.each([
+    ["an app name containing --", "sales--q4--{slug}.camelai.app", "sales--q4", "registry"],
+    ["a custom domain", "sales--eu.example.test", "sales", "custom domain"],
+    ["another org's registry record", "sales--q4--{slug}.camelai.app", null, "foreign registry"],
+    ["a removed app", "sales--q4--{slug}.camelai.app", null, "none"],
+  ] as const)("resolves a state from an older dispatcher for %s through the registry", async (_case, host, expected, kv) => {
+    const orgId = crypto.randomUUID();
+    const slug = `acme-${crypto.randomUUID().slice(0, 6)}`;
+    const hostname = host.replace("{slug}", slug);
+    // An older dispatcher cuts the host's first label at its first "--" and writes no app_script_name.
+    const state = await createAuthState(testEnv.APP_KV, {
+      return_url: `https://${hostname}`, script_name: "sales", required_org_id: orgId,
+    });
+    if (kv === "registry" || kv === "foreign registry") {
+      await testEnv.APP_KV.put(`script:sales--q4--${slug}`, JSON.stringify({
+        org_id: kv === "registry" ? orgId : crypto.randomUUID(), org_slug: slug, script_name: "sales--q4", is_public: false,
+      }));
+    }
+    if (kv === "custom domain") {
+      await testEnv.APP_KV.put(`custom_domain_host:${hostname}`, JSON.stringify({ script_name: "sales", org_slug: slug }));
+    }
+    const getWorkerScript = vi.fn(async () => ({ workspace_id: "workspace-1", is_public: false }));
+    const org = {
+      getInfo: async () => ({ archived: false }), isMember: async () => true, getWorkerScript,
+      getWorkspaceAccessContext: async () => ({ access: "full" }),
+    };
+    const response = await continueWorkerAuth(state, { user_id: crypto.randomUUID(), org_id: orgId }, {
+      ORG: { idFromName: (id: string) => id, get: () => org },
+    });
+    if (expected) {
+      expect(getWorkerScript).toHaveBeenCalledExactlyOnceWith(expected);
+      expect(response.status).toBe(302);
+      const token = new URL(response.headers.get("Location")!).searchParams.get("token")!;
+      await expect(validateAndConsumeAuthToken(testEnv.APP_KV, token)).resolves.not.toBeNull();
+    } else {
+      // Never authorize against the truncated name's row.
+      expect(getWorkerScript).not.toHaveBeenCalled();
+      expect(response.status).toBe(404);
+      expect(await getAuthState(testEnv.APP_KV, state)).not.toBeNull();
+    }
+  });
+
   it("keeps auth state available past one minute until the authenticated continuation consumes it", async () => {
     const state = crypto.randomUUID();
     await testEnv.APP_KV.put(`wauth_state:${state}`, JSON.stringify({

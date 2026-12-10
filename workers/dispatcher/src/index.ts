@@ -693,6 +693,29 @@ async function fetchSelfhostStaticAsset(
   return response.status === 404 ? null : response;
 }
 
+const SELFHOST_EXPECTED_WORKSPACE_HEADER = 'x-camelai-selfhost-expected-workspace';
+const SELFHOST_EXPECTED_INSTANCE_HEADER = 'x-camelai-selfhost-expected-instance';
+
+/** The workspace and app instance the dispatcher authorized a request for. */
+export interface AuthorizedAppInstance {
+  workspaceId: string;
+  appInstanceId: string | null;
+}
+
+/**
+ * Whether the self-host record the runner loaded by name is not the app the
+ * dispatcher authorized: the name may have been taken by another workspace
+ * between the dispatcher's check and this load. Records written before they
+ * carried an instance are matched by workspace.
+ */
+export function selfhostRecordMismatch(record: SelfhostWorkerRecord, headers: Headers): boolean {
+  const workspace = headers.get(SELFHOST_EXPECTED_WORKSPACE_HEADER);
+  if (workspace !== null && record.workspaceId !== workspace) return true;
+  const instance = headers.get(SELFHOST_EXPECTED_INSTANCE_HEADER);
+  const recordInstance = (record as { appInstanceId?: string | null }).appInstanceId;
+  return instance !== null && recordInstance !== undefined && (recordInstance ?? '') !== instance;
+}
+
 async function loadSelfhostRecord(env: Env, appId: string): Promise<SelfhostWorkerRecord | null> {
   const stored = await env.APP_KV.get(selfhostWorkerKey(appId));
   if (!stored) return null;
@@ -835,6 +858,12 @@ export class SelfhostAppRunner extends DurableObject<Env> {
         headers: { 'x-camelai-selfhost-runner-error': 'worker_not_found' },
       });
     }
+    if (selfhostRecordMismatch(record, request.headers)) {
+      return new Response('This app was replaced', {
+        status: 409,
+        headers: { 'x-camelai-selfhost-runner-error': 'worker_replaced', 'Cache-Control': 'no-store' },
+      });
+    }
 
     const assetResponse = await fetchSelfhostStaticAsset(this.ctx.exports, request, url, record);
     if (assetResponse) return assetResponse;
@@ -842,6 +871,8 @@ export class SelfhostAppRunner extends DurableObject<Env> {
     const worker = loadSelfhostWorker(this.ctx.exports, this.env, record);
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-app-id');
+    headers.delete(SELFHOST_EXPECTED_WORKSPACE_HEADER);
+    headers.delete(SELFHOST_EXPECTED_INSTANCE_HEADER);
     return worker.getEntrypoint().fetch(new Request(request, { headers }));
   }
 
@@ -1219,7 +1250,10 @@ async function fetchPlatformWorkspaceApp(
       // Remove this compatibility path once unbound fetches from older main Workers reach zero.
       recordObservabilityEvent(env, { event: 'platform_app_fetch_unbound', component: 'dispatcher', sampleIndex: dispatchScriptName });
     }
-    return dispatchToWorker(forwardedRequest, env, ctx, dispatchScriptName, scriptName, accessInfo ?? undefined);
+    const authorized = accessInfo && workspace !== null
+      ? { workspaceId: workspace, appInstanceId: instance || null }
+      : undefined;
+    return dispatchToWorker(forwardedRequest, env, ctx, dispatchScriptName, scriptName, accessInfo ?? undefined, authorized);
   }
 
   const route = parseWorkerRoute(hostname, env);
@@ -1494,7 +1528,9 @@ export async function handleWorkerRequest(
   // A privately admitted response that can outlive its check (WebSocket,
   // stream, partial download) holds a lease on the credential and app instance
   // that admitted it: rechecked every 30 s, revoked when it stops admitting.
-  async function dispatchPrivate(stillAuthorized: () => Promise<boolean>, expiresAt = Infinity) {
+  async function dispatchPrivate(
+    authorized: AuthorizedAppInstance, stillAuthorized: () => Promise<boolean>, expiresAt = Infinity,
+  ) {
     const recheck = async () => {
       try {
         if (await withAppAccessTimeout(stillAuthorized(), APP_PRIVATE_ACCESS_RECHECK_TIMEOUT_MS)) return true;
@@ -1503,7 +1539,7 @@ export async function handleWorkerRequest(
       return false;
     };
     let confirmedAt = Date.now();
-    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo!);
+    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo!, authorized);
     // An app can take longer than a lease, or than the credential lives, to
     // return its headers: confirm again before releasing them.
     if (Date.now() - confirmedAt >= APP_PRIVATE_ACCESS_RECHECK_MS || Date.now() >= expiresAt) {
@@ -1541,7 +1577,11 @@ export async function handleWorkerRequest(
         const check = () => checkPreviewAdmission(env, app, claims);
         const result = await withAppAccessTimeout(check(), APP_SESSION_VALIDATION_TIMEOUT_MS);
         if (result === 'allowed' && claims.exp > Date.now()) {
-          return dispatchPrivate(async () => claims.exp > Date.now() && await check() === 'allowed', claims.exp);
+          return dispatchPrivate(
+            { workspaceId: claims.ws, appInstanceId: app.expectedInstanceId },
+            async () => claims.exp > Date.now() && await check() === 'allowed',
+            claims.exp,
+          );
         }
         if (result !== 'allowed') record('preview', result);
       }
@@ -1559,14 +1599,17 @@ export async function handleWorkerRequest(
     const check = (deleteInvalid: boolean) => checkMemberAdmission(env, app, dispatcherSessionId, deleteInvalid);
     try {
       const result = await withAppAccessTimeout(check(canRedirectToAuth), APP_SESSION_VALIDATION_TIMEOUT_MS);
-      if (result === 'allowed') return dispatchPrivate(async () => await check(false) === 'allowed');
-      if (result === 'instance_changed') {
-        record('member', result);
+      if (result.allowed) {
+        const authorized = { workspaceId: result.workspaceId, appInstanceId: result.appInstanceId };
+        return dispatchPrivate(authorized, async () => (await check(false)).allowed);
+      }
+      if (result.reason === 'instance_changed') {
+        record('member', result.reason);
         sessionCheckFailed = true;
-      } else if (result !== 'invalid_session') {
+      } else if (result.reason !== 'invalid_session') {
         // Recorded only if it ends in a 403: a public app still serves this
         // person anonymously, under the public lease.
-        memberDenial = result;
+        memberDenial = result.reason;
       }
     } catch (error) {
       console.error('[dispatcher] Failed to revalidate private-app session:', error);
@@ -1694,6 +1737,7 @@ async function dispatchToWorker(
   dispatchScriptName: string,
   userFacingScriptName: string,
   accessInfo?: WorkerAccessInfo,
+  authorized?: AuthorizedAppInstance,
 ): Promise<Response> {
   const url = new URL(request.url);
   const hostname = getRequestHostname(request, url);
@@ -1730,6 +1774,13 @@ async function dispatchToWorker(
         throw new Error('Self-host app runner is not configured');
       }
       headers.set('x-camelai-selfhost-app-id', dispatchScriptName);
+      // The runner reloads the record by name: it must still be the app admitted here.
+      headers.delete(SELFHOST_EXPECTED_WORKSPACE_HEADER);
+      headers.delete(SELFHOST_EXPECTED_INSTANCE_HEADER);
+      if (authorized) {
+        headers.set(SELFHOST_EXPECTED_WORKSPACE_HEADER, authorized.workspaceId);
+        headers.set(SELFHOST_EXPECTED_INSTANCE_HEADER, authorized.appInstanceId ?? '');
+      }
       const runner = env.SELFHOST_APP_RUNNER.get(
         env.SELFHOST_APP_RUNNER.idFromName(dispatchScriptName),
       );

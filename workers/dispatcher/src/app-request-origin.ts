@@ -22,7 +22,19 @@ export function isSameOriginCredentialedRequest(request: Request): boolean {
   }
   const url = new URL(request.url);
   if (sourceOrigin === url.origin) return true;
-  // Self-host ingress terminates TLS and forwards plain HTTP with X-Forwarded-Proto.
-  const forwardedProto = request.headers.get('X-Forwarded-Proto')?.split(',')[0]?.trim().toLowerCase();
-  return forwardedProto === 'https' && url.protocol === 'http:' && sourceOrigin === `https://${url.host}`;
+  // Self-host ingress terminates TLS and forwards plain HTTP, stating the
+  // browser's scheme in X-Forwarded-Proto or CF-Visitor.
+  if (url.protocol !== 'http:' || !forwardedOverHttps(request.headers)) return false;
+  const external = new URL(url.href);
+  external.protocol = 'https:'; // An upstream :443 is then the default port, as browsers serialize it.
+  return sourceOrigin === external.origin;
+}
+
+function forwardedOverHttps(headers: Headers): boolean {
+  if (headers.get('X-Forwarded-Proto')?.split(',')[0]?.trim().toLowerCase() === 'https') return true;
+  try {
+    return (JSON.parse(headers.get('CF-Visitor') ?? '{}') as { scheme?: unknown })?.scheme === 'https';
+  } catch {
+    return false;
+  }
 }

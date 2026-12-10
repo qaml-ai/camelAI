@@ -209,7 +209,8 @@ export function getWorkspaceAgentGuidance(ctx: Context, workspaceId: string): {
   };
 }
 
-type ApplyTicket = { revision: number | null; expires: number; contended: boolean };
+// null identifies the base prompt. Legacy tickets have no contentRevision.
+type ApplyTicket = { contentRevision?: string | null; expires: number; contended: boolean };
 type ApplyState = { highest: number; inFlight: Record<string, ApplyTicket> };
 
 function readApplyState(kv: SyncKvStorage, key: string): ApplyState {
@@ -218,21 +219,22 @@ function readApplyState(kv: SyncKvStorage, key: string): ApplyState {
   const inFlight: ApplyState["inFlight"] = {};
   const now = Date.now();
   for (const [id, value] of Object.entries(stored?.inFlight ?? {})) {
-    const ticket = typeof value === "number" ? { expires: value, revision: null, contended: !!stored?.contended } : value;
+    const ticket = typeof value === "number" ? { expires: value, contended: !!stored?.contended } : value;
     if (ticket.expires > now) inFlight[id] = ticket;
   }
   return { highest: stored?.highest ?? 0, inFlight };
 }
 
-export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision: number | null): { proceed: false } | { proceed: true; ticket: string } {
+export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, generation: number | null,
+  contentRevision?: string | null): { proceed: false } | { proceed: true; ticket: string } {
   const key = "guidance-apply:" + threadId;
   const state = readApplyState(kv, key);
-  if (revision !== null && state.highest > revision) return { proceed: false };
+  if (generation !== null && state.highest > generation) return { proceed: false };
   const ticket = crypto.randomUUID();
-  if (revision !== null) state.highest = revision;
-  const writer: ApplyTicket = { revision, expires: Date.now() + 2 * 60_000, contended: false };
+  if (generation !== null) state.highest = generation;
+  const writer: ApplyTicket = { contentRevision, expires: Date.now() + 2 * 60_000, contended: false };
   for (const other of Object.values(state.inFlight)) {
-    if (revision === null || other.revision !== revision) {
+    if (contentRevision === undefined || other.contentRevision !== contentRevision) {
       other.contended = true;
       writer.contended = true;
     }

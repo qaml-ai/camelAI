@@ -156,25 +156,39 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
   return result;
 }
 
+async function hasAcceptedRun(env: ChatEnv, agentId: string, clientMessageId: string): Promise<boolean> {
+  try {
+    await v2Json(env, `${v2AgentPath(agentId)}/runs/${encodeURIComponent(clientMessageId)}?by=idempotency-key`);
+    return true;
+  } catch (error) {
+    if (error instanceof RuntimeApiError && error.status === 404 && error.code === "run_not_found") return false;
+    throw error;
+  }
+}
+
 export async function pauseGoalForOtherSender(env: ChatEnv, context: Scope, senderId: string | null,
   { agentId, clientMessageId, initialGoalId }: RuntimeSubmission) {
   const { threadId, workspaceId, orgId } = context;
   try {
-    const candidate = await retryTransientDurableObjectRpc("goal_check.read", () =>
-      orgFor(env, context).getThreadGoalToPause(threadId, senderId), { attempts: 2 });
-    if (!candidate) return;
-    // A lost acknowledgement may predate this goal. Replaying that POST adds no turn.
-    const { runs } = await v2Json<{ runs: V2Run[] }>(env, v2AgentPath(agentId) + "/runs");
-    if (runs.some(run => run.idempotencyKey === clientMessageId)) return;
-    const paused = await retryTransientDurableObjectRpc("goal_check.pause", () =>
-      orgFor(env, context).setThreadGoalStatus({ threadId, ...candidate, from: ["active", "blocked"],
-        status: "paused", reason: "other_sender", detail: null, now: Date.now() }), { attempts: 2 });
-    if (paused) record(env, context, paused, "goal_paused", "pause", "other_sender");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const candidate = await retryTransientDurableObjectRpc("goal_check.read", () =>
+        orgFor(env, context).getThreadGoalToPause(threadId, senderId), { attempts: 2 });
+      // A lost acknowledgement may predate this goal. Replaying that POST adds no turn.
+      if (!candidate || await hasAcceptedRun(env, agentId, clientMessageId)) return;
+      const paused = await retryTransientDurableObjectRpc("goal_check.pause", () =>
+        orgFor(env, context).setThreadGoalStatus({ threadId, ...candidate, from: ["active", "blocked"],
+          status: "paused", reason: "other_sender", detail: null, now: Date.now() }), { attempts: 2 });
+      if (paused) {
+        record(env, context, paused, "goal_paused", "pause", "other_sender");
+        return;
+      }
+    }
   } catch {
-    if (initialGoalId) throw new RuntimeApiError("Couldn't check this goal's owner. Try again in a moment.", 503, "goal_check_unavailable");
-    recordErrorEvent(env, { component: "goal_mode", event: "goal_check_unavailable", operation: "before_submit",
-      threadId, workspaceId, orgId, userId: senderId, requestId: clientMessageId, error: null });
+    // A failed lookup and repeated changes of owner follow the same initial-row policy.
   }
+  if (initialGoalId) throw new RuntimeApiError("Couldn't check this goal's owner. Try again in a moment.", 503, "goal_check_unavailable");
+  recordErrorEvent(env, { component: "goal_mode", event: "goal_check_unavailable", operation: "before_submit",
+    threadId, workspaceId, orgId, userId: senderId, requestId: clientMessageId, error: null });
 }
 
 export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: string; text: string }): Promise<RuntimeTurnResult> {

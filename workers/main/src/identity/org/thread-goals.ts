@@ -131,6 +131,7 @@ export class OrgThreadGoals {
       // Expiration may have restored the preceding goal during this retry.
       if (used && previous?.goal_id !== used.goal_id) return { goal: null, created: false };
       if (previous?.start_message_id === startMessageId && previous.started_by === startedBy) {
+        this.sql.exec("UPDATE thread_goals SET created_at = ?, updated_at = ? WHERE thread_id = ?", now, now, threadId);
         return { goal: this.get(threadId)!, created: false };
       }
       if (previous?.replaced_goal_json != null || previous?.start_message_id === startMessageId ||

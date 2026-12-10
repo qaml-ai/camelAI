@@ -829,6 +829,21 @@ describe("workspace guidance on runtime sends", () => {
     expect((await send(setup, "first", "first", "web", env)).status).toBe("accepted");
   });
 
+  it("posts the first send when prewarm overlaps its base-prompt install during a guidance outage", async () => {
+    const setup = await runtimeThread();
+    const { env } = outage(setup);
+    let creates = 0;
+    let prewarmed: string | null = null;
+    const calls = fakeRuntime({ "POST /v1/agents": async () => {
+      if (++creates === 1) prewarmed = await prewarmThreadAgent(env, setup.context, setup.sender.userId);
+      return Response.json({ id: "agt_1" });
+    } });
+    expect((await send(setup, "hello", "first", "web", env)).status).toBe("accepted");
+    expect(prewarmed).toBe("agt_1");
+    expect(creates).toBe(2);
+    expect(calls.at(-1)).toMatchObject({ method: "POST", path: "/v1/agents/agt_1/prompt", body: { requestId: "first" } });
+  });
+
   it("promotes with the base prompt during an outage and applies guidance on the next send", async () => {
     const setup = await runtimeThread();
     const { context, orgStub, threadId } = setup;

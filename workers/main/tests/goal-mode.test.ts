@@ -11,7 +11,7 @@ import { GOAL_BLOCK_REASON_MAX_CHARS, GOAL_DEFAULT_MAX_ITERATIONS, GOAL_RESUME_E
 import { RUNTIME_REQUEST_ID } from "../../../src/lib/agent-runtime-shared";
 import { getThreadUserMessageSources } from "../../../src/lib/thread-title";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
-import { GoalRetryableError, goalAwareUserTurn, goalPromptBlock, pauseThreadGoal, resumeThreadGoal, startThreadGoal } from "../src/agent-runtime/goal-mode";
+import { GoalRetryableError, goalAwareUserTurn, goalPromptBlock, pauseGoalForOtherSender, pauseThreadGoal, resumeThreadGoal, startThreadGoal } from "../src/agent-runtime/goal-mode";
 import { startChannelRuntimeTurn } from "../src/agent-runtime/channel-turns";
 import { startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns";
 import { GOAL_REPLACEMENT_TIMEOUT_MS, GOAL_STALL_MS } from "../src/identity/org/thread-goals";
@@ -131,7 +131,13 @@ async function setup(version: "v1" | "v2" = "v2", billingPlan: "free" | "team" |
     if (path.endsWith("/state")) return Response.json({ requests: [] });
     if (path.endsWith("/abort")) { runtime.aborts++; return Response.json({ aborted: true }); }
     if (init?.method === "GET" && path.startsWith(`/v2/agents/${agentId}/runs/`)) {
-      const run = runs.get(path.split("/").pop()!);
+      const key = decodeURIComponent(path.split("/").pop()!);
+      if (url.searchParams.get("by") === "idempotency-key") {
+        const id = acceptedRuns.get(key);
+        return id ? Response.json({ ...state.lastRun, id, idempotencyKey: key })
+          : Response.json({ error: { code: "run_not_found" } }, { status: 404 });
+      }
+      const run = runs.get(key);
       if (run) return Response.json(run);
     }
     if (init?.method === "GET" && path.endsWith(agentId)) return Response.json(state);
@@ -478,11 +484,13 @@ describe("web goal turns and tools", () => {
     const original = await s.goal();
     s.runtime.responseStatus = 202;
     expect((await startThreadGoal(s.runEnv, input)).status).toBe("accepted");
-    expect(await s.goal()).toEqual(original);
+    const renewed = (await s.goal())!;
+    expect(renewed.createdAt).toBeGreaterThanOrEqual(original!.createdAt);
+    expect(renewed).toEqual({ ...original, createdAt: renewed.createdAt, updatedAt: renewed.createdAt });
     await s.flush();
     await s.ban();
     expect((await startThreadGoal(s.runEnv, { ...input, clientMessageId: "refused" })).status).toBe("error");
-    expect(await s.goal()).toEqual(original);
+    expect(await s.goal()).toEqual(renewed);
   });
 
   it("unblocks on an accepted reply and restores the reason and detail on refusal", async () => {
@@ -804,20 +812,59 @@ describe("goal ownership and concurrency", () => {
     await s.flush();
   });
 
-  it("preserves a later goal when a previously accepted request is redelivered", async () => {
+  it("preserves a later goal when a redelivered request has fallen out of the runs list", async () => {
     const s = await setup("v2", "team");
     vi.spyOn(routeLifetime, "waitUntil").mockImplementation(s.input.waitUntil);
     const send = async () => sendMessage(await routeRequest(s, { text: "Hello", clientMessageId: "redelivered" }));
     s.runtime.onSubmit = async () => { throw new Error("Lost acknowledgement"); };
     expect((await send()).status).toBe(503);
     s.runtime.onSubmit = undefined;
-    const id = s.acceptedRuns.get("redelivered")!;
-    s.runs.set(id, { ...s.state.lastRun, id, idempotencyKey: "redelivered" });
+    expect(s.acceptedRuns.has("redelivered")).toBe(true);
     await s.org.addMember("bob", "member", s.context.userId);
     const { goal } = await s.start(3, "bobs_goal", "bob");
     expect(await (await send()).json()).toMatchObject({ status: "accepted" });
     expect(await s.goal()).toEqual(goal);
     await s.flush();
+  });
+
+  it("re-reads and pauses a goal resumed between the ownership read and pause", async () => {
+    const s = await setup();
+    const { goal } = await s.start();
+    await s.org.blockThreadGoal({ threadId: s.threadId, runId, reason: "Need input", now: Date.now() });
+    const pause = vi.fn((...args: Parameters<typeof s.org.setThreadGoalStatus>) => s.org.setThreadGoalStatus(...args))
+      .mockImplementationOnce(async input => {
+        await s.org.resumeThreadGoal({ threadId: s.threadId, goalId: goal.id, epoch: input.epoch,
+          startedBy: goal.startedBy, now: Date.now() });
+        return s.org.setThreadGoalStatus(input);
+      });
+    overrideOrg(s, { setThreadGoalStatus: pause });
+    await pauseGoalForOtherSender(s.runEnv, s.context, null, { agentId, clientMessageId: "fresh", initialGoalId: goal.id });
+    expect(pause).toHaveBeenCalledTimes(2);
+    expect(await s.goal()).toMatchObject({ status: "paused", reason: "other_sender" });
+  });
+
+  it.each([true, false])("uses the initial goal on repeated pause misses or an inconclusive lookup (known: %s)", async known => {
+    const s = await setup();
+    const { goal } = await s.start();
+    const pause = vi.fn().mockResolvedValue(null);
+    overrideOrg(s, { setThreadGoalStatus: pause });
+    const check = () => pauseGoalForOtherSender(s.runEnv, s.context, null, {
+      agentId, clientMessageId: "fresh", initialGoalId: known ? goal.id : null,
+    });
+    const expectFailurePolicy = async () => {
+      if (known) await expect(check()).rejects.toMatchObject({ status: 503, code: "goal_check_unavailable" });
+      else {
+        const before = s.events().length;
+        await check();
+        expect(s.events().slice(before).map(event => event.blobs[0])).toEqual(["goal_check_unavailable"]);
+      }
+    };
+    await expectFailurePolicy();
+    expect(pause).toHaveBeenCalledTimes(3);
+    pause.mockClear();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: { code: "agent_not_found" } }, { status: 404 }));
+    await expectFailurePolicy();
+    expect(pause).not.toHaveBeenCalled();
   });
 
   it.each(["active", "blocked"])("pauses an installer's %s goal only for an unresolved channel sender", async status => {
@@ -1013,6 +1060,23 @@ describe("goal ownership and concurrency", () => {
       await s.org.archiveWorkspace(workspace);
     }
     expect(await s.org.startThreadGoal({ ...next, now: later })).toMatchObject({ created: true });
+  });
+
+  it("renews an expired unconfirmed start only while its cap slot is free", async () => {
+    const s = await setup();
+    const now = Date.now();
+    const start = { threadId: s.threadId, startedBy: s.context.userId, objective, startMessageId: "retry",
+      maxIterations: 3, now: now - 11 * 60_000 };
+    const { goal } = await s.org.startThreadGoal(start);
+    await anotherGoal(s, start.startedBy);
+    const other = await anotherGoal(s, start.startedBy);
+    expect(await s.org.startThreadGoal({ ...start, now })).toMatchObject({ code: "goal_limit" });
+    expect(await s.goal()).toEqual(goal);
+    const finished = (await s.org.getThreadGoal(other.threadId))!;
+    await s.org.endThreadGoal({ threadId: other.threadId, goalId: finished.id, epoch: finished.epoch });
+    expect(await s.org.startThreadGoal({ ...start, now })).toMatchObject({ created: false, goal: { id: goal!.id } });
+    expect(await s.org.startThreadGoal({ ...other, startMessageId: "next", now })).toMatchObject({ code: "goal_limit" });
+    expect(await s.goal()).toMatchObject({ createdAt: now, updatedAt: now });
   });
 
   it.each(["user", "org"])("enforces the %s cap on start, resume and continuation claims", async cap => {

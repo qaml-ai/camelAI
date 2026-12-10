@@ -10125,13 +10125,14 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     );
   }
 
-  beginGuidanceApply(threadId: string, revision: number | null, installsGuidance = revision !== null && revision > 0) {
+  beginGuidanceApply(threadId: string, generation: number | null, installsGuidance = generation !== null && generation > 0,
+    contentRevision: string | null | undefined = !installsGuidance && (generation === null || generation === 0) ? null : undefined) {
     // A first send or prewarm can arrive with an empty row after another caller installed guidance.
     const hadGuidance = !installsGuidance && hasInstalledWorkspaceGuidance(this.getThreadRuntime(threadId)?.configured?.workspaceGuidance);
-    if (revision === null && hadGuidance) {
+    if (generation === null && hadGuidance) {
       return { proceed: false } as const;
     }
-    const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, revision);
+    const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, generation, contentRevision);
     // Invalidate before issuing the write, including if its response is lost.
     if (begin.proceed && (installsGuidance || hadGuidance)) this.#recordGuidanceRevision(threadId, "stale");
     return begin;

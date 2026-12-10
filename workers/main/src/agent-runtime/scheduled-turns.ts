@@ -85,20 +85,9 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     userName: "Scheduler",
     userEmail: null,
   };
-  let row = await directRuntimeRow(env, request.orgId, request.threadId, { adopt: true });
-  if (!row) {
-    const moved = await moveThreadForSend(env, context);
-    if (!moved.row && moved.outcome.state === "readonly") return { status: "unmovable", reason: moved.outcome.reason };
-    row = moved.row;
-  }
-  if (!row) return null;
-  if (row.agentId && await agentRunning(env, row.agentId, row.runtimeVersion)) {
-    return { status: "busy", error: "Thread is busy with another run" };
-  }
   const pending: Promise<unknown>[] = [];
-  const input: Parameters<typeof startRuntimeTurn>[1] = {
+  const input: Omit<Parameters<typeof startRuntimeTurn>[1], "row"> = {
     context,
-    row,
     sender: { userId: request.userId, userName: "Scheduler", userEmail: null },
     invocationText: request.invocationText ?? request.message,
     text: `<camelai system message>${RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION}</camelai system message>\n\n${request.message}`,
@@ -111,8 +100,18 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
   };
   const backoff = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
+    let row = await directRuntimeRow(env, request.orgId, request.threadId, { adopt: true });
+    if (!row) {
+      const moved = await moveThreadForSend(env, context);
+      if (!moved.row && moved.outcome.state === "readonly") return { status: "unmovable", reason: moved.outcome.reason };
+      row = moved.row;
+    }
+    if (!row) return null;
+    if (row.agentId && await agentRunning(env, row.agentId, row.runtimeVersion)) {
+      return { status: "busy", error: "Thread is busy with another run" };
+    }
     try {
-      const result = await startRuntimeTurn(env, input);
+      const result = await startRuntimeTurn(env, { ...input, row });
       await Promise.allSettled(pending);
       return result.status === "accepted" ? { status: "accepted" } : { status: result.status, error: result.error };
     } catch (error) {

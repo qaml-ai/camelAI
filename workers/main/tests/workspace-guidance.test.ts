@@ -184,8 +184,8 @@ describe("workspace guidance storage", () => {
     const { org, workspace, actor } = await setup();
     const thread = await org.createThread(workspace, "First send and prewarm", actor);
     await org.setThreadRuntimeAgent(thread.id, { agentId: "agent", model: null, keyScope: null });
-    const first = await org.beginGuidanceApply(thread.id, 0);
-    const second = await org.beginGuidanceApply(thread.id, 0);
+    const first = await org.beginGuidanceApply(thread.id, 0, false, null);
+    const second = await org.beginGuidanceApply(thread.id, null, false, null);
     if (!first.proceed || !second.proceed) throw new Error("Expected two base-prompt writers");
     expect((await org.getThreadRuntime(thread.id))?.configured?.workspaceGuidance).toBeUndefined();
     expect(await org.endGuidanceApply(thread.id, first.ticket)).toEqual({ clean: true });
@@ -195,16 +195,29 @@ describe("workspace guidance storage", () => {
     expect((await org.getThreadRuntime(thread.id))?.configured?.workspaceGuidance).toBeUndefined();
   });
 
-  it("treats a live ticket from the old KV shape as an unknown revision", async () => {
+  it.each([true, false])("compares hashes for overlapping writers of the same generation (same hash: %s)", async same => {
+    const { org, workspace, actor } = await setup();
+    const { id } = await org.createThread(workspace, "Skill shadowing", actor);
+    const first = await org.beginGuidanceApply(id, 1, true, "1:before");
+    const second = await org.beginGuidanceApply(id, 1, true, same ? "1:before" : "1:after");
+    if (!first.proceed || !second.proceed) throw new Error("Expected both writers to begin");
+    expect(await org.endGuidanceApply(id, second.ticket)).toEqual({ clean: same });
+    expect(await org.endGuidanceApply(id, first.ticket)).toEqual({ clean: same });
+  });
+
+  it.each(["expiry", "generation"])("treats a live legacy %s ticket as an unknown revision", async shape => {
     const { org, workspace, actor } = await setup();
     const { id } = await org.createThread(workspace, "Upgrade during apply", actor);
     await runInDurableObject(org, (_instance, state) => {
-      state.storage.kv.put("guidance-apply:" + id, { highest: 0, inFlight: { old: Date.now() + 60_000 }, contended: false });
+      const expires = Date.now() + 60_000;
+      state.storage.kv.put("guidance-apply:" + id, { highest: 0, inFlight: {
+        old: shape === "expiry" ? expires : { revision: 0, expires, contended: false },
+      }, contended: false });
     });
-    const writer = await org.beginGuidanceApply(id, 0);
+    const writer = await org.beginGuidanceApply(id, 0, false, null);
     if (!writer.proceed) throw new Error("Expected an overlapping writer");
     expect(await org.endGuidanceApply(id, "old")).toEqual({ clean: false });
-    const sameRevision = await org.beginGuidanceApply(id, 0);
+    const sameRevision = await org.beginGuidanceApply(id, 0, false, null);
     if (!sameRevision.proceed) throw new Error("Expected a base-prompt writer");
     expect(await org.endGuidanceApply(id, sameRevision.ticket)).toEqual({ clean: true });
     expect(await org.endGuidanceApply(id, writer.ticket)).toEqual({ clean: false });

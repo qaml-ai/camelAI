@@ -11,6 +11,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { MemoryRouter } from "react-router";
+import type { Message } from "@/types";
 
 const mockNavigate = vi.fn();
 const mockRevalidate = vi.fn();
@@ -257,7 +258,7 @@ const agentRuntime = vi.hoisted(() => {
 
   const registry = new Map<string, MockAgentClient>();
   const chat = {
-    messages: [],
+    messages: [] as Message[],
     status: "ready",
     isStreaming: false,
     isStallClamped: false,
@@ -293,6 +294,7 @@ const agentRuntime = vi.hoisted(() => {
     registry.clear();
     MockAgentClient.instances = [];
     chat.isStreaming = false;
+    chat.messages = [];
   }
 
   return { useRuntimeThread, reset, MockAgentClient, chat };
@@ -509,7 +511,7 @@ describe("Chat AskUserQuestion composer focus", () => {
     expect(screen.queryByText(/restored your message/i)).not.toBeInTheDocument();
   });
 
-  it("resends an unaccepted follow-up after the earlier streaming turn ends", async () => {
+  it.each(["ends", "fails"])("resends an unaccepted follow-up after the earlier streaming turn %s", async outcome => {
     const user = userEvent.setup();
     const props = { threadId: "thread-1", workspaceId: "ws-1", initialMessages: [] };
     const page = render(<Chat {...props} />);
@@ -529,13 +531,47 @@ describe("Chat AskUserQuestion composer focus", () => {
     await user.type(prompt, "follow-up");
     await user.click(send);
     await waitFor(() => expect(agent.reconnect).toHaveBeenCalledOnce());
+    if (outcome === "fails") {
+      act(() => agent.emitStateUpdate({ lastError: { id: "first-error", error: "First run failed" } }));
+    }
     agentRuntime.chat.isStreaming = false;
     page.rerender(<Chat {...props} />);
+    expect(loadDeliveryDraft("ws-1", "thread-1")).toMatchObject({
+      clientMessageId: agent.call.mock.calls[1][1]?.[1], text: "follow-up", acceptedAt: null,
+    });
     expect(prompt).toHaveAttribute("aria-busy", "true");
     act(() => agent.emitOpen());
     await waitFor(() => expect(agent.call).toHaveBeenCalledTimes(3));
     expect(agent.call.mock.calls[2]).toEqual(agent.call.mock.calls[1]);
     expect(agent.call.mock.calls[2][1]?.[0]).toBe("follow-up");
+  });
+
+  it.each([true, false])("releases Stop when a turn ends before its POST acknowledges (echoed: %s)", async echoed => {
+    const user = userEvent.setup();
+    const props = { threadId: "thread-1", workspaceId: "ws-1", initialMessages: [] };
+    const page = render(<Chat {...props} />);
+    const agent = getMainAgent();
+    const ack = Promise.withResolvers<unknown>();
+    agent.call.mockReturnValueOnce(ack.promise);
+    act(() => agent.emitOpen());
+    const prompt = screen.getByLabelText("Prompt");
+    await user.type(prompt, "hello");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    const id = String(agent.call.mock.calls[0][1]?.[1]);
+    agentRuntime.chat.isStreaming = true;
+    if (echoed) agentRuntime.chat.messages = [{
+      id: "runtime-message", role: "user", clientMessageId: id, content: "hello", thread_id: props.threadId, created_at: Date.now(),
+    }];
+    page.rerender(<Chat {...props} />);
+    agentRuntime.chat.isStreaming = false;
+    page.rerender(<Chat {...props} />);
+    expect(prompt).toHaveAttribute("aria-busy", String(!echoed));
+    await act(async () => ack.resolve({ status: "accepted" }));
+    expect(prompt).toHaveAttribute("aria-busy", "false");
+    expect(prompt).toHaveValue("");
+    expect(loadDeliveryDraft("ws-1", "thread-1")).toBeNull();
+    act(() => agent.emitOpen());
+    expect(agent.call).toHaveBeenCalledOnce();
   });
 
   it("keeps a rejected message in the composer without reconnecting", async () => {

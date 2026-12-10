@@ -388,7 +388,8 @@ async function applyRuntimeGuidance(
 
     // Creates must install the base prompt even when its workspace revision is unknown.
     const generation = guidance ? Number.parseInt(guidance.revision ?? "0", 10) : null;
-    const apply = await org.beginGuidanceApply(context.threadId, generation, Boolean(guidance?.instructions || guidance?.skills.length));
+    const revision = guidance?.revision ?? null;
+    const apply = await org.beginGuidanceApply(context.threadId, generation, Boolean(guidance?.instructions || guidance?.skills.length), revision);
     if (!apply.proceed) {
       requireAvailableWorkspaceGuidance(guidance);
       continue;
@@ -401,7 +402,6 @@ async function applyRuntimeGuidance(
       await org.endGuidanceApply(context.threadId, apply.ticket);
       throw error;
     }
-    const revision = (guidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE).revision;
     update.configured = { ...update.configured, ...runtimePromptConfiguration(revision) };
     const mode = target === "claim" || target === "promote" ? target : "set";
     const finish = (): Promise<ReturnType<OrgDO["endGuidanceApply"]>> =>

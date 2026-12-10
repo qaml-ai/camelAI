@@ -97,6 +97,23 @@ describe("startScheduledRuntimeTurn", () => {
     expect(startRuntimeTurnMock.mock.calls[0][1]).toMatchObject({ row: ROW });
   });
 
+  it("skips the retry when the thread gained a busy agent during backoff", async () => {
+    directRowMock.mockResolvedValueOnce({ ...ROW, agentId: null })
+      .mockResolvedValue({ ...ROW, runtimeVersion: "v2" });
+    v2JsonMock.mockResolvedValue({ activeRunId: "other-run" });
+    startRuntimeTurnMock.mockRejectedValueOnce(new RuntimeApiError("Goal check failed", 503, "goal_check_unavailable"));
+    vi.useFakeTimers();
+    try {
+      const send = startScheduledRuntimeTurn({} as ChatEnv, request);
+      await vi.runAllTimersAsync();
+      expect(await send).toMatchObject({ status: "busy" });
+      expect(startRuntimeTurnMock).toHaveBeenCalledOnce();
+      expect(v2JsonMock).toHaveBeenCalledWith(expect.anything(), `/agents/${ROW.agentId}`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says a thread that can never move is unmovable, so the scheduler gives the prompt a new one", async () => {
     directRowMock.mockResolvedValue(null);
     moveOnSendMock.mockResolvedValue({ row: null, outcome: { state: "readonly", reason: "too_large" } });

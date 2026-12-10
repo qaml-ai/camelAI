@@ -22,11 +22,15 @@ export const COMPOSER_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
   { command: '/goal', description: 'Work until a task is done', insertText: '/goal ' },
 ];
 
-export function composerSlashQuery(value: string, caretPos: number): { query: string; end: number } | null {
-  if (/^\/[a-z-]*$/i.test(value) && caretPos >= 1 && caretPos <= value.length) {
-    return { query: value.slice(1).toLowerCase(), end: value.length };
+/** Match the whole leading token, but filter suggestions only up to the caret. */
+export function composerSlashQuery(value: string, caretPos: number, commandsEnabled: boolean): { query: string; end: number } | null {
+  const token = /^\/[a-z0-9-]*(?=\s|$)/i.exec(value)?.[0].toLowerCase();
+  if (!token || caretPos < 1 || caretPos > token.length) return null;
+  // Let Enter submit built-ins that this composer doesn't offer for completion.
+  if (isSupportedSlashCommand(token) && !(commandsEnabled && COMPOSER_SLASH_COMMANDS.some(({ command }) => command === token))) {
+    return null;
   }
-  return null;
+  return { query: value.slice(1, caretPos).toLowerCase(), end: token.length };
 }
 
 export function matchComposerSlashCommands(query: string): ComposerSlashCommand[] {

@@ -313,6 +313,7 @@ if any of them drift apart.
 - Code view (developers read, edit and download a project's files): UI in `src/components/project-code/` (chat preview panel "Code" toggle, and `/apps/:scriptName/code`); API `src/routes/api/workspaces.$id.projects.$project.code*.ts` (tree, read, raw, save, zip via `workers/main/src/zip-stream.ts`). The base system prompt tells the agent that users may edit project files directly. Saves need full workspace access and are compare-and-swap on the file's sha256 plus the project DO's identity stamp. There is no direct deploy button; the UI hands a deploy request to the chat. Tests: `bun run test:run -- project-code zip-stream`, `bun run test:workers -- project-code-access-do runtime-thread-turns`.
 - File safety logic lives in `workers/main/src/file-safety.ts` and is applied before agent turns for suspicious uploaded-file/deploy/bridge workflows.
 - The agent system prompt is assembled by `workers/main/src/pi-system-prompt.ts` and appended per run from `agent-runtime/run-gates.ts` (`runtimeSystemPromptAppend`); print it with `bun run print:pi-system-prompt`. Keep security-relevant prompt changes explicit and tested.
+- Workspace instructions and skills live in OrgDO (`identity/org/workspace-guidance.ts`). `runtimeSystemPromptAppend` reapplies them when `configured.workspaceGuidance` changes, and `read_skill` serves skill bodies. Tests: `bun run test:workers -- workspace-guidance`.
 
 ### Integration secret key rotation
 

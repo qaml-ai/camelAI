@@ -40,6 +40,7 @@ export interface ScheduledTurnRequest {
   trigger: "schedule" | "manual";
   /** The scheduled message ("Scheduled prompt … fired at …" and the prompt). */
   message: string;
+  invocationText?: string;
 }
 
 /** "unmovable": the prompt's thread can never move to the runtime (`reason`); the scheduler gives it a new one. */
@@ -97,6 +98,7 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     context,
     row,
     sender: { userId: request.userId, userName: "Scheduler", userEmail: null },
+    invocationText: request.invocationText ?? request.message,
     text: `<camelai system message>${RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION}</camelai system message>\n\n${request.message}`,
     clientMessageId: request.runId,
     source: "scheduled prompt",

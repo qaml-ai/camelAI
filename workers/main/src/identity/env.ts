@@ -22,6 +22,7 @@ export interface DOEnv {
   EMAIL_HANDLE?: DurableObjectNamespace<EmailHandleDO>;
   WORKSPACE_CRON?: DurableObjectNamespace<WorkspaceCronDO>;
   WORKER_BASE_URL?: string;
+  SELFHOST_AGENT_SKILLS_JSON?: string;
   INTEGRATION_SECRET_KEY?: string;
   // Integration key ring (src/lib/integration-crypto.ts): JSON kid->key secret + write kid var.
   INTEGRATION_KEYRING?: string;

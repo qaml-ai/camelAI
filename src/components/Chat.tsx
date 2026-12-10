@@ -84,6 +84,8 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
+import type { WorkspaceSkillMenuItem } from "@/lib/workspace-skills";
+import { useResolvedList } from "@/components/welcome-screen/use-resolved-list";
 import { WelcomeScreen } from "@/components/welcome-screen";
 import { BillingCreditNotice } from "@/components/chat-billing-credit-notice";
 import {
@@ -380,6 +382,7 @@ interface ChatBaseProps {
   initialWelcomeInput?: string | null;
   connections?: Integration[] | Promise<Integration[]>;
   projects?: MentionableProject[] | Promise<MentionableProject[]>;
+  workspaceSkills?: WorkspaceSkillMenuItem[] | Promise<WorkspaceSkillMenuItem[]>;
   onSnapshotChange?: (snapshot: {
     messages: Message[];
     streamingMessageId: string | null;
@@ -440,6 +443,7 @@ function isPromiseLike<T>(
 
 const EMPTY_WORKER_APPS: WorkerScriptWithCreator[] = [];
 const EMPTY_INTEGRATIONS: Integration[] = [];
+const EMPTY_WORKSPACE_SKILLS: WorkspaceSkillMenuItem[] = [];
 const EMPTY_MENTION_PROJECTS: MentionableProject[] = [];
 const EMPTY_RECENT_THREADS: Thread[] = [];
 const EMPTY_AUTOCOMPLETE_MESSAGES: ReadonlyArray<{
@@ -727,6 +731,7 @@ function ChatBody({
   initialWelcomeInput,
   connections,
   projects,
+  workspaceSkills,
   onSnapshotChange,
   backend = "runtime",
   goalModeEnabled = false,
@@ -2042,6 +2047,7 @@ function ChatBody({
     userId: autocompleteUserId,
     enabled: autocompleteEligible,
   });
+  const skills = useResolvedList(workspaceSkills, EMPTY_WORKSPACE_SKILLS, workspaceId);
   const rawMentionConnections = connections ?? resolvedWelcomeData.connections;
   const rawMentionProjects = projects ?? resolvedWelcomeData.projects;
   const [resolvedMentionConnections, setResolvedMentionConnections] = useState<
@@ -4988,7 +4994,7 @@ function ChatBody({
                   onChange={setInput}
                   onSubmit={sendMessage}
                   onStop={stopGeneration}
-                  placeholder="Type a message..."
+                  placeholder={skills.length ? "Type a message, or / for a skill..." : "Type a message..."}
                   isLoading={isLoadingMessages}
                   isAssistantRunning={
                     loading || isStreaming || isAwaitingAssistant
@@ -5016,6 +5022,7 @@ function ChatBody({
                   pausedSection={effectiveHostedCreditsPaused}
                   recentModelScope={modelRecentScope}
                   textareaRef={composerTextareaRef}
+                  skills={skills}
                   mentionables={mentionEntities}
                   onMentionAddNewClick={() => navigate("/connections")}
                   onMentionMenuOpenChange={handleMentionMenuOpenChange}
@@ -5154,6 +5161,7 @@ function ChatBody({
                   </div>
                 ) : null}
                 <WelcomeScreen
+                  skills={skills}
                   userId={resolvedWelcomeData.userId}
                   userName={resolvedWelcomeData.userName}
                   workspaceId={resolvedWorkspaceId ?? null}

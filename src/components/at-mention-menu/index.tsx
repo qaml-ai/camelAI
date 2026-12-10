@@ -2,25 +2,15 @@
 
 import {
   useEffect,
-  useLayoutEffect,
   useMemo,
-  useRef,
-  useState,
   type MouseEvent,
-  type RefObject,
 } from 'react';
 import { FolderGit2, Plus } from 'lucide-react';
 import {
-  Command,
   CommandGroup,
   CommandItem,
-  CommandList,
 } from '@/components/ui/command';
-import {
-  Popover,
-  PopoverAnchor,
-  PopoverContent,
-} from '@/components/ui/popover';
+import { ComposerMenuPopover, type ComposerMenuProps } from '@/components/composer-menu-popover';
 import { IntegrationIcon } from '@/lib/integration-icons';
 import { getIntegrationDefinition } from '@/lib/integration-registry';
 import {
@@ -29,17 +19,10 @@ import {
 } from '@/lib/mentions';
 import type { AtMentionEntity } from '@/types';
 
-export interface AtMentionMenuProps {
-  open: boolean;
+export interface AtMentionMenuProps extends ComposerMenuProps {
   query: string;
   items: AtMentionEntity[];
-  anchorRef: RefObject<HTMLElement | null>;
-  side?: 'top' | 'bottom';
-  /** Currently highlighted composite item value (controlled). */
-  activeValue: string | null;
-  onActiveValueChange: (value: string | null) => void;
   onSelect: (item: AtMentionEntity) => void;
-  onClose: () => void;
   onAddNewClick: () => void;
 }
 
@@ -67,8 +50,6 @@ export function AtMentionMenu({
   onClose,
   onAddNewClick,
 }: AtMentionMenuProps) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const [anchorWidth, setAnchorWidth] = useState<number | null>(null);
   const mentionableItems = useMemo(
     () => filterMentionables(items),
     [items],
@@ -97,29 +78,6 @@ export function AtMentionMenu({
       onActiveValueChange(mentionItemValue(filtered[0]!));
     }
   }, [open, filtered, activeValue, onActiveValueChange, showAddRow]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    const el = anchorRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const update = () => setAnchorWidth(el.clientWidth);
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [open, anchorRef]);
-
-  useEffect(() => {
-    if (!open || !activeValue) return;
-    const list = listRef.current;
-    if (!list) return;
-
-    const activeEl = Array.from(
-      list.querySelectorAll<HTMLElement>('[data-value]'),
-    ).find((element) => element.getAttribute('data-value') === activeValue);
-
-    activeEl?.scrollIntoView({ block: 'nearest' });
-  }, [open, activeValue]);
 
   if (!open) return null;
 
@@ -156,66 +114,24 @@ export function AtMentionMenu({
   };
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-    >
-      <PopoverAnchor virtualRef={anchorRef as RefObject<HTMLElement>} />
-      <PopoverContent
-        side={side}
-        align="start"
-        sideOffset={4}
-        avoidCollisions={false}
-        collisionPadding={8}
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        onCloseAutoFocus={(e) => e.preventDefault()}
-        onPointerDownOutside={(e) => {
-          // Let clicks on the textarea / its toolbar pass through; closing on
-          // outside-click is handled separately so we don't fight Radix's own
-          // outside detection on the textarea itself.
-          const target = e.target as Node | null;
-          if (target && anchorRef.current?.contains(target)) {
-            e.preventDefault();
-          }
-        }}
-        style={anchorWidth ? { width: `${anchorWidth}px` } : undefined}
-        className="min-w-[240px] p-0 overflow-hidden rounded-md ring-1 ring-foreground/10 bg-popover text-popover-foreground shadow-md"
-      >
-        <Command
-          shouldFilter={false}
-          value={activeValue ?? undefined}
-          onValueChange={(v) => onActiveValueChange(v)}
-          className="bg-transparent p-0 rounded-none"
-        >
-          <CommandList
-            ref={listRef}
-            className="py-1"
-            style={{
-              maxHeight:
-                'min(200px, var(--radix-popover-content-available-height, 200px))',
+    <ComposerMenuPopover open={open} anchorRef={anchorRef} side={side} activeValue={activeValue}
+      onActiveValueChange={onActiveValueChange} onClose={onClose}>
+      <CommandGroup className="p-0">
+        {showAddRow ? (
+          <CommandItem
+            value={ADD_CONNECTION_VALUE}
+            onMouseDown={keepComposerFocused}
+            onSelect={() => {
+              onAddNewClick();
+              onClose();
             }}
+            className="flex items-center gap-2 px-3 py-1.5 text-sm cursor-pointer"
           >
-            <CommandGroup className="p-0">
-              {showAddRow ? (
-                <CommandItem
-                  value={ADD_CONNECTION_VALUE}
-                  onMouseDown={keepComposerFocused}
-                  onSelect={() => {
-                    onAddNewClick();
-                    onClose();
-                  }}
-                  className="flex items-center gap-2 px-3 py-1.5 text-sm cursor-pointer"
-                >
-                  <Plus className="size-4 shrink-0" />
-                  <span className="font-medium">Add a connection</span>
-                </CommandItem>
-              ) : filtered.map(renderItem)}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
+            <Plus className="size-4 shrink-0" />
+            <span className="font-medium">Add a connection</span>
+          </CommandItem>
+        ) : filtered.map(renderItem)}
+      </CommandGroup>
+    </ComposerMenuPopover>
   );
 }

@@ -21,6 +21,7 @@ import {
 import type { MentionableProject } from "@/lib/mentions";
 import { resolveDisplayChatData } from "@/lib/chat-thread-display";
 import { markThreadViewed } from "@/lib/mark-thread-viewed.client";
+import { listWorkspaceSkillMenuItems } from "@/lib/workspace-agent-guidance.server";
 import { loadWorkspaceMentionSources } from "@/lib/mention-sources.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { getAppUrlContext } from "@/lib/app-url.server";
@@ -574,6 +575,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       orgSlug: org?.slug,
       connections: [] as Integration[],
       projects: [] as MentionableProject[],
+      workspaceSkills: [],
       isOrgAdmin: false,
       recentModelScope: null,
       readOnly: true,
@@ -609,6 +611,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       hostname: undefined,
       connections: [] as Integration[],
       projects: [] as MentionableProject[],
+      workspaceSkills: [],
       isOrgAdmin: false,
       recentModelScope: null,
       readOnly: false,
@@ -728,6 +731,10 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       console.error("Failed to load model picker state:", error);
       return null;
     });
+  const workspaceSkills = listWorkspaceSkillMenuItems(env, orgId, workspaceId).catch((error) => {
+    console.error("Failed to load workspace skills:", error);
+    return [];
+  });
   const mentionSourcesPromise = loadWorkspaceMentionSources(env, workspaceId);
   const connectionsPromise: Promise<Integration[]> = mentionSourcesPromise.then(
     ({ connections }) => connections,
@@ -960,6 +967,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     orgSlug: authContext.currentOrg.slug,
     connections: connectionsPromise,
     projects: projectsPromise,
+    workspaceSkills,
     isOrgAdmin: authContext.orgs.some(
       (org) =>
         org.org_id === orgId && (org.role === "owner" || org.role === "admin"),
@@ -997,6 +1005,7 @@ export default function ChatPage() {
     orgSlug,
     connections,
     projects,
+    workspaceSkills,
     isOrgAdmin,
     recentModelScope,
     readOnly,
@@ -1381,6 +1390,7 @@ export default function ChatPage() {
               orgSlug={orgSlug}
               connections={connections}
               projects={projects}
+              workspaceSkills={workspaceSkills}
               onSnapshotChange={handleSnapshotChange}
               isOrgAdmin={isOrgAdmin}
               recentModelScope={recentModelScope}

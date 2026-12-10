@@ -3,6 +3,7 @@ import { getOrg } from "@/lib/auth-do";
 import { BILLING_PLAN_LIMITS } from "@/lib/billing-plans";
 import { getCamelCodeAllowancePlan } from "@/lib/camel-code-allowance";
 import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
+import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import type { Organization } from "@/types";
 import { requireWorkspaceAccess, type WorkspaceAccessAuth } from "./workspaces.utils";
 import { recordObservabilityEvent } from "../../../workers/main/src/observability";
@@ -30,16 +31,16 @@ export async function requireCodeOrg(env: CloudflareEnv, orgId: string) {
   return org;
 }
 
-export function canEditProjectCode(org: Organization): boolean {
-  return BILLING_PLAN_LIMITS[getCamelCodeAllowancePlan(org)].codeEditing;
+export function canEditProjectCode(env: CloudflareEnv, org: Organization): boolean {
+  return isSelfhostRuntime(env) || BILLING_PLAN_LIMITS[getCamelCodeAllowancePlan(org)].codeEditing;
 }
 
-/** Require workspace write access and a plan that permits editing before reading the save body and again at admission. */
+/** Check workspace write access and hosted plan eligibility before reading the body and again at admission. */
 export async function authorizeProjectCodeSave(request: Request, context: AppLoadContext, workspaceId: string): Promise<WorkspaceAccessAuth> {
   const auth = await requireWorkspaceAccess(request, context, workspaceId, { requireWrite: true });
   const env = getEnv(context);
   const org = await requireCodeOrg(env, auth.orgId);
-  if (!canEditProjectCode(org)) {
+  if (!canEditProjectCode(env, org)) {
     recordObservabilityEvent(env, {
       event: "project_code_edit_refused", component: "project_code", operation: "save", status: "plan_required",
       workspaceId, orgId: auth.orgId, userId: auth.userId, model: getCamelCodeAllowancePlan(org),

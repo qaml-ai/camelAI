@@ -233,7 +233,7 @@ export function buildDeployRequestMessage({
     const target = typeof appName === "string" && /^[a-z0-9][a-z0-9-]{0,62}$/.test(appName) ? appName : "it";
     return `I edited this app's code in the Code view. Please redeploy ${target} so the changes go live.`;
   }
-  const target = typeof projectId === "string" && /^[a-z0-9-]{1,63}$/.test(projectId) ? `project ${projectId}` : "it";
+  const target = typeof projectId === "string" && /^[a-z0-9-]{1,63}$/.test(projectId) ? `project "id:${projectId}"` : "it";
   return `I edited this project's code in the Code view. Please deploy ${target} so the changes go live.`;
 }
 

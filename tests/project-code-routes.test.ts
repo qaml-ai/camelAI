@@ -48,11 +48,11 @@ const version = "a".repeat(64);
 const writeInput = { path: "/x", content: "é", baseVersion: version };
 const input = { ...writeInput, projectCreatedAt: ref.createdAt };
 const saved = { path: "/x", size: 2, version, modifiedAt };
-function args(query = "", init?: RequestInit) {
-  return { context, params, request: new Request("https://example.test/code" + query, init) } as never;
+function args(query = "", init?: RequestInit, routeContext = context) {
+  return { context: routeContext, params, request: new Request("https://example.test/code" + query, init) } as never;
 }
-function put(body: unknown, options: RequestInit = {}) {
-  return args("", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options });
+function put(body: unknown, options: RequestInit = {}, routeContext = context) {
+  return args("", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options }, routeContext);
 }
 function entry(path: string, type = "file", size = 4) {
   return { path, type, size, modifiedAt };
@@ -216,6 +216,7 @@ describe("project code saves", () => {
   it.each([
     ["free", "active", false],
     ["payg", "active", false],
+    ["payg", "inactive", false],
     ["starter", "active", true],
     ["pro", "active", true],
     ["team", "active", true],
@@ -239,6 +240,19 @@ describe("project code saves", () => {
       await expectPlanRefusal(response);
       expect((requestArgs as { request: Request }).request.bodyUsed).toBe(false);
     }
+  });
+
+  it("allows editing and saving in an inactive self-host PAYG org", async () => {
+    setPlan("payg", "inactive");
+    const selfhost = { cloudflare: { env: { ...context.cloudflare.env, CF_ACCOUNT_ID: "selfhost" } } };
+    project.projectCodeTree.mockResolvedValue({ entries: [], truncated: false });
+    const listing = await tree(args("", undefined, selfhost));
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toMatchObject({ canEdit: true, editAccess: "allowed" });
+    const response = await save(put(input, {}, selfhost));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(saved);
+    expect(project.projectWriteCodeFile).toHaveBeenCalledExactlyOnceWith({ ...input, actorUserId: auth.userId, projectId: ref.id });
   });
 
   it("refuses admission when a paid subscription is canceled while reading the body", async () => {

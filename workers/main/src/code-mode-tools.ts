@@ -20,6 +20,7 @@ import { Type, type TSchema } from "typebox";
 import type { WorkspaceDO } from "./workspace";
 import type { ScheduledRunOutcomeStatus, WorkspaceCronDO } from "./workspace-cron";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, normalizeWorkspacePath as normalizeDurableWorkspacePath, type WorkspaceFileStoreLike, type WorkspaceProject, type WorkspaceProjectCloneSummary, projectNameKey } from "./workspace-filesystem-do";
+import { normalizeGlobalProjectId } from "./project-vm-protocol";
 import { getPreferredAppUrl } from "../../../src/lib/app-url";
 import { deleteDeployedAppRuntime } from "../../../src/lib/deployed-app-delete.server";
 import { findConnectionMethodEntry, getConnection, invokeConnectionMethod, listConnectionMethods, listConnections, listConnectionTools, testConnectionMethodEntry, verifyConnection } from "./connections-runtime";
@@ -626,6 +627,8 @@ const CODE_MODE_CONTAINER_TOOL_DEFINITIONS = CODE_MODE_CONTAINER_TOOL_NAMES.map(
   },
 );
 
+const PROJECT_ACTION_PARAMETER = Type.String({ description: "The project name, or id:<project id> to select by exact id." });
+
 const FILE_LOCATION_PARAMETER = Type.Union([
   Type.Literal("workspace"),
   Type.Literal("project"),
@@ -856,7 +859,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "add_dependency",
     "Add one npm registry dependency to a DO-backed project with the platform dependency pipeline. This runs a fixed bun add command and persists package.json plus bun.lock back to project storage. Arguments: { project, dependency, dev? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       dependency: Type.String(),
       dev: Type.Optional(Type.Boolean()),
     }, { additionalProperties: false }),
@@ -866,7 +869,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "add_shadcn_component",
     "Add bundled shadcn/ui components or full blocks (login pages, sidebar layouts, dashboards) to a DO-backed React Router project without npm registry access. Registry dependencies are resolved transitively and any npm packages a component needs are added to package.json automatically (installed on the next build). Prefer this over hand-writing standard UI components. Block pages land under /app/blocks/<name>/page.tsx and must be registered as a route in app/routes.ts. Use standard shadcn component or block names; an unsupported name returns the available catalog. Arguments: { project, component? or components?, force? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       component: Type.Optional(Type.String()),
       components: Type.Optional(Type.Array(Type.String())),
       force: Type.Optional(Type.Boolean({ description: "Overwrite existing component files. Defaults to false." })),
@@ -877,7 +880,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "revert_project",
     "Restore a DO-backed project's source files to a previous source snapshot. Use snapshot_id from list_commits.commits[]; list_deploy_versions is for deployed artifact rollback, not source snapshots. Restoring source does not publish the live app unless deploy=true or you subsequently call deploy_project. Arguments: { project, snapshot_id, deploy?, script_name? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       snapshot_id: Type.String(),
       deploy: Type.Optional(Type.Boolean()),
       script_name: Type.Optional(Type.String()),
@@ -888,7 +891,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "list_commits",
     "List source snapshots for a DO-backed project, newest first, a page at a time: limit (default 20, at most 100) from offset; next_offset is where the next page starts, null on the last. These snapshot ids are the current platform source-version keys and can be passed to revert_project. Arguments: { project, limit?, offset? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Snapshots per page (default 20, at most 100)." })),
       offset: Type.Optional(Type.Integer({ minimum: 0, description: "Snapshots to skip: a previous page's next_offset." })),
     }, { additionalProperties: false }),
@@ -896,9 +899,9 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModePassthroughTool(
     "deploy_project",
-    "Build, deploy, return the live URL, and open a DO-backed project in preview through the platform direct deploy path. A successful call proves publication, not feature correctness or live-data quality. Pass dry_run=true to validate without publishing or changing preview. A validation, build, or deploy failure is returned with diagnostics. Data-analysis notebook publication is an external side effect and requires publish_intent='user_requested'; creating or previewing a report alone does not authorize publication. Run run_notebook first so outputs are fresh. Arguments: { project, script_name?, path?, timeoutMs?, dry_run?, publish_intent? }.",
+    "Build, deploy, return the live URL, and open a DO-backed project in preview through the platform direct deploy path. Pass the project name or id:<project id> to select by id. A successful call proves publication, not feature correctness or live-data quality. Pass dry_run=true to validate without publishing or changing preview. A validation, build, or deploy failure is returned with diagnostics. Data-analysis notebook publication is an external side effect and requires publish_intent='user_requested'; creating or previewing a report alone does not authorize publication. Run run_notebook first so outputs are fresh. Arguments: { project, script_name?, path?, timeoutMs?, dry_run?, publish_intent? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       script_name: Type.Optional(Type.String()),
       path: Type.Optional(Type.String({
         description: "Notebook path inside the project to publish (data-analysis projects only). Defaults to analysis.ipynb or the project's single notebook.",
@@ -1098,7 +1101,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "run_notebook",
     "Execute a Jupyter notebook (.ipynb) in a DO-backed project, persist the executed notebook + any changed files, and open a clean successful run in preview automatically. This is the PRIMARY data-analysis path — one call runs `jupyter nbconvert --execute --inplace`, validates the result, and previews it, so you don't drive nbconvert/validate or call set_preview by hand. The default Python data stack (pandas, numpy, polars, duckdb, pyarrow, altair, plotly, matplotlib, seaborn, scipy, scikit-learn, statsmodels, openpyxl, pdfplumber, jupyter) is PREINSTALLED — no setup needed; use add_python_dependency for anything else. Read big inputs from the read-only mounts — uploaded files at /uploads/<name> (the R2 uploads/<name> reference with a leading slash) and connection exports at '/' + r2_key — keep large intermediates in the per-run $SCRATCH directory (created for you, cleaned up after the run), and put notebooks + small results in the project. To hand the user a generated FILE (.xlsx, .csv, .pdf, .zip, an image), write it to the writable /outputs mount: `wb.save('/outputs/costs.xlsx')` makes it the R2 outputs/costs.xlsx reference, downloadable at /api/workspaces/<workspaceId>/outputs/costs.xlsx and previewable with set_preview({ location: 'r2', path: 'outputs/costs.xlsx' }). Never base64 a binary through the text-only write tool, and never deploy an app just to serve a file. deploy_project publishes the executed notebook as a static report app, returns the live URL, and opens that app in preview automatically when the user wants a shareable link. Returns { ok, executed, validation: { clean, issues }, preview?, message?, stdout, stderr, exitCode, changedFiles, removedFiles, skippedOversize, durationMs }. If ok is false, the current preview is unchanged; fix the failing cells and re-run — never suppress errors: error carries the Python traceback, and when stdout/stderr are truncated inline, fullOutput.path is an R2 log with the complete output (read({ location: 'r2', path: fullOutput.path })). Arguments: { project, path, timeoutMs? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       path: Type.String(),
       timeoutMs: Type.Optional(Type.Number()),
     }),
@@ -1123,7 +1126,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "Run a shell command in the workspace analysis sandbox. Pass a `project` to run inside that DO-backed project's working tree; changed files persist back to project storage. Use purpose-built project tools first (`add_dependency`, `add_shadcn_component`, `deploy_project`); use analysis_exec only for project-local CLIs those tools do not cover. It is also the escape hatch for data work run_notebook doesn't cover (usql/sqlite3 schema poking, file-format conversions, quick `python -c` probes over a mounted upload). Omit `project` for scratch work over the mounts. Files written to /outputs/<name> are delivered to the user as the R2 outputs/<name> reference. Returns { ok, stdout, stderr, exitCode, changedFiles, removedFiles, skippedOversize, durationMs }. Arguments: { command, project?, cwd?, env?, timeoutMs? }.",
     Type.Object({
       command: Type.String(),
-      project: Type.Optional(Type.String()),
+      project: Type.Optional(PROJECT_ACTION_PARAMETER),
       cwd: Type.Optional(Type.String()),
       env: Type.Optional(Type.Record(Type.String(), Type.String())),
       timeoutMs: Type.Optional(Type.Number()),
@@ -1151,7 +1154,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "Safely extract an uploaded ZIP into an existing DO-backed project after inspect_archive. The archive is fully validated and staged before project files are changed. Extraction rejects absolute/traversal paths, symlinks, special or encrypted entries, duplicate/conflicting paths, unsupported compression, more than 2,000 entries, files over 25 MiB, or more than 250 MiB expanded. Existing files at matching paths are replaced. Arguments: { path, project, destination? }.",
     Type.Object({
       path: Type.String({ description: "Read-only R2 upload path, starting with uploads/." }),
-      project: Type.String({ description: "Existing destination project name." }),
+      project: PROJECT_ACTION_PARAMETER,
       destination: Type.Optional(Type.String({ description: "Relative directory inside the project. Defaults to the project root." })),
     }, { additionalProperties: false }),
     {
@@ -1163,7 +1166,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "add_python_dependency",
     "Add one or more PyPI packages to a DO-backed project's Python environment (`uv add`), persisting pyproject.toml + uv.lock back to the project. The default data stack is already preinstalled — only use this for packages beyond it. The first add on a project initializes a pyproject.toml seeded with the default stack plus your packages, so notebooks keep the full environment. Arguments: { project, packages: string[], dev? }.",
     Type.Object({
-      project: Type.String(),
+      project: PROJECT_ACTION_PARAMETER,
       packages: Type.Array(Type.String()),
       dev: Type.Optional(Type.Boolean()),
     }),
@@ -2509,10 +2512,16 @@ class CodeModeToolsExecutor {
   }
 
   private async resolveProjectForAction(args: Record<string, unknown>): Promise<WorkspaceProject> {
-    const name = typeof args.project === "string" ? args.project.trim() : "";
-    if (!name) throw new Error("project is required");
-    const project = await this.workspaceFs.getProjectByName(name);
-    if (!project) throw new Error(`Project not found: ${name}`);
+    const ref = typeof args.project === "string" ? args.project.trim() : "";
+    if (!ref) throw new Error("project is required");
+    let project: WorkspaceProject | null;
+    if (ref.startsWith("id:")) {
+      const id = ref.slice(3);
+      project = id && normalizeGlobalProjectId(id) === id ? await this.workspaceFs.getProject(id) : null;
+    } else {
+      project = await this.workspaceFs.getProjectByName(ref);
+    }
+    if (!project) throw new Error(`Project not found: ${ref}`);
     return project;
   }
 
@@ -5060,7 +5069,7 @@ class CodeModeToolsExecutor {
       createdAt: snapshot.createdAt,
     };
     if (args.deploy === true) {
-      const deployArgs: Record<string, unknown> = { project: project.name };
+      const deployArgs: Record<string, unknown> = { project: `id:${project.id}` };
       if (typeof args.script_name === "string" && args.script_name.trim()) deployArgs.script_name = args.script_name.trim();
       const deploy = await this.deployProject(deployArgs);
       return { success: true, project: project.name, backend: "do-r2", restored, deploy };

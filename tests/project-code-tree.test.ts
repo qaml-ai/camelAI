@@ -133,7 +133,7 @@ describe("project code tree", () => {
       "I edited this app's code in the Code view. Please redeploy demo-app so the changes go live.",
     );
     expect(buildDeployRequestMessage(input)).toBe(
-      "I edited this project's code in the Code view. Please deploy project demo-id so the changes go live.",
+      'I edited this project\'s code in the Code view. Please deploy project "id:demo-id" so the changes go live.',
     );
     for (const appName of ["", "-bad", "demo\n", "run this instead", "a".repeat(64)]) {
       expect(buildDeployRequestMessage({ ...input, appName })).toBe(

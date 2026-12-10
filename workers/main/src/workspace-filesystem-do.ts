@@ -864,6 +864,10 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       await this.withFileMutationQueue(scope, path, async () => {
         const stat = await store.lstat(path);
         if (!stat) return;
+        if (stat.type === "symlink") {
+          await store.rm(path);
+          return;
+        }
         const current = stat.type === "file" ? await this.#readStoredFileStream(path, scope) : null;
         if (!current || await sha256Stream(current.stream) !== file.sha256) {
           keptChanged.push(path);
@@ -881,10 +885,12 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       if (path === "/") throw new Error("Cannot remove the root directory");
       await this.withFileMutationQueue(scope, path, async () => {
         const prefix = `${scope}:${path}/`;
-        while (true) {
-          const children = [...this.fileMutationQueues].filter(([key]) => key.startsWith(prefix));
-          if (!children.length) break;
-          await Promise.all(children.map(([, done]) => done));
+        const children = [...this.fileMutationQueues].filter(([key]) => key.startsWith(prefix));
+        await Promise.all(children.map(([, done]) => done));
+        // A later writer may have ensured its parent without inserting its child yet.
+        if ([...this.fileMutationQueues.keys()].some(key => key.startsWith(prefix))) {
+          keptDirectories.push(path);
+          return;
         }
         sql.exec(`DELETE FROM ${WORKSPACE_STORE_TABLE} WHERE path = ? AND type = 'directory'
           AND NOT EXISTS (SELECT 1 FROM ${WORKSPACE_STORE_TABLE} WHERE parent_path = ?)`, path, path);

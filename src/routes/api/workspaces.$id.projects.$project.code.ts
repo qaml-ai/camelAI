@@ -15,7 +15,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       auth.canWrite ? requireCodeOrg(env, auth.orgId) : null,
       isOrgAdmin(env, auth.userId, auth.orgId),
     ]);
-    const editAccess = org ? (canEditProjectCode(org) ? "allowed" : "plan") : "role";
+    const editAccess = org ? (canEditProjectCode(env, org) ? "allowed" : "plan") : "role";
     return codeJson({ project, editAccess, canEdit: editAccess === "allowed", canManageBilling, entries, truncated });
   } catch (error) {
     return codeRouteError(error, "Failed to load project files");

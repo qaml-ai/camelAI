@@ -724,6 +724,61 @@ describe("project code", () => {
     }
   });
 
+  it("moves a directory containing a file and a relative symlink to it", async () => {
+    const { workspace, stub, id } = fixture();
+    await workspace.writeFile("/src/current", "release");
+    await runInDurableObject(stub, instance => instance["workspace"].symlink("current", "/src/latest"));
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
+    const move = () => tools.callTool("move", { source: { location: "workspace", path: "/src" },
+      destination: { location: "workspace", path: "/dest" }, deleteSource: true });
+    await expect(move()).resolves.toMatchObject({ details: { count: 2, keptChanged: [], keptDirectories: [] } });
+    for (const name of ["current", "latest"]) {
+      expect(await workspace.readFile("/dest/src/" + name)).toMatchObject({ content: "release" });
+    }
+    expect(await workspace.exists("/src")).toEqual({ exists: false });
+    await expect(move()).rejects.toThrow("Path not found: /src");
+  });
+
+  it("finishes move cleanup while a later write to the same descendant is still pending", async () => {
+    const { stub, project } = fixture();
+    const path = "/src/child";
+    await project.mkdir("/src");
+    await runInDurableObject(stub, async instance => {
+      const files = instance["projectWorkspace"];
+      const first = Promise.withResolvers<void>();
+      const later = Promise.withResolvers<void>();
+      const write = files.writeFile.bind(files);
+      const hook = vi.spyOn(files, "writeFile").mockImplementation(async (path, content) => {
+        await (content === "first" ? first : later).promise;
+        return write(path, content);
+      });
+      const firstWrite = instance.projectWriteFile(path, "first");
+      const deletion = instance.projectDeleteFile(path);
+      const cleanup = instance.projectDeleteFilesIfUnchanged([], ["/src"]);
+      try {
+        await scheduler.wait(0);
+        expect(await Promise.race([cleanup, Promise.resolve("pending")])).toBe("pending");
+        // Queue a replacement after the snapshot. Once deletion finishes, there
+        // is no child row to protect the parent until this last write commits.
+        const lastWrite = instance.projectWriteFile(path, "last");
+        first.resolve();
+        expect(await firstWrite).toEqual({ success: true });
+        expect(await deletion).toEqual({ success: true });
+        await scheduler.wait(0);
+        expect(await Promise.race([cleanup, Promise.resolve("pending")])).toEqual({ keptChanged: [], keptDirectories: ["/src"] });
+        expect(await files.lstat("/src")).toMatchObject({ type: "directory" });
+        later.resolve();
+        expect(await lastWrite).toEqual({ success: true });
+        expect(await files.readFile(path)).toBe("last");
+      } finally {
+        first.resolve();
+        later.resolve();
+        await cleanup;
+        hook.mockRestore();
+      }
+    });
+  });
+
   it("keeps an edited source and a newly created file when moving a directory", async () => {
     const { workspace, id } = fixture();
     const record = await workspace.createProject({ name: "demo", description: "Move test" });
@@ -755,6 +810,24 @@ describe("project code", () => {
       expect(new Uint8Array(await new Response((await workspace.readFileStream("/dest/src/clean/unchanged")).stream).arrayBuffer()))
         .toEqual(new TextEncoder().encode("\uFEFFhello"));
     } finally { hook.mockRestore(); }
+  });
+
+  it("deploys by exact prefixed id even when another project's name equals that id", async () => {
+    const { workspace, id } = fixture();
+    const original = await workspace.createProject({ name: "reports", description: "Deploy by id" });
+    const namesake = await workspace.createProject({ name: original.id, description: "Deploy by name" });
+    for (const project of [original, namesake]) {
+      await new ProjectFilesystemClient(env, project.id).writeFile("/analysis.ipynb", '{"cells":[]}');
+    }
+    const assets = { fetch: async (request: Request) => request.url.endsWith("/manifest.json")
+      ? Response.json({ files: ["index.html"] }) : new Response("<html><head></head></html>") };
+    const tools = new codeMode.CodeModeToolsExecutor({ ...env, ASSETS: assets } as unknown as ChatEnv, { props: { workspaceId: id } } as never);
+    const deploy = (project: string) => tools.callTool("deploy_project", { project, dry_run: true });
+    await expect(deploy(`id:${original.id}`)).resolves.toMatchObject({ success: true, project: original.name });
+    await expect(deploy(original.id)).resolves.toMatchObject({ success: true, project: namesake.name });
+    for (const unknown of [original.name, original.id.toUpperCase(), ""]) {
+      await expect(deploy(`id:${unknown}`)).rejects.toThrow("Project not found");
+    }
   });
 
   it.each([true, false])("refuses to bundle a malformed notebook with dry_run=%s", async dry_run => {

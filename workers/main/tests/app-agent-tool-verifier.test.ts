@@ -60,9 +60,13 @@ describe('app agent tool JWT verification', () => {
 
   it.each([
     ['current', {}], ['current', { appInstance: 'previous' }],
-    [undefined, { appInstance: 'previous' }], [null, { appInstance: null }], ['', { appInstance: '' }],
   ] as const)('refuses instance %j with token context %j', async (appInstanceId, fields) => {
     expect(await check({ ctx: { ...context, ...fields } }, appInstanceId)).toEqual({ ok: false, reason: 'wrong_app_instance' });
+  });
+
+  it.each([undefined, null, ''])('preserves custom appInstance context for unscoped instance %j', async appInstanceId => {
+    const result = await check({ ctx: { ...context, appInstance: 'custom' } }, appInstanceId);
+    expect(result.ok && result.identity.context).toEqual({ locale: '日本語', custom: { org: 'nested' }, appInstance: 'custom' });
   });
 
   it('verifies with runtime keys without consulting or populating the shared Cache API', async () => {

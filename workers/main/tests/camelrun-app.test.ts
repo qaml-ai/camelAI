@@ -230,7 +230,7 @@ describe("CAMELRUN", () => {
     [{ builtins: ["bash"] }, "bash"],
     [{ model: "made-up-model" }, "made-up-model"],
   ])("rejects invalid upsert %j", async (body, reason) => {
-    const { call, upstream } = fixture();
+    const { call, upstream } = fixture(instance);
     const response = await call("PUT", "/v2/agents/chat", body);
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({
@@ -359,7 +359,6 @@ describe("CAMELRUN", () => {
     expect(upstream.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
   it.each([
-    [undefined, { appInstance: instance }], [undefined, { appInstance: null }],
     [instance, {}], [instance, { appInstance: "another" }],
   ] as const)("refuses runs and forks for mismatched instance %j and context %j", async (appInstanceId, stored) => {
     const { call, state, upstream } = fixture(appInstanceId);

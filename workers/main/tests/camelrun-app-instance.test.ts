@@ -10,7 +10,7 @@ import { v2RuntimeUrl } from "../src/agent-runtime/runtime-api";
 import { APP_AGENT_TOOLS_PATH } from "../src/app-agent-tools";
 import { camelRunAppBinding } from "../src/cf-api-proxy";
 import { invokeBrokeredVirtualService, type DynamicServiceBroker } from "../src/dynamic-service-broker";
-import { dynamicBundleObjectKey, type DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
+import { appStorageInstanceId, dynamicBundleObjectKey, type DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
 import type { Env } from "../src/types";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
@@ -70,7 +70,7 @@ function loadApp(record: DynamicWorkerBundleRecord, access: WorkerAccessInfo, en
   const waits: Promise<unknown>[] = [];
   const waitUntil = (promise: Promise<unknown>) => { waits.push(promise); };
   const worker = loadDynamicUserWorker({
-    record, appInstanceId: access.app_instance_id, preferBroker: true, managedOverlay: [], envHash: "0", quotaTier: "free",
+    record, appInstanceId: appStorageInstanceId(access), preferBroker: true, managedOverlay: [], envHash: "0", quotaTier: "free",
     loader: {
       get(_id: string, factory: () => WorkerLoaderWorkerCode) {
         const bindings = factory().env as { CAMELRUN: DynamicCamelRunService };
@@ -100,7 +100,7 @@ function loadApp(record: DynamicWorkerBundleRecord, access: WorkerAccessInfo, en
 
 afterEach(() => vi.restoreAllMocks());
 
-it.each(["instance", "legacy"])("isolates a replacement's agents and tools from its %s predecessor", async predecessor => {
+it.each(["instance", "unmarked", "legacy"])("isolates a replacement's agents and tools from its %s predecessor", async predecessor => {
   const bindings = workerEnv as unknown as TestEnv;
   const { userId } = await createUser(bindings, `agent-${crypto.randomUUID()}@example.test`, "password123", "Owner");
   const { org, defaultWorkspaceId: workspaceId } = await createOrg(bindings, "App Agent Org", userId);
@@ -119,12 +119,12 @@ it.each(["instance", "legacy"])("isolates a replacement's agents and tools from 
     AGENT_RUNTIME_V2_TENANT: "tenant", AGENT_RUNTIME_V2_API_TOKEN: "test-token",
     AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-webhook",
   } as unknown as Env;
-  const deploy = async (legacy: boolean) => {
+  const deploy = async (scope: string) => {
     await orgStub.registerWorkerScript(scriptName, workspaceId, userId);
-    if (legacy) {
-      // A registration from before instance IDs has a NULL column.
+    if (scope !== "instance") {
       await runInDurableObject(orgStub, (_, state) => {
-        state.storage.sql.exec("UPDATE worker_scripts SET app_instance_id = NULL WHERE script_name = ?", scriptName);
+        state.storage.sql.exec("UPDATE worker_scripts SET storage_scope = NULL WHERE script_name = ?", scriptName);
+        if (scope === "legacy") state.storage.sql.exec("UPDATE worker_scripts SET app_instance_id = NULL WHERE script_name = ?", scriptName);
       });
     }
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: {
@@ -133,21 +133,28 @@ it.each(["instance", "legacy"])("isolates a replacement's agents and tools from 
     } });
     const access = await bindings.APP_KV.get<WorkerAccessInfo>(`script:${appId}`, "json");
     if (!access) throw new Error("Missing app registry entry");
-    if (legacy) expect(access).not.toHaveProperty("app_instance_id");
+    if (scope === "legacy") expect(access).not.toHaveProperty("app_instance_id");
     else expect(access.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
-    return { call: loadApp(record, access, env), instance: access.app_instance_id };
+    return { call: loadApp(record, access, env), instance: appStorageInstanceId(access) };
   };
 
   const runtime = fakeCamelRun();
-  const original = await deploy(predecessor === "legacy");
-  expect(await original.call("PUT", "/chat", {})).toMatchObject({ status: 200, data: { key: "chat" } });
+  const original = await deploy(predecessor);
+  const custom = { toolIdentity: { context: { appInstance: "app-defined" } } };
+  expect(await original.call("PUT", "/chat", predecessor === "instance" ? {} : custom)).toMatchObject({ status: 200, data: { key: "chat" } });
   expect(await original.call("POST", "/chat/runs", { prompt: "first run" })).toMatchObject({ status: 200, data: { id: "run-1" } });
   const oldKey = original.instance ? `capp.${appId}@${original.instance}.chat` : `capp.${appId}.chat`;
   const oldAgent = structuredClone(runtime.agents.get(oldKey)!);
   expect(oldAgent.runs).toEqual([{ id: "run-1", prompt: "first run" }]);
 
+  if (predecessor !== "instance") {
+    expect(oldAgent.toolIdentity.context.appInstance).toBe("app-defined");
+    expect((await original.call("POST", "/chat/fork", { key: "child" })).status).toBe(200);
+    expect(runtime.agents.get(`capp.${appId}.child`)?.toolIdentity.context.appInstance).toBe("app-defined");
+  }
+  const oldAgents = structuredClone([...runtime.agents.values()]);
   await orgStub.deleteWorkerScript(scriptName, userId);
-  const replacement = await deploy(false);
+  const replacement = await deploy("instance");
   expect(replacement.instance).not.toBe(original.instance);
   expect(await replacement.call("GET", "")).toEqual({ status: 200, data: { agents: [] } });
   const missing = { status: 404, data: { error: { code: "agent_not_found" } } };
@@ -158,7 +165,7 @@ it.each(["instance", "legacy"])("isolates a replacement's agents and tools from 
   expect(await replacement.call("POST", "/chat/runs", { prompt: "next run" })).toEqual(missing);
   expect(await replacement.call("POST", "/chat/fork", { key: "child" })).toEqual(missing);
   expect(runtime.fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "GET"]);
-  expect([...runtime.agents.values()]).toEqual([oldAgent]);
+  expect([...runtime.agents.values()]).toEqual(oldAgents);
 
   expect((await replacement.call("PUT", "/chat", {})).status).toBe(200);
   const currentAgent = runtime.agents.get(`capp.${appId}@${replacement.instance}.chat`)!;

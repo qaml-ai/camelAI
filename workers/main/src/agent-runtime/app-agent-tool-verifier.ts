@@ -1,5 +1,5 @@
 import { RuntimeTokenError, verifyRuntimeToken } from '@camelai/run/server';
-import { APP_AGENT_RESERVED_CONTEXT_KEYS, type AgentToolIdentity } from '../app-agent-tools';
+import { appAgentReservedContextKeys, type AgentToolIdentity } from '../app-agent-tools';
 import { appAgentInstanceMatches } from '../camelrun-app-routes';
 import { base64urlDecode } from '../signed-session';
 import type { Env } from '../types';
@@ -103,13 +103,14 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     if ((act !== undefined && typeof act !== 'string') ||
       (req !== undefined && typeof req !== 'string') ||
       (tcid !== undefined && typeof tcid !== 'string')) return { ok: false, reason: 'malformed_token' };
+    const reserved = appAgentReservedContextKeys(Boolean(appInstanceId));
     return {
       ok: true,
       identity: {
         agent: ctx.key,
         subject: claims.sub === claims.agent ? null : claims.sub,
         actor: act ?? null,
-        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !APP_AGENT_RESERVED_CONTEXT_KEYS.includes(name))),
+        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !reserved.includes(name))),
         runId: req ?? null,
         toolCallId: tcid ?? null,
       },

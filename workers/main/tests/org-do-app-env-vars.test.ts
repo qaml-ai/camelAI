@@ -2,7 +2,9 @@ import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { describe, expect, it, vi } from 'vitest';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { createOrg, createUser, type TestEnv } from './test-helpers';
+import { loadDynamicEnvOverlay } from '../../dispatcher/src/dynamic/bundle-store';
 import { agentMcpTools, agentToolServer } from '../src/routes/agent-mcp';
+import { awaitRpc } from '../src/rpc-result';
 import type { Env } from '../src/types';
 
 const testEnv = env as unknown as TestEnv;
@@ -25,6 +27,7 @@ describe('OrgDO app runtime secrets & environment variables', () => {
       JSON.stringify({
         org_id: org.id,
         org_slug: org.slug,
+        storage_scope: 'instance',
         app_instance_id: registered.app_instance_id,
         is_public: true,
         runtime_mode: 'dynamic',
@@ -93,6 +96,34 @@ describe('OrgDO app runtime secrets & environment variables', () => {
     expect(await orgStub.deleteWorkerScript('inventreetracker', userId)).toBe(true);
     await expect(testEnv.APP_KV.get(kvKey)).resolves.toBeNull();
     expect(await orgStub.getAppEnvVarsForDeploy('inventreetracker', await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy'))).toEqual([]);
+  });
+
+  it('checks the registration identity before reading managed env for the dispatcher', async () => {
+    const { userId } = await createUser(testEnv, testEmail(), 'password', 'Owner');
+    const { org, defaultWorkspaceId } = await createOrg(testEnv, 'Replacement Org', userId);
+    const stub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const scriptName = 'settings';
+    const record = { scriptName, dispatchScriptName: `${scriptName}--${org.slug}`, orgId: org.id, workspaceId: defaultWorkspaceId, bindings: [] };
+    const register = () => stub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    const original = await register();
+    await stub.deleteWorkerScript(scriptName, userId);
+    const capability = await mintDoRpcCapability(testEnv, 'OrgDO.getAppEnvVarsForDeploy');
+    const getVars = (expectedInstanceId?: string | null) => awaitRpc(stub.getAppEnvVarsForDeploy(scriptName, capability, expectedInstanceId));
+    await expect(getVars(original.app_instance_id)).rejects.toThrow('App instance changed');
+    await expect(getVars(null)).resolves.toEqual([]);
+    const replacement = await register();
+    const vars = [{ key: 'TOKEN', value: 'replacement', isSecret: true }];
+    await stub.setAppEnvVars(scriptName, vars, userId);
+
+    await expect(loadDynamicEnvOverlay(testEnv, record, 0, original.app_instance_id)).rejects.toThrow('App instance changed');
+    await expect(getVars(null)).rejects.toThrow('App instance changed');
+    await expect(loadDynamicEnvOverlay(testEnv, record, 0, replacement.app_instance_id)).resolves.toMatchObject({ vars });
+    await expect(getVars(undefined)).resolves.toEqual(vars);
+
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec('UPDATE worker_scripts SET storage_scope = NULL, app_instance_id = NULL WHERE script_name = ?', scriptName);
+    });
+    await expect(getVars(null)).resolves.toEqual(vars);
   });
 
   it('rejects invalid variable names and unknown apps', async () => {

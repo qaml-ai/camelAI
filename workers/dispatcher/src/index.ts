@@ -58,6 +58,7 @@ import { getSessionCookieName } from '../../main/src/cookies';
 import { APP_PREVIEW_COOKIE, verifyAppPreviewToken } from '../../main/src/app-preview-token';
 import type { OrgDO, UserDO } from '../../main/src/auth';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
+import { appStorageInstanceId } from '../../main/src/dynamic-worker-registry';
 import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
 import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
@@ -1586,7 +1587,7 @@ async function dispatchToWorker(
     if (url.pathname === APP_AGENT_TOOLS_PATH) {
       if (!resolvedAccess) return errorResponse(error404Page(pageHomeUrl, userFacingScriptName));
       const refusal = await authenticateAgentToolRequest(
-        env, request, headers, dispatchScriptName, resolvedAccess.org_id, resolvedAccess.app_instance_id,
+        env, request, headers, dispatchScriptName, resolvedAccess.org_id, appStorageInstanceId(resolvedAccess),
       );
       if (refusal) return refusal;
     }

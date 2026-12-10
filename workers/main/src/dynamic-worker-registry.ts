@@ -28,7 +28,18 @@ export function orgBillingToQuotaTier(
 export const DYNAMIC_BUNDLE_OBJECT_PREFIX = "dynamic-bundles";
 export const DYNAMIC_DO_ALIAS_PREFIX = "do_alias:";
 
+export const APP_ENV_INSTANCE_MISMATCH = "App instance changed before loading env vars";
+
+// The dispatcher deploys first, so every reader understands the marker before the main worker writes it.
+export function appStorageInstanceId(record: { app_instance_id?: string | null; storage_scope?: string | null }): string | undefined {
+  if (record.storage_scope == null) return undefined;
+  if (record.storage_scope !== "instance") throw new Error("Unknown app storage scope: " + record.storage_scope);
+  if (typeof record.app_instance_id !== "string" || !record.app_instance_id) throw new Error("Instance storage scope requires an app instance ID");
+  return record.app_instance_id;
+}
+
 export interface DynamicWorkerRegistryFields {
+  storage_scope?: "instance";
   runtime_mode?: AppRuntimeMode;
   bundle_r2_key?: string;
   bundle_sha?: string;

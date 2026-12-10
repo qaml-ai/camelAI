@@ -1,4 +1,4 @@
-import { env as workerEnv } from 'cloudflare:test';
+import { env as workerEnv, runInDurableObject } from 'cloudflare:test';
 import { exports as workerExports } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -10,6 +10,8 @@ import { currentUtcDayBucket, nextUtcDayStartMs, quotaExceededMessage, QUOTA_LIM
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
 import { dynamicBundleObjectKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { handleAdminApi } from '../src/routes/admin/index';
+import type { Env } from '../src/types';
 import { KVVirtualNamespace } from '../src/kv-virtual-namespace';
 import { createOrg, createUser, type TestEnv } from './test-helpers';
 
@@ -42,7 +44,7 @@ const bundle: DynamicWorkerBundleRecord = {
 };
 
 function setup(
-  kvMode?: AppRuntimeMode,
+  kvMode: AppRuntimeMode = 'dynamic',
   { record = bundle, storeId = objectId, broker, getAppEnvVarsForDeploy, appQuota, storage, quotaMode, quotaEnforceLimits }: {
     storeId?: string;
     quotaMode?: string;
@@ -62,9 +64,7 @@ function setup(
     return body === undefined ? null : { text: async () => body };
   });
   const values = new Map<string, unknown>();
-  let accessInfo: WorkerAccessInfo | null = kvMode
-    ? { org_id: bundle.orgId, is_public: true, runtime_mode: kvMode }
-    : null;
+  let accessInfo: WorkerAccessInfo | null = { org_id: record.orgId, is_public: true, runtime_mode: kvMode };
   const setAppAccessInfo = (next: WorkerAccessInfo | null) => { accessInfo = next; };
   const appKv = {
     get: async (key: string) => key === `script:${fixtureAppId}` && accessInfo ? JSON.stringify(accessInfo) : null,
@@ -200,7 +200,7 @@ function setup(
   };
 }
 
-it('gives a replacement app fresh ItemStore storage and a fresh HTTP isolate for the same bundle', async () => {
+it.each(['instance', 'unmarked'])('isolates a replacement from its %s predecessor’s ItemStore and HTTP isolate', async scope => {
   const bindings = workerEnv as unknown as TestEnv;
   const { userId } = await createUser(bindings, `item-store-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
   const { org, defaultWorkspaceId } = await createOrg(bindings, 'Item Store Org', userId);
@@ -249,21 +249,32 @@ it('gives a replacement app fresh ItemStore storage and a fresh HTTP isolate for
     expect(response.status).toBe(200);
     return response.json();
   };
-  const original = await deploy(false);
-  expect(await serve(original, { method: 'POST', body: 'private record' })).toEqual(['private record']);
+  let original = await deploy(false);
+  const legacyKey = `${dispatchScriptName}:ItemStore:name:default`;
+  if (scope === 'unmarked') {
+    await runInDurableObject(orgStub, (_, state) => {
+      state.storage.sql.exec('UPDATE worker_scripts SET storage_scope = NULL WHERE script_name = ?', scriptName);
+    });
+    original = await deploy(false);
+    expect(original).not.toHaveProperty('storage_scope');
+    records.set(legacyKey, ['private record']);
+  } else {
+    expect(await serve(original, { method: 'POST', body: 'private record' })).toEqual(['private record']);
+  }
   expect(await serve(original)).toEqual(['private record']);
   await orgStub.deleteWorkerScript(scriptName, userId);
   const replacement = await deploy(true);
   expect(replacement.app_instance_id).not.toBe(original.app_instance_id);
   expect(await serve(replacement)).toEqual([]);
   expect([...records]).toEqual([
-    [`${dispatchScriptName}@${original.app_instance_id}:ItemStore:name:default`, ['private record']],
+    [scope === 'unmarked' ? legacyKey : `${dispatchScriptName}@${original.app_instance_id}:ItemStore:name:default`, ['private record']],
     [`${dispatchScriptName}@${replacement.app_instance_id}:ItemStore:name:default`, []],
   ]);
-  const [writeId, readId, replacementId] = loaderGet.mock.calls.map(([id]) => id);
-  expect(readId).toBe(writeId);
+  const [readId, replacementId] = loaderGet.mock.calls.slice(-2).map(([id]) => id);
+  expect(loaderGet.mock.calls[0][0]).toBe(readId);
   expect(replacementId).not.toBe(readId);
-  expect(readId).toContain(`http:${dispatchScriptName}@${original.app_instance_id}:${bundleSha}:`);
+  const originalName = scope === 'unmarked' ? dispatchScriptName : `${dispatchScriptName}@${original.app_instance_id}`;
+  expect(readId).toContain(`http:${originalName}:${bundleSha}:`);
   expect(replacementId).toContain(`http:${dispatchScriptName}@${replacement.app_instance_id}:${bundleSha}:`);
 });
 
@@ -271,7 +282,7 @@ const kvExports = workerExports as unknown as {
   KVVirtualNamespace(options: { props: Record<string, unknown> }): Service<KVVirtualNamespace>;
 };
 
-it('gives a replacement app fresh KV through the same deployed service binding', async () => {
+it.each(['instance', 'unmarked', 'legacy'])('serves and exports the same %s KV data and isolates a replacement', async scope => {
   const bindings = workerEnv as unknown as TestEnv;
   const { userId } = await createUser(bindings, `kv-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
   const { org, defaultWorkspaceId } = await createOrg(bindings, 'KV Org', userId);
@@ -292,17 +303,27 @@ it('gives a replacement app fresh KV through the same deployed service binding',
     modules: { 'index.js': { name: 'index.js', type: 'js', content: code } },
     bindings: [{ type: 'service', name: 'KV', entrypoint: 'KVVirtualNamespace', props }],
   };
-  const env = { APP_KV: bindings.APP_KV, R2_BUCKET: workerEnv.R2_BUCKET, USER_APP_LOADER: workerEnv.CODE_MODE_LOADER };
+  const env = {
+    APP_KV: bindings.APP_KV, R2_BUCKET: workerEnv.R2_BUCKET, USER_APP_LOADER: workerEnv.CODE_MODE_LOADER,
+    ORG: bindings.ORG, DO_RPC_CAPABILITY_KEY: bindings.DO_RPC_CAPABILITY_KEY,
+  };
   await env.R2_BUCKET.put(key, JSON.stringify(record));
-  const deploy = async (isPublic: boolean) => {
+  const deploy = async (isPublic: boolean, storage = 'instance') => {
     await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    if (storage !== 'instance') {
+      await runInDurableObject(orgStub, (_, state) => {
+        state.storage.sql.exec('UPDATE worker_scripts SET storage_scope = NULL WHERE script_name = ?', scriptName);
+        if (storage === 'legacy') state.storage.sql.exec('UPDATE worker_scripts SET app_instance_id = NULL WHERE script_name = ?', scriptName);
+      });
+    }
     await orgStub.setWorkerScriptPublic(scriptName, isPublic, userId);
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: {
       runtime_mode: 'dynamic', bundle_r2_key: key, bundle_sha: bundleSha, do_classes: [], has_assets: false,
     } });
     const access = await bindings.APP_KV.get<WorkerAccessInfo>(`script:${dispatchScriptName}`, 'json');
     expect(access?.is_public).toBe(isPublic);
-    expect(access?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    if (storage === 'legacy') expect(access).not.toHaveProperty('app_instance_id');
+    else expect(access?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
     return access!;
   };
   const serve = async (accessInfo: WorkerAccessInfo, init?: RequestInit) => {
@@ -313,13 +334,23 @@ it('gives a replacement app fresh KV through the same deployed service binding',
     expect(response.status).toBe(200);
     return response.json();
   };
-  const original = await deploy(false);
+  const original = await deploy(false, scope);
+  const suffix = scope === 'instance' ? `@${original.app_instance_id}` : '';
+  const storageKey = `selfhost:user-kv/${defaultWorkspaceId}/${dispatchScriptName}${suffix}/cache/k`;
+  await bindings.APP_KV.put(storageKey, 'before rollout');
+  expect(await serve(original)).toEqual({ value: 'before rollout', keys: ['k'] });
   expect(await serve(original, { method: 'POST', body: 'private' })).toEqual({ value: 'private', keys: ['k'] });
+  const url = new URL(`https://local/api/admin/org-export/${org.id}/workspaces/${defaultWorkspaceId}/apps/${scriptName}/kv`);
+  const response = await handleAdminApi({
+    url, req: new Request(url, { headers: { Authorization: 'Bearer test-key' } }),
+    env: { ...workerEnv, ADMIN_API_KEY: 'test-key' } as unknown as Env, ctx: {} as ExecutionContext, match: [''],
+  });
+  expect(await response?.json()).toMatchObject({ items: [{ key: 'cache/k', value_base64: btoa('private') }] });
   await orgStub.deleteWorkerScript(scriptName, userId);
   const replacement = await deploy(true);
   expect(replacement.app_instance_id).not.toBe(original.app_instance_id);
   expect(await serve(replacement)).toEqual({ value: null, keys: [] });
-  expect(await bindings.APP_KV.get(`selfhost:user-kv/${defaultWorkspaceId}/${dispatchScriptName}@${original.app_instance_id}/cache/k`)).toBe('private');
+  expect(await bindings.APP_KV.get(storageKey)).toBe('private');
 });
 
 it('keeps legacy and instance KV prefixes disjoint and returns relative key names', async () => {
@@ -610,14 +641,18 @@ describe('Dynamic supervisor routing', () => {
     { registered: undefined, appInstanceId: undefined },
     // A legacy record that spells the missing instance as null is still legacy.
     { registered: null, appInstanceId: undefined },
+    { registered: 'unmarked', appInstanceId: undefined },
     { registered: 'first', appInstanceId: 'first' },
   ])('routes fetch, RPC and alarms with the trusted instance $registered', async ({ registered, appInstanceId }) => {
-    const { makeRouter, facet, supervisor, tenantDoRouter, setAppAccessInfo, ctx } = setup();
+    clearBundleStoreCachesForTest();
+    const getAppEnvVarsForDeploy = vi.fn(async () => []);
+    const { makeRouter, facet, supervisor, tenantDoRouter, setAppAccessInfo, ctx } = setup(undefined, { getAppEnvVarsForDeploy });
     const rpcCall = vi.spyOn(supervisor, 'rpcCall');
     Object.assign(ctx, { exports: { TenantDoRouter: tenantDoRouter } });
     setAppAccessInfo({
       org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key,
       app_instance_id: registered as string | undefined,
+      storage_scope: appInstanceId ? 'instance' : undefined,
     });
     const router = makeRouter({ dispatchScriptName: appId, orgId: bundle.orgId, appInstanceId });
     const request = new Request('https://dynamic-test.example/', { headers: { 'x-chiridion-app-instance': 'caller-value' } });
@@ -629,6 +664,7 @@ describe('Dynamic supervisor routing', () => {
     expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
     expect(tenantDoRouter).toHaveBeenCalledOnce();
     expect(tenantDoRouter.mock.calls[0]![0].props.appInstanceId).toBe(appInstanceId);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(bundle.scriptName, expect.any(String), registered ?? null);
   });
 
   it.each([
@@ -636,10 +672,11 @@ describe('Dynamic supervisor routing', () => {
     { owner: 'first', registry: null },
     { owner: 'first', registry: undefined },
     { owner: undefined, registry: 'second' },
+    { owner: undefined, registry: null },
   ])('refuses fetch, RPC and alarm when owner=$owner and registry=$registry', async ({ owner, registry }) => {
     const { supervisor, createSupervisor, facet, setAppAccessInfo, setAlarm, values } = setup();
     const access = { org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key };
-    setAppAccessInfo({ ...access, app_instance_id: owner });
+    setAppAccessInfo({ ...access, app_instance_id: owner, storage_scope: owner ? 'instance' : undefined });
     const headers = new Headers({
       'x-chiridion-app-id': appId, 'x-chiridion-do-class': className, 'x-chiridion-do-id': objectId,
       'x-chiridion-bundle-key': bundleR2Key,
@@ -650,7 +687,7 @@ describe('Dynamic supervisor routing', () => {
     const supervisorKey = owner ? 'dynamic-test--acme@first:Store:primary' : 'dynamic-test--acme:Store:primary';
     expect(values.get('__chiridion_meta:identity')).toMatchObject({ supervisorKey });
 
-    setAppAccessInfo(registry === null ? null : { ...access, app_instance_id: registry });
+    setAppAccessInfo(registry === null ? null : { ...access, app_instance_id: registry, storage_scope: registry ? 'instance' : undefined });
     expect((await fetch()).status).toBe(404);
     await expect(supervisor.rpcCall({ ...identity, supervisorKey, appInstanceId: owner }, 'read', [])).rejects.toThrow('Worker bundle not found');
     await createSupervisor().alarm();

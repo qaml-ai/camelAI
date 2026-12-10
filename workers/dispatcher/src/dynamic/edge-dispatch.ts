@@ -6,6 +6,7 @@
  * `env.USER_APP_LOADER` isolates on `chiridion-dispatcher`.
  */
 
+import { appStorageInstanceId } from '../../../main/src/dynamic-worker-registry';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
@@ -166,14 +167,15 @@ export async function dispatchDynamicWorkerEdge(input: {
     throw new Error(`Worker not found: bundle missing in R2 for ${dispatchScriptName}`);
   }
 
+  const storageInstanceId = appStorageInstanceId(accessInfo);
   const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-    loadDynamicEnvOverlay(env, record, accessInfo.env_version, accessInfo.app_instance_id),
+    loadDynamicEnvOverlay(env, record, accessInfo.env_version, accessInfo.app_instance_id ?? null, storageInstanceId),
     isDynamicLogsTailEnabled(env, record),
   ]);
 
   const worker = loadDynamicUserWorker({
     loader: env.USER_APP_LOADER,
-    appInstanceId: accessInfo.app_instance_id,
+    appInstanceId: storageInstanceId,
     record,
     exports,
     managedOverlay: vars,

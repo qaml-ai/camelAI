@@ -1299,6 +1299,7 @@ describe("OrgDO billing grant idempotency", () => {
     await testEnv.APP_KV.put(
       dynamicKey,
       JSON.stringify({
+        storage_scope: "instance",
         app_instance_id: dynamicApp.app_instance_id,
         org_id: org.id,
         org_slug: org.slug,
@@ -1312,6 +1313,7 @@ describe("OrgDO billing grant idempotency", () => {
     await testEnv.APP_KV.put(
       exemptKey,
       JSON.stringify({
+        storage_scope: "instance",
         app_instance_id: exemptApp.app_instance_id,
         org_id: org.id,
         org_slug: org.slug,

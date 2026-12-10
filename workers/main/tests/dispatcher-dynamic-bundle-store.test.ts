@@ -1,5 +1,6 @@
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dispatchDynamicWorkerEdge } from "../../dispatcher/src/dynamic/edge-dispatch";
 import { SelfhostAppRunner } from "../../dispatcher/src/index";
 
 import {
@@ -19,7 +20,7 @@ import {
   encryptSecretsPayload,
   secretsMasterKeyId,
 } from "../../dispatcher/src/dynamic/secret-crypto";
-import type { DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
+import { APP_ENV_INSTANCE_MISMATCH, type DynamicWorkerBundleRecord } from "../src/dynamic-worker-registry";
 import { PlatformEdgeCache } from "../src/platform-edge-cache";
 import { createMemoryCache } from "../../../tests/helpers/memory-cache";
 import { observedQuotaLimitsForTier, quotaLimitsForTier, resolveAppQuotaTier, type AppTierQuotaEnv } from "../../dispatcher/src/dynamic/quota-policy";
@@ -100,6 +101,24 @@ describe("dispatcher CAMELRUN binding props", () => {
       exports: { DynamicCamelRunService: factory }, preferBroker: true,
     });
     expect(factory.mock.calls).toStrictEqual([[{ props: appInstanceId ? { ...props, appInstanceId } : props }]]);
+  });
+
+  it("passes name-scoped props to every binding for an old main worker's UUID-only record", async () => {
+    const oldBundle = { ...record, hasCodemodeLoader: true, bindings: [
+      ...record.bindings,
+      { type: "service", name: "KV", entrypoint: "KVVirtualNamespace", props: { ...props, appInstanceId: "from-bundle" } },
+    ] };
+    const camelRun = vi.fn(), kv = vi.fn(), router = vi.fn(), codemode = vi.fn();
+    await dispatchDynamicWorkerEdge({
+      request: new Request("https://demo.test/"), dispatchScriptName: SCRIPT, ctx: {} as ExecutionContext,
+      accessInfo: { is_public: true, org_id: ORG, app_instance_id: "old-main-uuid", bundle_r2_key: "old-main-bundle" },
+      env: { USER_APP_LOADER: loader, R2_BUCKET: { get: async () => ({ text: async () => JSON.stringify(oldBundle) }) } as unknown as R2Bucket },
+      exports: { DynamicCamelRunService: camelRun, KVVirtualNamespace: kv, TenantDoRouter: router, CodemodeLoaderProxy: codemode },
+    });
+    for (const binding of [camelRun, kv, router, codemode]) {
+      expect(binding).toHaveBeenCalledOnce();
+      expect(binding.mock.calls[0][0].props).not.toHaveProperty("appInstanceId");
+    }
   });
 
   it("strips the stored instance in the self-host runner", async () => {
@@ -247,7 +266,7 @@ describe("dispatcher metadata cache bounds", () => {
     await loadMetadata(1);
     for (const lookup of lookups) expect(lookup).not.toHaveBeenCalled();
     await loadMetadata(0);
-    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(`${SCRIPT}-0`, await deployCapability());
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(`${SCRIPT}-0`, await deployCapability(), null);
     expect(getMigratedSecrets).toHaveBeenCalledExactlyOnceWith(missingSecretsKey);
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledExactlyOnceWith(ORG, WORKSPACE, [KEY], await brokerCapability());
     expect(getTailFlag).toHaveBeenCalledExactlyOnceWith(`${DYNAMIC_LOGS_TAIL_KV_PREFIX}${SCRIPT}-0`);
@@ -364,6 +383,8 @@ describe("dispatcher env overlay read failures", () => {
     clock.mockReturnValue(now + ENV_TTL_MS);
     await expect(load("second")).resolves.toEqual(replacement);
     await expect(load("third")).rejects.toThrow("OrgDO unavailable");
+    getVars.mockRejectedValueOnce(new Error(APP_ENV_INSTANCE_MISMATCH));
+    await expect(load("first")).rejects.toThrow(APP_ENV_INSTANCE_MISMATCH);
   });
 
   it("retries a cold managed env read once after a transient OrgDO failure and boots on success", async () => {
@@ -478,10 +499,10 @@ describe("dispatcher migrated secrets decrypt failures", () => {
     const envelope = await encryptSecretsPayload("key", { APP_SECRET: "legacy" });
     const { env } = secretsEnv(() => envelope, "key");
     const record = makeRecord([redacted("APP_SECRET")]);
-    const instanceOverlay = () => loadDynamicEnvOverlay(env, record, 0, "replacement");
+    const instanceOverlay = () => loadDynamicEnvOverlay(env, record, 0, "replacement", "replacement");
     await expect(instanceOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
     expect(env.R2_BUCKET.get).not.toHaveBeenCalled();
-    expect((await loadDynamicEnvOverlay(env, record)).vars).toEqual([secret("APP_SECRET", "legacy")]);
+    expect((await loadDynamicEnvOverlay(env, record, 0, "unmarked")).vars).toEqual([secret("APP_SECRET", "legacy")]);
     await expect(instanceOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
     expect(env.R2_BUCKET.get).toHaveBeenCalledTimes(1);
   });
@@ -621,7 +642,7 @@ describe("dispatcher legacy integration env overlay", () => {
 
     const overlay = await loadDynamicEnvOverlay(env, record);
     const { code } = captureWorkerConfig(record, overlay);
-    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(record.scriptName, await deployCapability());
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(record.scriptName, await deployCapability(), null);
     expect(get).toHaveBeenCalledExactlyOnceWith(dynamicSecretsR2Key(SCRIPT));
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledExactlyOnceWith(ORG, WORKSPACE, [
       bigQueryKey,
@@ -662,6 +683,10 @@ describe("dispatcher legacy integration env overlay", () => {
     await loadDynamicEnvOverlay(env, { ...record, workspaceId: "another-workspace" });
     await loadDynamicEnvOverlay(env, { ...record, bindings: [redacted(KEY)] });
     expect(resolveLegacyIntegrationEnvVars).toHaveBeenCalledTimes(5);
+
+    resolveLegacyIntegrationEnvVars.mockResolvedValueOnce([secret(KEY, "first")]).mockResolvedValueOnce([secret(KEY, "second")]);
+    expect((await loadDynamicEnvOverlay(env, record, 0, "first")).vars).toEqual([secret(KEY, "first")]);
+    expect((await loadDynamicEnvOverlay(env, record, 0, "second")).vars).toEqual([secret(KEY, "second")]);
   });
 
   it("refreshes cached values after five minutes and invalidates HTTP and DO isolate keys", async () => {

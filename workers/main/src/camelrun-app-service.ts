@@ -10,7 +10,7 @@ import {
   type AppAgentOperation,
 } from "./camelrun-app-routes";
 import { getWorkspaceModelPickerStateForOrg, selectNewThreadModel } from "../../../src/lib/chat-do.server";
-import { APP_AGENT_RESERVED_CONTEXT_KEYS } from "./app-agent-tools";
+import { appAgentReservedContextKeys } from "./app-agent-tools";
 import { checkHostedModelAccess, HostedModelAccessDenied, type AIVirtualBindingProps } from "./ai-virtual-binding";
 import { HostedModelFallbackRequiredError } from "./chat-thread/pi-model-config";
 import { orgKeyScope, v2BedrockRuntimeKeyScope } from "./agent-runtime/key-scopes";
@@ -141,7 +141,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
   validateFields(identity, ["subject", "context"], code);
   const custom = identity.context === undefined ? {} : identity.context;
   if (!isObject(custom)) invalid("toolIdentity.context must be an object.", code);
-  for (const field of APP_AGENT_RESERVED_CONTEXT_KEYS) {
+  for (const field of appAgentReservedContextKeys(Boolean(scope.props.appInstanceId))) {
     if (Object.hasOwn(custom, field)) invalid(`toolIdentity.context.${field} is reserved by camelAI.`, code);
   }
   if (identity.subject !== undefined && (typeof identity.subject !== "string" || !identity.subject.trim())) {

@@ -17,8 +17,7 @@ export function camelRunBindingProps(stored: Record<string, unknown>, appInstanc
 }
 
 export function appAgentInstanceMatches(context: Record<string, unknown>, appInstanceId?: string | null): boolean {
-  if (!Object.hasOwn(context, APP_AGENT_INSTANCE_CONTEXT_KEY)) return appInstanceId == null || appInstanceId === "";
-  return typeof appInstanceId === "string" && appInstanceId !== "" && context[APP_AGENT_INSTANCE_CONTEXT_KEY] === appInstanceId;
+  return !appInstanceId || context[APP_AGENT_INSTANCE_CONTEXT_KEY] === appInstanceId;
 }
 
 const routes = {

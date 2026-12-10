@@ -16,6 +16,7 @@ import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
 import {
+  appStorageInstanceId,
   dynamicDoAliasKey,
   type AppQuotaTier,
   type DynamicWorkerBundleRecord,
@@ -504,13 +505,13 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   ): Promise<T> {
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
     // An old object's alarm must never run replacement code against its storage.
-    if ((accessInfo?.app_instance_id || undefined) !== identity.appInstanceId) return onMissing();
+    if (!accessInfo || appStorageInstanceId(accessInfo) !== identity.appInstanceId) return onMissing();
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
     // is what the calling isolate was booted from (or what a request last reported) and
     // is only a fallback for records without one (local runs): a DO
     // that is woken by alarms alone never sees another request header, so pinning its
     // stored key here would keep it on the pre-redeploy bundle indefinitely.
-    const effectiveBundleKey = accessInfo?.bundle_r2_key || identity.bundleR2Key;
+    const effectiveBundleKey = accessInfo.bundle_r2_key || identity.bundleR2Key;
     if (!effectiveBundleKey) return onMissing();
     const runWithMeta = async (bundleMeta: BundleMeta) => {
       try {
@@ -556,32 +557,21 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   private resolveAccess(
     identity: SupervisorIdentity,
-    accessInfo: WorkerAccessInfo | null,
+    accessInfo: WorkerAccessInfo,
     bundleMeta: BundleMeta,
   ): ResolvedApp {
-    const { bundleR2Key, orgId, orgSlug, bundleSha } = bundleMeta;
-    const effectiveAccess: WorkerAccessInfo = accessInfo
-      ? {
-          ...accessInfo,
-          runtime_mode: 'dynamic',
-          bundle_r2_key: bundleR2Key,
-          quota_tier: resolveAppQuotaTier(accessInfo.quota_tier, this.env, identity.dispatchScriptName, accessInfo.org_slug ?? orgSlug),
-          ...(identity.envVersion !== undefined ? { env_version: identity.envVersion } : {}),
-        }
-      : {
-          is_public: false,
-          org_id: orgId,
-          org_slug: orgSlug,
-          runtime_mode: 'dynamic',
-          bundle_r2_key: bundleR2Key,
-          bundle_sha: bundleSha,
-          quota_tier: resolveAppQuotaTier(identity.quotaTier, this.env, identity.dispatchScriptName, orgSlug),
-          env_version: identity.envVersion ?? 0,
-        };
+    const quotaTier = resolveAppQuotaTier(accessInfo.quota_tier, this.env, identity.dispatchScriptName, accessInfo.org_slug ?? bundleMeta.orgSlug);
+    const effectiveAccess: WorkerAccessInfo = {
+      ...accessInfo,
+      runtime_mode: 'dynamic',
+      bundle_r2_key: bundleMeta.bundleR2Key,
+      quota_tier: quotaTier,
+      ...(identity.envVersion !== undefined ? { env_version: identity.envVersion } : {}),
+    };
     return {
       accessInfo: effectiveAccess,
       bundleMeta,
-      quotaTier: resolveAppQuotaTier(effectiveAccess.quota_tier, this.env, identity.dispatchScriptName, effectiveAccess.org_slug),
+      quotaTier,
     };
   }
 
@@ -649,7 +639,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, identity.appInstanceId),
+      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, accessInfo.app_instance_id ?? null, identity.appInstanceId),
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 

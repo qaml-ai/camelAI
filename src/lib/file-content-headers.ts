@@ -71,15 +71,29 @@ export function isRasterImageType(contentType: string): boolean {
 /** Keep untrusted documents in an opaque origin, including XML/SVG variants. */
 export const FILE_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads";
 
+// The WHATWG JavaScript MIME types: with nosniff, only these run as a classic script.
+const JAVASCRIPT_MIME_TYPES = new Set([
+  'application/ecmascript', 'application/javascript', 'application/x-ecmascript',
+  'application/x-javascript', 'text/ecmascript', 'text/javascript', 'text/javascript1.0',
+  'text/javascript1.1', 'text/javascript1.2', 'text/javascript1.3', 'text/javascript1.4',
+  'text/javascript1.5', 'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript',
+]);
+
+/** Whether a file is, or could be, served with a type a browser runs as a script. */
+export function servesAsScript(filename: string): boolean {
+  if (/\.[cm]?js$/i.test(filename)) return true;
+  return JAVASCRIPT_MIME_TYPES.has(getMimeType(filename).split(';')[0].trim().toLowerCase());
+}
+
 export function untrustedFileHeaders(filename: string, inline: boolean): Record<string, string> {
   const safeName = filename.replace(/["\\\p{Cc}]/gu, "_");
   return {
     "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${safeName}"`,
     "Content-Security-Policy": FILE_SANDBOX_CSP,
-    // Private bytes: only camelAI's own pages may embed them (an image, a
-    // script, a stylesheet). A sibling app host is same-site and would
-    // otherwise get the signed-in reader's copy.
-    "Cross-Origin-Resource-Policy": "same-origin",
+    // A sibling app host is same-site, so a page there could run a private
+    // script as the signed-in reader: only camelAI's own pages may load one.
+    // Images, media and stylesheets stay loadable by sandboxed HTML previews.
+    ...(servesAsScript(filename) ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   };

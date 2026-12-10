@@ -15,7 +15,7 @@ const blockedUrls = [
   'data:application/json,[]', 'data:image/svg+xml;base64,PHN2Zy8+',
 ];
 
-type Load = (uri: unknown, options?: { context?: string }) => Promise<unknown>;
+type Load = (uri: unknown, options?: { context?: string; response?: string }) => Promise<unknown>;
 interface EmbedOptions {
   loader: { load: Load; http: Load; file: Load; sanitize: Load };
   tooltip: { formatTooltip: (value: unknown, escape: (value: unknown) => string) => string };
@@ -148,6 +148,26 @@ describe('sandboxed Vega runtime', () => {
     expect(resetDefaultLocale).toHaveBeenCalledTimes(2);
   });
 
+  it('reads data: URLs saved in the spec for data loads, without a network request or a note', async () => {
+    const { renderSpec, parent, win } = startRuntime();
+    const [, , { loader }] = await renderSpec();
+    await expect(loader.load('data:text/csv,category%2Cvalue%0AA%2C4', { context: 'dataflow' }))
+      .resolves.toBe('category,value\nA,4');
+    await expect(loader.load('data:application/json;base64,' + btoa('[{"a":1}]'), { context: 'dataflow' }))
+      .resolves.toBe('[{"a":1}]');
+    await expect(loader.load('data:application/json,%5B1%5D', { context: 'dataflow', response: 'json' }))
+      .resolves.toEqual([1]);
+    await expect(loader.load('data:text/plain;charset=utf-8,caf%C3%A9 %F0%9F%90%AA', {})).resolves.toBe('café 🐪');
+    const buffer = await loader.load('data:application/octet-stream;base64,AAEC', { response: 'arrayBuffer' });
+    expect(Array.from(new Uint8Array(buffer as ArrayBuffer))).toEqual([0, 1, 2]);
+    await expect(loader.load('data:text/plain;base64,@@@', {})).rejects.toThrow();
+    await expect(loader.load('data:no-comma', {})).rejects.toThrow();
+    expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'blocked' }), '*');
+    // Only data loads read them: the raw http/file paths and image sanitizing are unchanged.
+    await expect(loader.http('data:text/plain,x')).rejects.toBeInstanceOf(win.Error);
+    await expect(loader.sanitize('data:text/plain,x', { context: 'image' })).rejects.toBeInstanceOf(win.Error);
+  });
+
   it("follows the page's color scheme so the frame stays transparent", async () => {
     const { win, send, parent } = startRuntime();
     send({ type: 'render', renderId: 1, spec: inlineSpec, fill: false, theme: 'dark' });
@@ -172,11 +192,13 @@ describe('sandboxed Vega runtime', () => {
     for (const uri of [...blockedUrls, 'file:///image.png', 'blob:example', 'data:image/png,abcd',
       'data:image/png;base64,', 'data:image/png;base64,A', 'data:image/png;base64,AA=',
       'data:image/png;base64,AA=A', png + '#fragment', png + '\n', 123, null, { href: png }]) {
+      // A data: URL is inline data, which a data load reads (see below).
+      if (method === 'load' && typeof uri === 'string' && uri.startsWith('data:')) continue;
       await expectBlocked(loader[method](uri, { context: method === 'sanitize' ? 'image' : 'dataflow' }));
     }
     expect(parent.postMessage).toHaveBeenCalledWith({ type: 'blocked', renderId: 1 }, '*');
-    await expectBlocked(loader[method](png));
-    if (method !== 'sanitize') await expectBlocked(loader[method](png, { context: 'image' }));
+    if (method !== 'load') await expectBlocked(loader[method](png));
+    if (method !== 'sanitize' && method !== 'load') await expectBlocked(loader[method](png, { context: 'image' }));
     for (const format of ['png', 'JPEG', 'jpg', 'gif', 'webp']) {
       const uri = png.replace('png', format);
       await expect(loader.sanitize(uri, { context: 'image' })).resolves.toEqual({ href: uri });

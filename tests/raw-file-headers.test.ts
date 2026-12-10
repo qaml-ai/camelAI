@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { isRasterImageType, untrustedFileHeaders } from "@/lib/file-content-headers";
+import { isRasterImageType, servesAsScript, untrustedFileHeaders } from "@/lib/file-content-headers";
 
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
@@ -39,12 +39,24 @@ beforeEach(() => {
 });
 
 describe("untrusted file headers", () => {
-  it.each([true, false])("keep private bytes to camelAI's own pages (inline %s)", inline => {
-    expect(untrustedFileHeaders("a.js", inline)).toMatchObject({
-      "Cross-Origin-Resource-Policy": "same-origin",
-      "Content-Security-Policy": expect.stringContaining("sandbox"),
-      "X-Content-Type-Options": "nosniff",
-    });
+  it.each([true, false])("let only camelAI's own pages load a private script (inline %s)", inline => {
+    for (const name of ["a.js", "A.JS", "mod.mjs", "lib.cjs"]) {
+      expect(untrustedFileHeaders(name, inline)).toMatchObject({
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Content-Security-Policy": expect.stringContaining("sandbox"),
+        "X-Content-Type-Options": "nosniff",
+      });
+    }
+    expect(servesAsScript("a.js")).toBe(true);
+  });
+
+  it("keep images, media, stylesheets and documents loadable by sandboxed HTML previews", () => {
+    for (const name of ["figure.png", "photo.jpg", "clip.mp4", "style.css", "font.woff2", "report.html", "icon.svg", "data.json", "notes.ts"]) {
+      const headers = untrustedFileHeaders(name, true);
+      expect(headers).not.toHaveProperty("Cross-Origin-Resource-Policy");
+      expect(headers["X-Content-Type-Options"]).toBe("nosniff");
+      expect(servesAsScript(name)).toBe(false);
+    }
   });
 
   it("treats only raster images as safe to show inline", () => {
@@ -58,11 +70,11 @@ describe("untrusted file headers", () => {
 });
 
 describe("Code view raw bytes", () => {
-  it("shows a raster image inline, embeddable only by camelAI", async () => {
+  it("shows a raster image inline", async () => {
     const response = await rawFile("/public/logo.png");
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Disposition")).toBe('inline; filename="logo.png"');
-    expect(response.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+    expect(response.headers.get("Cross-Origin-Resource-Policy")).toBeNull();
   });
 
   it.each([
@@ -77,7 +89,7 @@ describe("Code view raw bytes", () => {
     const filename = path.split("/").pop();
     expect(response.headers.get("Content-Type")).toBe(type);
     expect(response.headers.get("Content-Disposition")).toBe(`attachment; filename="${filename}"`);
-    expect(response.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+    expect(response.headers.get("Cross-Origin-Resource-Policy")).toBe(path.endsWith(".js") ? "same-origin" : null);
     expect(response.headers.get("Content-Security-Policy")).toContain("sandbox");
   });
 

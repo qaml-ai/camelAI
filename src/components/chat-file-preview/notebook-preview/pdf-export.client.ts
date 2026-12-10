@@ -23,6 +23,7 @@ const IMAGE_FETCH_TIMEOUT_MS = 5_000;
 const CHART_FAILURE_COPY = 'Chart could not be rendered for PDF export.';
 const GENERIC_HTML_FALLBACK_COPY = 'This interactive HTML output is not included in PDF export.';
 const IMAGE_FAILURE_COPY = 'Image could not be rendered for PDF export.';
+const CHART_LINKED_RESOURCES_COPY = "This chart's linked data or images aren't shown. Exports only include what's saved in the notebook.";
 
 let pdfFontsRegistered = false;
 
@@ -282,11 +283,15 @@ async function preparePdfBlock(
           'Chart render timed out during PDF export.'
         );
         throwIfAborted(signal);
+        const { src, width, height } = asset;
         return {
           id: block.id,
           kind: 'figure',
           title: block.title,
-          asset,
+          asset: { src, width, height },
+          ...('linkedResourcesMissing' in asset && asset.linkedResourcesMissing
+            ? { note: CHART_LINKED_RESOURCES_COPY }
+            : {}),
         };
       } catch (error) {
         if (signal?.aborted) {

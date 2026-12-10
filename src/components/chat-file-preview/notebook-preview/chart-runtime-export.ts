@@ -236,7 +236,10 @@ async function getPdfChartSvg(spec: Record<string, unknown>, title: string) {
   });
 
   const renderId = 1;
-  const { promise, resolve, reject } = Promise.withResolvers<ChartSvg>();
+  // Linked data or images the frame refused, during the render or while serializing the SVG.
+  let linkedResourcesMissing = false;
+  let requested = false;
+  const { promise, resolve, reject } = Promise.withResolvers<ChartSvg & { linkedResourcesMissing: boolean }>();
   function onMessage({ source, data }: MessageEvent) {
     if (!frame.contentWindow || source !== frame.contentWindow || !data) return;
     if (data.type === 'ready') {
@@ -245,9 +248,11 @@ async function getPdfChartSvg(spec: Record<string, unknown>, title: string) {
       } catch (error) {
         reject(error);
       }
-    } else if (data.type === 'rendered' && data.renderId === renderId) {
-      window.removeEventListener('message', onMessage);
-      void requestChartSvg(frame).then(resolve, reject);
+    } else if (data.type === 'blocked' && data.renderId === renderId) {
+      linkedResourcesMissing = true;
+    } else if (data.type === 'rendered' && data.renderId === renderId && !requested) {
+      requested = true;
+      void requestChartSvg(frame).then((chart) => resolve({ ...chart, linkedResourcesMissing }), reject);
     } else if (data.type === 'error' && (data.renderId === undefined || data.renderId === renderId)) {
       reject(new Error(String(data.message)));
     }
@@ -264,16 +269,21 @@ async function getPdfChartSvg(spec: Record<string, unknown>, title: string) {
   }
 }
 
+export interface VegaPdfImageAsset extends PdfImageAsset {
+  /** The chart linked data or images the frame refused, so the image may be incomplete. */
+  linkedResourcesMissing: boolean;
+}
+
 export async function renderVegaLitePngForPdf(
   spec: Record<string, unknown>,
   title = 'Chart',
-): Promise<PdfImageAsset> {
+): Promise<VegaPdfImageAsset> {
   if (typeof document === 'undefined') {
     throw new Error('Vega-Lite PDF export requires a browser environment.');
   }
 
-  const { svg, width, height } = await getPdfChartSvg(buildThemedSpec(spec, 'light', false), title);
+  const { svg, width, height, linkedResourcesMissing } = await getPdfChartSvg(buildThemedSpec(spec, 'light', false), title);
   const blob = await svgStringToPngBlob(svg, width, height, OFFSCREEN_EXPORT_SCALE);
   if (!blob) throw new Error('Vega-Lite PNG export failed.');
-  return { src: await blobToDataUrl(blob), width, height };
+  return { src: await blobToDataUrl(blob), width, height, linkedResourcesMissing };
 }

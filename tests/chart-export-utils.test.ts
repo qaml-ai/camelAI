@@ -143,9 +143,27 @@ describe('chart export utils', () => {
     notify({ type: 'rendered', renderId: renderId + 1 });
     expect(post).toHaveBeenCalledTimes(1);
     notify({ type: 'rendered', renderId });
-    await expect(pending).resolves.toEqual({ src: 'data:image/png;base64,cG5n', width: 640, height: 240 });
+    await expect(pending).resolves.toEqual({ src: 'data:image/png;base64,cG5n', width: 640, height: 240, linkedResourcesMissing: false });
     expect(post.mock.lastCall![0].type).toBe('svg');
     expect(frame.isConnected).toBe(false);
+  });
+
+  it('reports linked data the PDF frame refused, before or after the render', async () => {
+    for (const when of ['before', 'after'] as const) {
+      stubRasterization();
+      const pending = renderVegaLitePngForPdf({ mark: 'bar' }, 'Forecast');
+      const frame = document.querySelector<HTMLIFrameElement>(chartFrameSelector)!;
+      const { post, notify } = frameMessages(frame);
+      notify({ type: 'ready' });
+      const { renderId } = post.mock.calls[0][0];
+      notify({ type: 'blocked', renderId: renderId + 1 });
+      notify({ type: 'blocked', renderId }, window);
+      if (when === 'before') notify({ type: 'blocked', renderId });
+      notify({ type: 'rendered', renderId });
+      if (when === 'after') notify({ type: 'blocked', renderId });
+      await expect(pending).resolves.toMatchObject({ linkedResourcesMissing: true });
+      expect(frame.isConnected).toBe(false);
+    }
   });
 
   it.each(['libraries', 'render', 'svg', 'timeout'])('removes the PDF frame on %s failure', async (failure) => {

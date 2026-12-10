@@ -14,6 +14,40 @@
     return padding ? (data.length + padding.length) % 4 === 0 : data.length % 4 !== 1;
   }
 
+  // A data: URL carries its bytes inline, so reading it makes no request. Decode it here: the
+  // frame's CSP refuses even data: fetches.
+  function readDataUri(uri, options) {
+    const match = /^data:([^,]*),(.*)$/is.exec(uri);
+    if (!match) throw new Error('Malformed data URL.');
+    const [, meta, payload] = match;
+    let bytes;
+    if (/;base64$/i.test(meta)) {
+      const binary = atob(payload.replace(/\s+/g, ''));
+      bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    } else {
+      // Percent-decode to bytes (not decodeURIComponent, which rejects non-UTF-8 escapes).
+      const encoder = new TextEncoder();
+      const out = [];
+      for (let i = 0; i < payload.length;) {
+        const hex = payload.slice(i + 1, i + 3);
+        if (payload[i] === '%' && /^[0-9a-f]{2}$/i.test(hex)) {
+          out.push(parseInt(hex, 16));
+          i += 3;
+        } else {
+          const char = String.fromCodePoint(payload.codePointAt(i));
+          for (const byte of encoder.encode(char)) out.push(byte);
+          i += char.length;
+        }
+      }
+      bytes = Uint8Array.from(out);
+    }
+    const response = options?.response;
+    if (response === 'arrayBuffer') return bytes.buffer;
+    if (response === 'blob') return new Blob([bytes]);
+    const text = new TextDecoder().decode(bytes);
+    return response === 'json' ? JSON.parse(text) : text;
+  }
+
   function offlineLoader(renderId) {
     let reported = false;
     async function block(_uri, options) {
@@ -24,8 +58,12 @@
       // Vega uses error.url as a fallback image source. Leave it unset.
       throw new Error('Notebook charts only load inline resources.');
     }
+    async function load(uri, options) {
+      if (typeof uri === 'string' && /^data:/i.test(uri)) return readDataUri(uri, options);
+      return block(uri, options);
+    }
     return {
-      options: {}, fileAccess: false, load: block, http: block, file: block,
+      options: {}, fileAccess: false, load, http: block, file: block,
       async sanitize(uri, options) {
         if (options?.context === 'image' && isInlineRasterImage(uri)) {
           return { href: uri };

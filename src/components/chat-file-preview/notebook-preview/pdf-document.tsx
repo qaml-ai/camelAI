@@ -9,7 +9,7 @@ import type { PdfImageAsset } from './chart-runtime';
 
 export type NotebookPdfRenderableBlock =
   | { id: string; kind: 'markdown'; markdown: string; imageAssets?: PdfMarkdownImageAssets }
-  | { id: string; kind: 'figure'; title: string; asset: PdfImageAsset }
+  | { id: string; kind: 'figure'; title: string; asset: PdfImageAsset; note?: string }
   | { id: string; kind: 'table'; table: ParsedTable; display: TableDisplayModel; title: string }
   | { id: string; kind: 'text'; text: string }
   | { id: string; kind: 'error'; text: string }
@@ -139,6 +139,13 @@ const styles = StyleSheet.create({
     lineHeight: 1.4,
     color: '#475569',
   },
+  figureNote: {
+    fontFamily: 'Figtree',
+    fontSize: 9,
+    lineHeight: 1.4,
+    color: '#64748b',
+    textAlign: 'center',
+  },
   footer: {
     marginTop: 18,
     gap: 8,
@@ -210,6 +217,7 @@ function renderBlock(block: NotebookPdfRenderableBlock) {
             cache={false}
             style={{ width: size.width, height: size.height }}
           />
+          {block.note ? <Text style={styles.figureNote}>{block.note}</Text> : null}
         </View>
       );
     }

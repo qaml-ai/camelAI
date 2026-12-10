@@ -141,10 +141,11 @@ export interface DirectDispatchDeployTimings {
 export interface DirectDeployRollbackRequest {
   artifactCacheKey: string;
   hostname: string;
-  expected?: {
-    orgId?: string;
-    workspaceId?: string;
-    scriptName?: string;
+  expected: {
+    orgId: string;
+    orgSlug: string;
+    workspaceId: string;
+    scriptName: string;
   };
   threadId?: string;
 }
@@ -657,24 +658,33 @@ export async function rollbackWorkerDeployFromArtifactCache(
 
   const artifactCacheKey = request.artifactCacheKey.trim();
   if (!artifactCacheKey) throw new Error("artifactCacheKey is required for direct rollback");
+  const { expected } = request;
+  const workspacePrefix = `deploy-artifacts/${encodeURIComponent(expected.orgId)}/${encodeURIComponent(expected.workspaceId)}/`;
+  if (!artifactCacheKey.startsWith(workspacePrefix)) {
+    throw new Error("Deploy artifact cache belongs to a different workspace");
+  }
   const object = await env.R2_BUCKET.get(artifactCacheKey);
   if (!object) throw new Error(`Deploy artifact cache not found: ${artifactCacheKey}`);
   const record = validateArtifactCacheRecord(JSON.parse(await object.text()), artifactCacheKey);
-  if (request.expected?.orgId && record.identity.orgId !== request.expected.orgId) {
+  if (record.identity.orgId !== expected.orgId) {
     throw new Error("Deploy artifact cache belongs to a different org");
   }
-  if (request.expected?.workspaceId && record.identity.workspaceId !== request.expected.workspaceId) {
+  if (record.identity.workspaceId !== expected.workspaceId) {
     throw new Error("Deploy artifact cache belongs to a different workspace");
   }
-  if (request.expected?.scriptName && record.scriptName !== request.expected.scriptName) {
+  if (record.scriptName !== expected.scriptName) {
     throw new Error("Deploy artifact cache belongs to a different app");
   }
 
+  const dispatchScriptName = `${expected.scriptName}--${expected.orgSlug}`;
   const replayResult = await deployWorkerModulesDirect(env, {
-    scriptName: record.scriptName,
+    scriptName: expected.scriptName,
     hostname: request.hostname,
     identity: {
       ...record.identity,
+      orgId: expected.orgId,
+      orgSlug: expected.orgSlug,
+      workspaceId: expected.workspaceId,
       ...(request.threadId ? { threadId: request.threadId } : {}),
     },
     metadata: record.metadata,
@@ -684,7 +694,7 @@ export async function rollbackWorkerDeployFromArtifactCache(
       content: base64ToBytes(mod.contentBase64),
     })),
     assets: record.assetsRecord
-      ? loadDirectAssetsFromRecord(env, record.dispatchScriptName, record.assetsRecord)
+      ? loadDirectAssetsFromRecord(env, dispatchScriptName, record.assetsRecord)
       : [],
   }, {
     ...options,

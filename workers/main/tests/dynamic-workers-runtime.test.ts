@@ -383,6 +383,7 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
       {
         artifactCacheKey: result.sideEffects.artifactCacheKey!,
         hostname: "camelai.dev",
+        expected: { orgId: org.id, orgSlug: org.slug, workspaceId: defaultWorkspaceId, scriptName: "tracker" },
       },
       { assertDeployAllowed: (target) => assertAppDeployAllowed(bindings, target), fetcher: fetcher as unknown as typeof fetch },
     );

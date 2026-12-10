@@ -5493,11 +5493,14 @@ class CodeModeToolsExecutor {
     if (!artifactCacheKey) {
       throw new Error(`App '${scriptName}' does not have a cached deploy artifact`);
     }
+    const orgSlug = await this.getOrgSlug();
+    if (orgSlug === null) throw new Error("Current org has no slug; cannot roll back");
     const deploy = await rollbackWorkerDeployFromArtifactCache(this.env, {
       artifactCacheKey,
       hostname: this.deployHostname(),
       expected: {
         orgId: this.ctx.props.orgId,
+        orgSlug,
         workspaceId: this.ctx.props.workspaceId,
         scriptName,
       },

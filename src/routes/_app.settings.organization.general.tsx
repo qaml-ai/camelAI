@@ -1,4 +1,4 @@
-import { staleScopeResponse } from "@/lib/settings-scope";
+import { staleScopeResponse, staleUserResponse } from "@/lib/settings-scope";
 import { useLoaderData } from 'react-router';
 import { parseWithZod } from '@conform-to/zod/v4';
 import type { Route } from './+types/_app.settings.organization.general';
@@ -22,7 +22,8 @@ export function meta() {
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
   const formData = await request.formData();
-  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  const stale = staleUserResponse(request, formData, authContext.user.id) ??
+    staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
   if (stale) return stale;
   const intent = formData.get('intent');
   const env = getEnv(context);

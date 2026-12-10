@@ -33,6 +33,39 @@ describe("invitation acceptance", () => {
     expect(await org.getInvitation(invite.id)).toBeNull();
   });
 
+  it("serves the old invitation shape with the committed role and restrictions", async () => {
+    const { org, owner, restricted, allowed, invite, email } = await invitationFixture();
+    const userId = crypto.randomUUID();
+    expect(await org.acceptInvitation(invite.id, userId)).toEqual(invite);
+    expect(await org.getInvitation(invite.id)).toBeNull();
+    expect(await org.getWorkspaceAccess(restricted, userId)).toBe("none");
+    expect(await org.getWorkspaceAccess(allowed, userId)).toBe("full");
+    const lowerRole = await org.createInvitation(email, "member", owner);
+    expect(await org.acceptInvitation(lowerRole.id, userId)).toEqual({ ...lowerRole, role: "admin" });
+    expect(await org.getWorkspaceAccess(restricted, userId)).toBe("none");
+  });
+
+  it("rolls back compatibility acceptance if a restriction cannot be stored", async () => {
+    const { org, invite } = await invitationFixture();
+    const userId = crypto.randomUUID();
+    await runInDurableObject(org, (_instance, state) => {
+      state.storage.sql.exec(`CREATE TRIGGER reject_restriction BEFORE INSERT ON workspace_memberships
+        WHEN NEW.access_level = 'none' BEGIN SELECT RAISE(ABORT, 'restriction failed'); END`);
+    });
+    // Catch the injected SQLite error within the DO so it does not escape through workerd RPC.
+    const failure = await runInDurableObject(org, async instance => {
+      try {
+        await instance.acceptInvitation(invite.id, userId);
+        return null;
+      } catch (error) {
+        return String(error);
+      }
+    });
+    expect(failure).toContain("restriction failed");
+    expect(await org.getMember(userId)).toBeNull();
+    expect(await org.getInvitation(invite.id)).toEqual(invite);
+  });
+
   it("upgrades an existing member's role and preserves their workspace access", async () => {
     const { org, owner, restricted, allowed, email, invite } = await invitationFixture();
     const userId = crypto.randomUUID();

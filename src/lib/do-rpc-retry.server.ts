@@ -8,6 +8,13 @@ const TRANSIENT_DO_ERROR_PATTERNS = [
   "network connection lost",
 ];
 
+export function isMissingRpcMethodError(error: unknown, methodName: string): boolean {
+  return (
+    error instanceof TypeError &&
+    error.message.includes(`does not implement "${methodName}"`)
+  );
+}
+
 function getBooleanErrorProperty(error: Error, key: string): boolean {
   return (error as Error & Record<string, unknown>)[key] === true;
 }

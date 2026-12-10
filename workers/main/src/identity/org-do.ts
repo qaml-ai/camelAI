@@ -5484,6 +5484,19 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     userId: string,
     normalizedEmail: string,
   ): Promise<(OrgInvitation & { addedMember: boolean; workspaceIds: string[] }) | null> {
+    const result = await this.#commitInvitation(invitationId, userId, email => email.toLowerCase() === normalizedEmail);
+    if (!result) return null;
+    const { invitation, addedMember, workspaceIds } = result;
+    return { ...invitation, addedMember, workspaceIds };
+  }
+
+  // Compat for the previous main Worker; remove after rollout.
+  async acceptInvitation(invitationId: string, userId: string): Promise<OrgInvitation | null> {
+    const result = await this.#commitInvitation(invitationId, userId, () => true);
+    return result?.invitation ?? null;
+  }
+
+  async #commitInvitation(invitationId: string, userId: string, matchesEmail: (email: string) => boolean) {
     const workspaces = await this.getWorkspaces();
     const memberIds = new Set((await this.getMembers()).map((member) => member.user_id));
     await Promise.all(workspaces.map(({ id }) => this.ensureWorkspaceAccessMigrated(id, memberIds)));
@@ -5505,7 +5518,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
           now,
         )
         .next().value;
-      if (!row || row.email.toLowerCase() !== normalizedEmail) return null;
+      if (!row || !matchesEmail(row.email)) return null;
       this.assertScanLoginMember(userId, row.role);
 
       const invitation: OrgInvitation = {
@@ -5575,12 +5588,12 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       this.sql.exec("DELETE FROM invitations WHERE id = ?", invitationId);
       this.markMirrorDirty("invitation", invitationId);
       this.markMembershipDirty(userId);
-      return { ...invitation, role: effectiveRole, addedMember: !existingMember, workspaceIds };
+      return { invitation: { ...invitation, role: effectiveRole }, addedMember: !existingMember, workspaceIds };
     });
 
     if (accepted?.addedMember) {
       this.log("member_added", userId, userId, {
-        role: accepted.role,
+        role: accepted.invitation.role,
       });
     }
     return accepted;

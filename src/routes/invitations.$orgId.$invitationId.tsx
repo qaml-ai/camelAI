@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams, useNavigate, useRouteLoaderData } from 'react-router';
+import { Link, useParams, useNavigate, useRevalidator, useRouteLoaderData } from 'react-router';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -24,6 +24,7 @@ export function meta() {
 }
 
 interface InvitationData {
+  alreadyMember?: boolean;
   email: string;
   role: OrgRole;
   org: {
@@ -50,6 +51,7 @@ function buildLoginHref(orgId?: string, invitationId?: string) {
 export default function InvitationPage() {
   const params = useParams();
   const navigate = useNavigate();
+  const revalidator = useRevalidator();
   const inviteData = useRouteLoaderData('routes/_invite') as
     | { user: User | null; emailVerified: boolean }
     | undefined;
@@ -187,6 +189,11 @@ export default function InvitationPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ next: `/invitations/${orgId}/${invitationId}` }),
       });
+      if (response.ok && (await response.json() as { alreadyVerified?: boolean }).alreadyVerified === true) {
+        setNeedsVerification(false);
+        void revalidator.revalidate();
+        return;
+      }
       setVerificationEmail(response.ok ? 'sent' : 'error');
     } catch {
       setVerificationEmail('error');
@@ -296,7 +303,7 @@ export default function InvitationPage() {
                 </div>
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
-                {user && needsVerification ? (
+                {user && needsVerification && !invitation.alreadyMember ? (
                   <>
                     <p className="text-center text-sm text-muted-foreground">
                       Verify your email to accept. We sent a link to{' '}

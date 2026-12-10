@@ -54,6 +54,16 @@ export class SignupDO extends DurableObject<SignupEnv> {
     );
   }
 
+  // Compat for the previous main Worker; remove after rollout.
+  async completePasswordSignup(input: CompletePasswordSignupInput) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const result = await this.runPasswordSignup(input);
+      if (result.status !== "completed") return result;
+      const { orgId, workspaceId } = this.ctx.storage.kv.get<PasswordSignupState>(SIGNUP_STATE_KEY)!;
+      return { ...result, status: "ready" as const, orgId, workspaceId };
+    });
+  }
+
   private async runPasswordSignup(
     input: CompletePasswordSignupInput,
   ): Promise<CompletePasswordSignupResult> {
@@ -64,51 +74,52 @@ export class SignupDO extends DurableObject<SignupEnv> {
     }
 
     let state = this.ctx.storage.kv.get<PasswordSignupState>(SIGNUP_STATE_KEY);
-    if (state && (state.email !== email || state.attemptId !== attemptId)) {
+    const mappedUserId = await this.env.EMAIL_TO_USER.get(`email:${email}`);
+    if ((state && state.email !== email) || (mappedUserId && mappedUserId !== state?.userId)) {
       return { status: "exists" };
     }
 
-    const mappedUserId = await this.env.EMAIL_TO_USER.get(`email:${email}`);
-    if (!state) {
-      if (mappedUserId) {
+    if (state) {
+      const userStub = this.env.USER.get(this.env.USER.idFromName(state.userId));
+      // Older attempts published the email mapping without a completion marker.
+      if (state.completedAt != null || mappedUserId === state.userId) {
+        if (state.attemptId !== attemptId || !await userStub.verifyPassword(input.password)) {
+          return { status: "exists" };
+        }
+        const user = await userStub.getProfile();
+        if (!user) throw new Error("signup_profile_missing");
+        if (state.completedAt == null) {
+          const orgStub = this.env.ORG.get(this.env.ORG.idFromName(state.orgId));
+          const member = await orgStub.getActiveOrgMember(state.userId);
+          if (member && !await userStub.hasOrg(state.orgId)) {
+            await userStub.ensureOrg(state.orgId, member.role, null);
+          }
+          this.ctx.storage.kv.put(SIGNUP_STATE_KEY, { ...state, completedAt: Date.now() });
+        }
+        return { status: "completed", userId: state.userId, user };
+      }
+
+      if (state.attemptId !== attemptId || !await userStub.getProfile()) {
+        // A missing profile may have been hard-deleted. Never re-own its org.
+        state = undefined;
+      } else if (!await userStub.verifyPassword(input.password)) {
         return { status: "exists" };
       }
-      state = {
-        version: 2,
+    }
+
+    state = {
+      ...(state ?? {
         attemptId,
         email,
         orgName: input.name?.trim() || email.split("@")[0],
         userId: crypto.randomUUID(),
         orgId: crypto.randomUUID(),
         workspaceId: crypto.randomUUID(),
-      };
-      this.ctx.storage.kv.put(SIGNUP_STATE_KEY, state);
-    }
-
-    if (mappedUserId && mappedUserId !== state.userId) {
-      return { status: "exists" };
-    }
-
+      }),
+      version: 2,
+    };
+    this.ctx.storage.kv.put(SIGNUP_STATE_KEY, state);
     const userStub = this.env.USER.get(this.env.USER.idFromName(state.userId));
-    // Older attempts published the email mapping without a completion marker.
-    if (state.completedAt != null || mappedUserId === state.userId) {
-      if (!(await userStub.verifyPassword(input.password))) return { status: "exists" };
-      const user = await userStub.getProfile();
-      if (!user) throw new Error("signup_profile_missing");
-      if (state.completedAt == null) {
-        const orgStub = this.env.ORG.get(this.env.ORG.idFromName(state.orgId));
-        const member = await orgStub.getActiveOrgMember(state.userId);
-        if (member && !await userStub.hasOrg(state.orgId)) {
-          await userStub.ensureOrg(state.orgId, member.role, null);
-        }
-        this.ctx.storage.kv.put(SIGNUP_STATE_KEY, { ...state, completedAt: Date.now() });
-      }
-      return { status: "completed", userId: state.userId, user };
-    }
-
-    // An unmapped legacy record can outlive a hard-deleted account.
-    if (state.version !== 2) return { status: "exists" };
-
     const orgStub = this.env.ORG.get(this.env.ORG.idFromName(state.orgId));
     const [user] = await Promise.all([
       userStub.createUser(

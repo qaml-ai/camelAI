@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
+import { action as login } from "../../../src/routes/api/auth.login";
 import type { Env } from "../src/types";
 
 const testEnv = env as unknown as Env;
@@ -81,6 +82,7 @@ describe("SignupDO", () => {
     await user.removeOrg(first.orgId);
 
     expect(await stub.completePasswordSignupV2(input)).toMatchObject({ status: "completed" });
+    expect(await stub.completePasswordSignup(input)).toEqual({ ...first, status: "ready" });
     expect(await org.getMember(first.userId)).toBeNull();
     expect(await org.getMember(successor)).toMatchObject({ role: "owner" });
     expect(await user.hasOrg(first.orgId)).toBe(false);
@@ -143,44 +145,56 @@ describe("SignupDO", () => {
     expect(await user.hasOrg(first.orgId)).toBe(false);
   });
 
-  it("leaves an unmapped, unfinished legacy signup untouched", async () => {
-    const input = signupInput(testEmail("legacy-unfinished"));
+  async function interruptedSignup(version?: 2) {
+    const input = signupInput(testEmail("interrupted"));
     const stub = signupStub(input.email);
     const record = {
-      email: input.email, attemptId: input.attemptId, userId: crypto.randomUUID(),
-      orgId: crypto.randomUUID(), workspaceId: crypto.randomUUID(),
-    };
-    await runInDurableObject(stub, (_instance, state) => {
-      state.storage.kv.put("password_signup", record);
-    });
-    expect(await stub.completePasswordSignupV2(input)).toEqual({ status: "exists" });
-    expect(await testEnv.USER.getByName(record.userId).getProfile()).toBeNull();
-    expect(await testEnv.USER.getByName(record.userId).getOrgs()).toEqual([]);
-    expect(await testEnv.ORG.getByName(record.orgId).getInfo()).toBeNull();
-    expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBeNull();
-  });
-
-  it("finishes interrupted version-2 provisioning before marking the attempt complete", async () => {
-    const input = signupInput(testEmail("unfinished"));
-    const stub = signupStub(input.email);
-    const record = {
-      version: 2,
-      email: input.email, attemptId: input.attemptId, orgName: input.name,
+      ...(version ? { version } : {}),
+      email: input.email, attemptId: input.attemptId,
       userId: crypto.randomUUID(), orgId: crypto.randomUUID(), workspaceId: crypto.randomUUID(),
     };
     await runInDurableObject(stub, (_instance, state) => {
       state.storage.kv.put("password_signup", record);
     });
-    const user = testEnv.USER.getByName(record.userId);
-    await user.createUser(record.userId, input.email, input.password, input.name);
+    return { input, stub, record, user: testEnv.USER.getByName(record.userId) };
+  }
 
+  it.each([undefined, 2] as const)("resumes interrupted provisioning (version %s) only with the stored password", async version => {
+    const { input, stub, record, user } = await interruptedSignup(version);
+    await user.createUser(record.userId, input.email, input.password, input.name);
+    expect(await stub.completePasswordSignupV2({ ...input, password: "wrong" })).toEqual({ status: "exists" });
+    expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBeNull();
     expect(await stub.completePasswordSignupV2(input)).toMatchObject({
       status: "ready", userId: record.userId, orgId: record.orgId, workspaceId: record.workspaceId,
     });
     expect(await user.hasOrg(record.orgId)).toBe(true);
     expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBe(record.userId);
     const state = await runInDurableObject(stub, (_instance, state) => state.storage.kv.get("password_signup"));
-    expect(state).toMatchObject({ completedAt: expect.any(Number) });
+    expect(state).toMatchObject({ version: 2, completedAt: expect.any(Number) });
+    const response = await login({
+      request: new Request("https://camelai.test/api/auth/login", { method: "POST", body: JSON.stringify(input) }),
+      context: { cloudflare: { env: testEnv } },
+    } as never);
+    expect(await response.json()).toMatchObject({ success: true });
+    expect(response.headers.has("Set-Cookie")).toBe(true);
+  });
+
+  it.each(["missing profile", "different attempt"])("starts with fresh ids for an unmapped legacy signup (%s)", async reason => {
+    const { input, record, stub, user } = await interruptedSignup();
+    const owner = crypto.randomUUID();
+    const oldOrg = testEnv.ORG.getByName(record.orgId);
+    await oldOrg.createOrg(record.orgId, "Existing org", owner, "owner", record.workspaceId);
+    if (reason === "different attempt") {
+      await user.createUser(record.userId, input.email, "previous password", input.name);
+      input.attemptId = crypto.randomUUID();
+    }
+    const result = await stub.completePasswordSignupV2(input);
+    expect(result.status).toBe("ready");
+    if (result.status !== "ready") return;
+    for (const key of ["userId", "orgId", "workspaceId"] as const) expect(result[key]).not.toBe(record[key]);
+    expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBe(result.userId);
+    expect(await oldOrg.getMembers()).toEqual([expect.objectContaining({ user_id: owner, role: "owner" })]);
+    expect(await user.getOrgs()).toEqual([]);
   });
 
   it("rejects a different attempt after an email has been claimed", async () => {

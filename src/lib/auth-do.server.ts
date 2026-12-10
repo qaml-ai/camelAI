@@ -10,6 +10,7 @@ import type {
 } from "@/types";
 import { getEnv, type CloudflareEnv } from "./cloudflare.server";
 import { getAuthEnv } from "./auth-helpers";
+import { isMissingRpcMethodError } from "./do-rpc-retry.server";
 import * as authDO from "./auth-do";
 import { normalizeStoredThreadModel } from "./chat-do.server";
 import {
@@ -191,13 +192,6 @@ function sanitizeStorageName(value: string): string {
       .replace(/[^a-zA-Z0-9-]/g, "-")
       .replace(/-+/g, "-")
       .slice(0, 20) || "x"
-  );
-}
-
-function isMissingRpcMethodError(error: unknown, methodName: string): boolean {
-  return (
-    error instanceof TypeError &&
-    error.message.includes(`does not implement "${methodName}"`)
   );
 }
 

@@ -1,18 +1,34 @@
 import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from './+types/invitations.$orgId.$invitationId';
 import { getEnv } from '@/lib/cloudflare.server';
-import { getAuthEnv } from '@/lib/auth-helpers';
+import { getAuthEnv, type SessionData, type AuthEnv } from '@/lib/auth-helpers';
+import { getActiveOrgMember, orgEntryBeforeMembershipDenial } from '@/lib/org-entry.server';
 import { getSession } from '@/lib/auth.server';
 import { createSessionCookieHeader } from '@/lib/cookies.server';
 import {
   acceptInvitation,
   getInvitation,
+  getOrg,
+  linkInvitationMember,
   switchSessionOrg,
 } from '@/lib/auth-do';
 
 export { tabWorkspaceActionHeaders as headers } from "@/lib/tab-workspace";
 
-export async function loader({ params, context }: Route.LoaderArgs) {
+async function getMemberInvitation(request: Request, env: AuthEnv, session: SessionData, orgId: string) {
+  const member = await getActiveOrgMember(env, session.user_id, orgId);
+  if (!member) return null;
+  const denial = await orgEntryBeforeMembershipDenial(request, env, session, orgId);
+  if (denial) throw denial;
+  const [user, org] = await Promise.all([
+    env.USER.get(env.USER.idFromName(session.user_id)).getProfile(),
+    getOrg(env, orgId),
+  ]);
+  if (!user || !org || org.archived) return null;
+  return { email: user.email, role: member.role, org: { id: org.id, name: org.name }, alreadyMember: true };
+}
+
+export async function loader({ params, context, request }: Route.LoaderArgs) {
   try {
     const orgId = params.orgId;
     const invitationId = params.invitationId;
@@ -26,6 +42,9 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     const invitation = await getInvitation(authEnv, orgId, invitationId);
 
     if (!invitation) {
+      const auth = await getSession(request, context, { cookieOnly: true });
+      const member = auth && await getMemberInvitation(request, env, auth.session, orgId);
+      if (member) return Response.json(member, { headers: { 'Cache-Control': 'private, no-store' } });
       return Response.json({ error: 'Invitation not found' }, { status: 404 });
     }
 
@@ -38,6 +57,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       },
     });
   } catch (error) {
+    if (error instanceof Response) return error;
     console.error('Load invitation error:', error);
     return Response.json({ error: 'Failed to load invitation' }, { status: 500 });
   }
@@ -65,29 +85,33 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     }
     const session = sessionContext.session;
 
-    const invitation = await getInvitation(authEnv, orgId, invitationId);
+    const invitation = await getInvitation(authEnv, orgId, invitationId)
+      ?? await getMemberInvitation(request, env, session, orgId);
     if (!invitation) {
       return Response.json({ error: 'Invitation not found' }, { status: 404 });
     }
 
-    const user = await authEnv.USER.get(
-      authEnv.USER.idFromName(session.user_id)
-    ).getProfile();
-    if (!user) {
-      return Response.json({ error: 'Not authenticated' }, { status: 401 });
+    let accepted;
+    if ('alreadyMember' in invitation) {
+      accepted = await linkInvitationMember(authEnv, session.user_id, orgId, invitation.role);
+    } else {
+      const user = await authEnv.USER.get(
+        authEnv.USER.idFromName(session.user_id)
+      ).getProfile();
+      if (!user) {
+        return Response.json({ error: 'Not authenticated' }, { status: 401 });
+      }
+      if (user.email.toLowerCase() !== invitation.email.toLowerCase()) {
+        return Response.json({ error: 'Invitation email does not match current user' }, { status: 403 });
+      }
+      if (user.email_verified_at == null) {
+        return Response.json({
+          error: 'Verify your email address before accepting this invitation.',
+          code: 'email_unverified',
+        }, { status: 403 });
+      }
+      accepted = await acceptInvitation(request, env, session, orgId, invitationId);
     }
-
-    if (user.email.toLowerCase() !== invitation.email.toLowerCase()) {
-      return Response.json({ error: 'Invitation email does not match current user' }, { status: 403 });
-    }
-    if (user.email_verified_at == null) {
-      return Response.json({
-        error: 'Verify your email address before accepting this invitation.',
-        code: 'email_unverified',
-      }, { status: 403 });
-    }
-
-    const accepted = await acceptInvitation(request, env, session, orgId, invitationId);
     if (!accepted) {
       return Response.json({ error: 'Invitation not found' }, { status: 404 });
     }

@@ -42,7 +42,7 @@ import { loader as thumbnail } from "../../../src/routes/api/apps.$scriptName.pr
 import { action as preview } from "../../../src/routes/api/threads.$id.preview";
 import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-workspace";
 import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
-import { action as accept } from "../../../src/routes/api/invitations.$orgId.$invitationId";
+import { action as accept, loader as loadInvitation } from "../../../src/routes/api/invitations.$orgId.$invitationId";
 import { loader as invitationLayout } from "../../../src/routes/_invite";
 
 import { loader as appLayout } from "../../../src/routes/_app";
@@ -114,7 +114,7 @@ async function fixture(pinned: boolean, unassignedAdmin = false) {
     expect(result).not.toHaveProperty("data.error");
     return result as Record<string, unknown>;
   }
-  const orgScope = { scopeOrgId: id };
+  const orgScope = { scopeOrgId: id, scopeUserId: actor.userId };
   const wsScope = { ...orgScope, scopeWorkspaceId: ws };
   function form(action: Action, path: string, fields: Record<string, string>, params?: Record<string, string>) {
     return send(action, path, { method: "POST", body: new URLSearchParams(fields) }, params);
@@ -145,6 +145,55 @@ function responseCookie(response: Response) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it("repairs a consumed invitation after the UserDO link fails three times", async () => {
+  const { invitee, inviter, id, w2, org, invite, acceptArgs } = await inviteFixture(false);
+  const actor = invitee.actor;
+  const user = bindings.USER.getByName(actor.userId);
+  const ensureOrg = vi.fn().mockRejectedValue(new Error("UserDO unavailable"));
+  const failedContext = { cloudflare: { env: { ...invitee.context.cloudflare.env, USER: {
+    idFromName: String, get: () => ({
+      getSessionInvalidatedAt: () => user.getSessionInvalidatedAt(),
+      getProfile: () => user.getProfile(), ensureOrg,
+    }),
+  } } } };
+  const first = await accept({ ...acceptArgs, context: failedContext } as never);
+  expect(first.status).toBe(500);
+  expect(ensureOrg).toHaveBeenCalledTimes(3);
+  expect(await org.getInvitation(invite.id)).toBeNull();
+  expect(await user.hasOrg(id)).toBe(false);
+  await org.updateMemberRole(actor.userId, "admin", inviter.userId);
+  const request = new Request(acceptArgs.request.url, { headers: invitee.headers });
+  const loaded = await loadInvitation({ ...acceptArgs, request } as never);
+  expect(await loaded.json()).toEqual({
+    email: actor.email, role: "admin", org: { id, name: "Inviting team" }, alreadyMember: true,
+  });
+  expect(await user.hasOrg(id)).toBe(false);
+  const repaired = await accept(acceptArgs as never);
+  expect(await repaired.json()).toEqual({ success: true, org: { id, name: "Inviting team" }, workspace: { id: w2 } });
+  for (const [name, value] of Object.entries(tabWorkspaceHeaders(id, w2))) expect(repaired.headers.get(name)).toBe(value);
+  const cookieRequest = new Request(origin, { headers: { Cookie: responseCookie(repaired) } });
+  expect(await getSignedSessionFromRequest(cookieRequest, bindings.TOKEN_SIGNING_SECRET)).toMatchObject({
+    user_id: actor.userId, org_id: id, workspace_id: w2,
+  });
+  expect(await user.getOrgs()).toContainEqual(expect.objectContaining({ org_id: id, role: "admin", last_workspace_id: w2 }));
+});
+
+it("keeps a missing invitation private and denies repair for a banned organization", async () => {
+  const { invitee, inviter, id, org, invite, acceptArgs } = await inviteFixture(false);
+  await org.deleteInvitation(invite.id);
+  const load = (headers?: HeadersInit) => loadInvitation({
+    ...acceptArgs, request: new Request(acceptArgs.request.url, { headers }),
+  } as never);
+  expect((await load()).status).toBe(404);
+  expect((await load(invitee.headers)).status).toBe(404);
+  expect((await accept(acceptArgs as never)).status).toBe(404);
+  await org.addMember(invitee.actor.userId, "member", inviter.userId);
+  await bindings.APP_KV.put(getOrgBanIdKey(id), JSON.stringify({ scope: "org", status: "active", target_id: id, purge_status: "pending" }));
+  expect((await accept(acceptArgs as never)).status).toBe(403);
+  expect((await load(invitee.headers)).status).toBe(403);
+  expect(await bindings.USER.getByName(invitee.actor.userId).hasOrg(id)).toBe(false);
+});
 
 describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "matching tab pin" }])("$mode", ({ pinned }) => {
   it("saves workspace general settings and avatar", async () => {

@@ -1,3 +1,4 @@
+import { staleUserResponse } from "@/lib/settings-scope";
 import { Form, redirect, useLoaderData } from 'react-router';
 import { parseWithZod } from '@conform-to/zod/v4';
 import type { Route } from './+types/_app.settings.profile';
@@ -23,6 +24,9 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleUserResponse(request, formData, authContext.user.id);
+  if (stale) return stale;
   // The IdP owns enterprise-session profile claims. In particular, a legacy
   // SSO mapping may point at a global account that is also used in other orgs.
   if (authContext.session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {
@@ -33,7 +37,6 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
-  const formData = await request.formData();
   const intent = formData.get('intent');
 
   if (intent === 'restartOnboarding') {
@@ -115,6 +118,7 @@ export default function ProfilePage() {
               Link this account to the identity provider configured for {sso.orgName}.
             </p>
             <Form method="post" action="/api/auth/enterprise-oidc/link">
+              <input type="hidden" name="scopeUserId" value={user.id} />
               <input type="hidden" name="org_id" value={sso.orgId} />
               <Button type="submit" variant="outline">Link my account with SSO</Button>
             </Form>
@@ -131,6 +135,7 @@ export default function ProfilePage() {
               jump back into the flow.
             </p>
             <Form method="post">
+              <input type="hidden" name="scopeUserId" value={user.id} />
               <input type="hidden" name="intent" value="restartOnboarding" />
               <Button type="submit" variant="outline">
                 Restart Onboarding

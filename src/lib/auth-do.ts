@@ -27,7 +27,7 @@ import {
 } from "./email-domain-blocklist";
 import { getBillingPlanLimits } from "./billing-plans";
 import { isSelfhostRuntime } from "./selfhost-runtime";
-import { retryTransientDurableObjectRead } from "./do-rpc-retry.server";
+import { isMissingRpcMethodError, retryTransientDurableObjectRead } from "./do-rpc-retry.server";
 
 import {
   type AuthEnv,
@@ -305,7 +305,21 @@ export async function completePasswordSignup(
     throw new Error("SIGNUP Durable Object binding is not configured");
   }
   const stub = env.SIGNUP.get(env.SIGNUP.idFromName(normalizedEmail));
-  return stub.completePasswordSignupV2({ ...input, email: normalizedEmail });
+  const signup = { ...input, email: normalizedEmail };
+  try {
+    return await stub.completePasswordSignupV2(signup);
+  } catch (error) {
+    if (!isMissingRpcMethodError(error, "completePasswordSignupV2")) throw error;
+  }
+  const userId = await env.EMAIL_TO_USER.get(`email:${normalizedEmail}`);
+  if (!userId) return stub.completePasswordSignup(signup);
+
+  const userStub = env.USER.get(env.USER.idFromName(userId));
+  if (await userStub.verifyPassword(input.password)) {
+    const user = await userStub.getProfile();
+    if (user) return { status: "completed" as const, userId, user };
+  }
+  return { status: "exists" as const };
 }
 
 export async function isSignupIpBlocked(
@@ -1654,11 +1668,32 @@ export async function acceptInvitation(
   if (profile?.email_verified_at == null || !invitation) return null;
   const email = profile.email.trim().toLowerCase();
   if (email !== invitation.email.toLowerCase()) return null;
-  const acceptedInvitation = await orgStub.acceptInvitationAtomic(
-    invitationId,
-    userId,
-    email,
-  );
+  let acceptedInvitation;
+  try {
+    acceptedInvitation = await orgStub.acceptInvitationAtomic(invitationId, userId, email);
+  } catch (error) {
+    if (!isMissingRpcMethodError(error, "acceptInvitationAtomic")) throw error;
+    const legacyOrg = () => env.ORG.get(env.ORG.idFromName(orgId));
+    const existingMember = await legacyOrg().getMember(userId);
+    const accepted = await legacyOrg().acceptInvitation(invitationId, userId);
+    if (!accepted) return null;
+    let workspaceIds: string[] = [];
+    if (!existingMember) {
+      // During rollout, full access exists between the old DO's commit and these restriction writes.
+      try {
+        for (const [id, access] of Object.entries(accepted.workspace_access ?? {})) {
+          if (access === "none") {
+            await retryInvitationWrite(() => legacyOrg().setWorkspaceAccess(id, userId, "none", userId));
+          }
+        }
+      } catch (restrictionError) {
+        await retryInvitationWrite(() => legacyOrg().removeMember(userId, userId));
+        throw restrictionError;
+      }
+      workspaceIds = (await listOrgWorkspaces(env, orgId)).map(ws => ws.id);
+    }
+    acceptedInvitation = { ...accepted, addedMember: !existingMember, workspaceIds };
+  }
   if (!acceptedInvitation) return null;
 
   // OrgDO has committed the grants. Keep the legacy WorkspaceDO copy in sync.
@@ -1675,14 +1710,30 @@ export async function acceptInvitation(
     );
   }
 
+  return linkInvitationMember(env, userId, orgId, acceptedInvitation.role);
+}
+
+async function retryInvitationWrite<T>(write: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await write();
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await new Promise(resolve => setTimeout(resolve, 25 * attempt));
+    }
+  }
+}
+
+export async function linkInvitationMember(env: AuthEnv, userId: string, orgId: string, role: OrgRole) {
   const accessible = await listUserWorkspaces(env, userId, orgId);
   const workspaceId = accessible[0]?.id ?? null;
-  if (!acceptedInvitation.addedMember && await userStub.hasOrg(orgId)) {
-    await userStub.updateOrgRole(orgId, acceptedInvitation.role);
-  } else {
-    await userStub.addOrg(orgId, acceptedInvitation.role, workspaceId);
-  }
-  await userStub.setOrphaned(false);
+  await retryInvitationWrite(async () => {
+    const user = env.USER.get(env.USER.idFromName(userId));
+    if (!await user.ensureOrg(orgId, role, workspaceId)) {
+      await user.updateOrgRole(orgId, role);
+    }
+    await user.setOrphaned(false);
+  });
   return { workspaceId };
 }
 

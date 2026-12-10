@@ -218,9 +218,9 @@ describe('use-draft-persistence', () => {
       vi.setSystemTime(Date.now() + 1000);
     }
 
-    expect(localStorage.length).toBe(50);
-    expect(localStorage.getItem('draft:legacy-workspace:new')).toBeNull();
-    expect(localStorage.getItem('delivery-draft:legacy-workspace:new')).toBeNull();
+    expect(Object.keys(localStorage).filter(key => key.startsWith('draft-v2:'))).toHaveLength(50);
+    expect(localStorage.getItem('draft:legacy-workspace:new')).toContain('legacy');
+    expect(localStorage.getItem('delivery-draft:legacy-workspace:new')).toContain('legacy send');
     expect(loadDraft('user-1', 'ws-1', 'thread-0')).toBeNull();
     expect(loadDraft('user-1', 'ws-1', 'thread-1')?.text).toBe('draft 1');
     expect(loadDraft('user-1', 'ws-1', 'thread-50')?.text).toBe('draft 50');
@@ -247,13 +247,23 @@ describe('use-draft-persistence', () => {
     expect(loadDraft('alice', 'ws', thread)).toMatchObject({ text: 'private', attachments });
   });
 
-  it('removes legacy drafts without restoring them', () => {
+  it('keeps pre-deploy drafts and deliveries for the first account to use drafts', () => {
     const legacy = JSON.stringify({ text: 'private', attachments: [], savedAt: 1, clientMessageId: 'old' });
     localStorage.setItem('draft:ws:new', legacy);
     localStorage.setItem('delivery-draft:ws:new', legacy);
-    expect(loadDraft('alice', 'ws', null)).toBeNull();
+    writeDraft('alice', 'ws', 'other', 'new message', []);
+    expect(localStorage.getItem('camelai:legacy-drafts-owner')).toBe('alice');
+    expect(loadDraft('bob', 'ws', null)).toBeNull();
     expect(loadDeliveryDraft('bob', 'ws', null)).toBeNull();
-    expect(localStorage.length).toBe(0);
+    expect(localStorage.getItem('delivery-draft:ws:new')).toBe(legacy);
+    expect(loadDraft('alice', 'ws', null)?.text).toBe('private');
+    expect(localStorage.getItem('draft:ws:new')).toBeNull();
+    expect(localStorage.getItem(draftKey('alice', 'ws', null))).toBe(legacy);
+    rememberDeliverySend('alice', 'old');
+    expect(loadOwnDeliveryDraft('alice', 'ws', null)?.text).toBe('private');
+    expect(localStorage.getItem('delivery-draft:ws:new')).toBeNull();
+    expect(localStorage.getItem(deliveryDraftKey('alice', 'ws', null))).toBe(legacy);
+    expect(loadDeliveryDraft('bob', 'ws', null)).toBeNull();
   });
 
   it('skips storage when signed out', () => {

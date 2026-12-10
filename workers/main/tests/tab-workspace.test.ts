@@ -198,7 +198,7 @@ it("renames the workspace rendered in tab A after tab B changes the shared cooki
   const request = new Request(url, {
     method: "POST",
     headers: { Cookie: `__Host-chiridion_session_v3=${token}`, ...tabWorkspaceHeaders(first.org.id, first.defaultWorkspaceId) },
-    body: new URLSearchParams({ scopeOrgId: first.org.id, scopeWorkspaceId: first.defaultWorkspaceId, intent: "updateWorkspace", name: "Tab A renamed" }),
+    body: new URLSearchParams({ scopeUserId: userId, scopeOrgId: first.org.id, scopeWorkspaceId: first.defaultWorkspaceId, intent: "updateWorkspace", name: "Tab A renamed" }),
   });
   expect(await renameWorkspaceAction({ request, context } as never)).toMatchObject({ success: true });
   expect((await getWorkspace(testEnv, tabB.id))?.name).toBe("Tab B");
@@ -307,12 +307,12 @@ it("creates the first workspace in the org-only pin while another org is the coo
 });
 
 it("refuses a stale rename and a stale create-workspace before either writes", async () => {
-  const { testEnv, headers, context, first, second, bindings } = await setup();
+  const { testEnv, headers, context, first, second, bindings, userId } = await setup();
   const org = bindings.ORG.get(bindings.ORG.idFromName(first.org.id));
   const prior = await org.getWorkspaces();
   const request = (body: Record<string, string>) => new Request(url, { method: "POST", headers, body: new URLSearchParams(body) });
   expect(await renameWorkspaceAction({ context, request: request({
-    scopeOrgId: first.org.id, scopeWorkspaceId: second.defaultWorkspaceId, intent: "updateWorkspace", name: "Stale draft",
+    scopeUserId: userId, scopeOrgId: first.org.id, scopeWorkspaceId: second.defaultWorkspaceId, intent: "updateWorkspace", name: "Stale draft",
   }) } as never)).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
   expect(await createWorkspaceAction({ context, request: request({
     scopeOrgId: second.org.id, intent: "createWorkspace", name: "Stale draft",
@@ -422,12 +422,12 @@ it("authorizes app and provider APIs against the path even after the cookie and 
 });
 
 it("checks native page POST targets and gives the pin precedence", async () => {
-  const { headers, first, second, testEnv, context } = await setup();
+  const { headers, first, second, testEnv, context, userId } = await setup();
   await getAppIndexDatabase(context.cloudflare.env)!.ensureSchema();
   const submit = (target: string, pin = {}) => renameWorkspaceAction({
     request: new Request(url + "?workspaceId=" + target, {
       method: "POST", headers: { ...headers, ...pin },
-      body: new URLSearchParams({ intent: "updateWorkspace", scopeOrgId: second.org.id, scopeWorkspaceId: second.defaultWorkspaceId, name: "Native rename" }),
+      body: new URLSearchParams({ scopeUserId: userId, intent: "updateWorkspace", scopeOrgId: second.org.id, scopeWorkspaceId: second.defaultWorkspaceId, name: "Native rename" }),
     }), context,
   } as never);
   expect(await submit(second.defaultWorkspaceId)).toMatchObject({ success: true });

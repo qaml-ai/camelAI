@@ -10,6 +10,7 @@ const fetcherMock = vi.hoisted(() => ({
 
 vi.mock("react-router", () => ({
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+  useRouteLoaderData: () => undefined,
   useFetcher: () => ({
     state: fetcherMock.state,
     data: fetcherMock.data,

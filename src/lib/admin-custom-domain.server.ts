@@ -15,11 +15,13 @@ interface CustomDomainAdminEnv {
 
 interface CustomDomainAdminOrgStub {
   getInfo(): Promise<{ id: string } | null>;
+  claimWorkerScriptCustomDomain(scriptName: string, hostname: string): Promise<{ ok: true } | { ok: false; error: string }>;
   listWorkerScripts(): Promise<WorkerScript[]>;
   updateWorkerScriptCustomDomain(
     scriptName: string,
     input: {
       hostname: string;
+      expected_hostname: string;
       cf_hostname_id?: string | null;
       status?: string | null;
       ssl_status?: string | null;
@@ -113,6 +115,15 @@ export async function refreshOrgCustomDomainHostnamesForAdmin(
     let record = null;
     let appRecordError: string | null = null;
     try {
+      const claim = await orgStub.claimWorkerScriptCustomDomain(script.script_name, hostname);
+      if (!claim.ok) {
+        result.failed += 1;
+        result.apps.push({
+          script_name: script.script_name, hostname, action: 'failed', cf_hostname_id: null,
+          status: null, ssl_status: null, error: claim.error,
+        });
+        continue;
+      }
       record = await createOrRefreshCustomHostname(zoneId, apiToken, hostname);
       if (!record) {
         appRecordError = 'Failed to create or refresh Cloudflare custom hostname';
@@ -126,13 +137,16 @@ export async function refreshOrgCustomDomainHostnamesForAdmin(
       try {
         await orgStub.updateWorkerScriptCustomDomain(script.script_name, {
           hostname,
+          expected_hostname: hostname,
           cf_hostname_id: null,
           status: null,
           ssl_status: null,
           error,
           updated_at: Date.now(),
         });
-      } catch {}
+      } catch (updateError) {
+        console.error("Custom domain refresh status update failed", updateError);
+      }
       result.failed += 1;
       result.apps.push({
         script_name: script.script_name,
@@ -147,14 +161,16 @@ export async function refreshOrgCustomDomainHostnamesForAdmin(
     }
 
     try {
-      await orgStub.updateWorkerScriptCustomDomain(script.script_name, {
+      const updated = await orgStub.updateWorkerScriptCustomDomain(script.script_name, {
         hostname,
+        expected_hostname: hostname,
         cf_hostname_id: record.id,
         status: record.status,
         ssl_status: record.ssl.status,
         error: null,
         updated_at: Date.now(),
       });
+      if (!updated || updated.custom_domain_error) throw new Error(updated?.custom_domain_error ?? "App not found");
       result.refreshed += 1;
       result.apps.push({
         script_name: script.script_name,
@@ -167,11 +183,16 @@ export async function refreshOrgCustomDomainHostnamesForAdmin(
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      await orgStub.updateWorkerScriptCustomDomain(script.script_name, {
-        hostname,
-        error: message,
-        updated_at: Date.now(),
-      });
+      try {
+        await orgStub.updateWorkerScriptCustomDomain(script.script_name, {
+          hostname,
+          expected_hostname: hostname,
+          error: message,
+          updated_at: Date.now(),
+        });
+      } catch (updateError) {
+        console.error("Custom domain refresh status update failed", updateError);
+      }
       result.failed += 1;
       result.apps.push({
         script_name: script.script_name,

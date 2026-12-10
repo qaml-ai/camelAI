@@ -488,13 +488,16 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
   it("assigns and removes a custom domain using path-targeted forms", async () => {
     const { id, org, ws, actor, form, send } = await fixture(pinned);
     await org.registerWorkerScript("web", ws, actor.userId);
+    // Hostname ownership is global: each run (a new org) needs its own hostname,
+    // since a released hostname is held against other orgs for a few minutes.
+    const hostname = `apps-${crypto.randomUUID().slice(0, 8)}.example.com`;
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ success: true, result: {
-      id: "hostname1", hostname: "apps.example.com", status: "active", ssl: { status: "active" },
+      id: "hostname1", hostname, status: "active", ssl: { status: "active" },
     } }));
     const save = (fields: Record<string, string>) => form(domain, `/api/orgs/${id}/custom-domain`, { scriptName: "web", ...fields }, { id });
-    expect(await save({ intent: "set", hostname: "apps.example.com" })).toHaveProperty("success", true);
-    expect((await org.getWorkerScript("web"))?.custom_domain_hostname).toBe("apps.example.com");
-    expect((await send(readDomains, `/api/orgs/${id}/custom-domain`, {}, { id })).domains).toContainEqual(expect.objectContaining({ hostname: "apps.example.com" }));
+    expect(await save({ intent: "set", hostname })).toHaveProperty("success", true);
+    expect((await org.getWorkerScript("web"))?.custom_domain_hostname).toBe(hostname);
+    expect((await send(readDomains, `/api/orgs/${id}/custom-domain`, {}, { id })).domains).toContainEqual(expect.objectContaining({ hostname }));
     expect(await save({ intent: "remove" })).toHaveProperty("success", true);
     expect((await org.getWorkerScript("web"))?.custom_domain_hostname).toBeNull();
   });

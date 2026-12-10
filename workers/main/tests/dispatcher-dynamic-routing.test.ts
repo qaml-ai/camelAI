@@ -53,7 +53,7 @@ function setup(access: { is_public: boolean; [field: string]: unknown } = regist
     {
       APP_KV: { get: getRegistry, put: vi.fn(async () => undefined) },
       TOKEN_SIGNING_SECRET: 'test-dispatch-secret',
-      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript }) },
+      ORG: { idFromName: (id: string) => id, get: () => ({ confirmCustomDomainRoute: async () => ({ status: 'owned', org_slug: 'acme123' }), getWorkerScript }) },
       DISPATCHER: { get: getLegacyWorker },
       R2_BUCKET: { get: getR2, put: putR2 },
       USER_APP_LOADER: options.dynamic === false ? undefined : { get: getDynamicWorker },
@@ -77,7 +77,7 @@ describe('dispatcher app agent tools', () => {
     const app = setup({ ...registry, is_public: true });
     app.getRegistry.mockImplementation(async key => {
       if (key === 'custom_domain_host:orders.example.test') return JSON.stringify({
-        script_name: 'orders', org_slug: 'acme123', dispatch_script_name: appId,
+        org_id: registry.org_id, script_name: 'orders', org_slug: 'acme123', dispatch_script_name: appId,
       });
       return key === 'script:' + appId ? JSON.stringify({ ...registry, is_public: true }) : null;
     });

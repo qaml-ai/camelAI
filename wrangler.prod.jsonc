@@ -227,6 +227,7 @@
       { "name": "SIGNUP", "class_name": "SignupDO" },
       { "name": "ORG", "class_name": "OrgDO" },
       { "name": "EMAIL_HANDLE", "class_name": "EmailHandleDO" },
+      { "name": "CUSTOM_DOMAIN_HOST", "class_name": "CustomDomainHostDO" },
       { "name": "TELEGRAM_REGISTRY", "class_name": "TelegramRegistryDO" },
       { "name": "SLACK_TEAM_REGISTRY", "class_name": "SlackTeamRegistryDO" },
       { "name": "WORKSPACE", "class_name": "WorkspaceDO" },
@@ -287,5 +288,6 @@
 	    { "tag": "v36", "new_sqlite_classes": ["ProjectBuildContainer"] },
 	    { "tag": "v37", "new_sqlite_classes": ["DbQueryContainer"] },
 	    { "tag": "v38", "new_sqlite_classes": ["AnalysisContainer"] },
+	    { "tag": "v39", "new_sqlite_classes": ["CustomDomainHostDO"] },
 	  ],
 	}

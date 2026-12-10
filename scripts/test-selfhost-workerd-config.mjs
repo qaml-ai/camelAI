@@ -120,6 +120,7 @@ description: Follow ACME runbooks. Use when shipping internal tools.
     bindings.durableObjects,
     [
       'ChatThreadDO',
+      'CustomDomainHostDO',
       'WorkspaceDO',
       'WorkspaceFilesystemDO',
       'ProjectBuildContainer',

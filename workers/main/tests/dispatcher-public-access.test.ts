@@ -31,6 +31,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
     MAIN_APP_URL: 'https://main.example.test',
     TOKEN_SIGNING_SECRET: '  test-public-access-signing-secret  ',
     ORG: { idFromName: vi.fn((name: string) => name), get: () => ({
+      confirmCustomDomainRoute: async () => ({ status: 'owned', org_slug: slug }),
       getWorkerScript, getInfo: async () => ({ archived: false }), isMember, getWorkspaceAccessContext,
     }) },
     USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => null }) },
@@ -726,7 +727,7 @@ describe('dispatcher public visibility', () => {
     const app = fixture(true, false);
     app.env.APP_KV.get.mockImplementation(async key => {
       if (key === 'custom_domain_host:orders.example.test') return JSON.stringify({
-        script_name: app.input.scriptName, org_slug: app.input.accessInfo.org_slug,
+        org_id: app.input.accessInfo.org_id, script_name: app.input.scriptName, org_slug: app.input.accessInfo.org_slug,
       });
       return key === 'script:' + app.input.dispatchScriptName ? JSON.stringify(app.input.accessInfo) : null;
     });

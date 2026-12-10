@@ -147,6 +147,8 @@ import {
 } from "../scan-login-account";
 import { usageCost, usageInteger, usageText } from "./usage";
 import { generateEmailHandle } from "../../../../src/lib/workspace-email";
+import { customDomainHostStub, normalizeCustomDomainHostname, sameCustomDomainOwner, type CustomDomainOwner } from "../custom-domain-registry";
+import { isValidCustomHostname } from "../../../../src/lib/custom-domain-hostname";
 import type { EmailHandleDO } from "../email-handle-registry";
 import type { WorkspaceIntegrationDefinitionRecord } from "../../../../src/lib/integration-definition";
 import { applyPreviewOperation, normalizePreviewTabs, retainedAgentPreviewAdditions, type PreviewOperation } from "../chat-thread/preview-state";
@@ -209,7 +211,23 @@ export type {
 const ORG_MODEL_PICKER_CONFIG_KEY = "model_picker_config";
 const ORG_INDEX_PREFIX = "org_index:";
 const WORKSPACE_ORG_INDEX_PREFIX = "workspace_org:";
-const CUSTOM_DOMAIN_HOST_PREFIX = "custom_domain_host:";
+const CUSTOM_DOMAIN_TAKEN_ERROR = "That hostname is already in use.";
+const CUSTOM_DOMAIN_PENDING_REMOVAL_ERROR = "That hostname is still being removed. Try again in a few minutes.";
+
+type DomainClaimFailure = {
+  ok: false;
+  code: "not_found" | "invalid" | "assigned_in_org" | "plan_limit" | "taken" | "pending_removal";
+  error: string;
+};
+
+type DomainAssignmentResult = {
+  script: WorkerScript | null;
+  detached: { hostname: string; cf_hostname_id: string | null; nonce: string } | null;
+};
+
+function customDomainOwner(orgId: string, row: WorkerScript) {
+  return { orgId, workspaceId: row.workspace_id, scriptName: row.script_name, appInstanceId: row.app_instance_id ?? null };
+}
 const APP_ENV_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const APP_ENV_VAR_MAX_COUNT = 64;
 const APP_ENV_VAR_MAX_VALUE_LENGTH = 16_384;
@@ -622,6 +640,7 @@ type OrgWorkspaceInfoRow = {
 
 export interface WorkerScriptCustomDomainUpdateInput {
   hostname: string | null;
+  expected_hostname?: string | null;
   cf_hostname_id?: string | null;
   status?: string | null;
   ssl_status?: string | null;
@@ -3394,7 +3413,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return row;
   }
 
-  async getInfo(): Promise<Organization | null> {
+  async getInfo({ readOnly = false }: { readOnly?: boolean } = {}): Promise<Organization | null> {
     const rows = this.sql
       .exec("SELECT value FROM org_info WHERE key = ?", "data")
       .toArray();
@@ -3472,7 +3491,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       info.slug = await hashOrgSlug(info.id);
       changed = true;
     }
-    if (changed) {
+    if (changed && !readOnly) {
       await this.setInfo(info);
     }
     return info;
@@ -7315,143 +7334,289 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return { script, updated: true, stale: false };
   }
 
-  async updateWorkerScriptCustomDomain(
-    scriptName: string,
-    input: WorkerScriptCustomDomainUpdateInput,
-  ): Promise<WorkerScript | null> {
-    const existing = await this.getWorkerScript(scriptName);
-    if (!existing) return null;
-
-    if (!this.workerScriptsHasPreviewColumns) {
-      return existing;
-    }
-
-    if (input.deploy_ts && existing.updated_at > input.deploy_ts) {
-      return existing;
-    }
-
-    const nextHostname = input.hostname?.trim().toLowerCase() ?? null;
-    if (nextHostname && nextHostname !== existing.custom_domain_hostname) {
-      const info = await this.getInfo();
-      if (info) {
-        const limit = getBillingPlanLimits(
-          info.billing_plan,
-          info.billing_status,
-        ).maxCustomDomains;
-        if (limit !== null) {
-          const currentCount =
-            this.sql
-              .exec<{ count: number }>(
-                `SELECT COUNT(*) AS count
-               FROM worker_scripts
-               WHERE custom_domain_hostname IS NOT NULL
-                 AND custom_domain_hostname != ''
-                 AND script_name != ?`,
-                scriptName,
-              )
-              .toArray()[0]?.count ?? 0;
-          if (currentCount >= limit) {
-            throw new Error(
-              `Your current billing plan allows ${limit} custom domain${limit === 1 ? "" : "s"}.`,
-            );
-          }
-        }
-      }
-    }
-
-    this.sql.exec(
-      `UPDATE worker_scripts
-       SET custom_domain_hostname = ?, custom_domain_cf_hostname_id = ?, custom_domain_status = ?,
-           custom_domain_ssl_status = ?, custom_domain_error = ?, custom_domain_updated_at = ?
-       WHERE script_name = ?`,
-      nextHostname,
-      input.cf_hostname_id ?? null,
-      input.status ?? null,
-      input.ssl_status ?? null,
-      input.error ?? null,
-      input.updated_at ?? Date.now(),
-      scriptName,
-    );
-    this.markMirrorDirty("app", scriptName);
-
-    const script = await this.getWorkerScript(scriptName);
+  private async customDomainOrgInfo() {
     const info = await this.getInfo();
-    if (info && script) {
-      if (
-        existing.custom_domain_hostname &&
-        existing.custom_domain_hostname !== nextHostname
-      ) {
-        await this.env.APP_KV.delete(
-          `${CUSTOM_DOMAIN_HOST_PREFIX}${existing.custom_domain_hostname}`,
-        );
-      }
-      if (nextHostname) {
-        await this.env.APP_KV.put(
-          `${CUSTOM_DOMAIN_HOST_PREFIX}${nextHostname}`,
-          JSON.stringify({
-            org_id: info.id,
-            org_slug: info.slug,
-            script_name: scriptName,
-            dispatch_script_name: `${scriptName}--${info.slug}`,
-          }),
-        );
-      }
-    }
-    return script;
+    if (!info) throw new Error("Organization not found");
+    return info;
   }
 
-  async clearWorkerScriptCustomDomain(
-    scriptName: string,
-  ): Promise<WorkerScript | null> {
-    const existing = await this.getWorkerScript(scriptName);
-    if (!existing) return null;
-    if (!this.workerScriptsHasPreviewColumns) {
-      return existing;
+  private customDomainPolicyError(info: Organization, row: WorkerScript, hostname: string): DomainClaimFailure | null {
+    if (!isValidCustomHostname(hostname)) {
+      return { ok: false, code: "invalid", error: "Enter one exact hostname, like example.com or app.example.com. Wildcards are not supported." };
     }
+    const duplicate = this.sql.exec<{ script_name: string }>(
+      "SELECT script_name FROM worker_scripts WHERE custom_domain_hostname = ? AND script_name != ? LIMIT 1",
+      hostname, row.script_name,
+    ).toArray()[0];
+    if (duplicate) return { ok: false, code: "assigned_in_org", error: `That hostname is already assigned to ${duplicate.script_name}` };
+    return this.customDomainPlanError(info, row, hostname);
+  }
 
+  private customDomainPlanError(info: Organization, row: WorkerScript, hostname: string): DomainClaimFailure | null {
+    if (hostname === row.custom_domain_hostname) return null;
+    const limit = getBillingPlanLimits(info.billing_plan, info.billing_status).maxCustomDomains;
+    if (limit === null) return null;
+    const { count } = this.sql.exec<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM worker_scripts WHERE custom_domain_hostname != '' AND script_name != ?",
+      row.script_name,
+    ).one();
+    if (count < limit) return null;
+    return {
+      ok: false, code: "plan_limit",
+      error: `Your current billing plan allows ${limit} custom domain${limit === 1 ? "" : "s"}.`,
+    };
+  }
+
+  async claimWorkerScriptCustomDomain(scriptName: string, hostname: string): Promise<{ ok: true } | DomainClaimFailure> {
+    return this.withAppRegistryLock(scriptName, async () => {
+      hostname = normalizeCustomDomainHostname(hostname);
+      const row = await this.getWorkerScript(scriptName);
+      if (!row) return { ok: false, code: "not_found", error: "App not found" };
+      const info = await this.customDomainOrgInfo();
+      const error = this.customDomainPolicyError(info, row, hostname);
+      if (error) return error;
+      const claim = await customDomainHostStub(this.env, hostname).claim(hostname, customDomainOwner(info.id, row));
+      if (!claim.ok && claim.reason === "pending_removal") {
+        return { ok: false, code: "pending_removal", error: CUSTOM_DOMAIN_PENDING_REMOVAL_ERROR };
+      }
+      return claim.ok ? { ok: true } : { ok: false, code: "taken", error: CUSTOM_DOMAIN_TAKEN_ERROR };
+    });
+  }
+
+  private async releaseCustomDomain(row: WorkerScript) {
+    const hostname = row.custom_domain_hostname;
+    if (!hostname) return;
+    const info = await this.customDomainOrgInfo();
+    await customDomainHostStub(this.env, hostname).release(hostname, customDomainOwner(info.id, row));
+  }
+
+  private async deactivateCustomDomain(row: WorkerScript) {
+    const hostname = row.custom_domain_hostname;
+    if (!hostname) return null;
+    const info = await this.customDomainOrgInfo();
+    const owner = customDomainOwner(info.id, row);
+    const host = customDomainHostStub(this.env, hostname);
+    // A failed status refresh can clear the row's provider ID; the claim keeps the one it activated.
+    const record = await host.getRecord();
+    const result = await host.deactivate(hostname, owner);
+    if (result.status !== "deactivated") return null;
+    const recorded = record && sameCustomDomainOwner(record, owner) ? record.cfHostnameId : null;
+    return { hostname, cf_hostname_id: row.custom_domain_cf_hostname_id || recorded || null, nonce: result.nonce };
+  }
+
+  private async releaseUnassignedClaim(row: WorkerScript, hostname: string, nonce?: string): Promise<boolean> {
+    if (row.custom_domain_hostname === hostname) return false;
+    try {
+      const info = await this.customDomainOrgInfo();
+      return await customDomainHostStub(this.env, hostname).release(hostname, customDomainOwner(info.id, row), nonce) === "released";
+    } catch (error) {
+      console.error("[OrgDO] Failed to release unassigned custom domain", row.script_name, error);
+      return false;
+    }
+  }
+
+  async releaseUnassignedCustomDomainClaim(scriptName: string, hostname: string, nonce?: string): Promise<boolean> {
+    return this.withAppRegistryLock(scriptName, async () => {
+      const row = await this.getWorkerScript(scriptName);
+      return row ? this.releaseUnassignedClaim(row, normalizeCustomDomainHostname(hostname), nonce) : false;
+    });
+  }
+
+  private writeCustomDomainRow(row: WorkerScript, input: WorkerScriptCustomDomainUpdateInput, updatedAt: number | null) {
     this.sql.exec(
-      `UPDATE worker_scripts
-       SET custom_domain_hostname = NULL,
-           custom_domain_cf_hostname_id = NULL,
-           custom_domain_status = NULL,
-           custom_domain_ssl_status = NULL,
-           custom_domain_error = NULL,
-           custom_domain_updated_at = NULL
-       WHERE script_name = ?`,
-      scriptName,
+      `UPDATE worker_scripts SET custom_domain_hostname = ?, custom_domain_cf_hostname_id = ?, custom_domain_status = ?,
+       custom_domain_ssl_status = ?, custom_domain_error = ?, custom_domain_updated_at = ?
+       WHERE script_name = ? AND app_instance_id IS ?`,
+      input.hostname, input.cf_hostname_id ?? null, input.status ?? null, input.ssl_status ?? null,
+      input.error ?? null, updatedAt, row.script_name, row.app_instance_id,
     );
-    this.markMirrorDirty("app", scriptName);
+    this.markMirrorDirty("app", row.script_name);
+  }
 
-    if (existing.custom_domain_hostname) {
-      await this.env.APP_KV.delete(
-        `${CUSTOM_DOMAIN_HOST_PREFIX}${existing.custom_domain_hostname}`,
-      );
-    }
+  async assignWorkerScriptCustomDomain(scriptName: string, input: WorkerScriptCustomDomainUpdateInput): Promise<DomainAssignmentResult> {
+    return this.withAppRegistryLock(scriptName, async () => {
+      const row = await this.getWorkerScript(scriptName);
+      if (!row || !this.workerScriptsHasPreviewColumns || (input.deploy_ts && row.updated_at > input.deploy_ts) ||
+          (input.expected_hostname !== undefined && (row.custom_domain_hostname ?? null) !== input.expected_hostname)) {
+        return { script: row, detached: null };
+      }
+      if (input.hostname === null) return this.clearCustomDomainRow(row);
+      const hostname = normalizeCustomDomainHostname(input.hostname);
+      const info = await this.customDomainOrgInfo();
+      const policyError = this.customDomainPolicyError(info, row, hostname);
+      if (policyError) {
+        if (policyError.code !== "invalid") await this.releaseUnassignedClaim(row, hostname);
+        throw new Error(policyError.error);
+      }
 
-    return this.getWorkerScript(scriptName);
+      const owner = customDomainOwner(info.id, row);
+      const host = customDomainHostStub(this.env, hostname);
+      const claim = await host.claim(hostname, owner);
+      if (!claim.ok && claim.reason === "pending_removal") throw new Error(CUSTOM_DOMAIN_PENDING_REMOVAL_ERROR);
+      // Other scripts have independent locks and can consume the last plan slot during the claim RPC.
+      const planError = this.customDomainPlanError(info, row, hostname);
+      if (planError) {
+        await this.releaseUnassignedClaim(row, hostname);
+        throw new Error(planError.error);
+      }
+      // A refused new hostname leaves the row (and the hostname it already
+      // holds) unchanged; only a contested current hostname records the error.
+      if (!claim.ok && hostname !== row.custom_domain_hostname) throw new Error(CUSTOM_DOMAIN_TAKEN_ERROR);
+      if (claim.ok && input.cf_hostname_id?.trim() && input.error == null) {
+        try {
+          const activated = await host.activate(hostname, owner, {
+            orgSlug: info.slug, dispatchScriptName: `${scriptName}--${info.slug}`, cfHostnameId: input.cf_hostname_id,
+          });
+          if (!activated) throw new Error("Custom domain claim changed before activation");
+          // Activation also yields to other scripts. Keep the final limit check adjacent to the row write.
+          const limitAfterActivation = this.customDomainPlanError(info, row, hostname);
+          if (limitAfterActivation) throw new Error(limitAfterActivation.error);
+        } catch (error) {
+          await this.releaseUnassignedClaim(row, hostname);
+          throw error;
+        }
+      }
+      // Detach the previous hostname while the row still names it, so its
+      // claim is never seen as abandoned before the caller deletes its record.
+      let detached = null;
+      if (row.custom_domain_hostname && row.custom_domain_hostname !== hostname) {
+        try {
+          detached = await this.deactivateCustomDomain(row);
+        } catch (error) {
+          await this.releaseUnassignedClaim(row, hostname);
+          throw error;
+        }
+      }
+      const values = claim.ok ? { ...input, hostname } : { hostname, error: CUSTOM_DOMAIN_TAKEN_ERROR };
+      this.writeCustomDomainRow(row, values, input.updated_at ?? Date.now());
+      return { script: await this.getWorkerScript(scriptName), detached };
+    });
+  }
+
+  async updateWorkerScriptCustomDomain(scriptName: string, input: WorkerScriptCustomDomainUpdateInput): Promise<WorkerScript | null> {
+    return (await this.assignWorkerScriptCustomDomain(scriptName, input)).script;
+  }
+
+  private async clearCustomDomainRow(row: WorkerScript): Promise<DomainAssignmentResult> {
+    const detached = await this.deactivateCustomDomain(row);
+    this.writeCustomDomainRow(row, { hostname: null }, null);
+    return { script: await this.getWorkerScript(row.script_name), detached };
+  }
+
+  async clearWorkerScriptCustomDomain(scriptName: string, expected?: {
+    hostname?: string | null; workspaceId?: string; appInstanceId?: string | null;
+  }): Promise<DomainAssignmentResult> {
+    return this.withAppRegistryLock(scriptName, async () => {
+      const row = await this.getWorkerScript(scriptName);
+      if (!row || !this.workerScriptsHasPreviewColumns ||
+          (expected?.hostname !== undefined && expected.hostname !== (row.custom_domain_hostname ?? null)) ||
+          (expected?.workspaceId !== undefined && expected.workspaceId !== row.workspace_id) ||
+          (expected?.appInstanceId !== undefined && expected.appInstanceId !== (row.app_instance_id ?? null))) {
+        return { script: row, detached: null };
+      }
+      return this.clearCustomDomainRow(row);
+    });
   }
 
   async clearWorkerScriptCustomDomains(): Promise<void> {
     if (!this.workerScriptsHasPreviewColumns) return;
+    const scripts = this.sql.exec<{ script_name: string }>(
+      `SELECT script_name FROM worker_scripts WHERE custom_domain_hostname IS NOT NULL
+       OR custom_domain_cf_hostname_id IS NOT NULL OR custom_domain_status IS NOT NULL OR custom_domain_ssl_status IS NOT NULL
+       OR custom_domain_error IS NOT NULL OR custom_domain_updated_at IS NOT NULL`,
+    ).toArray();
+    for (const { script_name } of scripts) {
+      await this.withAppRegistryLock(script_name, async () => {
+        const row = await this.getWorkerScript(script_name);
+        if (!row) return;
+        this.writeCustomDomainRow(row, { hostname: null }, null);
+        try {
+          await this.releaseCustomDomain(row);
+        } catch (error) {
+          console.error("[OrgDO] Failed to release custom domain", row.script_name, error);
+        }
+      });
+    }
+  }
 
-    const customHostnames = (await this.listWorkerScripts())
-      .map((script) => script.custom_domain_hostname)
-      .filter((hostname): hostname is string => Boolean(hostname));
+  async rowHoldsCustomDomain(hostname: string, scriptName: string): Promise<boolean> {
+    const info = await this.getInfo({ readOnly: true });
+    if (!info || info.archived) return false;
+    return (await this.getWorkerScript(scriptName))?.custom_domain_hostname === hostname;
+  }
 
-    this.sql.exec(
-      `UPDATE worker_scripts
-       SET custom_domain_hostname = NULL,
-           custom_domain_cf_hostname_id = NULL,
-           custom_domain_status = NULL,
-           custom_domain_ssl_status = NULL,
-           custom_domain_error = NULL,
-           custom_domain_updated_at = NULL`,
-    );
-    await Promise.all(
-      customHostnames.map((hostname) =>
-        this.env.APP_KV.delete(`${CUSTOM_DOMAIN_HOST_PREFIX}${hostname}`),
-      ),
-    );
+  async holdsCustomDomain(hostname: string, owner: CustomDomainOwner): Promise<boolean> {
+    const info = await this.getInfo({ readOnly: true });
+    if (info?.id !== owner.orgId || info.archived) return false;
+    const row = await this.getWorkerScript(owner.scriptName);
+    return row?.custom_domain_hostname === hostname && sameCustomDomainOwner(owner, customDomainOwner(info.id, row));
+  }
+
+  async confirmCustomDomainRoute(hostname: string, scriptName: string, expected?: {
+    workspaceId?: string | null; appInstanceId?: string | null;
+  }): Promise<{
+    status: "owned" | "inactive" | "unregistered" | "mismatch" | "not_configured"; org_slug: string | null;
+    /** The confirmed row's instance; the dispatcher checks the app it serves against it. */
+    app_instance_id?: string | null;
+  }> {
+    const record = await customDomainHostStub(this.env, hostname).getRecord();
+    const info = await this.getInfo({ readOnly: true });
+    if (!record) return { status: "unregistered", org_slug: info?.slug ?? null };
+    const row = await this.getWorkerScript(scriptName);
+    const reply = (status: "owned" | "inactive" | "mismatch" | "not_configured") => ({
+      status, org_slug: info?.slug ?? null, app_instance_id: row?.app_instance_id ?? null,
+    });
+    if (!info || !row) return reply("not_configured");
+    if ((expected?.workspaceId && expected.workspaceId !== row.workspace_id) ||
+        (expected?.appInstanceId && row.app_instance_id && expected.appInstanceId !== row.app_instance_id)) {
+      return reply("mismatch");
+    }
+    if (row.custom_domain_hostname !== hostname) return reply("not_configured");
+    if (!sameCustomDomainOwner(record, customDomainOwner(info.id, row))) return reply("mismatch");
+    return reply(record.activatedAt === null ? "inactive" : "owned");
+  }
+
+  async listCustomDomainAssignments() {
+    const info = await this.getInfo({ readOnly: true });
+    if (!info) return { org_id: null, org_slug: null, assignments: [] };
+    const assignments = this.sql.exec<{
+      script_name: string; workspace_id: string; app_instance_id: string | null; hostname: string;
+      cf_hostname_id: string | null; status: string | null; ssl_status: string | null;
+      error: string | null; updated_at: number | null;
+    }>(
+      `SELECT script_name, workspace_id, app_instance_id, custom_domain_hostname AS hostname,
+       custom_domain_cf_hostname_id AS cf_hostname_id, custom_domain_status AS status,
+       custom_domain_ssl_status AS ssl_status, custom_domain_error AS error, custom_domain_updated_at AS updated_at
+       FROM worker_scripts WHERE custom_domain_hostname != '' ORDER BY script_name`,
+    ).toArray();
+    return { org_id: info.id, org_slug: info.slug, assignments };
+  }
+
+  async seedCustomDomainClaim(input: { hostname: string; scriptName: string; workspaceId: string; appInstanceId: string | null }): Promise<{
+    status: "seeded" | "already_owned" | "taken" | "row_mismatch" | "mapping_conflict"; activated: boolean;
+  }> {
+    return this.withAppRegistryLock(input.scriptName, async () => {
+      const row = await this.getWorkerScript(input.scriptName);
+      if (!row || row.custom_domain_hostname !== input.hostname || row.workspace_id !== input.workspaceId ||
+          row.app_instance_id !== input.appInstanceId) return { status: "row_mismatch", activated: false };
+      const info = await this.customDomainOrgInfo();
+      const owner = customDomainOwner(info.id, row);
+      const host = customDomainHostStub(this.env, input.hostname);
+      const previous = await host.getRecord();
+      const mapping = await this.env.APP_KV.get<{ org_id?: string; script_name?: string }>("custom_domain_host:" + input.hostname, "json");
+      if (mapping !== null && (mapping.org_id !== owner.orgId || mapping.script_name !== owner.scriptName)) {
+        return { status: "mapping_conflict", activated: false };
+      }
+      const result = await host.seed(input.hostname, owner);
+      if (!result.ok) return { status: "taken", activated: false };
+      let activated = false;
+      if (row.custom_domain_cf_hostname_id?.trim() && row.custom_domain_error == null) {
+        activated = await host.activate(input.hostname, owner, {
+          orgSlug: info.slug, dispatchScriptName: `${row.script_name}--${info.slug}`, cfHostnameId: row.custom_domain_cf_hostname_id,
+        });
+      }
+      return { status: previous && sameCustomDomainOwner(previous, owner) ? "already_owned" : "seeded", activated };
+    });
   }
 
   /**
@@ -7468,10 +7633,10 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       const existing = await this.getWorkerScript(scriptName);
       if (!existing) return false;
       if (expectedInstanceId !== undefined && (existing.app_instance_id ?? null) !== expectedInstanceId) return false;
-      if (existing.custom_domain_hostname) {
-        await this.env.APP_KV.delete(
-          `${CUSTOM_DOMAIN_HOST_PREFIX}${existing.custom_domain_hostname}`,
-        );
+      try {
+        await this.releaseCustomDomain(existing);
+      } catch (error) {
+        console.error("[OrgDO] Failed to release custom domain on app deletion", scriptName, error);
       }
       const org = await this.getInfo();
       if (org?.slug) {
@@ -9063,6 +9228,10 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     if (!info) {
       return;
     }
+
+    // Release custom hostnames first: cleanup of a mapping without org_id
+    // resolves its owner through the slug index removed below.
+    await this.clearWorkerScriptCustomDomains();
 
     // Clean up slug→org KV mapping
     try {

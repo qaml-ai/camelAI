@@ -171,6 +171,8 @@ export interface AgentToolIdentity {
   context: Record<string, unknown>;
   runId: string | null;
   toolCallId: string | null;
+  approval: { input: string; by: Record<string, unknown>; at: number } | null;
+  origin: Record<string, unknown> | null;
 }
 
 type Fields = Record<string, unknown>;
@@ -220,8 +222,9 @@ function readIdentity(header: string | null): AgentToolIdentity | null {
     const bytes = Uint8Array.from(atob(header.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
     const id = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     if (object(id) && typeof id.agent === "string" && id.agent && object(id.context) &&
-        ["subject", "actor", "runId", "toolCallId"].every((k) => id[k] === null || typeof id[k] === "string")) {
-      return id as unknown as AgentToolIdentity;
+        ["subject", "actor", "runId", "toolCallId"].every((k) => id[k] === null || typeof id[k] === "string") &&
+        [id.approval, id.origin].every((value) => value == null || object(value))) {
+      return { ...id, approval: id.approval ?? null, origin: id.origin ?? null } as unknown as AgentToolIdentity;
     }
   } catch { /* Invalid encoding or JSON. */ }
   return null;

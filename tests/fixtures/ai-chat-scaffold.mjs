@@ -13,7 +13,8 @@ import { handleAgentToolsRequest } from "./app/lib/agent-tools.server";
 const origin = "https://example.camelai.app";
 const toolsUrl = origin + "/__camelai/agent-tools";
 const identity = { agent: "chat-test", actor: "visitor-test", subject: null, runId: "r", toolCallId: "c", context: { label: "día" } };
-const header = Buffer.from(JSON.stringify(identity)).toString("base64url");
+const identityHeader = (fields = {}) => Buffer.from(JSON.stringify({ ...identity, ...fields })).toString("base64url");
+const header = identityHeader();
 const empty = { conversationId: "c", cursor: 4, messages: [], pendingInput: null, activeRun: null };
 const rpc = (method, params, id = 1) => ({ jsonrpc: "2.0", id, method, params });
 const call = (body, identityHeader = header) => new Request(toolsUrl, {
@@ -21,10 +22,14 @@ const call = (body, identityHeader = header) => new Request(toolsUrl, {
 });
 
 test("the tool endpoint authenticates every request and handles batched calls, notifications and tool errors", async () => {
-  for (const malformed of ["", "bad!", Buffer.from('{"agent":"a"}').toString("base64url")]) {
+  for (const malformed of ["", "bad!", Buffer.from('{"agent":"a"}').toString("base64url"), identityHeader({ approval: true }), identityHeader({ origin: [] })]) {
     const reply = await handleAgentToolsRequest(call(rpc("ping"), malformed), {});
     assert.equal(reply.status, 401);
     assert.equal((await reply.json()).error.code, -32001);
+  }
+  for (const fields of [{ approval: null, origin: null }, { approval: { input: "i", by: { id: "reviewer" }, at: 123 }, origin: { channel: "slack" } }]) {
+    const reply = await handleAgentToolsRequest(call(rpc("ping"), identityHeader(fields)), {});
+    assert.deepEqual((await reply.json()).result, {});
   }
   const batch = [rpc("initialize", {}), rpc("tools/list", {}, 2),
     rpc("tools/call", { name: "get_current_time", arguments: { timeZone: "America/Chicago" }, _meta: { "agent-runtime/callId": "c" } }, 3),

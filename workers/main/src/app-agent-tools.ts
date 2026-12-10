@@ -11,6 +11,8 @@ export interface AgentToolIdentity {
   context: Record<string, unknown>;
   runId: string | null;
   toolCallId: string | null;
+  approval: { input: string; by: Record<string, unknown>; at: number } | null;
+  origin: Record<string, unknown> | null;
 }
 
 export function encodeAgentToolIdentity(identity: AgentToolIdentity): string {
@@ -29,7 +31,8 @@ export function decodeAgentToolIdentity(header: string | null): AgentToolIdentit
     if (!identity.context || typeof identity.context !== 'object' || Array.isArray(identity.context)) return null;
     const optional = [identity.subject, identity.actor, identity.runId, identity.toolCallId];
     if (!optional.every(value => value === null || typeof value === 'string')) return null;
-    return identity;
+    if (![identity.approval, identity.origin].every(value => value == null || (typeof value === 'object' && !Array.isArray(value)))) return null;
+    return { ...identity, approval: identity.approval ?? null, origin: identity.origin ?? null };
   } catch {
     return null;
   }

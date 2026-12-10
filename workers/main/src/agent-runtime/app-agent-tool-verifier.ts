@@ -12,16 +12,22 @@ export interface AppAgentToolCall {
   appRegistration?: string | null;
   appInstanceId?: string | null;
   orgId: string;
+  workspaceId?: string;
 }
 
 export type AppAgentToolVerification =
   | { ok: true; identity: AgentToolIdentity }
-  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' | 'wrong_app_instance' | 'stale_registration' };
+  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' | 'wrong_workspace' | 'wrong_app_instance' | 'stale_registration' };
 
 const CLOCK_SKEW_SECONDS = 60;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isApproval(value: unknown): value is NonNullable<AgentToolIdentity['approval']> {
+  return isObject(value) && typeof value.input === 'string' && isObject(value.by) &&
+    typeof value.at === 'number' && Number.isFinite(value.at);
 }
 
 function decodeObject(segment: string): Record<string, unknown> | null {
@@ -55,7 +61,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     return response;
   };
 
-  return async (env: VerifierEnv, { token, url, appId, appInstanceId, appRegistration, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
+  return async (env: VerifierEnv, { token, url, appId, appInstanceId, appRegistration, orgId, workspaceId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
     const tenant = env.AGENT_RUNTIME_V2_TENANT?.trim();
     if (!tenant) return { ok: false, reason: 'not_configured' };
     const parts = token.split('.');
@@ -97,6 +103,9 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     if (!isObject(ctx)) return { ok: false, reason: 'malformed_token' };
     if (!appId || typeof ctx.app !== 'string' || parseAppAgentContextApp(ctx.app).appId !== appId) return { ok: false, reason: 'wrong_app' };
     if (!orgId || ctx.org !== orgId) return { ok: false, reason: 'wrong_org' };
+    if (workspaceId !== undefined && (typeof workspaceId !== 'string' || !workspaceId || ctx.workspace !== workspaceId)) {
+      return { ok: false, reason: 'wrong_workspace' };
+    }
     // Old dispatchers omit the registration. New ones send null for a legacy app.
     if (appRegistration !== undefined) {
       const org = env.ORG.get(env.ORG.idFromName(orgId));
@@ -109,10 +118,12 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     if (ctx.app !== appAgentContextApp(appId, appInstanceId)) return { ok: false, reason: 'wrong_app_instance' };
     if (typeof ctx.key !== 'string' || !ctx.key || typeof claims.agent !== 'string' || !claims.agent ||
       typeof claims.sub !== 'string') return { ok: false, reason: 'malformed_token' };
-    const { act, req, tcid } = claims;
+    const { act, req, tcid, approval, origin } = claims;
     if ((act !== undefined && typeof act !== 'string') ||
       (req !== undefined && typeof req !== 'string') ||
-      (tcid !== undefined && typeof tcid !== 'string')) return { ok: false, reason: 'malformed_token' };
+      (tcid !== undefined && typeof tcid !== 'string') ||
+      (approval !== undefined && !isApproval(approval)) ||
+      (origin !== undefined && !isObject(origin))) return { ok: false, reason: 'malformed_token' };
     return {
       ok: true,
       identity: {
@@ -122,6 +133,8 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
         context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !APP_AGENT_RESERVED_CONTEXT_KEYS.includes(name))),
         runId: req ?? null,
         toolCallId: tcid ?? null,
+        approval: approval ?? null,
+        origin: origin ?? null,
       },
     };
   };

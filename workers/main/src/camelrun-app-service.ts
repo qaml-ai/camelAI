@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { isDeepStrictEqual } from "node:util";
 import { v2RuntimeConfigured } from "../../../src/lib/agent-runtime-shared";
 import {
   CAMELRUN_APP_TIMEOUT_MS,
@@ -22,7 +23,7 @@ import {
   RUNTIME_FUNDING_UNAVAILABLE_CODE,
   RUNTIME_FUNDING_USER_MESSAGE,
 } from "./agent-runtime/runtime-funding";
-import { v2AgentPath, v2Fetch } from "./agent-runtime/runtime-v2";
+import { v2AgentPath, v2Fetch, type V2Agent } from "./agent-runtime/runtime-v2";
 import { recordObservabilityEvent } from "./observability";
 import type { Env } from "./types";
 import type { VirtualServiceScope } from "./virtual-service-scope";
@@ -59,6 +60,9 @@ const runFields = [
 const builtins = ["files", "codemode", "images", "web_search", "web_fetch", "human", "tool_search"];
 
 type Fields = Record<string, unknown>;
+type StoredAppAgent = Fields & Pick<V2Agent, "activeRunId" | "lastRun"> & {
+  toolIdentity?: { context?: { billing?: string } };
+};
 export type CamelRunAppServiceProps = AIVirtualBindingProps & { appId?: string; appInstanceId?: string | null };
 type Scope = Pick<VirtualServiceScope<Env, CamelRunAppServiceProps>, "env" | "props">;
 type Billing = "hosted" | "byok";
@@ -109,6 +113,35 @@ function publicAgent(agent: unknown, prefix: string) {
   const result: Fields = { ...agent, id: key, key };
   delete result.agentToken;
   return result;
+}
+
+// What camelRun's PUT answers, so an unchanged upsert looks like a written one.
+function unchangedUpsertResponse(stored: Fields) {
+  if (typeof stored.id !== "string" || !stored.id) throw new Error("Invalid stored agent id");
+  return {
+    id: stored.id,
+    key: stored.key,
+    repoId: stored.repoId ?? null,
+    branch: stored.branch ?? null,
+    model: stored.model ?? null,
+    effectiveModel: stored.model ?? null,
+    language: stored.language ?? null,
+    engine: "pi",
+    created: false,
+  };
+}
+
+function containsRedactedValue(value: unknown): boolean {
+  if (typeof value === "string") return value.includes("***");
+  if (Array.isArray(value)) return value.some(containsRedactedValue);
+  return isObject(value) && Object.values(value).some(containsRedactedValue);
+}
+
+function agentConfigMatches(stored: Fields, upsert: Fields): boolean {
+  // camelRun reads back credentials in these fields as "***", so a match there proves nothing.
+  if (containsRedactedValue(upsert.mcpServers) || containsRedactedValue(upsert.tools)) return false;
+  // v2 merges top-level fields. Within each supplied field the whole value is replaced.
+  return Object.entries(upsert).every(([field, value]) => isDeepStrictEqual(value, stored[field]));
 }
 
 function rewrittenJson(response: Response, value: unknown) {
@@ -329,7 +362,28 @@ async function proxyRequest(
   }
 
   let body = request.method === "POST" || request.method === "PUT" ? await jsonBody(request) : undefined;
-  if (body && operation === "agent_upsert") body = await sanitizeUpsert(scope, key, body);
+  if (body && operation === "agent_upsert") {
+    const upsert = await sanitizeUpsert(scope, key, body);
+    if (!headers.has("If-None-Match")) {
+      const response = await v2Fetch(env, agentPath, { signal: request.signal });
+      if (response.status === 404) {
+        await response.body?.cancel();
+      } else {
+        if (!response.ok) return response;
+        const stored = await response.json<StoredAppAgent>();
+        // A run pays with the key scope it started with, but camelRun labels its usage with the agent's
+        // current context, which is how the org is charged. Keep billing fixed while a run is open.
+        const openRun = stored.activeRunId != null || ["queued", "running", "input_required"].includes(stored.lastRun?.status ?? "");
+        if (openRun && stored.toolIdentity?.context?.billing !== upsert.toolIdentity.context.billing) {
+          throw new Refusal(409, "agent_busy", "The agent's billing changed while a run is in progress. Try again once the run ends.");
+        }
+        if (agentConfigMatches(stored, upsert)) {
+          return rewrittenJson(response, publicAgent(unchangedUpsertResponse(stored), prefix));
+        }
+      }
+    }
+    body = upsert;
+  }
   if (body && (operation === "run_start" || operation === "fork")) {
     const state = await v2Fetch(env, agentPath, { signal: request.signal });
     if (!state.ok) return state;

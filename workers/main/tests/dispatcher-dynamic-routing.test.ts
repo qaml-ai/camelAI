@@ -10,7 +10,7 @@ import { v2RuntimeUrl } from '../src/agent-runtime/runtime-api';
 const appId = 'orders--acme123';
 const appUrl = 'https://orders--acme123.camelai.app';
 const bundleKey = dynamicBundleObjectKey(appId, 'version-1');
-const registry = { org_id: 'org-1', is_public: false, runtime_mode: 'dynamic', bundle_r2_key: bundleKey };
+const registry = { org_id: 'org-1', workspace_id: 'workspace-1', is_public: false, runtime_mode: 'dynamic', bundle_r2_key: bundleKey };
 const bundle: DynamicWorkerBundleRecord = {
   schemaVersion: 2,
   appId,
@@ -129,12 +129,30 @@ describe('dispatcher app agent tools', () => {
     const app = setupCustomDomain();
     const url = customOrigin + APP_AGENT_TOOLS_PATH + '?session=private';
     const response = await app.dispatcher.fetch(new Request(url, { headers: { Authorization: 'Bearer secret' } }));
-    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id, appRegistration: null });
+    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id, appRegistration: null, workspaceId: registry.workspace_id });
     expect(response.status).toBe(401);
     expect(app.dynamicFetch).not.toHaveBeenCalled();
     expect(app.recordEvent).toHaveBeenCalledOnce();
     expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('invalid_token');
     expect(JSON.stringify(app.recordEvent.mock.calls)).not.toMatch(/secret|session=private/);
+  });
+
+  it.each([undefined, ''])('omits the workspace for registry workspace_id %j', async workspaceId => {
+    const app = setup({ ...registry, workspace_id: workspaceId });
+    const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer token' } }));
+    expect(response.status).toBe(401);
+    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url: toolsUrl, token: 'token', appId, orgId: registry.org_id, appRegistration: null });
+  });
+
+  it('uses the registry workspace and refuses an invalid token without reading R2', async () => {
+    const app = setup({ ...registry, workspace_id: 'registry-workspace' });
+    const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer token' } }));
+    expect(response.status).toBe(401);
+    expect(app.verify).toHaveBeenCalledExactlyOnceWith({
+      url: toolsUrl, token: 'token', appId, orgId: registry.org_id, workspaceId: 'registry-workspace', appRegistration: null,
+    });
+    expect(app.getR2).not.toHaveBeenCalled();
+    expect(app.dynamicFetch).not.toHaveBeenCalled();
   });
 
   it('keeps browser authentication on adjacent paths of a private app', async () => {
@@ -155,10 +173,11 @@ describe('dispatcher app agent tools', () => {
   ] as const)('admits a signed %s for registration %s with custom appInstance context', async (method, registration) => {
     const app = setup({ ...registry, app_instance_id: registration });
     const env = brokerEnv(registration);
+    const approval = { input: 'in-1', by: { id: 'reviewer' }, at: 123 };
     const bearer = await runtime.token({
       tenant: env.AGENT_RUNTIME_V2_TENANT, subject: 'customer', actor: 'visitor',
-      context: { app: appId, org: registry.org_id, key: '店員', product: 'café', appInstance: 'custom' },
-    }, toolsUrl, { claims: { req: 'run', tcid: 'call' } });
+      context: { app: appId, org: registry.org_id, workspace: registry.workspace_id, key: '店員', product: 'café', appInstance: 'custom' },
+    }, toolsUrl, { claims: { req: 'run', tcid: 'call', approval } });
     const broker = { env } as unknown as DynamicServiceBroker;
     app.verify.mockImplementation(DynamicServiceBroker.prototype.verifyAppAgentToolCall.bind(broker));
     const jwks = vi.spyOn(globalThis, 'fetch').mockImplementation(runtime.fetch);
@@ -170,6 +189,7 @@ describe('dispatcher app agent tools', () => {
       expect(await response.text()).toBe('dynamic');
       expect(app.verify).toHaveBeenCalledExactlyOnceWith({
         url: toolsUrl + '?session=private', token: bearer, appId, orgId: registry.org_id, appRegistration: registration,
+        workspaceId: registry.workspace_id,
       });
       const forwarded = app.dynamicFetch.mock.calls[0][0];
       expect(forwarded.method).toBe(method);
@@ -179,6 +199,7 @@ describe('dispatcher app agent tools', () => {
       expect(header).toMatch(/^[A-Za-z0-9_-]+$/);
       expect(decodeAgentToolIdentity(header)).toEqual({
         agent: '店員', subject: 'customer', actor: 'visitor', context: { product: 'café', appInstance: 'custom' }, runId: 'run', toolCallId: 'call',
+        approval, origin: null,
       });
       expect(app.recordEvent).toHaveBeenCalledOnce();
       expect(app.recordEvent.mock.calls[0][0].blobs[4]).toBe('ok');
@@ -197,10 +218,10 @@ describe('dispatcher app agent tools', () => {
     try {
       for (const signedApp of [appId, `${appId}@predecessor`, `${appId}@current`]) {
         const token = await runtime.token({
-          tenant: env.AGENT_RUNTIME_V2_TENANT, context: { app: signedApp, org: registry.org_id, key: 'chat', appInstance: 'current' },
+          tenant: env.AGENT_RUNTIME_V2_TENANT, context: { app: signedApp, org: registry.org_id, workspace: registry.workspace_id, key: 'chat', appInstance: 'current' },
         }, toolsUrl);
         const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer ' + token } }));
-        expect(app.verify).toHaveBeenLastCalledWith({ url: toolsUrl, token, appId, orgId: registry.org_id, appInstanceId: 'current', appRegistration: 'current' });
+        expect(app.verify).toHaveBeenLastCalledWith({ url: toolsUrl, token, appId, orgId: registry.org_id, workspaceId: registry.workspace_id, appInstanceId: 'current', appRegistration: 'current' });
         if (signedApp !== `${appId}@current`) {
           expect(response.status).toBe(401);
           expect(app.recordEvent.mock.calls.at(-1)?.[0].blobs[4]).toBe('wrong_app_instance');

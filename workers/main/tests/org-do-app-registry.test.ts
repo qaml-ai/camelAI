@@ -169,9 +169,14 @@ describe("OrgDO app registry writes", () => {
     expect(record).toMatchObject({ is_public: false });
     expect(record).not.toHaveProperty("app_instance_id");
     expect(record).not.toHaveProperty("storage_scope");
+
+    const expected = { workspaceId: defaultWorkspaceId, appInstanceId: null };
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle, expected });
+    await expect(orgStub.setWorkerScriptPublic(scriptName, true, userId, expected)).resolves.toMatchObject({ is_public: true });
+    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ ...deployBundle, is_public: true });
   });
 
-  it.each([true, false])("keeps SQL public during the pending KV put for is_public=%s", async (isPublic) => {
+  it.each([true, false])("keeps the committed SQL visibility during the pending KV put for is_public=%s", async (isPublic) => {
     const { orgStub, userId } = await registerApp();
     await orgStub.setWorkerScriptPublic(scriptName, !isPublic, userId);
     await runInDurableObject(orgStub, async (instance, state) => {
@@ -190,7 +195,8 @@ describe("OrgDO app registry writes", () => {
         await expect(Promise.race([writing.promise.then(() => "writing"), update])).resolves.toBe("writing");
         expect(state.storage.sql.exec<{ is_public: number }>(
           "SELECT is_public FROM worker_scripts WHERE script_name = ?", scriptName,
-        ).one().is_public).toBe(1);
+        ).one().is_public).toBe(isPublic ? 0 : 1);
+        await expect(instance.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: !isPublic });
         release.resolve();
         await expect(update).resolves.toMatchObject({ is_public: isPublic });
       } finally {
@@ -200,6 +206,68 @@ describe("OrgDO app registry writes", () => {
       }
     });
     await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: isPublic });
+  });
+
+  it.each(["workspace", "instance"])("refuses visibility and deploy writes for a stale %s", async (mismatch) => {
+    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    const original = (await orgStub.getWorkerScript(scriptName))!;
+    const expected = {
+      workspaceId: mismatch === "workspace" ? "another-workspace" : defaultWorkspaceId,
+      appInstanceId: original.app_instance_id,
+    };
+    if (mismatch === "instance") {
+      await orgStub.deleteWorkerScript(scriptName, userId);
+      await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    }
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    const script = (await orgStub.getWorkerScript(scriptName))!;
+    const registry = await testEnv.APP_KV.get(key);
+    await expect(orgStub.setWorkerScriptPublic(scriptName, !script.is_public, userId, expected)).resolves.toBeNull();
+    await runInDurableObject(orgStub, async (instance, state) => {
+      await expect(instance.writeAppRegistryAfterDeploy(scriptName, {
+        expected, dynamicBundle: { ...deployBundle, bundle_sha: "stale" },
+      })).rejects.toThrow(`App "${scriptName}" was deleted or replaced while this deploy was running. Deploy again.`);
+      expect(state.storage.sql.exec("SELECT registry_json FROM worker_scripts WHERE script_name = ?", scriptName).one())
+        .toEqual({ registry_json: registry });
+    });
+    expect(await orgStub.getWorkerScript(scriptName)).toEqual(script);
+    expect(await testEnv.APP_KV.get(key)).toBe(registry);
+  });
+
+  it("refuses a deploy bound to a deleted instance without recreating the registry", async () => {
+    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    const script = (await orgStub.getWorkerScript(scriptName))!;
+    await orgStub.deleteWorkerScript(scriptName, userId);
+    await runInDurableObject(orgStub, async (instance) => {
+      await expect(instance.writeAppRegistryAfterDeploy(scriptName, {
+        dynamicBundle: deployBundle, expected: { workspaceId: defaultWorkspaceId, appInstanceId: script.app_instance_id },
+      })).rejects.toThrow(`App "${scriptName}" was deleted or replaced while this deploy was running. Deploy again.`);
+    });
+    expect(await testEnv.APP_KV.get(key)).toBeNull();
+  });
+
+  it("never moves updated_at back when a deploy registers during the visibility write", async () => {
+    const { orgStub, userId } = await registerApp();
+    await orgStub.setWorkerScriptPublic(scriptName, false, userId);
+    const later = Date.now() + 60_000;
+    await runInDurableObject(orgStub, async (instance, state) => {
+      const restore = overrideRegistry(instance, (kv) => ({
+        get: (registryKey) => kv.get(registryKey),
+        async put(registryKey, value) {
+          // A redeploy registers while this write is in flight.
+          state.storage.sql.exec("UPDATE worker_scripts SET updated_at = ? WHERE script_name = ?", later, scriptName);
+          await kv.put(registryKey, value);
+        },
+      }));
+      try {
+        await expect(instance.setWorkerScriptPublic(scriptName, true, userId)).resolves.toMatchObject({
+          is_public: true, updated_at: later,
+        });
+      } finally {
+        restore();
+      }
+    });
+    await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ is_public: true, updated_at: later });
   });
 
   it.each([true, false])("preserves SQL visibility when the KV put for is_public=%s fails", async (isPublic) => {

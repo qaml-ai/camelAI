@@ -148,7 +148,8 @@ export async function action({ request, context }: Route.ActionArgs) {
         authContext.currentOrg.id,
         scriptName,
         isPublic,
-        authContext.user.id
+        authContext.user.id,
+        { workspaceId: script.workspace_id, appInstanceId: script.app_instance_id ?? null },
       );
 
       if (!updated) {

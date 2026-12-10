@@ -208,6 +208,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
     getWorkerScriptMock.mockResolvedValueOnce({
       script_name: "allowed-app",
       workspace_id: "ws_full",
+      app_instance_id: "authorized-instance",
     });
     setWorkerScriptPublicMock.mockResolvedValueOnce({ script_name: "allowed-app", is_public: true });
     const ok = await appsRoute.action({
@@ -220,7 +221,10 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
       params: {},
     } as never);
     expect(ok).toEqual({ success: true, isPublic: true });
-    expect(setWorkerScriptPublicMock).toHaveBeenCalledOnce();
+    expect(setWorkerScriptPublicMock).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(), "org_1", "allowed-app", true, "user_1",
+      { workspaceId: "ws_full", appInstanceId: "authorized-instance" },
+    );
   });
 
   function setPrivate() {

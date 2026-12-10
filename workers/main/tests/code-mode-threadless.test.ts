@@ -43,6 +43,19 @@ function binding(props: Partial<CodeModeToolsProps> = {}, overrides: Record<stri
 afterEach(() => vi.restoreAllMocks());
 
 describe("threadless code-mode tools", () => {
+  it("binds a visibility change to the app instance the tool authorized", async () => {
+    const setWorkerScriptPublic = vi.fn(async () => null);
+    const instance = binding({}, { orgStub: {
+      getWorkerScript: async () => ({ workspace_id: "ws1", app_instance_id: "original" }),
+      setWorkerScriptPublic,
+    } });
+    await expect(instance.callTool("set_app_visibility", { script_name: "demo", is_public: true }))
+      .resolves.toMatchObject({ success: false });
+    expect(setWorkerScriptPublic).toHaveBeenCalledExactlyOnceWith("demo", true, "system", {
+      workspaceId: "ws1", appInstanceId: "original",
+    });
+  });
+
   function deployFixture() {
     const snapshot = vi.spyOn(ProjectFilesystemClient.prototype, "createSourceSnapshot")
       .mockResolvedValue({ id: "snapshot-1", fileCount: 1, totalBytes: 20 } as never);

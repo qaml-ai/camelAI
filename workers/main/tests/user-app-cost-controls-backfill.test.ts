@@ -7,6 +7,7 @@ import { ensureUsageGuardSchema } from "../src/usage-guard-state";
 const db = (testEnv as unknown as { APP_DB: D1Database }).APP_DB;
 const dispatchScriptName = "backfill-app--acme";
 const appId = "org-1:backfill-app";
+const assertDeployAllowed = async () => {};
 const artifactCacheKey = "deploy-artifacts/org-1/workspace-1/project-1/backfill-app--acme/v1.json";
 const doBinding = { type: "durable_object_namespace", name: "ROOM", class_name: "Room" };
 
@@ -89,12 +90,15 @@ describe.sequential("backfillUserAppCostControls", () => {
     const onDeploySideEffects = vi.fn(async () => undefined);
 
     const environment = backfillEnv();
+    const checkOwner = vi.fn(assertDeployAllowed);
     const result = await backfillUserAppCostControls(environment, dispatchScriptName, {
+      assertDeployAllowed: checkOwner,
       fetcher: fetcher as unknown as typeof fetch,
       onDeploySideEffects,
     });
 
     expect(result).toEqual({ status: "applied", dispatchScriptName, artifactCacheKey, scriptVersion: expect.any(String) });
+    expect(checkOwner).toHaveBeenCalledExactlyOnceWith({ orgId: "org-1", scriptName: "backfill-app", workspaceId: "workspace-1" });
     expect(fetcher.mock.calls.some((call) => call[1]?.method === "PUT")).toBe(false);
     expect(storedBundle(environment)).toMatchObject({ mainModule: "index.js", cpuMs: 15_000 });
     expect(onDeploySideEffects).toHaveBeenCalledWith(expect.objectContaining({
@@ -114,7 +118,7 @@ describe.sequential("backfillUserAppCostControls", () => {
   ] as const)("skips %s apps without uploading", async (reason, live) => {
     await seedGuardState();
     const fetcher = cloudflareApi(live);
-    const result = await backfillUserAppCostControls(backfillEnv(), dispatchScriptName, { fetcher: fetcher as unknown as typeof fetch });
+    const result = await backfillUserAppCostControls(backfillEnv(), dispatchScriptName, { assertDeployAllowed, fetcher: fetcher as unknown as typeof fetch });
     expect(result).toEqual({ status: "skipped", dispatchScriptName, reason });
     expect(fetcher.mock.calls.some((call) => call[1]?.method === "PUT")).toBe(false);
   });
@@ -131,7 +135,7 @@ describe.sequential("backfillUserAppCostControls", () => {
       return backfillUserAppCostControls(
         { ...environment, ...(overrides === undefined ? {} : { USER_APP_CPU_MS_OVERRIDES: overrides }) },
         dispatchScriptName,
-        { fetcher: fetcher as unknown as typeof fetch, onDeploySideEffects: async () => undefined },
+        { assertDeployAllowed, fetcher: fetcher as unknown as typeof fetch, onDeploySideEffects: async () => undefined },
       );
     };
     const uploadedLimits = async (fetcher: ReturnType<typeof cloudflareApi>) => {
@@ -154,7 +158,7 @@ describe.sequential("backfillUserAppCostControls", () => {
 
   it("skips suspended apps, apps without an artifact record, and apps with a held lease", async () => {
     const fetcher = cloudflareApi({ settings: { bindings: [doBinding] } });
-    const run = () => backfillUserAppCostControls(backfillEnv(), dispatchScriptName, { fetcher: fetcher as unknown as typeof fetch });
+    const run = () => backfillUserAppCostControls(backfillEnv(), dispatchScriptName, { assertDeployAllowed, fetcher: fetcher as unknown as typeof fetch });
 
     expect(await run()).toMatchObject({ status: "skipped", reason: "no-artifact-record" });
 
@@ -174,7 +178,7 @@ describe.sequential("backfillUserAppCostControls", () => {
     const fetcher = cloudflareApi({ settings: { bindings: [doBinding] } });
     const environment = backfillEnv();
     vi.mocked(environment.R2_BUCKET.put).mockRejectedValue(new Error("bad bundle"));
-    await expect(backfillUserAppCostControls(environment, dispatchScriptName, { fetcher: fetcher as unknown as typeof fetch }))
+    await expect(backfillUserAppCostControls(environment, dispatchScriptName, { assertDeployAllowed, fetcher: fetcher as unknown as typeof fetch }))
       .rejects.toThrow("bad bundle");
   });
 });

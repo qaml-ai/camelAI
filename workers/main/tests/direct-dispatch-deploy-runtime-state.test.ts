@@ -51,7 +51,7 @@ function deploy(env: ReturnType<typeof makeEnv>["env"], fetcher: ReturnType<type
       content: "export class TrackerDO {}; export default { fetch: () => new Response('ok') };",
     }],
     assets: [],
-  }, { fetcher: fetcher as unknown as typeof fetch });
+  }, { assertDeployAllowed: async () => {}, fetcher: fetcher as unknown as typeof fetch });
 }
 
 describe("deployWorkerModulesDirect always publishes Dynamic Workers", () => {

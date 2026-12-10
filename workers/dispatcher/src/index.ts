@@ -75,6 +75,7 @@ import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker
 import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
 import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
 import { recordObservabilityEvent } from '../../main/src/observability';
+import { SELFHOST_WRAPPER_MODULE } from '../../main/src/dynamic-worker-registry';
 import { kvBindingProps } from '../../main/src/kv-virtual-namespace';
 import { camelRunBindingProps } from '../../main/src/camelrun-app-routes';
 import {
@@ -90,7 +91,7 @@ import {
   PLATFORM_DISPATCH_SCRIPT_NAME_HEADER,
 } from '../../main/src/workspace-app-fetcher.js';
 import { dispatchDynamicWorkerEdge } from './dynamic/edge-dispatch';
-import type { DynamicRuntimeExports } from './dynamic/bundle-store';
+import { assertWrapperModuleAvailable, type DynamicRuntimeExports } from './dynamic/bundle-store';
 import type { TenantObjectSupervisorDO } from './dynamic/supervisor-do';
 import { awaitRpc, forwardRpcResult, materializeRpcResult } from '../../main/src/rpc-result';
 import { assertValidClassIdentifier } from './dynamic/wrapper-generator';
@@ -744,6 +745,7 @@ function loadSelfhostWorker(
   return env.SELFHOST_WORKER_LOADER.get(
     `${record.appId}:${record.version}`,
     () => {
+      assertWrapperModuleAvailable(env, record, SELFHOST_WRAPPER_MODULE);
       const exports = rawExports as SelfhostRuntimeExports;
       const doRouter = classNames.length > 0
         ? exports.SelfhostDoRouter?.({
@@ -764,17 +766,16 @@ function loadSelfhostWorker(
             },
           })
         : undefined;
-      const modules: Record<string, WorkerLoaderModule | string> = {
-        'selfhost-wrapper.js': dynamicWorkerWrapperSource(record),
-      };
+      const modules: Record<string, WorkerLoaderModule | string> = {};
       for (const [moduleName, module] of Object.entries(record.modules)) {
         modules[moduleName] = workerLoaderModule(module);
       }
+      modules[SELFHOST_WRAPPER_MODULE] = dynamicWorkerWrapperSource(record);
 
       return {
         compatibilityDate: record.compatibilityDate,
         compatibilityFlags: record.compatibilityFlags,
-        mainModule: 'selfhost-wrapper.js',
+        mainModule: SELFHOST_WRAPPER_MODULE,
         modules,
         env: {
           ...getPlainEnv(record),

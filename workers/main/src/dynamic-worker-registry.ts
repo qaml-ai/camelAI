@@ -27,6 +27,30 @@ export function orgBillingToQuotaTier(
 
 export const DYNAMIC_BUNDLE_OBJECT_PREFIX = "dynamic-bundles";
 export const DYNAMIC_DO_ALIAS_PREFIX = "do_alias:";
+export const HOSTED_WRAPPER_MODULE = "__chiridion_wrapper.js";
+export const SELFHOST_WRAPPER_MODULE = "__chiridion_selfhost_wrapper.js";
+
+// workerd's default module registry resolves "." and ".." components between
+// "/" separators and keeps every other character (backslash, "%", "?", "#").
+function canonicalModuleName(name: string): string {
+  const path: string[] = [];
+  for (const part of name.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") path.pop();
+    else path.push(part);
+  }
+  return path.join("/");
+}
+
+export function findWrapperModuleCollision(
+  wrapper: string,
+  mainModule: string,
+  moduleNames: string[],
+): string | undefined {
+  const reserved = canonicalModuleName(wrapper);
+  if (canonicalModuleName(mainModule) === reserved) return mainModule;
+  return moduleNames.find((name) => canonicalModuleName(name) === reserved);
+}
 
 export const APP_ENV_INSTANCE_MISMATCH = "App instance changed before loading env vars";
 

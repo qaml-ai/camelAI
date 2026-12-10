@@ -1,6 +1,6 @@
 import { getActiveOrgMember, orgEntryBeforeMembershipDenial } from "./org-entry.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
-import type { OrgWorkspaceAccessContext } from "../../workers/main/src/identity/org-do";
+import type { ExpectedAppInstance, OrgWorkspaceAccessContext } from "../../workers/main/src/identity/org-do";
 import { readRequestWorkspaceAccess } from "./tab-workspace.server";
 import { mintDoRpcCapability } from "./do-rpc-capability";
 import type {
@@ -1818,11 +1818,13 @@ export async function setWorkerScriptPublic(
   scriptName: string,
   isPublic: boolean,
   actorId: string,
+  expected?: ExpectedAppInstance,
 ): Promise<WorkerScript | null> {
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
   return stub.setWorkerScriptPublic(
     scriptName,
     isPublic,
     actorId,
+    expected,
   );
 }

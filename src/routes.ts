@@ -159,6 +159,7 @@ export default [
   ),
   route("api/billing/credit-packs", "routes/api/billing.credit-packs.ts"),
   route("api/client-errors", "routes/api/client-errors.ts"),
+  route("api/announcements", "routes/api/announcements.ts"),
   route("api/version", "routes/api/version.ts"),
   route("api/help", "routes/api/help.ts"),
   route("api/history", "routes/api/history.tsx"),

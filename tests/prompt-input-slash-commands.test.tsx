@@ -20,6 +20,69 @@ function Composer({ slashCommands, skills, onSubmit = vi.fn(), autocomplete }: {
 describe('PromptInput slash commands', () => {
   const skills = [{ name: 'goal-review', description: 'Review current goals' }];
 
+  it('hints after a prefilled /goal and keeps the command chip when an argument is added', () => {
+    const props = { onChange: vi.fn(), onSubmit: vi.fn(), slashCommands: true };
+    const { container, rerender } = render(<PromptInput {...props} value="/goal " />);
+    const hint = () => container.querySelector('[data-command-hint]');
+    const chip = () => container.querySelector('[data-mention-key="command:goal"]');
+
+    expect(hint()).toHaveTextContent('describe the task to finish');
+    expect(chip()).toHaveTextContent('/goal');
+    rerender(<PromptInput {...props} value="/goal   " />);
+    expect(hint()).toHaveTextContent('describe the task to finish');
+    rerender(<PromptInput {...props} value="/goal fix the build" />);
+    expect(hint()).toBeNull();
+    expect(chip()).toHaveTextContent('/goal');
+    rerender(<PromptInput {...props} value="/goal" />);
+    expect(hint()).toBeNull();
+    expect(chip()).toHaveTextContent('/goal');
+  });
+
+  it('holds the send while /goal still waits for its task, then sends once one is typed', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    const { container, rerender } = render(<PromptInput slashCommands value="/goal " onChange={vi.fn()} onSubmit={submit} enableVoiceRecording={false} />);
+    const input = screen.getByRole('textbox');
+    const send = () => container.querySelector('button[type="submit"]');
+    expect(send()).toBeDisabled();
+    input.focus();
+    await user.keyboard('{Enter}');
+    expect(submit).not.toHaveBeenCalled();
+
+    rerender(<PromptInput slashCommands value="/goal fix the build" onChange={vi.fn()} onSubmit={submit} enableVoiceRecording={false} />);
+    expect(send()).toBeEnabled();
+    await user.keyboard('{Enter}');
+    expect(submit).toHaveBeenCalledOnce();
+
+    // Without goal mode, `/goal ` is plain text and sends as before.
+    rerender(<PromptInput slashCommands={false} value="/goal " onChange={vi.fn()} onSubmit={submit} enableVoiceRecording={false} />);
+    expect(send()).toBeEnabled();
+  });
+
+  it.each(['/goals ', '/goalx ', '/compact '])('leaves %j without a command hint or chip', (value) => {
+    const { container } = render(<PromptInput slashCommands value={value} onChange={vi.fn()} onSubmit={vi.fn()} />);
+    expect(container.querySelector('[data-command-hint]')).toBeNull();
+    expect(container.querySelector('[data-mention-key]')).toBeNull();
+  });
+
+  it('hides command decorations when slash commands are off and still recognizes workspace skills', () => {
+    const props = { skills, onChange: vi.fn(), onSubmit: vi.fn() };
+    const { container, rerender } = render(<PromptInput {...props} slashCommands={false} value="/goal " />);
+    expect(container.querySelector('[data-command-hint]')).toBeNull();
+    expect(container.querySelector('[data-mention-key]')).toBeNull();
+    rerender(<PromptInput {...props} slashCommands value="/goal-review " />);
+    expect(container.querySelector('[data-mention-key="skill:goal-review"]')).toHaveTextContent('/goal-review');
+    expect(container.querySelector('[data-command-hint]')).toBeNull();
+  });
+
+  it('only hints in an editable composer', async () => {
+    const props = { slashCommands: true, value: '/goal ', onChange: vi.fn(), onSubmit: vi.fn() };
+    const { container, rerender } = render(<PromptInput {...props} disabled />);
+    expect(container.querySelector('[data-command-hint]')).toBeNull();
+    rerender(<PromptInput {...props} />);
+    await waitFor(() => expect(container.querySelector('[data-command-hint]')).toHaveTextContent('describe the task to finish'));
+  });
+
   it('lists commands first and moves the highlight across both sections', async () => {
     const user = userEvent.setup();
     render(<Composer slashCommands skills={skills} />);

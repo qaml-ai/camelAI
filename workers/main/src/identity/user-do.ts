@@ -52,6 +52,7 @@ import {
 export type { OrgRole, BillingStatus } from "../../../../src/types";
 
 const USER_ONBOARDING_KEY = "onboarding";
+const ANNOUNCEMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const USER_SIGNUP_IP_KEY = "signup_ip";
 const USER_NEW_CAMEL_ACTIVATION_KEY = "new_camel_activation";
 const PASSWORD_RESET_NONCE_KEY = "password_reset_nonce";
@@ -749,7 +750,16 @@ export class UserDO extends DurableObject<DOEnv> {
       }
     }
 
-    const CURRENT_SCHEMA_VERSION = 12;
+    if (version < 13) {
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS seen_announcements (
+          announcement_id TEXT PRIMARY KEY,
+          seen_at INTEGER NOT NULL
+        )
+      `);
+    }
+
+    const CURRENT_SCHEMA_VERSION = 13;
     if (version < CURRENT_SCHEMA_VERSION) {
       this.ctx.storage.kv.put("schemaVersion", CURRENT_SCHEMA_VERSION);
     }
@@ -773,6 +783,33 @@ export class UserDO extends DurableObject<DOEnv> {
       .exec<{ value: string }>("SELECT value FROM profile WHERE key = ?", "data")
       .toArray();
     return rows.length ? JSON.parse(rows[0].value) as User : null;
+  }
+
+  /** Read the user's announcement history shared across devices and browsers. */
+  getAnnouncementState(): { createdAt: number | null; seenIds: string[] } {
+    const seen = this.sql.exec<{ announcement_id: string }>(
+      "SELECT announcement_id FROM seen_announcements ORDER BY seen_at, announcement_id",
+    );
+    return {
+      createdAt: this.readStoredProfile()?.created_at ?? null,
+      seenIds: seen.toArray().map(row => row.announcement_id),
+    };
+  }
+
+  /** Record the first time this user saw an announcement on any device or browser. */
+  markAnnouncementSeen(announcementId: string, now: number = Date.now()): { firstSeen: boolean; seenAt: number } {
+    if (typeof announcementId !== "string" || !ANNOUNCEMENT_ID_PATTERN.test(announcementId)) {
+      throw new Error("Invalid announcement id");
+    }
+    const insert = this.sql.exec(
+      "INSERT OR IGNORE INTO seen_announcements (announcement_id, seen_at) VALUES (?, ?)",
+      announcementId, now,
+    );
+    if (insert.rowsWritten > 0) return { firstSeen: true, seenAt: now };
+    const { seen_at } = this.sql.exec<{ seen_at: number }>(
+      "SELECT seen_at FROM seen_announcements WHERE announcement_id = ?", announcementId,
+    ).one();
+    return { firstSeen: false, seenAt: seen_at };
   }
 
   async getProfile(): Promise<User | null> {
@@ -2355,6 +2392,7 @@ export class UserDO extends DurableObject<DOEnv> {
   }
 
   private deleteUserIdentity(): void {
+    this.sql.exec("DELETE FROM seen_announcements");
     this.sql.exec("DELETE FROM profile");
     this.sql.exec("DELETE FROM orgs");
     this.sql.exec("DELETE FROM oauth_providers");

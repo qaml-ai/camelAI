@@ -28,6 +28,8 @@ export function formatCamelCodePlanAllowance(plan: BillingPlan): string {
     : `${limits.camelCodeDailyMessages} camelCode messages / day per organization`;
 }
 
+export const CODE_EDITING_FEATURE = "Edit app code yourself";
+
 export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
   free: {
     // Not rendered by the upgrade picker. It exists to keep BillingPlan content
@@ -55,6 +57,7 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
       formatCamelCodePlanAllowance("starter"),
       "Priority over free traffic on camelCode",
       "30 deployed apps",
+      CODE_EDITING_FEATURE,
       "1 GB app database & 5× app usage limits",
       "10 custom domains",
       "1 automated task hourly",

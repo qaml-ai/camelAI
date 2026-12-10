@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { CodeEditor } from "@/components/project-code/code-editor";
+import { describe, expect, it, vi } from "vitest";
 import { codeFileReducer as reduce, initialCodeFileState, type CodeTextFile } from "@/lib/project-code";
 
 const file: CodeTextFile = {
@@ -14,6 +17,29 @@ const open = reduce(initialCodeFileState, { type: "open", path: "/a" });
 const ready = reduce(open, { type: "load_success", file });
 const dirty = reduce(ready, { type: "edit", text: "mine" });
 const saved = { type: "save_success", version: "3", size: 4, modifiedAt: "tomorrow" } as const;
+
+it("reports only blocked editing attempts in the real CodeMirror editor", async () => {
+  const onBlockedEdit = vi.fn();
+  const props = { path: "/a.txt", value: "original", readOnly: true, onChange: vi.fn(), onSave: vi.fn() };
+  const view = render(createElement(CodeEditor, { ...props, onBlockedEdit }));
+  const editor = await screen.findByRole("textbox", { name: "Code editor for a.txt" });
+  expect(editor).toHaveAttribute("contenteditable", "true");
+  expect(editor).toHaveAttribute("aria-readonly", "true");
+  for (const key of ["a", " ", "Backspace", "Delete", "Enter"]) fireEvent.keyDown(editor, { key });
+  fireEvent.paste(editor);
+  fireEvent.cut(editor);
+  fireEvent.drop(editor);
+  expect(onBlockedEdit).toHaveBeenCalledTimes(8);
+  for (const key of ["ArrowRight", "Home", "End", "PageDown", "PageUp", "Tab"]) fireEvent.keyDown(editor, { key });
+  for (const modifiers of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+    for (const key of ["c", "a", "f", "s", "Backspace"]) fireEvent.keyDown(editor, { key, ...modifiers });
+  }
+  expect(onBlockedEdit).toHaveBeenCalledTimes(8);
+  expect(props.onChange).not.toHaveBeenCalled();
+  expect(editor).toHaveTextContent("original");
+  view.rerender(createElement(CodeEditor, props));
+  expect(editor).toHaveAttribute("contenteditable", "false");
+});
 
 describe("code file reducer", () => {
   it("opens files and distinguishes errors, missing files and non-text files", () => {

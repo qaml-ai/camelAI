@@ -34,7 +34,7 @@ export function SwitchWorkspaceDialog({
 }: SwitchWorkspaceDialogProps) {
   const workspaceElement = (
     <span className="inline-flex items-center gap-1 font-medium text-foreground">
-      <Avatar size="xs">
+      <Avatar size="xs" aria-hidden="true">
         <AvatarFallback
           content={workspace.avatar.content}
           style={{

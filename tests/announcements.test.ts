@@ -170,23 +170,23 @@ describe("composer prefill", () => {
   });
 
   it("preserves the staged text, including trailing whitespace, once in the current tab", () => {
-    expect(stageComposerPrefill("/goal ", "ws-a", undefined, 100)).toBe(true);
+    expect(stageComposerPrefill("/goal ", "ws-a", { now: 100 })).toBe(true);
     expect(consumeComposerPrefill("ws-a", undefined, 100 + COMPOSER_PREFILL_MAX_AGE_MS)).toBe("/goal ");
     expect(consumeComposerPrefill("ws-a")).toBeNull();
   });
 
   it("only hands the text to the workspace it was staged in, and drops it for any other", () => {
-    stageComposerPrefill("/goal ", "ws-a", undefined, 100);
+    stageComposerPrefill("/goal ", "ws-a", { now: 100 });
     expect(consumeComposerPrefill("ws-b", undefined, 100)).toBeNull();
     expect(window.sessionStorage.length).toBe(0);
     expect(consumeComposerPrefill("ws-a", undefined, 100)).toBeNull();
   });
 
   it("discards expired and oversized values", () => {
-    stageComposerPrefill("/goal ", "ws-a", undefined, 100);
+    stageComposerPrefill("/goal ", "ws-a", { now: 100 });
     expect(consumeComposerPrefill("ws-a", undefined, 101 + COMPOSER_PREFILL_MAX_AGE_MS)).toBeNull();
     expect(window.sessionStorage.length).toBe(0);
-    stageComposerPrefill("a".repeat(2001), "ws-a", undefined, 100);
+    stageComposerPrefill("a".repeat(2001), "ws-a", { now: 100 });
     expect(consumeComposerPrefill("ws-a", undefined, 100)).toBeNull();
     expect(window.sessionStorage.length).toBe(0);
   });
@@ -207,11 +207,11 @@ describe("composer prefill", () => {
   );
 
   it("handles missing or inaccessible session storage", () => {
-    expect(stageComposerPrefill("hello", "ws-a", null)).toBe(false);
+    expect(stageComposerPrefill("hello", "ws-a", { storage: null })).toBe(false);
     expect(consumeComposerPrefill("ws-a", null)).toBeNull();
     const denied = () => { throw new Error("Storage denied"); };
     const storage = { getItem: denied, setItem: denied, removeItem: denied };
-    expect(stageComposerPrefill("hello", "ws-a", storage)).toBe(false);
+    expect(stageComposerPrefill("hello", "ws-a", { storage })).toBe(false);
     expect(consumeComposerPrefill("ws-a", storage)).toBeNull();
     expect(consumeComposerPrefill("ws-a", { ...storage, getItem: () => '{"text":"hello","workspaceId":"ws-a","at":100}' }, 100)).toBeNull();
     vi.spyOn(window, "sessionStorage", "get").mockImplementation(denied);

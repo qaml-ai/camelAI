@@ -10,26 +10,28 @@ export type CodeEditorProps = {
   readOnly: boolean;
   onChange(text: string): void;
   onSave(): void;
+  onBlockedEdit?: () => void;
 };
 
-export function CodeEditor({ path, value, readOnly, onChange, onSave }: CodeEditorProps) {
+export function CodeEditor({ path, value, readOnly, onChange, onSave, onBlockedEdit }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null);
-  const props = useRef({ value, onChange, onSave });
+  const props = useRef({ value, onChange, onSave, onBlockedEdit });
   const replace = useRef<((text: string) => void) | null>(null);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const mode = useRef({ readOnly, focusOnReady: false });
+  const blocked = readOnly && !!onBlockedEdit;
+  const mode = useRef({ readOnly, blocked, focusOnReady: false });
   const configureMode = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (readOnly === mode.current.readOnly) return;
-    mode.current = { readOnly, focusOnReady: !readOnly };
+    if (readOnly === mode.current.readOnly && blocked === mode.current.blocked) return;
+    mode.current = { readOnly, blocked, focusOnReady: !readOnly };
     configureMode.current?.();
-  }, [readOnly]);
+  }, [readOnly, blocked]);
   useEffect(() => {
-    props.current = { value, onChange, onSave };
+    props.current = { value, onChange, onSave, onBlockedEdit };
     replace.current?.(value);
-  }, [value, onChange, onSave]);
+  }, [value, onChange, onSave, onBlockedEdit]);
 
   useEffect(() => {
     let cancelled = false;
@@ -82,10 +84,26 @@ export function CodeEditor({ path, value, readOnly, onChange, onSave }: CodeEdit
       const separator = new state.Compartment();
       const editing = new state.Compartment();
       function editingExtensions() {
-        const { readOnly } = mode.current;
+        const { readOnly, blocked } = mode.current;
+        const blockEdit = () => {
+          props.current.onBlockedEdit?.();
+          return true;
+        };
         return [
           EditorState.readOnly.of(readOnly),
-          EditorView.editable.of(!readOnly),
+          EditorView.editable.of(!readOnly || blocked),
+          blocked ? [
+            EditorView.contentAttributes.of({ "aria-readonly": "true" }),
+            EditorView.domEventHandlers({
+              keydown(event) {
+                if (event.ctrlKey || event.metaKey || event.altKey) return false;
+                return (event.key.length === 1 || ["Backspace", "Delete", "Enter"].includes(event.key)) && blockEdit();
+              },
+              paste: blockEdit,
+              cut: blockEdit,
+              drop: blockEdit,
+            }),
+          ] : [],
           readOnly ? [] : [view.highlightActiveLineGutter(), view.highlightActiveLine()],
         ];
       }

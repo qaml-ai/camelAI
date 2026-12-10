@@ -1,3 +1,4 @@
+import { buildApplyEditsDraft, buildChangeRequestDraft } from "@/lib/project-code";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearAllCodeDrafts, clearCodeDraft, codeDraftEpoch, loadCodeDraft, onCodeDraftsCleared, saveCodeDraft } from "@/lib/project-code-drafts";
 
@@ -9,6 +10,23 @@ afterEach(() => {
   vi.restoreAllMocks();
   window.sessionStorage.clear();
   window.localStorage.removeItem(marker);
+});
+
+describe("composer change requests", () => {
+  const target = { projectName: "Demo", path: "/src/App.tsx" };
+  it("names the file and app or project and leaves the caret after the space", () => {
+    expect(buildChangeRequestDraft(target)).toBe("Change \`src/App.tsx\` in the Demo project: ");
+    expect(buildChangeRequestDraft({ ...target, path: "/a\nb", appName: "demo" })).toBe("Change \`a[U+000A]b\` in demo: ");
+  });
+
+  it("includes unified hunks without file headers and preserves header-like content", () => {
+    const draft = buildApplyEditsDraft({ ...target, appName: "demo", saved: "-- old\n", edited: "++ new\n" });
+    expect(draft).toBe("Make these changes to \`src/App.tsx\` in demo:\n\n\`\`\`diff\n@@ -1,1 +1,1 @@\n--- old\n+++ new\n\`\`\`");
+  });
+
+  it("omits oversized diffs", () => {
+    expect(buildApplyEditsDraft({ ...target, saved: "", edited: "x".repeat(8000) })).toBe("Make these changes to \`src/App.tsx\` in the Demo project:");
+  });
 });
 
 describe("code drafts", () => {

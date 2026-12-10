@@ -1144,11 +1144,11 @@ export async function getBillableTeamSeatCountForOrg(
   );
 }
 
-async function getOccupiedSeatCountForOrg(
+export async function getOccupiedSeatCountForOrg(
   env: Pick<StripeBillingEnv, "ORG">,
   orgId: string,
 ): Promise<number> {
-  const orgStub = getOrgStub(env as StripeBillingEnv, orgId);
+  const orgStub = getOrgStub(env, orgId);
   const [memberCount, invitations] = await Promise.all([
     orgStub.getMemberCount(),
     orgStub.getInvitations().catch(() => []),

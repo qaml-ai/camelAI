@@ -1,3 +1,4 @@
+import { getOccupiedSeatCountForOrg } from "@/lib/billing.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { isOrgAdmin } from "@/lib/auth-do";
 import type { Route } from "./+types/workspaces.$id.projects.$project.code";
@@ -15,8 +16,12 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       auth.canWrite ? requireCodeOrg(env, auth.orgId) : null,
       isOrgAdmin(env, auth.userId, auth.orgId),
     ]);
-    const editAccess = org ? (canEditProjectCode(env, org) ? "allowed" : "plan") : "role";
-    return codeJson({ project, editAccess, canEdit: editAccess === "allowed", canManageBilling, entries, truncated });
+    const editAccess = !org ? "role"
+      : canEditProjectCode(env, org) ? "allowed"
+      : org.billing_status === "past_due" ? "payment" : "plan";
+    const upgradeBillingMode = editAccess === "plan" && canManageBilling &&
+      (await getOccupiedSeatCountForOrg(env, auth.orgId)) > 1 ? "team" : "individual";
+    return codeJson({ project, editAccess, upgradeBillingMode, canEdit: editAccess === "allowed", canManageBilling, entries, truncated });
   } catch (error) {
     return codeRouteError(error, "Failed to load project files");
   }

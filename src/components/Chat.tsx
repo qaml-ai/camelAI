@@ -1,6 +1,7 @@
 "use client";
 
 import { chatGroupHref } from "@/lib/workspace-location";
+import { readCodeCheckout } from "@/lib/code-checkout-return.client";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import {
@@ -761,6 +762,7 @@ function ChatBody({
     ? parsedInitialMessages.filter(message => !abortedInitialIds.has(message.clientMessageId ?? message.id))
     : parsedInitialMessages, [parsedInitialMessages, abortedInitialIds]);
   const previewWorkspaceId = workspaceId ?? resolvedWorkspaceId ?? "";
+  const [checkoutTab] = useState(() => readCodeCheckout(location, user?.id, previewWorkspaceId)?.tabId);
   const previewSeed = useMemo(() => {
     // On an instant thread switch the route withholds the runtime seed until
     // the new thread loads. Its display props may still be the previous thread's.
@@ -1057,11 +1059,12 @@ function ChatBody({
     providerFetcher,
     selectedProvider,
   ]);
+  // Code view tracks the subscription webhook and owns its checkout feedback.
   useCheckoutStatus({
     hash: locationHash,
     navigate,
     pathname: locationPathname,
-    search: locationSearch,
+    search: checkoutTab ? "" : locationSearch,
   });
 
   useEffect(() => {
@@ -1641,6 +1644,15 @@ function ChatBody({
     Record<string, "report" | "notebook">
   >({});
   const [tabCodeRefreshKeys, setTabCodeRefreshKeys] = useState<Record<string, number>>({});
+  const pendingCheckoutTab = useRef(checkoutTab);
+  useEffect(() => {
+    const tabId = pendingCheckoutTab.current;
+    if (!tabId || !previewTabs.some(tab => tab.id === tabId)) return;
+    pendingCheckoutTab.current = undefined;
+    if (activeTabId !== tabId) applyLocalPreview({ op: "select", tabId });
+    setTabFileViewModes(prev => ({ ...prev, [tabId]: "source" }));
+    setMobileView("preview");
+  }, [activeTabId, previewTabs, applyLocalPreview]);
   const [tabFileViewModes, setTabFileViewModes] = useState<
     Record<string, "preview" | "source">
   >({});
@@ -4501,7 +4513,7 @@ function ChatBody({
     wasStreaming.current = isStreaming;
   }, [isStreaming, activeTabId, bumpCodeRefreshKey]);
 
-  const handleRequestDeploy = useCallback((message: string) => {
+  const handleRequestChange = useCallback((message: string) => {
     const merged = mergeDeployRequestIntoDraft(inputRef.current, message);
     inputRef.current = merged;
     setInput(merged);
@@ -4510,6 +4522,7 @@ function ChatBody({
       const textarea = composerTextareaRef.current;
       textarea?.scrollIntoView({ block: "nearest" });
       textarea?.focus({ preventScroll: true });
+      textarea?.setSelectionRange(merged.length, merged.length);
     });
   }, [isMobile, setInput]);
 
@@ -4566,7 +4579,8 @@ function ChatBody({
     <PreviewPanelShell
       workspaceId={resolvedWorkspaceId ?? null}
       codeRefreshKeys={tabCodeRefreshKeys}
-      onRequestDeploy={readOnly ? null : handleRequestDeploy}
+      onRequestDeploy={readOnly ? null : handleRequestChange}
+      onRequestChange={readOnly ? null : handleRequestChange}
       previewTabs={previewTabs}
       activeTabId={activeTabId}
       previewTarget={previewTarget}

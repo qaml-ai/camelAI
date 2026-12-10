@@ -1,3 +1,4 @@
+import { createPatch, OMIT_HEADERS } from "diff";
 import { normalizeWorkspacePath, normalizeWorkspaceRoutePath } from "../../workers/main/src/workspace-path";
 import { parseProjectCodePath } from "../../workers/main/src/project-code-access";
 import { getPreviewType, isBinarySpreadsheet, usesTextPreviewRoute } from "@/components/chat-file-preview/file-type-utils";
@@ -56,7 +57,8 @@ export type AppProjectResponse = { project: CodeProject | null };
 export type CodeApiError = { error?: string; code?: string; currentVersion?: string; limit?: number };
 export type CodeTreeResponse = {
   project: CodeProject;
-  editAccess: "allowed" | "plan" | "role";
+  editAccess: "allowed" | "plan" | "payment" | "role";
+  upgradeBillingMode: "individual" | "team";
   canManageBilling: boolean;
   canEdit: boolean;
   entries: CodeTreeEntry[];
@@ -220,6 +222,26 @@ export function mergeDeployRequestIntoDraft(current: string, request: string): s
   if (!current.trim()) return request;
   if (current.includes(request)) return current;
   return current.replace(/\s+$/, "") + "\n\n" + request;
+}
+
+type ChangeRequestTarget = { path: string; appName?: string | null; projectName: string };
+
+function changeRequestTarget({ path, appName, projectName }: ChangeRequestTarget) {
+  return `\`${displayCodePath(path.replace(/^\//, ""))}\` in ${appName || `the ${projectName} project`}`;
+}
+
+export function buildChangeRequestDraft(target: ChangeRequestTarget) {
+  return `Change ${changeRequestTarget(target)}: `;
+}
+
+export function buildApplyEditsDraft({ saved, edited, ...target }: ChangeRequestTarget & { saved: string; edited: string }) {
+  const intro = `Make these changes to ${changeRequestTarget(target)}:`;
+  const diff = createPatch(target.path, saved, edited, "", "", {
+    context: 3,
+    headerOptions: OMIT_HEADERS,
+    maxEditLength: 4000, // Each changed line takes at least two characters in a patch.
+  });
+  return !diff || diff.length > 8000 ? intro : `${intro}\n\n\`\`\`diff\n${diff}\`\`\``;
 }
 
 export function buildDeployRequestMessage({

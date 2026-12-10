@@ -7,7 +7,7 @@ import { ProjectCodeView, responseError, type ProjectCodeViewProps } from "./pro
 
 export type AppCodeViewProps = Pick<
   ProjectCodeViewProps,
-  "workspaceId" | "refreshKey" | "onRequestDeploy"
+  "workspaceId" | "refreshKey" | "onRequestDeploy" | "onRequestChange" | "previewTabId"
 > & { scriptName: string };
 
 export function UnlinkedAppCodeState() {
@@ -22,7 +22,7 @@ export function UnlinkedAppCodeState() {
   );
 }
 
-function AppCodeSession({ workspaceId, scriptName, refreshKey, onRequestDeploy }: AppCodeViewProps) {
+function AppCodeSession({ workspaceId, scriptName, refreshKey, onRequestDeploy, onRequestChange, previewTabId }: AppCodeViewProps) {
   const [project, setProject] = useState<CodeProject | null>();
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
@@ -74,8 +74,10 @@ function AppCodeSession({ workspaceId, scriptName, refreshKey, onRequestDeploy }
       refIsProjectId
       appName={scriptName}
       layout="panel"
+      previewTabId={previewTabId}
       refreshKey={refreshKey}
       onRequestDeploy={onRequestDeploy}
+      onRequestChange={onRequestChange}
     />
   );
 }

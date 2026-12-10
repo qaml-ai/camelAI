@@ -82,6 +82,23 @@ describe("billing start-subscription route", () => {
     );
   });
 
+  it.each([
+    ["//evil.com", "/chat?checkout=success"],
+    ["https://evil.com/x", "/chat?checkout=success"],
+    ["/\\evil", "/chat?checkout=success"],
+    ["relative", "/chat?checkout=success"],
+    ["/\t/evil.com", "/chat?checkout=success"],
+    ["/apps/demo/code?file=x&checkout=old#editor", "/apps/demo/code?file=x&checkout=success#editor"],
+  ])("validates and preserves the checkout return path %j", async (returnTo, expected) => {
+    const body = new URLSearchParams({ scopeOrgId: "org_123", plan: "starter", returnTo });
+    const request = new Request("https://camelai.test/api/billing/start-subscription", { method: "POST", body });
+    expect((await action({ request, context: {} } as never)).status).toBe(200);
+    expect(createSubscriptionCheckoutSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      successUrl: "https://camelai.test" + expected,
+      cancelUrl: "https://camelai.test" + expected.replace("checkout=success", "checkout=cancelled"),
+    }));
+  });
+
   it("rejects non-subscription plans", async () => {
     const formData = new FormData();
     formData.set("scopeOrgId", "org_123");

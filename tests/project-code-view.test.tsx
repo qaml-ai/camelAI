@@ -15,6 +15,9 @@ import { PreviewToolbar } from "@/components/preview-panel/preview-toolbar";
 import { ProjectCodeLeaveGuardProvider, useProjectCodeLeaveGuard } from "@/components/project-code/project-code-leave-guard";
 import AppCodePage from "@/routes/_app.apps.$scriptName.code";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { readCodeCheckout, startCodeCheckout } from "@/lib/code-checkout-return.client";
+import { consumeComposerPrefill } from "@/lib/composer-prefill.client";
+import { draftKey, loadDraft } from "@/hooks/use-draft-persistence";
 import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";
 import type { CodeEditorProps } from "@/components/project-code/code-editor";
 import {
@@ -29,11 +32,12 @@ import {
 import { clearAllCodeDrafts, loadCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
 
 vi.mock("@/components/project-code/code-editor", () => ({
-  CodeEditor: ({ path, value, readOnly, onChange, onSave }: CodeEditorProps) => (
+  CodeEditor: ({ path, value, readOnly, onChange, onSave, onBlockedEdit }: CodeEditorProps) => (
     <textarea
       aria-label={path}
       value={value}
       readOnly={readOnly}
+      onPaste={onBlockedEdit}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "s") onSave();
@@ -50,6 +54,7 @@ const tree: CodeTreeResponse = {
   canEdit: true,
   editAccess: "allowed",
   canManageBilling: false,
+  upgradeBillingMode: "individual",
   truncated: false,
   entries: [path, other].map((path) => ({ path, type: "file", size: 3, modifiedAt: "today" })),
 };
@@ -262,53 +267,275 @@ describe("ProjectCodeView", () => {
     localStorage.setItem("camelai:code-edit-mode:v1", "on");
     mockApi({ data: { ...tree, canEdit: false, editAccess: "role" } });
     show();
-    await checkTooltip(await screen.findByText("View only"), "You have view-only access to this workspace, so you can look at files but not change them.");
+    await checkTooltip(await screen.findByText("View only"), "You have view access to this workspace. Ask an admin if you need to edit.");
     expect(screen.getByRole("textbox", { name: path })).toHaveAttribute("readonly");
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
     expect(screen.queryByText("Editing is on paid plans.")).toBeNull();
   });
 
-  it.each([true, false])("keeps the editor read-only on Free and offers the appropriate upgrade action (admin=%s)", async canManageBilling => {
+  it.each([
+    ["plan", true, "individual", "Editing is on paid plans", "Plans start at $10/mo. On Free, you can browse and download the code, or ask camelCode to make changes.", ["See plans", "Ask camelCode"]],
+    ["plan", true, "team", "Editing is on paid plans", "Team plans start at $50/seat/mo. On Free, you can browse and download the code, or ask camelCode to make changes.", ["See plans", "Ask camelCode"]],
+    ["plan", false, "individual", "Editing is on paid plans", "Ask an admin to upgrade. Until then, camelCode can make changes for you.", ["Ask camelCode", "Got it"]],
+    ["payment", true, "individual", "Your last payment didn't go through", "Update your payment method to edit code again. Until then, camelCode can make changes for you.", ["Update payment method", "Ask camelCode"]],
+    ["payment", false, "individual", "Editing is paused", "An admin needs to update your organization's billing. Until then, camelCode can make changes for you.", ["Ask camelCode", "Got it"]],
+  ] as const)("discloses %s on Edit (admin=%s, %s)", async (editAccess, canManageBilling, upgradeBillingMode, title, body, actions) => {
     localStorage.setItem("camelai:code-edit-mode:v1", "on");
-    mockApi({ data: { ...tree, editAccess: "plan", canEdit: false, canManageBilling } });
+    mockApi({ data: { ...tree, editAccess, canEdit: false, canManageBilling, upgradeBillingMode } });
     const openUpgrade = vi.fn();
+    const onRequestChange = vi.fn();
     function CodePage() {
       const { registerOpenPlanUpgrade } = useBillingDialogPresence();
       useEffect(() => {
         registerOpenPlanUpgrade(openUpgrade);
         return () => registerOpenPlanUpgrade(null);
       }, [registerOpenPlanUpgrade]);
-      return <ProjectCodeView {...props} />;
+      return <ProjectCodeView {...props} onRequestChange={onRequestChange} appName="demo" />;
     }
-    const router = signedInRouter([{ path: "/", element: <BillingDialogPresenceProvider><CodePage /></BillingDialogPresenceProvider> }]);
+    const router = signedInRouter([
+      { path: "/", element: <BillingDialogPresenceProvider><CodePage /></BillingDialogPresenceProvider> },
+      { path: "/settings/organization/billing", element: <p>Billing</p> },
+    ]);
+    await router.navigate("/?tab=app#code");
     render(<RouterProvider router={router} />);
-
-    expect(await screen.findByText("View only")).toBeInTheDocument();
-    expect(screen.getByText("Editing is on paid plans.")).toBeInTheDocument();
     expect(await screen.findByRole("textbox", { name: path })).toHaveAttribute("readonly");
-    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
-    expect(openUpgrade).not.toHaveBeenCalled();
-    if (canManageBilling) {
-      expect(screen.queryByText("Ask an admin to upgrade.")).toBeNull();
-      fireEvent.click(button("Upgrade"));
-      expect(openUpgrade).toHaveBeenCalledOnce();
+    expect(screen.queryByText("View only")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(button("Edit")).toHaveAccessibleDescription(editAccess === "plan" ? title : canManageBilling
+      ? "Editing is paused until the payment method is updated" : "Editing is paused until an admin updates billing");
+    fireEvent.click(button("Edit"));
+    const dialog = await screen.findByRole("dialog", { name: title });
+    expect(dialog).toHaveAccessibleDescription(body);
+    expect(within(dialog).getAllByRole("button").map(b => b.textContent)).toEqual(actions);
+    expect(within(dialog).getByRole("button", { name: "Ask camelCode" })).toHaveAttribute("data-variant", canManageBilling ? "outline" : "default");
+    fireEvent.click(button("Ask camelCode"));
+    expect(onRequestChange).toHaveBeenCalledExactlyOnceWith("Change \`src/App.tsx\` in demo: ");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(button("Edit"));
+    if (canManageBilling && editAccess === "plan") {
+      fireEvent.click(button("See plans"));
+      expect(openUpgrade).toHaveBeenCalledExactlyOnceWith("code_editing", { returnTo: "/?tab=app#code", billingMode: upgradeBillingMode });
+    } else if (canManageBilling) {
+      fireEvent.click(button("Update payment method"));
+      await screen.findByText("Billing");
+      expect(openUpgrade).not.toHaveBeenCalled();
     } else {
-      expect(screen.getByText("Ask an admin to upgrade.")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Upgrade" })).toBeNull();
+      fireEvent.click(button("Got it"));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(openUpgrade).not.toHaveBeenCalled();
     }
   });
 
   it.each([
-    ["code_editing_requires_paid_plan", "Editing code is available on paid plans.", "Editing code is available on paid plans."],
-    [undefined, "Read-only workspace access", "You have view-only access to this workspace."],
-  ])("shows the appropriate save-error banner for a 403 (%s)", async (code, error, message) => {
-    mockApi({ put: () => json({ code, error }, 403) });
+    ["plan", true, "team", "Team plans start at $50/seat/mo. On Free, you can browse and download the code."],
+    ["plan", true, "individual", "Plans start at $10/mo. On Free, you can browse and download the code."],
+    ["plan", false, "individual", "Ask an admin to upgrade."],
+    ["payment", true, "individual", "Update your payment method to edit code again."],
+    ["payment", false, "individual", "An admin needs to update your organization's billing."],
+  ] as const)("omits the unavailable camelCode path for %s admin=%s %s", async (editAccess, canManageBilling, upgradeBillingMode, body) => {
+    mockApi({ data: { ...tree, canEdit: false, editAccess, canManageBilling, upgradeBillingMode } });
+    const router = signedInRouter([
+      { path: "/", element: <ProjectCodeView {...props} onRequestChange={null} /> },
+      { path: "/settings/organization/billing", element: <p>Billing</p> },
+    ]);
+    render(<RouterProvider router={router} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(await screen.findByRole("dialog")).toHaveAccessibleDescription(body);
+    expect(screen.queryByRole("button", { name: "Ask camelCode" })).toBeNull();
+    if (!canManageBilling) expect(button("Got it")).toHaveAttribute("data-variant", "outline");
+    if (editAccess === "plan" && canManageBilling) {
+      fireEvent.click(button("See plans"));
+      await screen.findByText("Billing");
+      expect(router.state.location.search).toBe("?view=plans");
+    }
+  });
+
+  it("opens from the editor once per file and keeps keyboard focus through Escape", async () => {
+    mockApi({ data: { ...tree, canEdit: false, editAccess: "plan" }, file: path => ({ ...text, path }) });
+    show();
+    const editor = await screen.findByRole("textbox", { name: path });
+    editor.focus();
+    fireEvent.paste(editor);
+    const dialog = await screen.findByRole("dialog");
+    expect(screen.getByRole("status")).toHaveTextContent("Editing is on paid plans. Ask an admin to upgrade.");
+    expect(editor).toHaveFocus();
+    fireEvent.keyDown(editor, { key: "Escape" });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(editor).toHaveFocus();
+    fireEvent.paste(editor);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(button("Edit"));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    fireEvent.click(button("Got it"));
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    fireEvent.paste(await screen.findByRole("textbox", { name: other }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    fireEvent.click(button("Got it"));
+    fireEvent.click(screen.getByRole("treeitem", { name: "App.tsx" }));
+    fireEvent.paste(await screen.findByRole("textbox", { name: path }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each([
+    ["plan", true, "Your organization is on Free now, so they can't be saved."],
+    ["plan", false, "Your organization is on Free now, so they can't be saved until an admin upgrades."],
+    ["payment", true, "Your last payment didn't go through, so they can't be saved until the payment method is updated."],
+    ["payment", false, "They can't be saved until an admin updates your organization's billing."],
+  ] as const)("holds %s drafts outside the editor and leave guard (admin=%s)", async (editAccess, canManageBilling, reason) => {
+    saveCodeDraft(location, { content: "mine", baseVersion: "1" });
+    mockApi({ data: { ...tree, canEdit: false, editAccess, canManageBilling } });
+    const onRequestChange = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    show({ onRequestChange });
+    await screen.findByText("Unsaved edits to App.tsx");
+    expect(screen.getByText(reason + " They're kept in this browser until you discard them.")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("old");
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(button("Ask camelCode to make them")).toHaveAttribute("data-variant", canManageBilling ? "outline" : "default");
+    fireEvent.click(button("Ask camelCode to make them"));
+    expect(onRequestChange).toHaveBeenCalledWith(expect.stringContaining("-old"));
+    expect(loadCodeDraft(location)?.content).toBe("mine");
+    fireEvent.click(button("Show edits"));
+    expect(button("Hide edits")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Saved version", { exact: false })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: path })).toBeNull();
+    fireEvent.click(button("Copy edited file"));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("mine");
+    fireEvent.click(button("Hide edits"));
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    expect(await screen.findByRole("img", { name: other.slice(1) })).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    fireEvent.click(screen.getByRole("treeitem", { name: "App.tsx" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard edits" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Discard your unsaved edits?" });
+    expect(dialog).toHaveAccessibleDescription("Your edits to App.tsx will be deleted from this browser. This can't be undone.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep edits" }));
+    expect(loadCodeDraft(location)?.content).toBe("mine");
+    fireEvent.click(button("Discard edits"));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard edits" }));
+    expect(loadCodeDraft(location)).toBeNull();
+    expect(screen.queryByText("Unsaved edits to App.tsx")).toBeNull();
+  });
+
+  it("holds a draft immediately on a plan refusal and restores it after upgrade", async () => {
+    const data = { ...tree };
+    const fetcher = mockApi({ data, put: () => {
+      data.canEdit = false;
+      data.editAccess = "payment";
+      return json({ code: "code_editing_requires_paid_plan", error: "Editing code is available on paid plans." }, 403);
+    } });
+    let refresh!: () => void;
+    const router = signedInRouter([{ path: "/", Component: () => {
+      const [key, setKey] = useState(0);
+      refresh = () => setKey(n => n + 1);
+      return <ProjectCodeView {...props} refreshKey={key} />;
+    } }]);
+    render(<RouterProvider router={router} />);
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("Unsaved edits to App.tsx");
+    expect(screen.queryByText("Couldn't save your changes")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask camelCode to make them" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue(text.content);
+    expect(loadCodeDraft(location)?.content).toBe("mine");
+    expect(fetcher.mock.calls.filter(([url]) => url === codeTreeUrl("w", "id", { byId: true }))).toHaveLength(1);
+    Object.assign(data, tree);
+    act(refresh);
+    await screen.findByText("Restored your unsaved changes from earlier.");
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+    expect(screen.getByRole("textbox", { name: path })).not.toHaveAttribute("readonly");
+  });
+
+  it("shows the role save-error banner for a non-plan 403", async () => {
+    mockApi({ put: () => json({ error: "Read-only workspace access" }, 403) });
     show();
     await edit();
     fireEvent.click(button("Save"));
     expect(await screen.findByText("Couldn't save your changes")).toBeInTheDocument();
-    expect(screen.getByText(message!)).toBeInTheDocument();
+    expect(screen.getByText("You have view-only access to this workspace.")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+  });
+
+  it("restores the checkout file and preview tab in the same scope", async () => {
+    const data: CodeTreeResponse = { ...tree, canEdit: false, editAccess: "plan", canManageBilling: true };
+    mockApi({ data, file: path => ({ ...text, path }) });
+    const first = signedInRouter([
+      { path: "/", element: <ProjectCodeView {...props} previewTabId="app:demo" /> },
+      { path: "/settings/organization/billing", element: <p>Plans</p> },
+    ]);
+    await first.navigate("/?tab=one#code");
+    const view = render(<RouterProvider router={first} />);
+    fireEvent.click(await screen.findByRole("treeitem", { name: other.slice(1) }));
+    await screen.findByRole("textbox", { name: other });
+    fireEvent.click(button("Edit"));
+    fireEvent.click(button("See plans"));
+    await screen.findByText("Plans");
+    view.unmount();
+    const second = signedInRouter([{ path: "/", element: <ProjectCodeView {...props} /> }]);
+    await second.navigate("/?tab=one&checkout=success#code");
+    const url = second.state.location;
+    expect(readCodeCheckout(url, "user", "w")).toBeNull();
+    startCodeCheckout("/?tab=one#code");
+    expect(readCodeCheckout(url, "other", "w")).toBeNull();
+    expect(readCodeCheckout(url, "user", "other")).toBeNull();
+    expect(readCodeCheckout(url, "user", "w")).toMatchObject({ tabId: "app:demo", path: other });
+    Object.assign(data, tree);
+    render(<RouterProvider router={second} />);
+    await screen.findByRole("textbox", { name: other });
+    expect(readCodeCheckout(url, "user", "w")).toBeNull();
+  });
+
+  it.each(["success", "cancelled"])("handles checkout=%s only once across tree refreshes", async checkout => {
+    const notify = vi.spyOn(toast, "success").mockReturnValue(1);
+    const loading = vi.spyOn(toast, "loading").mockReturnValue(2);
+    mockApi();
+    let refresh!: () => void;
+    const router = signedInRouter([{ path: "/", Component: () => {
+      const [key, setKey] = useState(0);
+      refresh = () => setKey(n => n + 1);
+      return <ProjectCodeView key={key} {...props} refreshKey={key} />;
+    } }]);
+    await router.navigate("/?checkout=" + checkout);
+    render(<RouterProvider router={router} />);
+    await screen.findByRole("textbox", { name: path });
+    await act(async () => refresh());
+    if (checkout === "success") expect(notify).toHaveBeenCalledExactlyOnceWith("You can edit code now.", { id: undefined });
+    else expect(notify).not.toHaveBeenCalled();
+    expect(loading).not.toHaveBeenCalled();
+    notify.mockRestore();
+    loading.mockRestore();
+  });
+
+  it.each([true, false])("refetches checkout at 2, 5 and 10 seconds and replaces the loading toast (upgraded=%s)", async upgraded => {
+    const data: CodeTreeResponse = { ...tree, canEdit: false, editAccess: "plan" };
+    const fetcher = mockApi({ data });
+    const router = signedInRouter([{ path: "/", element: <ProjectCodeView {...props} /> }]);
+    await router.navigate("/?checkout=success");
+    const loading = vi.spyOn(toast, "loading").mockReturnValue("checkout");
+    const success = vi.spyOn(toast, "success").mockReturnValue("checkout");
+    vi.useFakeTimers();
+    try {
+      await act(async () => { render(<RouterProvider router={router} />); });
+      expect(loading).toHaveBeenCalledExactlyOnceWith("Finishing your upgrade…");
+      const treeReads = () => fetcher.mock.calls.filter(([url]) => url === codeTreeUrl("w", "id", { byId: true })).length;
+      for (const [i, delay] of [2000, 3000, 5000].entries()) {
+        await act(async () => vi.advanceTimersByTimeAsync(delay - 1));
+        expect(treeReads()).toBe(i);
+        if (i === 2 && upgraded) Object.assign(data, tree);
+        await act(async () => vi.advanceTimersByTimeAsync(1));
+        expect(treeReads()).toBe(i + 1);
+      }
+      if (upgraded) expect(success).toHaveBeenCalledExactlyOnceWith("You can edit code now.", { id: "checkout" });
+      else expect(toast.getHistory()).toContainEqual(expect.objectContaining({
+        id: "checkout", title: "Your upgrade is still processing. Refresh in a minute to edit.",
+      }));
+      expect(loading).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      loading.mockRestore();
+      success.mockRestore();
+    }
   });
 
   it("counts distinct saved files, restores the bar on each save and hands only the project identity to chat", async () => {
@@ -806,7 +1033,7 @@ describe("ProjectCodeView", () => {
     fireEvent.click(button("Save"));
     await screen.findByText("1 file saved · not live yet");
     fireEvent.change(editor, { target: { value: "second edit" } });
-    expect(screen.getByRole("status")).toHaveTextContent("1 file saved · file[U+202E].ts has unsaved edits");
+    expect(screen.getByText("1 file saved · file[U+202E].ts has unsaved edits")).toHaveAttribute("role", "status");
     fireEvent.click(button("Discard"));
     const dialog = await screen.findByRole("alertdialog", { name: "Discard your changes?" });
     expect(dialog).toHaveAccessibleDescription(visible + " goes back to its last saved version.");
@@ -1214,6 +1441,44 @@ it.each([
   });
 });
 
+
+it.each(["current", "other", "existing draft"])("hands held edits to the new-chat composer without submitting (%s workspace)", async mode => {
+  const edited = "x".repeat(3000);
+  saveCodeDraft(location, { content: edited, baseVersion: text.version });
+  const target = { id: "w", name: "Target", avatar: { content: "T", color: "#123456" } };
+  const data: CodeTreeResponse = { ...tree, editAccess: "plan", canEdit: false };
+  const api = mockApi({ data });
+  if (mode === "existing draft") {
+    localStorage.setItem(draftKey("w", null), JSON.stringify({ text: "Earlier", attachments: [], savedAt: Date.now() }));
+  }
+  const submit = vi.fn();
+  const router = createMemoryRouter([{
+    path: "/", id: "routes/_app",
+    loader: () => ({ authState: { user: { id: "user" }, currentWorkspace: { id: mode === "other" ? "other" : "w" }, workspaces: [target] } }),
+    element: <SidebarProvider><AppCodePage loaderData={{ orgId: "o", workspaceId: "w", scriptName: "demo", appUrl: "https://demo.test", projectId: "id" }} /></SidebarProvider>,
+  }, { path: "/chat", element: <p>New chat</p>, action: submit }]);
+  render(<RouterProvider router={router} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Ask camelCode to make them" }));
+  if (mode === "other") {
+    const dialog = await screen.findByRole("alertdialog", { name: "Switch workspace?" });
+    expect(dialog).toHaveAccessibleDescription("This app belongs to a different workspace. Switch to Target to ask camelCode about it.");
+    expect(consumeComposerPrefill("w")).toBeNull();
+    api.mockResolvedValueOnce(json({}));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Switch workspace" }));
+  }
+  await screen.findByText("New chat");
+  const expected = "Make these changes to \`src/App.tsx\` in demo:";
+  if (mode === "existing draft") {
+    expect(loadDraft("w", null)?.text).toContain("Earlier\n\n" + expected);
+    expect(loadDraft("w", null)?.text).toContain("+" + edited);
+  } else {
+    const prefill = consumeComposerPrefill("w");
+    expect(prefill).toContain(expected);
+    expect(prefill).toContain("+" + edited);
+  }
+  expect(submit).not.toHaveBeenCalled();
+  expect(loadCodeDraft(location)?.content).toBe(edited);
+});
 
 it.each([
   ["stale_scope", "Server scope error", "This page is out of date. Reload it and try again."],

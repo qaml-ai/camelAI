@@ -8,9 +8,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useBlocker } from "react-router";
+import { useBlocker, useLocation, useNavigate } from "react-router";
 import {
   CircleAlert,
+  Copy,
   FileCode2,
   FileQuestion,
   FolderOpen,
@@ -40,6 +41,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
+  buildApplyEditsDraft,
+  buildChangeRequestDraft,
   buildDeployRequestMessage,
   codeArchiveUrl,
   codeFileReducer,
@@ -50,6 +53,7 @@ import {
   initialCodeFileState,
   pickDefaultCodeFile,
   type CodeApiError,
+  type CodeDraft,
   type CodeFile,
   type CodeProject,
   type CodeSaveResponse,
@@ -63,7 +67,10 @@ import {
 } from "@/lib/project-code-drafts";
 import { cn } from "@/lib/utils";
 import { CodeDiffView } from "./code-diff-view";
-import { CodeEditAccess } from "./code-edit-access";
+import { clearCodeCheckout, readCodeCheckout, rememberCodeCheckout } from "@/lib/code-checkout-return.client";
+import { useBillingDialogPresence } from "@/hooks/use-billing-dialog-presence";
+import { useCodeCheckoutReturn } from "./use-code-checkout-return";
+import { billingActionLabel, CodeEditAccess, editAccessCopy, heldEditsBody } from "./code-edit-access";
 import { CodeEditor } from "./code-editor";
 import { CodeFileTree } from "./code-file-tree";
 import { CodeFilePreview } from "./code-file-preview";
@@ -80,6 +87,8 @@ export type ProjectCodeViewProps = {
   layout: "panel" | "page";
   refreshKey?: number;
   appName?: string | null;
+  previewTabId?: string;
+  onRequestChange?: ((text: string) => void) | null;
   onRequestDeploy?: ((message: string) => void) | null;
   onRequestChat?: () => void;
 };
@@ -140,7 +149,7 @@ export async function responseError(response: Response) {
 const connectionError = "Check your connection and try again.";
 const editModeKey = "camelai:code-edit-mode:v1";
 type ReadMode = "open" | "refresh" | "review" | "latest";
-type Dialog = "leave" | "discard" | "latest" | "replace";
+type Dialog = "leave" | "discard" | "discardHeld" | "latest" | "replace";
 
 function ProjectCodeSession({
   userId,
@@ -151,12 +160,26 @@ function ProjectCodeSession({
   layout,
   refreshKey,
   appName,
+  previewTabId,
+  onRequestChange,
   onRequestDeploy,
   onRequestChat,
 }: ProjectCodeViewProps & { userId?: string }) {
   const [tree, setTree] = useState<CodeTreeResponse | null>(null);
   const [treeError, setTreeError] = useState<"missing" | "ambiguous" | "error" | null>(null);
   const [retry, setRetry] = useState(0);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { openPlanUpgrade } = useBillingDialogPresence();
+  const [returnSelection] = useState(() => readCodeCheckout(location, userId, workspaceId));
+  const refresh = useCallback(() => setRetry(n => n + 1), []);
+  const checkoutResult = useCodeCheckoutReturn(refresh);
+  const [heldDraft, setHeldDraft] = useState<{ path: string; content: string } | null>(null);
+  const [showEdits, setShowEdits] = useState(false);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [openedBy, setOpenedBy] = useState<"click" | "typing" | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const notifiedPaths = useRef(new Set<string>());
   const [state, dispatch] = useReducer(codeFileReducer, initialCodeFileState);
   const current = useRef(state);
   useLayoutEffect(() => {
@@ -178,16 +201,16 @@ function ProjectCodeSession({
   const [treePreference, setTreePreference] = useState<boolean | null>(null);
   const treeShown = treePreference ?? !narrow;
   const project = tree?.project;
-  const loadedProject = useRef<CodeProject | null>(null);
+  const loadedTree = useRef<CodeTreeResponse | null>(null);
   const flushDraft = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
+  function restoreEditPreference(allowed: boolean) {
     try {
-      if (localStorage.getItem(editModeKey) === "on") setEditMode(true);
+      setEditMode(allowed && localStorage.getItem(editModeKey) === "on");
     } catch {
-      // The preference is optional when browser storage is unavailable.
+      setEditMode(false);
     }
-  }, []);
+  }
 
   function toggleEditing() {
     setEditMode(!editMode);
@@ -254,6 +277,8 @@ function ProjectCodeSession({
       // Logout can navigate before React commits the discard. Release the navigation guards now.
       current.current = codeFileReducer(current.current, action);
       dispatch(action);
+      setHeldDraft(null);
+      setShowEdits(false);
       setDialog(null);
       leave.current?.(false);
       leave.current = null;
@@ -318,12 +343,17 @@ function ProjectCodeSession({
   }, [blocker, requestLeave]);
 
   const readFile = useCallback(
-    async (path: string, project: CodeProject, mode: ReadMode) => {
+    async (path: string, project: CodeProject, mode: ReadMode, unsaved?: CodeDraft) => {
       fileRequest.current?.abort();
       const request = new AbortController();
       fileRequest.current = request;
+      const draftEpoch = codeDraftEpoch();
       if (mode === "open") {
         latestRead.current = null;
+        setHeldDraft(null);
+        setShowEdits(false);
+        setPopoverOpen(false);
+        setAnnouncement("");
         dispatch({ type: "open", path });
       }
       try {
@@ -343,12 +373,19 @@ function ProjectCodeSession({
         const location = userId ? { userId, workspaceId, projectId: project.id, createdAt: project.createdAt, path } : null;
         switch (mode) {
           case "open": {
-            const draft = location && loadCodeDraft(location);
-            if (file.kind === "text" && draft && draft.content !== file.content) setEditMode(true);
-            dispatch({ type: "load_success", file, draft });
+            const stored = location && loadCodeDraft(location);
+            const draft = draftEpoch === codeDraftEpoch() ? unsaved ?? stored : null;
+            const access = loadedTree.current?.editAccess;
+            const held = access === "plan" || access === "payment";
+            if (file.kind === "text" && draft && draft.content !== file.content) {
+              if (held) setHeldDraft({ path, content: draft.content });
+              else if (access === "allowed") setEditMode(true);
+            }
+            dispatch({ type: "load_success", file, draft: held ? null : draft });
             break;
           }
           case "refresh":
+            setHeldDraft(held => file.kind === "text" && held?.content !== file.content ? held : null);
             dispatch({ type: "refreshed", file });
             break;
           case "review":
@@ -376,7 +413,7 @@ function ProjectCodeSession({
   useEffect(() => {
     const request = new AbortController();
     async function loadTree() {
-      const pinnedId = loadedProject.current?.id;
+      const pinnedId = loadedTree.current?.project.id;
       const url = codeTreeUrl(workspaceId, pinnedId ?? projectRef, { byId: !!pinnedId || refIsProjectId });
       const response = await fetch(url, {
         credentials: "same-origin",
@@ -385,6 +422,7 @@ function ProjectCodeSession({
       if (request.signal.aborted) return;
       if (response.status === 404) {
         setTreeError("missing");
+        checkoutResult(false);
         return;
       }
       if (!response.ok) {
@@ -392,6 +430,7 @@ function ProjectCodeSession({
         if (request.signal.aborted) return;
         if (response.status === 409 && error.code === "ambiguous_project") {
           setTreeError("ambiguous");
+          checkoutResult(false);
           return;
         }
         throw error;
@@ -399,17 +438,28 @@ function ProjectCodeSession({
       const result: CodeTreeResponse = await response.json();
       if (request.signal.aborted) return;
       setTreeError(null);
-      const previousProject = loadedProject.current;
-      loadedProject.current = result.project;
+      const previous = loadedTree.current;
+      const projectChanged = !previous || previous.project.id !== result.project.id || previous.project.createdAt !== result.project.createdAt;
+      const accessChanged = previous?.editAccess !== result.editAccess;
+      loadedTree.current = result;
+      if (projectChanged) notifiedPaths.current.clear();
+      if (projectChanged || accessChanged) restoreEditPreference(result.canEdit);
+      checkoutResult(result.canEdit);
       setTree(result);
       const open = current.current;
       if (open.path) {
-        if (previousProject && (previousProject.id !== result.project.id || previousProject.createdAt !== result.project.createdAt)) {
+        if (projectChanged || accessChanged || (open.saving && !saveRequest.current)) {
           flushDraft.current?.();
-          setSavedPaths([]);
+          // Keep the live copy too if browser draft storage is full or disabled.
+          const unsaved = !projectChanged && open.dirty && open.baseVersion
+            ? { content: open.draft, baseVersion: open.baseVersion } : undefined;
+          if (projectChanged) setSavedPaths([]);
+          setDialog(null);
+          leave.current?.(false);
+          leave.current = null;
           saveRequest.current?.abort();
           saveRequest.current = null;
-          void readFile(open.path, result.project, "open");
+          void readFile(open.path, result.project, "open", unsaved);
           return;
         }
         if (saveRequest.current) {
@@ -426,7 +476,10 @@ function ProjectCodeSession({
           void readFile(open.path, result.project, open.status === "ready" ? "refresh" : "open");
         }
       } else {
-        const path = initialPath === undefined ? pickDefaultCodeFile(result.entries) : initialPath;
+        const restored = returnSelection?.projectId === result.project.id && returnSelection.createdAt === result.project.createdAt;
+        if (restored) clearCodeCheckout();
+        const defaultPath = initialPath === undefined ? pickDefaultCodeFile(result.entries) : initialPath;
+        const path = restored ? returnSelection.path : defaultPath;
         if (path) void readFile(path, result.project, "open");
       }
     }
@@ -434,10 +487,11 @@ function ProjectCodeSession({
       if (!request.signal.aborted) {
         console.error("Couldn't load the files", error);
         setTreeError("error");
+        checkoutResult(false);
       }
     });
     return () => request.abort();
-  }, [workspaceId, projectRef, refIsProjectId, initialPath, readFile, retry, refreshKey]);
+  }, [workspaceId, projectRef, refIsProjectId, initialPath, readFile, retry, refreshKey, returnSelection, checkoutResult]);
 
   const clearDraft = () => {
     flushDraft.current = null;
@@ -500,11 +554,14 @@ function ProjectCodeSession({
             dispatch({ type: "save_deleted" });
             break;
           case 403:
+            if (detail.code === "code_editing_requires_paid_plan") {
+              flushDraft.current?.();
+              refreshAfterSave.current = true;
+              break;
+            }
             dispatch({
               type: "save_error",
-              message: detail.code === "code_editing_requires_paid_plan"
-                ? detail.error || response.statusText
-                : "You have view-only access to this workspace.",
+              message: "You have view-only access to this workspace.",
               retryable: false,
             });
             break;
@@ -568,7 +625,11 @@ function ProjectCodeSession({
 
   function resolveDialog(confirmed: boolean) {
     if (confirmed) {
-      if (dialog === "replace") {
+      if (dialog === "discardHeld") {
+        clearDraft();
+        setHeldDraft(null);
+        setShowEdits(false);
+      } else if (dialog === "replace") {
         void reviewConflict("replace");
       } else if (dialog === "latest") {
         if (state.path && project) void readFile(state.path, project, "latest");
@@ -598,6 +659,28 @@ function ProjectCodeSession({
     }
   }
 
+  const gate = tree && (tree.editAccess === "plan" || tree.editAccess === "payment")
+    ? { editAccess: tree.editAccess, canManageBilling: tree.canManageBilling, upgradeBillingMode: tree.upgradeBillingMode } : null;
+  function seePlans() {
+    if (!tree || !state.path) return;
+    const returnTo = location.pathname + location.search + location.hash;
+    rememberCodeCheckout(returnTo, userId, workspaceId, {
+      projectId: tree.project.id, createdAt: tree.project.createdAt, path: state.path, tabId: previewTabId,
+    });
+    if (!openPlanUpgrade("code_editing", { returnTo, billingMode: tree.upgradeBillingMode })) {
+      void navigate("/settings/organization/billing?view=plans");
+    }
+  }
+  const fixPayment = () => void navigate("/settings/organization/billing");
+  function blockedEdit() {
+    if (!gate || !state.path || popoverOpen || notifiedPaths.current.has(state.path)) return;
+    notifiedPaths.current.add(state.path);
+    setOpenedBy("typing");
+    setPopoverOpen(true);
+    const { title, body } = editAccessCopy({ ...gate, canAskCamelCode: !!onRequestChange });
+    setAnnouncement(`${title}. ${body}`);
+  }
+
   const displayedPath = displayCodePath(state.path ?? "");
   const segments = displayedPath.split("/").filter(Boolean);
   const filename = segments.at(-1);
@@ -613,6 +696,12 @@ function ProjectCodeSession({
         : <>Your edits to {dialogPath} haven't been saved.</>,
       cancel: "Keep editing",
       action: "Discard",
+    },
+    discardHeld: {
+      title: "Discard your unsaved edits?",
+      description: `Your edits to ${filename} will be deleted from this browser. This can't be undone.`,
+      cancel: "Keep edits",
+      action: "Discard edits",
     },
     discard: {
       title: "Discard your changes?",
@@ -638,7 +727,6 @@ function ProjectCodeSession({
     typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
       ? "Save (⌘S)"
       : "Save (Ctrl+S)";
-  const refresh = () => setRetry((n) => n + 1);
   const refreshButton = (label: string) => (
     <Button variant="outline" size="sm" onClick={refresh}>
       {label}
@@ -671,6 +759,26 @@ function ProjectCodeSession({
           action={refreshButton("Refresh files")}
         />
       );
+    if (showEdits && heldDraft && file?.kind === "text") {
+      const copyEditedFile = async () => {
+        try {
+          await navigator.clipboard.writeText(heldDraft.content);
+          toast.success("Copied the edited file");
+        } catch (error) {
+          if (error instanceof Error) toast.error(error.message);
+        }
+      };
+      return (
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="flex flex-wrap items-center gap-3 border-b bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
+            <span><span className="text-red-600 dark:text-red-400">−</span> Saved version</span>
+            <span><span className="text-emerald-600 dark:text-emerald-400">+</span> Your unsaved edits</span>
+            <Button className="ml-auto" size="xs" variant="ghost" onClick={copyEditedFile}><Copy /> Copy edited file</Button>
+          </div>
+          <div className="min-h-0 flex-1"><CodeDiffView latest={file.content} mine={heldDraft.content} /></div>
+        </div>
+      );
+    }
     if (state.comparing) {
       const latest = state.comparing.latest;
       return (
@@ -731,6 +839,7 @@ function ProjectCodeSession({
           path={file.path}
           value={state.draft}
           readOnly={!tree.canEdit || !editMode}
+          onBlockedEdit={gate ? blockedEdit : undefined}
           onChange={(text) => {
             if (!tree.canEdit || !editMode) return;
             if (text === state.baseContent) clearDraft();
@@ -754,6 +863,21 @@ function ProjectCodeSession({
     const problem = state.problem;
     return (
       <>
+        {gate && heldDraft && state.file?.kind === "text" && heldDraft.path === state.path && (
+          <Banner icon={History} title={`Unsaved edits to ${filename}`} body={heldEditsBody(gate)} actions={<>
+            {gate.canManageBilling && <Button size="sm" onClick={gate.editAccess === "plan" ? seePlans : fixPayment}>
+              {billingActionLabel(gate.editAccess)}
+            </Button>}
+            {onRequestChange && <Button size="sm" variant={gate.canManageBilling ? "outline" : "default"}
+              onClick={() => onRequestChange(buildApplyEditsDraft({ path: heldDraft.path, appName, projectName: tree!.project.name, saved: state.baseContent, edited: heldDraft.content }))}>
+              Ask camelCode to make them
+            </Button>}
+            <Button size="sm" variant="outline" aria-pressed={showEdits} onClick={() => setShowEdits(!showEdits)}>
+              {showEdits ? "Hide edits" : "Show edits"}
+            </Button>
+            <Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setDialog("discardHeld")}>Discard edits</Button>
+          </>} />
+        )}
         {state.restoredDraft && state.problem?.kind !== "conflict" && (
           <Banner
             icon={History}
@@ -847,6 +971,7 @@ function ProjectCodeSession({
 
   return (
     <div ref={root} className="relative flex h-full min-h-0 w-full flex-col bg-background text-foreground">
+      <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
       {tree && savedPaths.length > 0 && deployBar !== "dismissed" && !state.comparing && (
         <ProjectSaveBar
           count={savedPaths.length}
@@ -937,7 +1062,7 @@ function ProjectCodeSession({
                     {narrow && "Files"}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>{toggleLabel}</TooltipContent>
+                <TooltipContent side="bottom" align="start">{toggleLabel}</TooltipContent>
               </Tooltip>
               <div className="flex min-w-0 flex-1 items-center font-mono text-xs" title={displayedPath || undefined}>
                 {segments.length > 1 && (
@@ -960,7 +1085,22 @@ function ProjectCodeSession({
               <div className="flex shrink-0 items-center gap-1.5">
                 {state.justUpdated && <span className="text-xs text-muted-foreground">Updated just now</span>}
                 {state.file?.kind === "text" && (
-                  <CodeEditAccess editAccess={tree.editAccess} canManageBilling={tree.canManageBilling} />
+                  <CodeEditAccess
+                    editAccess={tree.editAccess}
+                    canManageBilling={tree.canManageBilling}
+                    upgradeBillingMode={tree.upgradeBillingMode}
+                    open={popoverOpen}
+                    openedBy={openedBy}
+                    onOpenChange={open => {
+                      if (open) setOpenedBy("click");
+                      setPopoverOpen(open);
+                    }}
+                    onSeePlans={seePlans}
+                    onFixPayment={fixPayment}
+                    onAskCamelCode={onRequestChange ? () => onRequestChange(buildChangeRequestDraft({
+                      path: state.file!.path, appName, projectName: tree.project.name,
+                    })) : null}
+                  />
                 )}
                 {state.file?.kind === "text" && tree.canEdit && !state.dirty && !conflict && (
                   <Tooltip>
@@ -976,7 +1116,7 @@ function ProjectCodeSession({
                         <Pencil /> {editMode ? "Editing" : "Edit"}
                       </Button>
                     </TooltipTrigger>
-                    <TooltipContent>
+                    <TooltipContent side="bottom" align="end">
                       {editMode ? "Stop editing" : "Changes are saved to the project. The live app only changes when camelCode deploys it."}
                     </TooltipContent>
                   </Tooltip>
@@ -1010,7 +1150,7 @@ function ProjectCodeSession({
                           )}
                         </Button>
                       </TooltipTrigger>
-                      <TooltipContent>{saveLabel}</TooltipContent>
+                      <TooltipContent side="bottom" align="end">{saveLabel}</TooltipContent>
                     </Tooltip>
                   </>
                 )}

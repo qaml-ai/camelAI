@@ -28,6 +28,8 @@ export interface PlanPickerCardProps {
   state: PlanCardState;
   pending: boolean;
   disabled: boolean;
+  highlightLabel?: string;
+  emphasizedFeature?: string;
   byokProviderLabel?: string | null;
   currentAction?: "manage" | null;
   onSelect: (cta: { kind: PlanPickerCtaKind; plan: BillingPlan }) => void;
@@ -38,12 +40,16 @@ export function PlanPickerCard({
   state,
   pending,
   disabled,
+  highlightLabel = "Most popular",
+  emphasizedFeature,
   byokProviderLabel = null,
   currentAction = null,
   onSelect,
 }: PlanPickerCardProps) {
   const limits = BILLING_PLAN_LIMITS[plan];
   const content = PLAN_CONTENT[plan];
+  const pinnedFeature = limits.codeEditing ? emphasizedFeature : undefined;
+  const features = pinnedFeature ? [pinnedFeature, ...content.features.filter(f => f !== pinnedFeature)] : content.features;
   const price = formatPlanPrice(plan);
   const isHighlighted = state.kind === "highlighted";
   const isCurrent = state.kind === "current";
@@ -86,7 +92,7 @@ export function PlanPickerCard({
           variant="default"
           className="absolute top-0 left-4 z-10 -translate-y-1/2"
         >
-          Most popular
+          {highlightLabel}
         </Badge>
       ) : null}
       {isCurrent ? (
@@ -161,10 +167,11 @@ export function PlanPickerCard({
             </p>
           ) : null}
           <ul className="space-y-2 text-sm text-foreground/80">
-            {content.features.map((feature) => (
-              <li key={feature} className="flex items-start gap-2">
+            {features.map((feature) => (
+              <li key={feature} className={cn("flex items-start gap-2", feature === pinnedFeature &&
+                "-mx-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground ring-1 ring-border")}>
                 <Check
-                  className="mt-0.5 size-4 shrink-0 text-foreground/70"
+                  className={cn("mt-0.5 size-4 shrink-0", feature === pinnedFeature ? "text-foreground" : "text-foreground/70")}
                   aria-hidden="true"
                 />
                 <span>{feature}</span>

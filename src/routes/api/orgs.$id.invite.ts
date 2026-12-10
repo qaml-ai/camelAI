@@ -8,6 +8,7 @@ import {
   getInvitation,
 } from '@/lib/auth-do';
 import { inviteEmailSchema } from '@/lib/invite-emails';
+import { isViewerRole, viewerRoleUnavailableResponse } from '@/lib/org-roles';
 import { z } from 'zod';
 import {
   buildInvitationUrl,
@@ -47,6 +48,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       if (!parsed.success) {
         return Response.json({ error: 'Valid email and role are required' }, { status: 400 });
       }
+      if (isViewerRole(parsed.data.role)) return viewerRoleUnavailableResponse();
 
       const email = parsed.data.email.toLowerCase().trim();
       const role = parsed.data.role;

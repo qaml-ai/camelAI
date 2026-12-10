@@ -331,6 +331,22 @@ describe("OrgDO enterprise SSO state", () => {
     ).resolves.toBeNull();
   });
 
+  it("leaves a pre-existing viewer invitation pending without provisioning an SSO identity", async () => {
+    const { orgStub, userId: ownerId } = await freshOrg();
+    const email = `viewer-${crypto.randomUUID()}@example.com`;
+    const [invitation] = await orgStub.createInvitations([email], "viewer", ownerId);
+    const connectionId = crypto.randomUUID();
+    const issuer = "https://idp.example.com";
+    const subject = "viewer-subject";
+    await orgStub.addMember(crypto.randomUUID(), "viewer", ownerId);
+    const members = await orgStub.getMembers();
+
+    await expect(orgStub.claimSsoInvitedIdentity(connectionId, issuer, subject, email)).resolves.toBeNull();
+    await expect(orgStub.getInvitation(invitation.id)).resolves.toEqual(invitation);
+    await expect(orgStub.getSsoIdentity(connectionId, issuer, subject)).resolves.toBeNull();
+    await expect(orgStub.getMembers()).resolves.toEqual(members);
+  });
+
   it("does not persist an SSO identity without a matching invitation", async () => {
     const { orgStub } = await freshOrg();
     const connectionId = crypto.randomUUID();

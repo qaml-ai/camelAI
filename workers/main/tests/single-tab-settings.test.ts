@@ -146,6 +146,22 @@ function responseCookie(response: Response) {
 
 afterEach(() => vi.restoreAllMocks());
 
+it.each(["member", "admin"] as const)("changes an existing viewer to %s through team settings", async (role) => {
+  const { id, ws, org, owner, form, orgScope } = await fixture(false);
+  const viewer = await user("Existing viewer");
+  const viewerStub = bindings.USER.getByName(viewer.userId);
+  await org.addMember(viewer.userId, "viewer", owner.userId);
+  await viewerStub.addOrg(id, "viewer", ws);
+
+  const result = await form(team, orgSettings + "team", {
+    ...orgScope, intent: "updateOrgMemberRole", userId: viewer.userId, role,
+  });
+
+  expect(result).toMatchObject({ success: true });
+  expect(await org.getMember(viewer.userId)).toMatchObject({ role });
+  expect(await viewerStub.getOrgRole(id)).toBe(role);
+});
+
 it("repairs a consumed invitation after the UserDO link fails three times", async () => {
   const { invitee, inviter, id, w2, org, invite, acceptArgs } = await inviteFixture(false);
   const actor = invitee.actor;

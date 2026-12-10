@@ -4,6 +4,7 @@ import type { Route } from './+types/_app.settings.organization.team';
 import { requireAuthContext, requireOrgAdmin, getAuthEnv } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
 import { createInvitations, removeOrgMember, updateOrgMemberRole, transferOrgOwnership, setWorkspaceAccess, updateInvitationWorkspaceAccess, getOrgMembersWithWorkspaceAccess, getOrgInvitations, listOrgWorkspaces } from '@/lib/auth-do';
+import { isViewerRole, viewerRoleUnavailableResponse } from '@/lib/org-roles';
 import { Separator } from '@/components/ui/separator';
 import { SettingsHeader } from '@/components/settings/settings-header';
 import { TeamTable } from '@/components/settings/team-table';
@@ -208,6 +209,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (!['admin', 'member', 'viewer'].includes(role)) {
       return { error: 'Valid role is required' };
     }
+    if (isViewerRole(role)) return viewerRoleUnavailableResponse();
     if (parsedEmails.rejectedTokens.length > 0) {
       return { error: 'Valid email is required' };
     }
@@ -369,6 +371,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (role !== 'admin' && role !== 'member' && role !== 'viewer') {
       return { error: 'Valid role is required' };
     }
+    if (isViewerRole(role)) return viewerRoleUnavailableResponse();
     if (!userId) {
       return { error: 'User ID and role are required' };
     }

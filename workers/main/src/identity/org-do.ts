@@ -3929,7 +3929,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         .next().value;
       if (
         !invitationRow ||
-        !["admin", "member", "viewer"].includes(invitationRow.role)
+        // The viewer role is not available yet: a viewer invitation grants nothing.
+        !["admin", "member"].includes(invitationRow.role)
       ) {
         return null;
       }

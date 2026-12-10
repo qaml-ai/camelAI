@@ -28,6 +28,7 @@ import {
 import { getBillingPlanLimits } from "./billing-plans";
 import { isSelfhostRuntime } from "./selfhost-runtime";
 import { isMissingRpcMethodError, retryTransientDurableObjectRead } from "./do-rpc-retry.server";
+import { isViewerRole, VIEWER_ROLE_UNAVAILABLE, viewerRoleUnavailableResponse } from "./org-roles";
 
 import {
   type AuthEnv,
@@ -919,6 +920,7 @@ export async function updateOrgMemberRole(
   role: OrgRole,
   actorId: string,
 ): Promise<void> {
+  if (isViewerRole(role)) throw new Error(VIEWER_ROLE_UNAVAILABLE);
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
   await orgStub.updateMemberRole(userId, role, actorId);
 
@@ -1595,6 +1597,7 @@ export async function createInvitation(
   if (role === "owner") {
     throw new Error("Cannot invite as owner");
   }
+  if (isViewerRole(role)) throw new Error(VIEWER_ROLE_UNAVAILABLE);
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
   const invitation = await stub.createInvitation(email, role, invitedBy);
   return { id: invitation.id, expires_at: invitation.expires_at };
@@ -1610,6 +1613,7 @@ export async function createInvitations(
   if (role === "owner") {
     throw new Error("Cannot invite as owner");
   }
+  if (isViewerRole(role)) throw new Error(VIEWER_ROLE_UNAVAILABLE);
   const stub = env.ORG.get(env.ORG.idFromName(orgId));
   const invitations = await stub.createInvitations(emails, role, invitedBy);
   return invitations.map((invitation) => ({
@@ -1666,6 +1670,11 @@ export async function acceptInvitation(
     orgStub.getInvitation(invitationId),
   ]);
   if (profile?.email_verified_at == null || !invitation) return null;
+  // An invitation created before viewers were refused would grant the role to a
+  // new member. An existing member keeps their higher role, as before.
+  if (isViewerRole(invitation.role) && !(await orgStub.getMember(userId))) {
+    throw viewerRoleUnavailableResponse();
+  }
   const email = profile.email.trim().toLowerCase();
   if (email !== invitation.email.toLowerCase()) return null;
   let acceptedInvitation;

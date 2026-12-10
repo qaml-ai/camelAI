@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { assert, beforeEach, describe, expect, it, vi } from "vitest";
 
 const requireAuthContextMock = vi.fn();
 const requireOrgAdminMock = vi.fn();
@@ -151,6 +151,22 @@ describe("team settings invitation capacity", () => {
     arrange();
     const result = await action({ request: makeRequest("updateOrgMemberRole", { userId: "target", role }), context: {} } as never);
     expect(result).toEqual({ error: "Valid role is required" });
+    expect(updateOrgMemberRoleMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["createInvitation", "emails", "new@example.com"],
+    ["updateOrgMemberRole", "userId", "user_1"],
+  ] as const)("rejects the viewer role for %s before saving changes", async (intent, field, value) => {
+    arrange({ memberEmails: ["owner@example.com", "member@example.com"] });
+    const request = makeRequest(intent, { [field]: value, role: "viewer" });
+    const result = await action({ request, context: {} } as never);
+
+    assert.instanceOf(result, Response);
+    expect(result.status).toBe(400);
+    await expect(result.json()).resolves.toEqual({ error: "The viewer role isn't available yet." });
+    expect(createInvitationsMock).not.toHaveBeenCalled();
+    expect(sendOrgInvitationEmailMock).not.toHaveBeenCalled();
     expect(updateOrgMemberRoleMock).not.toHaveBeenCalled();
   });
 

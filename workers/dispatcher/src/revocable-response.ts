@@ -7,6 +7,12 @@ import {
 export const APP_PRIVATE_ACCESS_RECHECK_MS = 30_000;
 export const APP_PRIVATE_LIVE_CONNECTION_MAX_MS = 30 * 60_000;
 export const APP_PRIVATE_ACCESS_RECHECK_TIMEOUT_MS = 10_000;
+/**
+ * A download cannot reconnect, so one invocation rechecks it for the whole
+ * transfer. Once a minute keeps an hours-long transfer inside the
+ * per-invocation KV (1,000) and Cache API (1,000) operation budgets.
+ */
+export const APP_DOWNLOAD_RECHECK_MS = 60_000;
 
 interface LeaseOptions {
   recheckMs: number;
@@ -16,6 +22,8 @@ interface LeaseOptions {
   method?: string;
   /** When access was last confirmed (default: now); the first recheck is due recheckMs after it. */
   confirmedAt?: number;
+  /** When the admitting credential expires: live connections reconnect and downloads abort by then. */
+  expiresAt?: number;
 }
 
 export function makeRevocablePublicResponse(
@@ -34,7 +42,7 @@ export function makeRevocablePublicResponse(
 export function makeRevocableResponse(
   response: Response,
   stillAuthorized: () => Promise<boolean>,
-  { recheckMs, maxLifetimeMs, revokedReason, now = Date.now, method, confirmedAt }: LeaseOptions,
+  { recheckMs, maxLifetimeMs, revokedReason, now = Date.now, method, confirmedAt, expiresAt }: LeaseOptions,
 ): Response {
   const { status, statusText, headers } = response;
   if (method === 'HEAD' || status === 204 || status === 304) return response;
@@ -51,8 +59,13 @@ export function makeRevocableResponse(
   let stopped = false;
   let revoke: () => void;
   let reconnect: () => void;
+  const live = Boolean(upstream) || eventStream;
+  if (!live) recheckMs = Math.max(recheckMs, APP_DOWNLOAD_RECHECK_MS);
   const timer = setInterval(check, recheckMs);
-  const lifetime = upstream || eventStream ? setTimeout(() => reconnect(), maxLifetimeMs) : undefined;
+  const untilExpiry = expiresAt === undefined ? Infinity : Math.max(0, expiresAt - now());
+  const lifetime = live
+    ? setTimeout(() => reconnect(), Math.min(maxLifetimeMs, untilExpiry))
+    : untilExpiry === Infinity ? undefined : setTimeout(() => revoke(), untilExpiry);
   function stop() {
     stopped = true;
     clearInterval(timer);

@@ -34,7 +34,6 @@ import {
   peekWorkerAuthReturnPath,
   saveWorkerAuthBrowserBinding,
   matchesWorkerAuthBrowserBinding,
-  deleteWorkerAuthBrowserBinding,
   getWorkerAuthBrowserNonce,
   deriveDispatcherSessionId,
   LEGACY_DISPATCHER_SESSION_COOKIE,
@@ -1148,6 +1147,10 @@ export function createSessionCookie(
   ].join('; ');
 }
 
+function sessionCookieMaxAge(expiresAt: number | null): number {
+  return expiresAt === null ? SESSION_MAX_AGE : Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
+}
+
 // Auth callback route
 const AUTH_CALLBACK_PATH = '/__chiridion_auth/callback';
 
@@ -1352,8 +1355,17 @@ export async function handleAuthCallback(
   }
 
   // Validate and consume the one-time token
+  const sessionId = await deriveDispatcherSessionId(token, nonce);
   const tokenData = await validateAndConsumeAuthToken(env.APP_KV, token);
   if (!tokenData) {
+    // This browser already redeemed the grant (a retried or concurrent
+    // callback): the session derived from grant and nonce exists.
+    const redeemed = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid: false });
+    if (redeemed?.app_origin === appOrigin && redeemed.org_id) {
+      const response = callbackRedirect(await peekWorkerAuthReturnPath(env.APP_KV, state));
+      response.headers.append('Set-Cookie', createSessionCookie(sessionId, sessionCookieMaxAge(redeemed.expires_at)));
+      return response;
+    }
     return new Response('Invalid or expired token', { status: 400 });
   }
 
@@ -1373,7 +1385,6 @@ export async function handleAuthCallback(
   // Create the dispatcher session for this app origin. Its id derives from the
   // grant and this browser's nonce, so a grant yields one session however
   // often this browser redeems it.
-  const sessionId = await deriveDispatcherSessionId(token, nonce);
   try {
     await createDispatcherSession(env.SESSIONS, {
       user_id: tokenData.user_id,
@@ -1392,17 +1403,12 @@ export async function handleAuthCallback(
     const existing = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid: false });
     if (!existing || existing.user_id !== tokenData.user_id || existing.app_origin !== appOrigin) throw error;
   }
-  const cookieMaxAge = tokenData.expires_at === null
-    ? SESSION_MAX_AGE
-    : Math.max(1, Math.ceil((tokenData.expires_at - Date.now()) / 1000));
+  const cookieMaxAge = sessionCookieMaxAge(tokenData.expires_at);
 
   // Return to the page that started sign-in (same-origin path+query only),
-  // falling back to the app root.
-  const [returnPath] = await Promise.all([
-    consumeWorkerAuthReturnPath(env.APP_KV, state),
-    deleteWorkerAuthBrowserBinding(env.APP_KV, state),
-  ]);
-  const response = callbackRedirect(returnPath);
+  // falling back to the app root. The browser binding stays until it expires,
+  // so a retried callback from this browser gets the session it created.
+  const response = callbackRedirect(await consumeWorkerAuthReturnPath(env.APP_KV, state));
   response.headers.append('Set-Cookie', createSessionCookie(sessionId, cookieMaxAge));
   response.headers.append('Set-Cookie', `${LEGACY_DISPATCHER_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
   return response;
@@ -1498,8 +1504,9 @@ export async function handleWorkerRequest(
     };
     let confirmedAt = Date.now();
     const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo!);
-    // An app can take longer than a lease to return its headers: confirm again before releasing them.
-    if (Date.now() - confirmedAt >= APP_PRIVATE_ACCESS_RECHECK_MS) {
+    // An app can take longer than a lease, or than the credential lives, to
+    // return its headers: confirm again before releasing them.
+    if (Date.now() - confirmedAt >= APP_PRIVATE_ACCESS_RECHECK_MS || Date.now() >= expiresAt) {
       const checkedAt = Date.now();
       if (!(await recheck())) {
         if (response.webSocket) {
@@ -1515,8 +1522,9 @@ export async function handleWorkerRequest(
     return makeRevocableResponse(response, recheck, {
       method: request.method,
       confirmedAt,
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : undefined,
       recheckMs: APP_PRIVATE_ACCESS_RECHECK_MS,
-      maxLifetimeMs: Math.max(0, Math.min(APP_PRIVATE_LIVE_CONNECTION_MAX_MS, expiresAt - Date.now())),
+      maxLifetimeMs: APP_PRIVATE_LIVE_CONNECTION_MAX_MS,
       revokedReason: 'Access to this app ended',
     });
   }
@@ -1998,6 +2006,7 @@ async function redirectToAuth(
       'Location': authUrl.toString(),
       'Set-Cookie': `${WORKER_AUTH_NONCE_COOKIE}=${nonce}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=900`,
       'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
     },
   });
 }

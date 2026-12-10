@@ -18,7 +18,7 @@ import type { RouteContext } from '../types.js';
 import { isAdmittedOrgMember } from '../../../../src/lib/org-entry.server.js';
 import { checkAppViewerAccess } from '../app-viewer-access.js';
 import { isUserBanned } from '../ban-list.js';
-import { redirect, text } from '../helpers/response.js';
+import { text } from '../helpers/response.js';
 import { getSignedSessionFromRequest } from '../cookies.js';
 import {
   getAuthState,
@@ -44,10 +44,18 @@ function getOrgStub(env: RouteContext['env'], orgId: string) {
   return namespace.get(namespace.idFromName(orgId));
 }
 
+/** Every handoff redirect: never cached, and no Referer for the next hop. */
+function handoffRedirect(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
+  });
+}
+
 function loginRedirect(url: URL): Response {
   const loginUrl = new URL('/login', url.origin);
   loginUrl.searchParams.set('redirect', `${url.pathname}${url.search}`);
-  return redirect(loginUrl.toString());
+  return handoffRedirect(loginUrl.toString());
 }
 
 function authErrorResponse(
@@ -92,7 +100,7 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return loginRedirect(url);
   }
   if (userBan) {
-    return redirect(new URL('/banned', url.origin).toString());
+    return handoffRedirect(new URL('/banned', url.origin).toString());
   }
 
   // Persisted membership can outlive a revoked proxy group. Check the live
@@ -189,8 +197,5 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
   callbackUrl.searchParams.set('token', token);
   callbackUrl.searchParams.set('state', state);
 
-  return new Response(null, {
-    status: 302,
-    headers: { Location: callbackUrl.toString(), 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
-  });
+  return handoffRedirect(callbackUrl.toString());
 }

@@ -264,10 +264,6 @@ export async function matchesWorkerAuthBrowserBinding(kv: KVNamespace, state: st
   return difference === 0;
 }
 
-export function deleteWorkerAuthBrowserBinding(kv: KVNamespace, state: string): Promise<void> {
-  return kv.delete(`${AUTH_BROWSER_BINDING_PREFIX}${state}`);
-}
-
 export function peekWorkerAuthReturnPath(kv: KVNamespace, state: string): Promise<string | null> {
   return kv.get(`${AUTH_RETURN_PATH_PREFIX}${state}`);
 }

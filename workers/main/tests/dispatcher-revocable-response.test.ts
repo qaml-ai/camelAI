@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { makeRevocablePublicResponse } from '../../dispatcher/src/revocable-response';
+import { APP_DOWNLOAD_RECHECK_MS, makeRevocablePublicResponse, makeRevocableResponse } from '../../dispatcher/src/revocable-response';
 
 const recheckMs = 10;
 const sseHeaders = { 'Content-Type': 'Text/Event-Stream; charset=utf-8' };
@@ -82,11 +82,26 @@ describe('revocable public responses', () => {
     const wrapped = makeRevocablePublicResponse(response, check, { recheckMs, maxLifetimeMs: 2 });
     expect(wrapped.headers.get('Content-Length')).toBeNull();
     const ended = expect(wrapped.body!.getReader().read()).rejects.toThrow();
-    await vi.advanceTimersByTimeAsync(recheckMs);
+    // A download cannot reconnect, so it rechecks at the slower download cadence.
+    await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS - 1);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
     expect(check).toHaveBeenCalledOnce();
     expect(cancel).not.toHaveBeenCalled();
     check.mockResolvedValue(false);
-    await vi.advanceTimersByTimeAsync(recheckMs);
+    await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS);
+    await ended;
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('aborts a download when its credential expires, even while rechecks pass', async () => {
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({ cancel }));
+    const wrapped = makeRevocableResponse(response, async () => true, {
+      recheckMs, maxLifetimeMs: 60_000, revokedReason: 'Access to this app ended', expiresAt: Date.now() + 1_000,
+    });
+    const ended = expect(wrapped.body!.getReader().read()).rejects.toThrow('Access to this app ended');
+    await vi.advanceTimersByTimeAsync(1_000);
     await ended;
     expect(cancel).toHaveBeenCalledOnce();
   });

@@ -162,6 +162,8 @@ describe("private-app constrained sessions", () => {
         if (outcome === "user ban") {
           expect(response.status).toBe(302);
           expect(response.headers.get("Location")).toBe("https://incoming.example.test/banned");
+          expect(response.headers.get("Cache-Control")).toBe("no-store");
+          expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
         } else if (outcome === "org ban") {
           expect(response.status).toBe(403);
           expect(await response.text()).toBe("Forbidden - not a member of this organization");

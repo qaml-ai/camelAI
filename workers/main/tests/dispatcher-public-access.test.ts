@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint, { applyAppResponseCachePolicy, handleWorkerRequest } from '../../dispatcher/src/index';
 import { resolveAppPublicAccess, resolveRegistryScriptName } from '../../dispatcher/src/public-access';
 import { isSameOriginCredentialedRequest } from '../../dispatcher/src/app-request-origin';
-import { APP_PRIVATE_ACCESS_RECHECK_MS } from '../../dispatcher/src/revocable-response';
+import { APP_DOWNLOAD_RECHECK_MS, APP_PRIVATE_ACCESS_RECHECK_MS } from '../../dispatcher/src/revocable-response';
 import { APP_AGENT_TOOLS_PATH } from '../src/app-agent-tools';
 import { DISPATCHER_SESSION_COOKIE } from '../src/worker-auth';
 import {
@@ -481,7 +481,7 @@ describe('dispatcher public visibility', () => {
       expect(response.headers.get('Content-Length')).toBeNull();
       const aborted = expect(response.body!.getReader().read()).rejects.toThrow();
       app.getWorkerScript.mockResolvedValue({ is_public: false });
-      await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_STREAM_RECHECK_MS);
+      await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS);
       await aborted;
       expect(cancel).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
@@ -621,6 +621,22 @@ describe('dispatcher public visibility', () => {
     expect(new URL(navigation.headers.get('Location')!).pathname).toBe('/auth/worker');
     expect(app.getWorkspaceAccessContext).not.toHaveBeenCalled();
     expect(app.appFetch).not.toHaveBeenCalled();
+  });
+
+  it('withholds a preview response whose token expired while the app answered', async () => {
+    const app = fixture(false, false);
+    const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {
+      app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, ws: 'workspace-1', inst: '',
+    }, { ttlMs: 1_000 });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      app.appFetch.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 2_000);
+        return new Response('private data');
+      });
+      const response = await app.request('/', { Cookie: APP_PREVIEW_COOKIE + '=' + token, Accept: 'application/json' });
+      expect(response.status).toBe(403);
+    } finally { vi.useRealTimers(); }
   });
 
   it('rechecks a slow private response before releasing its headers', async () => {

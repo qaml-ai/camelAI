@@ -223,6 +223,7 @@ describe('private apps on *.apps.camelai.dev', () => {
     for (const attribute of ['HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/', 'Max-Age=900']) expect(cookie.split('; ')).toContain(attribute);
     const digest = createHash('sha256').update(cookie.split(';')[0].split('=')[1]).digest('hex');
     expect(kv.put).toHaveBeenCalledWith(`wauth_bind:${state}`, digest, { expirationTtl: 900 });
+    expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
   });
 
   it('reuses the sign-in nonce across navigations from one browser', async () => {
@@ -362,7 +363,8 @@ describe('private apps on *.apps.camelai.dev', () => {
       expect.stringMatching(new RegExp('^__Host-chiridion_run_session=ds2_' + digest + ';')),
       'chiridion_run_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax',
     ]);
-    expect(await kv.get(`wauth_bind:${state}`)).toBeNull();
+    // The binding stays until it expires, for a retried callback from this browser.
+    expect(await kv.get(`wauth_bind:${state}`)).toBe(binding);
     expect(await kv.get(`wauth_token:${token}`)).toBeNull();
     await kv.put(`wauth_token:${token}`, grant!);
     await kv.put(`wauth_bind:${state}`, binding!);
@@ -377,6 +379,15 @@ describe('private apps on *.apps.camelai.dev', () => {
     await kv.put(`wauth_bind:${state}`, binding!);
     sessions.put.mockRejectedValueOnce(new Error('KV PUT failed: 429 Too Many Requests'));
     expect((await callback(nonce)).headers.getSetCookie()).toEqual(response.headers.getSetCookie());
+
+    // A retried callback after the grant is gone gets the session it already created.
+    expect(await kv.get(`wauth_token:${token}`)).toBeNull();
+    const retried = await callback(nonce);
+    expect(retried.status).toBe(302);
+    expect(retried.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(retried.headers.getSetCookie()[0]).toBe(response.headers.getSetCookie()[0]);
+    // ...but never without this browser's nonce.
+    expect((await callback('x'.repeat(43))).headers.has('Set-Cookie')).toBe(false);
     const location = new URL(response.headers.get('Location')!);
     expect(location.origin).toBe(`https://${APP_HOST}`);
     expect(`${location.pathname}${location.search}`).toBe(expected);

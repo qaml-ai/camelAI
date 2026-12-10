@@ -137,21 +137,27 @@ bun run deploy:usage-guard:staging
 
 ### Real-deploy evals (testing grounds)
 
-Agent evals deploy apps for real to dedicated testing-grounds storage so they are actually
-usable. The agent deploys with the normal `deploy_project` tool, which uploads via
-`deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) through the worker's R2/KV bindings from
-the worker, so nothing eval-specific sits in the deploy path. It publishes to the
-testing-grounds Dynamic Worker bundle store and registers in OrgDO exactly like production —
-so `list_apps` / `set_preview` and `AgentEvalSessionResult.deployedApps` surface the app through
-the normal app path with no eval-specific branches in the agent MCP tool path. The testing-grounds host
-comes from the eval env's `WORKER_BASE_URL` / `LOCAL_APP_VANITY_DOMAIN` (`*.evals.camelai.app`),
-and virtual bindings resolve against the staging main worker (`CF_WORKER_NAME`); these are
-pinned in `wrangler.test.jsonc`. Real deploy is the default for agent eval runs whenever
-`CF_API_TOKEN` is set; `EVAL_REAL_DEPLOY=0` disables it (deploy evals then skip; the gate is
-`isRealEvalDeployEnabled` in `eval-deploy-context.ts`). Served by the evals dispatcher
-(`workers/dispatcher/wrangler.evals.jsonc`); its resources and DNS routes are created out-of-band.
-Eval apps are kept (no cleanup). Live-data bindings (`DATA_PROXY`/`CONNECTIONS`) won't resolve
-to the eval's local workspace; self-contained apps render fully.
+Agent evals deploy apps through the normal path. The agent deploys with the normal `deploy_project`
+tool, which uploads via `deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) through the
+worker's R2/KV bindings from the worker, so nothing eval-specific sits in the deploy path, and
+registers the app in OrgDO exactly like production — so `list_apps` / `set_preview` and
+`AgentEvalSessionResult.deployedApps` surface it through the normal app path with no eval-specific
+branches in the agent MCP tool path. The testing-grounds host comes from the eval env's
+`WORKER_BASE_URL` / `LOCAL_APP_VANITY_DOMAIN` (`*.evals.camelai.app`), and virtual bindings
+resolve against the staging main worker (`CF_WORKER_NAME`); these are pinned in
+`wrangler.test.jsonc`. Real deploy is the default for agent eval runs whenever `CF_API_TOKEN` is
+set; `EVAL_REAL_DEPLOY=0` disables it (deploy evals then skip; the gate is `isRealEvalDeployEnabled`
+in `eval-deploy-context.ts`).
+
+Real-deploy evals do not reach the evals dispatcher (`workers/dispatcher/wrangler.evals.jsonc`,
+`*.evals.camelai.app`; resources and DNS routes created out-of-band) today: the worker test pool
+starts no build container, and its KV/R2 bindings are Miniflare-local (`vitest.workers.config.ts`,
+`remoteBindings: false`), so an eval's bundle and registry entry never leave the run and the URL it
+reports is not live. The evals dispatcher reads staging's app registry KV and bundle bucket, so it
+keeps normal sign-in: no committed dispatcher config may set `SKIP_AUTH`
+(`tests/dispatcher-skip-auth-config.test.ts`). Serving eval apps there needs dedicated KV/R2, bound
+on both the evals dispatcher and eval runs and never staging's, before any auth relaxation.
+Live-data bindings (`DATA_PROXY`/`CONNECTIONS`) won't resolve to the eval's local workspace.
 
 ### Eval results viewer (`workers/eval-reports/`)
 

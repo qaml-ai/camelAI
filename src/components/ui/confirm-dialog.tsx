@@ -16,6 +16,7 @@ interface ConfirmDialogProps {
   onOpenChange: (open: boolean) => void
   title: string
   description: string
+  cancelLabel?: string
   confirmLabel?: string
   variant?: "default" | "destructive"
   onConfirm: () => void
@@ -26,6 +27,7 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
+  cancelLabel = "Cancel",
   confirmLabel = "Confirm",
   variant = "default",
   onConfirm,
@@ -38,7 +40,7 @@ export function ConfirmDialog({
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel>{cancelLabel}</AlertDialogCancel>
           <AlertDialogAction
             variant={variant}
             onClick={() => {

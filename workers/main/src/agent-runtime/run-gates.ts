@@ -35,6 +35,10 @@ import {
 } from "../chat-thread/pi-model-config";
 import { PiModelMapping } from "../pi-model-resolution";
 import { assertUserLlmUsageAccess, UserLlmUsageLimitError } from "../user-llm-usage-policy";
+import { sha256Hex } from "../sha256";
+import type { WorkspaceSkillMenuItem } from "../../../../src/lib/workspace-skills";
+import { fitWorkspaceGuidance, PROMPT_BUDGET_MARGIN_CHARS, V1_SYSTEM_PROMPT_APPEND_MAX_CHARS, WORKSPACE_GUIDANCE_PROMPT_MAX_CHARS } from "./workspace-guidance-prompt";
+import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { createPiSystemPrompt } from "../pi-system-prompt";
 import { appAgentsAvailable } from "./app-agents-availability";
 import { resolveAgentSkillCatalog } from "../selfhost-agent-pack";
@@ -209,7 +213,43 @@ export class RuntimeRunRefused extends Error {
   }
 }
 
+export interface WorkspaceAgentGuidance {
+  instructions: string;
+  skills: WorkspaceSkillMenuItem[];
+  revision: string | null;
+}
+
+export async function loadWorkspaceAgentGuidance(env: ChatEnv, context: ChatContextState): Promise<WorkspaceAgentGuidance> {
+  const org = env.ORG.get(env.ORG.idFromName(context.orgId));
+  const { instructions, skills, revision: generation } = await org.getWorkspaceAgentGuidance(context.workspaceId);
+  // OrgDO orders skills by name. Bodies are read on demand and never affect the prompt.
+  const hash = generation || instructions || skills.length
+    ? (await sha256Hex(JSON.stringify([instructions, skills.map(({ name, description }) => [name, description])]))).slice(0, 16)
+    : null;
+  return { instructions, skills, revision: hash ? `${generation}:${hash}` : null };
+}
+
+// A new agent still needs the base prompt when guidance is unavailable.
+export const UNAVAILABLE_WORKSPACE_GUIDANCE: WorkspaceAgentGuidance = { instructions: "", skills: [], revision: "stale" };
+
+export async function tryLoadWorkspaceAgentGuidance(
+  env: ChatEnv, context: ChatContextState, withDeadline?: <T>(read: Promise<T>) => Promise<T>,
+): Promise<WorkspaceAgentGuidance | null> {
+  try {
+    const read = loadWorkspaceAgentGuidance(env, context);
+    return await (withDeadline ? withDeadline(read) : read);
+  } catch {
+    recordErrorEvent(env, {
+      event: "workspace_guidance_load_failed", component: "runtime_thread", operation: "prepare", status: "unavailable",
+      threadId: context.threadId, workspaceId: context.workspaceId, orgId: context.orgId, userId: context.userId,
+      error: "Could not load workspace agent guidance",
+    });
+    return null;
+  }
+}
+
 export interface PreparedRuntimeRun extends RuntimeRunConfig {
+  workspaceGuidance: WorkspaceAgentGuidance | null;
   threadModel: LlmModel;
   thinkingLevel: RuntimeAgentModel["thinkingLevel"];
   fallback: ThreadModelFallback | null;
@@ -222,7 +262,7 @@ export interface PreparedRuntimeRun extends RuntimeRunConfig {
 /** Milliseconds per step of one send, for its timing event (runtime-thread-telemetry). */
 export type SendTimings = Partial<Record<
   "ban" | "prepare" | "route" | "access" | "keyScope" | "credit" | "limits" | "spent"
-  | "configure" | "activity" | "patch" | "uploads" | "prompt",
+  | "configure" | "activity" | "patch" | "uploads" | "prompt" | "guidance",
   number
 >>;
 
@@ -298,12 +338,13 @@ export async function prepareThreadRuntimeRun(
   const limits = async () => userId
     ? ((await org.getUserLlmUsageLimits(userId)).status.limits ?? []).map((limit) => limit.remaining_usd)
     : [];
-  // None depends on another: one round of RPCs, not four.
-  const [, , creditLeft, userHeadroom] = await Promise.all([
+  // These RPCs are independent.
+  const [, , creditLeft, userHeadroom, workspaceGuidance] = await Promise.all([
     timed(timings, "access", access),
     timed(timings, "keyScope", keyScope),
     timed(timings, "credit", credit),
     timed(timings, "limits", limits),
+    timed(timings, "guidance", () => tryLoadWorkspaceAgentGuidance(env, context)),
   ]);
   const budgets = [...(creditLeft !== null ? [creditLeft] : []), ...userHeadroom];
   return {
@@ -313,6 +354,7 @@ export async function prepareThreadRuntimeRun(
     fallback,
     camelCodeHosted: config.billingSource === "hosted" && isCreditFreeHostedModel(threadModel),
     orgInfo: resolved.orgInfo,
+    workspaceGuidance,
   };
 }
 
@@ -403,18 +445,33 @@ async function hostedCreditRemainingUsd(org: OrgStub, info: Organization | null)
 }
 
 /** The instructions a new runtime agent is created with: the runtime preamble, then chiridion's prompt. */
-export function runtimeSystemPromptAppend(env: ChatEnv, context: ChatContextState, runtimeVersion?: "v2"): string {
+export function runtimeSystemPromptAppend(
+  env: ChatEnv, context: ChatContextState, guidance: WorkspaceAgentGuidance, runtimeVersion?: "v2",
+): string {
   const catalog = resolveAgentSkillCatalog(env);
-  const base = createPiSystemPrompt(context, {
+  const options = {
     skillNames: catalog.skillNames,
     skillDescriptions: catalog.skillDescriptions,
     promptPrepend: catalog.promptPrepend,
     promptAppend: catalog.promptAppend,
     deployedConnectionsBindingEnabled: connectionsBindingEnabled(env),
     appAgentsEnabled: appAgentsAvailable(env),
-  });
+  };
   const scratch = runtimeVersion === "v2"
     ? "\n\nOn camelRun v2, use codemode's fs.readFile, fs.writeFile and fs.readdir for the thread's scratch workspace."
     : "";
-  return `${RUNTIME_PROMPT_PREAMBLE}${scratch}\n\n${base}`;
+  const prefix = `${RUNTIME_PROMPT_PREAMBLE}${scratch}\n\n`;
+  const base = prefix + createPiSystemPrompt(context, options);
+  const budget = runtimeVersion === "v2" ? WORKSPACE_GUIDANCE_PROMPT_MAX_CHARS
+    : Math.max(0, V1_SYSTEM_PROMPT_APPEND_MAX_CHARS - base.length - PROMPT_BUDGET_MARGIN_CHARS);
+  const fit = fitWorkspaceGuidance(guidance, budget);
+  if (fit.level !== "full") {
+    recordObservabilityEvent(env, {
+      event: "workspace_guidance_prompt_trimmed", component: "runtime_thread", operation: "prompt",
+      status: fit.level, workspaceId: context.workspaceId, orgId: context.orgId, threadId: context.threadId,
+      count: fit.omittedSkills, size: budget,
+    });
+  }
+  return fit.sections.instructions || fit.sections.catalog
+    ? prefix + createPiSystemPrompt(context, { ...options, workspaceSections: fit.sections }) : base;
 }

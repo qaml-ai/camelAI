@@ -1255,6 +1255,7 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
         userId: actor,
         runId,
         trigger,
+        invocationText: prompt.prompt,
         message: note ? `${note}\n\n${this.buildScheduledMessage(prompt, scheduledForMs)}` : this.buildScheduledMessage(prompt, scheduledForMs),
       });
       let direct = await run(threadId);

@@ -6,37 +6,38 @@ function isPromiseLike<T>(
   return typeof (value as Promise<T[]> | undefined)?.then === 'function';
 }
 
-/** Resolve React Router deferred lists while preserving the last good value. */
+/** Resolve React Router deferred lists while preserving the last good value within the same workspace. */
 export function useResolvedList<T>(
   value: T[] | Promise<T[]> | undefined,
   emptyValue: T[],
+  workspaceId?: string | null,
 ): T[] {
-  const [resolved, setResolved] = useState<T[]>(
-    () => (Array.isArray(value) ? value : emptyValue),
-  );
+  const [resolved, setResolved] = useState(() => ({
+    workspaceId, items: Array.isArray(value) ? value : emptyValue,
+  }));
 
   useEffect(() => {
     if (Array.isArray(value)) {
-      setResolved(value);
+      setResolved({ workspaceId, items: value });
       return;
     }
     if (!isPromiseLike(value)) {
-      setResolved(emptyValue);
+      setResolved({ workspaceId, items: emptyValue });
       return;
     }
     let cancelled = false;
     value.then(
       (next) => {
-        if (!cancelled) setResolved(next);
+        if (!cancelled) setResolved({ workspaceId, items: next });
       },
       () => {
-        if (!cancelled) setResolved(emptyValue);
+        if (!cancelled) setResolved({ workspaceId, items: emptyValue });
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [emptyValue, value]);
+  }, [emptyValue, value, workspaceId]);
 
-  return resolved;
+  return resolved.workspaceId === workspaceId ? resolved.items : emptyValue;
 }

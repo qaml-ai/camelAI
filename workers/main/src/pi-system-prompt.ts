@@ -1,3 +1,6 @@
+import { fitWorkspaceGuidance, type WorkspacePromptSections } from "./agent-runtime/workspace-guidance-prompt";
+export { neutralizePromptTag } from "./agent-runtime/workspace-guidance-prompt";
+
 export type PiSystemPromptContext = {
   threadId: string;
   workspaceId: string;
@@ -7,6 +10,11 @@ export type PiSystemPromptContext = {
 export type PiSystemPromptOptions = {
   skillNames: readonly string[];
   skillDescriptions?: Readonly<Record<string, string | undefined>>;
+  /** Workspace-authored, already filtered for collisions (no built-in names). */
+  workspaceSkills?: ReadonlyArray<{ name: string; description: string }>;
+  /** Workspace-authored always-on instructions (empty/undefined: none). */
+  workspaceInstructions?: string;
+  workspaceSections?: WorkspacePromptSections;
   researchAvailable?: boolean;
   /**
    * When false, deployed apps on this deployment do not get a working
@@ -68,6 +76,9 @@ export function createPiSystemPrompt(
     const instruction = `call \`read_skill({ skill: "${name}" })\``;
     return hint ? `- ${name}: ${instruction} — ${hint}` : `- ${name}: ${instruction}`;
   });
+  const sections = options.workspaceSections ?? fitWorkspaceGuidance({
+    instructions: options.workspaceInstructions ?? "", skills: options.workspaceSkills ?? [],
+  }, Infinity).sections;
   const promptPrepend = options.promptPrepend?.trim();
   const promptAppend = options.promptAppend?.trim();
 
@@ -102,6 +113,7 @@ export function createPiSystemPrompt(
     "## Available Skills",
     "Pay close attention to these skills — they are curated, battle-tested playbooks and are the preferred way to do a task, not optional reference. Before starting any non-trivial task, scan this list and check whether one applies. Skipping a skill that matches and improvising instead is a common and costly mistake; do not do it. When a task matches a skill, even loosely, call `read_skill` FIRST and follow the result before writing any other code or output; if several could apply, read the most specific one. For a referenced file, call `read_skill` again with the same `skill` and its relative `file` name. Never use the generic file `read` tool for bundled or deployment skills.",
     ...skillLines,
+    sections.catalog,
     ...(promptAppend
       ? [
           "",
@@ -111,6 +123,7 @@ export function createPiSystemPrompt(
         ]
       : []),
     "",
+    sections.instructions,
     `Thread ID: ${context.threadId}`,
     `Workspace ID: ${context.workspaceId}`,
     `Organization ID: ${context.orgId}`,

@@ -108,6 +108,12 @@ describe("code file reducer", () => {
     expect(reduce(conflict, { type: "discard" })).toEqual(ready);
     expect(reduce(dirty, { type: "edit", text: "old" }).dirty).toBe(false);
   });
+  it("drops a draft back to the latest saved file read during a conflict", () => {
+    const conflict = reduce(dirty, { type: "refreshed", file: latest });
+    const cleared = reduce(conflict, { type: "drafts_cleared", latest });
+    expect(cleared).toEqual(reduce(open, { type: "load_success", file: latest }));
+    expect(reduce(open, { type: "drafts_cleared", latest: null })).toBe(open);
+  });
   it("preserves edits on deletion and save errors", () => {
     const saving = reduce(dirty, { type: "save_start" });
     expect(reduce(saving, { type: "save_deleted" })).toMatchObject({

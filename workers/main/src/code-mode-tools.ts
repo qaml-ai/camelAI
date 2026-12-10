@@ -72,6 +72,8 @@ import {
   type ProjectBuildReadinessResult,
 } from "./project-build-readiness";
 import { collectWorkerBundleFromSandbox, findUnexportedDurableObjectClasses, type ProjectBuildSandboxLike } from "./project-worker-bundle";
+import { normalizeNotebookJson } from "./notebook-normalize";
+import { sha256HexOfBytes } from "./project-code-access";
 import { buildNotebookWorkerBundle, resolveNotebookDeployPath } from "./notebook-worker-bundle";
 import {
   ANALYSIS_DEFAULT_DEP_TIMEOUT_MS,
@@ -270,8 +272,15 @@ interface CodeModeMoveEndpoint {
   contentType?: string;
 }
 
+interface CodeModeMoveSource {
+  files: CodeModeMoveFile[];
+  sourceIsDirectory: boolean;
+  directories?: string[];
+}
+
 interface CodeModeMoveFile {
   path: string;
+  deletePath?: string;
   relativePath: string;
   size?: number;
   contentType?: string;
@@ -459,22 +468,9 @@ function bytesToBase64ForMove(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
-// Warn (not block) when a notebook is deployed without any cell outputs — the
-// published report would render code and prose but no charts/tables. Parse
-// failures return true so the deploy proceeds without a misleading warning.
-function notebookHasCellOutputs(notebookBytes: Uint8Array): boolean {
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(notebookBytes)) as { cells?: unknown };
-    const cells = Array.isArray(parsed?.cells) ? parsed.cells : null;
-    if (!cells) return true;
-    return cells.some((cell) => {
-      if (!cell || typeof cell !== "object") return false;
-      const record = cell as { cell_type?: unknown; outputs?: unknown };
-      return record.cell_type === "code" && Array.isArray(record.outputs) && record.outputs.length > 0;
-    });
-  } catch {
-    return true;
-  }
+function notebookHasCellOutputs(text: string): boolean {
+  const notebook = JSON.parse(text) as { cells: { cell_type: string; outputs?: unknown }[] };
+  return notebook.cells.some(cell => cell.cell_type === "code" && Array.isArray(cell.outputs) && cell.outputs.length > 0);
 }
 
 function base64ToBytesForMove(value: string): Uint8Array {
@@ -3115,24 +3111,10 @@ class CodeModeToolsExecutor {
     return { location, path, project, contentType };
   }
 
-  private async collectMoveSourceFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
-    if (source.location === "workspace") return this.collectWorkspaceMoveFiles(source);
-    if (source.location === "project") return this.collectProjectMoveFiles(source);
-    return this.collectR2MoveFiles(source);
-  }
-
-  private async collectWorkspaceMoveFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
-    return this.collectFileStoreMoveFiles(this.workspaceFs, source);
-  }
-
-  private async collectProjectMoveFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
-    return this.collectFileStoreMoveFiles(await this.projectFileStore(source as unknown as Record<string, unknown>), source);
-  }
-
   private async collectFileStoreMoveFiles(
     fileStore: WorkspaceFileStoreLike,
     source: CodeModeMoveEndpoint,
-  ): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
+  ): Promise<CodeModeMoveSource> {
     const path = normalizeDurableWorkspacePath(source.path);
     const exists = await fileStore.exists(path);
     if (!exists.exists) throw new Error(`Path not found: ${path}`);
@@ -3150,15 +3132,20 @@ class CodeModeToolsExecutor {
       .filter((entry) => entry.type === "file")
       .map((entry) => ({
         path: normalizeDurableWorkspacePath(entry.absolutePath),
+        deletePath: joinMoveDestinationPath(source.location, source.path, entry.relativePath),
         relativePath: joinRelativeMovePath(rootName, entry.relativePath),
         size: entry.size,
         contentType: entry.mimeType,
       }))
       .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
-    return { files, sourceIsDirectory: true };
+    const directories = listing.files.filter(entry => entry.type === "directory")
+      .map(entry => joinMoveDestinationPath(source.location, source.path, entry.relativePath));
+    directories.sort((a, b) => b.split("/").length - a.split("/").length);
+    directories.push(source.path);
+    return { files, sourceIsDirectory: true, directories };
   }
 
-  private async collectR2MoveFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
+  private async collectR2MoveFiles(source: CodeModeMoveEndpoint): Promise<CodeModeMoveSource> {
     const target = this.resolveCodeModeR2Path(source as unknown as Record<string, unknown>, { allowDirectory: true });
     if (target.relativePath) {
       const head = await this.env.R2_BUCKET.head(target.key);
@@ -3283,18 +3270,7 @@ class CodeModeToolsExecutor {
     return { path: target.path, bytes: bytes.byteLength };
   }
 
-  private async deleteMoveSource(source: CodeModeMoveEndpoint, files: CodeModeMoveFile[]): Promise<void> {
-    if (source.location === "workspace") {
-      const result = await this.workspaceFs.deleteFile(source.path, { recursive: true });
-      if (!result.success) throw new Error(result.error || `Failed to delete ${source.path}`);
-      return;
-    }
-    if (source.location === "project") {
-      const fileStore = await this.projectFileStore(source as unknown as Record<string, unknown>);
-      const result = await fileStore.deleteFile(source.path, { recursive: true });
-      if (!result.success) throw new Error(result.error || `Failed to delete ${source.path}`);
-      return;
-    }
+  private async deleteR2MoveSource(source: CodeModeMoveEndpoint, files: CodeModeMoveFile[]): Promise<void> {
     const target = this.resolveCodeModeR2Path(source as unknown as Record<string, unknown>, { allowDirectory: true });
     if (target.mount === "uploads") throw new Error("uploads/ is read-only");
     for (const file of files) {
@@ -3325,14 +3301,24 @@ class CodeModeToolsExecutor {
     sourceIsDirectory: boolean,
   ): Promise<void> {
     if (source.location !== destination.location) return;
-    if (source.location === "project" && source.project !== destination.project) return;
+    if (source.location === "project" && projectNameKey(source.project) !== projectNameKey(destination.project)) return;
 
     const sourcePath = await this.comparableMovePath(source);
     const destinationPath = await this.comparableMovePath(destination);
-    const overlaps = sourceIsDirectory
-      ? this.isMovePathEqualOrDescendant(sourcePath, destinationPath)
-      : sourcePath === destinationPath;
-    if (overlaps) {
+    const overlaps = (root: string, target: string) => sourceIsDirectory
+      ? this.isMovePathEqualOrDescendant(root, target)
+      : root === target;
+    let unsafe = overlaps(sourcePath, destinationPath);
+    if (source.location !== "r2") {
+      // Directory copies include their basename. Account for the /workspace alias
+      // applied by the file store to the tool's already-normalized paths.
+      const copyRoot = sourceIsDirectory
+        ? joinMoveDestinationPath(destination.location, destination.path, basenameForMove(sourcePath))
+        : destination.path;
+      const storedDestination = normalizeDurableWorkspacePath(normalizeDurableWorkspacePath(copyRoot));
+      unsafe ||= overlaps(sourcePath, storedDestination) || overlaps(normalizeDurableWorkspacePath(sourcePath), storedDestination);
+    }
+    if (unsafe) {
       throw new Error("move with deleteSource cannot use an equal or descendant destination in the same location");
     }
   }
@@ -3349,13 +3335,18 @@ class CodeModeToolsExecutor {
       this.resolveCodeModeR2Path(destination as unknown as Record<string, unknown>, { allowDirectory: true, requireWritable: true });
     }
 
-    const { files, sourceIsDirectory } = await this.collectMoveSourceFiles(source);
+    const sourceStore = source.location === "workspace" ? this.workspaceFs
+      : source.location === "project" ? await this.projectFileStore(source as unknown as Record<string, unknown>) : undefined;
+    const listing = sourceStore ? await this.collectFileStoreMoveFiles(sourceStore, source) : await this.collectR2MoveFiles(source);
+    const { files, sourceIsDirectory } = listing;
     if (files.length === 0) throw new Error(`No files found at ${source.path}`);
     if (deleteSource) {
+      if (sourceStore && normalizeDurableWorkspacePath(source.path) === "/") throw new Error("Cannot move the root directory");
       await this.assertSafeMoveDeleteDestination(source, destination, sourceIsDirectory);
     }
 
     const copied: Array<{ from: string; to: string; bytes: number }> = [];
+    const copiedSources: { path: string; sha256: string }[] = [];
     let totalBytes = 0;
     const useDestinationAsRoot = sourceIsDirectory || files.length > 1;
     for (const file of files) {
@@ -3382,16 +3373,36 @@ class CodeModeToolsExecutor {
         copied.push({ from: file.path, to: dstTarget.path, bytes: object.size });
         continue;
       }
-      const read = await this.readMoveSourceFile(source, file);
+      // Read raw bytes for a destructive move. Decoding and re-encoding text would strip a UTF-8 BOM.
+      let read: { bytes: Uint8Array; contentType?: string };
+      if (deleteSource && sourceStore) {
+        const result = await sourceStore.readFileStream(file.path);
+        if (!result.success || !result.stream) throw new Error(result.error || `Failed to read ${file.path}`);
+        read = { bytes: new Uint8Array(await new Response(result.stream).arrayBuffer()), contentType: result.mimeType ?? file.contentType };
+        // Preserve the original delete target even when legacy listings alias a workspace-prefixed path.
+        copiedSources.push({ path: file.deletePath ?? source.path, sha256: await sha256HexOfBytes(read.bytes) });
+      } else {
+        read = await this.readMoveSourceFile(source, file);
+      }
       const written = await this.writeMoveDestinationFile(destination, destinationPath, read.bytes, read.contentType);
       totalBytes += written.bytes;
       copied.push({ from: file.path, to: written.path, bytes: written.bytes });
     }
 
-    if (deleteSource) await this.deleteMoveSource(source, files);
+    let keptChanged: string[] = [];
+    let keptDirectories: string[] = [];
+    if (deleteSource) {
+      if (sourceStore) {
+        ({ keptChanged, keptDirectories } = await sourceStore.deleteFilesIfUnchanged(copiedSources, listing.directories ?? []));
+      } else {
+        await this.deleteR2MoveSource(source, files);
+      }
+    }
 
-    const verb = deleteSource ? "Moved" : "Copied";
-    const text = `${verb} ${copied.length} file${copied.length === 1 ? "" : "s"} (${totalBytes} bytes)`;
+    const verb = deleteSource && !keptChanged.length && !keptDirectories.length ? "Moved" : "Copied";
+    let text = `${verb} ${copied.length} file${copied.length === 1 ? "" : "s"} (${totalBytes} bytes)`;
+    if (keptChanged.length) text += `. Kept changed sources: ${keptChanged.join(", ")}`;
+    if (keptDirectories.length) text += `. Kept nonempty directories: ${keptDirectories.join(", ")}`;
     return {
       text,
       content: [{ type: "text", text }],
@@ -3400,6 +3411,7 @@ class CodeModeToolsExecutor {
         destination: { location: destination.location, path: destination.path, project: destination.project ?? null },
         deleteSource,
         files: copied,
+        ...(sourceStore && deleteSource ? { keptChanged, keptDirectories } : {}),
         count: copied.length,
         bytes: totalBytes,
       },
@@ -5275,8 +5287,15 @@ class CodeModeToolsExecutor {
     const notebookBytes = read.encoding === "base64"
       ? base64ToBytesForMove(read.content)
       : new TextEncoder().encode(read.content);
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(notebookBytes);
+      normalizeNotebookJson(text);
+    } catch (error) {
+      throw new Error(`Cannot deploy notebook ${notebookPath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const warnings: string[] = [];
-    if (!notebookHasCellOutputs(notebookBytes)) {
+    if (!notebookHasCellOutputs(text)) {
       warnings.push(
         `${notebookPath} has no cell outputs — run run_notebook before deploying so the published report includes charts and tables.`,
       );

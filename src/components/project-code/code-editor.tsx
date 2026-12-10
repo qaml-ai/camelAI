@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { codeLanguageForPath, detectLineSeparator } from "@/lib/project-code";
+import { codeLanguageForPath, detectLineSeparator, displayCodePath } from "@/lib/project-code";
 import { codeLoadError, CodeEditorSkeleton, CodeViewState } from "./code-view-state";
 
 export type CodeEditorProps = {
@@ -122,7 +122,7 @@ export function CodeEditor({ path, value, readOnly, onChange, onSave }: CodeEdit
                 },
               },
             ]),
-            EditorView.contentAttributes.of({ "aria-label": "Code editor for " + path.split("/").pop() }),
+            EditorView.contentAttributes.of({ "aria-label": "Code editor for " + displayCodePath(path.split("/").pop() ?? path) }),
             separator.of(EditorState.lineSeparator.of(detectLineSeparator(props.current.value))),
             EditorView.updateListener.of((update) => {
               if (update.docChanged && !update.transactions.some((tr) => tr.annotation(external))) {

@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react';
 import { useNavigate, useRevalidator } from 'react-router';
+import { clearAllCodeDrafts } from '@/lib/project-code-drafts';
 import { workspaceLandingDestination } from "@/lib/workspace-location";
 import { resetAllAutocompleteSessions } from '@/hooks/use-chat-autocomplete';
 
@@ -60,6 +61,7 @@ export function useLogout() {
     resetAllAutocompleteSessions();
     try {
       const data = await postJsonAction('/api/auth/logout');
+      clearAllCodeDrafts();
       resetAllAutocompleteSessions();
       if (data.accessLogoutUrl) {
         window.location.assign(data.accessLogoutUrl);

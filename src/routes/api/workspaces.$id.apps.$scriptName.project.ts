@@ -12,7 +12,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const env = getEnv(context);
     const script = await getWorkerScript(env as unknown as AuthEnv, auth.orgId, params.scriptName);
     if (!script || script.workspace_id !== params.id) return codeJson({ error: "App not found" }, 404);
-    const project = script.project_id ? await new WorkspaceFilesystemClient(env, params.id).findProject(script.project_id) : null;
+    const project = script.project_id ? await new WorkspaceFilesystemClient(env, params.id).resolveCodeProject(script.project_id, { byId: true }) : null;
     return codeJson({ project });
   } catch (error) {
     return codeRouteError(error, "Failed to load app project");

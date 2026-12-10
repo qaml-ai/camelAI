@@ -8,7 +8,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   try {
     const auth = await requireWorkspaceAccess(request, context, params.id);
     const env = getEnv(context);
-    const project = await requireCodeProject(new WorkspaceFilesystemClient(env, params.id), params.project);
+    const project = await requireCodeProject(new WorkspaceFilesystemClient(env, params.id), params.project, request);
     const { entries, truncated } = await new ProjectFilesystemClient(env, project.id).codeTree();
     return codeJson({ project, canEdit: auth.canWrite, entries, truncated });
   } catch (error) {

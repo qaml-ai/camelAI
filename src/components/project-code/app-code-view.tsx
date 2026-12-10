@@ -71,6 +71,7 @@ function AppCodeSession({ workspaceId, scriptName, refreshKey, onRequestDeploy }
     <ProjectCodeView
       workspaceId={workspaceId}
       projectRef={project.id}
+      refIsProjectId
       appName={scriptName}
       layout="panel"
       refreshKey={refreshKey}

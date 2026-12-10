@@ -1,3 +1,5 @@
+import { isNotebookPath, normalizeNotebookJson } from "./notebook-normalize";
+
 export const PROJECT_CODE_MAX_FILE_BYTES = 1_048_576;
 export const PROJECT_CODE_TREE_LIMIT = 5_000;
 /** The archive walks further than the tree shows: its own caps decide (files and dirs both count here). */
@@ -22,9 +24,9 @@ export type ProjectCodeReadResult =
 export type ProjectCodeWriteResult =
   | { ok: true; path: string; version: string; size: number; modifiedAt: string }
   | { ok: false; code: "conflict"; currentVersion: string }
-  | { ok: false; code: "project_changed" | "storage_error" | "not_found" | "is_directory" | "symlink" | "binary" | "too_large" | "invalid_path" };
+  | { ok: false; code: "busy" | "invalid_content" | "invalid_notebook" | "project_changed" | "storage_error" | "not_found" | "is_directory" | "symlink" | "binary" | "too_large" | "invalid_path" };
 
-export type ProjectCodeWriteInput = { projectCreatedAt: string; path: string; content: string; baseVersion: string };
+export type ProjectCodeWriteInput = { actorUserId: string; projectId: string; projectCreatedAt: string; path: string; content: string; baseVersion: string };
 export type ProjectCodeArchiveResult =
   | { ok: true; stream: ReadableStream<Uint8Array>; fileCount: number; totalBytes: number }
   | { ok: false; code: "too_large" };
@@ -37,6 +39,14 @@ export function parseProjectCodePath(raw: unknown): string | null {
   if (!parts.length || parts.includes("..")) return null;
   const path = "/" + parts.join("/");
   return path.length <= 1024 ? path : null;
+}
+
+export function validateProjectCodeContent(path: string, content: string) {
+  if (content.includes("\0") || !content.isWellFormed()) return "invalid_content";
+  if (isNotebookPath(path)) {
+    try { normalizeNotebookJson(content); } catch { return "invalid_notebook"; }
+  }
+  return null;
 }
 
 export function isProjectCodeArchiveIgnored(path: string): boolean {

@@ -21,7 +21,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const path = codePath(url.searchParams.get("path"));
     if (!path) return fileError("invalid_path");
     const env = getEnv(context);
-    const project = await requireCodeProject(new WorkspaceFilesystemClient(env, params.id), params.project);
+    const project = await requireCodeProject(new WorkspaceFilesystemClient(env, params.id), params.project, request);
     const result = await new ProjectFilesystemClient(env, project.id).readCodeFileStream(path);
     if (!result.success || !result.stream) {
       if (result.code === "EISDIR") return fileError("is_directory");

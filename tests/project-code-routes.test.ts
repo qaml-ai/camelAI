@@ -4,7 +4,9 @@ import { PROJECT_CODE_MAX_FILE_BYTES } from "../workers/main/src/project-code-ac
 
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
-    findProject = workspace.findProject;
+    resolveCodeProject = workspace.resolveCodeProject;
+    acquireCodeArchiveLease = workspace.acquireCodeArchiveLease;
+    releaseCodeArchiveLease = workspace.releaseCodeArchiveLease;
   },
   ProjectFilesystemClient: class {
     writeCodeFile = project.projectWriteCodeFile;
@@ -15,11 +17,13 @@ vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   },
   projectNameKey: (name: string) => name.toLowerCase().replaceAll(" ", "-"),
 }));
+vi.mock("@/lib/wait-until", () => ({ waitUntil: vi.fn() }));
 vi.mock("@/lib/auth.server", () => ({ getSession: vi.fn() }));
 vi.mock("@/lib/auth-do", () => ({ getWorkerScript: vi.fn(), getWorkspaceAccessContext: vi.fn() }));
 vi.mock("@/routes/api/workspaces.utils", async importOriginal => ({
   ...await importOriginal<typeof import("@/routes/api/workspaces.utils")>(), requireWorkspaceAccess: vi.fn(),
 }));
+import { waitUntil } from "@/lib/wait-until";
 import { getWorkerScript } from "@/lib/auth-do";
 import { requireWorkspaceAccess } from "@/routes/api/workspaces.utils";
 import { loader as tree } from "@/routes/api/workspaces.$id.projects.$project.code";
@@ -28,7 +32,7 @@ import { loader as archive } from "@/routes/api/workspaces.$id.projects.$project
 import { loader as app } from "@/routes/api/workspaces.$id.apps.$scriptName.project";
 import { loader as raw } from "@/routes/api/workspaces.$id.projects.$project.code.raw";
 
-const workspace = { findProject: vi.fn() };
+const workspace = { resolveCodeProject: vi.fn(), acquireCodeArchiveLease: vi.fn(), releaseCodeArchiveLease: vi.fn() };
 const project = { projectWriteCodeFile: vi.fn(), projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadCodeFileStream: vi.fn() };
 const writeDataPoint = vi.fn();
 const context = { cloudflare: { env: {
@@ -55,7 +59,9 @@ function entry(path: string, type = "file", size = 4) {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(requireWorkspaceAccess).mockResolvedValue(auth);
-  workspace.findProject.mockResolvedValue(ref);
+  workspace.resolveCodeProject.mockResolvedValue(ref);
+  workspace.acquireCodeArchiveLease.mockResolvedValue({ ok: true, leaseId: "lease" });
+  workspace.releaseCodeArchiveLease.mockResolvedValue(undefined);
   project.projectWriteCodeFile.mockResolvedValue({ ok: true, ...saved });
 });
 
@@ -82,8 +88,24 @@ describe("project code reads", () => {
     }
   });
 
+  it.each(["", "&by=id"])("uses the requested lookup for every code route (%s)", async query => {
+    const byId = Boolean(query);
+    workspace.resolveCodeProject.mockResolvedValue(byId ? null : "ambiguous");
+    const path = "?path=/x" + query;
+    const responses = [await tree(args(path)), await file(args(path)), await raw(args(path)), await archive(args(path)),
+      await save(args(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }))];
+    for (const res of responses) {
+      expect(res.status).toBe(byId ? 404 : 409);
+      expect(await res.json()).toEqual(byId ? { code: "project_not_found", error: "Project not found" }
+        : { code: "ambiguous_project", error: "More than one project matches this name, so its code can't be shown." });
+    }
+    expect(workspace.resolveCodeProject.mock.calls).toEqual(Array(5).fill([params.project, { byId }]));
+    expect(workspace.acquireCodeArchiveLease).not.toHaveBeenCalled();
+    for (const op of Object.values(project)) expect(op).not.toHaveBeenCalled();
+  });
+
   it("reports missing projects and unexpected storage errors", async () => {
-    workspace.findProject.mockResolvedValueOnce(null);
+    workspace.resolveCodeProject.mockResolvedValueOnce(null);
     const missing = await tree(args());
     expect(missing.status).toBe(404);
     expect(await missing.json()).toEqual({ error: "Project not found", code: "project_not_found" });
@@ -129,7 +151,7 @@ describe("project code reads", () => {
     const res = await file(args("?path=" + path));
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "Invalid file path", code: "invalid_path" });
-    expect(workspace.findProject).not.toHaveBeenCalled();
+    expect(workspace.resolveCodeProject).not.toHaveBeenCalled();
     expect(project.projectReadCodeFile).not.toHaveBeenCalled();
   });
 });
@@ -138,14 +160,92 @@ describe("project code saves", () => {
   it("checks write permission first and passes through the access failure", async () => {
     const denied = Response.json({ error: "Read-only workspace access" }, { status: 403 });
     vi.mocked(requireWorkspaceAccess).mockRejectedValue(denied);
-    expect(await save(put(input))).toBe(denied);
+    const requestArgs = put(input);
+    expect(await save(requestArgs)).toBe(denied);
+    expect((requestArgs as { request: Request }).request.bodyUsed).toBe(false);
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws", { requireWrite: true });
-    expect(workspace.findProject).not.toHaveBeenCalled();
+    expect(workspace.resolveCodeProject).not.toHaveBeenCalled();
     expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
   });
 
+  it.each(["revoked", "changed user"])("rejects access %s during the upload with a fresh admission check", async change => {
+    const readingBody = Promise.withResolvers<void>();
+    let admitted = true;
+    const cache = new WeakMap<Request, typeof auth>();
+    vi.mocked(requireWorkspaceAccess).mockImplementation(async request => {
+      const cached = cache.get(request);
+      if (cached) return cached;
+      if (!admitted) {
+        if (change === "revoked") throw Response.json({ error: "Access revoked" }, { status: 403 });
+        return { ...auth, userId: "other" };
+      }
+      cache.set(request, auth);
+      return auth;
+    });
+    const json = JSON.stringify(input);
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const pending = save(put(null, {
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          body = controller;
+          body.enqueue(new TextEncoder().encode(json.slice(0, -1)));
+        },
+        pull() { readingBody.resolve(); },
+      }, { highWaterMark: 0 }),
+      headers: { "Content-Type": "application/json", Cookie: "session=initial" }, duplex: "half",
+    } as RequestInit));
+    await readingBody.promise;
+    admitted = false;
+    body.enqueue(new TextEncoder().encode(json.slice(-1)));
+    body.close();
+    expect((await pending).status).toBe(403);
+    const calls = vi.mocked(requireWorkspaceAccess).mock.calls;
+    expect(calls).toHaveLength(2);
+    const [first, second] = calls.map(([request]) => request);
+    expect(second).not.toBe(first);
+    expect(second.url).toBe(first.url);
+    expect(second.method).toBe("PUT");
+    expect(second.headers.get("Cookie")).toBe("session=initial");
+    expect(second.body).toBeNull();
+    for (const call of calls) expect(call[3]).toEqual({ requireWrite: true });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["/x", "bad\u0000text", "invalid_content"],
+    ["/x", "\ud800", "invalid_content"],
+    ["/x", "\udc00", "invalid_content"],
+    ["/data.IPYNB", "{}", "invalid_notebook"],
+  ])("rejects invalid proposed bytes before storage %#", async (path, content, code) => {
+    const response = await save(put({ ...input, path, content }));
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({ code, error: code === "invalid_content"
+      ? "This text contains a null character or invalid Unicode, so it can't be saved."
+      : "This notebook isn't valid, so it can't be saved. It must be JSON with a cells array." });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+  });
+
+  it("refuses malformed UTF-8 in the request without storing replacement characters", async () => {
+    const body = new TextEncoder().encode(JSON.stringify({ ...input, content: "~" }));
+    body[body.indexOf(0x7e)] = 0xff;
+    const response = await save(put(null, { body }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ code: "invalid_request" });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+  });
+
+  it("asks the editor to retry a full save queue", async () => {
+    project.projectWriteCodeFile.mockResolvedValue({ ok: false, code: "busy" });
+    const res = await save(put(input));
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("2");
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await res.json()).toEqual({ code: "busy", error: "This file is busy saving other changes. Try again in a moment." });
+  });
+
   it("refuses a missing project before writing any file", async () => {
-    workspace.findProject.mockResolvedValue(null);
+    workspace.resolveCodeProject.mockResolvedValue(null);
     const res = await save(put(input));
     expect(res.status).toBe(404);
     expect(await res.json()).toMatchObject({ code: "project_not_found" });
@@ -204,7 +304,7 @@ describe("project code saves", () => {
     const body = { ...input, content };
     expect(JSON.stringify(body).length).toBeGreaterThan(PROJECT_CODE_MAX_FILE_BYTES * 1.5);
     expect((await save(put(body))).status).toBe(200);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...input, content });
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...input, content, actorUserId: auth.userId, projectId: ref.id });
   });
 
   it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413], ["project_changed", 409]])(
@@ -216,11 +316,11 @@ describe("project code saves", () => {
     },
   );
 
-  it("returns the saved version and records one save event", async () => {
-    const res = await save(put(input));
+  it("returns the saved version and records one save event with server-derived identities", async () => {
+    const res = await save(put({ ...input, actorUserId: "forged", projectId: "other" }));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(saved);
-    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(input);
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...input, actorUserId: auth.userId, projectId: ref.id });
     const points = writeDataPoint.mock.calls.map(([point]) => point);
     const saves = points.filter(point => point.blobs[0] === "project_code_file_saved");
     expect(saves).toHaveLength(1);
@@ -231,12 +331,71 @@ describe("project code saves", () => {
 });
 
 describe("project ZIP and deployed app lookup", () => {
+  it("refuses a capped export before the walk", async () => {
+    workspace.acquireCodeArchiveLease.mockResolvedValue({ ok: false });
+    const res = await archive(args());
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Content-Type")).toBe("text/plain");
+    expect(res.headers.get("Retry-After")).toBe("30");
+    expect(await res.text()).toBe("Too many downloads of this project are running. Try again in a minute.");
+    expect(workspace.acquireCodeArchiveLease).toHaveBeenCalledExactlyOnceWith({ projectId: ref.id, userId: auth.userId });
+    expect(project.projectCodeArchive).not.toHaveBeenCalled();
+    expect(workspace.releaseCodeArchiveLease).not.toHaveBeenCalled();
+  });
+
+  it("cancels the walked archive and releases its lease when access is revoked", async () => {
+    let walked = false;
+    const cancel = vi.fn();
+    const pull = vi.fn();
+    const stream = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    project.projectCodeArchive.mockImplementation(async () => {
+      walked = true;
+      return { ok: true, stream };
+    });
+    const cached = new WeakSet<Request>();
+    vi.mocked(requireWorkspaceAccess).mockImplementation(async request => {
+      if (!cached.has(request) && walked) throw Response.json({ error: "Revoked" }, { status: 403 });
+      cached.add(request);
+      return auth;
+    });
+    const response = await archive(args("?by=id", { headers: { Cookie: "session=initial" } }));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Revoked" });
+    const [first, second] = vi.mocked(requireWorkspaceAccess).mock.calls.map(([request]) => request);
+    expect(second).not.toBe(first);
+    expect(second.url).toBe(first.url);
+    expect(second.method).toBe(first.method);
+    expect(second.headers.get("Cookie")).toBe("session=initial");
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+  });
+
+  it.each(["walk error", "stream error", "cancel"])("releases the lease once on %s", async outcome => {
+    const cancel = vi.fn();
+    if (outcome === "walk error") project.projectCodeArchive.mockRejectedValue(new Error("walk failed"));
+    else project.projectCodeArchive.mockResolvedValue({ ok: true, stream: new ReadableStream({
+      pull(controller) { controller.error(new Error("open failed")); }, cancel,
+    }, { highWaterMark: 0 }) });
+    const response = await archive(args());
+    if (outcome === "walk error") expect(response.status).toBe(500);
+    else {
+      expect(workspace.releaseCodeArchiveLease).not.toHaveBeenCalled();
+      if (outcome === "cancel") {
+        await response.body!.cancel();
+        expect(cancel).toHaveBeenCalledOnce();
+      } else await expect(response.arrayBuffer()).rejects.toThrow("open failed");
+    }
+    expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+  });
+
   it("returns the plain text size error when the project refuses the archive", async () => {
     project.projectCodeArchive.mockResolvedValue({ ok: false, code: "too_large" });
     const res = await archive(args());
     expect(res.status).toBe(413);
     expect(res.headers.get("Content-Type")).toBe("text/plain");
     expect(await res.text()).toBe("This project is too large to download as a zip.");
+    expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
     expect(writeDataPoint).not.toHaveBeenCalled();
   });
 
@@ -251,16 +410,49 @@ describe("project ZIP and deployed app lookup", () => {
     expect(res.headers.get("Content-Security-Policy")).toContain("sandbox");
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(workspace.releaseCodeArchiveLease).not.toHaveBeenCalled();
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes);
+    expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
     expect(writeDataPoint.mock.calls[0][0].blobs[0]).toBe("project_code_archive_exported");
     expect(writeDataPoint.mock.calls[0][0].doubles.slice(3)).toEqual([4, 16]);
+  });
+
+  it("releases an export that fails between downstream reads", async () => {
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { upstream = controller; } });
+    const released = Promise.withResolvers<void>();
+    workspace.releaseCodeArchiveLease.mockImplementation(async () => { released.resolve(); });
+    project.projectCodeArchive.mockResolvedValue({ ok: true, stream, fileCount: 1, totalBytes: 10 });
+    const response = await archive(args());
+    upstream.error(new Error("lost archive stream"));
+    await released.promise;
+    await expect(response.arrayBuffer()).rejects.toThrow("lost archive stream");
+    expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+  });
+
+  it("releases once when cancellation overlaps a pending read", async () => {
+    const reading = Promise.withResolvers<void>();
+    const cancel = vi.fn();
+    const stream = new ReadableStream({
+      pull() { reading.resolve(); }, cancel,
+    }, { highWaterMark: 0 });
+    project.projectCodeArchive.mockResolvedValue({ ok: true, stream, fileCount: 0, totalBytes: 0 });
+    const response = await archive(args());
+    const reader = response.body!.getReader();
+    const pending = reader.read();
+    await reading.promise;
+    await reader.cancel("client closed");
+    expect(await pending).toEqual({ done: true, value: undefined });
+    expect(cancel).toHaveBeenCalledExactlyOnceWith("client closed");
+    expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+    expect(waitUntil).toHaveBeenCalledExactlyOnceWith(expect.any(Promise));
   });
 
   it("resolves workspace access and the project before requesting an archive", async () => {
     vi.mocked(requireWorkspaceAccess).mockRejectedValueOnce(new Response(null, { status: 403 }));
     expect((await archive(args())).status).toBe(403);
-    expect(workspace.findProject).not.toHaveBeenCalled();
-    workspace.findProject.mockResolvedValue(null);
+    expect(workspace.resolveCodeProject).not.toHaveBeenCalled();
+    workspace.resolveCodeProject.mockResolvedValue(null);
     expect((await archive(args())).status).toBe(404);
     expect(project.projectCodeArchive).not.toHaveBeenCalled();
   });
@@ -271,12 +463,12 @@ describe("project ZIP and deployed app lookup", () => {
     expect((await app(args())).status).toBe(404);
     expect((await app(args())).status).toBe(404);
     expect(await (await app(args())).json()).toEqual({ project: null });
-    expect(workspace.findProject).not.toHaveBeenCalled();
+    expect(workspace.resolveCodeProject).not.toHaveBeenCalled();
     expect(await (await app(args())).json()).toEqual({ project: ref });
-    workspace.findProject.mockResolvedValue(null);
+    workspace.resolveCodeProject.mockResolvedValue(null);
     expect(await (await app(args())).json()).toEqual({ project: null });
     expect(getWorkerScript).toHaveBeenCalledWith(context.cloudflare.env, "org", "deployed");
-    expect(workspace.findProject).toHaveBeenCalledWith("p");
+    expect(workspace.resolveCodeProject).toHaveBeenCalledWith("p", { byId: true });
   });
 });
 
@@ -286,7 +478,7 @@ describe("project code raw bytes", () => {
     const res = await raw(args("?path=" + encodeURIComponent("/public/logo.png")));
     expect(res.status).toBe(200);
     expect(project.projectReadCodeFileStream).toHaveBeenCalledWith("/public/logo.png");
-    expect(workspace.findProject).toHaveBeenCalledWith("My App");
+    expect(workspace.resolveCodeProject).toHaveBeenCalledWith("My App", { byId: false });
     expect(res.headers.get("Content-Type")).toBe("image/png");
     expect(res.headers.get("Content-Disposition")).toBe('inline; filename="logo.png"');
     expect(res.headers.get("Content-Security-Policy")).toContain("sandbox");

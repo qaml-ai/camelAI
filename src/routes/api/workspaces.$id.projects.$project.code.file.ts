@@ -2,9 +2,9 @@ import { getEnv, type CloudflareLoadContext } from "@/lib/cloudflare.server";
 import type { Route } from "./+types/workspaces.$id.projects.$project.code.file";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient } from "../../../workers/main/src/workspace-filesystem-do";
 import { recordObservabilityEvent } from "../../../workers/main/src/observability";
-import { PROJECT_CODE_MAX_FILE_BYTES } from "../../../workers/main/src/project-code-access";
+import { PROJECT_CODE_MAX_FILE_BYTES, validateProjectCodeContent } from "../../../workers/main/src/project-code-access";
 import { requireWorkspaceAccess, type WorkspaceAccessAuth } from "./workspaces.utils";
-import { codeJson, codePath, codeRouteError, fileError, requireCodeProject } from "./workspace-project-code.server";
+import { authorizeProjectCodeSave, freshAuthRequest, codeJson, codePath, codeRouteError, fileError, requireCodeProject } from "./workspace-project-code.server";
 
 export async function loader({ request, context, params }: Route.LoaderArgs) {
   try {
@@ -12,7 +12,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const path = codePath(new URL(request.url).searchParams.get("path"));
     if (!path) return fileError("invalid_path");
     const env = getEnv(context);
-    const project = await requireCodeProject(new WorkspaceFilesystemClient(env, params.id), params.project);
+    const project = await requireCodeProject(new WorkspaceFilesystemClient(env, params.id), params.project, request);
     const result = await new ProjectFilesystemClient(env, project.id).readCodeFile(path);
     return result.ok ? codeJson(result.file) : fileError(result.code);
   } catch (error) {
@@ -31,7 +31,7 @@ async function readSaveBody(request: Request) {
   }
 
   const reader = request.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let length = 0;
   let text = "";
   try {
@@ -43,7 +43,10 @@ async function readSaveBody(request: Request) {
         await reader.cancel();
         throw tooLarge();
       }
-      text += decoder.decode(value, { stream: true });
+      try { text += decoder.decode(value, { stream: true }); } catch {
+        await reader.cancel();
+        throw invalidRequest();
+      }
     }
   } finally {
     reader.releaseLock();
@@ -73,7 +76,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       await requireWorkspaceAccess(request, context, params.id);
       return codeJson({ error: "Method not allowed" }, 405);
     }
-    auth = await requireWorkspaceAccess(request, context, params.id, { requireWrite: true });
+    auth = await authorizeProjectCodeSave(request, context, params.id);
     env = getEnv(context);
     const body = await readSaveBody(request);
     size = new TextEncoder().encode(body.content).byteLength;
@@ -86,13 +89,21 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       status = "invalid_path";
       return fileError("invalid_path");
     }
+    const invalid = validateProjectCodeContent(path, body.content);
+    if (invalid) {
+      status = invalid;
+      return fileError(invalid);
+    }
     const workspace = new WorkspaceFilesystemClient(env, params.id);
-    const project = await requireCodeProject(workspace, params.project);
+    const project = await requireCodeProject(workspace, params.project, request);
     if (project.createdAt !== body.projectCreatedAt) {
       status = "project_changed";
       return fileError("project_changed");
     }
+    const admission = await authorizeProjectCodeSave(freshAuthRequest(request), context, params.id);
+    if (admission.userId !== auth.userId) throw codeJson({ error: "User changed during save" }, 403);
     const result = await new ProjectFilesystemClient(env, project.id).writeCodeFile({
+      actorUserId: admission.userId, projectId: project.id,
       path, content: body.content, baseVersion: body.baseVersion, projectCreatedAt: body.projectCreatedAt,
     });
     if (!result.ok) {
@@ -105,7 +116,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     return codeJson({ path: result.path, version: result.version, size: result.size, modifiedAt: result.modifiedAt });
   } catch (error) {
     if (error instanceof Response) {
-      status = ({ 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: auth ? "project_not_found" : "not_found", 413: "too_large" } as Record<number, string>)[error.status] ?? "exception";
+      status = ({ 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: auth ? "project_not_found" : "not_found", 409: "ambiguous_project", 413: "too_large" } as Record<number, string>)[error.status] ?? "exception";
     }
     return codeRouteError(error, "Failed to save project file");
   } finally {

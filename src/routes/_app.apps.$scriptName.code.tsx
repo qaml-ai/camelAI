@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react";
-import { data, useNavigation, useParams, useSubmit } from "react-router";
+import { useEffect, useState, type ReactNode } from "react";
+import { data, useFetcher, useParams } from "react-router";
 import { toast } from "sonner";
 import { ExternalLink, MessageSquarePlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   return {
+    orgId: auth.currentOrg.id,
     scriptName: script.script_name,
     workspaceId: script.workspace_id,
     projectId: script.project_id ?? null,
@@ -72,22 +73,29 @@ export function HydrateFallback() {
 }
 
 export default function AppCodePage({ loaderData }: Pick<Route.ComponentProps, "loaderData">) {
-  const { scriptName, workspaceId, projectId, appUrl } = loaderData;
+  const { orgId, scriptName, workspaceId, projectId, appUrl } = loaderData;
   const { currentWorkspace, workspaces } = useAuthData();
   const { switchWorkspace, isSwitching } = useSwitchWorkspace();
-  const submit = useSubmit();
-  const navigation = useNavigation();
+  const fetcher = useFetcher<{ code?: string; error?: string }>();
   const [pending, setPending] = useState<string | null>(null);
   const target = workspaces?.find((workspace) => workspace.id === workspaceId);
 
+  useEffect(() => {
+    if (fetcher.state !== "idle") return;
+    if (fetcher.data?.code === "stale_scope") toast.error("This page is out of date. Reload it and try again.");
+    else if (typeof fetcher.data?.error === "string") toast.error(fetcher.data.error);
+  }, [fetcher.state, fetcher.data]);
+
   function startChat(message: string) {
-    if (navigation.state !== "idle" && navigation.formData?.get("intent") === "createThreadAndStart") return;
+    if (fetcher.state !== "idle") return;
     const context = buildAppWorkSystemMessage({ scriptName, appUrl, projectId });
-    void submit(
+    void fetcher.submit(
       {
         intent: "createThreadAndStart",
         clientBuildId: APP_BUILD_ID,
         initialTitle: buildAppThreadFallbackTitle(scriptName),
+        scopeOrgId: orgId,
+        scopeWorkspaceId: workspaceId,
         firstMessage: message ? context + "\n\n" + message : context,
         previewApps: scriptName,
       },
@@ -95,6 +103,7 @@ export default function AppCodePage({ loaderData }: Pick<Route.ComponentProps, "
     );
   }
   function requestChat(message = "") {
+    if (fetcher.state !== "idle" || isSwitching) return;
     if (!currentWorkspace) {
       toast.error("No workspace selected");
       return;
@@ -124,6 +133,7 @@ export default function AppCodePage({ loaderData }: Pick<Route.ComponentProps, "
         <ProjectCodeView
           workspaceId={workspaceId}
           projectRef={projectId}
+          refIsProjectId
           appName={scriptName}
           layout="page"
           onRequestDeploy={requestChat}

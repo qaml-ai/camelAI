@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearCodeDraft, loadCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
+import { clearAllCodeDrafts, clearCodeDraft, codeDraftEpoch, loadCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
 
-const location = { workspaceId: "w", projectId: "p", createdAt: "2026-10-01", path: "/src/App.tsx" };
+const location = { userId: "user", workspaceId: "w", projectId: "p", createdAt: "2026-10-01", path: "/src/App.tsx" };
 const draft = { content: "edit", baseVersion: "v1" };
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -12,7 +12,7 @@ afterEach(() => {
 describe("code drafts", () => {
   it("round trips in a scoped session key and clears the draft", () => {
     saveCodeDraft(location, draft);
-    expect(JSON.parse(sessionStorage.getItem("camelai:code-draft:v2:w:p:2026-10-01:/src/App.tsx")!)).toEqual({
+    expect(JSON.parse(sessionStorage.getItem("camelai:code-draft:v3:user:w:p:2026-10-01:/src/App.tsx")!)).toEqual({
       ...draft,
       savedAt: expect.any(Number),
     });
@@ -20,6 +20,25 @@ describe("code drafts", () => {
     expect(loadCodeDraft({ ...location, projectId: "other" })).toBeNull();
     clearCodeDraft(location);
     expect(loadCodeDraft(location)).toBeNull();
+  });
+  it("purges legacy and other users' drafts on load and preserves unrelated storage", () => {
+    sessionStorage.setItem("unrelated", "value");
+    sessionStorage.setItem("camelai:code-draft:v2:w:p:2026-10-01:/src/App.tsx", JSON.stringify(draft));
+    saveCodeDraft({ ...location, userId: "user2" }, draft);
+    saveCodeDraft(location, draft);
+    expect(loadCodeDraft(location)).toMatchObject(draft);
+    expect(Object.keys(sessionStorage).sort()).toEqual([
+      "camelai:code-draft:v3:user:w:p:2026-10-01:/src/App.tsx", "unrelated",
+    ]);
+  });
+  it("invalidates scheduled writes even if they run after storage has been cleared", () => {
+    const before = codeDraftEpoch();
+    saveCodeDraft(location, draft);
+    clearAllCodeDrafts();
+    saveCodeDraft(location, draft, before);
+    expect(sessionStorage.length).toBe(0);
+    saveCodeDraft(location, draft);
+    expect(loadCodeDraft(location)).toMatchObject(draft);
   });
   it("isolates drafts across project recreation with the same id and path", () => {
     saveCodeDraft(location, draft);
@@ -33,6 +52,19 @@ describe("code drafts", () => {
     expect(loadCodeDraft(location)).toBeNull();
     saveCodeDraft(location, { ...draft, content: "a".repeat(1048576) });
     expect(loadCodeDraft(location)?.content.length).toBe(1048576);
+  });
+  it("clears local data when BroadcastChannel and session storage are unavailable", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined);
+    vi.resetModules();
+    const isolated = await import("@/lib/project-code-drafts");
+    isolated.saveCodeDraft(location, draft);
+    isolated.clearAllCodeDrafts();
+    expect(sessionStorage.length).toBe(0);
+    vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => { throw new Error("blocked"); });
+    const epoch = isolated.codeDraftEpoch();
+    isolated.clearAllCodeDrafts();
+    expect(isolated.codeDraftEpoch()).toBe(epoch + 1);
+    expect(isolated.loadCodeDraft(location)).toBeNull();
   });
   it("works without window and with blocked storage", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {

@@ -169,7 +169,7 @@ export async function createV2ThreadAgent(
   context: ChatContextState,
   subject: string,
   model: string,
-  guidance: WorkspaceAgentGuidance,
+  guidance: WorkspaceAgentGuidance | null,
   key = `chiridion-thread-${context.threadId}`,
   keyScope?: string | null,
   options: {
@@ -190,7 +190,7 @@ export async function createV2ThreadAgent(
     body: {
       model,
       ...(wireKeyScope ? { keyScope: wireKeyScope } : keyScope === null ? { keyScope: null } : {}),
-      instructions: runtimeSystemPromptAppend(env, context, guidance, "v2"),
+      ...(guidance && { instructions: runtimeSystemPromptAppend(env, context, guidance, "v2") }),
       builtins: ["codemode", "web_search", "web_fetch", "human"],
       mcpServers: [{ name: RUNTIME_TOOL_SERVER, url, audience: url, auth: { type: "runtime" } }],
       toolIdentity: { subject, context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId } },

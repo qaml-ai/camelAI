@@ -10,7 +10,7 @@
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import { RuntimeApiError, runtimeApi } from "./runtime-api.js";
-import { loadWorkspaceAgentGuidance, runtimeSystemPromptAppend, type RuntimeAgentModel, type WorkspaceAgentGuidance } from "./run-gates.js";
+import { tryLoadWorkspaceAgentGuidance, UNAVAILABLE_WORKSPACE_GUIDANCE, runtimeSystemPromptAppend, type RuntimeAgentModel, type WorkspaceAgentGuidance } from "./run-gates.js";
 import { HOSTED_KEY_SCOPE, hostedModelHeaders } from "./key-scopes.js";
 import { runtimePromptConfiguration } from "./runtime-prompt.js";
 import { v2AgentPath, v2Fetch, v2Json } from "./runtime-v2.js";
@@ -60,10 +60,11 @@ export async function forkRuntimeThread(
     : null;
   let agentId: string | null = null;
   try {
-    const [thread, guidance] = await Promise.all([
+    const [thread, loadedGuidance] = await Promise.all([
       org.getThread(target.threadId),
-      loadWorkspaceAgentGuidance(env, target),
+      tryLoadWorkspaceAgentGuidance(env, target),
     ]);
+    const guidance = loadedGuidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE;
     const subject = thread?.created_by?.trim() || target.userId || null;
     agentId = isV2
       ? await forkV2Agent(env, source.agentId, target, subject, index, guidance)
@@ -75,13 +76,14 @@ export async function forkRuntimeThread(
     if (isV2) {
       await org.pinThreadRuntime(target.threadId, null, "v2");
     }
-    const claim = await org.claimThreadRuntimeAgent(target.threadId, agentId, agentModel
-      ? {
-        model: agentModel.model,
-        keyScope: agentModel.keyScope,
-        configured: { thinkingLevel: agentModel.thinkingLevel, ...runtimePromptConfiguration(guidance.revision) },
-      }
-      : undefined);
+    const claim = await org.claimThreadRuntimeAgent(target.threadId, agentId, {
+      model: agentModel?.model ?? null,
+      keyScope: agentModel?.keyScope ?? null,
+      configured: {
+        ...(agentModel && { thinkingLevel: agentModel.thinkingLevel }),
+        ...runtimePromptConfiguration(guidance.revision),
+      },
+    });
     if (!claim) throw new Error("Thread not found");
     // A retry finds the same agent recorded already: that is this fork.
     if (!claim.claimed && claim.row.agentId !== agentId) throw new Error("The fork already has an agent");

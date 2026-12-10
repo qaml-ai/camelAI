@@ -232,22 +232,33 @@ async function callConfirmedTool(
   try {
     const description = await tools(props).describeDestructiveConfirmation(name, args);
     forget = description?.fingerprint !== undefined;
-    if (description?.fingerprint !== undefined) {
-      const remembered = await org.rememberToolConfirmation(key, description.fingerprint);
-      if (remembered !== description.fingerprint) {
-        return toMcpResult({ ok: true, data: changedToolConfirmation(description.changedMessage) });
+    let confirmedFingerprint: string | undefined;
+    if (description) {
+      let accepted: boolean;
+      try {
+        accepted = await context.confirm(description.question);
+      } catch (error) {
+        if (error instanceof InputRequired && description.fingerprint !== undefined) {
+          await org.rememberToolConfirmation(key, description.fingerprint);
+          forget = false;
+        }
+        throw error;
+      }
+      if (!accepted) {
+        const message = name === "save_workspace_skill" ? "Skill not saved." : "The user declined.";
+        return toMcpResult({ ok: true, data: { success: false, cancelled: true, message } });
+      }
+      if (description.fingerprint !== undefined) {
+        const stored = await org.getToolConfirmation(key);
+        if (stored !== description.fingerprint) {
+          return toMcpResult({ ok: true, data: changedToolConfirmation(description.changedMessage) });
+        }
+        confirmedFingerprint = stored;
       }
     }
-    if (description && !await context.confirm(description.question)) {
-      const message = name === "save_workspace_skill" ? "Skill not saved." : "The user declined.";
-      return toMcpResult({ ok: true, data: { success: false, cancelled: true, message } });
-    }
     return toMcpResult(await tools({
-      ...props, preconfirmed: true, ...(description?.fingerprint !== undefined && { confirmedFingerprint: description.fingerprint }),
+      ...props, preconfirmed: true, confirmedFingerprint,
     }).callToolEnvelope(name, args));
-  } catch (error) {
-    if (error instanceof InputRequired) forget = false;
-    throw error;
   } finally {
     if (forget) await org.forgetToolConfirmation(key);
   }

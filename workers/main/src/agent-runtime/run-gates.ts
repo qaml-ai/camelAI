@@ -38,7 +38,7 @@ import { assertUserLlmUsageAccess, UserLlmUsageLimitError } from "../user-llm-us
 import { sha256Hex } from "../sha256";
 import type { WorkspaceSkillMenuItem } from "../../../../src/lib/workspace-skills";
 import { fitWorkspaceGuidance, PROMPT_BUDGET_MARGIN_CHARS, V1_SYSTEM_PROMPT_APPEND_MAX_CHARS, WORKSPACE_GUIDANCE_PROMPT_MAX_CHARS } from "./workspace-guidance-prompt";
-import { recordObservabilityEvent } from "../observability";
+import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { createPiSystemPrompt } from "../pi-system-prompt";
 import { appAgentsAvailable } from "./app-agents-availability";
 import { resolveAgentSkillCatalog } from "../selfhost-agent-pack";
@@ -229,8 +229,27 @@ export async function loadWorkspaceAgentGuidance(env: ChatEnv, context: ChatCont
   return { instructions, skills, revision: hash ? `${generation}:${hash}` : null };
 }
 
+// A new agent still needs the base prompt when guidance is unavailable.
+export const UNAVAILABLE_WORKSPACE_GUIDANCE: WorkspaceAgentGuidance = { instructions: "", skills: [], revision: "stale" };
+
+export async function tryLoadWorkspaceAgentGuidance(
+  env: ChatEnv, context: ChatContextState, withDeadline?: <T>(read: Promise<T>) => Promise<T>,
+): Promise<WorkspaceAgentGuidance | null> {
+  try {
+    const read = loadWorkspaceAgentGuidance(env, context);
+    return await (withDeadline ? withDeadline(read) : read);
+  } catch {
+    recordErrorEvent(env, {
+      event: "workspace_guidance_load_failed", component: "runtime_thread", operation: "prepare", status: "unavailable",
+      threadId: context.threadId, workspaceId: context.workspaceId, orgId: context.orgId, userId: context.userId,
+      error: "Could not load workspace agent guidance",
+    });
+    return null;
+  }
+}
+
 export interface PreparedRuntimeRun extends RuntimeRunConfig {
-  workspaceGuidance: WorkspaceAgentGuidance;
+  workspaceGuidance: WorkspaceAgentGuidance | null;
   threadModel: LlmModel;
   thinkingLevel: RuntimeAgentModel["thinkingLevel"];
   fallback: ThreadModelFallback | null;
@@ -325,7 +344,7 @@ export async function prepareThreadRuntimeRun(
     timed(timings, "keyScope", keyScope),
     timed(timings, "credit", credit),
     timed(timings, "limits", limits),
-    timed(timings, "guidance", () => loadWorkspaceAgentGuidance(env, context)),
+    timed(timings, "guidance", () => tryLoadWorkspaceAgentGuidance(env, context)),
   ]);
   const budgets = [...(creditLeft !== null ? [creditLeft] : []), ...userHeadroom];
   return {

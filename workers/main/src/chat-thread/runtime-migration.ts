@@ -31,7 +31,7 @@ import { Buffer } from "node:buffer";
 import { RuntimeApiError, provisionedAgentId, retryAfterMs, runtimeApi, runtimeUrl } from "../agent-runtime/runtime-api.js";
 import { createV2ThreadAgent, v2AgentPath, v2Json } from "../agent-runtime/runtime-v2.js";
 import { V2_ARCHIVE_DIR, importV2History, toV2ImportMessages, type DoHistorySeedResult } from "../agent-runtime/v2-history.js";
-import { loadWorkspaceAgentGuidance, runtimeSystemPromptAppend, type RuntimeAgentModel, type WorkspaceAgentGuidance } from "../agent-runtime/run-gates.js";
+import { tryLoadWorkspaceAgentGuidance, UNAVAILABLE_WORKSPACE_GUIDANCE, runtimeSystemPromptAppend, type RuntimeAgentModel, type WorkspaceAgentGuidance } from "../agent-runtime/run-gates.js";
 import { runtimePromptConfiguration } from "../agent-runtime/runtime-prompt.js";
 import {
   ARCHIVE_FILE_NAME,
@@ -386,7 +386,7 @@ export class ChatThreadRuntimeMigration {
       // Nothing here holds the history while it is sent: createAgent keeps only its bytes.
       const held = { messages: withImportNote(converted.messages, archived) };
       converted.messages = [];
-      const guidance = await withTimeout(loadWorkspaceAgentGuidance(this.deps.env, context));
+      const guidance = await tryLoadWorkspaceAgentGuidance(this.deps.env, context, withTimeout) ?? UNAVAILABLE_WORKSPACE_GUIDANCE;
       const agentId = await this.createAgent(leaseId, request, held, guidance);
       if (!agentId) return { status: "failed", error: "the move's lease ran out" };
       const archive = archived ? await this.archive(leaseId, agentId) : null;

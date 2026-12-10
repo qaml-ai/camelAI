@@ -6,6 +6,9 @@ import {
 } from "../src/agent-runtime/workspace-guidance-prompt";
 import { createPiSystemPrompt } from "../src/pi-system-prompt";
 
+import { RUNTIME_PROMPT_PREAMBLE } from "../src/agent-runtime/runtime-prompt";
+import { resolveAgentSkillCatalog } from "../src/selfhost-agent-pack";
+
 const context = { orgId: "org", workspaceId: "workspace", threadId: "thread", userId: null, userEmail: null, userName: null };
 const empty = { instructions: "", skills: [], revision: null };
 const maximum = {
@@ -18,6 +21,15 @@ const maximum = {
 };
 
 describe("workspace guidance prompt budgets", () => {
+  it.each([undefined, "v2"] as const)("keeps the base prompt identical for empty guidance (%s)", version => {
+    const env = { APP_AGENTS_AVAILABLE: "1" } as ChatEnv;
+    const base = createPiSystemPrompt(context, resolveAgentSkillCatalog(env));
+    const scratch = version === "v2"
+      ? "\n\nOn camelRun v2, use codemode's fs.readFile, fs.writeFile and fs.readdir for the thread's scratch workspace." : "";
+    expect(RUNTIME_PROMPT_PREAMBLE).not.toContain("save_workspace_skill");
+    expect(runtimeSystemPromptAppend(env, context, empty, version)).toBe(RUNTIME_PROMPT_PREAMBLE + scratch + "\n\n" + base);
+  });
+
   it.each([
     [24_000, "full"], [12_000, "no_descriptions"], [10_000, "truncated_catalog"],
     [2000, "truncated_instructions"], [300, "omitted"],

@@ -159,6 +159,16 @@ describe("ChatThreadRuntimeMigration", () => {
     expect(await h.migration.migrate({ context, subject: "u1", agentModel })).toEqual({ status: "skipped", reason: "moved" });
   });
 
+  it("migrates with the base prompt and marks guidance stale when the read fails", async () => {
+    const h = harness();
+    h.org.getWorkspaceAgentGuidance.mockRejectedValueOnce(new Error("read failed"));
+    expect(await h.migration.migrate({ context, subject: "u1", agentModel })).toMatchObject({ status: "migrated" });
+    expect((await createBody()).systemPromptAppend).toContain("Thread ID: t1");
+    expect(h.org.claimThreadRuntimeAgent).toHaveBeenCalledWith("t1", "agt_new", expect.objectContaining({
+      configured: expect.objectContaining({ workspaceGuidance: "stale" }),
+    }), "v1");
+  });
+
   it("holds the thread while it moves", async () => {
     const h = harness();
     let release!: () => void;

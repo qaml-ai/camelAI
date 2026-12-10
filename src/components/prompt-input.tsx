@@ -32,7 +32,7 @@ import type {
 import type { RecentModelScope } from '@/lib/recent-model';
 import type { AtMentionEntity, LlmModel } from '@/types';
 import { AtMentionMenu, mentionItemValue } from '@/components/at-mention-menu';
-import { ComposerSlashCommandsContext, SlashCommandMenu, slashItemValue, type SlashMenuItem } from '@/components/slash-command-menu';
+import { ComposerSlashCommandsContext, SlashCommandMenu, slashItemToken, slashItemValue, type SlashMenuItem } from '@/components/slash-command-menu';
 import { composerSlashQuery, matchComposerSlashCommands } from '@/lib/slash-commands';
 import { ComposerMentionDecorations } from '@/components/at-mention-menu/composer-mention-overlay';
 import { rankWorkspaceSkills } from '@/lib/workspace-skill-menu';
@@ -347,13 +347,11 @@ export function PromptInput({
   }, [value]);
 
   function insertSlashItem(item: SlashMenuItem) {
-    if ('command' in item) {
-      insertToken(0, value.length, item.insertText);
-    } else if (slashTrigger) {
-      // Reuse an existing space and keep any remaining text after the token.
-      const end = slashTrigger.end + (value[slashTrigger.end] === ' ' ? 1 : 0);
-      insertToken(0, end, `/${item.name} `);
-    }
+    if (!slashTrigger) return;
+    const { end } = slashTrigger;
+    const separator = value.slice(end, end + 1);
+    const completion = 'command' in item ? item.insertText : `/${item.name} `;
+    insertToken(0, end + separator.length, completion.trimEnd() + (separator || ' '));
   }
 
   const isAutocompleteEnabled = Boolean(
@@ -400,7 +398,11 @@ export function PromptInput({
         setActiveSlashValue(slashItemValue(slashItems[index]!));
         return;
       }
-      if (e.key === 'Tab' || (e.key === 'Enter' && (
+      // The token is already this item and the draft goes on after it: Enter sends
+      // the draft as typed. A bare token still completes (`/goal` -> `/goal `), as before.
+      const exact = value.slice(0, slashTrigger.end) === slashItemToken(activeSlashItem)
+        && value.slice(slashTrigger.end).trim() !== '';
+      if (e.key === 'Tab' || (e.key === 'Enter' && !exact && (
         'command' in activeSlashItem || navigatedSlashMenu.current || activeSlashItem.name.startsWith(slashTrigger.query)
       ))) {
         e.preventDefault();

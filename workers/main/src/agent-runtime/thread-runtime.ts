@@ -34,7 +34,8 @@ import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry
 import { RuntimeApiError, runtimeApi, runtimeUrl } from "./runtime-api";
 import { attachV2Uploads, createV2ThreadAgent, isV2NativeImageContentType, v2AgentPath, v2Json, type V2Run } from "./runtime-v2";
 import {
-  loadWorkspaceAgentGuidance,
+  tryLoadWorkspaceAgentGuidance,
+  UNAVAILABLE_WORKSPACE_GUIDANCE,
   prepareThreadRuntimeRun,
   resolveThreadRuntimeRoute,
   RuntimeRunRefused,
@@ -155,35 +156,24 @@ export async function ensureLegacyThreadPromotedToV2(
   thinkingLevel ||= model === CAMEL_CODE_RUNTIME_MODEL ? "low" : "medium";
   const v1AgentId = row.agentId?.startsWith("client_") ? row.agentId : null;
   const agentKey = v1AgentId ? `chiridion-thread-${context.threadId}-v2` : `chiridion-thread-${context.threadId}`;
-  const guidance = preparedRun?.workspaceGuidance ?? await loadWorkspaceAgentGuidance(env, context);
-  const agentId = await createV2ThreadAgent(
-    env,
-    context,
-    subject,
-    model,
-    guidance,
-    agentKey,
-    v2WireKeyScope(keyScope),
-  );
-  // The v1 agent's own history went with v1. What ChatThreadDO still holds
-  // (the thread up to its move to v1) seeds the v2 agent, so the thread is
-  // not promoted empty; the row records what was seeded (the repair path
-  // finds the ones that were not).
-  const historySeed = await seedV2AgentHistory(env, context, agentId, "promote");
-  const promoted = await onceMore("promote_v2", () =>
-    org.promoteLegacyThreadToV2(context.threadId, {
-      agentId,
-      model,
-      keyScope,
+  const compactThresholdTokens = v2CompactThresholdTokens(model);
+  const guidance = preparedRun ? preparedRun.workspaceGuidance : await tryLoadWorkspaceAgentGuidance(env, context);
+  const promoted = await applyRuntimeGuidance(env, context, guidance, async snapshot => {
+    const agentId = await createV2ThreadAgent(
+      env, context, subject, model, snapshot ?? UNAVAILABLE_WORKSPACE_GUIDANCE, agentKey, v2WireKeyScope(keyScope),
+    );
+    // Seed the v2 agent with the history ChatThreadDO still holds from before the move to v1.
+    const historySeed = await seedV2AgentHistory(env, context, agentId, "promote");
+    return {
+      agentId, model, keyScope, runtimeVersion: "v2",
       configured: {
-        thinkingLevel,
-        ...runtimePromptConfiguration(guidance.revision),
-        agentKey,
-        historySeed,
+        thinkingLevel, agentKey, historySeed,
+        ...(compactThresholdTokens !== undefined && { compactThresholdTokens }),
         ...(v1AgentId ? { migratedFromV1AgentId: v1AgentId } : {}),
       },
-    }));
-  return promoted ?? { ...row, runtimeVersion: "v2", agentId, model, keyScope };
+    };
+  }, "promote");
+  return promoted.row;
 }
 
 /**
@@ -244,12 +234,6 @@ function orgStub(env: ChatEnv, orgId: string) {
     getThreadRuntime(threadId: string): Promise<ThreadRuntimeRecord | null>;
     pinThreadRuntime(threadId: string, pendingFirstMessage?: string | null, version?: "v1" | "v2"): Promise<boolean>;
     clearThreadPendingFirstMessage(threadId: string): Promise<void>;
-    promoteLegacyThreadToV2(threadId: string, update: {
-      agentId: string;
-      model: string | null;
-      keyScope: string | null;
-      configured?: Record<string, unknown> | null;
-    }): Promise<ThreadRuntimeRecord | null>;
     getWorkspaceIntegrations(workspaceId: string, capability: string): Promise<Parameters<typeof applyMentionContext>[1]["integrations"]>;
   };
 }
@@ -324,9 +308,9 @@ async function withMentions(env: ChatEnv, context: ChatContextState, safe: strin
   return applyMentionContext(safe, { integrations, projects }).content;
 }
 
-function modelText(content: string, invocationText: string, guidance: WorkspaceAgentGuidance): string {
+function modelText(content: string, invocationText: string, guidance: WorkspaceAgentGuidance | null): string {
   const invocation = parseSkillInvocation(invocationText);
-  if (!invocation || !guidance.skills.some(skill => skill.name === invocation.name)) return content;
+  if (!invocation || !guidance?.skills.some(skill => skill.name === invocation.name)) return content;
   const { name } = invocation;
   return [
     content,
@@ -362,36 +346,50 @@ async function rememberAgentThread(env: ChatEnv, agentId: string, context: ChatC
   })).catch((error: unknown) => console.error("[runtime-thread] failed to remember an agent's thread", error));
 }
 
-type ConfiguredThreadAgent = { agentId: string; guidance: WorkspaceAgentGuidance };
+type ConfiguredThreadAgent = { agentId: string; guidance: WorkspaceAgentGuidance | null };
+type GuidanceApplyTarget = "create" | "claim" | "promote" | { row: ThreadRuntimeRecord; modelConfigurationChanged: boolean };
 
-// Fork, migration and promotion create one-off agents and record their initial
-// guidance with their existing claim protocol. Sends and prewarms can upsert
-// the same agent, so they complete their ticket together with the row write.
+// Any write that installs instructions on a shared agent completes its ticket with the row write.
 async function applyRuntimeGuidance(
-  env: ChatEnv, context: ChatContextState, guidance: WorkspaceAgentGuidance,
-  write: (guidance: WorkspaceAgentGuidance) => Promise<ThreadRuntimeAgentUpdate>, claimOnly = false,
-): Promise<ConfiguredThreadAgent> {
+  env: ChatEnv, context: ChatContextState, guidance: WorkspaceAgentGuidance | null,
+  write: (guidance: WorkspaceAgentGuidance | null) => Promise<ThreadRuntimeAgentUpdate>,
+  target: GuidanceApplyTarget,
+): Promise<ConfiguredThreadAgent & { row: ThreadRuntimeRecord }> {
   const org = env.ORG.get(env.ORG.idFromName(context.orgId));
-  const begin = (snapshot: WorkspaceAgentGuidance) =>
-    org.beginGuidanceApply(context.threadId, Number.parseInt(snapshot.revision ?? "0", 10));
-  let apply = await begin(guidance);
-  if (!apply.proceed) {
-    guidance = await loadWorkspaceAgentGuidance(env, context);
-    apply = await begin(guidance);
-    if (!apply.proceed) throw new RuntimeApiError("The workspace guidance changed again. Retry the message.", 409, "runtime_changed");
-  }
+  let row: ThreadRuntimeRecord | null | undefined;
+  for (let attempt = 0; ; attempt++) {
+    if (guidance === null && typeof target === "object") {
+      row = target.modelConfigurationChanged
+        ? await org.setThreadRuntimeModelConfiguration(context.threadId, await write(null))
+        : target.row;
+      break;
+    }
 
-  let update: ThreadRuntimeAgentUpdate;
-  try {
-    update = await write(guidance);
-  } catch (error) {
-    await org.endGuidanceApply(context.threadId, apply.ticket);
-    throw error;
+    // Creates must install the base prompt even when its workspace revision is unknown.
+    const generation = guidance ? Number.parseInt(guidance.revision ?? "0", 10) : null;
+    const apply = await org.beginGuidanceApply(context.threadId, generation);
+    if (!apply.proceed) {
+      if (attempt > 0) throw new RuntimeApiError("The workspace guidance changed again. Retry the message.", 409, "runtime_changed");
+      guidance = await tryLoadWorkspaceAgentGuidance(env, context);
+      continue;
+    }
+
+    let update: ThreadRuntimeAgentUpdate;
+    try {
+      update = await write(guidance);
+    } catch (error) {
+      await org.endGuidanceApply(context.threadId, apply.ticket);
+      throw error;
+    }
+    const revision = (guidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE).revision;
+    update.configured = { ...update.configured, ...runtimePromptConfiguration(revision) };
+    const mode = target === "claim" || target === "promote" ? target : "set";
+    const finish = () => org.endGuidanceApply(context.threadId, apply.ticket, update, mode);
+    row = (target === "promote" ? await onceMore("promote_v2", finish) : await finish()).row;
+    break;
   }
-  update.configured = { ...update.configured, ...runtimePromptConfiguration(guidance.revision) };
-  const { recorded } = await org.endGuidanceApply(context.threadId, apply.ticket, update, claimOnly);
-  if (recorded === false) throw new RuntimeApiError("The chat runtime changed. Refresh and retry the message.", 409, "runtime_changed");
-  return { agentId: update.agentId, guidance };
+  if (!row?.agentId) throw new RuntimeApiError("The chat runtime changed. Refresh and retry the message.", 409, "runtime_changed");
+  return { agentId: row.agentId, guidance, row };
 }
 
 /**
@@ -411,7 +409,7 @@ async function createThreadAgent(
   return applyRuntimeGuidance(env, context, run.workspaceGuidance, async guidance => {
     const made = madeConfiguration(run);
     if (runtimeVersion === "v2") {
-      const agentId = await createV2ThreadAgent(env, context, subject, run.model, guidance, undefined, run.keyScope);
+      const agentId = await createV2ThreadAgent(env, context, subject, run.model, guidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE, undefined, run.keyScope);
       return { ...made, agentId, runtimeVersion, configured: { ...made.configured, agentKey: v2ThreadAgentKey(context.threadId) } };
     }
     const runLimits = runtimeRunLimits(run.model);
@@ -425,14 +423,14 @@ async function createThreadAgent(
       ...(run.modelHeaders ? { modelHeaders: run.modelHeaders } : {}),
       thinkingLevel: run.thinkingLevel,
       ...(runLimits ? { runLimits } : {}),
-      systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance),
+      systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE),
       fileTools: false,
       ...(subject ? { subject } : {}),
       context: { org: context.orgId, workspace: context.workspaceId, thread: context.threadId },
     }, { "Idempotency-Key": `thread_${context.threadId}` }) as { id?: unknown };
     if (typeof created?.id !== "string") throw new Error("Agent runtime returned no agent id");
     return { ...made, agentId: created.id };
-  }, claimOnly);
+  }, claimOnly ? "claim" : "create");
 }
 
 /**
@@ -520,8 +518,8 @@ async function ensureConfiguredAgent(
   if (!row.agentId) return createThreadAgent(env, context, run, row.runtimeVersion);
   const id = row.agentId;
   const current = { agentId: id, guidance: run.workspaceGuidance };
-  const promptChanged = row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION
-    || (row.configured?.workspaceGuidance ?? null) !== run.workspaceGuidance.revision;
+  const promptChanged = run.workspaceGuidance !== null && (row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION
+    || (row.configured?.workspaceGuidance ?? null) !== run.workspaceGuidance.revision);
   if (row.runtimeVersion === "v2") {
     // camelCode's context cap (v2CompactThresholdTokens): an agent made before
     // chiridion sent it gets it on its next send; one that leaves camelCode
@@ -529,7 +527,8 @@ async function ensureConfiguredAgent(
     const recordedThreshold = typeof row.configured?.compactThresholdTokens === "number" ? row.configured.compactThresholdTokens : undefined;
     const threshold = v2CompactThresholdTokens(run.model);
     const thresholdChanged = recordedThreshold !== threshold;
-    if (row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || promptChanged || thresholdChanged) {
+    const modelConfigurationChanged = row.model !== run.model || (row.keyScope ?? null) !== (run.keyScope ?? null) || thresholdChanged;
+    if (modelConfigurationChanged || promptChanged) {
       const clearScope = Boolean(v2WireKeyScope(row.keyScope)) && !v2WireKeyScope(run.keyScope);
       // PUT under the key the agent was made with: the row's, or (a row from
       // before rows recorded it, such as a recovered thread's `-v1rec-<ms>`)
@@ -570,7 +569,7 @@ async function ensureConfiguredAgent(
           configured: { ...carriedConfiguration(row), ...made.configured, agentKey: key },
           runtimeVersion: "v2",
         };
-      });
+      }, { row, modelConfigurationChanged });
     }
     return current;
   }
@@ -582,7 +581,8 @@ async function ensureConfiguredAgent(
   const { spendLimitUsd: agentLimit, spendLimitSetAt: _setAt, workspaceGuidance: _oldGuidance, ...configured } = row.configured ?? {};
   // A limit an earlier release set on the agent itself (each run carries its own now).
   const limitLeft = agentLimit !== undefined && agentLimit !== null;
-  if (!modelChanged && !scopeChanged && !limitLeft && !promptChanged) return current;
+  const modelConfigurationChanged = modelChanged || scopeChanged || limitLeft;
+  if (!modelConfigurationChanged && !promptChanged) return current;
   if (await timed(timings, "activity", () => retriedRequest(env, id, requestId))) return current;
   return applyRuntimeGuidance(env, context, run.workspaceGuidance, async guidance => {
     await timed(timings, "patch", () => runtimeApi(env, "PATCH", `/v1/agents/${encodeURIComponent(id)}/configuration`, {
@@ -591,7 +591,7 @@ async function ensureConfiguredAgent(
       ...(modelChanged ? { model: run.model, thinkingLevel: run.thinkingLevel } : {}),
       ...(limitsChanged ? { runLimits: runtimeRunLimits(run.model) } : {}),
       ...(scopeChanged ? { keyScope: run.keyScope, modelHeaders: run.modelHeaders } : {}),
-      systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance),
+      ...(guidance && { systemPromptAppend: runtimeSystemPromptAppend(env, context, guidance) }),
     }));
     return {
       agentId: id,
@@ -602,7 +602,7 @@ async function ensureConfiguredAgent(
         thinkingLevel: modelChanged ? run.thinkingLevel : row.configured?.thinkingLevel ?? run.thinkingLevel,
       },
     };
-  });
+  }, { row, modelConfigurationChanged });
 }
 
 /**

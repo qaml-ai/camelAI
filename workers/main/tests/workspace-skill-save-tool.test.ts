@@ -122,7 +122,7 @@ describe("save_workspace_skill", () => {
       return (await response.json() as { result: { structuredContent?: unknown } }).result;
     };
     const remembered = () => runInDurableObject(org, (_instance, state) => state.storage.kv.get("tool-confirmation:" + key) ?? null);
-    return { call, org, props, remembered };
+    return { call, org, props, remembered, key };
   }
 
   it("leaves the workspace empty when the user declines through MCP", async () => {
@@ -138,6 +138,21 @@ describe("save_workspace_skill", () => {
 
   const changed = { success: false, cancelled: true, changed: true, message: "The skill changed while you were confirming. Ask the user again." };
   const accept = { inputResponses: { input_1: { action: "accept", content: {} } } };
+
+  it.each(["missing", "expired"])("refuses an accepted answer with a %s fingerprint", async state => {
+    const { call, org, props, key, remembered } = await confirmedCall();
+    if (state === "expired") {
+      expect(await call()).toMatchObject({ resultType: "input_required" });
+      expect(await org.getToolConfirmation(key)).toBe("create");
+      await runInDurableObject(org, (_instance, state) => {
+        state.storage.kv.put("tool-confirmation:" + key, { fingerprint: "create", expires: Date.now() - 1 });
+      });
+    }
+    expect(await org.getToolConfirmation(key)).toBeNull();
+    expect((await call(accept)).structuredContent).toEqual(changed);
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+    expect(await remembered()).toBeNull();
+  });
 
   it.each(["create", "replace"] as const)("refuses a changed %s on the resumed call and at the tool itself", async mode => {
     const { call, props, org, remembered } = await confirmedCall();

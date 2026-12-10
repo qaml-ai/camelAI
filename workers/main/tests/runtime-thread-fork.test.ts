@@ -83,6 +83,16 @@ describe("forkRuntimeThread", () => {
     });
   });
 
+  it("forks with base instructions and marks guidance stale when the read fails", async () => {
+    const { env, org } = fakeEnv();
+    org.getWorkspaceAgentGuidance.mockRejectedValueOnce(new Error("read failed"));
+    expect((await forkRuntimeThread(env, { source: SOURCE, target, forkEntryId: "rt:3" })).status).toBe("forked");
+    expect(forkCall()[3].systemPromptAppend).toContain("Thread ID: fork1");
+    expect(org.claimThreadRuntimeAgent).toHaveBeenCalledWith("fork1", "agt_fork", expect.objectContaining({
+      configured: expect.objectContaining({ workspaceGuidance: "stale" }),
+    }));
+  });
+
   it("gives a fork of a hosted thread the hosted model headers for its own thread", async () => {
     await forkRuntimeThread(fakeEnv().env, { source: { ...SOURCE, keyScope: "hosted", configured: { thinkingLevel: "high" } }, target, forkEntryId: "rt:3" });
     expect(forkCall()[3]).toMatchObject({ modelHeaders: hostedModelHeaders(target) });

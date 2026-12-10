@@ -7763,6 +7763,11 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return fingerprint;
   }
 
+  async getToolConfirmation(key: string): Promise<string | null> {
+    const entry = this.ctx.storage.kv.get<{ fingerprint: string; expires: number }>("tool-confirmation:" + key);
+    return entry && entry.expires > Date.now() ? entry.fingerprint : null;
+  }
+
   async forgetToolConfirmation(key: string): Promise<void> {
     this.ctx.storage.kv.delete("tool-confirmation:" + key);
   }
@@ -10075,36 +10080,51 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     );
   }
 
-  beginGuidanceApply(threadId: string, revision: number) {
+  beginGuidanceApply(threadId: string, revision: number | null) {
     const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, revision);
     // Invalidate before issuing the write, including if its response is lost.
     if (begin.proceed) this.#recordGuidanceRevision(threadId, "stale");
     return begin;
   }
 
-  endGuidanceApply(threadId: string, ticket: string, update?: ThreadRuntimeAgentUpdate, claimOnly = false) {
-    // Finish and record in the same transaction. The row may under-report the
-    // runtime's guidance (one extra reconfigure), but must never over-report it.
+  endGuidanceApply(threadId: string, ticket: string, update?: ThreadRuntimeAgentUpdate, mode: "set" | "claim" | "promote" = "set") {
+    // Finish and record in the same transaction. A contended writer can only mark the row stale.
     return this.ctx.storage.transactionSync(() => {
       const clean = workspaceGuidance.endGuidanceApply(this.ctx.storage.kv, threadId, ticket);
-      if (update) {
-        if (!clean) update.configured = { ...update.configured, workspaceGuidance: "stale" };
-        if (claimOnly) {
-          const claim = this.claimThreadRuntimeAgent(threadId, update.agentId, update, update.runtimeVersion);
-          // A prewarm can upsert an agent that a concurrent send already claimed.
-          if (!claim?.claimed) return { clean, recorded: false };
-          const applied = update.configured?.workspaceGuidance;
-          if (claim.row.configured?.workspaceGuidance !== applied) {
-            this.#recordGuidanceRevision(threadId, typeof applied === "string" ? applied : null);
-          }
-        } else if (!this.setThreadRuntimeAgent(threadId, update)) {
-          return { clean, recorded: false };
-        }
-      } else if (!clean) {
-        this.#recordGuidanceRevision(threadId, "stale");
+      if (!update) {
+        if (!clean) this.#recordGuidanceRevision(threadId, "stale");
+        return { clean };
       }
-      return { clean };
+      if (!clean) update.configured = { ...update.configured, workspaceGuidance: "stale" };
+      let row: ThreadRuntimeRecord | null;
+      if (mode === "promote") {
+        row = this.promoteLegacyThreadToV2(threadId, update);
+      } else if (mode === "claim") {
+        const claim = this.claimThreadRuntimeAgent(threadId, update.agentId, update, update.runtimeVersion);
+        row = claim?.claimed ? claim.row : null;
+      } else {
+        row = this.setThreadRuntimeAgent(threadId, update);
+      }
+      // A prewarm or promotion can upsert the same agent a concurrent caller already claimed.
+      const applied = update.configured?.workspaceGuidance;
+      if (row?.agentId === update.agentId && row.configured?.workspaceGuidance !== applied) {
+        this.#recordGuidanceRevision(threadId, typeof applied === "string" ? applied : null);
+        row = this.getThreadRuntime(threadId);
+      }
+      return { clean, row };
     });
+  }
+
+  /** A reconfiguration that omitted instructions keeps the latest recorded prompt, even across a concurrent apply. */
+  setThreadRuntimeModelConfiguration(threadId: string, update: ThreadRuntimeAgentUpdate) {
+    const row = this.getThreadRuntime(threadId);
+    if (row?.agentId !== update.agentId) return null;
+    const configured = { ...update.configured };
+    for (const key of ["promptVersion", "workspaceGuidance"]) {
+      if (row.configured && Object.hasOwn(row.configured, key)) configured[key] = row.configured[key];
+      else delete configured[key];
+    }
+    return this.setThreadRuntimeAgent(threadId, { ...update, configured });
   }
 
   setThreadScratchVolume(threadId: string, agentId: string, volumeId: string) {

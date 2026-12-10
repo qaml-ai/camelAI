@@ -93,14 +93,14 @@ afterEach(() => {
 const testEmail = () => `rt-turn-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`;
 
 /** A BYOK (Anthropic) org with one runtime thread. */
-async function runtimeThread() {
+async function runtimeThread(version: "v1" | "v2" = "v1") {
   const { userId } = await createUser(testEnv, testEmail(), "password123", "Runtime Sender");
   const { org, defaultWorkspaceId } = await createOrg(testEnv, "Runtime Org", userId);
   const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
   const encrypted = await encryptCredentials({ api_key: "sk-ant-test" }, testEnv.INTEGRATION_SECRET_KEY ?? "test-secret");
   await orgStub.setLlmProviderConfig("anthropic", encrypted, stringifyStoredLlmProviderConfig({}), userId);
   const thread = await orgStub.createThread(defaultWorkspaceId as string, "Runtime thread", userId);
-  await orgStub.pinThreadRuntime(thread.id);
+  await orgStub.pinThreadRuntime(thread.id, null, version);
   const context = {
     orgId: org.id,
     workspaceId: defaultWorkspaceId as string,
@@ -112,10 +112,10 @@ async function runtimeThread() {
   return { orgStub, context, sender: { userId, userName: "Runtime Sender", userEmail: null }, threadId: thread.id };
 }
 
-async function send(setup: Awaited<ReturnType<typeof runtimeThread>>, text: string, clientMessageId: string, source?: string) {
+async function send(setup: Awaited<ReturnType<typeof runtimeThread>>, text: string, clientMessageId: string, source?: string, targetEnv = runtimeEnv) {
   const pending: Promise<unknown>[] = [];
   const row = (await setup.orgStub.getThreadRuntime(setup.threadId))!;
-  const result = await startRuntimeTurn(runtimeEnv, {
+  const result = await startRuntimeTurn(targetEnv, {
     context: setup.context,
     row,
     sender: setup.sender,
@@ -679,6 +679,164 @@ describe("the usual send", () => {
 });
 
 describe("workspace guidance on runtime sends", () => {
+  const hostedEnv = {
+    ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
+    AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+  };
+
+  function outage(setup: Awaited<ReturnType<typeof runtimeThread>>, baseEnv = runtimeEnv) {
+    const read = vi.fn().mockRejectedValue(new Error("private RPC detail"));
+    const errors = vi.fn();
+    const stub = new Proxy(setup.orgStub, { get: (target, prop: keyof typeof setup.orgStub) =>
+      prop === "getWorkspaceAgentGuidance" ? read : target[prop] });
+    const env = { ...baseEnv, ERROR_ANALYTICS: { writeDataPoint: errors },
+      ORG: { idFromName: (id: string) => id, get: () => stub } } as unknown as ChatEnv;
+    return { env, errors };
+  }
+
+  it("keeps sending in an empty workspace during a guidance outage, including scheduled turns", async () => {
+    const setup = await runtimeThread();
+    const calls = fakeRuntime();
+    await send(setup, "first", "first");
+    const { env, errors } = outage(setup);
+    calls.length = 0;
+    const text = "/weekly-report this week";
+    expect((await send(setup, text, "next", "web", env)).status).toBe("accepted");
+    expect(calls.map(c => c.path)).toEqual(["/v1/agents/agt_1/prompt"]);
+    expect(calls[0].body.text).toBe(text);
+    expect(errors).toHaveBeenCalledOnce();
+    const { threadId, workspaceId, orgId, userId } = setup.context;
+    const blobs = errors.mock.calls[0][0].blobs;
+    expect(blobs.slice(0, 3)).toEqual(["workspace_guidance_load_failed", "runtime_thread", "prepare"]);
+    expect(blobs.slice(6, 10)).toEqual([threadId, workspaceId, orgId, userId]);
+    expect(JSON.stringify(blobs)).not.toMatch(/private RPC detail|weekly-report/);
+    expect(await startScheduledRuntimeTurn(env, { ...setup.context, trigger: "schedule", runId: "scheduled", message: text }))
+      .toEqual({ status: "accepted" });
+    expect(errors).toHaveBeenCalledTimes(2);
+    expect(calls.at(-1)!.body.text).toContain("Scheduled Automation Outcome");
+    expect(calls.some(c => c.method === "PATCH")).toBe(false);
+  });
+
+  it.each(["v1", "v2"] as const)("creates a %s agent with the base prompt, then repairs its guidance after recovery", async version => {
+    const setup = await runtimeThread(version);
+    const { context, orgStub } = setup;
+    const v2 = version === "v2";
+    const baseEnv = v2 ? hostedEnv : runtimeEnv;
+    const { env, errors } = outage(setup, baseEnv);
+    const key = `chiridion-thread-${context.threadId}`;
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/${key}`]: () => Response.json({ id: "agt_1" }),
+      "POST /v2/agents/agt_1/runs": () => Response.json({ id: "run_1", status: "queued" }),
+    }, v2 ? "https://run.camelai.com" : RUNTIME);
+    const row = async () => (await orgStub.getThreadRuntime(context.threadId))!;
+    expect((await orgStub.setWorkspaceInstructions(context.workspaceId, "A team convention", context.userId, null)).ok).toBe(true);
+    expect((await send(setup, "first", "first", "web", env)).status).toBe("accepted");
+    const field = v2 ? "instructions" : "systemPromptAppend";
+    const create = calls.find(c => c.path === (v2 ? `/v2/agents/${key}` : "/v1/agents"))!;
+    expect(create.body[field]).toContain("# camelAI tools");
+    expect(create.body[field]).not.toContain("A team convention");
+    expect(await row()).toMatchObject({ configured: { workspaceGuidance: "stale" } });
+    expect(errors).toHaveBeenCalledOnce();
+
+    calls.length = 0;
+    expect((await send(setup, "recover", "recover", "web", baseEnv)).status).toBe("accepted");
+    const reconfigure = () => calls.find(c => v2 ? c.method === "PUT" && c.path === `/v2/agents/${key}` : c.method === "PATCH");
+    expect(reconfigure()!.body[field]).toContain("A team convention");
+    const recovered = await row();
+    const revision = recovered.configured!.workspaceGuidance;
+    expect(revision).toMatch(/^1:[a-f0-9]{16}$/);
+
+    // A simultaneous model switch and pending prompt upgrade must preserve the installed instructions.
+    await orgStub.setThreadRuntimeAgent(context.threadId, { ...recovered, agentId: recovered.agentId!,
+      configured: { ...recovered.configured, promptVersion: RUNTIME_PROMPT_VERSION - 1 } });
+    await orgStub.updateThreadModel(context.threadId, "opus");
+    calls.length = 0;
+    expect((await send(setup, "switch", "switch", "web", env)).status).toBe("accepted");
+    expect(reconfigure()!.body).not.toHaveProperty(field);
+    expect(await row()).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION - 1, workspaceGuidance: revision } });
+    calls.length = 0;
+    expect((await send(setup, "still down", "down", "web", env)).status).toBe("accepted");
+    expect(reconfigure()).toBeUndefined();
+    expect((await send(setup, "upgrade", "upgrade", "web", baseEnv)).status).toBe("accepted");
+    expect(reconfigure()!.body[field]).toContain("A team convention");
+    expect(await row()).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION, workspaceGuidance: revision } });
+  });
+
+  it("prewarms with the base prompt when guidance is unavailable", async () => {
+    const setup = await runtimeThread();
+    fakeRuntime();
+    const { env } = outage(setup);
+    expect(await prewarmThreadAgent(env, setup.context, setup.sender.userId)).toBe("agt_1");
+    expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { workspaceGuidance: "stale" } });
+  });
+
+  it("promotes with the base prompt during an outage and applies guidance on the next send", async () => {
+    const setup = await runtimeThread();
+    const { context, orgStub, threadId } = setup;
+    const legacy = (await orgStub.setThreadRuntimeAgent(threadId, { agentId: "client_old", model: null, keyScope: null }))!;
+    expect((await orgStub.setWorkspaceInstructions(context.workspaceId, "Team convention", context.userId, null)).ok).toBe(true);
+    const key = `/v2/agents/chiridion-thread-${threadId}-v2`;
+    const calls = fakeRuntime({
+      [`PUT ${key}`]: () => Response.json({ id: "agt_1" }),
+      "POST /v2/agents/agt_1/runs": () => Response.json({ id: "run_1", status: "queued" }),
+    }, "https://run.camelai.com");
+    const { env, errors } = outage(setup, hostedEnv);
+    const promoted = await ensureLegacyThreadPromotedToV2(env, context, legacy, context.userId);
+    expect(promoted.configured).toMatchObject({ workspaceGuidance: "stale", migratedFromV1AgentId: "client_old" });
+    expect(errors).toHaveBeenCalledOnce();
+    const base = calls.find(c => c.path === key)!.body.instructions;
+    expect(base).toContain("# camelAI tools");
+    expect(base).not.toContain("Team convention");
+    calls.length = 0;
+    expect((await send(setup, "hello", "recover", "web", hostedEnv)).status).toBe("accepted");
+    expect(calls.find(c => c.path === key)!.body.instructions).toContain("Team convention");
+    expect((await orgStub.getThreadRuntime(threadId))?.configured?.workspaceGuidance).toMatch(/^1:/);
+  });
+
+  it("repairs promotions that install the older prompt after the newer promotion has finished", async () => {
+    const setup = await runtimeThread();
+    const { orgStub, context, threadId } = setup;
+    const legacy = (await orgStub.setThreadRuntimeAgent(threadId, {
+      agentId: "client_old", model: null, keyScope: null, configured: null,
+    }))!;
+    const key = `chiridion-thread-${threadId}-v2`;
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let installed = "";
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/${key}`]: async ({ body }) => {
+        if (body.instructions.includes("Older convention")) {
+          started.resolve();
+          await finish.promise;
+        }
+        installed = body.instructions;
+        return Response.json({ id: "agt_1" });
+      },
+      "POST /v2/agents/agt_1/runs": () => Response.json({ id: "run_1", status: "queued" }),
+    }, "https://run.camelai.com");
+    const initial = await orgStub.setWorkspaceInstructions(context.workspaceId, "Older convention", context.userId, null);
+    if (!initial.ok) throw new Error(initial.message);
+    const promote = () => ensureLegacyThreadPromotedToV2(hostedEnv, context, legacy, context.userId);
+    const older = promote();
+    await started.promise;
+    try {
+      expect((await orgStub.setWorkspaceInstructions(context.workspaceId, "Newer convention", context.userId, initial.value.updatedAt)).ok).toBe(true);
+      await promote();
+      expect(installed).toContain("Newer convention");
+    } finally {
+      finish.resolve();
+    }
+    await older;
+    expect(installed).toContain("Older convention");
+    expect(await orgStub.getThreadRuntime(threadId)).toMatchObject({ configured: { workspaceGuidance: "stale" } });
+    calls.length = 0;
+    expect((await send(setup, "repair", "repair", "web", hostedEnv)).status).toBe("accepted");
+    expect(installed).toContain("Newer convention");
+    expect(await orgStub.getThreadRuntime(threadId)).toMatchObject({ configured: { workspaceGuidance: expect.stringMatching(/^2:/) } });
+    await send(setup, "again", "again", "web", hostedEnv);
+    expect(calls.filter(c => c.path === `/v2/agents/${key}`)).toHaveLength(1);
+  });
+
   it("repairs overlapping v2 PUTs that complete and record in different orders", async () => {
     const { orgStub, context, sender } = await runtimeThread();
     const thread = await orgStub.createThread(context.workspaceId, "Race", sender.userId);
@@ -880,7 +1038,7 @@ describe("the runtime prompt's two filesystems", () => {
     expect(append).toContain("/workspace/tool-results/");
     expect(append).not.toMatch(/not fs\b/);
     expect(RUNTIME_PROMPT_VERSION).toBe(8);
-    expect(append).toContain("camel__save_workspace_skill");
+    expect(append).not.toContain("save_workspace_skill");
     expect(append).toContain("web_search, ask_human, and human-interactive tools");
     expect(append).toContain("`codemode` has no default 30-second timeout");
     expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION } });

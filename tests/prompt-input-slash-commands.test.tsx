@@ -43,15 +43,47 @@ describe('PromptInput slash commands', () => {
     expect(await screen.findByRole('option', { selected: true })).toHaveAttribute('data-value', 'command:/goal');
   });
 
-  it('accepts /goal with Enter when a skill also matches', async () => {
+  it('completes a bare exact command with Enter, as before, without submitting', async () => {
     const user = userEvent.setup();
     const submit = vi.fn();
     render(<Composer slashCommands skills={skills} onSubmit={submit} />);
-    const input = screen.getByRole('textbox');
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox');
     await user.type(input, '/goal');
-    expect(screen.getAllByRole('option')).toHaveLength(2);
+    expect(await screen.findByRole('option', { selected: true })).toHaveTextContent('/goal');
     await user.keyboard('{Enter}');
+    expect(submit).not.toHaveBeenCalled();
     expect(input).toHaveValue('/goal ');
+  });
+
+  it.each([
+    '/goal Verify the migration on an existing workspace',
+    '/goal-review this week',
+  ])('submits the full draft %j when Enter follows an exact token', async draft => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    render(<Composer slashCommands skills={skills} onSubmit={submit} />);
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox');
+    await user.click(input);
+    fireEvent.change(input, { target: { value: draft } });
+    const token = draft.split(' ')[0];
+    input.setSelectionRange(token.length, token.length);
+    fireEvent.select(input);
+    expect(await screen.findByRole('option', { selected: true })).toHaveTextContent(token);
+    await user.keyboard('{Enter}');
+    expect(submit).toHaveBeenCalledOnce();
+    expect(input).toHaveValue(draft);
+  });
+
+  it('keeps the command arguments when Tab completes from inside the token', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    render(<Composer slashCommands onSubmit={submit} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/goal rest{Home}{ArrowRight}{ArrowRight}{ArrowRight}');
+    expect(input).toHaveProperty('selectionStart', 3);
+    await user.keyboard('{Tab}');
+    expect(input).toHaveValue('/goal rest');
+    await waitFor(() => expect(input).toHaveProperty('selectionStart', 6));
     expect(submit).not.toHaveBeenCalled();
   });
 

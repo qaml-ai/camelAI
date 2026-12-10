@@ -198,12 +198,12 @@ function readApplyState(kv: SyncKvStorage, key: string): ApplyState {
   return state;
 }
 
-export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision: number): { proceed: false } | { proceed: true; ticket: string } {
+export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision: number | null): { proceed: false } | { proceed: true; ticket: string } {
   const key = "guidance-apply:" + threadId;
   const state = readApplyState(kv, key);
-  if (state.highest > revision) return { proceed: false };
+  if (revision !== null && state.highest > revision) return { proceed: false };
   const ticket = crypto.randomUUID();
-  state.highest = revision;
+  if (revision !== null) state.highest = revision;
   state.contended = Object.keys(state.inFlight).length > 0;
   state.inFlight[ticket] = Date.now() + 2 * 60_000;
   kv.put(key, state);

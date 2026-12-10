@@ -449,6 +449,25 @@ describe("web goal turns and tools", () => {
     await s.flush();
   });
 
+  it("recognizes the author's workspace skill after an active goal reminder", async () => {
+    const s = await setup("v2", "team");
+    await s.start();
+    expect((await s.org.createWorkspaceSkill(s.context.workspaceId, {
+      name: "weekly-report", description: "Weekly reports", body: "Write the report.",
+    }, s.context.userId)).ok).toBe(true);
+    for (const name of ["weekly-report", "unknown"]) {
+      const text = `/${name} this week`;
+      const row = (await s.org.getThreadRuntime(s.threadId))!;
+      expect((await goalAwareUserTurn(s.runEnv, { ...s.input, row, text, source: "web", clientMessageId: name })).status).toBe("accepted");
+      const prompt = s.submissions.at(-1)!.prompt;
+      expect(parseGoalMessage(prompt)).toEqual({ kind: "reminder" });
+      expect(prompt).toContain(text);
+      if (name === "weekly-report") expect(prompt).toContain('call `camel__read_skill({ skill: "weekly-report" })`');
+      else expect(prompt).not.toContain("camel__read_skill");
+      await s.flush();
+    }
+  });
+
   it("removes a newly refused start and reuses the original goal on retry after an exception", async () => {
     const s = await setup();
     const input = { ...s.input, text: "/goal " + objective, objective };

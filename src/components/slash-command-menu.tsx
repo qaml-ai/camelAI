@@ -12,6 +12,10 @@ export const ComposerSlashCommandsContext = createContext(false);
 
 export type SlashMenuItem = ComposerSlashCommand | WorkspaceSkillMenuItem;
 
+export function slashItemToken(item: SlashMenuItem): string {
+  return 'command' in item ? item.command : `/${item.name}`;
+}
+
 export function slashItemValue(item: SlashMenuItem): string {
   return 'command' in item ? `command:${item.command}` : `skill:${item.name}`;
 }
@@ -49,7 +53,7 @@ export function SlashCommandMenu({
         className="grid grid-cols-[1rem_minmax(0,12rem)_minmax(0,1fr)] items-center gap-x-2 px-3 py-1.5 text-sm cursor-pointer"
       >
         {Icon ? <Icon className="size-4 shrink-0 text-muted-foreground" /> : <span aria-hidden="true" />}
-        <span className="truncate font-medium">{'command' in item ? item.command : `/${item.name}`}</span>
+        <span className="truncate font-medium">{slashItemToken(item)}</span>
         <span className="truncate text-xs text-muted-foreground" title={description}>{description}</span>
       </CommandItem>
     );

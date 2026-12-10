@@ -1417,7 +1417,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   beginThreadGoalReply(threadId: string, now: number, senderId: string) {
-    return this.threadGoals.beginReply(threadId, now, senderId);
+    return this.threadGoals.beginReply(threadId, now, senderId, this.goalLimits);
   }
 
   pauseThreadGoalForOtherSender(threadId: string, senderId: string, now: number) {

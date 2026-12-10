@@ -165,7 +165,7 @@ async function promoteLegacyThread(
   const agentKey = v1AgentId ? `chiridion-thread-${context.threadId}-v2` : `chiridion-thread-${context.threadId}`;
   const compactThresholdTokens = v2CompactThresholdTokens(model);
   const guidance = preparedRun ? preparedRun.workspaceGuidance : await tryLoadWorkspaceAgentGuidance(env, context);
-  checkInstalledGuidance(row, guidance);
+  await checkInstalledGuidance(env, context, row, guidance);
   let historySeed: HistorySeedRecord | undefined;
   return applyRuntimeGuidance(env, context, guidance, async snapshot => {
     const agentId = await createV2ThreadAgent(
@@ -357,8 +357,15 @@ async function rememberAgentThread(env: ChatEnv, agentId: string, context: ChatC
 type ConfiguredThreadAgent = { agentId: string; guidance: WorkspaceAgentGuidance | null };
 type GuidanceApplyTarget = "create" | "claim" | "promote" | { row: ThreadRuntimeRecord; modelConfigurationChanged: boolean };
 
-function checkInstalledGuidance(row: ThreadRuntimeRecord | null | undefined, guidance: WorkspaceAgentGuidance | null) {
-  if (row?.agentId && typeof row.configured?.workspaceGuidance === "string") requireAvailableWorkspaceGuidance(guidance);
+async function checkInstalledGuidance(env: ChatEnv, context: ChatContextState, row: ThreadRuntimeRecord | null | undefined,
+  guidance: WorkspaceAgentGuidance | null) {
+  if (guidance !== null || !row?.agentId) return;
+  if (typeof row.configured?.workspaceGuidance !== "string") {
+    // Another send may have installed instructions since this caller read its row.
+    const latest = await orgStub(env, context.orgId).getThreadRuntime(row.threadId);
+    if (latest?.agentId !== row.agentId || typeof latest.configured?.workspaceGuidance !== "string") return;
+  }
+  requireAvailableWorkspaceGuidance(guidance);
 }
 
 // Any write that installs instructions on a shared agent completes its ticket with the row write.
@@ -375,7 +382,7 @@ async function applyRuntimeGuidance(
       row = target.modelConfigurationChanged
         ? await org.setThreadRuntimeModelConfiguration(context.threadId, await write(null))
         : target.row;
-      checkInstalledGuidance(row, guidance);
+      await checkInstalledGuidance(env, context, row, guidance);
       break;
     }
 
@@ -403,7 +410,7 @@ async function applyRuntimeGuidance(
     if (result.clean) {
       row = result.row;
       // A concurrent promotion may have pinned a different agent.
-      if (row?.agentId !== update.agentId) checkInstalledGuidance(row, guidance);
+      if (row?.agentId !== update.agentId) await checkInstalledGuidance(env, context, row, guidance);
       break;
     }
   }
@@ -538,7 +545,7 @@ async function ensureConfiguredAgent(
   timings: SendTimings,
 ): Promise<ConfiguredThreadAgent> {
   if (!row.agentId) return createThreadAgent(env, context, run, row.runtimeVersion);
-  checkInstalledGuidance(row, run.workspaceGuidance);
+  await checkInstalledGuidance(env, context, row, run.workspaceGuidance);
   const id = row.agentId;
   const current = { agentId: id, guidance: run.workspaceGuidance };
   const promptChanged = run.workspaceGuidance !== null && (row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION

@@ -775,6 +775,20 @@ describe("workspace guidance on runtime sends", () => {
     expect(await row()).toMatchObject({ configured: { promptVersion: RUNTIME_PROMPT_VERSION, workspaceGuidance: revision } });
   });
 
+  it("refuses a send during an outage when another send installed guidance after its row snapshot", async () => {
+    const setup = await runtimeThread();
+    const { orgStub, context, sender, threadId } = setup;
+    const calls = fakeRuntime();
+    await send(setup, "first", "first");
+    const row = (await orgStub.getThreadRuntime(threadId))!;
+    await orgStub.setWorkspaceInstructions(context.workspaceId, "New instructions", sender.userId, null);
+    await send(setup, "install", "install");
+    calls.length = 0;
+    await expect(startRuntimeTurn(outage(setup).env, { context, row, sender, text: "delayed", clientMessageId: "delayed", waitUntil: () => {} }))
+      .rejects.toMatchObject(unavailable);
+    expect(calls).toEqual([]);
+  });
+
   it("keeps a delayed first send from replacing guidance installed by a prewarm during an outage", async () => {
     const setup = await runtimeThread();
     const { context, orgStub, sender, threadId } = setup;

@@ -141,7 +141,9 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
       await finish(null);
       return stopped;
     }
-    if (definiteRefusal(error)) await finish(null);
+    const guidanceFailedBeforeSubmit = error instanceof RuntimeApiError &&
+      (error.code === "workspace_guidance_unavailable" || error.code === "workspace_guidance_changed");
+    if (guidanceFailedBeforeSubmit || definiteRefusal(error)) await finish(null);
     throw error;
   }
   if (result.status === "accepted" && !retained) return stopped;
@@ -163,9 +165,10 @@ export async function pauseGoalForOtherSender(env: ChatEnv, context: Scope, send
 export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: string; text: string }): Promise<RuntimeTurnResult> {
   const org = orgFor(env, input.context);
   const reply = await org.beginThreadGoalReply(input.context.threadId, Date.now(), input.sender.userId);
-  if (!reply) return startRuntimeTurn(env, input);
-  if (reply.otherSender) {
-    return startRuntimeTurn(env, { ...input, beforeSubmit: () => pauseGoalForOtherSender(env, input.context, input.sender.userId) });
+  const beforeSubmit = () => pauseGoalForOtherSender(env, input.context, input.sender.userId);
+  if (!reply || reply.otherSender || reply.refused) {
+    if (reply?.refused) record(env, input.context, reply.goal, "goal_refused", "reply", "goal_limit");
+    return startRuntimeTurn(env, { ...input, beforeSubmit });
   }
   const { goal, previous } = reply;
   const restore = async () => {
@@ -178,7 +181,7 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
   let accepted = false;
   let driveEnd = false;
   try {
-    result = await startRuntimeTurn(env, { ...input, invocationText: input.text, text: message(goal, { kind: "reminder" }, input.text),
+    result = await startRuntimeTurn(env, { ...input, beforeSubmit, invocationText: input.text, text: message(goal, { kind: "reminder" }, input.text),
       afterAccepted: async turn => {
         accepted = true;
         // A continuation already accepted and marked runs first. The runtime queues this message behind it.

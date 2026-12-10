@@ -164,6 +164,20 @@ describe("save_workspace_skill", () => {
   const changed = { success: false, cancelled: true, changed: true, message: "The skill changed while you were confirming. Ask the user again." };
   const accept = { inputResponses: { input_1: { action: "accept", content: {} } } };
 
+  it("refuses a skill whose full confirmation exceeds the v1 chat limit", async () => {
+    const { call, props, org, remembered } = await confirmedCall();
+    const description = await binding(props).describeDestructiveConfirmation(tool, draft);
+    const atLimit = { ...draft, body: draft.body + "x".repeat(4000 - description!.question.length) };
+    expect(await call({ arguments: atLimit })).toMatchObject({ resultType: "input_required" });
+    const args = { arguments: { ...atLimit, body: atLimit.body + "x" } };
+    const refusal = { structuredContent: { success: false,
+      message: "This skill is too long to review in the chat. Show the user the draft so an admin can add it in Settings → Workspace → Skills." } };
+    expect(await call(args)).toMatchObject(refusal);
+    expect(await remembered()).toBeNull();
+    expect(await call({ ...args, ...accept })).toMatchObject(refusal);
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+  });
+
   it("refuses a member before validating the draft or requesting confirmation", async () => {
     const { call, org, props, remembered } = await confirmedCall("member");
     expect((await call({ arguments: { ...draft, name: "bad/name" } })).structuredContent).toEqual(unavailable);

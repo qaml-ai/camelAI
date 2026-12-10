@@ -1,3 +1,4 @@
+import { DISPATCHER_SESSION_COOKIE, LEGACY_DISPATCHER_SESSION_COOKIE, WORKER_AUTH_NONCE_COOKIE } from './worker-auth.js';
 import type { OrgDO } from './auth.js';
 import {
   getAppIframeUrl,
@@ -30,6 +31,7 @@ export interface WorkspaceAppRoute {
   workspaceId: string;
   orgId: string;
   isPublic: boolean;
+  appInstanceId: string | null;
 }
 
 export interface WorkspaceAppHostIndex {
@@ -42,7 +44,9 @@ const MAX_REDIRECT_BODY_BYTES = 1024 * 1024;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const STRIPPED_COOKIE_NAMES = new Set([
-  'chiridion_run_session',
+  DISPATCHER_SESSION_COOKIE,
+  LEGACY_DISPATCHER_SESSION_COOKIE,
+  WORKER_AUTH_NONCE_COOKIE,
 ]);
 
 const CROSS_ORIGIN_REDIRECT_HEADERS = [
@@ -54,9 +58,13 @@ const CROSS_ORIGIN_REDIRECT_HEADERS = [
 
 export const PLATFORM_DISPATCH_SCRIPT_HEADER = 'x-camelai-platform-dispatch-script';
 export const PLATFORM_DISPATCH_SCRIPT_NAME_HEADER = 'x-camelai-platform-script-name';
-const PLATFORM_DISPATCH_HEADERS = [
+export const PLATFORM_DISPATCH_WORKSPACE_HEADER = 'x-camelai-platform-workspace';
+export const PLATFORM_DISPATCH_INSTANCE_HEADER = 'x-camelai-platform-app-instance';
+export const PLATFORM_DISPATCH_HEADERS = [
   PLATFORM_DISPATCH_SCRIPT_HEADER,
   PLATFORM_DISPATCH_SCRIPT_NAME_HEADER,
+  PLATFORM_DISPATCH_WORKSPACE_HEADER,
+  PLATFORM_DISPATCH_INSTANCE_HEADER,
 ] as const;
 
 function stripPlatformDispatchHeaders(headers: Headers): void {
@@ -71,6 +79,8 @@ function syncRequestHostHeader(headers: Headers, url: URL): void {
 }
 
 function applyPlatformDispatchRoute(headers: Headers, route: WorkspaceAppRoute): void {
+  headers.set(PLATFORM_DISPATCH_WORKSPACE_HEADER, route.workspaceId);
+  headers.set(PLATFORM_DISPATCH_INSTANCE_HEADER, route.appInstanceId ?? '');
   headers.set(PLATFORM_DISPATCH_SCRIPT_HEADER, route.dispatchScriptName);
   headers.set(PLATFORM_DISPATCH_SCRIPT_NAME_HEADER, route.scriptName);
 }
@@ -112,6 +122,7 @@ export async function buildWorkspaceAppHostIndex(
       workspaceId: context.workspaceId,
       orgId: context.orgId,
       isPublic: script.is_public,
+      appInstanceId: script.app_instance_id ?? null,
     };
 
     const urls = [

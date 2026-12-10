@@ -10,7 +10,9 @@ import {
   getDispatcherSession,
   isWorkerAuthCallbackOriginValid,
   PRIVATE_APP_PROXY_IDENTITY_REPROOF_MS,
+  saveWorkerAuthBrowserBinding,
   touchDispatcherSession,
+  WORKER_AUTH_NONCE_COOKIE,
   validateAndConsumeAuthState,
   validateAndConsumeAuthToken,
   validateWorkerSessionForOrg,
@@ -73,6 +75,13 @@ async function continueWorkerAuth(
   });
 }
 
+/** The dispatcher callback as the browser that started sign-in for `state` sends it. */
+async function boundCallback(url: string, state: string): Promise<Request> {
+  const nonce = "n".repeat(43);
+  await saveWorkerAuthBrowserBinding(testEnv.APP_KV, state, nonce);
+  return new Request(url, { headers: { Cookie: `${WORKER_AUTH_NONCE_COOKIE}=${nonce}` } });
+}
+
 async function expectAuthErrorPage(
   response: Response,
   status: number,
@@ -113,6 +122,104 @@ const expiredCopy = [
 const expiredAction = { href: `${MAIN_APP_ORIGIN}/apps`, label: "View apps" };
 
 describe("private-app constrained sessions", () => {
+  it.each(["allowed", "denied", "user ban", "org ban", "missing", "unavailable"])(
+    "checks the resolved app before consuming the handoff (%s)", async outcome => {
+      const orgId = crypto.randomUUID();
+      const userId = crypto.randomUUID();
+      const state = await createAuthState(testEnv.APP_KV, {
+        ...appAuthState, required_org_id: orgId, app_script_name: "private-app--reports",
+      });
+      const getWorkerScript = vi.fn(async () => {
+        if (outcome === "unavailable") throw new Error("OrgDO unavailable");
+        return outcome === "missing" ? null : { workspace_id: "workspace-1", is_public: false };
+      });
+      const org = {
+        getInfo: async () => ({ archived: false }), isMember: async () => true, getWorkerScript,
+        getWorkspaceAccessContext: async () => ({ access: outcome === "denied" ? "none" : "full" }),
+      };
+      if (outcome.endsWith(" ban")) {
+        const scope = outcome === "org ban" ? "org" : "user";
+        const id = scope === "org" ? orgId : userId;
+        await testEnv.APP_KV.put(`ban:${scope}:id:${id}`, JSON.stringify({ scope, target_id: id, status: "active" }));
+      }
+      const response = await continueWorkerAuth(state, { user_id: userId, org_id: orgId }, {
+        ORG: { idFromName: (id: string) => id, get: () => org },
+      });
+      // Bans end admission before the app's own policy runs.
+      if (outcome.endsWith(" ban")) expect(getWorkerScript).not.toHaveBeenCalled();
+      else expect(getWorkerScript).toHaveBeenCalledExactlyOnceWith("private-app--reports");
+      if (outcome === "allowed") {
+        expect(response.status).toBe(302);
+        expect(new URL(response.headers.get("Location")!).pathname).toBe("/__chiridion_auth/callback");
+        expect(response.headers.get("Cache-Control")).toBe("no-store");
+        expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+        expect(await getAuthState(testEnv.APP_KV, state)).toBeNull();
+        // Redeem the grant so later tests see no outstanding tokens.
+        const token = new URL(response.headers.get("Location")!).searchParams.get("token")!;
+        await expect(validateAndConsumeAuthToken(testEnv.APP_KV, token)).resolves.not.toBeNull();
+      } else {
+        expect(await getAuthState(testEnv.APP_KV, state)).not.toBeNull();
+        if (outcome === "user ban") {
+          expect(response.status).toBe(302);
+          expect(response.headers.get("Location")).toBe("https://incoming.example.test/banned");
+          expect(response.headers.get("Cache-Control")).toBe("no-store");
+          expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+        } else if (outcome === "org ban") {
+          expect(response.status).toBe(403);
+          expect(await response.text()).toBe("Forbidden - not a member of this organization");
+        } else if (outcome === "unavailable") {
+          expect(response.status).toBe(503);
+          expect(await response.text()).toBe("App access check is temporarily unavailable");
+        } else {
+          expect(response.status).toBe(outcome === "denied" ? 403 : 404);
+          expect(await response.text()).toContain(outcome === "denied" ? "This app is private" : "App not found");
+        }
+      }
+    },
+  );
+
+  it.each([
+    ["an app name containing --", "sales--q4--{slug}.camelai.app", "sales--q4", "registry"],
+    ["a custom domain", "sales--eu.example.test", "sales", "custom domain"],
+    ["another org's registry record", "sales--q4--{slug}.camelai.app", null, "foreign registry"],
+    ["a removed app", "sales--q4--{slug}.camelai.app", null, "none"],
+  ] as const)("resolves a state from an older dispatcher for %s through the registry", async (_case, host, expected, kv) => {
+    const orgId = crypto.randomUUID();
+    const slug = `acme-${crypto.randomUUID().slice(0, 6)}`;
+    const hostname = host.replace("{slug}", slug);
+    // An older dispatcher cuts the host's first label at its first "--" and writes no app_script_name.
+    const state = await createAuthState(testEnv.APP_KV, {
+      return_url: `https://${hostname}`, script_name: "sales", required_org_id: orgId,
+    });
+    if (kv === "registry" || kv === "foreign registry") {
+      await testEnv.APP_KV.put(`script:sales--q4--${slug}`, JSON.stringify({
+        org_id: kv === "registry" ? orgId : crypto.randomUUID(), org_slug: slug, script_name: "sales--q4", is_public: false,
+      }));
+    }
+    if (kv === "custom domain") {
+      await testEnv.APP_KV.put(`custom_domain_host:${hostname}`, JSON.stringify({ script_name: "sales", org_slug: slug }));
+    }
+    const getWorkerScript = vi.fn(async () => ({ workspace_id: "workspace-1", is_public: false }));
+    const org = {
+      getInfo: async () => ({ archived: false }), isMember: async () => true, getWorkerScript,
+      getWorkspaceAccessContext: async () => ({ access: "full" }),
+    };
+    const response = await continueWorkerAuth(state, { user_id: crypto.randomUUID(), org_id: orgId }, {
+      ORG: { idFromName: (id: string) => id, get: () => org },
+    });
+    if (expected) {
+      expect(getWorkerScript).toHaveBeenCalledExactlyOnceWith(expected);
+      expect(response.status).toBe(302);
+      const token = new URL(response.headers.get("Location")!).searchParams.get("token")!;
+      await expect(validateAndConsumeAuthToken(testEnv.APP_KV, token)).resolves.not.toBeNull();
+    } else {
+      // Never authorize against the truncated name's row.
+      expect(getWorkerScript).not.toHaveBeenCalled();
+      expect(response.status).toBe(404);
+      expect(await getAuthState(testEnv.APP_KV, state)).not.toBeNull();
+    }
+  });
+
   it("keeps auth state available past one minute until the authenticated continuation consumes it", async () => {
     const state = crypto.randomUUID();
     await testEnv.APP_KV.put(`wauth_state:${state}`, JSON.stringify({
@@ -277,7 +384,8 @@ describe("private-app constrained sessions", () => {
     } else {
       await user.createUser(userId, email, "password", "Member");
     }
-    const { org } = await createOrg(testEnv, "Private app org", userId);
+    const { org, defaultWorkspaceId } = await createOrg(testEnv, "Private app org", userId);
+    await testEnv.ORG.getByName(org.id).registerWorkerScript(appAuthState.script_name, defaultWorkspaceId, userId);
     const target = { ...appAuthState, required_org_id: org.id };
     const session = { user_id: userId, org_id: org.id };
     const activeState = await createAuthState(testEnv.APP_KV, target);
@@ -421,7 +529,7 @@ describe("private-app constrained sessions", () => {
         ...constraints(),
       });
       clock.mockReturnValue(redeemedAt);
-      const callback = new Request(`${appAuthState.return_url}/__chiridion_auth/callback?state=state-1&token=${token}`);
+      const callback = await boundCallback(`${appAuthState.return_url}/__chiridion_auth/callback?state=state-1&token=${token}`, "state-1");
       const response = await handleAuthCallback(callback, testEnv as never, appAuthState.script_name, "org-1", "private-app--org-1");
       expect(response.status).toBe(302);
       const sessionId = response.headers.get("Set-Cookie")!.split(";", 1)[0].split("=")[1];
@@ -518,7 +626,7 @@ describe("private-app constrained sessions", () => {
       get: () => ({ getSessionInvalidatedAt: async () => null }),
     };
     await expect(validateWorkerSessionForOrg(
-      { ORG: orgNamespace, USER: userNamespace } as never,
+      { ORG: orgNamespace, USER: userNamespace, APP_KV: { get: async () => null } } as never,
       {
         user_id: "user-1",
         org_id: "org-1",
@@ -536,14 +644,15 @@ describe("private-app constrained sessions", () => {
 
   it("honors logout between token mint and dispatcher callback", async () => {
     const { userId } = await createUser(testEnv, `${crypto.randomUUID()}@example.test`, "password", "Member");
-    const { org } = await createOrg(testEnv, "Private app org", userId);
+    const { org, defaultWorkspaceId } = await createOrg(testEnv, "Private app org", userId);
+    await testEnv.ORG.getByName(org.id).registerWorkerScript(appAuthState.script_name, defaultWorkspaceId, userId);
     const mintedAt = Date.now() - 5_000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(mintedAt);
     try {
       const state = await createAuthState(testEnv.APP_KV, { ...appAuthState, required_org_id: org.id });
       const signedIn = await continueWorkerAuth(state, { user_id: userId, org_id: org.id });
       expect(signedIn.status).toBe(302);
-      const callback = new Request(signedIn.headers.get("Location")!);
+      const callback = await boundCallback(signedIn.headers.get("Location")!, state);
       const user = testEnv.USER.getByName(userId);
       clock.mockReturnValue(mintedAt + 5_000);
       await user.invalidateSessions();

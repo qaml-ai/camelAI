@@ -7,6 +7,8 @@ import {
   isLocalAppHostname,
   isWorkspaceAppHostname,
   performWorkspaceAppFetch,
+  PLATFORM_DISPATCH_WORKSPACE_HEADER,
+  PLATFORM_DISPATCH_INSTANCE_HEADER,
   PLATFORM_DISPATCH_SCRIPT_HEADER,
   PLATFORM_DISPATCH_SCRIPT_NAME_HEADER,
   shouldUseDispatchInterceptionForScreenshot,
@@ -18,7 +20,7 @@ const siblingHost = 'sibling-app-alpha12.staging.camelai.app';
 const context = { orgId: 'org1', workspaceId: 'workspace1' };
 
 function redirectFixture(fetchWorkspaceApp: (request: Request) => Promise<Response>) {
-  const route = { ...context, orgSlug: 'alpha12', isPublic: false };
+  const route = { ...context, orgSlug: 'alpha12', isPublic: false, appInstanceId: null };
   const index = {
     hostnames: new Set([appHost, siblingHost]),
     routesByHostname: new Map([
@@ -81,6 +83,7 @@ describe('workspace app fetcher', () => {
           workspaceId: 'workspace1',
           orgId: 'org1',
           isPublic: false,
+          appInstanceId: 'instance-1',
         }],
       ]),
     };
@@ -126,6 +129,7 @@ describe('workspace app fetcher', () => {
           workspaceId: 'workspace1',
           orgId: 'org1',
           isPublic: false,
+          appInstanceId: 'instance-1',
         }],
       ]),
     };
@@ -139,6 +143,9 @@ describe('workspace app fetcher', () => {
       { orgId: 'org1', workspaceId: 'workspace1' },
       new Request('https://private-app-alpha12.staging.camelai.app/api/webhook', {
         headers: {
+          Cookie: 'app=keep; chiridion_run_session=old; __Host-chiridion_run_session=new; __Host-chiridion_app_signin=nonce',
+          [PLATFORM_DISPATCH_WORKSPACE_HEADER]: 'wrong',
+          [PLATFORM_DISPATCH_INSTANCE_HEADER]: 'wrong',
           Host: 'victim-app-beta99.staging.camelai.app',
           [PLATFORM_DISPATCH_SCRIPT_HEADER]: 'victim-app--beta99',
           [PLATFORM_DISPATCH_SCRIPT_NAME_HEADER]: 'victim-app',
@@ -148,6 +155,9 @@ describe('workspace app fetcher', () => {
     );
 
     const forwarded = fetchMock.mock.calls[0]?.[0] as Request;
+    expect(forwarded.headers.get('Cookie')).toBe('app=keep');
+    expect(forwarded.headers.get(PLATFORM_DISPATCH_WORKSPACE_HEADER)).toBe('workspace1');
+    expect(forwarded.headers.get(PLATFORM_DISPATCH_INSTANCE_HEADER)).toBe('instance-1');
     expect(forwarded.headers.get('Host')).toBe('private-app-alpha12.staging.camelai.app');
     expect(forwarded.headers.get(PLATFORM_DISPATCH_SCRIPT_HEADER)).toBe('private-app--alpha12');
     expect(forwarded.headers.get(PLATFORM_DISPATCH_SCRIPT_NAME_HEADER)).toBe('private-app');
@@ -165,6 +175,7 @@ describe('workspace app fetcher', () => {
           workspaceId: 'workspace1',
           orgId: 'org1',
           isPublic: false,
+          appInstanceId: 'instance-1',
         }],
       ]),
     };
@@ -206,6 +217,7 @@ describe('workspace app fetcher', () => {
           workspaceId: 'workspace1',
           orgId: 'org1',
           isPublic: false,
+          appInstanceId: 'instance-1',
         }],
       ]),
     };
@@ -323,6 +335,7 @@ describe('workspace app fetcher', () => {
           workspaceId: 'workspace1',
           orgId: 'org1',
           isPublic: false,
+          appInstanceId: 'instance-1',
         }],
       ]),
     };
@@ -442,6 +455,7 @@ describe('workspace app fetcher', () => {
           workspaceId: 'workspace1',
           orgId: 'org1',
           isPublic: false,
+          appInstanceId: 'instance-1',
         }],
       ]),
     };

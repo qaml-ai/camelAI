@@ -221,7 +221,7 @@ describe("workspace guidance storage", () => {
       expect(await org.getWorkspaceSkill(id, skill.id)).toBeNull();
       expect(await org.getWorkspaceSkillByName(id, report.name)).toBeNull();
       expect(await org.canManageWorkspaceGuidance(actor, id)).toBe(false);
-      const error = { ok: false, code: "forbidden", message: messages.forbidden };
+      const error = { ok: false, code: "workspace_not_found", message: messages.workspaceNotFound };
       expect(await org.setWorkspaceInstructions(id, "New", actor, null)).toEqual(error);
       expect(await org.createWorkspaceSkill(id, report, actor)).toEqual(error);
       expect(await org.updateWorkspaceSkill(id, skill.id, report, actor, skill.updatedAt)).toEqual(error);
@@ -242,8 +242,8 @@ describe("workspace guidance storage", () => {
       expect(await org.listWorkspaceSkills(workspaceId)).toEqual([]);
       expect(await org.getWorkspaceSkill(workspaceId, saved.id)).toBeNull();
       expect(await org.getWorkspaceSkillByName(workspaceId, report.name)).toBeNull();
-      expect(await org.updateWorkspaceSkill(workspaceId, saved.id, report, owner.actor, saved.updatedAt)).toMatchObject({ code: exists ? "not_found" : "forbidden" });
-      expect(await org.deleteWorkspaceSkill(workspaceId, saved.id, owner.actor)).toMatchObject({ code: exists ? "not_found" : "forbidden" });
+      expect(await org.updateWorkspaceSkill(workspaceId, saved.id, report, owner.actor, saved.updatedAt)).toMatchObject({ code: exists ? "not_found" : "workspace_not_found" });
+      expect(await org.deleteWorkspaceSkill(workspaceId, saved.id, owner.actor)).toMatchObject({ code: exists ? "not_found" : "workspace_not_found" });
       const context = { orgId, workspaceId, threadId: "t", userId: null, userName: null, userEmail: null };
       const guidance = await loadWorkspaceAgentGuidance(chatEnv, context);
       expect(guidance).toEqual({ ...emptyGuidance, revision: null });

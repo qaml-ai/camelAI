@@ -8,6 +8,7 @@ import { getTabIcon } from './preview-utils';
 export type PreviewSourceMode = 'preview' | 'source';
 
 interface PreviewSourceToggleProps {
+  sourceLabel?: string;
   target: PreviewTarget;
   value: PreviewSourceMode;
   onChange: (mode: PreviewSourceMode) => void;
@@ -23,6 +24,7 @@ function triggerClasses(isActive: boolean) {
 }
 
 export function PreviewSourceToggle({
+  sourceLabel = "Source code",
   target,
   value,
   onChange,
@@ -39,7 +41,7 @@ export function PreviewSourceToggle({
       }}
       className="shrink-0 gap-0"
     >
-      <TabsList className="h-6! rounded-md! bg-muted/70! p-px!">
+      <TabsList className="h-6! rounded-md! bg-muted! p-px!">
         <Tooltip>
           <TooltipTrigger asChild>
             <TabsTrigger
@@ -57,12 +59,12 @@ export function PreviewSourceToggle({
             <TabsTrigger
               value="source"
               className={triggerClasses(value === 'source')}
-              aria-label="Source code"
+              aria-label={sourceLabel}
             >
               <Code2 className="h-3.5 w-3.5" />
             </TabsTrigger>
           </TooltipTrigger>
-          <TooltipContent>Source code</TooltipContent>
+          <TooltipContent>{sourceLabel}</TooltipContent>
         </Tooltip>
       </TabsList>
     </Tabs>

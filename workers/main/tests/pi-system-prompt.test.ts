@@ -13,6 +13,11 @@ const context = {
   orgId: "org_1",
 };
 
+it("tells the agent to re-read project files edited in Code view", () => {
+  expect(createPiSystemPrompt(context, { skillNames: [] })).toContain(
+    "Users can also edit project files directly in camelCode's Code view, so re-read a file before you modify it instead of relying on an earlier read.");
+});
+
 describe("createPiSystemPrompt app agents", () => {
   it("sends every app agent to camelRun through the CAMELRUN binding by default", () => {
     const prompt = createPiSystemPrompt(context, { skillNames: ["developing-software"] });

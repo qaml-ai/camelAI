@@ -2,6 +2,7 @@
 
 import { appThumbnailUrl } from "@/lib/app-thumbnail";
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Link } from 'react-router';
 import type { AppCreator, WorkerScriptWithCreator, WorkspaceWithAccess } from '@/types';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -16,6 +17,7 @@ import {
   AlertTriangle,
   Check,
   Clock,
+  Code2,
   Copy,
   Database,
   ExternalLink,
@@ -246,24 +248,38 @@ export function AppCard({
           <CardTitle className="truncate text-base font-semibold">
             {app.script_name}
           </CardTitle>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="App settings"
-                  disabled={!isAdmin}
-                  className="cursor-pointer"
-                  onClick={() => onOpenSettings(app)}
-                >
-                  <Settings className="size-4 text-muted-foreground" />
-                </Button>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>{isAdmin ? 'App settings' : 'Admins only'}</TooltipContent>
-          </Tooltip>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {app.project_id && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" asChild>
+                    <Link to={`/apps/${encodeURIComponent(app.script_name)}/code`} aria-label="View code">
+                      <Code2 className="size-4 text-muted-foreground" />
+                    </Link>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="left">View code</TooltipContent>
+              </Tooltip>
+            )}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="App settings"
+                    disabled={!isAdmin}
+                    className="cursor-pointer"
+                    onClick={() => onOpenSettings(app)}
+                  >
+                    <Settings className="size-4 text-muted-foreground" />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>{isAdmin ? 'App settings' : 'Admins only'}</TooltipContent>
+            </Tooltip>
+          </div>
         </div>
       </CardHeader>
 

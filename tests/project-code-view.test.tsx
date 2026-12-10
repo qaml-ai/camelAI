@@ -1,0 +1,925 @@
+import { useState } from "react";
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ProjectCodeView, type ProjectCodeViewProps } from "@/components/project-code/project-code-view";
+import { AppCodeView } from "@/components/project-code/app-code-view";
+import { AppCard } from "@/components/pages/apps/AppCard";
+import { CodeDiffView } from "@/components/project-code/code-diff-view";
+import { PreviewToolbar } from "@/components/preview-panel/preview-toolbar";
+import { ProjectCodeLeaveGuardProvider, useProjectCodeLeaveGuard } from "@/components/project-code/project-code-leave-guard";
+import AppCodePage from "@/routes/_app.apps.$scriptName.code";
+import { SidebarProvider } from "@/components/ui/sidebar";
+import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";
+import type { CodeEditorProps } from "@/components/project-code/code-editor";
+import {
+  appProjectUrl,
+  codeArchiveUrl,
+  codeFileUrl,
+  codeRawFileUrl,
+  codeTreeUrl,
+  type CodeFile,
+  type CodeTreeResponse,
+} from "@/lib/project-code";
+import { loadCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
+
+vi.mock("@/components/project-code/code-editor", () => ({
+  CodeEditor: ({ path, value, readOnly, onChange, onSave }: CodeEditorProps) => (
+    <textarea
+      aria-label={path}
+      value={value}
+      readOnly={readOnly}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "s") onSave();
+      }}
+    />
+  ),
+}));
+
+const path = "/src/App.tsx";
+const other = "/a b.png";
+const text = { path, kind: "text" as const, content: "old", version: "1", size: 3, modifiedAt: "today" };
+const tree: CodeTreeResponse = {
+  project: { id: "id", name: "Demo", createdAt: "2026-01-01" },
+  canEdit: true,
+  truncated: false,
+  entries: [path, other].map((path) => ({ path, type: "file", size: 3, modifiedAt: "today" })),
+};
+const props = { workspaceId: "w", projectRef: "Demo", layout: "panel" } as const;
+const location = { workspaceId: "w", projectId: "id", createdAt: tree.project.createdAt, path };
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+
+function mockApi({
+  data = tree,
+  projectRef = "Demo",
+  put = () => json({ path, version: "2", size: 4, modifiedAt: "later" }),
+  file = (filePath) => filePath === other
+    ? { kind: "binary", path: other, size: 812, modifiedAt: "" }
+    : { ...text, path: filePath },
+}: {
+  data?: CodeTreeResponse;
+  projectRef?: string;
+  put?: () => Response | Promise<Response>;
+  file?: (path: string) => CodeFile | Response;
+} = {}) {
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    expect(init.credentials).toBe("same-origin");
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    if (url === codeTreeUrl("w", projectRef)) return json(data);
+    const filePath = new URL(url, "http://localhost").searchParams.get("path");
+    if (filePath && url === codeFileUrl("w", projectRef, filePath)) {
+      const result = file(filePath);
+      return result instanceof Response ? result : json(result);
+    }
+    if (init.method === "PUT" && url === codeFileUrl("w", projectRef)) return put();
+    throw new Error("Unexpected request " + url);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  return fetcher;
+}
+
+function show(overrides: Partial<ProjectCodeViewProps> = {}) {
+  const router = createMemoryRouter([
+    { path: "/", element: <ProjectCodeView {...props} {...overrides} /> },
+    { path: "/away", element: <p>Away</p> },
+  ]);
+  return { ...render(<RouterProvider router={router} />), router };
+}
+async function edit(value = "mine") {
+  const editor = await screen.findByRole("textbox", { name: path });
+  if (editor.hasAttribute("readonly")) fireEvent.click(button("Edit"));
+  fireEvent.change(editor, { target: { value } });
+}
+const button = (name: string) => screen.getByRole("button", { name });
+async function checkTooltip(trigger: HTMLElement, copy: string) {
+  fireEvent.focus(trigger);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(copy);
+  fireEvent.blur(trigger);
+}
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  sessionStorage.clear();
+  localStorage.clear();
+});
+
+describe("ProjectCodeView", () => {
+  it.each([true, false])("opens only the requested path outside the capped tree (exists=%s)", async exists => {
+    const requested = "/nested/omitted.ts";
+    const file = vi.fn(() => exists ? { ...text, path: requested } : json({ code: "not_found" }, 404));
+    mockApi({ data: { ...tree, truncated: true }, file });
+    show({ initialPath: requested });
+    if (exists) expect(await screen.findByRole("textbox", { name: requested })).toHaveValue(text.content);
+    else await screen.findByText("This file no longer exists");
+    expect(screen.getByText("omitted.ts")).toBeInTheDocument();
+    expect(file).toHaveBeenCalledExactlyOnceWith(requested);
+  });
+
+  it.each(["open", "save"])("shows the server's storage error on %s", async mode => {
+    const message = "This file's storage is inconsistent, so it can't be opened or saved here.";
+    const failure = () => json({ code: "storage_error", error: message }, 409);
+    mockApi({ file: mode === "open" ? failure : () => text, put: failure });
+    show();
+    if (mode === "save") {
+      await edit();
+      fireEvent.click(button("Save"));
+    }
+    await screen.findByText(message);
+    if (mode === "save") {
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+      expect(screen.queryByText("Needs review")).toBeNull();
+    }
+  });
+
+  it("shows a link icon and a read-only preview for a symbolic link", async () => {
+    const link = "/shortcut";
+    mockApi({
+      data: { ...tree, entries: [{ ...tree.entries[0], path: link, type: "symlink" }] },
+      file: () => ({ path: link, kind: "symlink", modifiedAt: "today" }),
+    });
+    show();
+    const row = await screen.findByRole("treeitem", { name: "shortcut" });
+    expect(row.querySelector("svg.lucide-link-2")).toBeInTheDocument();
+    fireEvent.click(row);
+    await screen.findByText("This is a link to another file");
+    expect(screen.queryByRole("textbox", { name: link })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("requires Edit before changing text and remembers the choice on the next visit", async () => {
+    mockApi();
+    const first = show();
+    const editor = await screen.findByRole("textbox", { name: path });
+    expect(editor).toHaveAttribute("readonly");
+    fireEvent.change(editor, { target: { value: "stray keystroke" } });
+    expect(editor).toHaveValue("old");
+    fireEvent.click(button("Edit"));
+    expect(editor).not.toHaveAttribute("readonly");
+    expect(localStorage.getItem("camelai:code-edit-mode:v1")).toBe("on");
+    first.unmount();
+    const second = show();
+    expect(await screen.findByRole("textbox", { name: path })).not.toHaveAttribute("readonly");
+    const editing = button("Editing");
+    expect(editing).toHaveAttribute("aria-pressed", "true");
+    expect(editing).toHaveClass("bg-muted", "text-foreground");
+    await checkTooltip(editing, "Stop editing");
+    fireEvent.click(editing);
+    expect(screen.getByRole("textbox", { name: path })).toHaveAttribute("readonly");
+    expect(button("Edit")).toHaveAttribute("aria-pressed", "false");
+    second.unmount();
+    show();
+    expect(await screen.findByRole("textbox", { name: path })).toHaveAttribute("readonly");
+    expect(button("Edit")).toBeInTheDocument();
+  });
+
+  it("opens the default file, expands its ancestors, and saves a versioned edit before offering deployment", async () => {
+    const fetcher = mockApi();
+    const onRequestDeploy = vi.fn();
+    show({ onRequestDeploy, appName: "my-app" });
+    expect(await screen.findByRole("textbox", { name: path })).toHaveValue("old");
+    expect(screen.getByRole("treeitem", { name: "src" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("treeitem", { name: "App.tsx" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("link", { name: "Download as .zip" })).toHaveAttribute(
+      "href",
+      codeArchiveUrl("w", "Demo"),
+    );
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    await edit();
+    expect(screen.getByText("Unsaved")).toHaveClass("@min-[300px]/editor:not-sr-only");
+    expect(screen.queryByRole("button", { name: "Editing" })).toBeNull();
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    const put = fetcher.mock.calls.find(([, init]) => init.method === "PUT");
+    expect(JSON.parse(put![1].body as string)).toEqual({ path, content: "mine", baseVersion: "1", projectCreatedAt: tree.project.createdAt });
+    expect(loadCodeDraft(location)).toBeNull();
+    fireEvent.click(button("Ask camelCode to deploy"));
+    expect(onRequestDeploy).toHaveBeenCalledWith(
+      "I edited src/App.tsx in the Code view. Please redeploy my-app so the changes go live.",
+    );
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    expect(await screen.findByRole("img", { name: other.slice(1) })).toBeInTheDocument();
+    expect(screen.getByText("Message added to the chat. Send it when you're ready.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Ask camelCode to deploy" })).toBeNull();
+  });
+
+  it("shows a read-only editor with view-only access", async () => {
+    localStorage.setItem("camelai:code-edit-mode:v1", "on");
+    mockApi({ data: { ...tree, canEdit: false } });
+    show();
+    await checkTooltip(await screen.findByText("View only"), "You have view-only access to this workspace, so you can look at files but not change them.");
+    expect(screen.getByRole("textbox", { name: path })).toHaveAttribute("readonly");
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("counts distinct saved files, restores the bar on each save and carries their paths into chat", async () => {
+    const second = "/README.md";
+    const entries = [...tree.entries, { ...tree.entries[0], path: second }];
+    mockApi({ data: { ...tree, entries } });
+    const onRequestDeploy = vi.fn();
+    show({ onRequestDeploy });
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    fireEvent.click(button("Ask camelCode to deploy"));
+    await edit("edited again");
+    expect(screen.getByText("1 file saved · App.tsx has unsaved edits")).toBeInTheDocument();
+    expect(button("Ask camelCode to deploy")).toBeDisabled();
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    fireEvent.click(button("Dismiss"));
+    expect(screen.queryByText("1 file saved · not live yet")).toBeNull();
+    fireEvent.click(screen.getByRole("treeitem", { name: "README.md" }));
+    const editor = await screen.findByRole("textbox", { name: second });
+    expect(editor).not.toHaveAttribute("readonly");
+    fireEvent.change(editor, { target: { value: "new readme" } });
+    fireEvent.click(button("Save"));
+    await screen.findByText("2 files saved · not live yet");
+    fireEvent.click(button("Ask camelCode to deploy"));
+    expect(onRequestDeploy).toHaveBeenLastCalledWith(
+      "I edited src/App.tsx and README.md in the Code view of the Demo project. Please deploy it so the changes go live.",
+    );
+  });
+
+  it("compares a 409 with the latest copy and uses its version only after Keep my edits", async () => {
+    let version = "1";
+    const fetcher = mockApi({
+      file: () => ({ ...text, content: version === "1" ? "old" : "new", version }),
+      put: () =>
+        version === "1"
+          ? json({ code: "conflict", currentVersion: "2" }, 409)
+          : json({ path, version: "3", size: 4, modifiedAt: "" }),
+    });
+    show();
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("This file changed while you were editing");
+    expect(screen.getByText("Needs review")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Discard" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Editing" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("textbox", { name: path }), { key: "s", ctrlKey: true });
+    expect(fetcher.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1);
+    version = "2";
+    fireEvent.click(button("Compare"));
+    await screen.findByText("Compare versions");
+    expect(screen.getByText("Newer saved version")).toHaveTextContent("− Newer saved version");
+    expect(screen.getByText("Your edits")).toHaveTextContent("+ Your edits");
+    expect(screen.getByText("new")).toBeInTheDocument();
+    expect(screen.getByText("mine")).toBeInTheDocument();
+    fireEvent.click(button("Keep my edits"));
+    await screen.findByText("1 file saved · not live yet");
+    expect(
+      fetcher.mock.calls
+        .filter(([, init]) => init.method === "PUT")
+        .map(([, init]) => JSON.parse(String(init.body)).baseVersion),
+    ).toEqual(["1", "2"]);
+  });
+
+  it("fetches the version to replace only after the banner confirmation", async () => {
+    let latest = text;
+    const put = vi.fn()
+      .mockReturnValueOnce(json({ currentVersion: "2" }, 409))
+      .mockReturnValueOnce(json({ path, version: "4", size: 4, modifiedAt: "" }));
+    const fetcher = mockApi({ file: () => latest, put });
+    show();
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("A newer version was saved, usually by camelCode working in a chat. Keeping your edits replaces it; keeping the newer version discards your edits.");
+    await checkTooltip(button("Keep my edits"), "Replace the newer version with your edits");
+    await checkTooltip(button("Keep newer version"), "Discard your edits");
+    fireEvent.click(button("Keep my edits"));
+    const dialog = screen.getByRole("alertdialog", { name: "Replace the newer version?" });
+    expect(dialog).toHaveAccessibleDescription("Your edits to App.tsx will replace the version that was saved while you were editing.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+    fireEvent.click(button("Keep my edits"));
+    expect(fetcher.mock.calls.filter(([url]) => url === codeFileUrl("w", "Demo", path))).toHaveLength(1);
+    expect(put).toHaveBeenCalledTimes(1);
+    latest = { ...text, content: "changed again", version: "3" };
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Keep my edits" }));
+    await screen.findByText("1 file saved · not live yet");
+    expect(fetcher.mock.calls.at(-2)?.[0]).toBe(codeFileUrl("w", "Demo", path));
+    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1].body))).toEqual({ path, content: "mine", baseVersion: "3", projectCreatedAt: tree.project.createdAt });
+  });
+
+  it("expires the hand-off after ten seconds and clears saved paths on the next chat refresh", async () => {
+    const second = "/README.md";
+    mockApi({ data: { ...tree, entries: [...tree.entries, { ...tree.entries[0], path: second }] } });
+    const onRequestDeploy = vi.fn();
+    let refresh!: () => void;
+    const router = createMemoryRouter([{
+      path: "/",
+      Component: () => {
+        const [key, setKey] = useState(0);
+        refresh = () => setKey((n) => n + 1);
+        return <ProjectCodeView {...props} refreshKey={key} onRequestDeploy={onRequestDeploy} />;
+      },
+    }]);
+    render(<RouterProvider router={router} />);
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    await act(async () => refresh());
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(button("Ask camelCode to deploy"));
+      act(() => vi.advanceTimersByTime(9_999));
+      expect(screen.getByText("Message added to the chat. Send it when you're ready.")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(1));
+      expect(button("Ask camelCode to deploy")).toBeEnabled();
+      expect(screen.getByText("1 file saved · not live yet")).toBeInTheDocument();
+      await act(async () => refresh());
+      expect(screen.queryByRole("button", { name: "Ask camelCode to deploy" })).toBeNull();
+      expect(screen.queryByText("1 file saved · not live yet")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    fireEvent.click(screen.getByRole("treeitem", { name: "README.md" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: second }), { target: { value: "readme" } });
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    fireEvent.click(button("Ask camelCode to deploy"));
+    expect(onRequestDeploy).toHaveBeenLastCalledWith("I edited README.md in the Code view of the Demo project. Please deploy it so the changes go live.");
+    await act(async () => refresh());
+    expect(screen.queryByText("Message added to the chat. Send it when you're ready.")).toBeNull();
+  });
+
+  it("blocks deployment for unsaved, conflicting and deleted files and hides the bar during compare", async () => {
+    let latest = text;
+    const put = vi.fn()
+      .mockReturnValueOnce(json({ path, version: "2", size: 4, modifiedAt: "" }))
+      .mockReturnValueOnce(json({ currentVersion: "3" }, 409))
+      .mockReturnValueOnce(json({}, 404));
+    mockApi({ file: () => latest, put });
+    const deploy = vi.fn();
+    show({ onRequestDeploy: deploy });
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    await edit("my next edit");
+    expect(screen.getByText("1 file saved · App.tsx has unsaved edits")).toBeInTheDocument();
+    const blocked = button("Ask camelCode to deploy");
+    expect(blocked).toBeDisabled();
+    await checkTooltip(blocked.parentElement!, "Save or discard your edits to App.tsx first.");
+    fireEvent.click(blocked);
+    expect(deploy).not.toHaveBeenCalled();
+    latest = { ...text, version: "3", content: "another version" };
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · App.tsx needs review");
+    expect(button("Ask camelCode to deploy")).toBeDisabled();
+    fireEvent.click(button("Compare"));
+    await screen.findByText("Compare versions");
+    expect(screen.queryByRole("button", { name: "Ask camelCode to deploy" })).toBeNull();
+    expect(screen.queryByText("1 file saved · App.tsx needs review")).toBeNull();
+    fireEvent.click(button("Back to editing"));
+    expect(screen.getByText("1 file saved · App.tsx needs review")).toBeInTheDocument();
+    fireEvent.click(button("Keep newer version"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard my edits" }));
+    await screen.findByText("1 file saved · not live yet");
+    expect(button("Ask camelCode to deploy")).toBeEnabled();
+    await edit("another edit");
+    fireEvent.click(button("Save"));
+    await screen.findByText("This file was deleted while you were editing");
+    expect(screen.getByText("1 file saved · App.tsx has unsaved edits")).toBeInTheDocument();
+    expect(button("Ask camelCode to deploy")).toBeDisabled();
+  });
+
+  it("downloads and previews app files through the code raw route by project id", async () => {
+    const data = { ...tree, project: { ...tree.project, name: "Demo app" }, entries: [tree.entries[1]] };
+    const fetcher = mockApi({ data, projectRef: data.project.id });
+    fetcher.mockResolvedValueOnce(json({ project: { id: "id", name: "Old name" } }));
+    const router = createMemoryRouter([{ path: "/", element: <AppCodeView workspaceId="w" scriptName="demo" /> }]);
+    render(<RouterProvider router={router} />);
+    const image = await screen.findByRole("img", { name: other.slice(1) });
+    expect(fetcher.mock.calls[0][0]).toBe(appProjectUrl("w", "demo"));
+    expect(image).toHaveAttribute("src", codeRawFileUrl("w", "id", other));
+    expect(screen.getByText("a b.png · 812 B")).toBeInTheDocument();
+    Object.defineProperties(image, { naturalWidth: { value: 64 }, naturalHeight: { value: 80 } });
+    fireEvent.load(image);
+    expect(screen.getByText("a b.png · 812 B · 64×80 px")).toBeInTheDocument();
+    fireEvent.error(image);
+    expect(screen.getByText("This file can't be shown here")).toBeInTheDocument();
+    expect(screen.getByText(/isn't a text file/)).toHaveTextContent("a b.png isn't a text file. Download it to open it on your computer.");
+    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute(
+      "href",
+      codeRawFileUrl("w", "id", other),
+    );
+    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("download", other.slice(1));
+  });
+
+  it("handles an empty project", async () => {
+    mockApi({ data: { ...tree, entries: [] } });
+    show();
+    expect(await screen.findByText("No files yet")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Download as .zip" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Chat about this app" })).toBeNull();
+  });
+
+  it("opens a chat from an empty full-page project", async () => {
+    mockApi({ data: { ...tree, entries: [] } });
+    const onRequestChat = vi.fn();
+    show({ layout: "page", onRequestChat });
+    fireEvent.click(await screen.findByRole("button", { name: "Chat about this app" }));
+    expect(onRequestChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps non-image binaries and files over the size limit download-only", async () => {
+    const svg = "/drawing.svg";
+    mockApi({
+      data: { ...tree, entries: [{ ...tree.entries[0], path: svg }, { ...tree.entries[1] }] },
+      file: (filePath) => filePath === svg
+        ? { path: svg, kind: "binary", size: 500, modifiedAt: "" }
+        : { path: other, kind: "too_large", size: 2097152, limit: 1048576, modifiedAt: "" },
+    });
+    show({ initialPath: svg });
+    await screen.findByText("This file can't be shown here");
+    expect(screen.getByText(/isn't a text file/)).toHaveTextContent("drawing.svg isn't a text file. Download it to open it on your computer.");
+    expect(screen.queryByRole("img")).toBeNull();
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    await screen.findByText("This file is too large to show");
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("offers only discard or keep editing for a restored draft with view-only access", async () => {
+    saveCodeDraft(location, { content: "my draft", baseVersion: "1" });
+    mockApi({ data: { ...tree, canEdit: false } });
+    show();
+    await screen.findByText("View only");
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    expect(dialog).toHaveAccessibleDescription("Your edits to App.tsx haven't been saved.");
+    expect(within(dialog).getAllByRole("button").map((button) => button.textContent)).toEqual(["Keep editing", "Discard"]);
+  });
+
+  it("lets the chat panel continue only after saving the draft", async () => {
+    mockApi();
+    const left = vi.fn();
+    function Panel() {
+      const { confirmLeave } = useProjectCodeLeaveGuard();
+      return (
+        <>
+          <button onClick={async () => { if (await confirmLeave()) left(); }}>Leave code</button>
+          <ProjectCodeView {...props} />
+        </>
+      );
+    }
+    const router = createMemoryRouter([{
+      path: "/", element: <ProjectCodeLeaveGuardProvider><Panel /></ProjectCodeLeaveGuardProvider>,
+    }]);
+    render(<RouterProvider router={router} />);
+    await edit();
+    fireEvent.click(button("Leave code"));
+    expect(left).not.toHaveBeenCalled();
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(left).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("1 file saved · not live yet")).toBeInTheDocument();
+  });
+
+  it("opens and closes the narrow Files overlay with the close button, Escape and the backdrop", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private resize: ResizeObserverCallback) {}
+      observe(element: HTMLElement) {
+        if (element.classList.contains("relative") && element.classList.contains("w-full")) {
+          this.resize([{ contentRect: { width: 559 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    mockApi();
+    const { container } = show();
+    await screen.findByRole("textbox", { name: path });
+    const files = button("Files");
+    expect(files).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(files);
+    expect(files).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(button("Close files"));
+    expect(files).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(files);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Filter files" }), { key: "Escape" });
+    expect(files).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(files);
+    fireEvent.click(container.querySelector(".backdrop-blur-\\[1px\\]")!);
+    expect(files).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("flushes drafts on immediate unmount and guards discard on file switches", async () => {
+    mockApi();
+    const first = show();
+    await edit();
+    first.unmount();
+    localStorage.clear();
+    expect(loadCodeDraft(location)).toMatchObject({ content: "mine", baseVersion: "1" });
+    show();
+    await screen.findByText("Restored your unsaved changes from earlier.");
+    expect(screen.getByRole("textbox", { name: path })).not.toHaveAttribute("readonly");
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    expect(await screen.findByRole("alertdialog", { name: "Save changes to App.tsx?" })).toHaveAccessibleDescription("You have unsaved edits.");
+    fireEvent.click(button("Keep editing"));
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    await screen.findByRole("img", { name: other.slice(1) });
+    expect(loadCodeDraft(location)).toBeNull();
+  });
+
+  it("blocks route navigation until the user chooses to discard", async () => {
+    mockApi();
+    const { router } = show();
+    await edit();
+    await act(() => router.navigate("/away"));
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(router.state.location.pathname).toBe("/");
+    await act(() => router.navigate("/away"));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    await screen.findByText("Away");
+    expect(loadCodeDraft(location)).toBeNull();
+  });
+
+  it.each(["file", "route"])("saves before continuing to another %s", async (destination) => {
+    const fetcher = mockApi();
+    const { router } = show();
+    await edit();
+    if (destination === "route") await act(() => router.navigate("/away"));
+    else fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Save and continue" }));
+    if (destination === "route") await screen.findByText("Away");
+    else await screen.findByRole("img", { name: other.slice(1) });
+    expect(fetcher.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1);
+    expect(loadCodeDraft(location)).toBeNull();
+  });
+
+  it.each([
+    [409, "This file changed while you were editing"],
+    [500, "Couldn't save your changes"],
+    [404, "This file was deleted while you were editing"],
+  ] as const)("cancels navigation when Save and continue gets a %i", async (status, banner) => {
+    mockApi({ put: () => json({}, status) });
+    const { router } = show();
+    await edit();
+    await act(() => router.navigate("/away"));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Save and continue" }));
+    await screen.findByText(banner);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+    if (status !== 500) {
+      fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+      const dialog = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+      expect(dialog).toHaveAccessibleDescription("Your edits to App.tsx haven't been saved.");
+      expect(within(dialog).queryByRole("button", { name: "Save and continue" })).toBeNull();
+    }
+  });
+
+  it.each(["banner", "compare"])("confirms before discarding a conflicting draft from the %s", async (source) => {
+    let file = text;
+    mockApi({ file: () => file, put: () => json({ currentVersion: "2" }, 409) });
+    show();
+    await edit();
+    file = { ...text, version: "2", content: "latest" };
+    fireEvent.click(button("Save"));
+    await screen.findByText("Needs review");
+    if (source === "compare") {
+      fireEvent.click(button("Compare"));
+      await screen.findByText("Compare versions");
+    }
+    fireEvent.click(button("Keep newer version"));
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Discard your edits?" }));
+    expect(dialog.getByText("App.tsx will be replaced by the newer saved version.")).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "Discard my edits" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: path })).toHaveValue("latest"));
+    expect(screen.queryByText("Needs review")).toBeNull();
+  });
+
+  it("highlights case-insensitive matches in filtered folder and file names", async () => {
+    const nested = "/SrcFiles/SrcFile.ts";
+    mockApi({ data: { ...tree, entries: [{ ...tree.entries[0], path: nested }] } });
+    show();
+    const filter = await screen.findByRole("textbox", { name: "Filter files" });
+    fireEvent.change(filter, { target: { value: "sRC" } });
+    const matches = screen.getAllByText("Src", { selector: "span.font-semibold" });
+    expect(matches).toHaveLength(2);
+    fireEvent.change(filter, { target: { value: "missing" } });
+    expect(screen.getByText("No files match “missing”")).toBeInTheDocument();
+  });
+
+  it.each(["tree", "file"])("keeps %s load error details in the console", async (source) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.stubGlobal("fetch", vi.fn(async (url) => source === "file" && url === codeTreeUrl("w", "Demo")
+        ? json(tree)
+        : json({ error: "internal error details" }, 500)));
+      show();
+      await screen.findByText(source === "tree" ? "Couldn't load the files" : "Couldn't open this file");
+      expect(screen.getByText("Your app isn't affected. Check your connection and try again.")).toBeInTheDocument();
+      expect(screen.queryByText("internal error details")).toBeNull();
+      expect(log).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ message: "internal error details" }));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("saves a restored draft against the tree identity when the file comes from a recreated project", async () => {
+    saveCodeDraft(location, { content: "my old edits", baseVersion: text.version });
+    const data = { ...tree };
+    const replaced = { ...tree.project, createdAt: "2026-12-09" };
+    const message = "This project was deleted and recreated since you opened it, so your edits can't be saved here.";
+    const fetcher = mockApi({
+      data,
+      file: () => {
+        data.project = replaced;
+        return { ...text, modifiedAt: replaced.createdAt };
+      },
+      put: () => json({ code: "project_changed", error: message }, 409),
+    });
+    const view = show();
+    const editor = await screen.findByRole("textbox", { name: path });
+    expect(editor).toHaveValue("my old edits");
+    fireEvent.click(button("Save"));
+    await screen.findByText(message);
+    const copy = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
+    fireEvent.click(button("Copy my edits"));
+    expect(copy).toHaveBeenCalledWith("my old edits");
+    expect(button("Save")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
+    const saves = fetcher.mock.calls.filter(([, init]) => init.method === "PUT");
+    expect(saves).toHaveLength(1);
+    expect(JSON.parse(String(saves[0][1].body))).toEqual({
+      path, content: "my old edits", baseVersion: text.version, projectCreatedAt: tree.project.createdAt,
+    });
+    view.unmount();
+    show();
+    expect(await screen.findByRole("textbox", { name: path })).toHaveValue(text.content);
+    expect(loadCodeDraft({ ...location, createdAt: replaced.createdAt })).toBeNull();
+  });
+
+  it("keeps a dirty draft with its original project when a refresh discovers a replacement", async () => {
+    const data = { ...tree };
+    mockApi({ data });
+    let refresh!: () => void;
+    const router = createMemoryRouter([{
+      path: "/",
+      Component: () => {
+        const [key, setKey] = useState(0);
+        refresh = () => setKey(n => n + 1);
+        return <ProjectCodeView {...props} refreshKey={key} />;
+      },
+    }]);
+    render(<RouterProvider router={router} />);
+    await edit("original draft");
+    data.project = { ...tree.project, createdAt: "2026-12-09" };
+    act(refresh);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: path })).toHaveValue(text.content));
+    expect(loadCodeDraft(location)?.content).toBe("original draft");
+    expect(loadCodeDraft({ ...location, createdAt: data.project.createdAt })).toBeNull();
+  });
+
+  it("refreshes the open file without replacing a dirty draft, even when it disappears", async () => {
+    let latest = text;
+    const data = { ...tree };
+    mockApi({ data, file: () => latest });
+    let refresh: () => void = () => {};
+    const router = createMemoryRouter([
+      {
+        path: "/",
+        Component: () => {
+          const [key, setKey] = useState(0);
+          refresh = () => setKey((k) => k + 1);
+          return <ProjectCodeView {...props} refreshKey={key} />;
+        },
+      },
+    ]);
+    render(<RouterProvider router={router} />);
+    const editor = await screen.findByRole("textbox", { name: path });
+    latest = { ...text, version: "2", content: "clean refresh" };
+    act(refresh);
+    await screen.findByText("Updated just now");
+    expect(editor).toHaveValue("clean refresh");
+    await edit();
+    latest = { ...text, content: "new", version: "3" };
+    act(refresh);
+    await screen.findByText("This file changed while you were editing");
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+    data.entries = [];
+    act(refresh);
+    await screen.findByText("This file was deleted while you were editing");
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+  });
+
+  it("expires the clean refresh notice four seconds after the last new version", async () => {
+    let latest = text;
+    mockApi({ file: () => latest });
+    let refresh!: () => void;
+    const router = createMemoryRouter([{
+      path: "/",
+      Component: () => {
+        const [key, setKey] = useState(0);
+        refresh = () => setKey((n) => n + 1);
+        return <ProjectCodeView {...props} refreshKey={key} />;
+      },
+    }]);
+    render(<RouterProvider router={router} />);
+    await screen.findByRole("textbox", { name: path });
+    vi.useFakeTimers();
+    try {
+      latest = { ...text, version: "2", content: "two" };
+      await act(async () => refresh());
+      act(() => vi.advanceTimersByTime(2000));
+      latest = { ...text, version: "3", content: "three" };
+      await act(async () => refresh());
+      act(() => vi.advanceTimersByTime(3999));
+      expect(screen.getByText("Updated just now")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByText("Updated just now")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+it("round-trips CRLF edits through CodeMirror and applies an external replacement without echoing it", async () => {
+  const { CodeEditor } = await vi.importActual<typeof import("@/components/project-code/code-editor")>(
+    "@/components/project-code/code-editor",
+  );
+  const { EditorView } = await import("@codemirror/view");
+  const onChange = vi.fn();
+  const onSave = vi.fn();
+  const props: CodeEditorProps = {
+    path: "/sample.ts",
+    value: "one\r\ntwo\r\n",
+    readOnly: true,
+    onChange,
+    onSave,
+  };
+  const view = render(<CodeEditor {...props} />);
+  await screen.findByLabelText("Code editor for sample.ts");
+  expect(view.container.querySelector(".cm-activeLine")).toBeNull();
+  props.readOnly = false;
+  view.rerender(<CodeEditor {...props} />);
+  await waitFor(() => expect(screen.getByLabelText("Code editor for sample.ts")).toHaveFocus());
+  expect(view.container.querySelector(".cm-activeLine")).toBeInTheDocument();
+  const element = screen.getByLabelText("Code editor for sample.ts");
+  const editor = EditorView.findFromDOM(element)!;
+  act(() => editor.dispatch({ changes: { from: 0, insert: "!" } }));
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("!one\r\ntwo\r\n");
+  fireEvent.keyDown(element, { key: "s", ctrlKey: true });
+  expect(onSave).toHaveBeenCalledTimes(1);
+  view.rerender(<CodeEditor {...props} value={"replacement\nline"} />);
+  expect(editor.state.sliceDoc()).toBe("replacement\nline");
+  expect(onChange).toHaveBeenCalledTimes(1);
+});
+
+it("checks for newer agent edits after a refresh overlaps an in-flight save", async () => {
+  let latest = text;
+  let finishSave!: (response: Response) => void;
+  const fetcher = mockApi({
+    file: () => latest,
+    put: () =>
+      new Promise<Response>((resolve) => {
+        finishSave = resolve;
+      }),
+  });
+  const router = createMemoryRouter([
+    {
+      path: "/",
+      Component: () => {
+        const [key, setKey] = useState(0);
+        return (
+          <>
+            <button onClick={() => setKey(key + 1)}>Refresh</button>
+            <ProjectCodeView {...props} refreshKey={key} />
+          </>
+        );
+      },
+    },
+  ]);
+  render(<RouterProvider router={router} />);
+  await edit();
+  fireEvent.click(button("Save"));
+  await edit("old");
+  expect(button("Editing")).toBeDisabled();
+  await edit("mine plus more");
+  fireEvent.click(button("Refresh"));
+  await waitFor(() =>
+    expect(fetcher.mock.calls.filter(([url]) => url === codeTreeUrl("w", "Demo"))).toHaveLength(2),
+  );
+  latest = { ...text, content: "agent edit after save", version: "3" };
+  await act(async () => finishSave(json({ path, version: "2", size: 4, modifiedAt: "later" })));
+  await screen.findByText("This file changed while you were editing");
+  expect(screen.getByText("1 file saved · App.tsx needs review")).toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine plus more");
+});
+
+it("highlights word changes in paired lines and still collapses long unchanged runs", () => {
+  const common = Array.from({ length: 10 }, (_, i) => `line ${i}\n`).join("");
+  const { rerender, container } = render(
+    <CodeDiffView latest={common + "set old value\nuse red\n"} mine={common + "set new value\nuse blue\n"} />,
+  );
+  expect(screen.getByText("old")).toHaveClass("bg-red-500/25");
+  expect(screen.getByText("red")).toHaveClass("bg-red-500/25");
+  expect(screen.getByText("new")).toHaveClass("bg-emerald-500/25");
+  expect(screen.getByText("blue")).toHaveClass("bg-emerald-500/25");
+  expect(screen.queryByText("line 5")).toBeNull();
+  fireEvent.click(button("⋯ 4 unchanged lines"));
+  expect(screen.getByText("line 5")).toBeInTheDocument();
+  rerender(<CodeDiffView latest="old" mine={"new\nother"} />);
+  expect(container.querySelector(".rounded-sm")).toBeNull();
+});
+
+it("wraps unchanged and changed diff lines at their own indentation, counting tabs as two spaces", () => {
+  render(<CodeDiffView latest={"  common\n\t old words\n"} mine={"  common\n    new words\n"} />);
+  const lines = [
+    [screen.getByText("common"), 2],
+    [screen.getByText("old").parentElement!, 3],
+    [screen.getByText("new").parentElement!, 4],
+  ] as const;
+  for (const [cell, indent] of lines) {
+    expect(cell).toHaveClass("whitespace-pre-wrap", "[overflow-wrap:break-word]", "pr-4");
+    expect(cell).toHaveStyle({ paddingLeft: `${indent}ch`, textIndent: `-${indent}ch` });
+  }
+});
+
+it("labels the chat toolbar refresh action for the active mode", () => {
+  const toolbar = {
+    activeTarget: { kind: "app", scriptName: "demo", isPublic: false } as const,
+    onRefresh: vi.fn(), onOpenElsewhere: vi.fn(), openElsewhereKind: null,
+  };
+  const view = render(<PreviewToolbar {...toolbar} fileViewMode="preview" />);
+  expect(screen.getByRole("tablist")).toHaveClass("bg-muted!");
+  expect(button("Refresh")).toBeInTheDocument();
+  view.rerender(<PreviewToolbar {...toolbar} fileViewMode="source" />);
+  fireEvent.click(button("Reload files"));
+  expect(toolbar.onRefresh).toHaveBeenCalledOnce();
+});
+
+it("places the Apps card's View code tooltip to the left of its link", async () => {
+  const app = {
+    script_name: "demo", workspace_id: "w", project_id: "id", created_by: "user",
+    created_at: 1, updated_at: 1, is_public: false, config_path: null, preview_key: null,
+    preview_updated_at: null, preview_status: null, preview_error: null, custom_domain_hostname: null,
+    custom_domain_cf_hostname_id: null, custom_domain_status: null, custom_domain_ssl_status: null,
+    custom_domain_error: null, custom_domain_updated_at: null,
+  };
+  const router = createMemoryRouter([{ path: "/", element: (
+    <AppCard app={app} isAdmin={false} orgSlug="org" onOpenSettings={vi.fn()} onStartChat={vi.fn()} />
+  ) }]);
+  render(<RouterProvider router={router} />);
+  fireEvent.focus(screen.getByRole("link", { name: "View code" }));
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip.closest('[data-slot="tooltip-content"]')).toHaveAttribute("data-side", "left");
+});
+
+it.each([
+  ["current", "chat"], ["different", "chat"], ["different", "deploy"],
+])("starts a thread in the %s workspace for the %s action", async (workspace, action) => {
+  const loaderData = { scriptName: "demo", workspaceId: "w", projectId: "Demo", appUrl: "https://demo.example.com" };
+  const context = buildAppWorkSystemMessage(loaderData);
+  const target = { id: "w", name: "Target", avatar: { content: "T", color: "#123456" } };
+  const submissions: FormData[] = [];
+  const fetcher = mockApi();
+  const router = createMemoryRouter([
+    {
+      id: "routes/_app", path: "/",
+      loader: () => ({ authState: { currentWorkspace: { id: workspace === "current" ? "w" : "elsewhere" }, workspaces: [target] } }),
+      element: <SidebarProvider><AppCodePage loaderData={loaderData} /></SidebarProvider>,
+    },
+    { path: "/chat", element: <p>Started chat</p>, action: async ({ request }) => {
+      submissions.push(await request.formData());
+      return null;
+    } },
+  ]);
+  render(<RouterProvider router={router} />);
+  const open = await screen.findByRole("link", { name: "Open app" });
+  expect(open).toHaveAttribute("href", loaderData.appUrl);
+  expect(open).toHaveAttribute("target", "_blank");
+  expect(open).toHaveAttribute("rel", "noopener noreferrer");
+  if (action === "deploy") {
+    await edit();
+    fireEvent.click(button("Save"));
+    await screen.findByText("1 file saved · not live yet");
+    fireEvent.click(button("Ask camelCode to deploy"));
+  } else {
+    fireEvent.click(button("Chat about this app"));
+  }
+  if (workspace === "different") {
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent(action === "deploy" ? "to ask camelCode to deploy it." : "to start a chat about this app.");
+    expect(submissions).toHaveLength(0);
+    fetcher.mockResolvedValueOnce(json({}));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Switch workspace" }));
+  }
+  await screen.findByText("Started chat");
+  expect(Object.fromEntries(submissions[0])).toMatchObject({
+    intent: "createThreadAndStart", previewApps: "demo",
+    firstMessage: action === "deploy"
+      ? context + "\n\nI edited src/App.tsx in the Code view. Please redeploy demo so the changes go live."
+      : context,
+  });
+});

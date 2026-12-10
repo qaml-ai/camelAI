@@ -192,3 +192,37 @@
   0%, 100% { opacity: 1; }
   50% { opacity: 0; }
 }
+
+/* CodeMirror's class highlighter, using the preview's GitHub syntax palette. */
+.cm-camel {
+  --code-active-line: color-mix(in oklab, var(--muted) 55%, transparent);
+  --code-keyword: #cf222e;
+  --code-string: #0a3069;
+  --code-value: #0550ae;
+  --code-comment: #6e7781;
+  --code-definition: #8250df;
+  --code-type: #953800;
+  --code-tag: #116329;
+}
+.dark .cm-camel {
+  --code-active-line: color-mix(in oklab, var(--muted) 80%, transparent);
+  --code-keyword: #ff7b72;
+  --code-string: #a5d6ff;
+  --code-value: #79c0ff;
+  --code-comment: #8b949e;
+  --code-definition: #d2a8ff;
+  --code-type: #ffa657;
+  --code-tag: #7ee787;
+}
+.cm-camel .tok-keyword { color: var(--code-keyword); }
+.cm-camel :is(.tok-string, .tok-string2) { color: var(--code-string); }
+.cm-camel :is(.tok-number, .tok-bool, .tok-atom, .tok-literal, .tok-propertyName) { color: var(--code-value); }
+.cm-camel .tok-meta { color: var(--code-comment); }
+.cm-camel .tok-comment { color: var(--code-comment); font-style: italic; }
+.cm-camel .tok-definition { color: var(--code-definition); }
+.cm-camel :is(.tok-typeName, .tok-className, .tok-namespace) { color: var(--code-type); }
+.cm-camel .tok-tagName { color: var(--code-tag); }
+.cm-camel .tok-heading { color: var(--code-value); font-weight: bold; }
+.cm-camel .tok-emphasis { font-style: italic; }
+.cm-camel .tok-strong { font-weight: bold; }
+.cm-camel .tok-link { text-decoration: underline; }

@@ -26,7 +26,9 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
     CF_ACCOUNT_ID: 'selfhost',
     MAIN_APP_URL: 'https://main.example.test',
     TOKEN_SIGNING_SECRET: '  test-public-access-signing-secret  ',
-    ORG: { idFromName: vi.fn((name: string) => name), get: () => ({ getWorkerScript, isMember: async () => true }) },
+    ORG: { idFromName: vi.fn((name: string) => name), get: () => ({
+      getWorkerScript, getInfo: async () => ({ archived: false }), isMember: async () => true,
+    }) },
     USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => null }) },
     SESSIONS: { get: vi.fn(async () => ({
       org_id: accessInfo.org_id, user_id: 'member', security_version: 1, created_at: Date.now(), expires_at: null,
@@ -57,6 +59,13 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
 }
 
 describe('dispatcher public visibility', () => {
+  it('admits a private-app member using the production OrgDO RPCs', async () => {
+    const app = fixture(false, false);
+    const response = await app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member' });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('app');
+  });
+
   it('redirects anonymous requests when KV still says public after revocation', async () => {
     const app = fixture(true, false);
     const response = await app.request();

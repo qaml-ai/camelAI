@@ -24,9 +24,9 @@ beforeEach(() => {
   verify = createAppAgentToolVerifier(fetcher);
 });
 
-async function check(claims: Record<string, unknown> = {}) {
+async function check(claims: Record<string, unknown> = {}, appInstanceId?: string | null) {
   const token = await runtime.token(identity, audience, { claims });
-  return verify(env, { ...call, token });
+  return verify(env, { ...call, token, appInstanceId });
 }
 
 describe('app agent tool JWT verification', () => {
@@ -51,6 +51,18 @@ describe('app agent tool JWT verification', () => {
     expect(await check()).toMatchObject({
       ok: true, identity: { subject: null, actor: null, runId: null, toolCallId: null },
     });
+  });
+
+  it('admits a matching instance and forwards only custom context', async () => {
+    const result = await check({ ctx: { ...context, appInstance: 'current' } }, 'current');
+    expect(result.ok && result.identity.context).toEqual({ locale: '日本語', custom: { org: 'nested' } });
+  });
+
+  it.each([
+    ['current', {}], ['current', { appInstance: 'previous' }],
+    [undefined, { appInstance: 'previous' }], [null, { appInstance: null }], ['', { appInstance: '' }],
+  ] as const)('refuses instance %j with token context %j', async (appInstanceId, fields) => {
+    expect(await check({ ctx: { ...context, ...fields } }, appInstanceId)).toEqual({ ok: false, reason: 'wrong_app_instance' });
   });
 
   it('verifies with runtime keys without consulting or populating the shared Cache API', async () => {

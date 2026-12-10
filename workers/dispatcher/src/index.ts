@@ -63,6 +63,7 @@ import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdenti
 import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
 import { recordObservabilityEvent } from '../../main/src/observability';
 import { kvBindingProps } from '../../main/src/kv-virtual-namespace';
+import { camelRunBindingProps } from '../../main/src/camelrun-app-routes';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
@@ -357,7 +358,7 @@ function addVirtualServiceBinding(
   }
   if (binding.name === 'CAMELRUN' && entrypoint === 'CamelRunAppService') {
     if (!exports.DynamicCamelRunService) throw new Error('DynamicCamelRunService is not exported');
-    result[binding.name] = exports.DynamicCamelRunService({ props });
+    result[binding.name] = exports.DynamicCamelRunService({ props: camelRunBindingProps(props) });
     return;
   }
   if (entrypoint === 'CamelAiService') {
@@ -1505,6 +1506,7 @@ function quarantinedAppResponse(
 
 async function authenticateAgentToolRequest(
   env: Env, request: Request, headers: Headers, appId: string, orgId: string,
+  appInstanceId?: string,
 ): Promise<Response | null> {
   const startedAt = Date.now();
   const token = /^Bearer +([^\s,]+)$/i.exec(headers.get('Authorization') ?? '')?.[1];
@@ -1518,7 +1520,7 @@ async function authenticateAgentToolRequest(
       // The broker constructs this DTO from JSON. The Workers RPC types cannot
       // infer serializability for AgentToolIdentity.context's unknown values.
       result = materializeRpcResult<AppAgentToolVerification>(await awaitRpc(env.MAIN_APP_BROKER.verifyAppAgentToolCall({
-        token, url: request.url, appId, orgId,
+        token, url: request.url, appId, orgId, ...(appInstanceId ? { appInstanceId } : {}),
       })));
     } catch {
       result = { ok: false, reason: 'broker_unavailable' };
@@ -1583,7 +1585,9 @@ async function dispatchToWorker(
     stripPlatformAuthMaterial(headers, hostname);
     if (url.pathname === APP_AGENT_TOOLS_PATH) {
       if (!resolvedAccess) return errorResponse(error404Page(pageHomeUrl, userFacingScriptName));
-      const refusal = await authenticateAgentToolRequest(env, request, headers, dispatchScriptName, resolvedAccess.org_id);
+      const refusal = await authenticateAgentToolRequest(
+        env, request, headers, dispatchScriptName, resolvedAccess.org_id, resolvedAccess.app_instance_id,
+      );
       if (refusal) return refusal;
     }
 

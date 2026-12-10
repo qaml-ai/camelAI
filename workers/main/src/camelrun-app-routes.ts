@@ -1,4 +1,25 @@
 export const CAMELRUN_APP_TIMEOUT_MS = 60_000;
+export const APP_AGENT_INSTANCE_CONTEXT_KEY = "appInstance";
+
+export function appAgentKeyPrefix(appId: string | undefined, appInstanceId?: string | null): string {
+  if (typeof appId !== "string" || !appId || /[.@]/.test(appId)) throw new Error("Missing app scope");
+  if (appInstanceId == null || appInstanceId === "") return `capp.${appId}.`;
+  if (typeof appInstanceId !== "string" || /[^A-Za-z0-9-]/.test(appInstanceId)) throw new Error("Missing app scope");
+  return `capp.${appId}@${appInstanceId}.`;
+}
+
+// A saved bundle can outlive the app that deployed it. Only the registry supplies the instance.
+export function camelRunBindingProps(stored: Record<string, unknown>, appInstanceId?: string | null) {
+  const props = { ...stored };
+  if (typeof appInstanceId === "string" && appInstanceId) props.appInstanceId = appInstanceId;
+  else delete props.appInstanceId;
+  return props;
+}
+
+export function appAgentInstanceMatches(context: Record<string, unknown>, appInstanceId?: string | null): boolean {
+  if (!Object.hasOwn(context, APP_AGENT_INSTANCE_CONTEXT_KEY)) return appInstanceId == null || appInstanceId === "";
+  return typeof appInstanceId === "string" && appInstanceId !== "" && context[APP_AGENT_INSTANCE_CONTEXT_KEY] === appInstanceId;
+}
 
 const routes = {
   "GET models": "models",

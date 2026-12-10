@@ -9,7 +9,7 @@ export function CodeEditAccess({ editAccess, canManageBilling }: Pick<CodeTreeRe
   if (editAccess === "allowed") return null;
 
   const chip = (
-    <span tabIndex={editAccess === "role" ? 0 : undefined} className="flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+    <span tabIndex={0} className="flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
       <Eye className="size-3" />View only
     </span>
   );
@@ -22,14 +22,20 @@ export function CodeEditAccess({ editAccess, canManageBilling }: Pick<CodeTreeRe
     );
   }
 
+  // A narrow editor (the chat panel) keeps the chip and button; the sentence moves to the chip's tooltip.
   return (
     <div className="flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
-      {chip}
-      <span>Editing is on paid plans.</span>
+      <Tooltip>
+        <TooltipTrigger asChild>{chip}</TooltipTrigger>
+        <TooltipContent>
+          {canManageBilling ? "Editing is on paid plans." : "Editing is on paid plans. Ask an admin to upgrade."}
+        </TooltipContent>
+      </Tooltip>
+      <span className="hidden @min-[520px]/editor:inline">Editing is on paid plans.</span>
       {canManageBilling ? (
         <Button size="sm" variant="outline" onClick={() => openPlanUpgrade()}>Upgrade</Button>
       ) : (
-        <span>Ask an admin to upgrade.</span>
+        <span className="hidden @min-[520px]/editor:inline">Ask an admin to upgrade.</span>
       )}
     </div>
   );

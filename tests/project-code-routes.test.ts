@@ -89,7 +89,11 @@ describe("project code reads", () => {
     { canWrite: false, admin: false, editAccess: "role" },
   ])("keeps code and downloads available on Free (write=$canWrite, admin=$admin)", async ({ canWrite, admin, editAccess }) => {
     setPlan("free", "inactive");
-    vi.mocked(requireWorkspaceAccess).mockResolvedValue({ ...auth, canWrite });
+    // A read path that started requiring write access would reject the view-only member here.
+    vi.mocked(requireWorkspaceAccess).mockImplementation(async (_request, _context, _workspaceId, options) => {
+      if (options?.requireWrite && !canWrite) throw Response.json({ error: "Read-only workspace access" }, { status: 403 });
+      return { ...auth, canWrite };
+    });
     vi.mocked(isOrgAdmin).mockResolvedValue(admin);
     const listing = { entries: [entry("/x")], truncated: false };
     const dto = { ...saved, kind: "text", content: "é" };

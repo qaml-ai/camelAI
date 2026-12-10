@@ -111,7 +111,7 @@ import {
   UserAppCostControlsBackfillResponseSchema,
 } from "./schemas.js";
 import { backfillUserAppCostControls } from "../../user-app-cost-controls-backfill.js";
-import { refreshAppRegistryAfterDeploy } from "../../services/deploy.js";
+import { assertAppDeployAllowed, refreshAppRegistryAfterDeploy } from "../../services/deploy.js";
 import {
   UsageControlsValidationError,
   validateUserLlmUsageCursor,
@@ -3154,6 +3154,7 @@ routes.post(
     const dispatchScriptName = c.req.param("dispatchScriptName");
     try {
       const result = await backfillUserAppCostControls(c.env, dispatchScriptName, {
+        assertDeployAllowed: (target) => assertAppDeployAllowed(c.env, target),
         onDeploySideEffects: (info) => refreshAppRegistryAfterDeploy(c.env, info),
       });
       return c.json(result);

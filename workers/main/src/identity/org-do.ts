@@ -236,10 +236,21 @@ const APP_ENV_VAR_MAX_VALUE_LENGTH = 16_384;
 
 type AppRegistryRecord = DynamicWorkerRegistryFields & UsageGuardRegistryFields & Record<string, unknown>;
 
+export interface ExpectedAppInstance {
+  workspaceId: string;
+  appInstanceId: string | null;
+}
+
+function matchesAppInstance(script: WorkerScript | null, expected: ExpectedAppInstance): boolean {
+  return script !== null && script.workspace_id === expected.workspaceId &&
+    (script.app_instance_id ?? null) === expected.appInstanceId;
+}
+
 interface AppRegistryDeployFields {
   artifactCacheKey?: string;
   scriptVersion?: string;
   dynamicBundle?: DynamicWorkerRegistryFields;
+  expected?: ExpectedAppInstance;
 }
 
 export interface AppEnvVarMetadata {
@@ -7209,10 +7220,13 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
 
   async writeAppRegistryAfterDeploy(
     scriptName: string,
-    { artifactCacheKey, scriptVersion, dynamicBundle }: AppRegistryDeployFields,
+    { artifactCacheKey, scriptVersion, dynamicBundle, expected }: AppRegistryDeployFields,
   ): Promise<void> {
     await this.withAppRegistryLock(scriptName, async () => {
       const script = await this.getWorkerScript(scriptName);
+      if (expected && !matchesAppInstance(script, expected)) {
+        throw new Error(`App "${scriptName}" was deleted or replaced while this deploy was running. Deploy again.`);
+      }
       const org = await this.getInfo();
       if (!script || !org?.slug) {
         throw new Error(`Cannot publish app registry for unregistered script "${scriptName}"`);
@@ -7282,10 +7296,11 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     scriptName: string,
     isPublic: boolean,
     actorId: string,
+    expected?: ExpectedAppInstance,
   ): Promise<WorkerScript | null> {
     return this.withAppRegistryLock(scriptName, async () => {
       const existing = await this.getWorkerScript(scriptName);
-      if (!existing) return null;
+      if (!existing || (expected && !matchesAppInstance(existing, expected))) return null;
       const org = await this.getInfo();
       if (!org?.slug) throw new Error("Organization slug is required to change app visibility");
       const kvKey = `${SCRIPT_PREFIX}${scriptName}--${org.slug}`;
@@ -7297,30 +7312,19 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         is_public: isPublic,
       };
 
-      // A failed visibility change must leave neither store more public than the
-      // last successful choice. Revoke in KV first for older dispatchers.
+      // Keep the previously committed visibility observable until KV accepts the change.
+      // A deploy can register while the KV write is pending: keep its newer updated_at.
       const now = Date.now();
-      const updateSql = (value: boolean, updatedAt: number) => this.sql.exec(
-        "UPDATE worker_scripts SET is_public = ?, updated_at = ? WHERE script_name = ?",
-        value ? 1 : 0, updatedAt, scriptName,
-      );
-      if (isPublic) {
-        updateSql(true, now);
-        try {
-          await this.putAppRegistry(scriptName, kvKey, record);
-        } catch (error) {
-          updateSql(existing.is_public, existing.updated_at);
-          throw error;
-        }
-      } else {
-        await this.putAppRegistry(scriptName, kvKey, record);
-        updateSql(false, now);
-      }
+      await this.putAppRegistry(scriptName, kvKey, record);
+      const { updated_at } = this.sql.exec<{ updated_at: number }>(
+        "UPDATE worker_scripts SET is_public = ?, updated_at = MAX(updated_at, ?) WHERE script_name = ? RETURNING updated_at",
+        isPublic ? 1 : 0, now, scriptName,
+      ).one();
       this.markMirrorDirty("app", scriptName);
       this.log("worker_script_visibility_changed", actorId, scriptName, {
         is_public: isPublic,
       });
-      return { ...existing, is_public: isPublic, updated_at: now };
+      return { ...existing, is_public: isPublic, updated_at };
     });
   }
 

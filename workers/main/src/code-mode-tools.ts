@@ -102,7 +102,7 @@ import { appBrowserSessionEngine, connectAppBrowserSession, launchAppBrowserSess
 import { AUDIO_TRANSCRIPTION_MAX_BYTES, transcribeAudioBytes, type AudioTranscriptionAiBinding } from "./audio-transcription";
 import type { GenerateImageOptions, GenerateImageResult } from "./generate-image";
 import { deployWorkerModulesDirect, rollbackWorkerDeployFromArtifactCache, type DirectDispatchDeployResult } from "./direct-dispatch-deploy";
-import { handleDeploySideEffects } from "./services/deploy";
+import { assertAppDeployAllowed, handleDeploySideEffects } from "./services/deploy";
 import { editAutomationVirtualFile, listAutomationVirtualFiles, normalizeAutomationVirtualPath, readAutomationVirtualFile, writeAutomationVirtualFile } from "./deterministic-automation-virtual-files";
 import { applyTextEdits, normalizeTextEditArguments } from "./text-edit";
 import { ChannelTools } from "./chat-channels";
@@ -4106,6 +4106,7 @@ class CodeModeToolsExecutor {
       scriptName,
       args.is_public,
       this.ctx.props.userId || "system",
+      { workspaceId: script.workspace_id, appInstanceId: script.app_instance_id ?? null },
     );
     if (!updated) return { success: false, error: `Failed to update app '${scriptName}'` };
     if (this.ctx.props.threadId) await this.orgStub.setThreadPreviewAppVisibility(this.ctx.props.threadId, scriptName, updated.is_public);
@@ -5267,6 +5268,7 @@ class CodeModeToolsExecutor {
         assets: bundle.assets,
         commitSha: snapshot.id,
       }, {
+        assertDeployAllowed: (target) => assertAppDeployAllowed(this.env, target),
         onDeploySideEffects: (info) => handleDeploySideEffects(this.env as never, info),
       });
       if (!deploy.success) {
@@ -5398,6 +5400,7 @@ class CodeModeToolsExecutor {
       assets: bundle.assets,
       commitSha: snapshot.id,
     }, {
+      assertDeployAllowed: (target) => assertAppDeployAllowed(this.env, target),
       onDeploySideEffects: (info) => handleDeploySideEffects(this.env as never, info),
     });
     if (!deploy.success) {
@@ -5500,6 +5503,7 @@ class CodeModeToolsExecutor {
       },
       threadId: this.ctx.props.threadId,
     }, {
+      assertDeployAllowed: (target) => assertAppDeployAllowed(this.env, target),
       onDeploySideEffects: (info) => handleDeploySideEffects(this.env as never, info),
     });
     if (!deploy.success) {

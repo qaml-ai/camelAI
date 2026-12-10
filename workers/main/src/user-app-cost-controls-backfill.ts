@@ -1,7 +1,7 @@
-import type { DeploySideEffectsInfo } from "./cf-api-proxy.js";
 import {
   rollbackWorkerDeployFromArtifactCache,
   type DirectDispatchDeployEnv,
+  type DirectDispatchDeployOptions,
 } from "./direct-dispatch-deploy.js";
 import { ensureUsageGuardSchema, operationLeaseName } from "./usage-guard-state.js";
 import {
@@ -56,11 +56,7 @@ export async function readCostControlsBackfillGuardState(
 export async function backfillUserAppCostControls(
   env: CostControlsBackfillEnv,
   dispatchScriptName: string,
-  options: {
-    fetcher?: typeof fetch;
-    onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
-    now?: number;
-  } = {},
+  options: DirectDispatchDeployOptions & { now?: number },
 ): Promise<CostControlsBackfillResult> {
   const apiToken = env.CF_API_TOKEN?.trim();
   const accountId = env.CF_ACCOUNT_ID?.trim();
@@ -101,7 +97,11 @@ export async function backfillUserAppCostControls(
       artifactCacheKey,
       hostname,
       expected: { orgId: state.org_id, workspaceId: state.workspace_id, scriptName: state.script_name },
-    }, { fetcher, onDeploySideEffects: options.onDeploySideEffects });
+    }, {
+      assertDeployAllowed: options.assertDeployAllowed,
+      fetcher,
+      onDeploySideEffects: options.onDeploySideEffects,
+    });
   } catch (error) {
     // The rollback path takes the same per-app operation lease as deploys and
     // the usage guard; losing that race is a skip, not a failure.

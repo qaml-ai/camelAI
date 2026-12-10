@@ -691,6 +691,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         handoff.record = record;
         const worker = loadDynamicUserWorker({
           loader,
+          observability: this.env,
           bundleIdentity: bundleMeta,
           loadRecord: async () => {
             const preloaded = handoff.record;

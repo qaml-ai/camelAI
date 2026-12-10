@@ -56,6 +56,8 @@ const identity = {
   projectId: "project-1",
 };
 
+const assertDeployAllowed = async () => {};
+
 describe("deployWorkerModulesDirect", () => {
   it("publishes self-host apps to the local worker registry without Cloudflare credentials", async () => {
     const kv = new Map<string, string>();
@@ -101,6 +103,7 @@ describe("deployWorkerModulesDirect", () => {
       assets: [oversizedForCloudflare],
       commitSha: "snapshot-1",
     }, {
+      assertDeployAllowed,
       fetcher: fetcher as unknown as typeof fetch,
       onDeploySideEffects,
     });
@@ -197,7 +200,7 @@ describe("deployWorkerModulesDirect", () => {
         { type: "kv_namespace", name: "CACHE", namespace_id: "my-cache" },
         { type: "ai", name: "AI" },
       ] },
-    }, { fetcher: fetcher as typeof fetch, onDeploySideEffects });
+    }, { assertDeployAllowed, fetcher: fetcher as typeof fetch, onDeploySideEffects });
     expect(result).toMatchObject({ success: true, status: 200, result: { source: "dynamic" }, sideEffects: { dynamicBundle: { runtime_mode: "dynamic", do_classes: ["Guestbook"] } } });
     expect(fetcher).not.toHaveBeenCalled();
     expect(onDeploySideEffects).toHaveBeenCalledWith(result.sideEffects);
@@ -212,16 +215,85 @@ describe("deployWorkerModulesDirect", () => {
 
   it("validates forbidden bindings and the main module before writing bundles", async () => {
     const { environment } = dynamicEnv();
-    await expect(deployWorkerModulesDirect(environment, { ...request, modules: [] })).rejects.toThrow("missing main module");
-    await expect(deployWorkerModulesDirect(environment, { ...request, metadata: { ...request.metadata, bindings: [{ type: "secret_key", name: "KEY" }] } })).rejects.toThrow("forbidden bindings");
+    const options = { assertDeployAllowed: vi.fn(assertDeployAllowed) };
+    await expect(deployWorkerModulesDirect(environment, { ...request, modules: [] }, options)).rejects.toThrow("missing main module");
+    await expect(deployWorkerModulesDirect(environment, { ...request, metadata: { ...request.metadata, bindings: [{ type: "secret_key", name: "KEY" }] } }, options)).rejects.toThrow("forbidden bindings");
+    expect(options.assertDeployAllowed).not.toHaveBeenCalled();
+    expect(environment.APP_KV.put).not.toHaveBeenCalled();
     expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
+  });
+
+  it.each(["hosted", "selfhost"])("checks ownership before touching %s assets or publication stores", async (mode) => {
+    const { environment } = dynamicEnv();
+    const options = { assertDeployAllowed: vi.fn().mockRejectedValue(new Error("name already owned")) };
+    const assets = assetTracker();
+    await expect(deployWorkerModulesDirect({ ...environment, CF_ACCOUNT_ID: mode }, {
+      ...request,
+      metadata: { ...request.metadata, assets: { binding: "ASSETS" } },
+      assets: [assets.asset("index.html", "new content")],
+    }, options)).rejects.toThrow("name already owned");
+    expect(options.assertDeployAllowed).toHaveBeenCalledExactlyOnceWith({
+      orgId: identity.orgId, workspaceId: identity.workspaceId, scriptName: request.scriptName,
+    });
+    expect(assets.totalReads).toBe(0);
+    expect(environment.APP_KV.get).not.toHaveBeenCalled();
+    expect(environment.APP_KV.put).not.toHaveBeenCalled();
+    expect(environment.R2_BUCKET.get).not.toHaveBeenCalled();
+    expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["hosted", "./__chiridion_wrapper.js", false],
+    ["hosted", "a/../__chiridion_wrapper.js", false],
+    ["hosted", "/__chiridion_wrapper.js", false],
+    ["hosted", "a//b/../../__chiridion_wrapper.js", false],
+    ["hosted", "__chiridion_wrapper.js", true],
+    ["selfhost", "__chiridion_selfhost_wrapper.js", false],
+  ] as const)("refuses %s reserved module %s (main=%s) before checking ownership", async (mode, name, main) => {
+    const { environment } = dynamicEnv();
+    const options = { assertDeployAllowed: vi.fn(assertDeployAllowed) };
+    await expect(deployWorkerModulesDirect({ ...environment, CF_ACCOUNT_ID: mode }, {
+      ...request,
+      modules: main ? request.modules : [...request.modules, { ...request.modules[0]!, name }],
+      metadata: { ...request.metadata, main_module: main ? name : request.metadata.main_module },
+    }, options)).rejects.toThrow(`Module name "${name}" is reserved by the platform. Rename it.`);
+    expect(options.assertDeployAllowed).not.toHaveBeenCalled();
+    expect(environment.APP_KV.put).not.toHaveBeenCalled();
+    expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
+  });
+
+  it("accepts hosted module names that resolve elsewhere", async () => {
+    const { environment } = dynamicEnv();
+    const names = [
+      "%5F%5Fchiridion_wrapper.js", "assets%2F../__chiridion_wrapper.js", "__CHIRIDION_wrapper.js",
+      "dir/__chiridion_wrapper.js", "__chiridion_wrapper.js#blue.js", "__chiridion_wrapper.js?v=1",
+      "a/%2e%2e/__chiridion_wrapper.js", "dir\\..\\__chiridion_wrapper.js",
+    ];
+    const result = await deployWorkerModulesDirect(environment, {
+      ...request,
+      modules: [...request.modules, ...names.map((name) => ({ ...request.modules[0]!, name }))],
+    }, { assertDeployAllowed });
+    expect(result.success).toBe(true);
+  });
+
+  it("allows selfhost-wrapper.js as a tenant's self-host entrypoint", async () => {
+    const { environment, kv } = dynamicEnv();
+    const name = "selfhost-wrapper.js";
+    const result = await deployWorkerModulesDirect({ ...environment, CF_ACCOUNT_ID: "selfhost" }, {
+      ...request,
+      metadata: { ...request.metadata, main_module: name },
+      modules: [{ ...request.modules[0]!, name }],
+    }, { assertDeployAllowed });
+    expect(JSON.parse(kv.get(selfhostWorkerKey(result.dispatchScriptName))!)).toMatchObject({
+      mainModule: name, modules: { [name]: { content: request.modules[0]!.content } },
+    });
   });
 
   it("does not announce success when storing the bundle fails", async () => {
     const { environment } = dynamicEnv();
     vi.mocked(environment.R2_BUCKET.put).mockRejectedValue(new Error("R2 unavailable"));
     const onDeploySideEffects = vi.fn(async () => undefined);
-    await expect(deployWorkerModulesDirect(environment, request, { onDeploySideEffects })).rejects.toThrow("R2 unavailable");
+    await expect(deployWorkerModulesDirect(environment, request, { assertDeployAllowed, onDeploySideEffects })).rejects.toThrow("R2 unavailable");
     expect(onDeploySideEffects).not.toHaveBeenCalled();
   });
 
@@ -231,7 +303,7 @@ describe("deployWorkerModulesDirect", () => {
     asset.size = size;
     const result = await deployWorkerModulesDirect(environment, {
       ...request, metadata: { ...request.metadata, assets: { binding: "ASSETS" } }, assets: [asset],
-    }, { fetcher: fetcher as typeof fetch });
+    }, { assertDeployAllowed, fetcher: fetcher as typeof fetch });
     expect(result.success).toBe(true);
     expect(result.skippedAssets).toBeUndefined();
     expect(JSON.parse(kv.get(selfhostAssetsKey("guestbook--acme"))!).manifest["index.html"]).toMatchObject({ size: 2 });
@@ -244,7 +316,7 @@ describe("deployWorkerModulesDirect", () => {
     const result = await deployWorkerModulesDirect(environment, {
       ...request, metadata: { ...request.metadata, assets: { binding: "ASSETS" } },
       assets: [{ path: "large.bin", size: 25 * 1024 * 1024 + 1, read }],
-    }, { fetcher: fetcher as typeof fetch });
+    }, { assertDeployAllowed, fetcher: fetcher as typeof fetch });
     expect(result.success).toBe(true);
     expect(result.skippedAssets).toEqual([expect.objectContaining({ path: "large.bin", reason: "asset_too_large" })]);
     expect(read).not.toHaveBeenCalled();
@@ -258,13 +330,13 @@ describe("deployWorkerModulesDirect", () => {
     vi.mocked(environment.R2_BUCKET.put).mockRejectedValue(new Error("asset store failed"));
     await expect(deployWorkerModulesDirect(environment, {
       ...request, metadata: { ...request.metadata, assets: { binding: "ASSETS" } }, assets: [lazyAsset("index.html", "new")],
-    })).rejects.toThrow("asset store failed");
+    }, { assertDeployAllowed })).rejects.toThrow("asset store failed");
     expect(kv.get(selfhostAssetsKey("guestbook--acme"))).toBe(oldManifest);
   });
 
   it.each([["guestbook--acme=1750", 1750], ["guestbook--acme=0", undefined]] as const)("applies CPU override %s to Dynamic bundles", async (override, expected) => {
     const { environment, r2 } = dynamicEnv();
-    const result = await deployWorkerModulesDirect({ ...environment, USER_APP_CPU_MS_OVERRIDES: override }, request);
+    const result = await deployWorkerModulesDirect({ ...environment, USER_APP_CPU_MS_OVERRIDES: override }, request, { assertDeployAllowed });
     const bundle = JSON.parse(new TextDecoder().decode(r2.get(result.sideEffects.dynamicBundle!.bundle_r2_key!)!));
     expect(bundle.cpuMs).toBe(expected);
     expect(bundle.modules["index.js"].content).toBe(request.modules[0]!.content);
@@ -274,15 +346,15 @@ describe("deployWorkerModulesDirect", () => {
     const { environment, fetcher, kv, r2 } = dynamicEnv();
     const original = await deployWorkerModulesDirect(environment, {
       ...request, metadata: { ...request.metadata, assets: { binding: "ASSETS" } }, assets: [lazyAsset("index.html", "original")],
-    });
+    }, { assertDeployAllowed });
     await deployWorkerModulesDirect(environment, {
       ...request, metadata: { ...request.metadata, assets: { binding: "ASSETS" } }, assets: [lazyAsset("index.html", "updated")],
       modules: [{ ...request.modules[0]!, content: "export default { fetch() { return new Response('new') } };" }],
-    });
+    }, { assertDeployAllowed });
     const result = await rollbackWorkerDeployFromArtifactCache(environment, {
       artifactCacheKey: original.sideEffects.artifactCacheKey!, hostname: request.hostname,
       expected: { orgId: identity.orgId, workspaceId: identity.workspaceId, scriptName: request.scriptName }, threadId: "rollback-thread",
-    }, { fetcher: fetcher as typeof fetch });
+    }, { assertDeployAllowed, fetcher: fetcher as typeof fetch });
     expect(result).toMatchObject({ success: true, result: { source: "dynamic" }, sideEffects: { artifactCacheKey: original.sideEffects.artifactCacheKey, threadId: "rollback-thread" } });
     expect(result.sideEffects.dynamicBundle!.bundle_r2_key).toBe(original.sideEffects.dynamicBundle!.bundle_r2_key);
     const manifest = JSON.parse(kv.get(selfhostAssetsKey("guestbook--acme"))!);
@@ -293,11 +365,11 @@ describe("deployWorkerModulesDirect", () => {
 
   it.each(["orgId", "workspaceId", "scriptName"] as const)("refuses rollback for mismatched %s", async (field) => {
     const { environment, fetcher } = dynamicEnv();
-    const original = await deployWorkerModulesDirect(environment, request);
+    const original = await deployWorkerModulesDirect(environment, request, { assertDeployAllowed });
     vi.mocked(environment.R2_BUCKET.put).mockClear();
     await expect(rollbackWorkerDeployFromArtifactCache(environment, {
       artifactCacheKey: original.sideEffects.artifactCacheKey!, hostname: request.hostname, expected: { [field]: "different" },
-    }, { fetcher: fetcher as typeof fetch })).rejects.toThrow("different");
+    }, { assertDeployAllowed, fetcher: fetcher as typeof fetch })).rejects.toThrow("different");
     expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -335,7 +407,7 @@ describe("deployWorkerModulesDirect", () => {
       metadata: { main_module: "index.js", assets: { directory: "../client", binding: "ASSETS" } },
       modules: [{ name: "index.js", contentType: "application/javascript+module", content: "export default {};" }],
       assets: firstAssets,
-    });
+    }, { assertDeployAllowed });
 
     expect(firstResult.success).toBe(true);
     // Single streaming pass: each asset read once (not twice), bounded concurrency.
@@ -361,7 +433,7 @@ describe("deployWorkerModulesDirect", () => {
       metadata: { main_module: "index.js", assets: { directory: "../client", binding: "ASSETS" } },
       modules: [{ name: "index.js", contentType: "application/javascript+module", content: "export default {};" }],
       assets: secondAssets,
-    });
+    }, { assertDeployAllowed });
 
     expect(secondResult.success).toBe(true);
     expect(secondTracker.totalReads).toBe(12);

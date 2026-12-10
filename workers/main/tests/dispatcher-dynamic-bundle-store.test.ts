@@ -277,6 +277,7 @@ function captureWorkerConfig(
   record: DynamicWorkerBundleRecord,
   { vars, envHash }: { vars: ManagedAppEnvVar[]; envHash: string },
   supervisorKey?: string,
+  observability?: Pick<BundleStoreEnv, "OBSERVABILITY_EVENTS">,
 ): { isolateId: string; code: WorkerLoaderWorkerCode } {
   const result = {} as { isolateId: string; code: WorkerLoaderWorkerCode };
   const get = (isolateId: string, makeCode: () => WorkerLoaderWorkerCode) => {
@@ -292,9 +293,43 @@ function captureWorkerConfig(
     envHash,
     quotaTier: "free",
     supervisorKey,
+    observability,
   });
   return result;
 }
+
+describe("dispatcher wrapper module", () => {
+  it.each([
+    ["__chiridion_wrapper.js", false],
+    ["./__chiridion_wrapper.js", false],
+    ["a/../__chiridion_wrapper.js", false],
+    ["/__chiridion_wrapper.js", false],
+    ["__chiridion_wrapper.js", true],
+  ] as const)("refuses stored module %s (main=%s) and records the collision", (name, main) => {
+    const record = makeRecord([]);
+    if (main) record.mainModule = name;
+    else record.modules[name] = { name, type: "js", content: "export default {};" };
+    const writeDataPoint = vi.fn();
+    expect(() => captureWorkerConfig(record, { vars: [], envHash: "0" }, undefined, {
+      OBSERVABILITY_EVENTS: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    })).toThrow("reserved platform module");
+    expect(writeDataPoint).toHaveBeenCalledOnce();
+    const [event] = writeDataPoint.mock.calls[0]!;
+    expect(event.blobs.slice(0, 5)).toEqual(["dynamic_bundle_wrapper_collision", "warn", "dispatcher_bundle_store", "", "refused"]);
+    expect(JSON.stringify(event)).not.toContain("export default");
+  });
+
+  it("loads the hosted wrapper as main and preserves distinct tenant names", () => {
+    const record = makeRecord([]);
+    for (const name of ["__CHIRIDION_wrapper.js", "%5F%5Fchiridion_wrapper.js", "assets%2F../__chiridion_wrapper.js", "__chiridion_wrapper.js#blue.js", "a/%2e%2e/__chiridion_wrapper.js", "dir\\..\\__chiridion_wrapper.js", "%255F%255Fchiridion_wrapper.js", "invalid%zz.js"]) {
+      record.modules[name] = { ...record.modules["index.js"]!, name };
+    }
+    const { code } = captureWorkerConfig(record, { vars: [], envHash: "0" });
+    expect(code.mainModule).toBe("__chiridion_wrapper.js");
+    expect(code.modules[code.mainModule]).toContain('const USER_MAIN_MODULE = "./index.js"');
+    for (const module of Object.values(record.modules)) expect(code.modules[module.name]).toBe(module.content);
+  });
+});
 
 describe("dispatcher migrated secrets overlay", () => {
   beforeEach(clearBundleStoreCachesForTest);

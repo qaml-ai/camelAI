@@ -166,10 +166,10 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
-  appInstanceId?: string,
+  appInstanceId: string | null = null,
 ): Promise<ManagedAppEnvVar[]> {
-  // Imported secrets belong to the legacy app that owned this name.
-  if (appInstanceId) return [];
+  // WfP imports predate registration UUIDs.
+  if (appInstanceId !== null) return [];
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
   if (!hasRedactedSecret) return [];
@@ -462,11 +462,10 @@ export async function loadDynamicEnvOverlay(
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'scriptName' | 'bindings'>,
   envVersion = 0,
   appInstanceId: string | null = null,
-  storageInstanceId?: string,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
     loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName, appInstanceId),
-    loadMigratedSecretsOverlay(env, record, storageInstanceId),
+    loadMigratedSecretsOverlay(env, record, appInstanceId),
   ]);
   const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars, appInstanceId);
 

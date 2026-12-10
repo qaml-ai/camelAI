@@ -669,14 +669,16 @@ describe('Dynamic supervisor routing', () => {
 
   it.each([
     { owner: 'first', registry: 'second' },
+    { owner: 'second', registry: 'first' },
     { owner: 'first', registry: null },
     { owner: 'first', registry: undefined },
     { owner: undefined, registry: 'second' },
     { owner: undefined, registry: null },
-  ])('refuses fetch, RPC and alarm when owner=$owner and registry=$registry', async ({ owner, registry }) => {
+  ])('refuses fetch and RPC and retries alarms for a bounded time when owner=$owner and registry=$registry', async ({ owner, registry }) => {
     const { supervisor, createSupervisor, facet, setAppAccessInfo, setAlarm, values } = setup();
     const access = { org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key };
-    setAppAccessInfo({ ...access, app_instance_id: owner, storage_scope: owner ? 'instance' : undefined });
+    const current = { ...access, app_instance_id: owner, storage_scope: owner ? 'instance' as const : undefined };
+    setAppAccessInfo(current);
     const headers = new Headers({
       'x-chiridion-app-id': appId, 'x-chiridion-do-class': className, 'x-chiridion-do-id': objectId,
       'x-chiridion-bundle-key': bundleR2Key,
@@ -684,17 +686,45 @@ describe('Dynamic supervisor routing', () => {
     if (owner) headers.set('x-chiridion-app-instance', owner);
     const fetch = () => supervisor.fetch(new Request('https://dynamic-test.example/', { headers }));
     expect((await fetch()).status).toBe(200);
-    const supervisorKey = owner ? 'dynamic-test--acme@first:Store:primary' : 'dynamic-test--acme:Store:primary';
+    const supervisorKey = `dynamic-test--acme${owner ? '@' + owner : ''}:Store:primary`;
     expect(values.get('__chiridion_meta:identity')).toMatchObject({ supervisorKey });
 
-    setAppAccessInfo(registry === null ? null : { ...access, app_instance_id: registry, storage_scope: registry ? 'instance' : undefined });
+    const stale = registry === null ? null : { ...access, app_instance_id: registry, storage_scope: registry ? 'instance' as const : undefined };
+    setAppAccessInfo(stale);
     expect((await fetch()).status).toBe(404);
     await expect(supervisor.rpcCall({ ...identity, supervisorKey, appInstanceId: owner }, 'read', [])).rejects.toThrow('Worker bundle not found');
-    await createSupervisor().alarm();
     expect(facet.fetch).toHaveBeenCalledOnce();
     expect(facet.__chiridionCallMethod).not.toHaveBeenCalled();
-    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
     expect(setAlarm).not.toHaveBeenCalled();
+    const key = '__chiridion_meta:registry_miss_since';
+    expect(values.has(key)).toBe(false);
+
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    await createSupervisor().alarm();
+    expect(setAlarm).toHaveBeenCalledExactlyOnceWith(start + 60_000);
+    expect(values.get(key)).toBe(start);
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+
+    clock.mockReturnValue(start + 60_000);
+    setAppAccessInfo(current);
+    await createSupervisor().alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+    expect(values.has(key)).toBe(false);
+
+    setAppAccessInfo(stale);
+    const nextMiss = start + 120_000;
+    clock.mockReturnValue(nextMiss);
+    await createSupervisor().alarm();
+    clock.mockReturnValue(nextMiss + 9 * 60_000);
+    await createSupervisor().alarm();
+    expect(setAlarm).toHaveBeenLastCalledWith(nextMiss + 10 * 60_000);
+    expect(values.get(key)).toBe(nextMiss);
+    setAlarm.mockClear();
+    clock.mockReturnValue(nextMiss + 10 * 60_000);
+    await createSupervisor().alarm();
+    expect(setAlarm).not.toHaveBeenCalled();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
   });
 
   it.each(['dynamic', 'dynamic_migrating', 'wfp'] as const)(
@@ -919,7 +949,7 @@ describe('TenantObjectSupervisorDO warm facets', () => {
   });
 
   it('returns the missing-bundle response if a restart cannot find the artifact', async () => {
-    const { supervisor, bundleBodies, loaderGet, setAppAccessInfo } = setup(undefined, { record: largeBundle() });
+    const { supervisor, bundleBodies, loaderGet, setAppAccessInfo, setAlarm } = setup(undefined, { record: largeBundle() });
     setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
     expect((await supervisor.fetch(request())).status).toBe(200);
     await supervisor.abortFacet('operator restart');
@@ -930,6 +960,7 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect(await response.text()).toBe('Worker bundle not found');
     await expect(supervisor.rpcCall(identity, 'read', [])).rejects.toThrow(`Worker bundle not found: ${appId}`);
     await expect(supervisor.alarm()).resolves.toBeUndefined();
+    expect(setAlarm).not.toHaveBeenCalled();
     expect(loaderGet).toHaveBeenCalledTimes(1);
   });
 

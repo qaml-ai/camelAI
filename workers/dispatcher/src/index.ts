@@ -1506,9 +1506,10 @@ function quarantinedAppResponse(
 }
 
 async function authenticateAgentToolRequest(
-  env: Env, request: Request, headers: Headers, appId: string, orgId: string,
-  appInstanceId?: string,
+  env: Env, request: Request, headers: Headers, appId: string, resolvedAccess: WorkerAccessInfo,
 ): Promise<Response | null> {
+  const orgId = resolvedAccess.org_id;
+  const appInstanceId = appStorageInstanceId(resolvedAccess);
   const startedAt = Date.now();
   const token = /^Bearer +([^\s,]+)$/i.exec(headers.get('Authorization') ?? '')?.[1];
   let result: AppAgentToolVerification | { ok: false; reason: 'missing_token' | 'broker_unavailable' };
@@ -1521,7 +1522,8 @@ async function authenticateAgentToolRequest(
       // The broker constructs this DTO from JSON. The Workers RPC types cannot
       // infer serializability for AgentToolIdentity.context's unknown values.
       result = materializeRpcResult<AppAgentToolVerification>(await awaitRpc(env.MAIN_APP_BROKER.verifyAppAgentToolCall({
-        token, url: request.url, appId, orgId, ...(appInstanceId ? { appInstanceId } : {}),
+        token, url: request.url, appId, orgId, appRegistration: resolvedAccess.app_instance_id ?? null,
+        ...(appInstanceId ? { appInstanceId } : {}),
       })));
     } catch {
       result = { ok: false, reason: 'broker_unavailable' };
@@ -1587,7 +1589,7 @@ async function dispatchToWorker(
     if (url.pathname === APP_AGENT_TOOLS_PATH) {
       if (!resolvedAccess) return errorResponse(error404Page(pageHomeUrl, userFacingScriptName));
       const refusal = await authenticateAgentToolRequest(
-        env, request, headers, dispatchScriptName, resolvedAccess.org_id, appStorageInstanceId(resolvedAccess),
+        env, request, headers, dispatchScriptName, resolvedAccess,
       );
       if (refusal) return refusal;
     }

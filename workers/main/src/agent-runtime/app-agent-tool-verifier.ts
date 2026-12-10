@@ -9,13 +9,14 @@ export interface AppAgentToolCall {
   token: string;
   url: string;
   appId: string;
+  appRegistration?: string | null;
   appInstanceId?: string | null;
   orgId: string;
 }
 
 export type AppAgentToolVerification =
   | { ok: true; identity: AgentToolIdentity }
-  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' | 'wrong_app_instance' };
+  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' | 'wrong_app_instance' | 'stale_registration' };
 
 const CLOCK_SKEW_SECONDS = 60;
 
@@ -33,7 +34,7 @@ function decodeObject(segment: string): Record<string, unknown> | null {
   }
 }
 
-type VerifierEnv = Pick<Env, 'AGENT_RUNTIME_V2_TENANT' | 'WORKER_BASE_URL'>;
+type VerifierEnv = Pick<Env, 'AGENT_RUNTIME_V2_TENANT' | 'WORKER_BASE_URL' | 'ORG'>;
 
 export function createAppAgentToolVerifier(fetcher: typeof fetch) {
   // The SDK caches camelRun's public keys per fetch function, so this verifier keeps one fetch function for the
@@ -54,7 +55,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     return response;
   };
 
-  return async (env: VerifierEnv, { token, url, appId, appInstanceId, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
+  return async (env: VerifierEnv, { token, url, appId, appInstanceId, appRegistration, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
     const tenant = env.AGENT_RUNTIME_V2_TENANT?.trim();
     if (!tenant) return { ok: false, reason: 'not_configured' };
     const parts = token.split('.');
@@ -96,6 +97,15 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     if (!isObject(ctx)) return { ok: false, reason: 'malformed_token' };
     if (!appId || ctx.app !== appId) return { ok: false, reason: 'wrong_app' };
     if (!orgId || ctx.org !== orgId) return { ok: false, reason: 'wrong_org' };
+    // Old dispatchers omit the registration. New ones send null for a legacy app.
+    if (appRegistration !== undefined) {
+      const org = env.ORG.get(env.ORG.idFromName(orgId));
+      const info = await org.getInfo();
+      const suffix = `--${info?.slug}`;
+      if (!info?.slug || !appId.endsWith(suffix) || appId.length === suffix.length) return { ok: false, reason: 'wrong_app' };
+      const row = await org.getWorkerScript(appId.slice(0, -suffix.length));
+      if (!row || (row.app_instance_id ?? null) !== appRegistration) return { ok: false, reason: 'stale_registration' };
+    }
     if (!appAgentInstanceMatches(ctx, appInstanceId)) return { ok: false, reason: 'wrong_app_instance' };
     if (typeof ctx.key !== 'string' || !ctx.key || typeof claims.agent !== 'string' || !claims.agent ||
       typeof claims.sub !== 'string') return { ok: false, reason: 'malformed_token' };

@@ -135,7 +135,7 @@ it.each(["instance", "unmarked", "legacy"])("isolates a replacement's agents and
     if (!access) throw new Error("Missing app registry entry");
     if (scope === "legacy") expect(access).not.toHaveProperty("app_instance_id");
     else expect(access.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
-    return { call: loadApp(record, access, env), instance: appStorageInstanceId(access) };
+    return { call: loadApp(record, access, env), instance: appStorageInstanceId(access), registration: access.app_instance_id ?? null };
   };
 
   const runtime = fakeCamelRun();
@@ -153,7 +153,18 @@ it.each(["instance", "unmarked", "legacy"])("isolates a replacement's agents and
     expect(runtime.agents.get(`capp.${appId}.child`)?.toolIdentity.context.appInstance).toBe("app-defined");
   }
   const oldAgents = structuredClone([...runtime.agents.values()]);
+  const signer = await testRuntime({ url: v2RuntimeUrl(env) });
+  const verify = createAppAgentToolVerifier(signer.fetch);
+  const url = `https://${appId}.example.test` + APP_AGENT_TOOLS_PATH;
+  const verifyFor = async (app: typeof original, agent: StoredAgent, dispatchName?: string) => {
+    const context = dispatchName ? { ...agent.toolIdentity.context, app: dispatchName } : agent.toolIdentity.context;
+    const token = await signer.token({ tenant: env.AGENT_RUNTIME_V2_TENANT, ...agent.toolIdentity, context }, url);
+    return verify(env, { url, token, orgId: org.id, appId: dispatchName ?? appId, appInstanceId: app.instance, appRegistration: app.registration });
+  };
+  expect(await verifyFor(original, oldAgent)).toMatchObject({ ok: true });
+  expect(await verifyFor(original, oldAgent, scriptName + "--other")).toEqual({ ok: false, reason: "wrong_app" });
   await orgStub.deleteWorkerScript(scriptName, userId);
+  expect(await verifyFor(original, oldAgent)).toEqual({ ok: false, reason: "stale_registration" });
   const replacement = await deploy("instance");
   expect(replacement.instance).not.toBe(original.instance);
   expect(await replacement.call("GET", "")).toEqual({ status: 200, data: { agents: [] } });
@@ -171,13 +182,8 @@ it.each(["instance", "unmarked", "legacy"])("isolates a replacement's agents and
   const currentAgent = runtime.agents.get(`capp.${appId}@${replacement.instance}.chat`)!;
   expect(currentAgent.runs).toEqual([]);
   expect(runtime.agents.get(oldKey)).toEqual(oldAgent);
-  const signer = await testRuntime({ url: v2RuntimeUrl(env) });
-  const verify = createAppAgentToolVerifier(signer.fetch);
-  const url = `https://${appId}.example.test` + APP_AGENT_TOOLS_PATH;
-  const verifyForReplacement = async (agent: StoredAgent) => {
-    const token = await signer.token({ tenant: env.AGENT_RUNTIME_V2_TENANT, ...agent.toolIdentity }, url);
-    return verify(env, { url, token, orgId: org.id, appId, appInstanceId: replacement.instance });
-  };
-  expect(await verifyForReplacement(oldAgent)).toEqual({ ok: false, reason: "wrong_app_instance" });
-  expect(await verifyForReplacement(currentAgent)).toMatchObject({ ok: true, identity: { agent: "chat" } });
+  expect(await verifyFor(original, oldAgent)).toEqual({ ok: false, reason: "stale_registration" });
+  expect(await verifyFor(original, currentAgent)).toEqual({ ok: false, reason: "stale_registration" });
+  expect(await verifyFor(replacement, oldAgent)).toEqual({ ok: false, reason: "wrong_app_instance" });
+  expect(await verifyFor(replacement, currentAgent)).toMatchObject({ ok: true, identity: { agent: "chat" } });
 });

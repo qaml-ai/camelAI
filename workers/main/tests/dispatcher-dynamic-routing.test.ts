@@ -71,6 +71,16 @@ describe('dispatcher app agent tools', () => {
   let runtime: Awaited<ReturnType<typeof testRuntime>>;
   beforeAll(async () => { runtime = await testRuntime({ url: v2RuntimeUrl({}) }); });
 
+  function brokerEnv(registration: string | null) {
+    return {
+      AGENT_RUNTIME_V2_TENANT: 'tenant',
+      ORG: { idFromName: (id: string) => id, get: () => ({
+        getInfo: async () => ({ slug: bundle.orgSlug }),
+        getWorkerScript: async (name: string) => name === bundle.scriptName ? { app_instance_id: registration } : null,
+      }) },
+    };
+  }
+
   function setupCustomDomain() {
     const app = setup({ ...registry, is_public: true });
     app.getRegistry.mockImplementation(async key => {
@@ -117,7 +127,7 @@ describe('dispatcher app agent tools', () => {
     const app = setupCustomDomain();
     const url = customOrigin + APP_AGENT_TOOLS_PATH + '?session=private';
     const response = await app.dispatcher.fetch(new Request(url, { headers: { Authorization: 'Bearer secret' } }));
-    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id });
+    expect(app.verify).toHaveBeenCalledExactlyOnceWith({ url, token: 'secret', appId, orgId: registry.org_id, appRegistration: null });
     expect(response.status).toBe(401);
     expect(app.dynamicFetch).not.toHaveBeenCalled();
     expect(app.recordEvent).toHaveBeenCalledOnce();
@@ -138,9 +148,11 @@ describe('dispatcher app agent tools', () => {
     expect(app.dynamicFetch).not.toHaveBeenCalled();
   });
 
-  it.each(['POST', 'GET', 'DELETE'])('admits a signed %s to a private app and forwards only the projected identity', async method => {
-    const app = setup({ ...registry, app_instance_id: 'unmarked' });
-    const env = { AGENT_RUNTIME_V2_TENANT: 'tenant' };
+  it.each([
+    ['POST', 'unmarked'], ['GET', null], ['DELETE', 'unmarked'],
+  ] as const)('admits a signed %s for registration %s with custom appInstance context', async (method, registration) => {
+    const app = setup({ ...registry, app_instance_id: registration });
+    const env = brokerEnv(registration);
     const bearer = await runtime.token({
       tenant: env.AGENT_RUNTIME_V2_TENANT, subject: 'customer', actor: 'visitor',
       context: { app: appId, org: registry.org_id, key: '店員', product: 'café', appInstance: 'custom' },
@@ -155,7 +167,7 @@ describe('dispatcher app agent tools', () => {
       }));
       expect(await response.text()).toBe('dynamic');
       expect(app.verify).toHaveBeenCalledExactlyOnceWith({
-        url: toolsUrl + '?session=private', token: bearer, appId, orgId: registry.org_id,
+        url: toolsUrl + '?session=private', token: bearer, appId, orgId: registry.org_id, appRegistration: registration,
       });
       const forwarded = app.dynamicFetch.mock.calls[0][0];
       expect(forwarded.method).toBe(method);
@@ -176,7 +188,7 @@ describe('dispatcher app agent tools', () => {
 
   it('checks signed tool tokens against the instance in the registry', async () => {
     const app = setup({ ...registry, app_instance_id: 'current', storage_scope: 'instance' });
-    const env = { AGENT_RUNTIME_V2_TENANT: 'tenant' };
+    const env = brokerEnv('current');
     const broker = { env } as unknown as DynamicServiceBroker;
     app.verify.mockImplementation(DynamicServiceBroker.prototype.verifyAppAgentToolCall.bind(broker));
     const jwks = vi.spyOn(globalThis, 'fetch').mockImplementation(runtime.fetch);
@@ -186,7 +198,7 @@ describe('dispatcher app agent tools', () => {
           tenant: env.AGENT_RUNTIME_V2_TENANT, context: { app: appId, org: registry.org_id, key: 'chat', appInstance },
         }, toolsUrl);
         const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer ' + token } }));
-        expect(app.verify).toHaveBeenLastCalledWith({ url: toolsUrl, token, appId, orgId: registry.org_id, appInstanceId: 'current' });
+        expect(app.verify).toHaveBeenLastCalledWith({ url: toolsUrl, token, appId, orgId: registry.org_id, appInstanceId: 'current', appRegistration: 'current' });
         if (appInstance === 'predecessor') {
           expect(response.status).toBe(401);
           expect(app.recordEvent.mock.calls.at(-1)?.[0].blobs[4]).toBe('wrong_app_instance');

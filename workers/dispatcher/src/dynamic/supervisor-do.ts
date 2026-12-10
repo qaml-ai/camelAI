@@ -64,6 +64,9 @@ import { hasPersistedNameLookupMarker, lookupImportedNameHex, type PersistedName
 const META_IDENTITY_KEY = '__chiridion_meta:identity';
 const META_TENANT_SERVED_KEY = '__chiridion_meta:tenant_served';
 const META_TENANT_ACTIVITY_KEY = '__chiridion_meta:tenant_activity';
+const META_REGISTRY_MISS_SINCE_KEY = '__chiridion_meta:registry_miss_since';
+const REGISTRY_MISS_GRACE_MS = 10 * 60_000;
+const REGISTRY_MISS_RECHECK_MS = 60_000;
 // Completed imports may have placed their main facet at a different physical
 // address. These immutable records are data-format compatibility, not migration
 // control: no new aliases are discovered, claimed, or written here.
@@ -502,10 +505,25 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     identity: SupervisorIdentity,
     run: (app: ResolvedApp) => Promise<T>,
     onMissing: () => T,
+    source?: 'alarm',
   ): Promise<T> {
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
     // An old object's alarm must never run replacement code against its storage.
-    if (!accessInfo || appStorageInstanceId(accessInfo) !== identity.appInstanceId) return onMissing();
+    if (!accessInfo || appStorageInstanceId(accessInfo) !== identity.appInstanceId) {
+      if (source === 'alarm') {
+        // KV can still have a miss or a predecessor while the live alarm chain needs another wakeup.
+        const now = Date.now();
+        const since = this.ctx.storage.kv.get<number>(META_REGISTRY_MISS_SINCE_KEY);
+        if (since === undefined) this.ctx.storage.kv.put(META_REGISTRY_MISS_SINCE_KEY, now);
+        if (now - (since ?? now) < REGISTRY_MISS_GRACE_MS) {
+          await this.ctx.storage.setAlarm(now + REGISTRY_MISS_RECHECK_MS);
+        }
+      }
+      return onMissing();
+    }
+    if (source === 'alarm' && this.ctx.storage.kv.get(META_REGISTRY_MISS_SINCE_KEY) !== undefined) {
+      this.ctx.storage.kv.delete(META_REGISTRY_MISS_SINCE_KEY);
+    }
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
     // is what the calling isolate was booted from (or what a request last reported) and
     // is only a fallback for records without one (local runs): a DO
@@ -639,7 +657,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, accessInfo.app_instance_id ?? null, identity.appInstanceId),
+      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, accessInfo.app_instance_id ?? null),
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 
@@ -1049,7 +1067,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           );
         }
       });
-    }, () => undefined);
+    }, () => undefined, 'alarm');
   }
 
   /**

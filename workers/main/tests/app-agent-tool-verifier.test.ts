@@ -1,9 +1,11 @@
 import { testRuntime } from '@camelai/run/testing';
+import { env as bindings } from 'cloudflare:test';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_AGENT_TOOLS_PATH, decodeAgentToolIdentity } from '../src/app-agent-tools';
 import { createAppAgentToolVerifier } from '../src/agent-runtime/app-agent-tool-verifier';
+import type { TestEnv } from './test-helpers';
 
-const env = { AGENT_RUNTIME_V2_TENANT: 'tenant', WORKER_BASE_URL: 'https://staging.camelai.dev' };
+const env = { AGENT_RUNTIME_V2_TENANT: 'tenant', WORKER_BASE_URL: 'https://staging.camelai.dev', ORG: (bindings as unknown as TestEnv).ORG };
 // Staging shares production camelRun (its own tenant), so the issuer is the prod URL.
 const issuer = 'https://run.camelai.com/v2';
 const audience = 'https://orders.example.test' + APP_AGENT_TOOLS_PATH;
@@ -56,6 +58,17 @@ describe('app agent tool JWT verification', () => {
   it('admits a matching instance and forwards only custom context', async () => {
     const result = await check({ ctx: { ...context, appInstance: 'current' } }, 'current');
     expect(result.ok && result.identity.context).toEqual({ locale: '日本語', custom: { org: 'nested' } });
+  });
+
+  it('skips the registration lookup for an old dispatcher', async () => {
+    const token = await runtime.token(identity, audience);
+    const org = vi.spyOn(env.ORG, 'idFromName');
+    try {
+      expect((await verify(env, { ...call, token, appRegistration: undefined })).ok).toBe(true);
+      expect(org).not.toHaveBeenCalled();
+    } finally {
+      org.mockRestore();
+    }
   });
 
   it.each([
@@ -159,7 +172,7 @@ describe('app agent tool JWT verification', () => {
   it('distinguishes configuration and JWKS failures, and bounds refetches during an outage', async () => {
     fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
     const input = { ...call, token: await runtime.token(identity, audience) };
-    expect(await verify({}, input)).toEqual({ ok: false, reason: 'not_configured' });
+    expect(await verify({ ORG: env.ORG }, input)).toEqual({ ok: false, reason: 'not_configured' });
     expect(fetcher).not.toHaveBeenCalled();
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);

@@ -495,15 +495,16 @@ describe("dispatcher migrated secrets decrypt failures", () => {
     return { env, writeDataPoint };
   }
 
-  it("skips both cold and cached name-keyed secrets for an instance app", async () => {
+  it("skips cold and cached WfP secrets for an unmarked app with a registration UUID", async () => {
     const envelope = await encryptSecretsPayload("key", { APP_SECRET: "legacy" });
     const { env } = secretsEnv(() => envelope, "key");
     const record = makeRecord([redacted("APP_SECRET")]);
-    const instanceOverlay = () => loadDynamicEnvOverlay(env, record, 0, "replacement", "replacement");
-    await expect(instanceOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
+    const registration = crypto.randomUUID();
+    const unmarkedOverlay = () => loadDynamicEnvOverlay(env, record, 0, registration);
+    await expect(unmarkedOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
     expect(env.R2_BUCKET.get).not.toHaveBeenCalled();
-    expect((await loadDynamicEnvOverlay(env, record, 0, "unmarked")).vars).toEqual([secret("APP_SECRET", "legacy")]);
-    await expect(instanceOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
+    expect((await loadDynamicEnvOverlay(env, record, 0, null)).vars).toEqual([secret("APP_SECRET", "legacy")]);
+    await expect(unmarkedOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
     expect(env.R2_BUCKET.get).toHaveBeenCalledTimes(1);
   });
 

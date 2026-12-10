@@ -62,6 +62,15 @@ describe('private-app session admission (session, bans, org, then app)', () => {
     expect(await admit(crypto.randomUUID())).toBe('invalid_session');
   });
 
+  it('leaves a public app to the anonymous path for someone outside its workspace', async () => {
+    const { admit, stub, input } = await fixture();
+    await stub.setWorkerScriptPublic(input.scriptName, true, input.userId);
+    const restricted = crypto.randomUUID();
+    await stub.addMember(restricted, 'member', input.userId, { workspaceAccessDefault: 'none' });
+    expect(await admit(restricted)).toBe('no_workspace_access');
+    expect(await admit()).toBe('allowed');
+  });
+
   it('refuses a replaced instance or an unresolved app name', async () => {
     const { admit } = await fixture();
     expect(await admit(undefined, { expectedInstanceId: 'another-instance' })).toBe('instance_changed');

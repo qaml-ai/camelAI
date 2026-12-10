@@ -29,6 +29,7 @@ async function privateAppWithMemberSession(authSource: AuthSource | null) {
   await orgStub.setWorkerScriptPublic(app, false, userId);
   const { session, sessionId } = await createDispatcherSession(testEnv.SESSIONS, {
     user_id: userId, org_id: org.id, auth_source: authSource, user_email: email,
+    app_origin: `https://${dispatchName}.apps.example.test`,
     created_at: Date.now(),
     expires_at: null, sso_connection_id: null, sso_config_version: null,
   });

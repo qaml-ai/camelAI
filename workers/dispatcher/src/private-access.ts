@@ -14,6 +14,8 @@ type PrivateAccessEnv = Parameters<typeof validateWorkerSessionForApp>[0] & {
 
 /** The app instance the dispatcher is about to serve, as its registry record names it. */
 export interface AppBinding {
+  /** The origin the request reached; a dispatcher session admits only the origin it was created on. */
+  origin: string;
   orgId: string;
   /** OrgDO worker_scripts name resolved from the registry key; null when key and record disagree. */
   scriptName: string | null;
@@ -25,7 +27,7 @@ export async function checkMemberAdmission(
   env: PrivateAccessEnv, app: AppBinding, sessionId: string, deleteInvalid: boolean,
 ): Promise<WorkerSessionAppAccess> {
   const session = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid });
-  if (!session || session.org_id !== app.orgId) return 'invalid_session';
+  if (!session || session.org_id !== app.orgId || session.app_origin !== app.origin) return 'invalid_session';
   const access = await validateWorkerSessionForApp(env, session, app);
   if (access === 'invalid_session' && deleteInvalid) await destroyDispatcherSession(env.SESSIONS, sessionId);
   return access;

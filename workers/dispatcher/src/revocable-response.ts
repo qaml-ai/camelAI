@@ -14,6 +14,8 @@ interface LeaseOptions {
   revokedReason: string;
   now?: () => number;
   method?: string;
+  /** When access was last confirmed (default: now); the first recheck is due recheckMs after it. */
+  confirmedAt?: number;
 }
 
 export function makeRevocablePublicResponse(
@@ -32,19 +34,19 @@ export function makeRevocablePublicResponse(
 export function makeRevocableResponse(
   response: Response,
   stillAuthorized: () => Promise<boolean>,
-  { recheckMs, maxLifetimeMs, revokedReason, now = Date.now, method }: LeaseOptions,
+  { recheckMs, maxLifetimeMs, revokedReason, now = Date.now, method, confirmedAt }: LeaseOptions,
 ): Response {
   const { status, statusText, headers } = response;
   if (method === 'HEAD' || status === 204 || status === 304) return response;
   const upstream = status === 101 ? response.webSocket : null;
-  const eventStream = status !== 206 && headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
-  const rawLength = headers.get('Content-Length') ?? '';
-  const length = /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
-  const hasLength = Number.isSafeInteger(length);
-  // A declared length bounds a regular body to the bytes authorized at admission.
-  if (!upstream && (!response.body || (!eventStream && status !== 206 && hasLength))) return response;
+  const eventStream = headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
+  const hasLength = /^\d+$/.test(headers.get('Content-Length') ?? '');
+  // A declared length (200 or 206 alike) bounds the body to bytes the app
+  // committed to when access was confirmed. Streams of unknown length and SSE
+  // can keep producing new data, so they are rechecked.
+  if (!upstream && (!response.body || (!eventStream && hasLength))) return response;
 
-  let lastConfirmed = now();
+  let lastConfirmed = confirmedAt ?? now();
   let pending: Promise<void> | undefined;
   let stopped = false;
   let revoke: () => void;
@@ -112,9 +114,7 @@ export function makeRevocableResponse(
   }
 
   const source = response.body!.getReader();
-  const encoding = headers.get('Content-Encoding')?.toLowerCase();
-  const preserveLength = !eventStream && hasLength && (encoding === undefined || encoding === 'identity');
-  const stream = preserveLength ? new FixedLengthStream(length) : new TransformStream<Uint8Array, Uint8Array>();
+  const stream = new TransformStream<Uint8Array, Uint8Array>();
   const writer = stream.writable.getWriter();
   function finish(error?: unknown) {
     if (stopped) return;
@@ -123,6 +123,7 @@ export function makeRevocableResponse(
     void source.cancel(error).catch(() => {});
     void (error === undefined ? writer.close() : writer.abort(error)).catch(() => {});
   }
+  // Revoking aborts: a clean end would make a partial download look complete.
   revoke = () => finish(new Error(revokedReason));
   reconnect = () => finish();
   void writer.closed.catch(finish);
@@ -136,7 +137,8 @@ export function makeRevocableResponse(
     }
     finish();
   })().catch(finish);
+  // A reconnect can end an event stream before an upstream's declared length.
   const streamHeaders = new Headers(headers);
-  if (!preserveLength) streamHeaders.delete('Content-Length');
+  streamHeaders.delete('Content-Length');
   return new Response(stream.readable, { status, statusText, headers: streamHeaders });
 }

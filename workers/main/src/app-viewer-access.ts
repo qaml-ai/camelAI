@@ -26,6 +26,12 @@ export async function checkAppViewerAccess(
     userId: string;
     expectedInstanceId?: string | null;
     script?: { workspace_id: string; app_instance_id?: string | null; is_public: boolean } | null;
+    /**
+     * Require workspace access even when the app is public. The dispatcher sets
+     * it: someone viewing only because the app is public goes through the
+     * anonymous path and its shorter revocation lease instead.
+     */
+    requireWorkspaceAccess?: boolean;
   },
 ): Promise<AppViewerAccess> {
   const org = env.ORG.get(env.ORG.idFromName(input.orgId));
@@ -35,7 +41,7 @@ export async function checkAppViewerAccess(
   if (input.expectedInstanceId !== undefined && (input.expectedInstanceId || null) !== appInstanceId) {
     return { allowed: false, reason: 'instance_changed' };
   }
-  if (!row.is_public) {
+  if (!row.is_public || input.requireWorkspaceAccess) {
     // Only getWorkspaceAccessContext's `access` field: the dispatcher deploys
     // before the main Worker, whose previous OrgDO returns { workspace, access }.
     const context = row.workspace_id ? await org.getWorkspaceAccessContext(row.workspace_id, input.userId) : null;

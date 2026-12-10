@@ -281,6 +281,7 @@ describe('private apps on *.apps.camelai.dev', () => {
       security_version: 1,
       user_id: 'user-1',
       org_id: ORG_ID,
+      app_origin: `https://${APP_HOST}`,
       created_at: 1,
       expires_at: expired ? Date.now() - 1 : null,
     }));
@@ -367,6 +368,15 @@ describe('private apps on *.apps.camelai.dev', () => {
     await kv.put(`wauth_bind:${state}`, binding!);
     expect((await callback(nonce)).headers.getSetCookie()).toEqual(response.headers.getSetCookie());
     expect(sessions.put.mock.calls.map(([key]) => key)).toEqual(Array(2).fill('worker_session:ds2_' + digest));
+    // The session admits only the app origin whose callback created it.
+    expect(JSON.parse(String(sessions.put.mock.calls[0][1]))).toMatchObject({ app_origin: `https://${APP_HOST}` });
+
+    // KV takes one write per key per second: a concurrent redemption that loses
+    // the write still answers with the session the first one stored.
+    await kv.put(`wauth_token:${token}`, grant!);
+    await kv.put(`wauth_bind:${state}`, binding!);
+    sessions.put.mockRejectedValueOnce(new Error('KV PUT failed: 429 Too Many Requests'));
+    expect((await callback(nonce)).headers.getSetCookie()).toEqual(response.headers.getSetCookie());
     const location = new URL(response.headers.get('Location')!);
     expect(location.origin).toBe(`https://${APP_HOST}`);
     expect(`${location.pathname}${location.search}`).toBe(expected);

@@ -84,6 +84,12 @@ export interface DispatcherSession extends WorkerSessionConstraints {
   security_version: 1;
   user_id: string;
   org_id: string;
+  /**
+   * The app origin whose sign-in callback created this session. Sessions are
+   * host-only cookies; the record admits only that origin, so a session id
+   * learned on one app host is useless on another.
+   */
+  app_origin?: string;
   created_at: number;
   last_accessed: number;
 }
@@ -155,6 +161,7 @@ export async function validateWorkerSessionForApp(
       scriptName: app.scriptName,
       userId: session.user_id,
       expectedInstanceId: app.expectedInstanceId,
+      requireWorkspaceAccess: true,
     });
   // Only a valid session waits for the viewer result or surfaces its error.
   void viewer.catch(() => {});

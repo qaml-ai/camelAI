@@ -27,6 +27,7 @@ import type { UserAppCostControlsEnv } from '../../main/src/user-app-cost-contro
 
 import {
   createDispatcherSession,
+  getDispatcherSession,
   validateAndConsumeAuthToken,
   sanitizeWorkerAuthReturnPath,
   saveWorkerAuthReturnPath,
@@ -974,6 +975,11 @@ function appendCurrentPort(url: URL, hostname: string): string {
   return url.port ? `${hostname}:${url.port}` : hostname;
 }
 
+/** The app origin a request reached, as sign-in callbacks and session checks both compute it. */
+function requestAppOrigin(url: URL, hostname: string): string {
+  return `${url.protocol}//${appendCurrentPort(url, hostname)}`;
+}
+
 function preparePlatformDispatchRequest(request: Request): Request {
   const url = new URL(request.url);
   const headers = new Headers(request.headers);
@@ -1331,7 +1337,7 @@ export async function handleAuthCallback(
     return new Response('Missing token or state parameter', { status: 400 });
   }
 
-  const appOrigin = `${url.protocol}//${appendCurrentPort(url, hostname)}`;
+  const appOrigin = requestAppOrigin(url, hostname);
   function callbackRedirect(path: string | null): Response {
     const target = new URL(sanitizeWorkerAuthReturnPath(path, AUTH_CALLBACK_PATH) ?? '/', appOrigin);
     return new Response(null, { status: 302, headers: {
@@ -1364,17 +1370,28 @@ export async function handleAuthCallback(
     return new Response('Callback origin mismatch', { status: 400 });
   }
 
-  // Create dispatcher session
-  const { sessionId } = await createDispatcherSession(env.SESSIONS, {
-    user_id: tokenData.user_id,
-    org_id: tokenData.org_id,
-    created_at: tokenData.created_at,
-    auth_source: tokenData.auth_source,
-    user_email: tokenData.user_email,
-    expires_at: tokenData.expires_at,
-    sso_connection_id: tokenData.sso_connection_id,
-    sso_config_version: tokenData.sso_config_version,
-  }, { sessionId: await deriveDispatcherSessionId(token, nonce) });
+  // Create the dispatcher session for this app origin. Its id derives from the
+  // grant and this browser's nonce, so a grant yields one session however
+  // often this browser redeems it.
+  const sessionId = await deriveDispatcherSessionId(token, nonce);
+  try {
+    await createDispatcherSession(env.SESSIONS, {
+      user_id: tokenData.user_id,
+      org_id: tokenData.org_id,
+      app_origin: appOrigin,
+      created_at: tokenData.created_at,
+      auth_source: tokenData.auth_source,
+      user_email: tokenData.user_email,
+      expires_at: tokenData.expires_at,
+      sso_connection_id: tokenData.sso_connection_id,
+      sso_config_version: tokenData.sso_config_version,
+    }, { sessionId });
+  } catch (error) {
+    // KV takes one write per key per second: a concurrent redemption of this
+    // grant in this browser may have written the same session already.
+    const existing = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid: false });
+    if (!existing || existing.user_id !== tokenData.user_id || existing.app_origin !== appOrigin) throw error;
+  }
   const cookieMaxAge = tokenData.expires_at === null
     ? SESSION_MAX_AGE
     : Math.max(1, Math.ceil((tokenData.expires_at - Date.now()) / 1000));
@@ -1439,7 +1456,12 @@ export async function handleWorkerRequest(
   // Private admission is checked against OrgDO's row for the exact registry
   // key and the app instance this record executes.
   const registryScriptName = resolveRegistryScriptName(dispatchScriptName, accessInfo);
-  const app = { orgId: accessInfo.org_id, scriptName: registryScriptName, expectedInstanceId: accessInfo.app_instance_id ?? null };
+  const app = {
+    origin: requestAppOrigin(url, hostname),
+    orgId: accessInfo.org_id,
+    scriptName: registryScriptName,
+    expectedInstanceId: accessInfo.app_instance_id ?? null,
+  };
   const previewToken = getCookieValue(cookieHeader, APP_PREVIEW_COOKIE);
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
   // Sibling apps share a site, so SameSite cookies reach this host from their
@@ -1454,7 +1476,7 @@ export async function handleWorkerRequest(
   // browsers omit Sec-Fetch-Mode, including on form posts that accept HTML.
   const canRedirectToAuth = isAppNavigation(request);
   let sessionCheckFailed = false;
-  let memberDenied = false;
+  let memberDenial: string | null = null;
 
   function record(operation: 'member' | 'preview' | 'lease', status: string) {
     recordObservabilityEvent(env, {
@@ -1467,15 +1489,32 @@ export async function handleWorkerRequest(
   // stream, partial download) holds a lease on the credential and app instance
   // that admitted it: rechecked every 30 s, revoked when it stops admitting.
   async function dispatchPrivate(stillAuthorized: () => Promise<boolean>, expiresAt = Infinity) {
-    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo!);
-    return makeRevocableResponse(response, async () => {
+    const recheck = async () => {
       try {
         if (await withAppAccessTimeout(stillAuthorized(), APP_PRIVATE_ACCESS_RECHECK_TIMEOUT_MS)) return true;
       } catch { /* A failed or timed-out recheck revokes this lease. */ }
       record('lease', 'revoked');
       return false;
-    }, {
+    };
+    let confirmedAt = Date.now();
+    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo!);
+    // An app can take longer than a lease to return its headers: confirm again before releasing them.
+    if (Date.now() - confirmedAt >= APP_PRIVATE_ACCESS_RECHECK_MS) {
+      const checkedAt = Date.now();
+      if (!(await recheck())) {
+        if (response.webSocket) {
+          response.webSocket.accept();
+          response.webSocket.close(1008, 'Access to this app ended');
+        } else if (response.body) {
+          ctx?.waitUntil?.(response.body.cancel().catch(() => {}));
+        }
+        return Response.json({ error: 'No access to this app' }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+      }
+      confirmedAt = checkedAt;
+    }
+    return makeRevocableResponse(response, recheck, {
       method: request.method,
+      confirmedAt,
       recheckMs: APP_PRIVATE_ACCESS_RECHECK_MS,
       maxLifetimeMs: Math.max(0, Math.min(APP_PRIVATE_LIVE_CONNECTION_MAX_MS, expiresAt - Date.now())),
       revokedReason: 'Access to this app ended',
@@ -1513,10 +1552,13 @@ export async function handleWorkerRequest(
     try {
       const result = await withAppAccessTimeout(check(canRedirectToAuth), APP_SESSION_VALIDATION_TIMEOUT_MS);
       if (result === 'allowed') return dispatchPrivate(async () => await check(false) === 'allowed');
-      if (result !== 'invalid_session') {
+      if (result === 'instance_changed') {
         record('member', result);
-        if (result === 'instance_changed') sessionCheckFailed = true;
-        else memberDenied = true;
+        sessionCheckFailed = true;
+      } else if (result !== 'invalid_session') {
+        // Recorded only if it ends in a 403: a public app still serves this
+        // person anonymously, under the public lease.
+        memberDenial = result;
       }
     } catch (error) {
       console.error('[dispatcher] Failed to revalidate private-app session:', error);
@@ -1554,7 +1596,8 @@ export async function handleWorkerRequest(
   if (crossOriginRefused) {
     return Response.json({ error: 'Invalid request origin' }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
   }
-  if (memberDenied) {
+  if (memberDenial) {
+    record('member', memberDenial);
     if (!canRedirectToAuth) {
       return Response.json({ error: 'No access to this app' }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
     }

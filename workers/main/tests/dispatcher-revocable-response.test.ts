@@ -65,17 +65,22 @@ describe('revocable public responses', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([200, 206])('leaves a %i body with a declared length untouched', status => {
+    const response = new Response(new ReadableStream(), { status, headers: { 'Content-Length': '10' } });
+    expect(makeRevocablePublicResponse(response, async () => false)).toBe(response);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each([
-    [200, null, null], [200, 'invalid', null], [206, null, null], [206, '10', null], [206, '10', 'gzip'],
-  ] as const)('aborts a download on revocation (status=%s, length=%s, encoding=%s)', async (status, length, encoding) => {
+    [200, null], [200, 'invalid'], [206, null],
+  ] as const)('aborts a stream of unknown length on revocation, with no lifetime cap (status=%s, length=%s)', async (status, length) => {
     const cancel = vi.fn();
     const headers = new Headers();
     if (length) headers.set('Content-Length', length);
-    if (encoding) headers.set('Content-Encoding', encoding);
     const response = new Response(new ReadableStream({ cancel }), { status, headers });
     const check = vi.fn(async () => true);
     const wrapped = makeRevocablePublicResponse(response, check, { recheckMs, maxLifetimeMs: 2 });
-    expect(wrapped.headers.get('Content-Length')).toBe(length === '10' && !encoding ? '10' : null);
+    expect(wrapped.headers.get('Content-Length')).toBeNull();
     const ended = expect(wrapped.body!.getReader().read()).rejects.toThrow();
     await vi.advanceTimersByTimeAsync(recheckMs);
     expect(check).toHaveBeenCalledOnce();

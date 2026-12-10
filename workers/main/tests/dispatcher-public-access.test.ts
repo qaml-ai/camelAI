@@ -36,6 +36,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
     USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => null }) },
     SESSIONS: { get: vi.fn(async () => ({
       org_id: accessInfo.org_id, user_id: 'member', security_version: 1, created_at: Date.now(), expires_at: null,
+      app_origin: 'https://' + dispatchScriptName + '.camelai.app',
     })), delete: vi.fn(async () => {}) },
     APP_KV: {
       get: vi.fn(async (key: string) => key === 'script:' + dispatchScriptName ? JSON.stringify(accessInfo) : null),
@@ -468,15 +469,16 @@ describe('dispatcher public visibility', () => {
   it.each([200, 206])('aborts a public download when the app turns private (status=%i)', async status => {
     const app = fixture(true, true);
     app.env.TOKEN_SIGNING_SECRET = ''; // Exercise each OrgDO decision directly.
+    // Streamed without a declared length; a declared length bounds the body instead.
     const headers = new Headers({ 'Content-Type': 'application/octet-stream' });
-    if (status === 206) headers.set('Content-Length', '32');
+    if (status === 206) headers.set('Content-Range', 'bytes 0-31/64');
     const cancel = vi.fn();
     app.appFetch.mockResolvedValue(new Response(new ReadableStream({ cancel }), { headers, status }));
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       const response = await app.request();
       expect(response.status).toBe(status);
-      expect(response.headers.get('Content-Length')).toBe(headers.get('Content-Length'));
+      expect(response.headers.get('Content-Length')).toBeNull();
       const aborted = expect(response.body!.getReader().read()).rejects.toThrow();
       app.getWorkerScript.mockResolvedValue({ is_public: false });
       await vi.advanceTimersByTimeAsync(APP_PUBLIC_ACCESS_STREAM_RECHECK_MS);
@@ -540,7 +542,8 @@ describe('dispatcher public visibility', () => {
       });
       if (kind === 'public' || kind === 'member') {
         expect(await response.text()).toBe('app');
-        if (kind === 'public') expect(app.recordEvent.mock.calls[0][0].blobs.slice(3, 5)).toEqual(['member', 'no_workspace_access']);
+        // Served anonymously, so no member denial is recorded.
+        if (kind === 'public') expect(app.recordEvent.mock.calls.filter(([event]) => event.blobs[0] === 'app_private_access_check')).toEqual([]);
       } else {
         expect(response.status).toBe(kind === 'replaced' ? 503 : 403);
         expect(response.headers.has('Location')).toBe(false);
@@ -591,8 +594,51 @@ describe('dispatcher public visibility', () => {
     [{ Origin: 'null' }, false], [{ Referer: 'bad url' }, false], [{ Referer: 'https://app.test/page' }, true],
     [{ Origin: 'https://sibling.test', Referer: 'https://app.test/page' }, false],
     [{ Origin: 'https://app.test', 'Sec-Fetch-Site': 'same-site' }, false],
+    // A no-referrer page's own form post: opaque Origin, browser-confirmed same origin.
+    [{ Origin: 'null', 'Sec-Fetch-Site': 'same-origin' }, true],
+    [{ Origin: 'null', 'Sec-Fetch-Site': 'cross-site' }, false],
   ] as const)('validates unsafe request origin metadata %j', (headers, expected) => {
     expect(isSameOriginCredentialedRequest(new Request('https://app.test/', { method: 'POST', headers: headers as HeadersInit }))).toBe(expected);
+  });
+
+  it.each([
+    [{ Origin: 'https://app.test', 'X-Forwarded-Proto': 'https' }, true],
+    [{ Origin: 'https://app.test' }, false],
+    [{ Origin: 'https://other.test', 'X-Forwarded-Proto': 'https' }, false],
+  ] as const)('accepts the external HTTPS origin behind a TLS-terminating ingress %j', (headers, expected) => {
+    // Self-host: the ingress forwards plain HTTP and states the external scheme.
+    expect(isSameOriginCredentialedRequest(new Request('http://app.test/', { method: 'POST', headers: headers as HeadersInit }))).toBe(expected);
+  });
+
+  it('admits a session only on the app origin that created it', async () => {
+    const app = fixture(false, false);
+    app.env.SESSIONS.get.mockResolvedValue({
+      org_id: 'org-1', user_id: 'member', security_version: 1, created_at: Date.now(), expires_at: null,
+      app_origin: 'https://other--acme85.camelai.app',
+    } as never);
+    const navigation = await app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member', Accept: 'text/html' });
+    expect(navigation.status).toBe(302);
+    expect(new URL(navigation.headers.get('Location')!).pathname).toBe('/auth/worker');
+    expect(app.getWorkspaceAccessContext).not.toHaveBeenCalled();
+    expect(app.appFetch).not.toHaveBeenCalled();
+  });
+
+  it('rechecks a slow private response before releasing its headers', async () => {
+    const app = fixture(false, false);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const cancel = vi.fn();
+      app.appFetch.mockImplementationOnce(async () => {
+        app.getWorkspaceAccessContext.mockResolvedValue({ access: 'none' });
+        vi.setSystemTime(Date.now() + APP_PRIVATE_ACCESS_RECHECK_MS);
+        return new Response(new ReadableStream({ cancel }), { headers: { 'Content-Length': '10' } });
+      });
+      const response = await app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member', Accept: 'application/json' });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: 'No access to this app' });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(app.getWorkspaceAccessContext).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
   });
 
   it('preserves the token check on the reserved agent tools path', async () => {

@@ -762,6 +762,26 @@ describe('Dynamic supervisor routing', () => {
     expect(values.has(key)).toBe(false);
   });
 
+  it('still retries when a tenant alarm set fails during a registry read', async () => {
+    const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
+    values.set('__chiridion_meta:identity', identity);
+    const readStarted = Promise.withResolvers<void>();
+    const registry = Promise.withResolvers<null>();
+    env.APP_KV = { get: () => { readStarted.resolve(); return registry.promise; } } as unknown as KVNamespace;
+    setAlarm.mockImplementationOnce(() => { throw new Error('setAlarm() cannot be called with an alarm time <= 0'); });
+
+    const start = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(start);
+    const alarm = supervisor.alarm();
+    await readStarted.promise;
+    await expect(supervisor.setFacetAlarm(0)).rejects.toThrow('alarm time');
+    registry.resolve(null);
+    await alarm;
+
+    expect(setAlarm).toHaveBeenLastCalledWith(start + 60_000);
+    expect(values.get('__chiridion_meta:registry_miss_since')).toBe(start);
+  });
+
   it('does not revive an alarm the tenant deleted during a registry read', async () => {
     const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
     const key = '__chiridion_meta:registry_miss_since';

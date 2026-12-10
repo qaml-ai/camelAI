@@ -1130,9 +1130,10 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
     }
 
+    await this.ctx.storage.setAlarm(targetTime, options);
+    // Only a set that took effect replaces the chain: a pending retry sees it through getAlarm() meanwhile.
     this.tenantAlarmRevision += 1;
     this.clearRegistryMissSince();
-    await this.ctx.storage.setAlarm(targetTime, options);
   }
 
   async getFacetAlarm(options?: DurableObjectGetAlarmOptions): Promise<number | null> {
@@ -1144,6 +1145,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (identity && await this.resolvePersistedFacetIdentity(identity) !== identity) {
       throw new Error('Dynamic Worker facet address has moved');
     }
+    // Before the delete: getAlarm() can't tell an explicit delete from ordinary delivery.
     this.tenantAlarmRevision += 1;
     this.clearRegistryMissSince();
     await this.ctx.storage.deleteAlarm(options);

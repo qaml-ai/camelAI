@@ -743,11 +743,10 @@ describe("workspace guidance on runtime sends", () => {
     const create = calls.find(c => c.path === (v2 ? `/v2/agents/${key}` : "/v1/agents"))!;
     expect(create.body[field]).toContain("# camelAI tools");
     expect(create.body[field]).not.toContain("A team convention");
-    expect(await row()).toMatchObject({ configured: { workspaceGuidance: "stale" } });
+    expect((await row()).configured?.workspaceGuidance).toBeUndefined();
     expect(errors).toHaveBeenCalledOnce();
     calls.length = 0;
-    await expect(send(setup, "still down", "stale", "web", env)).rejects.toMatchObject(unavailable);
-    expect(calls.some(c => c.path.endsWith("/runs") || c.path.endsWith("/prompt"))).toBe(false);
+    expect((await send(setup, "still down", "still_down", "web", env)).status).toBe("accepted");
 
     calls.length = 0;
     expect((await send(setup, "recover", "recover", "web", baseEnv)).status).toBe("accepted");
@@ -789,6 +788,22 @@ describe("workspace guidance on runtime sends", () => {
     expect(calls).toEqual([]);
   });
 
+  it("keeps an unguided agent usable during and after installing a cleared workspace revision", async () => {
+    const setup = await runtimeThread();
+    const { context, orgStub } = setup;
+    const { env } = outage(setup);
+    fakeRuntime({ "PATCH /v1/agents/agt_1/configuration": async () => {
+      expect((await send(setup, "during", "during", "web", env)).status).toBe("accepted");
+      return Response.json({ state: "completed" });
+    } });
+    await send(setup, "first", "first");
+    const saved = await orgStub.setWorkspaceInstructions(context.workspaceId, "Temporary", context.userId, null);
+    if (!saved.ok) throw new Error(saved.message);
+    await orgStub.setWorkspaceInstructions(context.workspaceId, "", context.userId, saved.value.updatedAt);
+    expect((await send(setup, "apply", "apply")).status).toBe("accepted");
+    expect((await send(setup, "after", "after", "web", env)).status).toBe("accepted");
+  });
+
   it("keeps a delayed first send from replacing guidance installed by a prewarm during an outage", async () => {
     const setup = await runtimeThread();
     const { context, orgStub, sender, threadId } = setup;
@@ -811,7 +826,7 @@ describe("workspace guidance on runtime sends", () => {
     fakeRuntime();
     const { env } = outage(setup);
     expect(await prewarmThreadAgent(env, setup.context, setup.sender.userId)).toBe("agt_1");
-    expect(await setup.orgStub.getThreadRuntime(setup.threadId)).toMatchObject({ configured: { workspaceGuidance: "stale" } });
+    expect((await send(setup, "first", "first", "web", env)).status).toBe("accepted");
   });
 
   it("promotes with the base prompt during an outage and applies guidance on the next send", async () => {
@@ -826,7 +841,8 @@ describe("workspace guidance on runtime sends", () => {
     }, "https://run.camelai.com");
     const { env, errors } = outage(setup, hostedEnv);
     const promoted = await ensureLegacyThreadPromotedToV2(env, context, legacy, context.userId);
-    expect(promoted.configured).toMatchObject({ workspaceGuidance: "stale", migratedFromV1AgentId: "client_old" });
+    expect(promoted.configured?.migratedFromV1AgentId).toBe("client_old");
+    expect(promoted.configured?.workspaceGuidance).toBeUndefined();
     expect(errors).toHaveBeenCalledOnce();
     const base = calls.find(c => c.path === key)!.body.instructions;
     expect(base).toContain("# camelAI tools");
@@ -966,7 +982,7 @@ describe("workspace guidance on runtime sends", () => {
     await send(setup, "first", "first");
     const saved = await orgStub.setWorkspaceInstructions(context.workspaceId, "New convention", context.userId, null);
     expect(saved.ok).toBe(true);
-    const writer = await orgStub.beginGuidanceApply(threadId, 1);
+    const writer = await orgStub.beginGuidanceApply(threadId, 0);
     if (!writer.proceed) throw new Error("Expected a competing writer");
     calls.length = 0;
     try {

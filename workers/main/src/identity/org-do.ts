@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { readOrgExportManifest, readOrgExportPage, readExportRecord, ORG_EXPORT_SETS, type OrgExportSet } from "../org-export.js";
 import { syncOrgKeyScope, syncV2OrgKeyScopesOnProviderChange, type KeyScopeEnv } from "../agent-runtime/key-scopes";
+import { hasInstalledWorkspaceGuidance } from "../agent-runtime/runtime-prompt";
 import { RuntimeApiError, runtimeApi } from "../agent-runtime/runtime-api";
 import { v2AgentPath, v2Fetch } from "../agent-runtime/runtime-v2";
 import type { ChatEnv } from "../chat-thread/types";
@@ -1420,8 +1421,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return this.threadGoals.beginReply(threadId, now, senderId, this.goalLimits);
   }
 
-  pauseThreadGoalForOtherSender(threadId: string, senderId: string, now: number) {
-    return this.threadGoals.pauseForOtherSender(threadId, senderId, now);
+  getThreadGoalToPause(threadId: string, senderId: string | null) {
+    return this.threadGoals.getToPause(threadId, senderId);
   }
 
   finishThreadGoalReply(input: Parameters<OrgThreadGoals["finishReply"]>[0]) {
@@ -10124,14 +10125,15 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     );
   }
 
-  beginGuidanceApply(threadId: string, revision: number | null) {
+  beginGuidanceApply(threadId: string, revision: number | null, installsGuidance = revision !== null && revision > 0) {
     // A first send or prewarm can arrive with an empty row after another caller installed guidance.
-    if (revision === null && typeof this.getThreadRuntime(threadId)?.configured?.workspaceGuidance === "string") {
+    const hadGuidance = !installsGuidance && hasInstalledWorkspaceGuidance(this.getThreadRuntime(threadId)?.configured?.workspaceGuidance);
+    if (revision === null && hadGuidance) {
       return { proceed: false } as const;
     }
     const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, revision);
     // Invalidate before issuing the write, including if its response is lost.
-    if (begin.proceed) this.#recordGuidanceRevision(threadId, "stale");
+    if (begin.proceed && (installsGuidance || hadGuidance)) this.#recordGuidanceRevision(threadId, "stale");
     return begin;
   }
 

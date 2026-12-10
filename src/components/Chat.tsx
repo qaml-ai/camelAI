@@ -2289,6 +2289,7 @@ function ChatBody({
       }
     }
 
+    if (pendingMessagesRef.current.some(message => (message.clientMessageId ?? message.id) === pendingDraft.clientMessageId)) return;
     pendingDeliveryDraftRef.current = null;
     syncNormalDraftAfterSubmitted(pendingDraft);
     removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
@@ -3179,9 +3180,11 @@ function ChatBody({
     }
     if (!wasBusy) return;
     const id = pendingThreadContextRef.current.threadId;
+    const unaccepted = getUnacceptedPendingUserMessages();
     acceptedPendingMessageIdsRef.current.clear();
-    setPendingMessages([]);
-    if (id) dispatchLocalThreadStatus(id, "idle");
+    setPendingMessages(unaccepted);
+    setLoading(unaccepted.length > 0);
+    if (id && unaccepted.length === 0) dispatchLocalThreadStatus(id, "idle");
     completeActiveManualCompaction();
     clearPendingDeliveryDraft();
     if (id) {
@@ -3191,7 +3194,6 @@ function ChatBody({
         `${id}:turn:${billingRefreshSequenceRef.current}`,
       );
     }
-    if (getUnacceptedPendingUserMessages().length === 0) setLoading(false);
   }, [
     isTurnBusy,
     setPendingMessages,

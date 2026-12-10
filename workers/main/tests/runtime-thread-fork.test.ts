@@ -83,13 +83,13 @@ describe("forkRuntimeThread", () => {
     });
   });
 
-  it("forks with base instructions and marks guidance stale when the read fails", async () => {
+  it("records only the base prompt when the guidance read for a fork fails", async () => {
     const { env, org } = fakeEnv();
     org.getWorkspaceAgentGuidance.mockRejectedValueOnce(new Error("read failed"));
     expect((await forkRuntimeThread(env, { source: SOURCE, target, forkEntryId: "rt:3" })).status).toBe("forked");
     expect(forkCall()[3].systemPromptAppend).toContain("Thread ID: fork1");
     expect(org.claimThreadRuntimeAgent).toHaveBeenCalledWith("fork1", "agt_fork", expect.objectContaining({
-      configured: expect.objectContaining({ workspaceGuidance: "stale" }),
+      configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION },
     }));
   });
 

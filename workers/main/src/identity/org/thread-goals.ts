@@ -97,8 +97,11 @@ export class OrgThreadGoals {
 
   private limitError(threadId: string, owner: string, now: number, limits: Limits) {
     const counts = this.sql.exec<{ org: number; user: number }>(`SELECT COUNT(*) AS org,
-      COUNT(*) FILTER (WHERE started_by = ?) AS user FROM thread_goals
-      WHERE thread_id != ? AND status = 'active' AND updated_at >= ?`, owner, threadId, now - 86_400_000).one();
+      COUNT(*) FILTER (WHERE g.started_by = ?) AS user FROM thread_goals g
+      JOIN threads t ON t.id = g.thread_id JOIN workspaces w ON w.id = t.workspace_id
+      WHERE g.thread_id != ? AND g.status = 'active' AND w.archived = 0 AND g.updated_at >= ?
+        AND (g.created_at >= ? OR EXISTS (SELECT 1 FROM thread_goal_turns
+          WHERE goal_id = g.goal_id AND cancelled_at IS NULL))`, owner, threadId, now - 86_400_000, now - 10 * 60_000).one();
     if (counts.user >= limits.user) return `You already have ${limits.user} goals running. Pause or finish one, then try again.`;
     if (counts.org >= limits.org) return `This organization already has ${limits.org} goals running. Pause or finish one, then try again.`;
     return null;
@@ -337,13 +340,10 @@ export class OrgThreadGoals {
     });
   }
 
-  pauseForOtherSender(threadId: string, senderId: string, now: number) {
-    return this.storage.transactionSync(() => {
-      const changed = this.sql.exec(`UPDATE thread_goals SET status = 'paused', reason = 'other_sender',
-        detail = NULL, epoch = epoch + 1, updated_at = ?
-        WHERE thread_id = ? AND started_by != ? AND status IN ('active', 'blocked')`, now, threadId, senderId);
-      return changed.rowsWritten ? this.get(threadId) : null;
-    });
+  getToPause(threadId: string, senderId: string | null) {
+    // An unresolved channel sender compares unequal to every (non-null) owner.
+    return this.sql.exec<{ goalId: string; epoch: number }>(`SELECT goal_id AS goalId, epoch FROM thread_goals
+      WHERE thread_id = ? AND started_by IS NOT ? AND status IN ('active', 'blocked')`, threadId, senderId).toArray()[0] ?? null;
   }
 
   finishReply(input: GoalKey & TurnEnd & { runId: string; now: number }) {

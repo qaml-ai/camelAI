@@ -80,7 +80,9 @@ vi.mock("@/components/prompt-input", () => ({
     onChange,
     onSubmit,
     textareaRef,
+    isAssistantRunning,
   }: {
+    isAssistantRunning?: boolean;
     value: string;
     onChange: (value: string) => void;
     onSubmit: () => void;
@@ -94,6 +96,7 @@ vi.mock("@/components/prompt-input", () => ({
     >
       <textarea
         aria-label="Prompt"
+        aria-busy={isAssistantRunning}
         ref={textareaRef}
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}
@@ -504,6 +507,35 @@ describe("Chat AskUserQuestion composer focus", () => {
     });
 
     expect(screen.queryByText(/restored your message/i)).not.toBeInTheDocument();
+  });
+
+  it("resends an unaccepted follow-up after the earlier streaming turn ends", async () => {
+    const user = userEvent.setup();
+    const props = { threadId: "thread-1", workspaceId: "ws-1", initialMessages: [] };
+    const page = render(<Chat {...props} />);
+    const agent = getMainAgent();
+    act(() => agent.emitOpen());
+    agent.call.mockResolvedValueOnce({ status: "accepted" })
+      .mockRejectedValueOnce(new Error("HTTP 503"))
+      .mockResolvedValueOnce({ status: "accepted" });
+    const prompt = screen.getByLabelText("Prompt");
+    const send = screen.getByRole("button", { name: "Send message" });
+    await user.type(prompt, "first");
+    await user.click(send);
+    await waitFor(() => expect(prompt).toHaveValue(""));
+
+    agentRuntime.chat.isStreaming = true;
+    page.rerender(<Chat {...props} />);
+    await user.type(prompt, "follow-up");
+    await user.click(send);
+    await waitFor(() => expect(agent.reconnect).toHaveBeenCalledOnce());
+    agentRuntime.chat.isStreaming = false;
+    page.rerender(<Chat {...props} />);
+    expect(prompt).toHaveAttribute("aria-busy", "true");
+    act(() => agent.emitOpen());
+    await waitFor(() => expect(agent.call).toHaveBeenCalledTimes(3));
+    expect(agent.call.mock.calls[2]).toEqual(agent.call.mock.calls[1]);
+    expect(agent.call.mock.calls[2][1]?.[0]).toBe("follow-up");
   });
 
   it("keeps a rejected message in the composer without reconnecting", async () => {

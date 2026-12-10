@@ -12,10 +12,11 @@ import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { OrgChatWebSocketAccessResult, ThreadRuntimeRecord } from "../identity/org-do";
 import { GOAL_OWNER_ACCESS_ERROR, GOAL_STALL_MS, goalSupersededBy, type GoalEndOutcome } from "../identity/org/thread-goals";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
+import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry.server";
 import { isUserBanned } from "../ban-list";
 import { RuntimeApiError } from "./runtime-api";
-import { isPreSubmitGuidanceError, RuntimeRunRefused } from "./run-gates";
-import { startRuntimeTurn, type RuntimeThreadSender, type RuntimeTurnResult, type V2TurnReceipt } from "./thread-runtime";
+import { isPreSubmitRuntimeError, RuntimeRunRefused } from "./run-gates";
+import { startRuntimeTurn, type RuntimeSubmission, type RuntimeThreadSender, type RuntimeTurnResult, type V2TurnReceipt } from "./thread-runtime";
 import { v2AgentPath, v2Json, type V2Agent, type V2Run } from "./runtime-v2";
 
 type Scope = Pick<ChatContextState, "threadId" | "workspaceId" | "orgId"> & { userId?: string | null };
@@ -141,7 +142,7 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
       await finish(null);
       return stopped;
     }
-    if (isPreSubmitGuidanceError(error) || definiteRefusal(error)) await finish(null);
+    if (isPreSubmitRuntimeError(error) || definiteRefusal(error)) await finish(null);
     throw error;
   }
   if (result.status === "accepted" && !retained) return stopped;
@@ -155,15 +156,31 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
   return result;
 }
 
-export async function pauseGoalForOtherSender(env: ChatEnv, context: Scope, senderId: string) {
-  const paused = await orgFor(env, context).pauseThreadGoalForOtherSender(context.threadId, senderId, Date.now());
-  if (paused) record(env, context, paused, "goal_paused", "pause", "other_sender");
+export async function pauseGoalForOtherSender(env: ChatEnv, context: Scope, senderId: string | null,
+  { agentId, clientMessageId, initialGoalId }: RuntimeSubmission) {
+  const { threadId, workspaceId, orgId } = context;
+  try {
+    const candidate = await retryTransientDurableObjectRpc("goal_check.read", () =>
+      orgFor(env, context).getThreadGoalToPause(threadId, senderId), { attempts: 2 });
+    if (!candidate) return;
+    // A lost acknowledgement may predate this goal. Replaying that POST adds no turn.
+    const { runs } = await v2Json<{ runs: V2Run[] }>(env, v2AgentPath(agentId) + "/runs");
+    if (runs.some(run => run.idempotencyKey === clientMessageId)) return;
+    const paused = await retryTransientDurableObjectRpc("goal_check.pause", () =>
+      orgFor(env, context).setThreadGoalStatus({ threadId, ...candidate, from: ["active", "blocked"],
+        status: "paused", reason: "other_sender", detail: null, now: Date.now() }), { attempts: 2 });
+    if (paused) record(env, context, paused, "goal_paused", "pause", "other_sender");
+  } catch {
+    if (initialGoalId) throw new RuntimeApiError("Couldn't check this goal's owner. Try again in a moment.", 503, "goal_check_unavailable");
+    recordErrorEvent(env, { component: "goal_mode", event: "goal_check_unavailable", operation: "before_submit",
+      threadId, workspaceId, orgId, userId: senderId, requestId: clientMessageId, error: null });
+  }
 }
 
 export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: string; text: string }): Promise<RuntimeTurnResult> {
   const org = orgFor(env, input.context);
   const reply = await org.beginThreadGoalReply(input.context.threadId, Date.now(), input.sender.userId);
-  const beforeSubmit = () => pauseGoalForOtherSender(env, input.context, input.sender.userId);
+  const beforeSubmit = (submission: RuntimeSubmission) => pauseGoalForOtherSender(env, input.context, input.sender.userId, submission);
   if (!reply || reply.otherSender || reply.refused) {
     if (reply?.refused) record(env, input.context, reply.goal, "goal_refused", "reply", "goal_limit");
     return startRuntimeTurn(env, { ...input, beforeSubmit });

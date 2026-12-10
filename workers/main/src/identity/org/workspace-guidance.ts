@@ -209,16 +209,19 @@ export function getWorkspaceAgentGuidance(ctx: Context, workspaceId: string): {
   };
 }
 
-type ApplyState = { highest: number; inFlight: Record<string, number>; contended: boolean };
+type ApplyTicket = { revision: number | null; expires: number; contended: boolean };
+type ApplyState = { highest: number; inFlight: Record<string, ApplyTicket> };
 
 function readApplyState(kv: SyncKvStorage, key: string): ApplyState {
-  const state = kv.get<ApplyState>(key) ?? { highest: 0, inFlight: {}, contended: false };
+  // Older tickets stored just their expiry and shared one contention flag.
+  const stored = kv.get<{ highest: number; inFlight: Record<string, ApplyTicket | number>; contended?: boolean }>(key);
+  const inFlight: ApplyState["inFlight"] = {};
   const now = Date.now();
-  for (const [ticket, expires] of Object.entries(state.inFlight)) {
-    if (expires <= now) delete state.inFlight[ticket];
+  for (const [id, value] of Object.entries(stored?.inFlight ?? {})) {
+    const ticket = typeof value === "number" ? { expires: value, revision: null, contended: !!stored?.contended } : value;
+    if (ticket.expires > now) inFlight[id] = ticket;
   }
-  if (!Object.keys(state.inFlight).length) state.contended = false;
-  return state;
+  return { highest: stored?.highest ?? 0, inFlight };
 }
 
 export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision: number | null): { proceed: false } | { proceed: true; ticket: string } {
@@ -227,8 +230,14 @@ export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision
   if (revision !== null && state.highest > revision) return { proceed: false };
   const ticket = crypto.randomUUID();
   if (revision !== null) state.highest = revision;
-  state.contended = Object.keys(state.inFlight).length > 0;
-  state.inFlight[ticket] = Date.now() + 2 * 60_000;
+  const writer: ApplyTicket = { revision, expires: Date.now() + 2 * 60_000, contended: false };
+  for (const other of Object.values(state.inFlight)) {
+    if (revision === null || other.revision !== revision) {
+      other.contended = true;
+      writer.contended = true;
+    }
+  }
+  state.inFlight[ticket] = writer;
   kv.put(key, state);
   return { proceed: true, ticket };
 }
@@ -236,11 +245,12 @@ export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision
 export function endGuidanceApply(kv: SyncKvStorage, threadId: string, ticket: string): boolean {
   const key = "guidance-apply:" + threadId;
   const state = readApplyState(kv, key);
-  const known = Object.hasOwn(state.inFlight, ticket);
-  const clean = known && !state.contended;
+  const writer = state.inFlight[ticket];
   delete state.inFlight[ticket];
   // An expired writer returning during another apply also makes its order uncertain.
-  state.contended = Object.keys(state.inFlight).length > 0 && (state.contended || !known);
+  if (!writer) {
+    for (const other of Object.values(state.inFlight)) other.contended = true;
+  }
   kv.put(key, state);
-  return clean;
+  return !!writer && !writer.contended;
 }

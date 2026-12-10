@@ -34,6 +34,12 @@ export const RUNTIME_PROMPT_PREAMBLE = [
  */
 export const RUNTIME_PROMPT_VERSION = 9;
 
+/** Clearing the last instruction or skill leaves a numbered revision with the
+ * stored SHA-256 prefix of JSON.stringify(["", []]), the base prompt's guidance. */
+export function hasInstalledWorkspaceGuidance(revision: unknown): boolean {
+  return typeof revision === "string" && !revision.endsWith(":aa5598c670c7f9c9");
+}
+
 export function runtimePromptConfiguration(workspaceGuidance: string | null) {
   return {
     promptVersion: RUNTIME_PROMPT_VERSION,

@@ -123,6 +123,7 @@ describe("channels", () => {
       threadId: "thread-1",
       channelKind: "slack",
       userId: "owner-1",
+      goalSenderId: "owner-1",
       message: "hello",
       systemMessage: expect.stringContaining("await tools.camel__send_slack_message("),
     }));
@@ -647,6 +648,7 @@ describe("channels", () => {
       orgId: "org-1",
       channelKind: "telegram",
       userId: "user-org-owner-1",
+      goalSenderId: null,
     }));
   });
 

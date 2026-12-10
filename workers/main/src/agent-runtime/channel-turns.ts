@@ -17,7 +17,7 @@ import { recordErrorEvent } from "../observability.js";
 import { goalModeEnabled, RUNTIME_REQUEST_ID } from "../../../../src/lib/agent-runtime-shared.js";
 import { isGoalRequestId } from "../../../../src/lib/thread-goal.js";
 import { pauseGoalForOtherSender } from "./goal-mode.js";
-import { isPreSubmitGuidanceError } from "./run-gates.js";
+import { isPreSubmitRuntimeError } from "./run-gates.js";
 import { runtimeDirectThreadsEnabled, startRuntimeTurn } from "./thread-runtime.js";
 import { directRuntimeRow, moveThreadForSend, type UnmovableReason } from "./thread-migration.js";
 
@@ -28,6 +28,8 @@ export interface ChannelTurnRequest {
   channelKind: string;
   /** The acting member: the sender, or the channel's connection owner; none when neither is known. */
   userId: string | null;
+  /** The resolved member, if the channel identified one. */
+  goalSenderId?: string | null;
   userName?: string | null;
   userEmail?: string | null;
   /** The channel system message and the sender's message, as the DO would get them. */
@@ -159,11 +161,11 @@ export async function startChannelRuntimeTurn(env: ChatEnv, request: ChannelTurn
     invocationText: request.message,
     text,
     clientMessageId: channelRequestId(request.clientMessageId),
-    beforeSubmit: goalModeEnabled(env) ? () => pauseGoalForOtherSender(env, context, request.userId!) : undefined,
+    beforeSubmit: goalModeEnabled(env) ? submission => pauseGoalForOtherSender(env, context, request.goalSenderId ?? null, submission) : undefined,
     source: request.channelKind,
     waitUntil: (promise) => { pending.push(promise); },
   }).catch(async (error: unknown) => {
-    if (isPreSubmitGuidanceError(error)) await restoreChannelHistoryNotes(env, request.threadId, notes);
+    if (isPreSubmitRuntimeError(error)) await restoreChannelHistoryNotes(env, request.threadId, notes);
     throw error;
   });
   await Promise.allSettled(pending);

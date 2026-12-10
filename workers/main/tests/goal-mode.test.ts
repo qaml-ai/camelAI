@@ -506,7 +506,7 @@ describe("web goal turns and tools", () => {
     const s = await setup();
     const { goal } = await s.start();
     await s.org.setWorkspaceInstructions(s.context.workspaceId, "Team instructions", s.context.userId, null);
-    const writer = await s.org.beginGuidanceApply(s.threadId, 1);
+    const writer = await s.org.beginGuidanceApply(s.threadId, failure === "unavailable" ? 1 : 0);
     if (!writer.proceed) throw new Error("Expected a competing guidance writer");
     if (failure === "unavailable") overrideOrg(s, { getWorkspaceAgentGuidance: async () => { throw new Error("Guidance outage"); } });
     try {
@@ -780,6 +780,60 @@ async function anotherGoal(s: Fixture, startedBy: string) {
 }
 
 describe("goal ownership and concurrency", () => {
+  it.each(["transient", "no goal", "known goal"])("handles a %s goal-check outage before submitting", async failure => {
+    const s = await setup();
+    if (failure === "known goal") await s.start();
+    const check = vi.fn().mockRejectedValue(new Error("Network connection lost: private detail"));
+    if (failure === "transient") check.mockRejectedValueOnce(new Error("Network connection lost")).mockResolvedValue(null);
+    overrideOrg(s, { getThreadGoalToPause: check });
+    vi.spyOn(routeLifetime, "waitUntil").mockImplementation(s.input.waitUntil);
+    const response = await sendMessage(await routeRequest(s, { text: "private message", clientMessageId: "ordinary" }));
+    expect(check).toHaveBeenCalledTimes(2);
+    if (failure === "known goal") {
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ retryable: true });
+      expect(s.submissions).toEqual([]);
+    } else {
+      expect(await response.json()).toMatchObject({ status: "accepted" });
+      expect(s.submissions).toHaveLength(1);
+    }
+    if (failure === "no goal") {
+      expect(s.events().map(event => event.blobs[0])).toContain("goal_check_unavailable");
+      expect(JSON.stringify(s.events())).not.toContain("private");
+    }
+    await s.flush();
+  });
+
+  it("preserves a later goal when a previously accepted request is redelivered", async () => {
+    const s = await setup("v2", "team");
+    vi.spyOn(routeLifetime, "waitUntil").mockImplementation(s.input.waitUntil);
+    const send = async () => sendMessage(await routeRequest(s, { text: "Hello", clientMessageId: "redelivered" }));
+    s.runtime.onSubmit = async () => { throw new Error("Lost acknowledgement"); };
+    expect((await send()).status).toBe(503);
+    s.runtime.onSubmit = undefined;
+    const id = s.acceptedRuns.get("redelivered")!;
+    s.runs.set(id, { ...s.state.lastRun, id, idempotencyKey: "redelivered" });
+    await s.org.addMember("bob", "member", s.context.userId);
+    const { goal } = await s.start(3, "bobs_goal", "bob");
+    expect(await (await send()).json()).toMatchObject({ status: "accepted" });
+    expect(await s.goal()).toEqual(goal);
+    await s.flush();
+  });
+
+  it.each(["active", "blocked"])("pauses an installer's %s goal only for an unresolved channel sender", async status => {
+    const s = await setup();
+    await s.start();
+    if (status === "blocked") await s.org.blockThreadGoal({ threadId: s.threadId, runId, reason: "Need input", now: Date.now() });
+    const channel = { ...s.context, message: "Hello", systemMessage: "" };
+    expect(await startChannelRuntimeTurn(s.runEnv, { ...channel, channelKind: "email", goalSenderId: s.context.userId,
+      clientMessageId: "email_1" })).toEqual({ status: "accepted" });
+    expect(await s.goal()).toMatchObject({ status });
+    expect(await startChannelRuntimeTurn(s.runEnv, { ...channel, channelKind: "slack", goalSenderId: null,
+      clientMessageId: "slack_1" })).toEqual({ status: "accepted" });
+    expect(await s.goal()).toMatchObject({ status: "paused", reason: "other_sender" });
+    expect(s.submissions.map(turn => turn.actor)).toEqual([s.context.userId, s.context.userId]);
+  });
+
   it.each(["web", "channel", "scheduled"])("pauses another member's goal started during a %s send", async surface => {
     const s = await setup("v2", "team");
     const owner = "another-member";
@@ -840,7 +894,7 @@ describe("goal ownership and concurrency", () => {
     const reply = await sendMessage(await routeRequest(s, { text: "My question", clientMessageId: "other" }, userId));
     expect(await reply.json()).toMatchObject({ status: "accepted" });
     await s.flush();
-    expect(await s.org.pauseThreadGoalForOtherSender(s.threadId, userId, Date.now())).toBeNull();
+    expect(await s.org.getThreadGoalToPause(s.threadId, userId)).toBeNull();
     await s.deliver(s.event());
     s.state.lastRun.id = "run_other";
     await s.deliver(s.event("completed", { runId: s.state.lastRun.id }));
@@ -932,6 +986,33 @@ describe("goal ownership and concurrency", () => {
       userSeq: 0, runId, now: Date.now() })).toMatchObject({ action: "replay",
         row: { decision: timing === "before claim" ? "access" : "continue", turn_status: "refused" } });
     expect(s.submissions).toEqual([]);
+  });
+
+  it.each(["abandoned", "cancelled turn", "archived"])("releases a cap slot (%s)", async reason => {
+    const s = await setup();
+    const now = Date.now();
+    const owner = s.context.userId;
+    const workspace = "other-workspace";
+    await s.org.addWorkspace(workspace, "Other workspace", now, owner);
+    const { id } = await s.org.createThread(workspace, "Other thread", owner);
+    await s.org.pinThreadRuntime(id);
+    const start = { threadId: id, startedBy: owner, objective, startMessageId: "start", maxIterations: 3, now };
+    const { goal } = await s.org.startThreadGoal(start);
+    await anotherGoal(s, owner);
+    const next = { ...start, threadId: s.threadId };
+    expect(await s.org.startThreadGoal(next)).toMatchObject({ code: "goal_limit" });
+    const later = now + 10 * 60_000 + 1;
+    if (reason === "cancelled turn") {
+      await s.org.confirmThreadGoalCancellation({ threadId: id, goalId: goal!.id, epoch: goal!.epoch, runId,
+        kind: "start", clientMessageId: start.startMessageId, now });
+    }
+    if (reason === "archived") {
+      // A resume alone keeps a slot even after the unconfirmed-start window.
+      await s.org.recordThreadGoalTurn({ threadId: id, goalId: goal!.id, epoch: goal!.epoch, runId, kind: "resume", now });
+      expect(await s.org.startThreadGoal({ ...next, now: later })).toMatchObject({ code: "goal_limit" });
+      await s.org.archiveWorkspace(workspace);
+    }
+    expect(await s.org.startThreadGoal({ ...next, now: later })).toMatchObject({ created: true });
   });
 
   it.each(["user", "org"])("enforces the %s cap on start, resume and continuation claims", async cap => {
@@ -1807,7 +1888,7 @@ describe("goal mode scope", () => {
         const { seed } = await loadRuntimeThreadSeed(s.runEnv, { ...s.context, row: s.input.row });
         expect(seed).toMatchObject({ goal: null, page: { entries: [], next: null } });
       } else await s.deliver(s.event(path.slice(4)));
-      expect(calls.filter(name => name.includes("Goal"))).toEqual(path === "web send" ? ["pauseThreadGoalForOtherSender"] : []);
+      expect(calls.filter(name => name.includes("Goal"))).toEqual(path === "web send" ? ["getThreadGoalToPause"] : []);
       expect(calls, calls.join(", ")).toHaveLength(total);
     });
 

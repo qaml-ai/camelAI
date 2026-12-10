@@ -158,7 +158,7 @@ describe("startChannelRuntimeTurn", () => {
     expect(startRuntimeTurnMock.mock.calls[1][1].text).toContain("Report sent");
   });
 
-  it.each(["workspace_guidance_unavailable", "workspace_guidance_changed"])("restores queued history after %s", async code => {
+  it.each(["workspace_guidance_unavailable", "workspace_guidance_changed", "goal_check_unavailable"])("restores queued history after %s", async code => {
     const { env } = fakeEnv();
     await queueChannelHistoryNote(env, "t1", { channelKind: "discord", sentAt: 0, text: "Report sent" });
     const error = new RuntimeApiError("Couldn't apply guidance", 503, code);

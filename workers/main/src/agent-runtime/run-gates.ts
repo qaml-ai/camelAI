@@ -231,10 +231,10 @@ export async function loadWorkspaceAgentGuidance(env: ChatEnv, context: ChatCont
 }
 
 // A new agent still needs the base prompt when guidance is unavailable.
-export const UNAVAILABLE_WORKSPACE_GUIDANCE: WorkspaceAgentGuidance = { instructions: "", skills: [], revision: "stale" };
+export const UNAVAILABLE_WORKSPACE_GUIDANCE: WorkspaceAgentGuidance = { instructions: "", skills: [], revision: null };
 
-export function isPreSubmitGuidanceError(error: unknown): boolean {
-  return error instanceof RuntimeApiError && (error.code === "workspace_guidance_unavailable" || error.code === "workspace_guidance_changed");
+export function isPreSubmitRuntimeError(error: unknown): boolean {
+  return error instanceof RuntimeApiError && (error.code === "workspace_guidance_unavailable" || error.code === "workspace_guidance_changed" || error.code === "goal_check_unavailable");
 }
 
 export function requireAvailableWorkspaceGuidance(guidance: WorkspaceAgentGuidance | null): WorkspaceAgentGuidance {

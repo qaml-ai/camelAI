@@ -38,6 +38,7 @@ vi.mock("../src/agent-runtime/runtime-v2.js", async (importOriginal) => ({
 }));
 
 import { RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION, startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns";
+import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import type { ChatEnv } from "../src/chat-thread/types";
 import type { WorkspaceCronDO } from "../src/workspace-cron";
@@ -64,6 +65,29 @@ describe("startScheduledRuntimeTurn", () => {
     expect(await startScheduledRuntimeTurn({} as ChatEnv, request)).toBeNull();
     expect(moveOnSendMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ threadId: "t1", userId: "creator-1" }));
     expect(startRuntimeTurnMock).not.toHaveBeenCalled();
+  });
+
+  it("retries pre-submit failures with the same occurrence id, up to three attempts", async () => {
+    const unknown = new RuntimeApiError("Response lost", 503, "unavailable");
+    const failed = new RuntimeApiError("Goal check failed", 503, "goal_check_unavailable");
+    vi.useFakeTimers();
+    try {
+      startRuntimeTurnMock.mockRejectedValueOnce(failed)
+        .mockRejectedValueOnce(new RuntimeApiError("Guidance changed", 503, "workspace_guidance_changed"));
+      const send = startScheduledRuntimeTurn({} as ChatEnv, request);
+      const accepted = expect(send).resolves.toEqual({ status: "accepted" });
+      await Promise.all([accepted, vi.runAllTimersAsync()]);
+      expect(startRuntimeTurnMock.mock.calls.map(([, turn]) => turn.clientMessageId)).toEqual(Array(3).fill(request.runId));
+      startRuntimeTurnMock.mockClear().mockRejectedValue(failed);
+      const exhausted = expect(startScheduledRuntimeTurn({} as ChatEnv, request)).rejects.toBe(failed);
+      await Promise.all([exhausted, vi.runAllTimersAsync()]);
+      expect(startRuntimeTurnMock).toHaveBeenCalledTimes(3);
+      startRuntimeTurnMock.mockClear().mockRejectedValueOnce(unknown);
+      await expect(startScheduledRuntimeTurn({} as ChatEnv, request)).rejects.toBe(unknown);
+      expect(startRuntimeTurnMock).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("moves a thread still on ChatThreadDO first, then starts the run there", async () => {

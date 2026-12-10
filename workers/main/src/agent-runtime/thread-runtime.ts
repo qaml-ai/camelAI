@@ -21,7 +21,7 @@ import {
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { OrgDO, ThreadRuntimeAgentUpdate, ThreadRuntimeRecord } from "../identity/org-do";
 import { ChatThreadMetadata, type ChatThreadMetadataEnv } from "../chat-thread/metadata";
-import { RUNTIME_PROMPT_VERSION, runtimePromptConfiguration } from "./runtime-prompt";
+import { hasInstalledWorkspaceGuidance, RUNTIME_PROMPT_VERSION, runtimePromptConfiguration } from "./runtime-prompt";
 import { isOrgBanned } from "../ban-list";
 import { injectFileSafetyMessage, isUnsafeUploadPath } from "../file-safety";
 import { parseUploadRefs } from "../../../../src/lib/chat-attachment-refs";
@@ -360,10 +360,10 @@ type GuidanceApplyTarget = "create" | "claim" | "promote" | { row: ThreadRuntime
 async function checkInstalledGuidance(env: ChatEnv, context: ChatContextState, row: ThreadRuntimeRecord | null | undefined,
   guidance: WorkspaceAgentGuidance | null) {
   if (guidance !== null || !row?.agentId) return;
-  if (typeof row.configured?.workspaceGuidance !== "string") {
+  if (!hasInstalledWorkspaceGuidance(row.configured?.workspaceGuidance)) {
     // Another send may have installed instructions since this caller read its row.
     const latest = await orgStub(env, context.orgId).getThreadRuntime(row.threadId);
-    if (latest?.agentId !== row.agentId || typeof latest.configured?.workspaceGuidance !== "string") return;
+    if (latest?.agentId !== row.agentId || !hasInstalledWorkspaceGuidance(latest.configured?.workspaceGuidance)) return;
   }
   requireAvailableWorkspaceGuidance(guidance);
 }
@@ -388,7 +388,7 @@ async function applyRuntimeGuidance(
 
     // Creates must install the base prompt even when its workspace revision is unknown.
     const generation = guidance ? Number.parseInt(guidance.revision ?? "0", 10) : null;
-    const apply = await org.beginGuidanceApply(context.threadId, generation);
+    const apply = await org.beginGuidanceApply(context.threadId, generation, Boolean(guidance?.instructions || guidance?.skills.length));
     if (!apply.proceed) {
       requireAvailableWorkspaceGuidance(guidance);
       continue;
@@ -666,6 +666,8 @@ async function unmarkThreadRunning(env: ChatEnv, context: ChatContextState, star
   }).catch((error: unknown) => console.warn("[runtime-thread] could not clear the thread's running mark", error));
 }
 
+export type RuntimeSubmission = { agentId: string; clientMessageId: string; initialGoalId: string | null };
+
 type RuntimeTurnInput = {
   context: ChatContextState;
   row: ThreadRuntimeRecord;
@@ -676,7 +678,7 @@ type RuntimeTurnInput = {
   source?: string;
   /** Trusted scheduler only: clock-triggered runs have separate plan bounds. */
   skipCamelCodeAllowance?: boolean;
-  beforeSubmit?(): Promise<void>;
+  beforeSubmit?(submission: RuntimeSubmission): Promise<void>;
   /** Release the allowance when the caller cancels a superseded turn. */
   afterAccepted?(result: V2TurnReceipt): Promise<boolean>;
   allowModelFallback?: boolean;
@@ -776,7 +778,7 @@ async function sendRuntimeTurn(
     agentId = id;
     const wireKeyScope = v2WireKeyScope(run.keyScope);
     const startV2Run = async (runFiles: typeof attached) => {
-      if (input.beforeSubmit) await input.beforeSubmit();
+      await input.beforeSubmit?.({ agentId: id, clientMessageId: input.clientMessageId, initialGoalId: input.row.goalId });
       promptStarted = true;
       return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
         method: "POST",

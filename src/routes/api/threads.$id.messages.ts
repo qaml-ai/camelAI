@@ -64,7 +64,7 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
     const result = command ? await startThreadGoal(env, { ...input, objective: command.objective })
       : row.goalId && goalsEnabled ? await goalAwareUserTurn(env, input)
       : await startRuntimeTurn(env, { ...input,
-        beforeSubmit: goalsEnabled ? () => pauseGoalForOtherSender(env, threadContext, sender.userId) : undefined,
+        beforeSubmit: goalsEnabled ? submission => pauseGoalForOtherSender(env, threadContext, sender.userId, submission) : undefined,
       });
     if (result.status !== "accepted") recordRuntimeSendFailure(env, threadContext, "send", { result });
     return Response.json(result);

@@ -136,7 +136,9 @@ interface Env extends UserAppCostControlsEnv {
   /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;
-  // Set to "true" to skip all auth checks (local development only)
+  // Set to "true" to skip all auth checks: only in a local `wrangler dev` .dev.vars or an
+  // isolated smoke config. No committed dispatcher config may set it, since every one
+  // binds a shared registry (tests/dispatcher-skip-auth-config.test.ts).
   SKIP_AUTH?: string;
   MAIN_APP_URL?: string;
   CF_ACCOUNT_ID?: string;

@@ -168,6 +168,11 @@ describe("startChannelRuntimeTurn", () => {
 });
 
 describe("channel request ids", () => {
+  it("rewrites the reserved prefix after sanitizing, including mixed case and maximum-length IDs", () => {
+    const id = "GoAl:" + "x".repeat(79);
+    expect(channelRequestId(id)).toBe("c_GoAl_" + "x".repeat(73));
+    expect(channelRequestId("GoAl-resume-mine")).toBe("c_GoAl-resume-mine");
+  });
   it("makes a channel's message id a valid runtime request id, and invents one when there is none", () => {
     expect(channelRequestId("discord:1234")).toBe("discord_1234");
     expect(channelRequestId("slack/T1.C1")).toBe("slack_T1_C1");

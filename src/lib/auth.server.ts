@@ -990,6 +990,17 @@ export async function requireSuperuser(
 // Viewers should only be able to view workspace apps (including private/unpublished ones).
 // See the OrgRole type in types.ts for the full planned behavior.
 
+export function hasCachedOrgAdminRole(auth: AuthContext, orgId: string): boolean {
+  const membership = auth.orgs.find((org) => org.org_id === orgId);
+  return membership?.role === "owner" || membership?.role === "admin";
+}
+
+export async function hasOrgAdminAccess(auth: AuthContext, orgId: string, env: AuthEnv): Promise<boolean> {
+  // Only the active session org's cached role has been reconciled against OrgDO.
+  if (orgId === auth.session.org_id && hasCachedOrgAdminRole(auth, orgId)) return true;
+  return env.ORG.get(env.ORG.idFromName(orgId)).isAdmin(auth.user.id);
+}
+
 /**
  * Require org admin access
  */
@@ -1014,25 +1025,7 @@ export async function requireOrgAdmin(
     }
   }
 
-  // Only trust UserDO's cached role for the active session org (which
-  // getAuthContext already reconciled against OrgDO). For any other org,
-  // always query OrgDO directly so stale cached roles cannot grant admin access.
-  if (isCurrentSessionOrg) {
-    const userOrg = authContext.orgs.find((o) => o.org_id === orgId);
-    const cachedIsAdmin = userOrg?.role === "owner" || userOrg?.role === "admin";
-
-    if (cachedIsAdmin) {
-      return authContext;
-    }
-  }
-
-  // Fallback to OrgDO authority when UserDO org role data is stale or when
-  // targeting a non-current org.
-  const authEnv = getAuthEnv(env);
-  const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-  const effectiveIsAdmin = await orgStub.isAdmin(authContext.user.id);
-
-  if (!effectiveIsAdmin) {
+  if (!await hasOrgAdminAccess(authContext, orgId, getAuthEnv(env))) {
     throw redirect("/");
   }
 

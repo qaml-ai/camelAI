@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   GOAL_COMMAND_EMPTY_ERROR, GOAL_COMMAND_TOO_LONG_ERROR, GOAL_OBJECTIVE_MAX_CHARS,
-  goalMarker, parseGoalAutoMessage, parseGoalCommand, parseGoalMessage, sanitizeGoalText, type GoalMessageKind,
+  goalConcurrencyLimits, goalMarker, parseGoalAutoMessage, parseGoalCommand, parseGoalMessage, sanitizeGoalText, type GoalMessageKind,
 } from '@/lib/thread-goal';
+
+describe('goalConcurrencyLimits', () => {
+  it.each([
+    ['free', 2, 2], ['payg', 2, 2], ['starter', 3, 3], ['pro', 5, 3], ['team', 10, 3], ['enterprise', 25, 5],
+  ] as const)('bounds the %s plan', (plan, org, user) => expect(goalConcurrencyLimits(plan)).toEqual({ org, user }));
+});
 
 describe('parseGoalCommand', () => {
   it.each(['/goal Fix the tests', '/goal   Fix the tests  ', '/goal\nFix the tests'])(

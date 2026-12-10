@@ -209,6 +209,8 @@ export function WorkspaceSkillDialog({ workspaceId, open, mode, skill, summaryNa
             <div>
               {mode === 'edit' && canEdit && !missing ? (
                 <Button type="button" variant="ghost" disabled={saving || loading} className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setConfirm('delete')}><Trash2 /> Delete</Button>
+              ) : !canEdit && !missing && !loading ? (
+                <p className="text-xs text-muted-foreground">Only admins can edit skills.</p>
               ) : null}
             </div>
             <div className="flex gap-2">

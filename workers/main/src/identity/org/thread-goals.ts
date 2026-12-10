@@ -2,6 +2,7 @@ import {
   GOAL_BLOCK_REASON_MAX_CHARS,
   GOAL_RESUME_EXTRA_ITERATIONS,
   GOAL_SUMMARY_MAX_CHARS,
+  type goalConcurrencyLimits,
   type ThreadGoal,
   type ThreadGoalReason,
   type ThreadGoalStatus,
@@ -19,15 +20,21 @@ export function goalSupersededBy(goal: GoalRow | null, expected: GoalKey & { use
 type TurnKind = "start" | "continue" | "resume" | "reminder";
 export type GoalEndOutcome = "completed" | "failed" | "cancelled";
 type TurnEnd = { endOutcome?: GoalEndOutcome };
+type Limits = ReturnType<typeof goalConcurrencyLimits>;
+const GOAL_START_PENDING = "The previous goal is still starting. Try again in a moment.";
+const GOAL_LIMIT_DETAIL = "Too many goals were running at once. Resume this one when another finishes.";
+export const GOAL_OWNER_ACCESS_ERROR = "The person who set this goal no longer has access to this chat.";
 export const GOAL_REPLACEMENT_TIMEOUT_MS = 120_000;
 export const GOAL_STALL_MS = 180_000;
+/** How long an unrecorded owner-actor run in a channel thread waits for a goal receipt before it counts as another sender's. */
+export const GOAL_RECEIPT_GRACE_MS = 60_000;
 type RunRow = {
   goal_id: string;
   run_id: string;
   epoch: number;
   user_seq: number;
   attempt: number;
-  decision: "continue" | "capped" | "not_active";
+  decision: "continue" | "capped" | "not_active" | "goal_limit" | "access" | "other_sender";
   iteration: number | null;
   continuation_key: string | null;
   turn_status: "pending" | "accepted" | "refused" | "superseded" | null;
@@ -36,6 +43,7 @@ type Claim =
   | { action: "replay"; goal: GoalRow; row: RunRow }
   | { action: "not_active"; goal: GoalRow | null }
   | { action: "capped"; goal: GoalRow }
+  | { action: "refused"; goal: GoalRow; code: "goal_limit" | "access" }
   | { action: "continue"; goal: GoalRow; iteration: number; continuationKey: string };
 
 const goalColumns = ["thread_id", "goal_id", "objective", "status", "reason", "detail", "summary",
@@ -79,22 +87,59 @@ export class OrgThreadGoals {
       FROM thread_goals WHERE thread_id = ?`, threadId).toArray()[0] ?? null;
   }
 
-  start(input: { threadId: string; objective: string; startedBy: string; startMessageId: string; maxIterations: number; now: number }) {
+  private eligibleOwner(userId: string) {
+    return this.sql.exec("SELECT 1 FROM members WHERE user_id = ? AND role != 'viewer'", userId).toArray().length > 0;
+  }
+
+  private confirmedStartTurn(goalId: string) {
+    return this.sql.exec<{ run_id: string }>(
+      "SELECT run_id FROM thread_goal_turns WHERE goal_id = ? AND kind = 'start' AND cancelled_at IS NULL LIMIT 1", goalId,
+    ).toArray()[0];
+  }
+
+  private limitError(threadId: string, owner: string, now: number, limits: Limits) {
+    const counts = this.sql.exec<{ org: number; user: number }>(`SELECT COUNT(*) AS org,
+      COUNT(*) FILTER (WHERE g.started_by = ?) AS user FROM thread_goals g
+      JOIN threads t ON t.id = g.thread_id JOIN workspaces w ON w.id = t.workspace_id
+      WHERE g.thread_id != ? AND g.status = 'active' AND w.archived = 0 AND g.updated_at >= ?
+        AND (g.updated_at >= ? OR EXISTS (SELECT 1 FROM thread_goal_turns
+          WHERE goal_id = g.goal_id AND cancelled_at IS NULL))`, owner, threadId, now - 86_400_000, now - 10 * 60_000).one();
+    if (counts.user >= limits.user) return `You already have ${limits.user} goals running. Pause or finish one, then try again.`;
+    if (counts.org >= limits.org) return `This organization already has ${limits.org} goals running. Pause or finish one, then try again.`;
+    return null;
+  }
+
+  start(input: { threadId: string; objective: string; startedBy: string; startMessageId: string; maxIterations: number; now: number },
+    limits: Limits, expireReplacements: () => void) {
     const { threadId, startMessageId, objective, startedBy, maxIterations, now } = input;
     return this.storage.transactionSync(() => {
+      if (!this.eligibleOwner(startedBy)) return { goal: null, created: false, error: "Viewers can't start goals." };
       const used = this.sql.exec<{ goal_id: string }>(
         "SELECT goal_id FROM thread_goal_starts WHERE thread_id = ? AND start_message_id = ?", threadId, startMessageId,
       ).toArray()[0];
       if (used) {
         const goal = this.get(threadId);
         if (goal?.id !== used.goal_id) return { goal: null, created: false };
-        const startTurn = this.sql.exec<{ run_id: string }>(
-          "SELECT run_id FROM thread_goal_turns WHERE goal_id = ? AND kind = 'start' AND cancelled_at IS NULL LIMIT 1", goal.id,
-        ).toArray()[0];
-        return { goal, created: false, runId: startTurn?.run_id };
+        const startTurn = this.confirmedStartTurn(goal.id);
+        if (startTurn) return { goal, created: false, runId: startTurn.run_id };
       }
       if (!this.sql.exec("SELECT 1 FROM threads WHERE id = ?", threadId).toArray().length) throw new Error("Thread not found");
-      const previous = this.sql.exec("SELECT * FROM thread_goals WHERE thread_id = ?", threadId).toArray()[0];
+      const error = this.limitError(threadId, startedBy, now, limits);
+      if (error) return { goal: null, created: false, code: "goal_limit", error };
+      expireReplacements();
+      const previous = this.sql.exec<{
+        goal_id: string; created_at: number; started_by: string; start_message_id: string; replaced_goal_json: string | null;
+      }>("SELECT * FROM thread_goals WHERE thread_id = ?", threadId).toArray()[0];
+      // Expiration may have restored the preceding goal during this retry.
+      if (used && previous?.goal_id !== used.goal_id) return { goal: null, created: false };
+      if (previous?.start_message_id === startMessageId && previous.started_by === startedBy) {
+        this.sql.exec("UPDATE thread_goals SET updated_at = ? WHERE thread_id = ?", now, threadId);
+        return { goal: this.get(threadId)!, created: false };
+      }
+      if (previous?.replaced_goal_json != null || previous?.start_message_id === startMessageId ||
+          (previous && previous.created_at > now - GOAL_REPLACEMENT_TIMEOUT_MS && !this.confirmedStartTurn(previous.goal_id))) {
+        return { goal: null, created: false, error: GOAL_START_PENDING };
+      }
       this.sql.exec(`INSERT OR REPLACE INTO thread_goals
         (thread_id, goal_id, objective, status, started_by, start_message_id, max_iterations, created_at, updated_at, replaced_goal_json, replacement_started_at)
         VALUES (?, lower(hex(randomblob(8))), ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
@@ -107,7 +152,7 @@ export class OrgThreadGoals {
     });
   }
 
-  private rollbackStart(threadId: string, goalId: string, snapshot: string | null, now: number, pause?: "stopped" | "user") {
+  private rollbackStart(threadId: string, goalId: string, snapshot: string | null, now: number, pause?: "stopped" | "user" | "other_sender") {
     this.sql.exec("DELETE FROM thread_goals WHERE thread_id = ?", threadId);
     this.sql.exec("DELETE FROM thread_goal_runs WHERE goal_id = ?", goalId);
     this.sql.exec("DELETE FROM thread_goal_turns WHERE goal_id = ? AND cancelled_at IS NULL", goalId);
@@ -127,23 +172,24 @@ export class OrgThreadGoals {
   }
 
   expireReplacements(threadId: string, now: number) {
-    // A previous snapshot may itself contain an unconfirmed replacement.
+    // Legacy snapshots can contain nested unconfirmed replacements.
     const expired: string[] = [];
     for (;;) {
-      const row = this.sql.exec<{ goal_id: string; replaced_goal_json: string }>(
-        `SELECT goal_id, replaced_goal_json FROM thread_goals WHERE thread_id = ? AND replaced_goal_json IS NOT NULL
+      const row = this.sql.exec<{ goal_id: string; replaced_goal_json: string; reason: ThreadGoalReason | null }>(
+        `SELECT goal_id, replaced_goal_json, reason FROM thread_goals WHERE thread_id = ? AND replaced_goal_json IS NOT NULL
          AND COALESCE(replacement_started_at, created_at) < ?`, threadId, now - GOAL_REPLACEMENT_TIMEOUT_MS).toArray()[0];
       if (!row) return expired;
-      this.storage.transactionSync(() => this.rollbackStart(threadId, row.goal_id, row.replaced_goal_json, now, "user"));
+      this.storage.transactionSync(() => this.rollbackStart(threadId, row.goal_id, row.replaced_goal_json, now,
+        row.reason === "other_sender" ? "other_sender" : "user"));
       expired.push(row.goal_id);
     }
   }
 
-  finishStart(key: GoalKey & TurnEnd & { runId: string | null; now: number }) {
+  finishStart(key: GoalKey & TurnEnd & { runId: string | null; now: number; startMessageId?: string; dropReceiptOnRollback?: boolean }) {
     return this.storage.transactionSync(() => {
       const { threadId, goalId, epoch, runId } = key;
-      const row = this.sql.exec<{ status: ThreadGoalStatus; epoch: number; replaced_goal_json: string | null }>(
-        "SELECT status, epoch, replaced_goal_json FROM thread_goals WHERE thread_id = ? AND goal_id = ?", threadId, goalId,
+      const row = this.sql.exec<{ status: ThreadGoalStatus; epoch: number; reason: ThreadGoalReason | null; replaced_goal_json: string | null }>(
+        "SELECT status, epoch, reason, replaced_goal_json FROM thread_goals WHERE thread_id = ? AND goal_id = ?", threadId, goalId,
       ).toArray()[0];
       const current = row?.status === "active" && row.epoch === epoch;
       if (runId && current) {
@@ -151,10 +197,18 @@ export class OrgThreadGoals {
         if (row.replaced_goal_json) this.confirmReplacement(threadId, goalId);
         return true;
       }
-      if (runId) this.recordCancellation({ ...key, runId, kind: "start" });
+      if (runId) {
+        // A concurrent refusal may have rolled back the receipt before this POST was acknowledged.
+        if (!row && key.startMessageId) this.sql.exec(`INSERT OR IGNORE INTO thread_goal_starts
+          SELECT id, ?, ?, ? FROM threads WHERE id = ?`, key.startMessageId, goalId, key.now, threadId);
+        this.recordCancellation({ ...key, runId, kind: "start" });
+      }
       if (row && (current || (row.status === "paused" && row.replaced_goal_json)) &&
-          !this.sql.exec("SELECT 1 FROM thread_goal_turns WHERE goal_id = ? AND kind = 'start' AND cancelled_at IS NULL", goalId).toArray().length) {
-        this.rollbackStart(threadId, goalId, row.replaced_goal_json, key.now, current ? undefined : "stopped");
+          !this.confirmedStartTurn(goalId)) {
+        const pause = row.reason === "other_sender" ? "other_sender" : "stopped";
+        if (runId === null && key.dropReceiptOnRollback) this.sql.exec(`DELETE FROM thread_goal_starts WHERE thread_id = ? AND goal_id = ?
+          AND NOT EXISTS (SELECT 1 FROM thread_goal_turns WHERE goal_id = ?)`, threadId, goalId, goalId);
+        this.rollbackStart(threadId, goalId, row.replaced_goal_json, key.now, current ? undefined : pause);
       }
       return false;
     });
@@ -204,8 +258,16 @@ export class OrgThreadGoals {
       threadId, goalId, epoch).toArray();
   }
 
-  cancelContinuation(input: GoalKey & { runId: string; now: number }) {
-    this.recordCancellation({ ...input, kind: "continue" });
+  confirmCancellation(input: GoalKey & { runId: string; now: number; kind?: TurnKind }) {
+    this.recordCancellation({ ...input, kind: input.kind ?? "continue" });
+    // A cancelled turn has no other end outcome to keep: the marker needs no schema change.
+    this.sql.exec("UPDATE thread_goal_turns SET end_outcome = 'cancel_confirmed' WHERE goal_id = ? AND run_id = ? AND epoch = ? AND cancelled_at IS NOT NULL",
+      input.goalId, input.runId, input.epoch);
+  }
+
+  cancellationConfirmed(threadId: string, runId: string) {
+    return this.sql.exec(`SELECT 1 FROM thread_goal_turns t JOIN thread_goal_starts s USING (goal_id)
+      WHERE s.thread_id = ? AND t.run_id = ? AND t.end_outcome = 'cancel_confirmed' LIMIT 1`, threadId, runId).toArray().length > 0;
   }
 
   pendingEnds({ threadId, goalId, epoch }: GoalKey) {
@@ -265,15 +327,43 @@ export class OrgThreadGoals {
       pendingContinuationKey: turn.turn_status === "pending" ? turn.continuation_key : undefined };
   }
 
-  beginReply(threadId: string, now: number) {
+  beginReply(threadId: string, now: number, senderId: string) {
     return this.storage.transactionSync(() => {
       const previous = this.get(threadId);
       if (!previous || (previous.status !== "active" && previous.status !== "blocked")) return null;
+      if (previous.startedBy !== senderId || !this.eligibleOwner(senderId)) return null;
       if (previous.status === "active") return { goal: previous, previous };
       this.sql.exec(`UPDATE thread_goals SET epoch = epoch + ?,
         status = 'active', reason = NULL, detail = NULL, updated_at = ? WHERE thread_id = ?`,
         previous.reason === "agent" ? 1 : 0, now, threadId);
       return { goal: this.get(threadId)!, previous };
+    });
+  }
+
+  pauseForOtherSenderRun(input: { threadId: string; runId: string; userId: string; channel: boolean; createdAt: number; now: number }) {
+    const { threadId, runId, userId, channel, createdAt, now } = input;
+    return this.storage.transactionSync(() => {
+      const goal = this.get(threadId);
+      if (!goal || createdAt < goal.createdAt || (goal.status !== "active" && goal.status !== "blocked")) return null;
+      const owner = goal.startedBy === userId;
+      if (owner && !channel) return null;
+      // A goal run (any goal, epoch or owner of this thread) is never another sender's.
+      const recorded = this.sql.exec(`SELECT 1
+        FROM thread_goal_starts s JOIN thread_goal_turns t USING (goal_id)
+        WHERE s.thread_id = ? AND t.run_id = ? LIMIT 1`, threadId, runId).toArray();
+      if (recorded.length) return null;
+      // Channel actors identify the installer. An owner-actor run there may be a goal run whose
+      // receipt has not landed yet: ask for a redelivery before treating it as another sender's.
+      if (owner && now - createdAt < GOAL_RECEIPT_GRACE_MS) return { retry: true as const };
+      // A run with a decision has already been handled, including a redelivery after Resume.
+      const decision = this.sql.exec(`INSERT INTO thread_goal_runs
+        (goal_id, run_id, epoch, user_seq, attempt, decision, created_at) VALUES (?, ?, ?, ?, 0, 'other_sender', ?)
+        ON CONFLICT(goal_id, run_id) DO NOTHING`,
+        goal.id, runId, goal.epoch, goal.userSeq, now);
+      if (!decision.rowsWritten) return null;
+      this.sql.exec(`UPDATE thread_goals SET status = 'paused', reason = 'other_sender', detail = NULL,
+        epoch = epoch + 1, updated_at = ? WHERE thread_id = ?`, now, threadId);
+      return { paused: goal };
     });
   }
 
@@ -335,14 +425,18 @@ export class OrgThreadGoals {
     });
   }
 
-  resume({ threadId, goalId, epoch, startedBy, now }: GoalKey & { startedBy: string; now: number }) {
+  resume({ threadId, goalId, epoch, startedBy, now }: GoalKey & { startedBy: string; now: number }, limits: Limits) {
     return this.storage.transactionSync(() => {
       const previous = this.get(threadId);
       if (previous?.id !== goalId || previous.epoch !== epoch || previous.status === "completed") return null;
+      if (!this.eligibleOwner(startedBy)) return { goal: previous, error: "Viewers can't change goals.", code: "access" };
+      const error = this.limitError(threadId, startedBy, now, limits);
+      if (error) return { goal: previous, error, code: "goal_limit" };
       const { pendingResumeKey } = this.sql.exec<{ pendingResumeKey: string | null }>(
         `UPDATE thread_goals SET status = 'active', reason = NULL, detail = NULL, started_by = ?, epoch = epoch + 1,
+         pending_resume_key = CASE WHEN started_by = ? THEN pending_resume_key END,
          max_iterations = max_iterations + ?, updated_at = ? WHERE thread_id = ? RETURNING pending_resume_key AS pendingResumeKey`,
-        startedBy, previous.reason === "cap" ? GOAL_RESUME_EXTRA_ITERATIONS : 0, now, threadId).one();
+        startedBy, startedBy, previous.reason === "cap" ? GOAL_RESUME_EXTRA_ITERATIONS : 0, now, threadId).one();
       return { goal: this.get(threadId)!, previous, pendingResumeKey };
     });
   }
@@ -393,6 +487,21 @@ export class OrgThreadGoals {
     });
   }
 
+  control(input: GoalKey & { action: "pause" | "end"; userId: string; now: number }) {
+    return this.storage.transactionSync(() => {
+      if (!this.eligibleOwner(input.userId)) return { status: "forbidden" as const };
+      const previous = this.get(input.threadId);
+      if (previous?.id !== input.goalId || previous.epoch !== input.epoch) return { status: "conflict" as const, goal: previous };
+      if (input.action === "end") {
+        this.end(input);
+        return { status: "changed" as const, previous, goal: null };
+      }
+      if (previous.status === "paused" || previous.status === "completed") return { status: "unchanged" as const, goal: previous };
+      const goal = this.setStatus({ ...input, from: [previous.status], status: "paused", reason: "user", detail: null });
+      return { status: "changed" as const, previous, goal };
+    });
+  }
+
   deleteThread(threadId: string) {
     this.storage.transactionSync(() => {
       this.clearHistory(threadId);
@@ -411,7 +520,13 @@ export class OrgThreadGoals {
     });
   }
 
-  claim({ threadId, goalId, epoch, userSeq, runId, now }: GoalKey & { userSeq: number; runId: string; now: number }): Claim {
+  private pauseRefused(threadId: string, detail: string, now: number) {
+    this.sql.exec(`UPDATE thread_goals SET status = 'paused', reason = 'refused', detail = ?, updated_at = ?,
+      epoch = epoch + 1 WHERE thread_id = ?`, detail, now, threadId);
+    return this.get(threadId)!;
+  }
+
+  claim({ threadId, goalId, epoch, userSeq, runId, now }: GoalKey & { userSeq: number; runId: string; now: number }, limits: Limits): Claim {
     return this.storage.transactionSync(() => {
       const goal = this.get(threadId);
       if (!goal || goal.id !== goalId) {
@@ -424,12 +539,24 @@ export class OrgThreadGoals {
           this.sql.exec("UPDATE thread_goal_runs SET turn_status = 'superseded' WHERE goal_id = ? AND run_id = ?", goalId, runId);
           row.turn_status = "superseded";
         }
-        return { action: "replay", goal, row };
+        if (row.turn_status !== "pending") return { action: "replay", goal, row };
       }
       if (goal.status !== "active" || goal.epoch !== epoch || goal.userSeq !== userSeq || !this.hasTurn(goalId, epoch, runId))
         return { action: "not_active", goal };
-      const { attempt } = this.sql.exec<{ attempt: number }>(
-        "SELECT COUNT(*) + 1 AS attempt FROM thread_goal_runs WHERE goal_id = ?", goalId).one();
+      const attempt = row?.attempt ?? this.sql.exec<{ attempt: number }>(
+        "SELECT COUNT(*) + 1 AS attempt FROM thread_goal_runs WHERE goal_id = ?", goalId).one().attempt;
+      const code = !this.eligibleOwner(goal.startedBy) ? "access"
+        : this.limitError(threadId, goal.startedBy, now, limits) ? "goal_limit" : null;
+      if (code) {
+        const paused = this.pauseRefused(threadId, code === "access" ? GOAL_OWNER_ACCESS_ERROR : GOAL_LIMIT_DETAIL, now);
+        this.sql.exec(`INSERT OR REPLACE INTO thread_goal_runs (goal_id, run_id, epoch, user_seq, attempt, decision, turn_status, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'refused', ?)`, goalId, runId, epoch, userSeq, attempt, code, now);
+        return { action: "refused", code, goal: paused };
+      }
+      // Reserve this active slot before another dormant goal can claim the same headroom.
+      this.sql.exec("UPDATE thread_goals SET updated_at = ? WHERE thread_id = ?", now, threadId);
+      goal.updatedAt = now;
+      if (row) return { action: "replay", goal, row };
       // Only live reservations can consume a slot; controls and accepted replies invalidate older claims.
       const reserved = this.sql.exec<{ iteration: number; continuation_key: string }>(
         `WITH slots AS (SELECT iterations + (SELECT COUNT(*) FROM thread_goal_runs

@@ -71,12 +71,13 @@ export type WorkspaceSkillFieldErrors = Partial<Record<WorkspaceSkillField, stri
 
 export type WorkspaceGuidanceFailure =
   | { ok: false; code: 'invalid'; message: string; fieldErrors?: WorkspaceSkillFieldErrors }
-  | { ok: false; code: 'conflict' | 'not_found' | 'limit_reached' | 'workspace_not_found' | 'workspace_changed'; message: string };
+  | { ok: false; code: 'forbidden' | 'conflict' | 'not_found' | 'limit_reached' | 'workspace_not_found' | 'workspace_changed'; message: string };
 
 export type WorkspaceGuidanceResult<T> = { ok: true; value: T } | WorkspaceGuidanceFailure;
 
 /** User-facing copy, shared by the server (authoritative) and the UI (instant feedback). */
 export const WORKSPACE_GUIDANCE_MESSAGES = {
+  forbidden: "Only admins can change this workspace's instructions and skills.",
   nameRequired: 'Enter a name.',
   namePattern: 'Use lowercase letters, numbers and dashes, like weekly-report.',
   nameTooLong: `Keep the name to ${WORKSPACE_SKILL_NAME_MAX_CHARS} characters or fewer.`,

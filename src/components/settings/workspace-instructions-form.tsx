@@ -82,11 +82,11 @@ export function WorkspaceInstructionsForm({ workspaceId, canEdit, instructions, 
         }}
         placeholder={"For example:\n- We're the finance team at Acme. Report amounts in EUR.\n- Start app names with fin-, like fin-budget-tracker.\n- Ask before emailing anyone outside acme.com."}
         readOnly={!canEdit}
-        aria-describedby="workspace-instructions-help"
+        aria-describedby={canEdit ? 'workspace-instructions-help' : 'workspace-instructions-readonly'}
         aria-invalid={over}
         className="max-h-[60vh] min-h-[360px] resize-y overflow-y-auto leading-relaxed placeholder:text-muted-foreground/60"
       />
-      <div id="workspace-instructions-help" className="flex items-start justify-between gap-4 text-xs" aria-live="polite">
+      {canEdit ? <div id="workspace-instructions-help" className="flex items-start justify-between gap-4 text-xs" aria-live="polite">
         <p className={error ? 'text-destructive' : 'text-muted-foreground'}>
           {error ?? (
             <>
@@ -100,7 +100,7 @@ export function WorkspaceInstructionsForm({ workspaceId, canEdit, instructions, 
             {length.toLocaleString('en-US')} / {WORKSPACE_INSTRUCTIONS_MAX_CHARS.toLocaleString('en-US')}
           </span>
         ) : null}
-      </div>
+      </div> : null}
       {failure ? <p role="alert" className="text-sm text-destructive">{failure.message}{failure.canReload ? <> <Button type="button" variant="link" className="h-auto p-0 text-sm" onClick={reload}>Reload</Button></> : null}</p> : null}
       {canEdit ? (
         <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -113,7 +113,7 @@ export function WorkspaceInstructionsForm({ workspaceId, canEdit, instructions, 
           ) : null}
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">Only members with full access to this workspace can edit its instructions.</p>
+        <p id="workspace-instructions-readonly" className="text-xs text-muted-foreground">Only admins can edit these instructions.</p>
       )}
     </fetcher.Form>
   );

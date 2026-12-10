@@ -10,8 +10,9 @@ import { instructionsFormState } from '@/components/settings/workspace-instructi
 import { workspaceGuidanceStub } from '@/lib/workspace-agent-guidance.server';
 import { WORKSPACE_GUIDANCE_MESSAGES as messages, type WorkspaceSkill } from '@/lib/workspace-skills';
 
-const { requireAuth, stub, profiles } = vi.hoisted(() => ({
+const { requireAuth, stub, profiles, isAdmin } = vi.hoisted(() => ({
   requireAuth: vi.fn(),
+  isAdmin: vi.fn(),
   profiles: vi.fn(),
   stub: {
     listWorkspaceSkills: vi.fn(), getWorkspaceSkill: vi.fn(), createWorkspaceSkill: vi.fn(),
@@ -19,7 +20,11 @@ const { requireAuth, stub, profiles } = vi.hoisted(() => ({
     getWorkspaceInstructions: vi.fn(), setWorkspaceInstructions: vi.fn(),
   },
 }));
-vi.mock('@/lib/auth.server', () => ({ requireAuthContext: requireAuth, getAuthEnv: () => ({}) }));
+vi.mock('@/lib/auth.server', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/auth.server')>(),
+  requireAuthContext: requireAuth,
+  getAuthEnv: () => ({ ORG: { idFromName: (id: string) => id, get: () => ({ isAdmin }) } }),
+}));
 vi.mock('@/lib/cloudflare.server', () => ({ getEnv: () => ({}) }));
 vi.mock('@/lib/workspace-agent-guidance.server', () => ({ workspaceGuidanceStub: vi.fn(() => stub) }));
 vi.mock('@/lib/user-profiles.server', () => ({ loadUserProfileSummaries: profiles }));
@@ -30,7 +35,7 @@ import Skills, { action as skillsAction, loader as skillsLoader } from '@/routes
 
 const skillsPath = '/settings/workspace/skills';
 const instructionsPath = '/settings/workspace/instructions';
-const auth = { currentOrg: { id: 'org' }, currentWorkspace: { id: 'ws', access_level: 'full' }, user: { id: 'user' } };
+const auth = { session: { org_id: 'org' }, orgs: [{ org_id: 'org', role: 'admin' }], currentOrg: { id: 'org' }, currentWorkspace: { id: 'ws', access_level: 'full' }, user: { id: 'user' } };
 const summary = {
   id: 'skill1', name: 'weekly-report', description: 'Monday metrics', shadowed: false,
   createdBy: 'user', updatedBy: 'user', createdAt: 1, updatedAt: 2,
@@ -82,6 +87,33 @@ it.each([[instructionsPath, saved.content], [skillsPath, skill.description]])('r
 describe('workspace guidance actions', () => {
   const fields = { workspaceId: 'ws', name: 'weekly-report', description: ' Monday   metrics ', body: '\r\nRead the ledger. ' };
   const input = { name: skill.name, description: skill.description, body: skill.body };
+
+  it.each([['member', false], ['admin', true], ['owner', true]])('sets canEdit for the current org role %s', async (role, canEdit) => {
+    requireAuth.mockResolvedValue({ ...auth, orgs: [{ org_id: 'other', role: 'owner' }, { org_id: 'org', role }] });
+    const args = { request: new Request('http://localhost/settings/workspace') } as never;
+    expect(await instructionsLoader(args)).toMatchObject({ instructions: saved, canEdit });
+    expect(await skillsLoader(args)).toMatchObject({ skills: [summary], canEdit });
+  });
+
+  it.each(['saveInstructions', 'createSkill', 'updateSkill', 'deleteSkill'])('refuses %s for a member with full access', async intent => {
+    requireAuth.mockResolvedValue({ ...auth, orgs: [{ org_id: 'org', role: 'member' }] });
+    isAdmin.mockResolvedValue(false);
+    const action = intent === 'saveInstructions' ? instructionsAction : skillsAction;
+    const response = await action(post(intent, fields)) as Response;
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: messages.forbidden });
+    expect(isAdmin).toHaveBeenCalledWith('user');
+    expect(workspaceGuidanceStub).not.toHaveBeenCalled();
+  });
+
+  it('accepts a promotion confirmed by OrgDO when the cached role is stale', async () => {
+    requireAuth.mockResolvedValue({ ...auth, orgs: [{ org_id: 'org', role: 'member' }] });
+    isAdmin.mockResolvedValue(true);
+    stub.createWorkspaceSkill.mockResolvedValue({ ok: true, value: skill });
+    expect(await skillsAction(post('createSkill', fields))).toMatchObject({ ok: true });
+    expect(isAdmin).toHaveBeenCalledWith('user');
+    expect(stub.createWorkspaceSkill).toHaveBeenCalledWith('ws', input, 'user');
+  });
 
   it('passes normalized skill writes and returns the intent and original result', async () => {
     const created = { ok: true, value: skill };
@@ -241,7 +273,9 @@ describe('workspace instructions', () => {
     requireAuth.mockResolvedValue({ ...auth, currentWorkspace: { id: 'ws', access_level: 'none' } });
     mount(instructionsPath);
     expect(await screen.findByRole('textbox')).toHaveAttribute('readonly');
-    expect(screen.getByText('Only members with full access to this workspace can edit its instructions.')).toBeVisible();
+    expect(screen.getByText('Only admins can edit these instructions.')).toBeVisible();
+    expect(screen.queryByText(/keep them short/)).toBeNull();
+    expect(screen.queryByRole('link', { name: 'create a skill' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Save instructions' })).toBeNull();
   });
 });
@@ -390,11 +424,13 @@ describe('workspace skills settings', () => {
     expect(dialog.getByLabelText('Name')).toHaveAttribute('readonly');
     expect(dialog.queryByRole('button', { name: 'Delete' })).toBeNull();
     expect(dialog.queryByRole('button', { name: 'Save changes' })).toBeNull();
+    expect(dialog.getByText('Only admins can edit skills.')).toBeVisible();
     stub.getWorkspaceSkill.mockResolvedValue(null);
     await act(async () => { await router.navigate(skillsPath + '?skill=gone'); });
     expect(await screen.findByText('This skill was deleted.')).toBeVisible();
     await user.click(within(document.querySelector('[data-slot=dialog-footer]') as HTMLElement).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('button', { name: 'New skill' })).toBeNull();
+    expect(screen.getByText('Only admins can add or edit skills.')).toBeVisible();
   });
 });

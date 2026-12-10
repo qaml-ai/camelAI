@@ -46,6 +46,7 @@ import {
   validateAvatarContent,
 } from "../../../../src/lib/avatar";
 import { getCamelCodeAllowancePlan } from "../../../../src/lib/camel-code-allowance";
+import { goalConcurrencyLimits } from "../../../../src/lib/thread-goal";
 import { isSelfhostRuntime } from "../../../../src/lib/selfhost-runtime";
 import { DEFAULT_THREAD_TITLE } from "../../../../src/lib/thread-title";
 import {
@@ -840,6 +841,7 @@ export type OrgChatThreadAccessResult =
 export type OrgChatWebSocketAccessResult =
   | {
       ok: true;
+      role?: OrgRole;
       orgId: string;
       orgSlug: string;
       workspaceId: string;
@@ -1378,6 +1380,12 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
 
   private get threadGoals() { return new OrgThreadGoals(this.ctx.storage); }
 
+  private get goalLimits() {
+    const org = this.getInfoSync();
+    if (!org) throw new Error("Organization not found");
+    return goalConcurrencyLimits(getCamelCodeAllowancePlan(org));
+  }
+
   private expireGoalReplacements(threadId: string, now: number) {
     for (const goalId of this.threadGoals.expireReplacements(threadId, now)) {
       recordObservabilityEvent(this.env, { component: "goal_mode", event: "goal_replacement_expired",
@@ -1391,8 +1399,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   startThreadGoal(input: Parameters<OrgThreadGoals["start"]>[0]) {
-    this.expireGoalReplacements(input.threadId, input.now);
-    return this.threadGoals.start(input);
+    return this.threadGoals.start(input, this.goalLimits, () => this.expireGoalReplacements(input.threadId, input.now));
   }
 
   wasThreadGoalRunCancelled(threadId: string, runId: string) {
@@ -1403,9 +1410,9 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return this.threadGoals.continuationRuns(key);
   }
 
-  cancelThreadGoalContinuation(input: Parameters<OrgThreadGoals["cancelContinuation"]>[0] & { clientMessageId: string }) {
+  cancelThreadGoalContinuation(input: Parameters<OrgThreadGoals["confirmCancellation"]>[0] & { clientMessageId: string }) {
     this.ctx.storage.transactionSync(() => {
-      this.threadGoals.cancelContinuation(input);
+      this.threadGoals.confirmCancellation(input);
       this.refundAcceptedCamelCodeDailyMessage({ ...input, nowMs: input.now });
     });
   }
@@ -1430,8 +1437,12 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return this.threadGoals.recordTurn(input);
   }
 
-  beginThreadGoalReply(threadId: string, now: number) {
-    return this.threadGoals.beginReply(threadId, now);
+  beginThreadGoalReply(threadId: string, now: number, senderId: string) {
+    return this.threadGoals.beginReply(threadId, now, senderId);
+  }
+
+  pauseThreadGoalForOtherSenderRun(input: Parameters<OrgThreadGoals["pauseForOtherSenderRun"]>[0]) {
+    return this.threadGoals.pauseForOtherSenderRun(input);
   }
 
   finishThreadGoalReply(input: Parameters<OrgThreadGoals["finishReply"]>[0]) {
@@ -1453,7 +1464,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   resumeThreadGoal(input: Parameters<OrgThreadGoals["resume"]>[0]) {
-    return this.threadGoals.resume(input);
+    return this.threadGoals.resume(input, this.goalLimits);
   }
 
   finishThreadGoalResume(input: Parameters<OrgThreadGoals["finishResume"]>[0]) {
@@ -1464,8 +1475,12 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return this.threadGoals.end(input);
   }
 
+  controlThreadGoal(input: Parameters<OrgThreadGoals["control"]>[0]) {
+    return this.threadGoals.control(input);
+  }
+
   claimThreadGoalContinuation(input: Parameters<OrgThreadGoals["claim"]>[0]) {
-    return this.threadGoals.claim(input);
+    return this.threadGoals.claim(input, this.goalLimits);
   }
 
   markThreadGoalContinuation(input: Parameters<OrgThreadGoals["mark"]>[0]) {
@@ -7974,15 +7989,20 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   #workspaceGuidanceContext() {
-    return { sql: this.sql, reservedSkillNames: builtInSkillNames(this.env), log: this.log.bind(this) };
+    return { sql: this.sql, isActiveOrg: () => this.isActiveOrg(), reservedSkillNames: builtInSkillNames(this.env), log: this.log.bind(this) };
   }
 
-  // The settings routes and agent MCP entry authorize the caller before using these workspace guidance RPCs.
+  async canManageWorkspaceGuidance(userId: string, workspaceId: string): Promise<boolean> {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
+    return workspaceGuidance.canManageWorkspaceGuidance(this.#workspaceGuidanceContext(), userId, workspaceId);
+  }
+
   async getWorkspaceInstructions(workspaceId: string) {
     return workspaceGuidance.getWorkspaceInstructions(this.#workspaceGuidanceContext(), workspaceId);
   }
 
   async setWorkspaceInstructions(workspaceId: string, content: string, actorId: string, expectedUpdatedAt: number | null) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.setWorkspaceInstructions(this.#workspaceGuidanceContext(), workspaceId, content, actorId, expectedUpdatedAt));
   }
 
@@ -7995,14 +8015,17 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   async createWorkspaceSkill(workspaceId: string, input: WorkspaceSkillInput, actorId: string) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.createWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, input, actorId));
   }
 
   async updateWorkspaceSkill(workspaceId: string, skillId: string, input: WorkspaceSkillInput, actorId: string, expectedUpdatedAt: number) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.updateWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId, input, actorId, expectedUpdatedAt));
   }
 
   async deleteWorkspaceSkill(workspaceId: string, skillId: string, actorId: string) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.deleteWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId, actorId));
   }
 
@@ -10817,8 +10840,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     }
 
     const member = this.sql
-      .exec<{ workspace_access_default: string | null }>(
-        "SELECT workspace_access_default FROM members WHERE user_id = ?",
+      .exec<{ role: OrgRole; workspace_access_default: string | null }>(
+        "SELECT role, workspace_access_default FROM members WHERE user_id = ?",
         userId,
       )
       .toArray()[0];
@@ -10845,6 +10868,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
 
     return {
       ok: true,
+      role: member.role,
       orgId: info.id,
       orgSlug: info.slug || info.id.slice(0, 5),
       workspaceId,
@@ -11742,7 +11766,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
 
   settleCamelCodeDailyMessage(input: SettleCamelCodeDailyMessageInput & { goalRunId?: string }): void {
     // Resume can cancel the continuation after its turn is recorded but before this settlement arrives.
-    if (input.accepted && input.reservationId && input.goalRunId && this.threadGoals.wasCancelled(input.threadId, input.goalRunId)) {
+    if (input.accepted && input.reservationId && input.goalRunId && this.threadGoals.cancellationConfirmed(input.threadId, input.goalRunId)) {
       this.ctx.storage.transactionSync(() => {
         this.camelCodeAllowance.settle(input);
         this.refundAcceptedCamelCodeDailyMessage(input);

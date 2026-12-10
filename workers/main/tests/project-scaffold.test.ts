@@ -198,11 +198,13 @@ describe("defaultProjectScaffoldFiles", () => {
     expect(scaffoldFile(files, "/wrangler.jsonc")).toContain('"main": "./workers/app.ts"');
     expect(scaffoldFile(files, "/react-router.config.ts")).toContain("v8_middleware: false");
     expect(scaffoldFile(files, "/react-router.config.ts")).not.toContain("v8_middleware: true");
-    expect(scaffoldFile(files, "/vite.config.ts")).toContain("tailwindcss()");
-    expect(scaffoldFile(files, "/vite.config.ts")).toContain('command === "serve"');
-    expect(scaffoldFile(files, "/vite.config.ts")).not.toContain("vite-tsconfig-paths");
-    expect(scaffoldFile(files, "/vite.config.ts")).not.toContain("tsconfigPaths()");
-    expect(scaffoldFile(files, "/vite.config.ts")).toContain("noExternal: true");
+    const viteConfig = scaffoldFile(files, "/vite.config.ts");
+    expect(viteConfig).toContain("tailwindcss()");
+    expect(viteConfig).toContain('command === "serve"');
+    expect(viteConfig).not.toContain("vite-tsconfig-paths");
+    expect(viteConfig).not.toContain("tsconfigPaths()");
+    expect(viteConfig).toContain("resolve: { tsconfigPaths: true }");
+    expect(viteConfig).toContain('...(command === "build" ? { ssr: { noExternal: true, target: "webworker" as const } } : {})');
     expect(scaffoldFile(files, "/components.json")).toContain('"ui": "~/components/ui"');
     expect(scaffoldFile(files, "/app/app.css")).toContain('@import "tailwindcss"');
     expect(scaffoldFile(files, "/app/app.css")).toContain('@source "./**/*.{ts,tsx}"');

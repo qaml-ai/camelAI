@@ -42,6 +42,21 @@ describe('refreshWorkerScriptCustomDomainStates', () => {
     vi.clearAllMocks();
   });
 
+  it('guards a status refresh with the hostname read before the provider call', async () => {
+    const script = makeScript();
+    const updated = makeScript({ custom_domain_hostname: 'new.example.com' });
+    getCustomHostnameStatus.mockResolvedValueOnce({ id: 'cf', status: 'active', ssl: { status: 'active' } });
+    const updateWorkerScriptCustomDomain = vi.fn().mockResolvedValue(updated);
+    const org = { idFromName: (id: string) => id, get: () => ({ updateWorkerScriptCustomDomain }) };
+    const result = await refreshWorkerScriptCustomDomainStates(
+      { ORG: org as never, CF_ZONE_ID: 'zone', CF_API_TOKEN: 'token' }, 'org', [script], null
+    );
+    expect(updateWorkerScriptCustomDomain).toHaveBeenCalledExactlyOnceWith(script.script_name, expect.objectContaining({
+      hostname: script.custom_domain_hostname, expected_hostname: script.custom_domain_hostname, cf_hostname_id: 'cf',
+    }));
+    expect(result).toEqual([updated]);
+  });
+
   it('fails open when a custom hostname refresh throws', async () => {
     const script = makeScript();
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});

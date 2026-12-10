@@ -67,6 +67,7 @@
  *   POST  /api/admin/email/test
  *   GET|POST /api/admin/d1-mirror/backfill, GET /api/admin/d1-mirror/outbox,
  *   POST  /api/admin/d1-mirror/resync (DO -> D1 identity mirror ops)
+ *   POST /api/admin/custom-domains/registry/{scan,seed,release} (hostname ownership)
  *   GET|POST /api/admin/integration-keys/reseal, POST .../reseal/target (INTEGRATION_* key rotation backfill)
  */
 
@@ -76,6 +77,7 @@ import type { Env, RouteContext } from '../../types.js';
 import { routes } from './routes.js';
 import { managementRoutes } from './management-routes.js';
 import { d1MirrorRoutes } from './d1-mirror-routes.js';
+import { customDomainRegistryRoutes } from './custom-domain-registry-routes.js';
 import { integrationKeyRoutes } from './integration-key-routes.js';
 import { selfhostSweepRoutes } from './selfhost-sweep-routes.js';
 import { orgExportRoutes } from './org-export-routes.js';
@@ -94,6 +96,7 @@ app.route('/', routes);
 app.route('/', managementRoutes);
 app.route('/', d1MirrorRoutes);
 app.route('/', integrationKeyRoutes);
+app.route('/', customDomainRegistryRoutes);
 app.route('/', selfhostSweepRoutes);
 app.route('/', runtimeMigrationRoutes);
 app.route('/', orgExportRoutes);

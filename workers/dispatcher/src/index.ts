@@ -49,6 +49,7 @@ import {
   isSelfhostPublishingMode,
   type WorkerAccessInfo,
 } from './access-control';
+import { resolveCustomDomainRoute, customDomainFailureResponse } from './custom-domain-route';
 import { resolveAppPublicAccess, resolveRegistryScriptName, withAppAccessTimeout } from './public-access';
 import { checkMemberAdmission, checkPreviewAdmission } from './private-access';
 import { isSameOriginCredentialedRequest } from './app-request-origin';
@@ -119,6 +120,7 @@ export {
 } from './dynamic/service-proxies';
 
 interface Env extends UserAppCostControlsEnv {
+  CUSTOM_DOMAIN_REGISTRY_MODE?: string;
   /** Tier quotas are enforced only by an explicit production/runtime opt-in. */
   APP_TIER_QUOTA_MODE?: string;
   APP_TIER_QUOTA_ENFORCE_LIMITS?: string;
@@ -1185,35 +1187,6 @@ function sessionCookieMaxAge(expiresAt: number | null): number {
 // Auth callback route
 const AUTH_CALLBACK_PATH = '/__chiridion_auth/callback';
 
-/**
- * Resolve an exact custom domain hostname to a worker route.
- */
-async function resolveCustomDomainRoute(
-  env: Env,
-  hostname: string
-): Promise<{ scriptName: string; orgSlug: string; dispatchScriptName: string } | null> {
-  const kvData = await env.APP_KV.get(`custom_domain_host:${hostname}`);
-  if (!kvData) return null;
-
-  try {
-    const data = JSON.parse(kvData) as {
-      org_slug: string;
-      script_name: string;
-      dispatch_script_name?: string;
-    };
-    const dispatchScriptName = data.dispatch_script_name ?? `${data.script_name}--${data.org_slug}`;
-    console.log(`[dispatcher] Custom domain route: ${hostname} -> ${dispatchScriptName}`);
-    return {
-      scriptName: data.script_name,
-      orgSlug: data.org_slug,
-      dispatchScriptName,
-    };
-  } catch (e) {
-    console.error(`[dispatcher] Error parsing custom domain host data for ${hostname}:`, e);
-  }
-  return null;
-}
-
 async function fetchPlatformWorkspaceApp(
   request: Request,
   env: Env,
@@ -1267,14 +1240,20 @@ async function fetchPlatformWorkspaceApp(
     );
   }
 
-  const customDomainRoute = await resolveCustomDomainRoute(env, hostname);
-  if (customDomainRoute) {
+  const customDomainRoute = await resolveCustomDomainRoute(env, hostname, ctx);
+  if (customDomainRoute.kind === 'refused' || customDomainRoute.kind === 'unavailable') return customDomainFailureResponse(customDomainRoute);
+  if (customDomainRoute.kind === 'route') {
+    // Self-host runners resolve the app themselves, without a `script:` record.
+    if (customDomainRoute.accessInfo === null && !isSelfhostPublishingMode(env)) {
+      return Response.json({ error: 'Not found' }, { status: 404 });
+    }
     return dispatchToWorker(
       forwardedRequest,
       env,
       ctx,
       customDomainRoute.dispatchScriptName,
       customDomainRoute.scriptName,
+      customDomainRoute.accessInfo ?? undefined,
     );
   }
 
@@ -1325,13 +1304,14 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
 
     // Not a known *.camelai.app or *.apps.camelai.dev hostname — try custom domain zone lookup
     // Look up exact custom hostname in KV
-    const customDomainRoute = await resolveCustomDomainRoute(env, hostname);
-    if (customDomainRoute) {
-      const { scriptName, orgSlug, dispatchScriptName } = customDomainRoute;
+    const customDomainRoute = await resolveCustomDomainRoute(env, hostname, ctx);
+    if (customDomainRoute.kind === 'refused' || customDomainRoute.kind === 'unavailable') return customDomainFailureResponse(customDomainRoute);
+    if (customDomainRoute.kind === 'route') {
+      const { scriptName, orgSlug, dispatchScriptName, accessInfo } = customDomainRoute;
       if (url.pathname === AUTH_CALLBACK_PATH) {
         return handleAuthCallback(request, env, scriptName, orgSlug, dispatchScriptName);
       }
-      return handleWorkerRequest(request, env, ctx, scriptName, dispatchScriptName);
+      return handleWorkerRequest(request, env, ctx, scriptName, dispatchScriptName, { accessInfo });
     }
 
     // Default response for apex domain or unknown hostname
@@ -1457,21 +1437,22 @@ export async function handleWorkerRequest(
   ctx: ExecutionContext,
   scriptName: string,
   dispatchScriptName: string,
+  verified?: { accessInfo: WorkerAccessInfo | null },
 ): Promise<Response> {
   const url = new URL(request.url);
   const hostname = getRequestHostname(request, url);
 
   // Skip all auth checks in local development mode
-  if (env.SKIP_AUTH === 'true') {
+  if (env.SKIP_AUTH === 'true' && verified?.accessInfo !== null) {
     console.log(`[dispatcher] SKIP_AUTH enabled, dispatching directly to: ${dispatchScriptName}`);
-    return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName);
+    return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, verified?.accessInfo);
   }
 
   const cookieHeader = request.headers.get('Cookie');
 
   let accessInfo: WorkerAccessInfo | null = null;
   try {
-    accessInfo = await getWorkerAccessInfo(env.APP_KV, dispatchScriptName);
+    accessInfo = verified ? verified.accessInfo : await getWorkerAccessInfo(env.APP_KV, dispatchScriptName);
   } catch (e) {
     console.error(`[dispatcher] Error getting worker access info: ${e}`);
     return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));

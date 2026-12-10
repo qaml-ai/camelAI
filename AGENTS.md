@@ -239,6 +239,7 @@ Important DOs and runtime classes live primarily in `workers/main/src/`:
 - `worker-logs-do.ts` - `WorkerLogsDO`, recent deployed-app logs written by the tail worker and read over RPC (in-memory ring buffer; not SQLite-persisted).
 - `app-index-db.ts` + `identity/d1-mirror-outbox.ts` + `d1-mirror-cron.ts` - the DO→D1 identity mirror (`APP_DB`) behind admin indexes and dashboards: DOs mark entities dirty in the same transaction as the fact write, alarms drain to versioned D1 upserts, a 5-minute cron backfills and reconciles. `AdminIndexDO` is gone. Tests: `bun run test:workers -- d1-mirror`.
 - `dynamic-worker-registry.ts` / `dynamic-service-broker.ts` - shared schema for hosted Dynamic Workers and the single trusted entrypoint the dispatcher calls back into (see **Hosted Apps**).
+- `custom-domain-registry.ts` - `CustomDomainHostDO` owns exact app hostnames and their routing mappings. Check or backfill with `bun run custom-domains:registry`; test with `bun run test:workers -- custom-domain`.
 - `email-handle-registry.ts` - `EmailHandleDO`, email handle ownership. `channel-registries.ts` - Slack team / Telegram registries.
 - `*-mcp.ts` / `connections-runtime.ts` - Per-provider connection MCP wrappers and shared connection runtime (candidate for an `integrations/` folder).
 - `observability.ts` - Shared Cloudflare Analytics Engine event/error writer. New structured instrumentation should go through this helper instead of calling `writeDataPoint` directly.

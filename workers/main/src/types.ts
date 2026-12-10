@@ -13,6 +13,7 @@ import type { CfApiProxyEnv } from "./cf-api-proxy.js";
 import type { WorkspaceDO } from "./workspace.js";
 import type { WorkerLogsDO } from "./worker-logs-do.js";
 import type { EmailHandleDO } from "./email-handle-registry.js";
+import type { CustomDomainHostDO } from "./custom-domain-registry.js";
 import type { SignupDO } from "./signup-do.js";
 import type {
   SlackTeamRegistryDO,
@@ -204,6 +205,7 @@ export interface Env
   POMERIUM_REQUIRED_EMAIL_DOMAIN?: string;
   // Email handle registry (atomic handle claims)
   EMAIL_HANDLE?: DurableObjectNamespace<EmailHandleDO>;
+  CUSTOM_DOMAIN_HOST?: DurableObjectNamespace<CustomDomainHostDO>;
   SIGNUP: DurableObjectNamespace<SignupDO>;
   // Channel routing registries (strongly consistent routing state)
   TELEGRAM_REGISTRY?: DurableObjectNamespace<TelegramRegistryDO>;

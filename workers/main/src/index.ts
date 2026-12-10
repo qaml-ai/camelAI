@@ -73,6 +73,7 @@ export { ChatThreadDO } from './chat-thread-do.js';
 export { CodeModeToolsBinding } from './code-mode-tools.js';
 export { UserDO, OrgDO } from './auth.js';
 export { EmailHandleDO } from './email-handle-registry.js';
+export { CustomDomainHostDO } from './custom-domain-registry.js';
 export { SignupDO } from './signup-do.js';
 export {
   SlackTeamRegistryDO,

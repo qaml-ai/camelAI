@@ -82,7 +82,7 @@ export default function AppCodePage(props: Pick<Route.ComponentProps, "loaderDat
 
 function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderData">) {
   const { orgId, scriptName, workspaceId, projectId, appUrl } = loaderData;
-  const { currentWorkspace, workspaces } = useAuthData();
+  const { user, currentWorkspace, workspaces } = useAuthData();
   const { switchWorkspace, isSwitching } = useSwitchWorkspace();
   const { confirmLeave } = useProjectCodeLeaveGuard();
   const fetcher = useFetcher<{ code?: string; error?: string }>();
@@ -101,9 +101,9 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
     let staged = false;
     function stageRequest() {
       if (staged) return true;
-      const existing = loadDraft(workspaceId, null);
+      const existing = loadDraft(user?.id, workspaceId, null);
       staged = existing
-        ? !!writeDraft(workspaceId, null, mergeDeployRequestIntoDraft(existing.text, message), existing.attachments)
+        ? !!writeDraft(user?.id, workspaceId, null, mergeDeployRequestIntoDraft(existing.text, message), existing.attachments)
         : stageComposerPrefill(message, workspaceId, { source: "code_change" });
       if (!staged) toast.error("Couldn't open the chat with your request. Try again.");
       return staged;

@@ -1643,7 +1643,7 @@ it.each(["current", "other", "existing draft", "failed write", "failed prefill"]
   const data: CodeTreeResponse = { ...tree, editAccess: "plan", canEdit: false };
   const api = mockApi({ data });
   if (mode === "existing draft" || mode === "failed write") {
-    localStorage.setItem(draftKey("w", null), JSON.stringify({ text: "Earlier", attachments: [], savedAt: Date.now() }));
+    localStorage.setItem(draftKey("user", "w", null), JSON.stringify({ text: "Earlier", attachments: [], savedAt: Date.now() }));
   }
   const submit = vi.fn();
   const router = createMemoryRouter([{
@@ -1661,7 +1661,7 @@ it.each(["current", "other", "existing draft", "failed write", "failed prefill"]
       await waitFor(() => expect(notify).toHaveBeenCalledWith("Couldn't open the chat with your request. Try again."));
       expect(router.state.location.pathname).toBe("/");
       expect(loadCodeDraft(location)?.content).toBe(edited);
-      expect(loadDraft("w", null)?.text).toBe(mode === "failed write" ? "Earlier" : undefined);
+      expect(loadDraft("user", "w", null)?.text).toBe(mode === "failed write" ? "Earlier" : undefined);
       expect(ask).toBeInTheDocument();
       expect(submit).not.toHaveBeenCalled();
     } finally {
@@ -1681,8 +1681,8 @@ it.each(["current", "other", "existing draft", "failed write", "failed prefill"]
   await screen.findByText("New chat");
   const expected = "Make these changes to \`src/App.tsx\` in demo:";
   if (mode === "existing draft") {
-    expect(loadDraft("w", null)?.text).toContain("Earlier\n\n" + expected);
-    expect(loadDraft("w", null)?.text).toContain("+" + edited);
+    expect(loadDraft("user", "w", null)?.text).toContain("Earlier\n\n" + expected);
+    expect(loadDraft("user", "w", null)?.text).toContain("+" + edited);
   } else {
     const prefill = consumeComposerPrefill("w");
     expect(prefill).toContain(expected);

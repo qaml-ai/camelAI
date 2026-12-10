@@ -1587,7 +1587,6 @@ export default function Chat({
     appRefresh,
     edit: editPreview,
     applyLocal: applyLocalPreview,
-    syncAppVisibility,
   } = useThreadPreview({
     threadId: threadId ?? "",
     workspaceId: previewWorkspaceId,
@@ -1854,8 +1853,6 @@ export default function Chat({
     URL.revokeObjectURL(url);
   }, []);
 
-  const appIsPublic =
-    previewTarget?.kind === "app" ? previewTarget.isPublic : false;
   useEffect(() => {
     if (!currentTodos.length || isStreaming) return;
     const allComplete = currentTodos.every(
@@ -4464,19 +4461,24 @@ export default function Chat({
   const previewShareButton = useMemo(() => {
     if (readOnly || !currentOrg?.id || !resolvedWorkspaceId) return undefined;
     if (previewTarget?.kind !== "app") return undefined;
+    // Omit threadId from the /apps save so editPreview owns the shared change
+    // and broadcasts it when the preview PATCH succeeds.
     return (
       <ShareStatusButton
         key={`${resolvedWorkspaceId}:${previewTarget.scriptName}:${threadId}`}
-        threadId={threadId}
         orgId={currentOrg.id}
         workspaceId={resolvedWorkspaceId}
         scriptName={previewTarget.scriptName}
-        isPublic={appIsPublic}
+        isPublic={previewTarget.isPublic}
         isAdmin={Boolean(isAdmin)}
-        onStatusChange={syncAppVisibility}
+        onStatusChange={(isPublic) => {
+          if (previewTarget.isPublic !== isPublic) {
+            editPreview({ op: "open", target: { ...previewTarget, isPublic }, activate: false });
+          }
+        }}
       />
     );
-  }, [readOnly, previewTarget, threadId, currentOrg?.id, resolvedWorkspaceId, appIsPublic, isAdmin, syncAppVisibility]);
+  }, [readOnly, previewTarget, threadId, currentOrg?.id, resolvedWorkspaceId, isAdmin, editPreview]);
   const previewPanelBody = (
     <PreviewPanelShell
       previewTabs={previewTabs}

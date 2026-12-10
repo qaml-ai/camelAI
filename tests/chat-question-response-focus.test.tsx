@@ -137,6 +137,12 @@ vi.mock("@/components/floating-todo", () => ({
   FloatingTodoList: () => null,
 }));
 
+vi.mock("@/components/chat-share-status-button", () => ({
+  ShareStatusButton: ({ onStatusChange }: { onStatusChange: (value: boolean) => void }) => (
+    <button onClick={() => onStatusChange(true)}>Report public visibility</button>
+  ),
+}));
+
 vi.mock("@/components/connection-setup-prompt", () => ({
   ConnectionSetupPrompt: () => null,
 }));
@@ -342,6 +348,32 @@ describe("Chat AskUserQuestion composer focus", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("persists a visibility correction once without activating the app tab", async () => {
+    const user = userEvent.setup();
+    const app = { kind: "app", scriptName: "shop", isPublic: false } as const;
+    const corrected = { ...app, isPublic: true };
+    const postMessage = vi.fn();
+    vi.stubGlobal("BroadcastChannel", class { postMessage = postMessage; close() {} });
+    const previewRequest = vi.fn(async (_request: RequestInit) => Response.json({
+      preview: { tabs: [corrected], activeTabId: "app:shop" }, previewVersion: 1,
+    }));
+    vi.stubGlobal("fetch", async (url: string, request: RequestInit) =>
+      url === "/api/threads/thread-1/preview?workspaceId=ws-1" ? previewRequest(request) : Response.json({}));
+    render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} initialPreviewTabs={[app]} />);
+    const button = screen.getByRole("button", { name: "Report public visibility" });
+
+    await user.click(button);
+    expect(previewRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ method: "PATCH" }));
+    expect(JSON.parse(String(previewRequest.mock.calls[0][0].body))).toEqual({
+      op: "open", target: corrected, activate: false, workspaceId: "ws-1",
+    });
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({ tabs: [corrected], previewVersion: 1 });
+
+    await user.click(button);
+    expect(previewRequest).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledTimes(1);
   });
 
   it("reloads the mounted app iframe after an identical agent re-open at run end", async () => {

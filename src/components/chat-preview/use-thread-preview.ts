@@ -134,9 +134,5 @@ export function useThreadPreview({ threadId, workspaceId, enabled, seed, running
   }, [enabled, connection, workspaceId, read, snapshot, broadcast]);
 
   const applyLocal = useCallback((operation: PreviewOperation) => dispatch({ type: "local", operation }), []);
-  const syncAppVisibility = useCallback(() => {
-    void read("read").then(broadcast).catch(error => console.warn("Could not read the app's preview visibility", error));
-  }, [broadcast, read]);
-
-  return { session: state.session, restored: state.restored, appRefresh: state.appRefresh, edit, applyLocal, syncAppVisibility };
+  return { session: state.session, restored: state.restored, appRefresh: state.appRefresh, edit, applyLocal };
 }

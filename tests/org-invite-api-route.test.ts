@@ -2,9 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getEnvMock = vi.fn();
 const getAuthEnvMock = vi.fn((env) => env);
-const getSessionMock = vi.fn();
+const requirePathOrgSessionMock = vi.fn();
 const createInvitationsMock = vi.fn();
-const isOrgAdminMock = vi.fn();
 const sendOrgInvitationEmailMock = vi.fn();
 
 vi.mock("@/lib/cloudflare.server", () => ({
@@ -16,13 +15,12 @@ vi.mock("@/lib/auth-helpers", () => ({
 }));
 
 vi.mock("@/lib/auth.server", () => ({
-  getSession: getSessionMock,
+  requirePathOrgSession: requirePathOrgSessionMock,
 }));
 
 vi.mock("@/lib/auth-do", () => ({
   createInvitations: createInvitationsMock,
   getInvitation: vi.fn(),
-  isOrgAdmin: isOrgAdminMock,
 }));
 
 vi.mock("@/lib/email.server", () => ({
@@ -75,8 +73,7 @@ describe("legacy organization invitation API capacity guard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getEnvMock.mockReturnValue(env);
-    getSessionMock.mockResolvedValue({ session: { user_id: "owner_123" } });
-    isOrgAdminMock.mockResolvedValue(true);
+    requirePathOrgSessionMock.mockResolvedValue({ user_id: "owner_123" });
     sendOrgInvitationEmailMock.mockResolvedValue({ status: "sent" });
   });
 

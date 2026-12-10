@@ -80,6 +80,12 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     if (user.email.toLowerCase() !== invitation.email.toLowerCase()) {
       return Response.json({ error: 'Invitation email does not match current user' }, { status: 403 });
     }
+    if (user.email_verified_at == null) {
+      return Response.json({
+        error: 'Verify your email address before accepting this invitation.',
+        code: 'email_unverified',
+      }, { status: 403 });
+    }
 
     const accepted = await acceptInvitation(request, env, session, orgId, invitationId);
     if (!accepted) {

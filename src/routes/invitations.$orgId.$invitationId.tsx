@@ -50,7 +50,9 @@ function buildLoginHref(orgId?: string, invitationId?: string) {
 export default function InvitationPage() {
   const params = useParams();
   const navigate = useNavigate();
-  const inviteData = useRouteLoaderData('routes/_invite') as { user: User | null } | undefined;
+  const inviteData = useRouteLoaderData('routes/_invite') as
+    | { user: User | null; emailVerified: boolean }
+    | undefined;
   const user = inviteData?.user ?? null;
   const orgId = params.orgId;
   const invitationId = params.invitationId;
@@ -64,6 +66,13 @@ export default function InvitationPage() {
   const [invitation, setInvitation] = useState<InvitationData | null>(null);
   const [declineOpen, setDeclineOpen] = useState(false);
   const [declineSubmitting, setDeclineSubmitting] = useState(false);
+  // Accepting needs a verified address: a new password account verifies first.
+  const [needsVerification, setNeedsVerification] = useState(
+    Boolean(user) && inviteData?.emailVerified === false,
+  );
+  const [verificationEmail, setVerificationEmail] = useState<
+    'idle' | 'sending' | 'sent' | 'error'
+  >('idle');
 
   const isAccepting = status === 'accepting';
   const isBusy = isAccepting || declineSubmitting;
@@ -149,6 +158,16 @@ export default function InvitationPage() {
         navigate(loginHref);
         return;
       }
+      if (response.status === 403) {
+        const data = (await response.json().catch(() => null)) as
+          | { code?: string }
+          | null;
+        if (data?.code === 'email_unverified') {
+          setNeedsVerification(true);
+          setStatus('ready');
+          return;
+        }
+      }
       if (!response.ok) {
         setStatus('error');
         return;
@@ -156,6 +175,21 @@ export default function InvitationPage() {
       setStatus('success');
     } catch {
       setStatus('error');
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!orgId || !invitationId) return;
+    setVerificationEmail('sending');
+    try {
+      const response = await fetch('/api/auth/verify-email/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ next: `/invitations/${orgId}/${invitationId}` }),
+      });
+      setVerificationEmail(response.ok ? 'sent' : 'error');
+    } catch {
+      setVerificationEmail('error');
     }
   };
 
@@ -262,7 +296,38 @@ export default function InvitationPage() {
                 </div>
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
-                {user ? (
+                {user && needsVerification ? (
+                  <>
+                    <p className="text-center text-sm text-muted-foreground">
+                      Verify your email to accept. We sent a link to{' '}
+                      <span className="whitespace-nowrap text-foreground">
+                        {user.email}
+                      </span>
+                      .
+                    </p>
+                    {verificationEmail === 'sent' ? (
+                      <p className="text-center text-sm text-muted-foreground">
+                        Sent. Open the link in the email to come back here.
+                      </p>
+                    ) : null}
+                    {verificationEmail === 'error' ? (
+                      <p className="text-center text-sm text-destructive">
+                        Couldn&apos;t send the email. Try again.
+                      </p>
+                    ) : null}
+                    <Button
+                      variant="outline"
+                      onClick={handleResendVerification}
+                      disabled={verificationEmail === 'sending'}
+                      className="w-full"
+                      size="lg"
+                    >
+                      {verificationEmail === 'sending'
+                        ? 'Sending...'
+                        : 'Resend verification email'}
+                    </Button>
+                  </>
+                ) : user ? (
                   <>
                     <Button
                       onClick={handleAccept}

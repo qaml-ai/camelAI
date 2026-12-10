@@ -26,12 +26,8 @@ import {
 } from "./model-config";
 import { runRuntimeEval } from "./runtime-eval";
 
-// This eval exercises the integration tools (create_integration / list_integrations).
-// Those tools live in the "integrations" category, which the lean tool surface (now the
-// default) drops from the model's top-level tool list — so this eval verifies the agent
-// can still DISCOVER and use them via tools.search inside js_exec. A remote_mcp
-// integration is created without any network call, so the assertion is deterministic:
-// the integration must actually persist on the workspace.
+// This eval checks persistence of a remote MCP connection without contacting its server.
+// create_integration is a direct tool and requires the workspace admin's confirmation.
 
 type IntegrationEvalEnv = TestEnv & EvalModelEnv & EvalSignalEnv & {
   RUN_AGENT_EVALS?: string;

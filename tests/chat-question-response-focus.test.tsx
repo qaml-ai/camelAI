@@ -605,7 +605,7 @@ describe("Chat AskUserQuestion composer focus", () => {
     await user.type(prompt, "queued");
     await user.click(screen.getByRole("button", { name: "Send message" }));
     await user.clear(prompt);
-    writeDraft("ws-1", "thread-1", "peer editing", []);
+    writeDraft("user-1", "ws-1", "thread-1", "peer editing", []);
     const args = agent.call.mock.calls.find(([method]) => method === "sendMessage")![1]!;
     await act(async () => {
       agent.options.onSendAborted!(String(args[1]), String(args[0]));
@@ -614,7 +614,7 @@ describe("Chat AskUserQuestion composer focus", () => {
     expect(prompt).toHaveValue("queued");
     expect(agent.reconnect).not.toHaveBeenCalled();
     page.unmount();
-    expect(loadDraft("ws-1", "thread-1")?.text).toBe("peer editing");
+    expect(loadDraft("user-1", "ws-1", "thread-1")?.text).toBe("peer editing");
   });
 
   it("clears the submitted composer while preserving another tab's drafts through ack and error", async () => {
@@ -627,15 +627,15 @@ describe("Chat AskUserQuestion composer focus", () => {
     const prompt = screen.getByLabelText("Prompt");
     await user.type(prompt, "sent");
     await user.click(screen.getByRole("button", { name: "Send message" }));
-    writeDraft("ws-1", "thread-1", "peer editing", []);
-    writeDeliveryDraft("ws-1", "thread-1", "peer", "peer sending", []);
+    writeDraft("user-1", "ws-1", "thread-1", "peer editing", []);
+    writeDeliveryDraft("user-1", "ws-1", "thread-1", "peer", "peer sending", []);
     await act(async () => accept({ status: "accepted" }));
     expect(prompt).toHaveValue("");
     act(() => agent.emitStateUpdate({ lastError: { id: "first", error: "runtime error" } }));
     act(() => agent.emitStateUpdate({ lastError: { id: "second", error: "runtime error" } }));
     expect(prompt).toHaveValue("");
-    expect(loadDeliveryDraft("ws-1", "thread-1")).toMatchObject({ clientMessageId: "peer", acceptedAt: null });
-    expect(loadDraft("ws-1", "thread-1")?.text).toBe("peer editing");
+    expect(loadDeliveryDraft("user-1", "ws-1", "thread-1")).toMatchObject({ clientMessageId: "peer", acceptedAt: null });
+    expect(loadDraft("user-1", "ws-1", "thread-1")?.text).toBe("peer editing");
   });
 
   it("sends a new thread's first message from the page, under its initial id, once", async () => {

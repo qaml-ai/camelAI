@@ -37,11 +37,20 @@ export async function action({
     });
   }
 
+  let next: unknown;
+  const contentType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (request.body && contentType === "application/json") {
+    const body = await request.json<{ next?: unknown } | null>();
+    next = body?.next;
+  } else if (request.body && (contentType === "application/x-www-form-urlencoded" || contentType === "multipart/form-data")) {
+    next = (await request.formData()).get("next");
+  }
   const delivery = await sendUserVerificationEmail({
     env,
     requestUrl: new URL(request.url),
     userId: user.id,
     email: user.email,
+    next: typeof next === "string" ? next : undefined,
   });
 
   if (delivery.status === "sent") {

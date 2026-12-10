@@ -1638,49 +1638,46 @@ export async function acceptInvitation(
   invitationId: string,
 ): Promise<{ workspaceId: string | null } | null> {
   const userId = session.user_id;
+  const userStub = env.USER.get(env.USER.idFromName(userId));
   if (userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX) &&
-      await env.USER.get(env.USER.idFromName(userId)).getScanLoginAccount()) {
+      await userStub.getScanLoginAccount()) {
     return null;
   }
   const denial = await orgEntryBeforeMembershipDenial(request, env, session, orgId);
   if (denial) throw denial;
 
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
-  const existingMember = await orgStub.getMember(userId);
+  const [profile, invitation] = await Promise.all([
+    userStub.getProfile(),
+    orgStub.getInvitation(invitationId),
+  ]);
+  if (profile?.email_verified_at == null || !invitation) return null;
+  const email = profile.email.trim().toLowerCase();
+  if (email !== invitation.email.toLowerCase()) return null;
   const acceptedInvitation = await orgStub.acceptInvitation(
     invitationId,
     userId,
+    email,
   );
   if (!acceptedInvitation) return null;
 
-  // Apply workspace access from invitation for new members; do not overwrite
-  // an existing member's (or owner's) workspace permissions on re-acceptance.
-  if (!existingMember) {
-    const workspaces = await listOrgWorkspaces(env, orgId);
-    const presetAccess = acceptedInvitation.workspace_access;
+  // OrgDO has committed the grants. Keep the legacy WorkspaceDO copy in sync.
+  if (acceptedInvitation.addedMember) {
     await Promise.all(
-      workspaces.map(async (ws) => {
-        const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(ws.id));
-        const access = presetAccess?.[ws.id] ?? "full";
-        await (
-          orgStub as unknown as {
-            setWorkspaceAccess(
-              workspaceId: string,
-              userId: string,
-              accessLevel: WorkspaceAccessLevel,
-              actorId: string,
-            ): Promise<void>;
-          }
-        ).setWorkspaceAccess(ws.id, userId, access, userId);
-        await wsStub.setMemberAccess(userId, access, userId);
+      acceptedInvitation.workspaceIds.map(async (workspaceId) => {
+        try {
+          const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId));
+          await wsStub.setMemberAccess(userId, acceptedInvitation.workspace_access?.[workspaceId] ?? "full", userId);
+        } catch (error) {
+          console.error("Failed to copy invitation access to WorkspaceDO", { orgId, workspaceId, userId, error });
+        }
       }),
     );
   }
 
   const accessible = await listUserWorkspaces(env, userId, orgId);
   const workspaceId = accessible[0]?.id ?? null;
-  const userStub = env.USER.get(env.USER.idFromName(userId));
-  if (existingMember && await userStub.hasOrg(orgId)) {
+  if (!acceptedInvitation.addedMember && await userStub.hasOrg(orgId)) {
     await userStub.updateOrgRole(orgId, acceptedInvitation.role);
   } else {
     await userStub.addOrg(orgId, acceptedInvitation.role, workspaceId);

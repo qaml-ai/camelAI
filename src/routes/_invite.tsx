@@ -10,6 +10,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const authContext = await getUserContext(request, context, { cookieOnly: true });
   return {
     user: authContext?.user ?? null,
+    emailVerified: authContext?.user.email_verified_at != null,
   };
 }
 

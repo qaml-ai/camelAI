@@ -167,6 +167,9 @@ describe("agent MCP", () => {
     const exposure = (name: string) => body.result.tools.find((tool) => tool.name === name)?._meta["agent-runtime/exposure"];
     // Tools that wait on the user cannot run in js_exec; long builds stay direct too.
     expect(exposure("delete_app")).toBe("direct");
+    const direct = body.result.tools.filter((tool) => ["direct", "both"].includes(tool._meta["agent-runtime/exposure"]));
+    expect(direct.length).toBeLessThanOrEqual(64);
+    expect(exposure("create_integration")).toBe("direct");
     expect(exposure("prompt_connection_setup")).toBe("direct");
     expect(exposure("deploy_project")).toBe("both");
     expect(exposure("connections_query")).toBe("codemode");
@@ -312,6 +315,26 @@ describe("agent MCP", () => {
       .toMatchObject({ structuredContent: { success: true, deleted: "shop" } });
     expect(tools).toHaveBeenLastCalledWith(expect.objectContaining({ preconfirmed: true }));
     expect(callToolEnvelope).toHaveBeenCalledWith("delete_app", { script_name: "shop" });
+  });
+
+  it("returns the create cancellation without running the tool", async () => {
+    const { handler, tools, callToolEnvelope } = setup();
+    tools.mockImplementation(() => ({ callToolEnvelope, describeDestructiveConfirmation: async () => ({ question: "Add connection?" }) }));
+    const response = await handler(await rt.request(MCP_URL, {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "create_integration", arguments: {}, inputResponses: { input_1: { action: "decline" } } },
+    }, ALICE));
+    expect(await response.json()).toMatchObject({ result: {
+      structuredContent: { success: false, cancelled: true, message: "Connection not added." },
+    } });
+    expect(callToolEnvelope).not.toHaveBeenCalled();
+  });
+
+  it("never preconfirms a call that did not describe a confirmation", async () => {
+    const { handler, tools, callToolEnvelope } = setup();
+    tools.mockImplementation(() => ({ callToolEnvelope, describeDestructiveConfirmation: async () => null }));
+    await rt.callTool(handler, MCP_URL, "create_integration", {}, ALICE);
+    expect(tools).toHaveBeenLastCalledWith(expect.objectContaining({ preconfirmed: false }));
   });
 
   it("refuses tools it does not serve", async () => {

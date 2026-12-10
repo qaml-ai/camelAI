@@ -699,11 +699,12 @@ export async function action({ request, context }: Route.ActionArgs) {
   const authEnv = getAuthEnv(env);
 
   const formData = await formDataPromise;
-  if (formData.has("scopeOrgId") || formData.has("scopeWorkspaceId")) {
+  const intent = formData.get("intent");
+  const creatingThread = intent === "createThread" || intent === "createThreadAndStart";
+  if (creatingThread || formData.has("scopeOrgId") || formData.has("scopeWorkspaceId")) {
     const stale = staleScopeResponse(formData, { orgId, workspaceId });
     if (stale) return Response.json(stale.data, stale.init ?? undefined);
   }
-  const intent = formData.get("intent");
   recordChatCreateThreadStage(
     env,
     traceContext,
@@ -712,7 +713,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     formStartedAt,
   );
 
-  if (intent === "createThread" || intent === "createThreadAndStart") {
+  if (creatingThread) {
     try {
       const shouldStartAndRedirect = intent === "createThreadAndStart";
       const initialTitle = formStringValue(formData, "initialTitle");

@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useNavigate, Link, useFetcher } from "react-router";
+import { announceAccountChange } from "@/lib/account-sync.client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -26,12 +27,14 @@ type LoginFormProps = {
   redirectTo: string;
   oauthError?: string | null;
   passwordResetSuccess?: boolean;
+  emailVerified?: boolean;
 };
 
 export function LoginForm({
   redirectTo,
   oauthError,
   passwordResetSuccess = false,
+  emailVerified = false,
 }: LoginFormProps) {
   const navigate = useNavigate();
   const fetcher = useFetcher();
@@ -45,6 +48,11 @@ export function LoginForm({
     redirectTo === "/"
       ? "/signup"
       : `/signup?redirect=${encodeURIComponent(redirectTo)}`;
+
+  // Revalidation can redirect the auth layout before the fetcher returns to idle.
+  useEffect(() => {
+    if (fetcher.data?.success === true) announceAccountChange();
+  }, [fetcher.data]);
 
   // Navigate on successful login
   useEffect(() => {
@@ -98,6 +106,14 @@ export function LoginForm({
                   <CheckCircle2 className="size-4" />
                   <AlertDescription>
                     Password updated. Sign in with your new password.
+                  </AlertDescription>
+                </Alert>
+              )}
+              {emailVerified && (
+                <Alert>
+                  <CheckCircle2 className="size-4" />
+                  <AlertDescription>
+                    Email verified. Sign in to continue.
                   </AlertDescription>
                 </Alert>
               )}

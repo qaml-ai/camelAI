@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER, tabWorkspaceHeaders } from "@/lib/tab-workspace";
+import { TAB_ORG_HEADER, TAB_USER_HEADER, TAB_WORKSPACE_HEADER, tabWorkspaceHeaders } from "@/lib/tab-workspace";
 
 const nativeFetch = vi.fn<typeof fetch>();
 let client: typeof import("@/lib/tab-workspace.client");
@@ -27,11 +27,13 @@ describe("tab workspace fetch", () => {
       const headers = new Headers(nativeFetch.mock.lastCall?.[1]?.headers);
       expect(headers.get(TAB_ORG_HEADER)).toBe("org");
       expect(headers.get(TAB_WORKSPACE_HEADER)).toBe("ws");
+      expect(headers.has(TAB_USER_HEADER)).toBe(false);
     }
   });
 
   it("leaves a cross-origin request and its response untouched", async () => {
     client.setTabWorkspace("org", "ws");
+    client.setTabUser("rendered");
     const response = new Response(null, { headers: tabWorkspaceHeaders("other", "other") });
     nativeFetch.mockResolvedValue(response);
     const input = new Request("https://outside.test/path");
@@ -39,6 +41,22 @@ describe("tab workspace fetch", () => {
     expect(await fetch(input, init)).toBe(response);
     expect(nativeFetch).toHaveBeenCalledWith(input, init);
     expect(client.getTabWorkspace()).toEqual({ orgId: "org", workspaceId: "ws" });
+  });
+
+  it("sends the rendered user without a workspace and never adopts a response's user", async () => {
+    client.setTabUser("rendered");
+    nativeFetch.mockResolvedValue(new Response(null, { headers: { [TAB_USER_HEADER]: "other" } }));
+    await fetch("/settings.data", { method: "POST" });
+    expect(new Headers(nativeFetch.mock.lastCall?.[1]?.headers).get(TAB_USER_HEADER)).toBe("rendered");
+    expect(client.getTabUser()).toBe("rendered");
+
+    const explicit = new Request(new URL("/settings.data", location.href), { headers: { [TAB_USER_HEADER]: "explicit" } });
+    await fetch(explicit);
+    expect(new Headers(nativeFetch.mock.lastCall?.[1]?.headers).get(TAB_USER_HEADER)).toBe("explicit");
+    client.setTabUser(null);
+    await fetch("/after-logout");
+    expect(nativeFetch).toHaveBeenLastCalledWith("/after-logout", undefined);
+    expect(client.getTabUser()).toBeNull();
   });
 
   it("preserves Request headers, including existing pins, and respects init overrides", async () => {

@@ -2,6 +2,7 @@ import type { Route } from "./+types/billing.start-payg";
 import { requireAuthContext, requireOrgAdmin } from "@/lib/auth.server";
 import { activatePayAsYouGoPlan } from "@/lib/billing.server";
 import { getEnv } from "@/lib/cloudflare.server";
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 export const loader = actionOnlyLoader('POST');
@@ -12,6 +13,9 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return Response.json(stale.data, stale.init ?? undefined);
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
 

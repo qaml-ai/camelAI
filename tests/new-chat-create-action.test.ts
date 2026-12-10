@@ -72,6 +72,8 @@ function makeCreateThreadFormData() {
   const formData = new FormData();
   formData.set('intent', 'createThread');
   formData.set('clientBuildId', CLIENT_BUILD_ID);
+  formData.set('scopeOrgId', 'org_123');
+  formData.set('scopeWorkspaceId', 'ws_123');
   return formData;
 }
 
@@ -125,6 +127,29 @@ describe('new chat create action', () => {
     });
     startInitialUserMessageMock.mockResolvedValue({ status: 'accepted' });
     pinNewWebThreadMock.mockResolvedValue({ threadId: 'thread_123', agentId: null, model: null, keyScope: null, configured: null, createdAt: 1, updatedAt: 1 });
+  });
+
+  describe.each(['createThread', 'createThreadAndStart'])('%s scope', intent => {
+    it.each([
+      [null, null],
+      ['org_123', null],
+      ['other_org', 'ws_123'],
+      ['org_123', 'other_workspace'],
+    ])('refuses scope %s / %s before creating anything', async (org, workspace) => {
+      const body = new FormData();
+      body.set('intent', intent);
+      if (org) body.set('scopeOrgId', org);
+      if (workspace) body.set('scopeWorkspaceId', workspace);
+      const response = await action({
+        request: new Request('https://camelai.dev/chat', { method: 'POST', body }),
+        context: {},
+      } as never);
+
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ code: 'stale_scope' });
+      expect(createThreadMock).not.toHaveBeenCalled();
+      expect(createThreadWithValidatedAccessMock).not.toHaveBeenCalled();
+    });
   });
 
   it('does not use the first user message as the initial chat group name', async () => {

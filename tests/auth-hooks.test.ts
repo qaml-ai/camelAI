@@ -11,6 +11,8 @@ import { renderHook, act, waitFor } from '@testing-library/react';
 const mockNavigate = vi.fn();
 const mockRevalidate = vi.fn();
 const mockFetch = vi.fn();
+const announceAccountChange = vi.fn();
+vi.mock('@/lib/account-sync.client', () => ({ announceAccountChange: () => announceAccountChange() }));
 
 vi.mock('react-router', () => ({
   useNavigate: vi.fn(() => mockNavigate),
@@ -34,6 +36,14 @@ describe('useLogout', () => {
 
   it('should post logout request to correct endpoint and navigate on success', async () => {
     const { useLogout } = await import('@/hooks/use-auth-actions');
+    const { setTabUser, setTabWorkspace, getTabUser, getTabWorkspace } = await import('@/lib/tab-workspace.client');
+    setTabUser('user-A');
+    setTabWorkspace('org-A', 'ws-A');
+    mockNavigate.mockImplementationOnce(() => {
+      expect(getTabUser()).toBeNull();
+      expect(getTabWorkspace()).toBeNull();
+      expect(announceAccountChange).toHaveBeenCalledOnce();
+    });
     mockFetch.mockResolvedValue({
       ok: true,
       headers: { get: () => 'application/json' },
@@ -56,6 +66,7 @@ describe('useLogout', () => {
       signal: undefined,
     });
     expect(mockNavigate).toHaveBeenCalledWith('/login');
+    expect(result.current.error).toBeUndefined();
   });
 
   it('should report isLoggingOut while the request is pending', async () => {

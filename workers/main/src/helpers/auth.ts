@@ -18,7 +18,7 @@ import {
 import { validateOrgSsoSession } from "../org-sso.js";
 
 import { isOrgMember } from "../../../../src/lib/org-entry.server";
-import { readRequestWorkspaceAccess, resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
+import { assertTabUser, readRequestWorkspaceAccess, resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
 import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
 
 export type AuthResult = { session: SessionData } | { error: Response };
@@ -76,8 +76,10 @@ export async function requireSession(
   options: { failOpenOnInvalidationCheckError?: boolean; explicitWorkspaceId?: string | null; cookieOnly?: boolean } = {},
 ): Promise<AuthResult> {
   const auth = await readDefaultSession(req, env, options);
-  if ("error" in auth || options.cookieOnly) return auth;
+  if ("error" in auth) return auth;
   try {
+    assertTabUser(req, auth.session.user_id);
+    if (options.cookieOnly) return auth;
     const workspaceId = options.explicitWorkspaceId;
     const target = workspaceId != null ? {
       workspaceId,

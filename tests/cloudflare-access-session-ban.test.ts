@@ -148,6 +148,21 @@ describe("Cloudflare Access session ban checks", () => {
     expect(accessAuthMocks.tryCloudflareAccessSilentLogin).toHaveBeenCalled();
   });
 
+  it("checks a write against the current proxy identity even when silent login replaces the signed cookie", async () => {
+    cookiesMocks.getSignedSessionFromRequest.mockResolvedValue({
+      user_id: "previous-user", org_id: "org", auth_source: "cloudflare_access",
+    });
+    proxyProviderMocks.validateSessionMapsToOrg.mockResolvedValue("invalid");
+    accessAuthMocks.tryCloudflareAccessSilentLogin.mockResolvedValue({
+      session: { user_id: "current-user", org_id: "org" }, signedToken: "replacement",
+    });
+    const request = new Request("https://app.example.com/private", {
+      method: "POST", headers: { "Cf-Access-Jwt-Assertion": "token", "X-Camel-User": "previous-user" },
+    });
+    const { getSession } = await import("@/lib/auth.server");
+    await expect(getSession(request, {} as never, { cookieOnly: true })).rejects.toMatchObject({ status: 409 });
+  });
+
   it("returns null for invalid Access-created signed sessions when silent login is unavailable", async () => {
     cookiesMocks.getSignedSessionFromRequest.mockResolvedValue({
       user_id: "user-1",

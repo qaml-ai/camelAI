@@ -2,16 +2,17 @@ import { render, waitFor } from "@testing-library/react";
 import { createBrowserRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it } from "vitest";
 import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
-import { getTabWorkspace, setTabWorkspace } from "@/lib/tab-workspace.client";
+import { getTabUser, getTabWorkspace, setTabUser, setTabWorkspace } from "@/lib/tab-workspace.client";
 import { workspaceLandingDestination } from "@/lib/workspace-location";
 
 const loaderData = { workspaceId: "workspace-A" };
 function Landing() {
-  useTabWorkspaceFromLoader(loaderData, "org", loaderData.workspaceId);
+  useTabWorkspaceFromLoader(loaderData, "org", loaderData.workspaceId, "user-A");
   return null;
 }
 afterEach(() => {
   setTabWorkspace(null);
+  setTabUser(null);
   window.history.replaceState(null, "", "/");
 });
 
@@ -21,6 +22,7 @@ it("consumes an OAuth landing after installing its pin and preserves history sta
   render(<RouterProvider router={router} />);
   await waitFor(() => expect(window.location.search).toBe("?provider=discord"));
   expect(getTabWorkspace()).toEqual({ orgId: "org", workspaceId: "workspace-A" });
+  expect(getTabUser()).toBe("user-A");
   expect(router.state.location).toMatchObject({ hash: "#connected", state: { fromDiscord: true } });
   expect(window.history.state.idx).toBe(7);
   router.dispose();

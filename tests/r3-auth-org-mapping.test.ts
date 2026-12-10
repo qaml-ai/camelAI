@@ -221,7 +221,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
       getInfo: vi.fn(async () => ({ id: orgId, archived: false })),
       getActiveOrgMember: vi.fn(async () => ({ role: "member" })),
       getWorkspaceAccessContext: vi.fn(async () => ({
-        orgAccess: "member", workspace: { id: "ws_2", org_id: orgId }, access: "full",
+        orgAccess: "member", workspace: { id: "ws_2", org_id: orgId, archived: false }, access: "full",
       })),
     };
     return {
@@ -313,6 +313,28 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
 
     expect(res.status).toBe(200);
     expect(bridgeWorkspaceStatusStreamMock).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks the session, org ban and current workspace access without waking the workspace", async () => {
+    targetMappingMock.mockResolvedValue(null);
+    const env = makeWorkerEnv("org_2");
+    const get = vi.fn<() => Promise<string | null>>().mockResolvedValue(null);
+    const wsInfo = env.WORKSPACE.get().getInfo;
+    const access = env.ORG.get().getWorkspaceAccessContext;
+    const req = new Request("https://camelai.test/api/workspaces/ws_2/status/stream");
+    const res = await handleWorkspaceStatusStream({ req, env: { ...env, APP_KV: { get } }, match: ["", "ws_2"] } as never);
+    expect(res.status).toBe(200);
+    const reauthorize = bridgeWorkspaceStatusStreamMock.mock.calls[0][2];
+    expect(await reauthorize()).toBe(true);
+    access.mockResolvedValueOnce({ orgAccess: "member", workspace: { id: "ws_2", org_id: "org_2", archived: false }, access: "none" });
+    expect(await reauthorize()).toBe(false);
+    access.mockResolvedValueOnce({ orgAccess: "member", workspace: { id: "ws_2", org_id: "org_2", archived: true }, access: "full" });
+    expect(await reauthorize()).toBe(false);
+    get.mockResolvedValueOnce(JSON.stringify({ scope: "org", target_id: "org_2", status: "active" }));
+    expect(await reauthorize()).toBe(false);
+    requireWorkerSessionMock.mockResolvedValueOnce({ error: new Response(null, { status: 401 }) });
+    expect(await reauthorize()).toBe(false);
+    expect(wsInfo).toHaveBeenCalledOnce();
   });
 });
 

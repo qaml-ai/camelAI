@@ -16,7 +16,7 @@ const ANNOUNCEMENTS_CHANNEL = "camelai:announcements";
 /** Let the page settle (and any dialog it opens on load claim the screen) first. */
 export const WHATS_NEW_SETTLE_MS = 1200;
 
-type Shown = { announcement: Announcement; features: AnnouncementFeature[] };
+type Shown = { userId: string; announcement: Announcement; features: AnnouncementFeature[] };
 type SeenMessage = { type: "seen"; userId: string; id: string };
 
 function isSeenMessage(value: unknown): value is SeenMessage {
@@ -123,7 +123,7 @@ export function WhatsNewHost({
       }
       settledRef.current = false;
       shownIdRef.current = resolved.announcement.id;
-      setShown(resolved);
+      setShown({ ...resolved, userId });
       setOpen(true);
       report("whats_new_shown", resolved.announcement.id, { count: resolved.features.length });
     })().catch((error: unknown) => {
@@ -160,25 +160,23 @@ export function WhatsNewHost({
   }, [open, shown]);
 
   const markSeen = useCallback(
-    (announcementId: string) => {
+    ({ announcement: { id }, userId }: Shown) => {
       void fetch(ANNOUNCEMENTS_ENDPOINT, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: announcementId }),
+        body: JSON.stringify({ id, userId }),
         credentials: "same-origin",
         keepalive: true,
       })
         .then((response) => {
           if (!response.ok) throw new Error(`POST ${ANNOUNCEMENTS_ENDPOINT} answered ${response.status}`);
+          channelRef.current?.postMessage({ type: "seen", userId, id } satisfies SeenMessage);
         })
         .catch((error: unknown) => {
-          report("whats_new_mark_seen_failed", announcementId, { severity: "error", error });
+          report("whats_new_mark_seen_failed", id, { severity: "error", error });
         });
-      if (userId) {
-        channelRef.current?.postMessage({ type: "seen", userId, id: announcementId } satisfies SeenMessage);
-      }
     },
-    [userId],
+    [],
   );
 
   const handleDismiss = useCallback(
@@ -186,7 +184,7 @@ export function WhatsNewHost({
       setOpen(false);
       if (!shown || settledRef.current) return;
       settledRef.current = true;
-      markSeen(shown.announcement.id);
+      markSeen(shown);
       report("whats_new_dismissed", shown.announcement.id, { status: method });
     },
     [markSeen, shown],
@@ -197,7 +195,7 @@ export function WhatsNewHost({
       if (!shown || settledRef.current) return;
       settledRef.current = true;
       setOpen(false);
-      markSeen(shown.announcement.id);
+      markSeen(shown);
       report("whats_new_action", shown.announcement.id, { status: feature.id });
       const action = feature.action;
       if (action.kind === "composer") {
@@ -210,7 +208,7 @@ export function WhatsNewHost({
     [markSeen, navigate, shown, workspaceId],
   );
 
-  if (!shown) return null;
+  if (!shown || shown.userId !== userId) return null;
   return (
     <WhatsNewDialog
       open={open}

@@ -43,6 +43,7 @@ import { action as preview } from "../../../src/routes/api/threads.$id.preview";
 import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-workspace";
 import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
 import { action as accept } from "../../../src/routes/api/invitations.$orgId.$invitationId";
+import { loader as invitationLayout } from "../../../src/routes/_invite";
 
 import { loader as appLayout } from "../../../src/routes/_app";
 import { loader as onboarding } from "../../../src/routes/_onboarding";
@@ -50,7 +51,7 @@ import { loader as welcome } from "../../../src/routes/_onboarding.welcome";
 import { loader as login } from "../../../src/routes/_auth";
 import { action as complete } from "../../../src/routes/api/onboarding.complete";
 import { action as resendVerification } from "../../../src/routes/api/auth.verify-email.send";
-import { action as deleteInvitation } from "../../../src/routes/api/orgs.$id.invite";
+import { action as manageInvitation } from "../../../src/routes/api/orgs.$id.invite";
 import { getSignedSessionFromRequest } from "../src/cookies";
 import { ensureDefaultOrgWorkspace } from "../src/services/oauth";
 import { getOrgBanIdKey } from "../src/ban-list";
@@ -124,8 +125,9 @@ async function fixture(pinned: boolean, unassignedAdmin = false) {
   return { headers, id, ws, org, workspace, actor, owner, send, form, json, orgScope, wsScope, context };
 }
 
-async function inviteFixture(pinned: boolean) {
+async function inviteFixture(pinned: boolean, verified = true) {
   const invitee = await fixture(pinned);
+  if (verified) await bindings.USER.getByName(invitee.actor.userId).markEmailVerified();
   const inviter = await user("Inviter");
   const { org: { id }, defaultWorkspaceId: w1 } = await createOrg(testEnv, "Inviting team", inviter.userId);
   const org = bindings.ORG.getByName(id);
@@ -180,6 +182,7 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     const { org: target } = await createOrg(testEnv, "Inviting team", other.userId);
     const invitedOrg = bindings.ORG.getByName(target.id);
     const invite = await invitedOrg.createInvitation(actor.email, "member", other.userId);
+    await bindings.USER.getByName(actor.userId).markEmailVerified();
     const params = { orgId: target.id, invitationId: invite.id };
     expect(await send(accept, `/api/invitations/${target.id}/${invite.id}`, { method: "POST" }, params)).toHaveProperty("success", true);
     expect(await invitedOrg.isMember(actor.userId)).toBe(true);
@@ -191,7 +194,6 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
   it("accepts the workspace grant, shows its integrations, and continues to chat", async () => {
     const { invitee, inviter, id, w1, w2, acceptArgs } = await inviteFixture(pinned);
     const { actor, context } = invitee;
-    await bindings.USER.getByName(actor.userId).markEmailVerified();
     for (const [workspace, name] of [[w1, "Private data"], [w2, "Shared data"]]) {
       await createWorkspaceIntegration(testEnv, workspace, inviter.userId, { integration_type: "postgresql", name, config: {} });
     }
@@ -252,7 +254,7 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
   it.each(["accessible", "archived"])("declines the emailed invitation with an %s cookie org", async status => {
     const { invitee, id, org, invite } = await inviteFixture(pinned);
     if (status === "archived") await invitee.org.archiveOrg(invitee.actor.userId);
-    const result = await invitee.json(deleteInvitation, `/api/orgs/${id}/invite`, { invitation_id: invite.id }, { id }, "DELETE");
+    const result = await invitee.json(manageInvitation, `/api/orgs/${id}/invite`, { invitation_id: invite.id }, { id }, "DELETE");
     expect(result).toHaveProperty("success", true);
     expect(await org.getInvitation(invite.id)).toBeNull();
     expect(await org.isMember(invitee.actor.userId)).toBe(false);
@@ -266,10 +268,10 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     const path = `/api/orgs/${admin.id}/invite`;
     const body = { invitation_id: invite.id };
     const request = new Request(origin + path, { method: "DELETE", headers: outsider.headers, body: JSON.stringify(body) });
-    const refused = await deleteInvitation({ request, context: outsider.context, params } as never);
+    const refused = await manageInvitation({ request, context: outsider.context, params } as never);
     expect(refused.status).toBe(403);
     expect(await admin.org.getInvitation(invite.id)).not.toBeNull();
-    expect(await admin.json(deleteInvitation, path, body, params, "DELETE")).toHaveProperty("success", true);
+    expect(await admin.json(manageInvitation, path, body, params, "DELETE")).toHaveProperty("success", true);
     expect(await admin.org.getInvitation(invite.id)).toBeNull();
   });
 
@@ -840,13 +842,6 @@ it("recovers onboarding when the rendered workspace is revoked before Continue t
   const refused = await complete(post("/api/onboarding/complete", initial.workspaceId)).catch(error => error);
   expect(refused.status).toBe(409);
   expect(await refused.json()).toHaveProperty("code", "tab_workspace_unavailable");
-  const mail = { send: vi.fn(async () => ({ messageId: "test" })) };
-  Object.assign(context.cloudflare.env, { EMAIL: mail, EMAIL_FROM_ADDRESS: "verify@example.test" });
-  expect((await resendVerification(post("/api/auth/verify-email/send", initial.workspaceId))).status).toBe(200);
-
-  expect(mail.send).toHaveBeenCalledWith(expect.objectContaining({ to: actor.email }));
-  await bindings.USER.getByName(actor.userId).markEmailVerified();
-
   // The page reloads with the same signed cookie, which still names the revoked workspace.
   const reloaded = loadPage();
   const layout = await onboarding(reloaded);
@@ -855,6 +850,60 @@ it("recovers onboarding when the rendered workspace is revoked before Continue t
   const result = await complete(post("/api/onboarding/complete", layout.workspaceId));
   expect(result.status).toBe(200);
   expect(await result.json()).toEqual({ success: true, redirectTo: "/chat" });
+});
+
+it("resends verification for an unverified user whose pinned workspace was revoked", async () => {
+  const { actor, org, ws, headers, context } = await fixture(true);
+  await org.setWorkspaceAccess(ws, actor.userId, "none", actor.userId);
+  const mail = { send: vi.fn(async () => ({ messageId: "test" })) };
+  Object.assign(context.cloudflare.env, { EMAIL: mail, EMAIL_FROM_ADDRESS: "verify@example.test" });
+  const request = new Request(origin + "/api/auth/verify-email/send", { method: "POST", headers });
+  expect((await resendVerification({ request, context } as never)).status).toBe(200);
+  expect(mail.send).toHaveBeenCalledWith(expect.objectContaining({ to: actor.email }));
+});
+
+it("requires a verified addressee to accept or decline", async () => {
+  const { invitee, org, id, invite, acceptArgs } = await inviteFixture(false, false);
+  const layout = (headers?: HeadersInit) => invitationLayout({
+    request: new Request(origin + `/invitations/${id}/${invite.id}`, { headers }), context: invitee.context,
+  } as never);
+  expect(await layout()).toMatchObject({ user: null, emailVerified: false });
+  expect(await layout(invitee.headers)).toMatchObject({ user: { id: invitee.actor.userId }, emailVerified: false });
+  const response = await accept(acceptArgs as never);
+  expect(response.status).toBe(403);
+  expect(await response.json()).toEqual({
+    error: "Verify your email address before accepting this invitation.",
+    code: "email_unverified",
+  });
+  const request = new Request(origin + `/api/orgs/${id}/invite`, {
+    method: "DELETE", headers: invitee.headers, body: JSON.stringify({ invitation_id: invite.id }),
+  });
+  expect((await manageInvitation({ request, context: invitee.context, params: { id } } as never)).status).toBe(403);
+  expect(await org.isMember(invitee.actor.userId)).toBe(false);
+  expect(await org.getInvitation(invite.id)).not.toBeNull();
+  await bindings.USER.getByName(invitee.actor.userId).markEmailVerified();
+  expect(await layout(invitee.headers)).toMatchObject({ emailVerified: true });
+});
+
+it.each(["banned", "non-admin"])("refuses invitation administration in a %s target org", async (reason) => {
+  const caller = await fixture(false);
+  const target = await fixture(false);
+  await target.org.addMember(caller.actor.userId, reason === "banned" ? "admin" : "member", target.owner.userId);
+  if (reason === "banned") {
+    await bindings.APP_KV.put(getOrgBanIdKey(target.id), JSON.stringify({ scope: "org", status: "active", target_id: target.id, purge_status: "pending" }));
+  }
+  const pending = await target.org.createInvitation("pending@example.test", "member", target.owner.userId);
+  for (const method of ["POST", "DELETE"]) {
+    const body = method === "POST" ? { email: "new@example.test" } : { invitation_id: pending.id };
+    const request = new Request(origin + `/api/orgs/${target.id}/invite`, {
+      method, headers: caller.headers, body: JSON.stringify(body),
+    });
+    const response = await manageInvitation({ request, context: caller.context, params: { id: target.id } } as never);
+    expect(response.status).toBe(403);
+    if (reason === "banned") expect(await response.json()).toHaveProperty("redirect", "/banned");
+  }
+  expect(await target.org.getInvitationByEmail("new@example.test")).toBeNull();
+  expect(await target.org.getInvitation(pending.id)).not.toBeNull();
 });
 
 it("selects an accessible workspace on OAuth login when the remembered one was denied", async () => {

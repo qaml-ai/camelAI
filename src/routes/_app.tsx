@@ -1,4 +1,5 @@
 import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
+import { useReloadOnAccountChange } from "@/lib/account-sync.client";
 import {
   Outlet,
   redirect,
@@ -278,7 +279,9 @@ export default function AppLayout() {
     embedMode,
   } =
     useLoaderData<typeof loader>();
-  useTabWorkspaceFromLoader(authState, authState.currentOrg?.id, authState.currentWorkspace?.id);
+  useTabWorkspaceFromLoader(authState, authState.currentOrg?.id, authState.currentWorkspace?.id, authState.user?.id);
+  // React Router replaces .client exports with undefined during SSR.
+  useReloadOnAccountChange?.();
   return (
     <SidebarProvider defaultOpen={defaultSidebarOpen}>
       <ChatGroupsProvider disableLiveStatus={embedMode}>

@@ -11,7 +11,7 @@ import { RefreshCw } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import type { Route } from './+types/root';
 import { Button } from '@/components/ui/button';
-import { isTabWorkspaceUnavailable } from '@/lib/tab-workspace';
+import { isTabUserChanged, isTabWorkspaceUnavailable } from '@/lib/tab-workspace';
 import { Toaster } from '@/components/ui/sonner';
 import { ThemeProvider } from '@/components/theme-provider';
 import { NavigationProgress } from '@/components/ui/navigation-progress';
@@ -133,7 +133,11 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   // A write from a tab whose workspace was archived or lost access (often in
   // another tab): the server refused it rather than retarget it.
   const tabWorkspaceUnavailable = isTabWorkspaceUnavailable(error);
-  if (tabWorkspaceUnavailable) {
+  const tabUserChanged = isTabUserChanged(error);
+  if (tabUserChanged) {
+    message = 'Signed in to another account';
+    details = 'You signed in to a different account in another tab. Your change wasn’t saved. Reload to continue.';
+  } else if (tabWorkspaceUnavailable) {
     message = 'Workspace unavailable';
     details =
       'It may have been archived, or your access changed. Your change wasn’t saved. Reload to continue in a workspace you can use.';
@@ -186,7 +190,7 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
               <RefreshCw aria-hidden="true" />
               Reload
             </Button>
-            {!tabWorkspaceUnavailable && (
+            {!tabWorkspaceUnavailable && !tabUserChanged && (
               <Button variant="outline" asChild>
                 <a href={`mailto:${SUPPORT_EMAIL}`}>Email support</a>
               </Button>

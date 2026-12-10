@@ -1,11 +1,10 @@
 import type { Route } from './+types/orgs.$id.invite';
-import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
+import { getEnv } from '@/lib/cloudflare.server';
 import { getAuthEnv } from '@/lib/auth-helpers';
-import { getSession, type Session } from '@/lib/auth.server';
+import { getSession, requirePathOrgSession } from '@/lib/auth.server';
 import {
   createInvitations,
   getInvitation,
-  isOrgAdmin,
 } from '@/lib/auth-do';
 import { inviteEmailSchema } from '@/lib/invite-emails';
 import { z } from 'zod';
@@ -14,7 +13,6 @@ import {
   resolveAppBaseUrl,
   sendOrgInvitationEmail,
 } from '@/lib/email.server';
-import { requireAccessMappedOrg } from '@/lib/cloudflare-access-auth.server';
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 const legacyInviteMemberFormSchema = z.object({
@@ -41,18 +39,12 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   const authEnv = getAuthEnv(env);
 
   if (request.method === 'POST') {
-    const session = await mappedSession(request, context, env, orgId);
-    if (session instanceof Response) return session;
     try {
+      const session = await requirePathOrgSession(request, context, orgId, 'admin');
       const body = await request.json();
       const parsed = legacyInviteMemberFormSchema.safeParse(body);
       if (!parsed.success) {
         return Response.json({ error: 'Valid email and role are required' }, { status: 400 });
-      }
-
-      const isAdmin = await isOrgAdmin(authEnv, session.user_id, orgId);
-      if (!isAdmin) {
-        return Response.json({ error: 'Insufficient permissions' }, { status: 403 });
       }
 
       const email = parsed.data.email.toLowerCase().trim();
@@ -104,6 +96,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         email_delivery_reason: emailDelivery.reason ?? null,
       });
     } catch (error) {
+      if (error instanceof Response) return error;
       console.error('Create invitation error:', error);
       if (isSeatCapacityError(error)) {
         return Response.json(
@@ -152,13 +145,8 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         return Response.json({ error: 'Not authenticated' }, { status: 401 });
       }
 
-      if (user.email.toLowerCase() !== invitation.email.toLowerCase()) {
-        // Cancelling someone else's invitation still requires mapped org-admin access.
-        const adminSession = await mappedSession(request, context, env, orgId);
-        if (adminSession instanceof Response) return adminSession;
-        if (!await isOrgAdmin(authEnv, adminSession.user_id, orgId)) {
-          return Response.json({ error: 'Insufficient permissions' }, { status: 403 });
-        }
+      if (user.email_verified_at == null || user.email.toLowerCase() !== invitation.email.toLowerCase()) {
+        await requirePathOrgSession(request, context, orgId, 'admin');
       }
 
       const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
@@ -173,15 +161,4 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   }
 
   return Response.json({ error: 'Method not allowed' }, { status: 405 });
-}
-
-async function mappedSession(
-  request: Request, context: Route.ActionArgs['context'], env: CloudflareEnv, orgId: string,
-): Promise<Session | Response> {
-  // The caller checks active org-admin membership on the target. For a different
-  // target the session's own org still needs an independent entry check.
-  let auth = await getSession(request, context, { orgAccess: "resource" });
-  if (auth && auth.session.org_id !== orgId) auth = await getSession(request, context);
-  if (!auth) return Response.json({ error: 'Not authenticated' }, { status: 401 });
-  return await requireAccessMappedOrg(request, env, auth.session, orgId) ?? auth.session;
 }

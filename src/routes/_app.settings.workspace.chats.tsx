@@ -69,13 +69,17 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (!threadId || !workspaceId) {
       return { error: 'Thread ID and workspace ID are required' };
     }
+    if (!authContext.workspaces.some((ws) => ws.id === workspaceId && ws.access_level === 'full')) {
+      return Response.json({ error: 'Forbidden' }, { status: 403 });
+    }
 
     try {
+      // deleteThread checks the stored thread's workspace before deleting it.
       const deleted = await chatDO.deleteThread(context, threadId, workspaceId, {
         orgId: authContext.currentOrg.id,
       });
       if (!deleted) {
-        return { error: 'Thread not found' };
+        return Response.json({ error: 'Forbidden' }, { status: 403 });
       }
       await removeDeletedThreadFromOrgGroups(
         context,

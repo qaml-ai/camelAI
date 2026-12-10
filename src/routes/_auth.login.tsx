@@ -29,17 +29,19 @@ export async function loader({ request }: Route.LoaderArgs) {
     ? (OAUTH_ERROR_MESSAGES[errorCode] ?? null)
     : null;
   const passwordResetSuccess = url.searchParams.get("passwordReset") === "1";
-  return { redirectTo, oauthError, passwordResetSuccess };
+  const emailVerified = url.searchParams.get("emailVerified") === "1";
+  return { redirectTo, oauthError, passwordResetSuccess, emailVerified };
 }
 
 export default function LoginPage() {
-  const { redirectTo, oauthError, passwordResetSuccess } =
+  const { redirectTo, oauthError, passwordResetSuccess, emailVerified } =
     useLoaderData<typeof loader>();
   return (
     <LoginForm
       redirectTo={redirectTo}
       oauthError={oauthError}
       passwordResetSuccess={passwordResetSuccess}
+      emailVerified={emailVerified}
     />
   );
 }

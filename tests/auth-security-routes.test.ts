@@ -72,6 +72,7 @@ describe("settings route org-scoping security guards", () => {
       currentWorkspace: { id: "ws_attacker" },
       user: { id: "user_attacker", email: "attacker@example.com" },
       orgs: [{ org_id: "org_attacker", role: "owner" }],
+      workspaces: [{ id: "ws_attacker", access_level: "full" }],
     });
   });
 
@@ -198,11 +199,7 @@ describe("settings route org-scoping security guards", () => {
     expect(response.status).toBe(403);
   });
 
-  it("passes expectedOrgId to deleteWorkspaceIntegrationRecord and returns 403 on cross-org workspaceId", async () => {
-    deleteWorkspaceIntegrationRecordMock.mockRejectedValueOnce(
-      new Error("Workspace does not belong to this organization"),
-    );
-
+  it("returns 403 for a workspaceId outside the caller's accessible workspaces without deleting", async () => {
     const response = (await connectionsSettingsAction({
       request: makeFormRequest(
         "https://camelai.test/settings/workspace/connections",
@@ -215,13 +212,7 @@ describe("settings route org-scoping security guards", () => {
       context: {},
     } as never)) as Response;
 
-    expect(deleteWorkspaceIntegrationRecordMock).toHaveBeenCalledWith(
-      env,
-      "ws_victim",
-      "int_victim",
-      "user_attacker",
-      { expectedOrgId: "org_attacker" },
-    );
+    expect(deleteWorkspaceIntegrationRecordMock).not.toHaveBeenCalled();
     expect(response).toBeInstanceOf(Response);
     expect(response.status).toBe(403);
   });

@@ -5,6 +5,8 @@ import { useNavigate, useRevalidator } from 'react-router';
 import { clearAllCodeDrafts } from '@/lib/project-code-drafts';
 import { workspaceLandingDestination } from "@/lib/workspace-location";
 import { resetAllAutocompleteSessions } from '@/hooks/use-chat-autocomplete';
+import { announceAccountChange } from '@/lib/account-sync.client';
+import { setTabUser, setTabWorkspace } from '@/lib/tab-workspace.client';
 
 type AuthActionResponse = {
   success?: boolean;
@@ -63,6 +65,9 @@ export function useLogout() {
       const data = await postJsonAction('/api/auth/logout');
       clearAllCodeDrafts();
       resetAllAutocompleteSessions();
+      setTabWorkspace(null);
+      setTabUser(null);
+      announceAccountChange();
       if (data.accessLogoutUrl) {
         window.location.assign(data.accessLogoutUrl);
         return;

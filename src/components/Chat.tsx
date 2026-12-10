@@ -643,10 +643,17 @@ const CHAT_SCROLL_CONTAINER_STYLE = {
 } as CSSProperties;
 
 export default function Chat(props: ChatProps) {
-  return <ProjectCodeLeaveGuardProvider><ChatBody {...props} /></ProjectCodeLeaveGuardProvider>;
+  const auth = useAuthData();
+  // Drop the in-memory composer and pending submissions when the account changes.
+  return (
+    <ProjectCodeLeaveGuardProvider>
+      <ChatBody key={auth.user?.id} auth={auth} {...props} />
+    </ProjectCodeLeaveGuardProvider>
+  );
 }
 
 function ChatBody({
+  auth,
   threadId,
   workspaceId,
   initialMessages,
@@ -686,7 +693,7 @@ function ChatBody({
   runtimeSeed,
   initialSend = null,
   welcomeData,
-}: ChatProps) {
+}: ChatProps & { auth: ReturnType<typeof useAuthData> }) {
   const threadModel =
     providedThreadModel &&
     !isModelVisibleForChatRuntime(providedThreadModel, billingAccessMode)
@@ -735,7 +742,7 @@ function ChatBody({
     projects?: MentionableProject[];
     error?: string;
   }>();
-  const { user, currentWorkspace, currentOrg, orgs } = useAuthData();
+  const { user, currentWorkspace, currentOrg, orgs } = auth;
   // Route data is authoritative, while auth context is a safe fallback during
   // client transitions and for older cached route payloads.
   const resolvedOrgSlug = orgSlug ?? currentOrg?.slug;
@@ -1118,10 +1125,10 @@ function ChatBody({
 
     const nextDraft = initialWelcomeInput
       ? null
-      : loadDraft(nextWorkspaceId, null);
+      : loadDraft(user?.id, nextWorkspaceId, null);
     setWelcomeInput(initialWelcomeInput ?? nextDraft?.text ?? "");
     setAttachments(nextDraft?.attachments ?? []);
-  }, [initialWelcomeInput, readOnly, resolvedWorkspaceId, threadId]);
+  }, [initialWelcomeInput, readOnly, resolvedWorkspaceId, threadId, user?.id]);
 
   const {
     clearManualCompactionQueue,
@@ -1488,6 +1495,7 @@ function ChatBody({
   const returnedSendTextRef = useRef<string | null>(null);
   const pendingDeliveryDraftRef = useRef<PendingDeliveryDraft | null>(null);
   const pendingNewThreadSubmissionRef = useRef<{
+    workspaceId: string;
     text: string;
     attachments: Attachment[];
   } | null>(null);
@@ -1500,6 +1508,7 @@ function ChatBody({
   const pendingDraftCountRef = useRef(0);
   const restoredDraftKeyRef = useRef<string | null>(null);
   const { saveDraft, flushSave, cancelSave, clearDraft } = useDraftPersistence(
+    user?.id,
     resolvedWorkspaceId,
     threadId ?? null,
   );
@@ -1517,10 +1526,10 @@ function ChatBody({
     restoredDraftKeyRef.current = restoreKey;
 
     const draft = threadId
-      ? loadDraft(resolvedWorkspaceId, threadId)
+      ? loadDraft(user?.id, resolvedWorkspaceId, threadId)
       : initialWelcomeInput
         ? null
-        : loadDraft(resolvedWorkspaceId, null);
+        : loadDraft(user?.id, resolvedWorkspaceId, null);
     if (!draft) {
       return;
     }
@@ -1547,7 +1556,7 @@ function ChatBody({
     attachmentsRef.current = draft.attachments;
     setWelcomeInput(draft.text);
     setAttachments(draft.attachments);
-  }, [initialWelcomeInput, readOnly, resolvedWorkspaceId, threadId]);
+  }, [initialWelcomeInput, readOnly, resolvedWorkspaceId, threadId, user?.id]);
 
   useLayoutEffect(() => {
     setError(
@@ -1579,18 +1588,20 @@ function ChatBody({
     }
 
     if (
+      pendingSubmission.workspaceId === resolvedWorkspaceId &&
       isComposerVisiblyEmpty(welcomeInputRef.current, attachmentsRef.current)
     ) {
       setWelcomeInput(pendingSubmission.text);
       setAttachments(pendingSubmission.attachments);
     }
     writeDraft(
-      resolvedWorkspaceId,
+      user?.id,
+      pendingSubmission.workspaceId,
       null,
       pendingSubmission.text,
       pendingSubmission.attachments,
     );
-  }, [newChatActionError, readOnly, resolvedWorkspaceId, threadId]);
+  }, [newChatActionError, readOnly, resolvedWorkspaceId, threadId, user?.id]);
 
   // The tabs the chat opened with: a restored PDF waits for a click (see
   // TabRenderState.deferFileLoad).
@@ -2164,6 +2175,7 @@ function ChatBody({
         acceptedAt: null,
       };
       writeDeliveryDraft(
+        user?.id,
         resolvedWorkspaceId,
         draftThreadId,
         clientMessageId,
@@ -2172,7 +2184,7 @@ function ChatBody({
       );
       skipNextEmptyDraftSaveRef.current = true;
     },
-    [flushSave, resolvedWorkspaceId],
+    [flushSave, resolvedWorkspaceId, user?.id],
   );
 
   const getStoredPendingDeliveryDraft = useCallback(() => {
@@ -2183,7 +2195,7 @@ function ChatBody({
       return null;
     }
 
-    const storedDraft = loadOwnDeliveryDraft(workspaceId, deliveryThreadId);
+    const storedDraft = loadOwnDeliveryDraft(user?.id, workspaceId, deliveryThreadId);
     return storedDraft
       ? pendingDeliveryDraftFromStored(
           workspaceId,
@@ -2191,7 +2203,7 @@ function ChatBody({
           storedDraft,
         )
       : null;
-  }, []);
+  }, [user?.id]);
 
   const syncNormalDraftAfterSubmitted = useCallback(
     (pendingDraft: PendingDeliveryDraft) => {
@@ -2219,6 +2231,7 @@ function ChatBody({
       }
 
       replaceSubmittedDraft(
+        user?.id,
         pendingDraft.workspaceId,
         pendingDraft.threadId,
         pendingDraft,
@@ -2226,7 +2239,7 @@ function ChatBody({
         attachmentsRef.current,
       );
     },
-    [cancelSave, revokeAttachmentPreviewUrl],
+    [cancelSave, revokeAttachmentPreviewUrl, user?.id],
   );
 
   const markPendingDeliveryDraftAccepted = useCallback(
@@ -2237,7 +2250,7 @@ function ChatBody({
       if (pendingDraft?.clientMessageId === clientMessageId) {
         const acceptedAt = Date.now();
         pendingDeliveryDraftRef.current = { ...pendingDraft, acceptedAt };
-        markDeliveryDraftAccepted(pendingDraft.workspaceId, pendingDraft.threadId, clientMessageId);
+        markDeliveryDraftAccepted(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, clientMessageId);
         syncNormalDraftAfterSubmitted(pendingDraft);
         return;
       }
@@ -2250,6 +2263,7 @@ function ChatBody({
       }
 
       const storedDraft = markDeliveryDraftAccepted(
+        user?.id,
         workspaceId,
         deliveryThreadId,
         clientMessageId,
@@ -2266,7 +2280,7 @@ function ChatBody({
         ),
       );
     },
-    [syncNormalDraftAfterSubmitted],
+    [syncNormalDraftAfterSubmitted, user?.id],
   );
 
   const clearPendingDeliveryDraft = useCallback(() => {
@@ -2291,8 +2305,8 @@ function ChatBody({
 
     pendingDeliveryDraftRef.current = null;
     syncNormalDraftAfterSubmitted(pendingDraft);
-    removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
-  }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted]);
+    removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
+  }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted, user?.id]);
 
   const restorePendingDeliveryDraft = useCallback(() => {
     const pendingDraft =
@@ -2309,7 +2323,7 @@ function ChatBody({
     // duplicate send. Just retire its delivery backup.
     if (pendingDraft.acceptedAt) {
       syncNormalDraftAfterSubmitted(pendingDraft);
-      removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
+      removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
       return;
     }
 
@@ -2320,7 +2334,7 @@ function ChatBody({
         pendingDraft,
       )
     ) {
-      removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
+      removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
       return;
     }
 
@@ -2329,13 +2343,14 @@ function ChatBody({
     setInput(pendingDraft.text);
     setAttachments(pendingDraft.attachments);
     writeDraft(
+      user?.id,
       pendingDraft.workspaceId,
       pendingDraft.threadId,
       pendingDraft.text,
       pendingDraft.attachments,
     );
-    removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
-  }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted]);
+    removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
+  }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted, user?.id]);
 
   const normalizeChatError = useCallback(
     (
@@ -2456,11 +2471,11 @@ function ChatBody({
     const returnedText = returnedSendTextRef.current;
     returnedSendTextRef.current = null;
     if (returnedText !== null && input === returnedText) {
-      const stored = loadDraft(resolvedWorkspaceId, threadId);
+      const stored = loadDraft(user?.id, resolvedWorkspaceId, threadId);
       if (stored && stored.text !== returnedText) return;
     }
     saveDraft(input, attachments);
-  }, [attachments, input, readOnly, resolvedWorkspaceId, saveDraft, threadId]);
+  }, [attachments, input, readOnly, resolvedWorkspaceId, saveDraft, threadId, user?.id]);
 
   useEffect(() => {
     if (threadId || readOnly) {
@@ -2750,7 +2765,7 @@ function ChatBody({
         threadId: activeThreadId,
         getReadyState: () => chatAgentRef.current?.readyState ?? null,
       });
-      rememberDeliverySend(clientMessageId);
+      rememberDeliverySend(user?.id, clientMessageId);
       // Stop can settle this send on the watch stream before its POST returns.
       const stillPending = () => activeThreadId === pendingThreadContextRef.current.threadId &&
         pendingMessagesRef.current.some(item => (item.clientMessageId ?? item.id) === clientMessageId);
@@ -2812,7 +2827,7 @@ function ChatBody({
           }
         });
     },
-    [failPendingMessageDelivery, markPendingDeliveryDraftAccepted, refreshCamelCodeAllowance],
+    [failPendingMessageDelivery, markPendingDeliveryDraftAccepted, refreshCamelCodeAllowance, user?.id],
   );
 
   // Version-skew check (src/lib/version-skew.ts): a stale bundle that just
@@ -3136,7 +3151,7 @@ function ChatBody({
       } else {
         pendingDraftCountRef.current = Math.max(0, pendingDraftCountRef.current - 1);
       }
-      removeDeliveryDraft(resolvedWorkspaceId, threadId ?? null, id);
+      removeDeliveryDraft(user?.id, resolvedWorkspaceId, threadId ?? null, id);
       const notice = "Your queued message didn't run because the chat was stopped.";
       if (isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current)) {
         returnedSendTextRef.current = text;
@@ -4092,6 +4107,8 @@ function ChatBody({
       submit(
         {
           intent: "createThreadAndStart",
+          scopeOrgId: currentOrg?.id ?? "",
+          scopeWorkspaceId: resolvedWorkspaceId,
           clientBuildId: APP_BUILD_ID,
           initialTitle: threadTitle,
           previewApps: app.script_name,
@@ -4106,6 +4123,7 @@ function ChatBody({
       hostname,
       resolvedOrgSlug,
       resolvedWorkspaceId,
+      currentOrg?.id,
       submit,
       isSubmittingNewThread,
       noModelsMessage,
@@ -4149,6 +4167,7 @@ function ChatBody({
     }
 
     pendingNewThreadSubmissionRef.current = {
+      workspaceId: resolvedWorkspaceId,
       text: currentWelcomeInput,
       attachments: currentAttachments,
     };
@@ -4168,6 +4187,8 @@ function ChatBody({
     // page sends the message (see `initialSend`).
     const createThreadPayload: Record<string, string> = {
       intent: "createThreadAndStart",
+      scopeOrgId: currentOrg?.id ?? "",
+      scopeWorkspaceId: resolvedWorkspaceId,
       clientBuildId: APP_BUILD_ID,
       model: selectedThreadModel,
     };

@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { trackMarketingEventOnce } from "@/lib/marketing-attribution.client";
 
 interface OnboardingLoaderData {
+  userId: string;
   orgId: string;
   workspaceId: string | null;
   userEmail: string;
@@ -97,6 +98,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   return {
+    userId: auth.user.id,
     orgId: auth.currentOrg.id,
     workspaceId: auth.currentWorkspace?.id ?? null,
     userEmail: auth.user.email,
@@ -110,7 +112,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export default function OnboardingRoute() {
   const loaderData = useLoaderData<typeof loader>() as OnboardingLoaderData;
-  useTabWorkspaceFromLoader(loaderData, loaderData.orgId, loaderData.workspaceId);
+  useTabWorkspaceFromLoader(loaderData, loaderData.orgId, loaderData.workspaceId, loaderData.userId);
   const navigate = useNavigate();
   const [autoCompleteError, setAutoCompleteError] = useState<string | null>(
     null,

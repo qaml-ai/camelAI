@@ -19,7 +19,7 @@ function selected(featureIds: string[]): SelectedAnnouncement {
   return { id: announcement.id, featureIds };
 }
 
-let posts: Array<{ id: string }> = [];
+let posts: Array<{ id: string; userId: string }> = [];
 let gets = 0;
 let serverAnnouncement: SelectedAnnouncement | null = null;
 
@@ -31,7 +31,7 @@ function installFetch() {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toBe("/api/announcements");
       if (init?.method === "POST") {
-        posts.push(JSON.parse(String(init.body)) as { id: string });
+        posts.push(JSON.parse(String(init.body)));
         return Response.json({ ok: true });
       }
       gets += 1;
@@ -235,11 +235,33 @@ describe("WhatsNewHost", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Got it" }));
     });
-    expect(posts).toEqual([{ id: announcement.id }]);
+    expect(posts).toEqual([{ id: announcement.id, userId: "user-1" }]);
     expect(events()).toEqual(["whats_new_shown", "whats_new_dismissed"]);
     expect(reportClientEvent).toHaveBeenLastCalledWith(
       expect.objectContaining({ source: "announcement", status: "done", message: announcement.id }),
     );
+  });
+
+  it.each([200, 409])("waits for the dismissal response and only broadcasts a saved change (HTTP %i)", async status => {
+    const postMessage = vi.fn();
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage = postMessage;
+      close() {}
+    });
+    renderHost();
+    await settle();
+    const response = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(response.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Got it" }));
+    expect(postMessage).not.toHaveBeenCalled();
+
+    await act(async () => response.resolve(new Response(null, { status })));
+    if (status === 200) {
+      expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: "seen", id: announcement.id, userId: "user-1" });
+    } else {
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(events()).toContain("whats_new_mark_seen_failed");
+    }
   });
 
   it("marks it seen and navigates when an action is clicked", async () => {
@@ -248,7 +270,7 @@ describe("WhatsNewHost", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Open Skills" }));
     });
-    expect(posts).toEqual([{ id: announcement.id }]);
+    expect(posts).toEqual([{ id: announcement.id, userId: "user-1" }]);
     expect(screen.getByTestId("location")).toHaveTextContent("/settings/workspace/skills");
     expect(reportClientEvent).toHaveBeenLastCalledWith(
       expect.objectContaining({ event: "whats_new_action", status: "skills" }),
@@ -262,7 +284,7 @@ describe("WhatsNewHost", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Try /goal" }));
     });
-    expect(posts).toEqual([{ id: announcement.id }]);
+    expect(posts).toEqual([{ id: announcement.id, userId: "user-1" }]);
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/chat$/);
     // Staged for the workspace it was clicked in, and no other.
     expect(consumeComposerPrefill("ws-a")).toBe("/goal ");

@@ -6,6 +6,7 @@ import { requireAuthContext, requireOrgAdmin, getAuthEnv } from '@/lib/auth.serv
 import { getEnv } from '@/lib/cloudflare.server';
 import {
   deleteWorkspaceIntegrationRecord,
+  getWorkspaceIntegrationRecord,
   listWorkspaceIntegrationRecords,
 } from '@/lib/auth-do';
 import { Separator } from '@/components/ui/separator';
@@ -86,10 +87,17 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (!integrationId || !workspaceId) {
       return { error: 'Integration ID and workspace ID are required' };
     }
+    if (!authContext.workspaces.some((ws) => ws.id === workspaceId && ws.access_level === 'full')) {
+      return Response.json({ error: 'Forbidden' }, { status: 403 });
+    }
 
     try {
+      const authEnv = getAuthEnv(env);
+      if (!(await getWorkspaceIntegrationRecord(authEnv, workspaceId, integrationId))) {
+        return Response.json({ error: 'Forbidden' }, { status: 403 });
+      }
       await deleteWorkspaceIntegrationRecord(
-        getAuthEnv(env),
+        authEnv,
         workspaceId,
         integrationId,
         authContext.user.id,

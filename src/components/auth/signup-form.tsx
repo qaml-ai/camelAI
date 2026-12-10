@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useNavigate, Link, useFetcher } from "react-router";
+import { announceAccountChange } from "@/lib/account-sync.client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -57,6 +58,11 @@ export function SignupForm({
     redirectTo === "/"
       ? "/login"
       : `/login?redirect=${encodeURIComponent(redirectTo)}`;
+
+  // Revalidation can redirect the auth layout before the fetcher returns to idle.
+  useEffect(() => {
+    if (fetcher.data?.success === true) announceAccountChange();
+  }, [fetcher.data]);
 
   // Navigate on successful signup
   useEffect(() => {

@@ -12,6 +12,7 @@ import {
 import { Plus, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import { APP_BUILD_ID } from "@/lib/app-build-id";
+import { useAuthData } from "@/hooks/use-auth-data";
 import {
   sortAutomations,
   type AutomationKind,
@@ -126,6 +127,7 @@ export default function AutomationsClient({
   initialAutomations,
   initialNow,
 }: AutomationsClientProps) {
+  const { currentOrg, currentWorkspace } = useAuthData();
   const navigate = useNavigate();
   const submit = useSubmit();
   const navigation = useNavigation();
@@ -399,13 +401,15 @@ export default function AutomationsClient({
     submit(
       {
         intent: "createThreadAndStart",
+        scopeOrgId: currentOrg?.id ?? "",
+        scopeWorkspaceId: currentWorkspace?.id ?? "",
         clientBuildId: APP_BUILD_ID,
         initialTitle: "New automation",
         firstMessage: systemMessage,
       },
       { method: "post", action: "/chat" },
     );
-  }, [chatLoading, submit]);
+  }, [chatLoading, currentOrg?.id, currentWorkspace?.id, submit]);
 
   const handleRun = useCallback(
     (automation: AutomationListItem) => {
@@ -469,6 +473,8 @@ export default function AutomationsClient({
       submit(
         {
           intent: "createThreadAndStart",
+          scopeOrgId: currentOrg?.id ?? "",
+          scopeWorkspaceId: currentWorkspace?.id ?? "",
           clientBuildId: APP_BUILD_ID,
           initialTitle: `Edit: ${automation.name}`,
           firstMessage: systemMessage,
@@ -476,7 +482,7 @@ export default function AutomationsClient({
         { method: "post", action: "/chat" },
       );
     },
-    [navigate, submit],
+    [currentOrg?.id, currentWorkspace?.id, navigate, submit],
   );
 
   const handleSelect = useCallback(

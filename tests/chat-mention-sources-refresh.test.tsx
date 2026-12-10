@@ -423,6 +423,8 @@ describe('Chat mention source refresh', () => {
     expect(mockSubmit).toHaveBeenCalledWith(
       expect.objectContaining({
         intent: 'createThreadAndStart',
+        scopeOrgId: 'org-1',
+        scopeWorkspaceId: 'ws-1',
         previewApps: 'token-trail',
         firstMessage: expect.stringContaining(
           'https://token-trail-valmark.camelai.app',

@@ -2,7 +2,7 @@ import { getWorkspaceOrgId } from "./workspace-org.server";
 import type { OrgWorkspaceAccessContext } from "../../workers/main/src/identity/org-do";
 import type { AuthEnv, OrgThread, SessionData } from "./auth-helpers";
 import { isLegacyModelWorkspaceSelection } from "./workspace-location";
-import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
+import { TAB_ORG_HEADER, TAB_USER_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
 import { retryTransientDurableObjectRead } from "./do-rpc-retry.server";
 import { orgEntryDenial } from "./org-entry.server";
 
@@ -17,6 +17,19 @@ export function tabWorkspaceUnavailable() {
     error: "This tab's workspace is no longer available to you. Reload the page to continue.",
     code: "tab_workspace_unavailable",
   }, { status: 409, headers: { "Cache-Control": "no-store" } });
+}
+
+export function tabUserChanged() {
+  return Response.json({
+    error: "You're signed in to a different account in another tab. Your change wasn't saved. Reload to continue.",
+    code: "tab_user_changed",
+  }, { status: 409, headers: { "Cache-Control": "no-store" } });
+}
+
+export function assertTabUser(request: Request, userId: string) {
+  if (request.method === "GET" || request.method === "HEAD") return;
+  const renderedUser = request.headers.get(TAB_USER_HEADER);
+  if (renderedUser && renderedUser !== userId) throw tabUserChanged();
 }
 
 type WorkspaceAuthBindings = Pick<AuthEnv, "ORG" | "APP_KV" | "WORKSPACE" | "USER" | "APP_DB">;

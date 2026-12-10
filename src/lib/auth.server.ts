@@ -1,4 +1,5 @@
 import {
+  assertTabUser,
   canSelectTabWorkspace,
   readRequestWorkspaceAccess,
   requestTabWorkspace,
@@ -241,6 +242,16 @@ async function recoverUnavailableCookieOrg(
 }
 
 async function readDefaultSession(
+  request: Request,
+  context: AppLoadContext,
+  options: { checkInvalidation: boolean },
+): Promise<SessionContext | null> {
+  const result = await authenticateDefaultSession(request, context, options);
+  if (result) assertTabUser(request, result.session.user_id);
+  return result;
+}
+
+async function authenticateDefaultSession(
   request: Request,
   context: AppLoadContext,
   options: { checkInvalidation: boolean },

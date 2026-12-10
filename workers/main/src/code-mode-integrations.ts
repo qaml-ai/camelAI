@@ -1,5 +1,6 @@
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import type { OrgDO } from "./auth";
+import type { DestructiveConfirmationQuestion } from "./confirmed-destructive-action";
 import type { IntegrationCategory } from "../../../src/types";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import {
@@ -53,6 +54,8 @@ interface CodeModeIntegrationsOptions {
   orgStub: DurableObjectStub<OrgDO>;
   workspaceId: string;
   userId?: string;
+  authorizeManagement: () => Promise<string | null>;
+  confirmCreation: (question: DestructiveConfirmationQuestion) => Promise<{ confirmed: boolean; unavailableReason?: string }>;
   promptConnectionSetup: (input: {
     integrationId?: string;
     integrationType: string;
@@ -169,6 +172,28 @@ function parseConfig(config: string): Record<string, unknown> {
 function remoteMcpOAuthUrl(workspaceId: string, integrationId: string) {
   const query = new URLSearchParams({ integration_id: integrationId, workspaceId, redirect: "/connections" });
   return `/api/integrations/remote_mcp/oauth?${query}`;
+}
+
+function confirmationDestination(type: string, config: Record<string, unknown>, credentials: Record<string, unknown>): string | undefined {
+  const fields = type === "remote_mcp" ? ["server_url"] : ["host", "hostname", "url", "base_url", "endpoint", "server_url"];
+  const secrets = Object.values(credentials).filter((value): value is string => typeof value === "string" && !!value);
+  for (const field of fields) {
+    const value = config[field];
+    if (typeof value !== "string" || !value.trim()) continue;
+    const destination = value.trim();
+    if (secrets.includes(destination)) return undefined;
+    // A configured endpoint can itself carry HTTP credentials or a signed query.
+    const url = URL.parse(destination);
+    if (!url?.host) return destination;
+    const pathParts = url.pathname.split("/");
+    if (secrets.some(secret => pathParts.includes(encodeURIComponent(secret.toWellFormed())))) return url.origin;
+    const sensitiveQuery = [...url.searchParams].some(([key, param]) =>
+      secrets.includes(param) || /token|secret|password|signature|credential|api[_-]?key|^(key|sig|auth)$/i.test(key));
+    if (url.username || url.password || sensitiveQuery || url.hash) {
+      return `${url.protocol}//${url.host}${url.pathname}`;
+    }
+    return destination;
+  }
 }
 
 export class CodeModeIntegrations {
@@ -306,6 +331,10 @@ export class CodeModeIntegrations {
   }
 
   async create(args: Record<string, unknown>): Promise<unknown> {
+    return this.createIntegration(args, false);
+  }
+
+  private async createIntegration(args: Record<string, unknown>, formSubmitted: boolean): Promise<unknown> {
     const integrationType = typeof args.integration_type === "string" ? args.integration_type.trim() : "";
     const name = typeof args.name === "string" ? args.name.trim() : "";
     let config = args.config && typeof args.config === "object" ? args.config as Record<string, unknown> : {};
@@ -345,6 +374,21 @@ export class CodeModeIntegrations {
         ...config,
         server_url: normalizeRemoteMcpUrl(String(config.server_url)),
       };
+    }
+    const error = await this.options.authorizeManagement();
+    if (error) return { success: false, error };
+    if (!formSubmitted) {
+      const destination = confirmationDestination(integrationType, config, credentials);
+      const confirmation = await this.options.confirmCreation({
+        question: `Add the connection "${name}" (${definition.displayName}) to this workspace?` +
+          (destination ? ` It connects to ${destination}.` : "") + " Anyone in the workspace can use it.",
+        header: "Add connection?",
+        confirmLabel: "Add connection",
+      });
+      if (confirmation.unavailableReason) {
+        return { success: false, cancelled: true, unavailable_reason: confirmation.unavailableReason, message: confirmation.unavailableReason };
+      }
+      if (!confirmation.confirmed) return { success: false, cancelled: true, message: "Connection not added." };
     }
     const shouldStoreCredentials =
       integrationType === "remote_mcp"
@@ -454,6 +498,8 @@ export class CodeModeIntegrations {
         : "";
     }
 
+    const error = await this.options.authorizeManagement();
+    if (error) return { success: false, error };
     await this.options.orgStub.updateWorkspaceIntegration(
       this.options.workspaceId,
       integrationId,
@@ -481,6 +527,8 @@ export class CodeModeIntegrations {
   }
 
   async promptConnectionSetup(args: Record<string, unknown>): Promise<unknown> {
+    const error = await this.options.authorizeManagement();
+    if (error) return { success: false, error };
     const integrationId = typeof args.integration_id === "string" && args.integration_id.trim()
       ? args.integration_id.trim()
       : typeof args.connection_id === "string" && args.connection_id.trim()
@@ -593,11 +641,11 @@ export class CodeModeIntegrations {
         credentials,
       });
     }
-    return this.create({
+    return this.createIntegration({
       integration_type: type,
       name,
       config: finalConfig,
       credentials,
-    });
+    }, true);
   }
 }

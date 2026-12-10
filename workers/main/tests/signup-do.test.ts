@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import type { Env } from "../src/types";
 
 const testEnv = env as unknown as Env;
@@ -47,44 +47,91 @@ describe("SignupDO", () => {
     ]);
   });
 
-  it("replays the same attempt without creating duplicate resources", async () => {
-    const email = testEmail("retry");
-    const input = signupInput(email);
-    const stub = signupStub(email);
-
+  async function completedSignup(label: string) {
+    const input = signupInput(testEmail(label));
+    const stub = signupStub(input.email);
     const first = await stub.completePasswordSignup(input);
-    const retry = await stub.completePasswordSignup(input);
+    if (first.status !== "ready") throw new Error("Expected a new signup");
+    return {
+      input, stub, first,
+      user: testEnv.USER.getByName(first.userId),
+      org: testEnv.ORG.getByName(first.orgId),
+    };
+  }
 
-    expect(retry).toEqual(first);
-    expect(first.status).toBe("ready");
-    if (first.status !== "ready") return;
-
-    const userStub = testEnv.USER.get(testEnv.USER.idFromName(first.userId));
-    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(first.orgId));
-    expect(await userStub.getOrgs()).toHaveLength(1);
-    expect(await orgStub.getWorkspaces()).toHaveLength(1);
+  it("replays the same attempt with the current profile", async () => {
+    const { input, stub, first, user, org } = await completedSignup("retry");
+    const updated = await user.updateProfile({ name: "Updated" });
+    expect(await stub.completePasswordSignup(input)).toEqual({
+      status: "completed", userId: first.userId, user: updated,
+    });
+    expect(await user.getOrgs()).toHaveLength(1);
+    expect(await org.getWorkspaces()).toHaveLength(1);
   });
 
-  it("keeps initial membership idempotent when provisioning is replayed", async () => {
-    const email = testEmail("membership-retry");
-    const input = signupInput(email);
-    const stub = signupStub(email);
+  it("preserves a transferred organization and a removed membership", async () => {
+    const { input, stub, first, user, org } = await completedSignup("removed");
+    const successor = crypto.randomUUID();
+    await org.updateBillingState({ billing_plan: "enterprise", billing_status: "enterprise" });
+    await org.addMember(successor, "admin", first.userId);
+    await org.transferOwnership(first.userId, successor);
+    await org.removeMember(first.userId, successor);
+    await user.removeOrg(first.orgId);
 
-    const first = await stub.completePasswordSignup(input);
-    const retry = await stub.completePasswordSignup(input);
+    expect(await stub.completePasswordSignup(input)).toMatchObject({ status: "completed" });
+    expect(await org.getMember(first.userId)).toBeNull();
+    expect(await org.getMember(successor)).toMatchObject({ role: "owner" });
+    expect(await user.hasOrg(first.orgId)).toBe(false);
+  });
 
-    expect(first.status).toBe("ready");
-    expect(retry).toEqual(first);
-    if (first.status !== "ready") return;
+  it("preserves revoked default workspace access even without a visible KV mapping", async () => {
+    const { input, stub, first, org } = await completedSignup("restricted");
+    await org.setWorkspaceAccess(first.workspaceId, first.userId, "none", first.userId);
+    await testEnv.EMAIL_TO_USER.delete(`email:${input.email}`);
 
-    const userStub = testEnv.USER.get(testEnv.USER.idFromName(first.userId));
-    expect(await userStub.getOrgs()).toEqual([
-      expect.objectContaining({
-        org_id: first.orgId,
-        role: "owner",
-        last_workspace_id: first.workspaceId,
-      }),
-    ]);
+    expect(await stub.completePasswordSignup(input)).toMatchObject({ status: "completed" });
+    expect(await org.getWorkspaceAccess(first.workspaceId, first.userId)).toBe("none");
+    expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBeNull();
+  });
+
+  it("refuses a completed retry with the wrong password", async () => {
+    const { input, stub } = await completedSignup("wrong-password");
+    expect(await stub.completePasswordSignup({ ...input, password: "wrong" })).toEqual({ status: "exists" });
+  });
+
+  it("recognizes a legacy completion by its email mapping", async () => {
+    const { input, stub, first, org } = await completedSignup("legacy");
+    await runInDurableObject(stub, (_instance, state) => {
+      const record = state.storage.kv.get<Record<string, unknown>>("password_signup")!;
+      delete record.completedAt;
+      state.storage.kv.put("password_signup", record);
+    });
+    await org.setWorkspaceAccess(first.workspaceId, first.userId, "none", first.userId);
+
+    expect(await stub.completePasswordSignup(input)).toMatchObject({ status: "completed" });
+    expect(await org.getWorkspaceAccess(first.workspaceId, first.userId)).toBe("none");
+  });
+
+  it("finishes interrupted provisioning before marking the attempt complete", async () => {
+    const input = signupInput(testEmail("unfinished"));
+    const stub = signupStub(input.email);
+    const record = {
+      email: input.email, attemptId: input.attemptId, orgName: input.name,
+      userId: crypto.randomUUID(), orgId: crypto.randomUUID(), workspaceId: crypto.randomUUID(),
+    };
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.kv.put("password_signup", record);
+    });
+    const user = testEnv.USER.getByName(record.userId);
+    await user.createUser(record.userId, input.email, input.password, input.name);
+
+    expect(await stub.completePasswordSignup(input)).toMatchObject({
+      status: "ready", userId: record.userId, orgId: record.orgId, workspaceId: record.workspaceId,
+    });
+    expect(await user.hasOrg(record.orgId)).toBe(true);
+    expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBe(record.userId);
+    const state = await runInDurableObject(stub, (_instance, state) => state.storage.kv.get("password_signup"));
+    expect(state).toMatchObject({ completedAt: expect.any(Number) });
   });
 
   it("rejects a different attempt after an email has been claimed", async () => {

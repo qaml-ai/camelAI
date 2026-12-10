@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   backgroundTasks: [] as Promise<unknown>[],
   completePasswordSignup: vi.fn(),
+  checkUserOrphaned: vi.fn(),
+  handleOrphanedUserLogin: vi.fn(),
   createSession: vi.fn(),
   getBanForEmail: vi.fn(),
   getUserOrgs: vi.fn(),
@@ -15,6 +17,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/auth-do", () => ({
   completePasswordSignup: mocks.completePasswordSignup,
+  checkUserOrphaned: mocks.checkUserOrphaned,
+  handleOrphanedUserLogin: mocks.handleOrphanedUserLogin,
   createSession: mocks.createSession,
   getUserOrgs: mocks.getUserOrgs,
   isSignupIpBlocked: mocks.isSignupIpBlocked,
@@ -40,6 +44,7 @@ vi.mock("@/lib/wait-until", () => ({
 }));
 
 import { action as signup } from "@/routes/api/auth.signup";
+import { listDevEmailOutboxEntries } from "@/lib/dev-email-outbox";
 import { loader as getLatestVerificationEmail } from "@/routes/api/dev.email-verification.latest";
 import { loader as verifyEmail } from "@/routes/api/auth.verify-email";
 
@@ -186,5 +191,44 @@ describe("email signup verification integration", () => {
       workspaceId,
       { name: "Integration User", email },
     );
+  });
+
+  function submitSignup(redirectTo?: string) {
+    return signup({
+      request: new Request("https://camelai.dev/api/auth/signup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password: "password", signupAttemptId: "attempt", redirectTo }),
+      }),
+      context: { cloudflare: { env } },
+    } as never);
+  }
+
+  it.each([
+    ["/invitations/org/invite", true], ["/settings", false], ["//outside.example", false],
+  ] as const)("includes only eligible signup return paths in the email (%s)", async (next, eligible) => {
+    expect((await submitSignup(next)).status).toBe(200);
+    await Promise.all(mocks.backgroundTasks);
+    const { entries } = await listDevEmailOutboxEntries(env);
+    expect(entries).toHaveLength(1);
+    const emailDocument = new DOMParser().parseFromString(entries[0].htmlBody, "text/html");
+    const link = new URL(emailDocument.querySelector("a")!.href);
+    expect(link.searchParams.get("next")).toBe(eligible ? next : null);
+  });
+
+  it.each([true, false])("uses the current login destination on completed retries (orphaned=%s)", async orphaned => {
+    mocks.completePasswordSignup.mockResolvedValue({ status: "completed", userId, user: { email, name: "Current" } });
+    mocks.checkUserOrphaned.mockResolvedValue(orphaned);
+    mocks.handleOrphanedUserLogin.mockResolvedValue({ org: { id: "new-org" }, workspace: { id: "new-workspace" } });
+    mocks.getUserOrgs.mockResolvedValue([{ org_id: "current-org" }]);
+    mocks.listUserWorkspaces.mockResolvedValue([]);
+    const response = await submitSignup("/invitations/org/invite");
+    expect(await response.json()).toEqual({ success: true });
+    expect(response.headers.get("Set-Cookie")).toContain("signed-session");
+    expect(response.headers.get("X-Camel-Org")).toBe(orphaned ? "new-org" : "current-org");
+    expect(response.headers.get("X-Camel-Workspace")).toBe(orphaned ? "new-workspace" : "");
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.anything(), userId,
+      orphaned ? "new-org" : "current-org", orphaned ? "new-workspace" : null, { email, name: "Current" });
+    expect(mocks.backgroundTasks).toHaveLength(0);
   });
 });

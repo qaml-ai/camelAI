@@ -165,13 +165,13 @@ export function PaywallTakeover({
       return;
     }
     checkoutFetcher.submit(
-      { plan: "payg" },
+      { scopeOrgId: activeOrgId ?? "", plan: "payg" },
       {
         method: "post",
         action: "/api/billing/start-payg",
       },
     );
-  }, [checkoutFetcher, isStartingCheckout, onPreviewSelectPlan]);
+  }, [activeOrgId, checkoutFetcher, isStartingCheckout, onPreviewSelectPlan]);
 
   const continueWithOwnApiKey = useCallback(() => {
     setPaygChoiceOpen(false);

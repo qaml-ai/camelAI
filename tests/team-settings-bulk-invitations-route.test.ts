@@ -5,6 +5,7 @@ const requireOrgAdminMock = vi.fn();
 const getAuthEnvMock = vi.fn((env) => env);
 const getEnvMock = vi.fn();
 const createInvitationsMock = vi.fn();
+const updateOrgMemberRoleMock = vi.fn();
 const getOrgMembersWithWorkspaceAccessMock = vi.fn();
 const getOrgInvitationsMock = vi.fn();
 const createSubscriptionUpdatePortalSessionMock = vi.fn();
@@ -23,7 +24,7 @@ vi.mock("@/lib/cloudflare.server", () => ({
 vi.mock("@/lib/auth-do", () => ({
   createInvitations: createInvitationsMock,
   removeOrgMember: vi.fn(),
-  updateOrgMemberRole: vi.fn(),
+  updateOrgMemberRole: updateOrgMemberRoleMock,
   transferOrgOwnership: vi.fn(),
   setWorkspaceAccess: vi.fn(),
   updateInvitationWorkspaceAccess: vi.fn(),
@@ -48,7 +49,7 @@ vi.mock("@/lib/email.server", () => ({
   sendOrgInvitationEmail: sendOrgInvitationEmailMock,
 }));
 
-const { action } = await import("@/routes/_app.settings.organization.team");
+const { action, loader } = await import("@/routes/_app.settings.organization.team");
 
 function makeOrg(overrides: Record<string, unknown> = {}) {
   return {
@@ -65,7 +66,7 @@ function makeOrg(overrides: Record<string, unknown> = {}) {
 }
 
 function makeRequest(
-  intent: "createInvitation" | "buyTeamCapacity",
+  intent: "createInvitation" | "buyTeamCapacity" | "updateOrgMemberRole",
   fields: Record<string, string | string[]>,
 ) {
   const formData = new FormData();
@@ -131,6 +132,26 @@ describe("team settings invitation capacity", () => {
     createSubscriptionUpdatePortalSessionMock.mockResolvedValue(
       "https://billing.stripe.test/confirm",
     );
+  });
+
+  it.each(["member", "viewer", "admin", "owner"])("returns invitation details appropriate for a %s", async role => {
+    arrange();
+    getOrgMembersWithWorkspaceAccessMock.mockResolvedValue([{ user: { id: "owner_123" }, role }]);
+    const invitation = {
+      id: "secret", email: "invitee@example.com", role: "member", invited_by: "owner_123",
+      created_at: 123, expires_at: 456, workspace_access: { ws: "none" },
+    };
+    getOrgInvitationsMock.mockResolvedValue([invitation]);
+    const result = await loader({ request: new Request("https://camelai.test/settings/organization/team"), context: {} } as never);
+    const admin = role === "admin" || role === "owner";
+    expect(result.invitations).toEqual([admin ? invitation : { ...invitation, id: "pending-0", invited_by: "" }]);
+  });
+
+  it.each(["owner", "unknown", ""])("rejects role %j before updating the member", async role => {
+    arrange();
+    const result = await action({ request: makeRequest("updateOrgMemberRole", { userId: "target", role }), context: {} } as never);
+    expect(result).toEqual({ error: "Valid role is required" });
+    expect(updateOrgMemberRoleMock).not.toHaveBeenCalled();
   });
 
   it("creates invitations locally when paid capacity is available", async () => {

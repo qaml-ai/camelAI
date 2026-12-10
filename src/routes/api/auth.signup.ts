@@ -3,6 +3,7 @@ import type { Route } from "./+types/auth.signup";
 import { getEnv } from "@/lib/cloudflare.server";
 import { createSessionCookieHeader } from "@/lib/cookies.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
+import { completePasswordLogin } from "@/lib/login-destination.server";
 import {
   completePasswordSignup,
   createSession,
@@ -125,6 +126,9 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (signup.status === "exists") {
       return Response.json({ error: "User already exists" }, { status: 400 });
     }
+    if (signup.status === "completed") {
+      return await completePasswordLogin(request, authEnv, signup);
+    }
 
     const { userId, user, orgId, workspaceId } = signup;
     const { signedToken } = await createSession(
@@ -165,6 +169,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         requestUrl: new URL(request.url),
         userId,
         email: user.email,
+        next: redirectTo,
       })
         .then((result) => {
           if (result.status !== "sent") {

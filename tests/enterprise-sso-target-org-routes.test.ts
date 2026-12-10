@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getEnvMock = vi.fn();
 const getSessionMock = vi.fn();
-const requireAccessMappedOrgMock = vi.fn();
-const isOrgAdminMock = vi.fn();
+const requirePathOrgSessionMock = vi.fn();
+const createInvitationsMock = vi.fn();
 const getInvitationMock = vi.fn();
 const getActiveOrgMemberMock = vi.fn();
 const r2GetMock = vi.fn();
@@ -14,16 +14,12 @@ vi.mock("@/lib/cloudflare.server", () => ({
 
 vi.mock("@/lib/auth.server", () => ({
   getSession: getSessionMock,
-}));
-
-vi.mock("@/lib/cloudflare-access-auth.server", () => ({
-  requireAccessMappedOrg: requireAccessMappedOrgMock,
+  requirePathOrgSession: requirePathOrgSessionMock,
 }));
 
 vi.mock("@/lib/auth-do", () => ({
-  createInvitations: vi.fn(),
+  createInvitations: createInvitationsMock,
   getInvitation: getInvitationMock,
-  isOrgAdmin: isOrgAdminMock,
 }));
 
 vi.mock("@/lib/email.server", () => ({
@@ -70,7 +66,7 @@ describe("enterprise SSO target organization routes", () => {
   });
 
   it("rejects invitation mutations outside the signed SSO organization", async () => {
-    requireAccessMappedOrgMock.mockResolvedValueOnce(
+    requirePathOrgSessionMock.mockRejectedValueOnce(
       Response.json(
         { error: "This SSO session is restricted to its organization" },
         { status: 403 },
@@ -88,7 +84,8 @@ describe("enterprise SSO target organization routes", () => {
     } as never);
 
     expect(response.status).toBe(403);
-    expect(isOrgAdminMock).not.toHaveBeenCalled();
+    expect(requirePathOrgSessionMock).toHaveBeenCalledWith(expect.any(Request), {}, "org-2", "admin");
+    expect(createInvitationsMock).not.toHaveBeenCalled();
     expect(getInvitationMock).not.toHaveBeenCalled();
   });
 

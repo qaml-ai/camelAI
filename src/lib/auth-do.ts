@@ -1670,8 +1670,11 @@ export async function acceptInvitation(
     orgStub.getInvitation(invitationId),
   ]);
   if (profile?.email_verified_at == null || !invitation) return null;
-  // An invitation created before viewers were refused would still grant the role.
-  if (isViewerRole(invitation.role)) throw viewerRoleUnavailableResponse();
+  // An invitation created before viewers were refused would grant the role to a
+  // new member. An existing member keeps their higher role, as before.
+  if (isViewerRole(invitation.role) && !(await orgStub.getMember(userId))) {
+    throw viewerRoleUnavailableResponse();
+  }
   const email = profile.email.trim().toLowerCase();
   if (email !== invitation.email.toLowerCase()) return null;
   let acceptedInvitation;

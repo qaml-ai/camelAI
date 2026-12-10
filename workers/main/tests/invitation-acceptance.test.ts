@@ -69,6 +69,17 @@ describe("invitation acceptance", () => {
     expect(await testEnv.USER.getByName(userId).hasOrg(orgId)).toBe(false);
   });
 
+  it("still lets an existing member accept a pre-existing viewer invitation and keep their role", async () => {
+    const { org, orgId, owner, email, invite } = await invitationFixture("viewer");
+    const userId = await verifiedInvitee(email);
+    await org.addMember(userId, "member", owner);
+    await expect(acceptInvitation(
+      new Request("https://camelai.test"), authEnv, { user_id: userId, org_id: orgId }, orgId, invite.id,
+    )).resolves.toMatchObject({ workspaceId: expect.any(String) });
+    expect(await org.getMember(userId)).toMatchObject({ role: "member" });
+    expect(await org.getInvitation(invite.id)).toBeNull();
+  });
+
   it("commits workspace restrictions, removes stale grants, and consumes the invitation together", async () => {
     const { org, owner, restricted, allowed, email, invite } = await invitationFixture();
     const userId = crypto.randomUUID();

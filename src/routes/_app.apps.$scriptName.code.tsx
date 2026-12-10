@@ -96,15 +96,32 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
     else if (typeof fetcher.data?.error === "string") toast.error(fetcher.data.error);
   }, [fetcher.state, fetcher.data]);
 
-  async function startChat(message: string, prefill: boolean) {
-    if (fetcher.state !== "idle" || !(await confirmLeave())) return;
-    if (prefill) {
+  async function startChat(message: string, prefill: boolean, switchFirst = false) {
+    if (fetcher.state !== "idle") return;
+    let staged = false;
+    function stageRequest() {
+      if (staged) return true;
       const existing = loadDraft(workspaceId, null);
-      if (existing) {
-        writeDraft(workspaceId, null, mergeDeployRequestIntoDraft(existing.text, message), existing.attachments);
-      } else {
-        stageComposerPrefill(message, workspaceId, { source: "code_change" });
+      staged = existing
+        ? !!writeDraft(workspaceId, null, mergeDeployRequestIntoDraft(existing.text, message), existing.attachments)
+        : stageComposerPrefill(message, workspaceId, { source: "code_change" });
+      if (!staged) toast.error("Couldn't open the chat with your request. Try again.");
+      return staged;
+    }
+    const beforeDiscard = prefill ? stageRequest : undefined;
+    if (switchFirst) {
+      if (!(await confirmLeave(beforeDiscard))) return;
+      try {
+        await switchWorkspace(workspaceId);
+      } catch (error) {
+        if (!isWorkspaceSwitchSupersededError(error)) toast.error("Failed to switch workspace");
+        return;
       }
+    }
+    // Recheck edits made while switching, and stage the request before releasing any draft.
+    if (!(await confirmLeave(beforeDiscard))) return;
+    if (prefill) {
+      if (!stageRequest()) return;
       void navigate("/chat");
       return;
     }
@@ -176,16 +193,9 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
             : pending.message
             ? "This app belongs to a different workspace. Switch to {workspace} to ask camelCode to deploy it."
             : "This app belongs to a different workspace. Switch to {workspace} to start a chat about this app."}
-          onConfirm={async () => {
+          onConfirm={() => {
             setPending(null);
-            if (!(await confirmLeave())) return;
-            try {
-              await switchWorkspace(workspaceId);
-              // The editor can change while the workspace switch is in flight.
-              void startChat(pending.message, pending.prefill);
-            } catch (error) {
-              if (!isWorkspaceSwitchSupersededError(error)) toast.error("Failed to switch workspace");
-            }
+            void startChat(pending.message, pending.prefill, true);
           }}
         />
       )}

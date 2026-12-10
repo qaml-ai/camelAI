@@ -52,6 +52,29 @@ it("reports only blocked editing attempts in the real CodeMirror editor", async 
   expect(editor).toHaveAttribute("contenteditable", "false");
 });
 
+it("listens to EditContext textupdate only while the editor is mounted and blocked", async () => {
+  const context = new EventTarget();
+  const onBlockedEdit = vi.fn();
+  const props = { path: "/a.txt", value: "original", readOnly: true, onChange: vi.fn(), onSave: vi.fn() };
+  const view = render(createElement(CodeEditor, props));
+  const editor = await screen.findByRole("textbox", { name: "Code editor for a.txt" });
+  Object.defineProperty(editor, "editContext", { value: context });
+  const update = () => context.dispatchEvent(new Event("textupdate"));
+  view.rerender(createElement(CodeEditor, { ...props, onBlockedEdit }));
+  update();
+  expect(onBlockedEdit).toHaveBeenCalledTimes(1);
+  view.rerender(createElement(CodeEditor, { ...props, readOnly: false, onBlockedEdit }));
+  update();
+  expect(onBlockedEdit).toHaveBeenCalledTimes(1);
+  view.rerender(createElement(CodeEditor, { ...props, onBlockedEdit }));
+  update();
+  expect(onBlockedEdit).toHaveBeenCalledTimes(2);
+  view.unmount();
+  update();
+  expect(onBlockedEdit).toHaveBeenCalledTimes(2);
+  expect(props.onChange).not.toHaveBeenCalled();
+});
+
 describe("code file reducer", () => {
   it("opens files and distinguishes errors, missing files and non-text files", () => {
     expect(open).toMatchObject({ path: "/a", status: "loading" });

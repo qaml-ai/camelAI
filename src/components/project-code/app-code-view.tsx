@@ -41,11 +41,13 @@ function AppCodeSession({ workspaceId, scriptName, refreshKey, onRequestDeploy, 
       }
     }
     void load().catch((cause) => {
-      if (!request.signal.aborted) setError(cause.message);
+      if (request.signal.aborted) return;
+      console.error("Couldn't load this app's code", cause);
+      setError(cause.message);
     });
     return () => request.abort();
   }, [workspaceId, scriptName, retry, refreshKey]);
-  if (error)
+  if (project === undefined && error)
     return (
       <CodeViewState
         icon={CircleAlert}

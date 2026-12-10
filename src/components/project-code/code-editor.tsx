@@ -10,7 +10,7 @@ export type CodeEditorProps = {
   readOnly: boolean;
   onChange(text: string): void;
   onSave(): void;
-  onBlockedEdit?: () => void;
+  onBlockedEdit?: (content: HTMLElement) => void;
 };
 
 export function CodeEditor({ path, value, readOnly, onChange, onSave, onBlockedEdit }: CodeEditorProps) {
@@ -83,12 +83,12 @@ export function CodeEditor({ path, value, readOnly, onChange, onSave, onBlockedE
       const { EditorState } = state;
       const separator = new state.Compartment();
       const editing = new state.Compartment();
+      function blockEdit() {
+        props.current.onBlockedEdit?.(editor.contentDOM);
+        return true;
+      }
       function editingExtensions() {
         const { readOnly, blocked } = mode.current;
-        const blockEdit = () => {
-          props.current.onBlockedEdit?.();
-          return true;
-        };
         return [
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly || blocked),
@@ -202,7 +202,18 @@ export function CodeEditor({ path, value, readOnly, onChange, onSave, onBlockedE
           annotations: [external.of(true), state.Transaction.addToHistory.of(false)],
         });
       };
-      destroy = () => editor.destroy();
+      let editContext: EventTarget | null | undefined;
+      function listenForComposition() {
+        editContext?.removeEventListener("textupdate", blockEdit);
+        const content = editor.contentDOM as HTMLElement & { editContext?: EventTarget | null };
+        editContext = mode.current.blocked ? content.editContext : null;
+        editContext?.addEventListener("textupdate", blockEdit);
+      }
+      listenForComposition();
+      destroy = () => {
+        editContext?.removeEventListener("textupdate", blockEdit);
+        editor.destroy();
+      };
       function focusIfRequested() {
         if (mode.current.focusOnReady) {
           mode.current.focusOnReady = false;
@@ -211,6 +222,7 @@ export function CodeEditor({ path, value, readOnly, onChange, onSave, onBlockedE
       }
       configureMode.current = () => {
         editor.dispatch({ effects: editing.reconfigure(editingExtensions()) });
+        listenForComposition();
         focusIfRequested();
       };
       setReady(true);

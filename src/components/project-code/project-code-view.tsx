@@ -52,6 +52,7 @@ import {
   displayCodePath,
   initialCodeFileState,
   pickDefaultCodeFile,
+  projectChangedMessage,
   type CodeApiError,
   type CodeFile,
   type CodeFileState,
@@ -157,6 +158,10 @@ function needsLeaveConfirmation(state: CodeFileState) {
   return state.dirty || state.heldDraft?.persisted === false;
 }
 
+function hasDetachedEdits(state: CodeFileState) {
+  return state.problem?.kind === "project_changed" && state.baseVersion === null;
+}
+
 function ProjectCodeSession({
   userId,
   workspaceId,
@@ -183,11 +188,12 @@ function ProjectCodeSession({
   const checkoutResult = useCodeCheckoutReturn(refresh);
   const [showEdits, setShowEdits] = useState(false);
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const [openedBy, setOpenedBy] = useState<"click" | "typing" | null>(null);
+  const [typingTarget, setTypingTarget] = useState<HTMLElement | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const notifiedPaths = useRef(new Set<string>());
   const [state, dispatch] = useReducer(codeFileReducer, initialCodeFileState);
   const { heldDraft } = state;
+  const detachedEdits = hasDetachedEdits(state);
   const guardLeave = needsLeaveConfirmation(state);
   const current = useRef(state);
   useLayoutEffect(() => {
@@ -202,7 +208,9 @@ function ProjectCodeSession({
   const deployHandedOff = useRef(false);
   const [editMode, setEditMode] = useState(false);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const leave = useRef<((answer: boolean) => void) | null>(null);
+  const discardHeldButton = useRef<HTMLButtonElement>(null);
+  const returnFocusOnClose = useRef<HTMLElement | null>(null);
+  const leave = useRef<{ resolve(answer: boolean): void; beforeDiscard?: () => boolean } | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(Infinity);
   const narrow = width < 560;
@@ -291,7 +299,7 @@ function ProjectCodeSession({
       dispatch(action);
       setShowEdits(false);
       setDialog(null);
-      leave.current?.(false);
+      leave.current?.resolve(false);
       leave.current = null;
     });
   }, [userId]);
@@ -301,7 +309,7 @@ function ProjectCodeSession({
       fileRequest.current?.abort();
       saveRequest.current?.abort();
       flushDraft.current?.();
-      leave.current?.(false);
+      leave.current?.resolve(false);
     },
     [],
   );
@@ -338,12 +346,12 @@ function ProjectCodeSession({
     }
   }, [refreshKey]);
 
-  const requestLeave = useCallback((): Promise<boolean> => {
+  const requestLeave = useCallback((beforeDiscard?: () => boolean): Promise<boolean> => {
     if (!needsLeaveConfirmation(current.current)) return Promise.resolve(true);
     if (leave.current) return Promise.resolve(false);
     setDialog(current.current.heldDraft ? "discardHeld" : "leave");
     return new Promise((resolve) => {
-      leave.current = resolve;
+      leave.current = { resolve, beforeDiscard };
     });
   }, []);
   useRegisterProjectCodeView({ dirty: guardLeave, requestLeave });
@@ -363,6 +371,7 @@ function ProjectCodeSession({
         latestRead.current = null;
         setShowEdits(false);
         setPopoverOpen(false);
+        setTypingTarget(null);
         setAnnouncement("");
         dispatch({ type: "open", path, heldDraft: unsaved });
       }
@@ -451,13 +460,14 @@ function ProjectCodeSession({
       setTree(result);
       const open = current.current;
       if (open.path) {
+        if (hasDetachedEdits(open)) return;
         if (projectChanged || accessChanged || (open.heldDraft && result.editAccess === "allowed")) {
           const persisted = flushDraft.current?.() ?? false;
           // Flushing can discover a logout and synchronously clear the live draft.
           const live = current.current;
           if (projectChanged) setSavedPaths([]);
           setDialog(null);
-          leave.current?.(false);
+          leave.current?.resolve(false);
           leave.current = null;
           saveRequest.current?.abort();
           saveRequest.current = null;
@@ -468,11 +478,15 @@ function ProjectCodeSession({
             return;
           }
           let unsaved = live.heldDraft;
-          if (projectChanged) unsaved = null;
-          else if (live.dirty && live.baseVersion) {
+          if (live.dirty && live.baseVersion) {
             unsaved = { content: live.draft, baseVersion: live.baseVersion, persisted };
           }
-          void readFile(open.path, result.project, "open", unsaved);
+          if (projectChanged && unsaved?.persisted === false) {
+            fileRequest.current?.abort();
+            dispatch({ type: "save_project_changed", message: projectChangedMessage, detachedEdits: unsaved.content });
+            return;
+          }
+          void readFile(open.path, result.project, "open", projectChanged ? null : unsaved);
           return;
         }
         if (saveRequest.current) {
@@ -508,7 +522,7 @@ function ProjectCodeSession({
 
   const clearDraft = () => {
     flushDraft.current = null;
-    if (userId && state.path && project) clearCodeDraft({ userId, workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path });
+    if (userId && state.path && project && !detachedEdits) clearCodeDraft({ userId, workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path });
   };
 
   async function save(reviewedFile?: CodeTextFile): Promise<boolean> {
@@ -629,7 +643,7 @@ function ProjectCodeSession({
 
   function finishDialog(allowed: boolean) {
     setDialog(null);
-    leave.current?.(allowed);
+    leave.current?.resolve(allowed);
     leave.current = null;
   }
 
@@ -642,6 +656,8 @@ function ProjectCodeSession({
   }
 
   function resolveDialog(confirmed: boolean) {
+    if (confirmed && leave.current?.beforeDiscard?.() === false) confirmed = false;
+    if (!confirmed && dialog === "discardHeld") returnFocusOnClose.current = discardHeldButton.current;
     if (confirmed) {
       if (dialog === "discardHeld") {
         clearDraft();
@@ -690,10 +706,10 @@ function ProjectCodeSession({
     }
   }
   const fixPayment = () => void navigate("/settings/organization/billing");
-  function blockedEdit() {
+  function blockedEdit(content: HTMLElement) {
     if (!gate || !state.path || popoverOpen || notifiedPaths.current.has(state.path)) return;
     notifiedPaths.current.add(state.path);
-    setOpenedBy("typing");
+    setTypingTarget(content);
     setPopoverOpen(true);
     const { title, body } = editAccessCopy({ ...gate, canAskCamelCode: !!onRequestChange });
     setAnnouncement(`${title}. ${body}`);
@@ -752,6 +768,7 @@ function ProjectCodeSession({
   );
   function body(tree: CodeTreeResponse) {
     const file = state.file;
+    if (detachedEdits && file?.kind !== "text") return null;
     if (state.status === "loading") return <CodeEditorSkeleton />;
     if (state.status === "error")
       return state.error ? (
@@ -856,10 +873,10 @@ function ProjectCodeSession({
         <CodeEditor
           path={file.path}
           value={state.draft}
-          readOnly={!tree.canEdit || !editMode}
-          onBlockedEdit={gate ? blockedEdit : undefined}
+          readOnly={!tree.canEdit || !editMode || detachedEdits}
+          onBlockedEdit={gate && !detachedEdits ? blockedEdit : undefined}
           onChange={(text) => {
-            if (!tree.canEdit || !editMode) return;
+            if (!tree.canEdit || !editMode || detachedEdits) return;
             if (text === state.baseContent) clearDraft();
             dispatch({ type: "edit", text });
           }}
@@ -893,7 +910,7 @@ function ProjectCodeSession({
             <Button size="sm" variant="outline" aria-pressed={showEdits} onClick={() => setShowEdits(!showEdits)}>
               {showEdits ? "Hide edits" : "Show edits"}
             </Button>
-            <Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setDialog("discardHeld")}>Discard edits</Button>
+            <Button ref={discardHeldButton} size="sm" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setDialog("discardHeld")}>Discard edits</Button>
           </>} />
         )}
         {state.restoredDraft && state.problem?.kind !== "conflict" && (
@@ -1108,9 +1125,9 @@ function ProjectCodeSession({
                     canManageBilling={tree.canManageBilling}
                     upgradeBillingMode={tree.upgradeBillingMode}
                     open={popoverOpen}
-                    openedBy={openedBy}
+                    typingTarget={typingTarget}
                     onOpenChange={open => {
-                      if (open) setOpenedBy("click");
+                      if (open) setTypingTarget(null);
                       setPopoverOpen(open);
                     }}
                     onSeePlans={seePlans}
@@ -1185,7 +1202,13 @@ function ProjectCodeSession({
           if (!open) resolveDialog(false);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent onCloseAutoFocus={event => {
+          if (returnFocusOnClose.current?.isConnected) {
+            event.preventDefault();
+            returnFocusOnClose.current.focus();
+          }
+          returnFocusOnClose.current = null;
+        }}>
           <AlertDialogHeader>
             <AlertDialogTitle>{dialogCopy.title}</AlertDialogTitle>
             <AlertDialogDescription>{dialogCopy.description}</AlertDialogDescription>

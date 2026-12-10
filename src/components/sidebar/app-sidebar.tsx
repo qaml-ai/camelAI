@@ -40,6 +40,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
+  useSidebar,
 } from "@/components/ui/sidebar"
 import type { OnboardingByokProvider } from "@/lib/byok-providers"
 import {
@@ -153,6 +154,7 @@ export function AppSidebar({
   const location = useLocation()
   const { pathname } = location
   const navigate = useNavigate()
+  const { setOpenMobile } = useSidebar()
   const revalidator = useRevalidator()
   const { setSidebarBillingDialogOpen, registerOpenPlanUpgrade } = useBillingDialogPresence()
   const { currentWorkspace } = useAuthData()
@@ -192,6 +194,7 @@ export function AppSidebar({
     (reason: PlanUpgradeDialogReason = "default", options?: PlanUpgradeOptions) => {
       closeBillingDialogs()
       if (pastDue) {
+        setOpenMobile(false)
         void navigate("/settings/organization/billing")
         return
       }
@@ -199,7 +202,7 @@ export function AppSidebar({
       setPlanUpgradeOpen(true)
       setSidebarBillingDialogOpen(true)
     },
-    [closeBillingDialogs, setSidebarBillingDialogOpen, pastDue, navigate],
+    [closeBillingDialogs, setSidebarBillingDialogOpen, pastDue, navigate, setOpenMobile],
   )
 
   useEffect(() => {

@@ -1,6 +1,7 @@
 import { createRef, useEffect, useState } from "react";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, redirect, RouterProvider, type RouteObject } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectCodeView, type ProjectCodeViewProps } from "@/components/project-code/project-code-view";
@@ -37,7 +38,7 @@ vi.mock("@/components/project-code/code-editor", () => ({
       aria-label={path}
       value={value}
       readOnly={readOnly}
-      onPaste={onBlockedEdit}
+      onPaste={e => onBlockedEdit?.(e.currentTarget)}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "s") onSave();
@@ -376,6 +377,40 @@ describe("ProjectCodeView", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it.each(["Escape", "Got it", "outside", "Ask camelCode"])("returns typing disclosure focus to the right place after %s", async dismissal => {
+    mockApi({ data: { ...tree, canEdit: false, editAccess: "plan" } });
+    show({ onRequestChange: () => button("Hide files").focus() });
+    const user = userEvent.setup();
+    const editor = await screen.findByRole("textbox", { name: path });
+    editor.focus();
+    fireEvent.paste(editor);
+    const dialog = await screen.findByRole("dialog");
+    await user.tab();
+    expect(button("Ask camelCode")).toHaveFocus();
+    const outside = button("Hide files");
+    if (dismissal === "Escape") await user.keyboard("{Escape}");
+    else if (dismissal === "outside") await user.click(outside);
+    else await user.click(button(dismissal));
+    expect(dialog).not.toBeInTheDocument();
+    const expected = dismissal === "Escape" || dismissal === "Got it" ? editor : outside;
+    await waitFor(() => expect(expected).toHaveFocus());
+  });
+
+  it.each(["Escape", "Keep edits"])("refocuses Discard edits after cancelling with %s", async dismissal => {
+    saveCodeDraft(location, { content: "mine", baseVersion: "1" });
+    mockApi({ data: { ...tree, canEdit: false, editAccess: "plan" } });
+    show();
+    const user = userEvent.setup();
+    const opener = await screen.findByRole("button", { name: "Discard edits" });
+    opener.focus();
+    await user.keyboard("{Enter}");
+    const dialog = await screen.findByRole("alertdialog");
+    if (dismissal === "Escape") await user.keyboard("{Escape}");
+    else await user.click(within(dialog).getByRole("button", { name: "Keep edits" }));
+    await waitFor(() => expect(opener).toHaveFocus());
+    expect(loadCodeDraft(location)?.content).toBe("mine");
+  });
+
   it.each([
     ["plan", true, "Your organization is on Free now, so they can't be saved."],
     ["plan", false, "Your organization is on Free now, so they can't be saved until an admin upgrades."],
@@ -459,13 +494,14 @@ describe("ProjectCodeView", () => {
 
   it.each(["restore", "discard"])("guards a memory-only draft through access changes until %s", async outcome => {
     const data = { ...tree };
+    const ask = vi.fn();
     let latest = text;
     mockApi({ data, file: () => latest });
     let refresh!: () => void;
     const router = signedInRouter([{ path: "/", Component: () => {
       const [key, setKey] = useState(0);
       refresh = () => setKey(n => n + 1);
-      return <ProjectCodeView {...props} refreshKey={key} />;
+      return <ProjectCodeView {...props} refreshKey={key} onRequestChange={ask} />;
     } }, { path: "/away", element: <p>Away</p> }]);
     render(<RouterProvider router={router} />);
     await edit();
@@ -476,6 +512,12 @@ describe("ProjectCodeView", () => {
       await screen.findByText("Unsaved edits to App.tsx");
       expect(write).toHaveBeenCalled();
       expect(loadCodeDraft(location)).toBeNull();
+      fireEvent.click(button("Ask camelCode to make them"));
+      expect(ask).toHaveBeenCalledWith(expect.stringContaining("+mine"));
+      fireEvent.click(button("Edit"));
+      fireEvent.click(button("Ask camelCode"));
+      expect(ask).toHaveBeenLastCalledWith(expect.stringContaining("Change `src/App.tsx`"));
+      expect(button("Show edits")).toBeInTheDocument();
       latest = { ...text, version: "2", content: "newer" };
       data.editAccess = "payment";
       act(refresh);
@@ -807,6 +849,43 @@ describe("ProjectCodeView", () => {
       codeRawFileUrl("w", "id", other, { byId: true }),
     );
     expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("download", other.slice(1));
+  });
+
+  it("retries an initial app lookup failure and keeps the mounted editor on a failed refresh", async () => {
+    const data = { ...tree };
+    const api = mockApi({ data, put: () => {
+      Object.assign(data, { editAccess: "plan", canEdit: false });
+      return json({ code: "code_editing_requires_paid_plan" }, 403);
+    } });
+    const lookup = vi.fn()
+      .mockResolvedValueOnce(json({ error: "Unavailable" }, 503))
+      .mockResolvedValueOnce(json({ project: tree.project }))
+      .mockResolvedValueOnce(json({ error: "Unavailable" }, 503));
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) => url === appProjectUrl("w", "demo") ? lookup() : api(url, init));
+    let refresh!: () => void;
+    const router = signedInRouter([{ path: "/", Component: () => {
+      const [key, setKey] = useState(0);
+      refresh = () => setKey(n => n + 1);
+      return <AppCodeView workspaceId="w" scriptName="demo" refreshKey={key} />;
+    } }], null); // Without a user id the draft can only live in this editor session.
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<RouterProvider router={router} />);
+      await screen.findByText("Couldn't load this app's code");
+      fireEvent.click(button("Try again"));
+      await edit();
+      fireEvent.click(button("Save"));
+      await screen.findByText("Unsaved edits to App.tsx");
+      const editor = screen.getByRole("textbox", { name: path });
+      log.mockClear();
+      await act(async () => refresh());
+      expect(screen.getByRole("textbox", { name: path })).toBe(editor);
+      fireEvent.click(button("Show edits"));
+      expect(screen.getByText("mine")).toBeInTheDocument();
+      expect(log).toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("handles an empty project", async () => {
@@ -1214,6 +1293,47 @@ describe("ProjectCodeView", () => {
     expect(loadCodeDraft({ ...location, createdAt: data.project.createdAt })).toBeNull();
   });
 
+  it.each(["dirty", "held"])("keeps a %s memory-only copy guarded when the project is recreated", async kind => {
+    const data = { ...tree };
+    mockApi({ data });
+    const copy = vi.fn();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
+    let refresh!: () => void;
+    const router = signedInRouter([{ path: "/", Component: () => {
+      const [key, setKey] = useState(0);
+      refresh = () => setKey(n => n + 1);
+      return <ProjectCodeView {...props} refreshKey={key} />;
+    } }]);
+    render(<RouterProvider router={router} />);
+    await edit("original draft");
+    const replacement = { ...location, createdAt: "2026-12-09" };
+    saveCodeDraft(replacement, { content: "replacement draft", baseVersion: "1" });
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Quota exceeded"); });
+    try {
+      if (kind === "held") {
+        Object.assign(data, { editAccess: "plan", canEdit: false });
+        act(refresh);
+        await screen.findByText("Unsaved edits to App.tsx");
+      }
+      data.project = { ...tree.project, createdAt: replacement.createdAt };
+      act(refresh);
+      fireEvent.click(await screen.findByRole("button", { name: "Copy my edits" }));
+      expect(copy).toHaveBeenCalledWith("original draft");
+      Object.assign(data, { editAccess: "allowed", canEdit: true });
+      await act(async () => refresh());
+      const unload = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(unload);
+      expect(unload.defaultPrevented).toBe(true);
+      fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: /^Discard/ }));
+      await screen.findByRole("img", { name: other.slice(1) });
+      expect(loadCodeDraft(replacement)?.content).toBe("replacement draft");
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("refreshes the open file without replacing a dirty draft, even when it disappears", async () => {
     let latest = text;
     const data = { ...tree };
@@ -1516,13 +1636,13 @@ it.each([
 });
 
 
-it.each(["current", "other", "existing draft"])("hands held edits to the new-chat composer without submitting (%s workspace)", async mode => {
+it.each(["current", "other", "existing draft", "failed write", "failed prefill"])("hands held edits to the new-chat composer without submitting (%s)", async mode => {
   const edited = "x".repeat(3000);
   saveCodeDraft(location, { content: edited, baseVersion: text.version });
   const target = { id: "w", name: "Target", avatar: { content: "T", color: "#123456" } };
   const data: CodeTreeResponse = { ...tree, editAccess: "plan", canEdit: false };
   const api = mockApi({ data });
-  if (mode === "existing draft") {
+  if (mode === "existing draft" || mode === "failed write") {
     localStorage.setItem(draftKey("w", null), JSON.stringify({ text: "Earlier", attachments: [], savedAt: Date.now() }));
   }
   const submit = vi.fn();
@@ -1532,7 +1652,25 @@ it.each(["current", "other", "existing draft"])("hands held edits to the new-cha
     element: <SidebarProvider><AppCodePage loaderData={{ orgId: "o", workspaceId: "w", scriptName: "demo", appUrl: "https://demo.test", projectId: "id" }} /></SidebarProvider>,
   }, { path: "/chat", element: <p>New chat</p>, action: submit }]);
   render(<RouterProvider router={router} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Ask camelCode to make them" }));
+  const ask = await screen.findByRole("button", { name: "Ask camelCode to make them" });
+  if (mode === "failed write" || mode === "failed prefill") {
+    const notify = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Quota exceeded"); });
+    try {
+      fireEvent.click(ask);
+      await waitFor(() => expect(notify).toHaveBeenCalledWith("Couldn't open the chat with your request. Try again."));
+      expect(router.state.location.pathname).toBe("/");
+      expect(loadCodeDraft(location)?.content).toBe(edited);
+      expect(loadDraft("w", null)?.text).toBe(mode === "failed write" ? "Earlier" : undefined);
+      expect(ask).toBeInTheDocument();
+      expect(submit).not.toHaveBeenCalled();
+    } finally {
+      notify.mockRestore();
+      write.mockRestore();
+    }
+    return;
+  }
+  fireEvent.click(ask);
   if (mode === "other") {
     const dialog = await screen.findByRole("alertdialog", { name: "Switch workspace?" });
     expect(dialog).toHaveAccessibleDescription("This app belongs to a different workspace. Switch to Target to ask camelCode about it.");
@@ -1552,6 +1690,45 @@ it.each(["current", "other", "existing draft"])("hands held edits to the new-cha
   }
   expect(submit).not.toHaveBeenCalled();
   expect(loadCodeDraft(location)?.content).toBe(edited);
+});
+
+it("keeps the memory-only edits if a confirmed full-page handoff cannot be written", async () => {
+  const data = { ...tree };
+  mockApi({ data, put: () => {
+    Object.assign(data, { editAccess: "plan", canEdit: false });
+    return json({ code: "code_editing_requires_paid_plan" }, 403);
+  } });
+  const router = createMemoryRouter([{
+    path: "/", id: "routes/_app",
+    loader: () => ({ authState: { user: { id: "user" }, currentWorkspace: { id: "w" }, workspaces: [] } }),
+    element: <SidebarProvider><AppCodePage loaderData={{ orgId: "o", workspaceId: "w", scriptName: "demo", appUrl: "https://demo.test", projectId: "id" }} /></SidebarProvider>,
+  }, { path: "/chat", element: <p>New chat</p> }]);
+  render(<RouterProvider router={router} />);
+  await edit();
+  const notify = vi.spyOn(toast, "error").mockImplementation(() => 0);
+  const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Quota exceeded"); });
+  try {
+    fireEvent.click(button("Save"));
+    fireEvent.click(await screen.findByRole("button", { name: "Ask camelCode to make them" }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard edits" }));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("Couldn't open the chat with your request. Try again."));
+    expect(router.state.location.pathname).toBe("/");
+    fireEvent.click(button("Show edits"));
+    expect(screen.getByText("mine")).toBeInTheDocument();
+    const unload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+    write.mockRestore();
+    fireEvent.click(button("Ask camelCode to make them"));
+    const retry = await screen.findByRole("alertdialog");
+    fireEvent.click(within(retry).getByRole("button", { name: "Discard edits" }));
+    await screen.findByText("New chat");
+    expect(consumeComposerPrefill("w")).toContain("+mine");
+  } finally {
+    notify.mockRestore();
+    write.mockRestore();
+  }
 });
 
 it.each([

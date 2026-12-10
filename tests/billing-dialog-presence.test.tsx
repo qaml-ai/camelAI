@@ -1,10 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createMemoryRouter, RouterProvider } from "react-router";
+import { createMemoryRouter, Outlet, RouterProvider } from "react-router";
 import { AppSidebar } from "@/components/sidebar/app-sidebar";
 import { ProjectCodeView } from "@/components/project-code/project-code-view";
 import { clearCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
-import { SidebarProvider } from "@/components/ui/sidebar";
+import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { describe, expect, it, vi } from "vitest";
 import {
   BillingDialogPresenceProvider,
@@ -32,10 +32,14 @@ function showSidebar(pastDue = false, content = <UpgradeTrigger />) {
     element: <BillingDialogPresenceProvider>
       <SidebarProvider>
         <AppSidebar orgId="org" isOrgAdmin billingAccessMode="camel_free" billingStatus={pastDue ? "past_due" : "inactive"} />
-        {content}
+        <Outlet />
       </SidebarProvider>
     </BillingDialogPresenceProvider>,
-  }, { path: "/settings/organization/billing", element: <p>Billing settings</p> },
+    children: [
+      { index: true, element: content },
+      { path: "settings/organization/billing", element: <p>Billing settings</p> },
+    ],
+  },
   { path: "/api/billing/start-subscription", action: async ({ request }) => {
     checkout(Object.fromEntries(await request.formData()));
     return {};
@@ -120,6 +124,21 @@ describe("BillingDialogPresenceProvider", () => {
     fireEvent.click(screen.getByRole("button", { name }));
     await screen.findByText("Billing settings");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("closes the mobile sidebar after Fix payment opens billing settings", async () => {
+    vi.stubGlobal("innerWidth", 375);
+    try {
+      showSidebar(true, <SidebarTrigger />);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: "Toggle Sidebar" }));
+      const sheet = await screen.findByRole("dialog", { name: "Sidebar" });
+      await user.click(within(sheet).getByRole("button", { name: "Fix payment" }));
+      await screen.findByText("Billing settings");
+      await waitFor(() => expect(sheet).not.toBeInTheDocument());
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("opens the standard sidebar upgrade on Individual with its alternatives", async () => {

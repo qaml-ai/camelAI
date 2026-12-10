@@ -46,7 +46,7 @@ export const billingActionLabel = (access: "plan" | "payment") => access === "pl
 
 type CodeEditAccessProps = Access & {
   open: boolean;
-  openedBy: "click" | "typing" | null;
+  typingTarget: HTMLElement | null;
   onOpenChange(open: boolean): void;
   onSeePlans(returnFocus: HTMLElement | null): void;
   onFixPayment(): void;
@@ -54,12 +54,12 @@ type CodeEditAccessProps = Access & {
 };
 
 export function CodeEditAccess({
-  editAccess, canManageBilling, upgradeBillingMode, open, openedBy,
+  editAccess, canManageBilling, upgradeBillingMode, open, typingTarget,
   onOpenChange, onSeePlans, onFixPayment, onAskCamelCode,
 }: CodeEditAccessProps) {
   const id = useId();
   const editButton = useRef<HTMLButtonElement>(null);
-  const handingOffFocus = useRef(false);
+  const closeReason = useRef<"dismiss" | "action" | null>(null);
   const [hintOpen, setHintOpen] = useState(false);
   if (editAccess === "allowed") return null;
   if (editAccess === "role") {
@@ -77,12 +77,11 @@ export function CodeEditAccess({
 
   const copy = editAccessCopy({ editAccess, canManageBilling, upgradeBillingMode, canAskCamelCode: !!onAskCamelCode });
   function closeThen(action?: () => void) {
-    handingOffFocus.current = !!action;
+    closeReason.current = action ? "action" : "dismiss";
     setHintOpen(false);
     onOpenChange(false);
     action?.();
   }
-  const preserveFocus = openedBy === "typing" ? (event: Event) => event.preventDefault() : undefined;
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <span id={id + "-hint"} className="sr-only">{copy.hint}</span>
@@ -103,11 +102,12 @@ export function CodeEditAccess({
         className="w-72 gap-3 p-3 shadow-lg dark:bg-muted dark:ring-foreground/15"
         aria-labelledby={id + "-title"}
         aria-describedby={id + "-body"}
-        onOpenAutoFocus={preserveFocus}
+        onOpenAutoFocus={event => { if (typingTarget) event.preventDefault(); }}
+        onEscapeKeyDown={() => { closeReason.current = "dismiss"; }}
         onCloseAutoFocus={event => {
-          // An action can focus the composer or open another dialog as this one closes.
-          if (openedBy === "typing" || handingOffFocus.current) event.preventDefault();
-          handingOffFocus.current = false;
+          if (typingTarget || closeReason.current === "action") event.preventDefault();
+          if (closeReason.current === "dismiss") typingTarget?.focus();
+          closeReason.current = null;
         }}
       >
         <PopoverHeader className="gap-1.5">

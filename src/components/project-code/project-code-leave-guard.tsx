@@ -1,8 +1,8 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 
-type Registration = { dirty: boolean; requestLeave(): Promise<boolean> };
+type Registration = { dirty: boolean; requestLeave(beforeDiscard?: () => boolean): Promise<boolean> };
 const guardContext = createContext({
-  confirmLeave: async () => true,
+  confirmLeave: async (_beforeDiscard?: () => boolean) => true,
   register:
     (_view: Registration): (() => void) =>
     () => {},
@@ -12,7 +12,7 @@ export function ProjectCodeLeaveGuardProvider({ children }: { children: ReactNod
   const active = useRef<Registration | null>(null);
   const guard = useMemo(
     () => ({
-      confirmLeave: async () => !active.current?.dirty || active.current.requestLeave(),
+      confirmLeave: async (beforeDiscard?: () => boolean) => !active.current?.dirty || active.current.requestLeave(beforeDiscard),
       register(view: Registration) {
         active.current = view;
         return () => {

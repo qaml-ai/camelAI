@@ -5,6 +5,7 @@ import { getCamelCodeAllowancePlan } from "@/lib/camel-code-allowance";
 import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import type { Organization } from "@/types";
+import { projectChangedMessage } from "@/lib/project-code";
 import { requireWorkspaceAccess, type WorkspaceAccessAuth } from "./workspaces.utils";
 import { recordObservabilityEvent } from "../../../workers/main/src/observability";
 import type { WorkspaceFilesystemClient } from "../../../workers/main/src/workspace-filesystem-do";
@@ -69,7 +70,7 @@ export function fileError(code: "invalid_content" | "invalid_notebook" | "busy" 
     return codeJson({ code, error: "This file is busy saving other changes. Try again in a moment." }, 429, { "Retry-After": "2" });
   }
   if (code === "project_changed") {
-    return codeJson({ error: "This project was deleted and recreated since you opened it, so your edits can't be saved here.", code }, 409);
+    return codeJson({ error: projectChangedMessage, code }, 409);
   }
   if (code === "storage_error") {
     return codeJson({ error: "This file's storage is inconsistent, so it can't be opened or saved here.", code }, 409);

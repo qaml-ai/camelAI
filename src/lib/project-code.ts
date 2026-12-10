@@ -53,6 +53,7 @@ export type CodeTreeNode = Pick<CodeTreeEntry, "path" | "type" | "size"> & {
 };
 
 export type CodeProject = { id: string; name: string; createdAt: string };
+export const projectChangedMessage = "This project was deleted and recreated since you opened it, so your edits can't be saved here.";
 export type AppProjectResponse = { project: CodeProject | null };
 export type CodeApiError = { error?: string; code?: string; currentVersion?: string; limit?: number };
 export type CodeTreeResponse = {
@@ -330,7 +331,7 @@ type CodeFileAction =
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
   | ({ type: "save_success" } & Omit<CodeSaveResponse, "path">)
-  | { type: "save_project_changed"; message: string }
+  | { type: "save_project_changed"; message: string; detachedEdits?: string }
   | { type: "save_conflict"; currentVersion: string }
   | { type: "save_error"; message: string; retryable: boolean }
   | { type: "compare_open"; latest: CodeTextFile }
@@ -428,8 +429,8 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
         problem: { kind: "conflict", currentVersion: action.currentVersion },
       };
     case "save_deleted":
-    case "save_project_changed":
-      return {
+    case "save_project_changed": {
+      const failed: CodeFileState = {
         ...state,
         saving: false,
         savingContent: undefined,
@@ -438,6 +439,18 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
           ? { kind: "project_changed", message: action.message }
           : { kind: "deleted" },
       };
+      if (action.type !== "save_project_changed" || action.detachedEdits === undefined) return failed;
+      // A copy from a replaced project has no base version in the current project.
+      return {
+        ...failed,
+        status: "ready",
+        draft: action.detachedEdits,
+        baseVersion: null,
+        dirty: true,
+        heldDraft: null,
+        restoredDraft: false,
+      };
+    }
     case "save_error":
       return {
         ...state,

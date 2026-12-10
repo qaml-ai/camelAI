@@ -125,6 +125,18 @@ describe('deployed-app Set-Cookie filtering', () => {
     stripPlatformAuthMaterial(headers, APP_HOST);
     expect(headers.get('Cookie')).toBe('app=keep');
   });
+
+  it('strips every platform cookie name, including ones a newer dispatcher sets', () => {
+    // A browser signed in on a newer dispatcher still sends its cookies here
+    // after a rollback; none of them may reach app code.
+    const headers = new Headers({
+      Cookie: 'app=keep; __Host-chiridion_run_session=bearer; chiridion_run_session=legacy; ' +
+        '__Host-chiridion_app_signin=nonce; __Secure-Chiridion_Future=x; chiridion_app=keep-not; ' +
+        'camelai_agent_preview=token; my_chiridion_note=keep',
+    });
+    stripPlatformAuthMaterial(headers, APP_HOST);
+    expect(headers.get('Cookie')).toBe('app=keep; my_chiridion_note=keep');
+  });
 });
 
 describe('parseAcceptMediaRanges', () => {

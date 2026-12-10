@@ -62,6 +62,7 @@ import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker
 import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
 import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
 import { recordObservabilityEvent } from '../../main/src/observability';
+import { kvBindingProps } from '../../main/src/kv-virtual-namespace';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
@@ -329,7 +330,7 @@ function addVirtualServiceBinding(
   }
   if (entrypoint === 'KVVirtualNamespace') {
     if (!exports.KVVirtualNamespace) throw new Error('KVVirtualNamespace is not exported');
-    result[binding.name] = exports.KVVirtualNamespace({ props });
+    result[binding.name] = exports.KVVirtualNamespace({ props: kvBindingProps(props) });
     return;
   }
   if (entrypoint === 'AssetsVirtualBinding') {

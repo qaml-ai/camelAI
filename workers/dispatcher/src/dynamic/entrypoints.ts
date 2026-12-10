@@ -396,6 +396,7 @@ export class QuotaReporter extends WorkerEntrypoint<EntrypointsEnv, QuotaReporte
 
 export interface CodemodeLoaderProxyProps {
   dispatchScriptName: string;
+  appInstanceId?: string;
   orgId: string;
 }
 
@@ -467,7 +468,8 @@ function spawnCodemodeWorker(
   if (!id && typeof loader.load === 'function') {
     return loader.load(code);
   }
-  const scopedId = `cm:${dispatchScriptName}:${id ?? crypto.randomUUID()}`;
+  const app = id != null && props?.appInstanceId ? `${dispatchScriptName}@${props.appInstanceId}` : dispatchScriptName;
+  const scopedId = `cm:${app}:${id ?? crypto.randomUUID()}`;
   return loader.get(scopedId, () => code);
 }
 

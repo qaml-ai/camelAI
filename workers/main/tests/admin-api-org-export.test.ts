@@ -6,11 +6,12 @@ import { allowedExportR2Key, exportCursor, readExportCursor, redactExportConfig,
 import type { Env } from '../src/types';
 import type { WorkspaceFilesystemEnv } from '../src/workspace-filesystem-do';
 import { WorkspaceFilesystemDO } from '../src/workspace-filesystem-do';
+import { createOrg, createUser, type TestEnv } from './test-helpers';
 
 const env = cloudflareEnv as unknown as Env & { WORKSPACE_CRON: NonNullable<Env['WORKSPACE_CRON']> };
 
 const manifest = { org: { id: 'org-a', name: 'A', slug: 'a' }, record_sets: [] };
-function fixture() {
+function fixture(orgId = 'org-a', appInstanceId?: string) {
   const ownership = vi.fn(async (kind: string, id: string) => {
     if (kind === 'workspace' && id === 'ws-a') return { id };
     if (kind === 'thread' && ['thread-a', 'thread-v2', 'thread-do'].includes(id)) {
@@ -21,7 +22,7 @@ function fixture() {
           : null;
       return { id, workspace_id: 'ws-a', runtime };
     }
-    if (kind === 'app' && id === 'app-a') return { script_name: id, workspace_id: 'ws-a' };
+    if (kind === 'app' && id === 'app-a') return { script_name: id, workspace_id: 'ws-a', app_instance_id: appInstanceId };
     return null;
   });
   const org = { readOrgExportManifest: vi.fn(async () => manifest), readOrgExportOwnership: ownership,
@@ -35,7 +36,7 @@ function fixture() {
   const namespace = (stub: object) => ({ idFromName: (id: string) => `do-${id}`, get: vi.fn(() => stub) });
   const testEnv = { ORG: namespace(org), WORKSPACE_FS: namespace(fs), CHAT_THREAD: namespace(chat), APP_KV: kv, R2_BUCKET: r2, ADMIN_API_KEY: 'test-key', AGENT_RUNTIME_URL: 'https://runtime.invalid', AGENT_RUNTIME_API_TOKEN: 'runtime-secret', AGENT_RUNTIME_V2_API_TOKEN: 'v2-secret' } as unknown as Env;
   async function request(endpoint: string, method = 'GET', key = 'test-key') {
-    const req = new Request(`http://local/api/admin/org-export/org-a${endpoint}`, { method, headers: { Authorization: `Bearer ${key}` } });
+    const req = new Request(`http://local/api/admin/org-export/${orgId}${endpoint}`, { method, headers: { Authorization: `Bearer ${key}` } });
     return (await handleAdminApi({ req, env: testEnv, ctx: {} as ExecutionContext, url: new URL(req.url), match: [''] }))!;
   }
   return { request, org, fs, r2, chat, kv, testEnv };
@@ -138,9 +139,29 @@ describe('org export scope', () => {
       { headers: { Authorization: 'Bearer runtime-secret' }, redirect: 'manual' },
     );
   });
-  it('reads app virtual KV with the dispatch script prefix and includes binary values', async () => {
-    const f = fixture(); expect(await (await f.request('/workspaces/ws-a/apps/app-a/kv')).json()).toMatchObject({ items: [{ key: 'default/key', value_base64: btoa('value') }] });
+  it.each([
+    { account: 'hosted', instance: undefined },
+    { account: 'selfhost', instance: 'instance-a' },
+  ])('reads $account app KV with the name-only prefix when the instance is $instance', async ({ account, instance }) => {
+    const f = fixture('org-a', instance);
+    f.testEnv.CF_ACCOUNT_ID = account;
+    expect(await (await f.request('/workspaces/ws-a/apps/app-a/kv')).json()).toMatchObject({ items: [{ key: 'default/key', value_base64: btoa('value') }] });
     expect(f.kv.list).toHaveBeenCalledWith({ prefix: 'selfhost:user-kv/ws-a/app-a--a/', limit: 1 });
+  });
+  it('exports only the current instance and preserves namespace-relative keys', async () => {
+    const bindings = env as unknown as TestEnv;
+    const { userId } = await createUser(bindings, `export-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
+    const { org, defaultWorkspaceId } = await createOrg(bindings, 'Export Org', userId);
+    const stub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+    const app = await stub.registerWorkerScript('app-a', defaultWorkspaceId, userId);
+    expect(app.app_instance_id).toBeTruthy();
+    const prefix = `selfhost:user-kv/${defaultWorkspaceId}/app-a--${org.slug}@${app.app_instance_id}/`;
+    const f = fixture(org.id);
+    f.testEnv.ORG = env.ORG;
+    f.kv.list.mockResolvedValue({ keys: [{ name: `${prefix}default/key` }], list_complete: true });
+    const response = await f.request(`/workspaces/${defaultWorkspaceId}/apps/app-a/kv`);
+    expect(await response.json()).toMatchObject({ items: [{ key: 'default/key', value_base64: btoa('value') }] });
+    expect(f.kv.list).toHaveBeenCalledWith({ prefix, limit: 1 });
   });
 });
 

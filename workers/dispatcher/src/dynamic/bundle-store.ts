@@ -14,6 +14,7 @@ import {
 import { recordErrorEvent, recordObservabilityEvent, type ObservabilityEnv } from '../../../main/src/observability';
 import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
+import { kvBindingProps } from '../../../main/src/kv-virtual-namespace';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import { retryDynamicR2Read } from './r2-read';
@@ -163,7 +164,10 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
+  appInstanceId?: string,
 ): Promise<ManagedAppEnvVar[]> {
+  // Imported secrets belong to the legacy app that owned this name.
+  if (appInstanceId) return [];
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
   if (!hasRedactedSecret) return [];
@@ -349,9 +353,10 @@ export async function loadManagedEnvOverlay(
   scriptName: string,
   envVersion = 0,
   dispatchScriptName = scriptName,
+  appInstanceId?: string,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   if (!env.ORG) return { vars: [], envHash: '0' };
-  const cacheKey = `${orgId}:${scriptName}:${envVersion}`;
+  const cacheKey = `${orgId}:${scriptName}:${envVersion}${appInstanceId ? `@${appInstanceId}` : ''}`;
   const now = Date.now();
   const cached = envVarCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
@@ -452,10 +457,11 @@ export async function loadDynamicEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'scriptName' | 'bindings'>,
   envVersion = 0,
+  appInstanceId?: string,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
-    loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName),
-    loadMigratedSecretsOverlay(env, record),
+    loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName, appInstanceId),
+    loadMigratedSecretsOverlay(env, record, appInstanceId),
   ]);
   const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars);
 
@@ -626,6 +632,7 @@ function buildVirtualBindingsEnv(
   record: DynamicWorkerBundleRecord,
   exports: DynamicRuntimeExports,
   preferBroker: boolean,
+  appInstanceId?: string,
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   const allowedR2Buckets = extractAllowedR2Buckets(record.bindings);
@@ -641,13 +648,12 @@ function buildVirtualBindingsEnv(
       const entrypoint = typeof binding.entrypoint === 'string' ? binding.entrypoint : '';
       const factory = resolveServiceFactory(entrypoint, exports, preferBroker);
       if (factory) {
-        const effectiveProps = APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)
-          ? {
-              ...props,
-              ...(appId ? { appId } : {}),
-              allowedR2Buckets,
-            }
-          : props;
+        let effectiveProps = props;
+        if (entrypoint === 'KVVirtualNamespace') {
+          effectiveProps = kvBindingProps(props, appInstanceId);
+        } else if (APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)) {
+          effectiveProps = { ...props, ...(appId ? { appId } : {}), allowedR2Buckets };
+        }
         result[binding.name] = factory({ props: effectiveProps });
       }
       continue;
@@ -662,11 +668,11 @@ function buildVirtualBindingsEnv(
       });
     } else if (binding.type === 'kv_namespace' && exports.KVVirtualNamespace) {
       result[binding.name] = exports.KVVirtualNamespace({
-        props: {
+        props: kvBindingProps({
           workspaceId: record.workspaceId,
           appId: record.appId,
           namespaceId: typeof binding.namespace_id === 'string' ? binding.namespace_id : binding.name,
-        },
+        }, appInstanceId),
       });
     } else if (binding.type === 'assets' && exports.AssetsVirtualBinding) {
       result[binding.name] = exports.AssetsVirtualBinding({
@@ -755,7 +761,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
 
     const dynamicEnv: Record<string, unknown> = {
       ...buildPlainAndBlobEnv(record, managedOverlay),
-      ...buildVirtualBindingsEnv(record, exports, preferBroker),
+      ...buildVirtualBindingsEnv(record, exports, preferBroker, appInstanceId),
       __CHIRIDION_APP_ID: record.dispatchScriptName,
       __CHIRIDION_DO_BINDINGS: record.doBindings,
       __CHIRIDION_QUOTA_TIER: quotaTier,
@@ -800,6 +806,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       dynamicEnv.__CHIRIDION_CODEMODE_PROXY = exports.CodemodeLoaderProxy({
         props: {
           dispatchScriptName: record.dispatchScriptName,
+          ...(appInstanceId ? { appInstanceId } : {}),
           orgId: record.orgId,
         },
       });

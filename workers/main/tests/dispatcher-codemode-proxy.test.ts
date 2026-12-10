@@ -7,19 +7,29 @@ const spec: CodemodeWorkerSpec = {
   modules: { 'index.js': 'export default {}' },
 };
 
-function setup(entrypoint: Record<string, unknown>) {
+function setup(entrypoint: Record<string, unknown>, appInstanceId?: string) {
   const tasks: Promise<unknown>[] = [];
   const disposeEntrypoint = vi.fn();
   const disposeWorker = vi.fn();
   const ep = Object.defineProperty({ ...entrypoint }, Symbol.dispose, { value: disposeEntrypoint });
   const worker = Object.defineProperty({ getEntrypoint: vi.fn(() => ep) }, Symbol.dispose, { value: disposeWorker });
+  const get = vi.fn(() => worker);
   const proxy: CodemodeLoaderProxy = Object.create(CodemodeLoaderProxy.prototype, {
-    ctx: { value: { props: { dispatchScriptName: 'demo--acme85', orgId: 'org-1' }, waitUntil: (task: Promise<unknown>) => { tasks.push(task); } } },
-    env: { value: { USER_APP_LOADER: { get: vi.fn(() => worker) } } },
+    ctx: { value: { props: { dispatchScriptName: 'app--acme', orgId: 'org-1', appInstanceId }, waitUntil: (task: Promise<unknown>) => { tasks.push(task); } } },
+    env: { value: { USER_APP_LOADER: { get } } },
   });
   const settled = async () => { await Promise.allSettled(tasks.splice(0)); };
-  return { proxy, disposeEntrypoint, disposeWorker, tasks, settled };
+  return { proxy, get, disposeEntrypoint, disposeWorker, tasks, settled };
 }
+
+it.each([
+  { instance: 'instance-1', expected: 'cm:app--acme@instance-1:named' },
+  { instance: undefined, expected: 'cm:app--acme:named' },
+])('uses $expected for a named nested worker', async ({ instance, expected }) => {
+  const { proxy, get } = setup({ evaluate: () => 42 }, instance);
+  await proxy.invokeEntrypoint('named', spec, undefined, 'evaluate', []);
+  expect(get).toHaveBeenCalledExactlyOnceWith(expected, expect.any(Function));
+});
 
 describe('CodemodeLoaderProxy result lifetime', () => {
   it('copies a data result and releases the nested stubs right away', async () => {

@@ -2,6 +2,7 @@ import { bytesToBase64 } from './base64-codec';
 
 export const APP_AGENT_TOOLS_PATH = '/__camelai/agent-tools';
 export const AGENT_TOOL_IDENTITY_HEADER = 'x-camelai-agent-identity';
+export const APP_AGENT_RESERVED_CONTEXT_KEYS = ['org', 'workspace', 'app', 'key', 'billing', 'thread'];
 
 export interface AgentToolIdentity {
   agent: string;

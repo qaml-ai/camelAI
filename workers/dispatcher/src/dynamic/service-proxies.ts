@@ -32,6 +32,7 @@ export interface TenantServiceProps {
   workspaceId: string;
   userId?: string;
   appId?: string;
+  appInstanceId?: string | null;
   allowedR2Buckets?: readonly string[];
 }
 
@@ -53,6 +54,9 @@ async function callDynamicBroker(
     ...(ctx.props.userId ? { userId: ctx.props.userId } : {}),
     ...(typeof ctx.props.appId === 'string' && ctx.props.appId
       ? { appId: ctx.props.appId }
+      : {}),
+    ...(typeof ctx.props.appInstanceId === 'string' && ctx.props.appInstanceId
+      ? { appInstanceId: ctx.props.appInstanceId }
       : {}),
     ...(Array.isArray(ctx.props.allowedR2Buckets)
       ? { allowedR2Buckets: ctx.props.allowedR2Buckets }

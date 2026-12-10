@@ -115,6 +115,7 @@ import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { SCRIPT_PREFIX } from "../types";
 import { selfhostAssetsKey } from "../selfhost-assets-registry";
 import {
+  APP_ENV_INSTANCE_MISMATCH,
   orgBillingToQuotaTier,
   type AppQuotaTier,
   type DynamicWorkerRegistryFields,
@@ -2877,7 +2878,11 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       this.sql.exec("CREATE INDEX IF NOT EXISTS idx_workspace_skills_workspace ON workspace_skills(workspace_id, name)");
     }
 
-    const CURRENT_SCHEMA_VERSION = 59;
+    if (version < 60) {
+      this.ensureColumn("worker_scripts", "storage_scope", "TEXT");
+    }
+
+    const CURRENT_SCHEMA_VERSION = 60;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -3408,7 +3413,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     const set = kind === "workspace" ? "workspaces" : kind === "thread" ? "threads" : "apps";
     const [table, fields] = ORG_EXPORT_SETS[set];
     const row = readExportRecord(this.ctx.storage.sql, table, kind === "app" ? "script_name" : "id", id,
-      kind === "app" ? `${fields} app_instance_id` : fields);
+      kind === "app" ? `${fields} app_instance_id storage_scope` : fields);
     if (row && kind === "thread") row.runtime = readExportRecord(this.ctx.storage.sql, "thread_runtime", "thread_id", id, "agent_id runtime_version model created_at updated_at");
     return row;
   }
@@ -6784,10 +6789,13 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
 
     const isPublic = true;
     const instanceId = crypto.randomUUID();
+    // The self-host runner addresses KV and facets by dispatch name and needs its own change.
+    const storageScope = isSelfhostRuntime(this.env) ? null : "instance";
     this.sql.exec(
-      "INSERT INTO worker_scripts (script_name, app_instance_id, workspace_id, created_by, created_at, updated_at, is_public, config_path, project_id, commit_sha, artifact_cache_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO worker_scripts (script_name, app_instance_id, storage_scope, workspace_id, created_by, created_at, updated_at, is_public, config_path, project_id, commit_sha, artifact_cache_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       scriptName,
       instanceId,
+      storageScope,
       workspaceId,
       createdBy,
       now,
@@ -7131,8 +7139,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   // Call under withAppRegistryLock. Only legacy apps without a SQL snapshot
   // use KV as the base record.
   private async readAppRegistry(scriptName: string, kvKey: string): Promise<AppRegistryRecord | null> {
-    const row = this.sql.exec<{ registry_json: string | null; app_instance_id: string | null }>(
-      "SELECT registry_json, app_instance_id FROM worker_scripts WHERE script_name = ?",
+    const row = this.sql.exec<{ registry_json: string | null; app_instance_id: string | null; storage_scope: string | null }>(
+      "SELECT registry_json, app_instance_id, storage_scope FROM worker_scripts WHERE script_name = ?",
       scriptName,
     ).one();
     const raw = await this.env.APP_KV.get(kvKey);
@@ -7149,7 +7157,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     }
     // A reused name can still resolve to the previous instance's bundle in KV.
     // Never copy its fields into a registry record carrying the new instance ID.
-    if (kvRecord && (kvRecord.app_instance_id ?? null) !== row.app_instance_id) kvRecord = null;
+    if (kvRecord && ((kvRecord.app_instance_id ?? null) !== row.app_instance_id ||
+      (kvRecord.storage_scope ?? null) !== row.storage_scope)) kvRecord = null;
     if (!row.registry_json) return kvRecord;
 
     const record = JSON.parse(row.registry_json) as AppRegistryRecord;
@@ -7171,10 +7180,10 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     kvKey: string,
     record: AppRegistryRecord,
   ): Promise<void> {
-    const { app_instance_id } = this.sql.exec<{ app_instance_id: string | null }>(
-      "SELECT app_instance_id FROM worker_scripts WHERE script_name = ?", scriptName,
+    const { app_instance_id, storage_scope } = this.sql.exec<{ app_instance_id: string | null; storage_scope: string | null }>(
+      "SELECT app_instance_id, storage_scope FROM worker_scripts WHERE script_name = ?", scriptName,
     ).one();
-    const value = JSON.stringify({ ...record, app_instance_id: app_instance_id ?? undefined });
+    const value = JSON.stringify({ ...record, app_instance_id: app_instance_id ?? undefined, storage_scope: storage_scope ?? undefined });
     await this.env.APP_KV.put(kvKey, value);
     this.sql.exec(
       "UPDATE worker_scripts SET registry_json = ? WHERE script_name = ?",
@@ -7895,10 +7904,17 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   async getAppEnvVarsForDeploy(
     scriptName: string,
     capability: DoRpcCapability,
+    expectedInstanceId?: string | null,
   ): Promise<AppEnvVarForDeploy[]> {
     // Returns PLAINTEXT secrets: only the dispatcher (which holds
     // DO_RPC_CAPABILITY_KEY) may call this.
     await assertDoRpcCapability(this.env, "OrgDO.getAppEnvVarsForDeploy", capability);
+    if (expectedInstanceId !== undefined) {
+      const [row] = this.sql.exec<{ app_instance_id: string | null }>(
+        "SELECT app_instance_id FROM worker_scripts WHERE script_name = ?", scriptName,
+      ).toArray();
+      if ((row?.app_instance_id ?? null) !== expectedInstanceId) throw new Error(APP_ENV_INSTANCE_MISMATCH);
+    }
     this.ensureWorkerScriptEnvVarsTable();
     const rows = this.sql
       .exec<{ key: string; value_encrypted: string; is_secret: number }>(

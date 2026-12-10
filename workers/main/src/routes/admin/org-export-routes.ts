@@ -3,7 +3,7 @@ import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { openApi } from 'hono-zod-openapi';
 import { z } from 'zod';
-import { isSelfhostRuntime } from '../../../../../src/lib/selfhost-runtime.js';
+import { appStorageInstanceId } from '../../dynamic-worker-registry.js';
 import type { Env } from '../../types.js';
 import type { ChatEnv } from '../../chat-thread/types.js';
 import type { OrgDO } from '../../identity/org-do.js';
@@ -253,9 +253,7 @@ orgExportRoutes.get(`${base}/r2/object`, openApi({ summary: 'Stream one scoped R
 orgExportRoutes.get(`${base}/workspaces/:workspaceId/apps/:scriptName/kv`, openApi({ summary: 'App virtual KV values, base64 encoded (one value per page to bound memory)', request: { query: z.object({ cursor: z.string().max(8192).optional() }) }, responses: responseSchema }), async c => {
   const row = await app(c), q = c.req.valid('query');
   const slug = segment(String((c.get('exportManifest').org as ExportRow).slug));
-  // Self-host app KV is not instance-scoped yet.
-  const appInstanceId = isSelfhostRuntime(c.env) ? undefined : row.app_instance_id;
-  const prefix = appKvPrefix(String(row.workspace_id), `${row.script_name}--${slug}`, appInstanceId);
+  const prefix = appKvPrefix(String(row.workspace_id), `${row.script_name}--${slug}`, appStorageInstanceId(row));
   const after = cursor(`kv:${prefix}`, q.cursor);
   const page = await c.env.APP_KV.list({ prefix, limit: 1, ...(after ? { cursor: after } : {}) });
   const next = page.list_complete ? null : exportCursor(`kv:${prefix}`, page.cursor);

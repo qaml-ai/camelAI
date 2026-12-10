@@ -218,7 +218,7 @@ describe("POST /agent-runtime/events/v2", () => {
     const event = { type: "usage.recorded", tenantId: tenant, id: eventId(), createdAt: Date.now(),
       data: { agentId: "agt_app", actor: "visitor", model: "azure/gpt-6.1-terra", kind: "response",
         input: 10, output: 20, cost: { usd: 0.15, source: "catalog" },
-        context: { ...metadata, app, billing: "hosted" },
+        context: { ...metadata, app: `${app}@${crypto.randomUUID()}`, billing: "hosted" },
       },
     };
     const send = async (body: object) => (await handleAgentRuntimeV2Events({ req: await signedRequest(body), env: configured })).status;

@@ -16,6 +16,7 @@ import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
 import {
+  appStorageInstanceId,
   dynamicDoAliasKey,
   type AppQuotaTier,
   type DynamicWorkerBundleRecord,
@@ -63,6 +64,9 @@ import { hasPersistedNameLookupMarker, lookupImportedNameHex, type PersistedName
 const META_IDENTITY_KEY = '__chiridion_meta:identity';
 const META_TENANT_SERVED_KEY = '__chiridion_meta:tenant_served';
 const META_TENANT_ACTIVITY_KEY = '__chiridion_meta:tenant_activity';
+const META_REGISTRY_MISS_SINCE_KEY = '__chiridion_meta:registry_miss_since';
+const REGISTRY_MISS_GRACE_MS = 10 * 60_000;
+const REGISTRY_MISS_RECHECK_MS = 60_000;
 // Completed imports may have placed their main facet at a different physical
 // address. These immutable records are data-format compatibility, not migration
 // control: no new aliases are discovered, claimed, or written here.
@@ -190,6 +194,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private bundleReads?: Map<string, BundleRead>;
   private bundleLoads?: Map<string, Promise<DynamicWorkerBundleRecord | null>>;
   private activeFacetConfig: { key: string; missingBundle?: WorkerBundleNotFoundError } | null = null;
+  /** Bumped whenever the tenant sets or deletes its alarm; a registry-miss retry only stands in for an unchanged one. */
+  private tenantAlarmRevision = 0;
 
   readPersistedFacetRoute(): PersistedFacetRoute | null {
     const route = this.ctx.storage.kv.get<PersistedFacetRoute>(PERSISTED_HEX_ROUTE_KEY)
@@ -497,20 +503,42 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
   }
 
+  private clearRegistryMissSince(): void {
+    if (this.ctx.storage.kv.get(META_REGISTRY_MISS_SINCE_KEY) !== undefined) {
+      this.ctx.storage.kv.delete(META_REGISTRY_MISS_SINCE_KEY);
+    }
+  }
+
   private async resolveAppAndBundle<T>(
     identity: SupervisorIdentity,
     run: (app: ResolvedApp) => Promise<T>,
     onMissing: () => T,
+    source?: 'alarm',
   ): Promise<T> {
+    const alarmRevision = this.tenantAlarmRevision;
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
     // An old object's alarm must never run replacement code against its storage.
-    if ((accessInfo?.app_instance_id || undefined) !== identity.appInstanceId) return onMissing();
+    if (!accessInfo || appStorageInstanceId(accessInfo) !== identity.appInstanceId) {
+      // The tenant may have set or deleted its alarm during the registry read.
+      if (source === 'alarm' && alarmRevision === this.tenantAlarmRevision && await this.ctx.storage.getAlarm() === null) {
+        const now = Date.now();
+        const since = this.ctx.storage.kv.get<number>(META_REGISTRY_MISS_SINCE_KEY);
+        if (now - (since ?? now) < REGISTRY_MISS_GRACE_MS) {
+          if (since === undefined) this.ctx.storage.kv.put(META_REGISTRY_MISS_SINCE_KEY, now);
+          await this.ctx.storage.setAlarm(now + REGISTRY_MISS_RECHECK_MS);
+        } else {
+          this.ctx.storage.kv.delete(META_REGISTRY_MISS_SINCE_KEY);
+        }
+      }
+      return onMissing();
+    }
+    if (source === 'alarm') this.clearRegistryMissSince();
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
     // is what the calling isolate was booted from (or what a request last reported) and
     // is only a fallback for records without one (local runs): a DO
     // that is woken by alarms alone never sees another request header, so pinning its
     // stored key here would keep it on the pre-redeploy bundle indefinitely.
-    const effectiveBundleKey = accessInfo?.bundle_r2_key || identity.bundleR2Key;
+    const effectiveBundleKey = accessInfo.bundle_r2_key || identity.bundleR2Key;
     if (!effectiveBundleKey) return onMissing();
     const runWithMeta = async (bundleMeta: BundleMeta) => {
       try {
@@ -556,32 +584,21 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   private resolveAccess(
     identity: SupervisorIdentity,
-    accessInfo: WorkerAccessInfo | null,
+    accessInfo: WorkerAccessInfo,
     bundleMeta: BundleMeta,
   ): ResolvedApp {
-    const { bundleR2Key, orgId, orgSlug, bundleSha } = bundleMeta;
-    const effectiveAccess: WorkerAccessInfo = accessInfo
-      ? {
-          ...accessInfo,
-          runtime_mode: 'dynamic',
-          bundle_r2_key: bundleR2Key,
-          quota_tier: resolveAppQuotaTier(accessInfo.quota_tier, this.env, identity.dispatchScriptName, accessInfo.org_slug ?? orgSlug),
-          ...(identity.envVersion !== undefined ? { env_version: identity.envVersion } : {}),
-        }
-      : {
-          is_public: false,
-          org_id: orgId,
-          org_slug: orgSlug,
-          runtime_mode: 'dynamic',
-          bundle_r2_key: bundleR2Key,
-          bundle_sha: bundleSha,
-          quota_tier: resolveAppQuotaTier(identity.quotaTier, this.env, identity.dispatchScriptName, orgSlug),
-          env_version: identity.envVersion ?? 0,
-        };
+    const quotaTier = resolveAppQuotaTier(accessInfo.quota_tier, this.env, identity.dispatchScriptName, accessInfo.org_slug ?? bundleMeta.orgSlug);
+    const effectiveAccess: WorkerAccessInfo = {
+      ...accessInfo,
+      runtime_mode: 'dynamic',
+      bundle_r2_key: bundleMeta.bundleR2Key,
+      quota_tier: quotaTier,
+      ...(identity.envVersion !== undefined ? { env_version: identity.envVersion } : {}),
+    };
     return {
       accessInfo: effectiveAccess,
       bundleMeta,
-      quotaTier: resolveAppQuotaTier(effectiveAccess.quota_tier, this.env, identity.dispatchScriptName, effectiveAccess.org_slug),
+      quotaTier,
     };
   }
 
@@ -649,7 +666,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, identity.appInstanceId),
+      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, accessInfo.app_instance_id ?? null),
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 
@@ -1059,7 +1076,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           );
         }
       });
-    }, () => undefined);
+    }, () => undefined, 'alarm');
   }
 
   /**
@@ -1114,6 +1131,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     await this.ctx.storage.setAlarm(targetTime, options);
+    // Only a set that took effect replaces the chain: a pending retry sees it through getAlarm() meanwhile.
+    this.tenantAlarmRevision += 1;
+    this.clearRegistryMissSince();
   }
 
   async getFacetAlarm(options?: DurableObjectGetAlarmOptions): Promise<number | null> {
@@ -1125,6 +1145,9 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (identity && await this.resolvePersistedFacetIdentity(identity) !== identity) {
       throw new Error('Dynamic Worker facet address has moved');
     }
+    // Before the delete: getAlarm() can't tell an explicit delete from ordinary delivery.
+    this.tenantAlarmRevision += 1;
+    this.clearRegistryMissSince();
     await this.ctx.storage.deleteAlarm(options);
   }
 

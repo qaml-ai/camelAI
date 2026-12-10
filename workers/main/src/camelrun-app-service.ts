@@ -2,11 +2,14 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { v2RuntimeConfigured } from "../../../src/lib/agent-runtime-shared";
 import {
   CAMELRUN_APP_TIMEOUT_MS,
+  appAgentContextApp,
+  appAgentKeyPrefix,
   camelRunUnavailableResponse,
   matchCamelRunAppRoute,
   type AppAgentOperation,
 } from "./camelrun-app-routes";
 import { getWorkspaceModelPickerStateForOrg, selectNewThreadModel } from "../../../src/lib/chat-do.server";
+import { APP_AGENT_RESERVED_CONTEXT_KEYS } from "./app-agent-tools";
 import { checkHostedModelAccess, HostedModelAccessDenied, type AIVirtualBindingProps } from "./ai-virtual-binding";
 import { HostedModelFallbackRequiredError } from "./chat-thread/pi-model-config";
 import { orgKeyScope, v2BedrockRuntimeKeyScope } from "./agent-runtime/key-scopes";
@@ -54,11 +57,10 @@ const runFields = [
   "outcome",
 ];
 const builtins = ["files", "codemode", "images", "web_search", "web_fetch", "human", "tool_search"];
-const reserved = ["org", "workspace", "app", "key", "billing", "thread"];
 
 type Fields = Record<string, unknown>;
-type Props = AIVirtualBindingProps & { appId?: string };
-type Scope = Pick<VirtualServiceScope<Env, Props>, "env" | "props">;
+export type CamelRunAppServiceProps = AIVirtualBindingProps & { appId?: string; appInstanceId?: string | null };
+type Scope = Pick<VirtualServiceScope<Env, CamelRunAppServiceProps>, "env" | "props">;
 type Billing = "hosted" | "byok";
 
 class Refusal extends Error {
@@ -138,7 +140,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
   validateFields(identity, ["subject", "context"], code);
   const custom = identity.context === undefined ? {} : identity.context;
   if (!isObject(custom)) invalid("toolIdentity.context must be an object.", code);
-  for (const field of reserved) {
+  for (const field of APP_AGENT_RESERVED_CONTEXT_KEYS) {
     if (Object.hasOwn(custom, field)) invalid(`toolIdentity.context.${field} is reserved by camelAI.`, code);
   }
   if (identity.subject !== undefined && (typeof identity.subject !== "string" || !identity.subject.trim())) {
@@ -156,7 +158,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
   }
   const {
     env,
-    props: { orgId, workspaceId, appId, userId },
+    props: { orgId, workspaceId, appId, appInstanceId, userId },
   } = scope;
   const picker = await getWorkspaceModelPickerStateForOrg(env, orgId, workspaceId);
   const requested = body.model === undefined ? picker.defaultModel : body.model;
@@ -202,7 +204,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
         ...custom,
         org: orgId,
         workspace: workspaceId,
-        app: appId,
+        app: appAgentContextApp(appId, appInstanceId),
         key,
         billing: keyScope ? "byok" : "hosted",
       },
@@ -210,7 +212,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
   };
 }
 
-function readAppAgentIdentity(state: unknown, props: Props, key: string) {
+function readAppAgentIdentity(state: unknown, props: CamelRunAppServiceProps, key: string) {
   const identity = isObject(state) ? state.toolIdentity : null;
   const ctx = isObject(identity) ? identity.context : null;
   if (
@@ -218,7 +220,7 @@ function readAppAgentIdentity(state: unknown, props: Props, key: string) {
     !isObject(ctx) ||
     ctx.org !== props.orgId ||
     ctx.workspace !== props.workspaceId ||
-    ctx.app !== props.appId ||
+    ctx.app !== appAgentContextApp(props.appId, props.appInstanceId) ||
     ctx.key !== key ||
     (ctx.billing !== "hosted" && ctx.billing !== "byok")
   ) {
@@ -285,10 +287,9 @@ async function proxyRequest(
   route: NonNullable<ReturnType<typeof matchCamelRunAppRoute>>,
 ) {
   const { env, props } = scope;
-  if (!props.appId || props.appId.includes(".") || !props.workspaceId || !props.orgId)
-    throw new Error("Missing app scope");
+  if (!props.workspaceId || !props.orgId) throw new Error("Missing app scope");
   const { operation, segment, action, id } = route;
-  const prefix = `capp.${props.appId}.`;
+  const prefix = appAgentKeyPrefix(props.appId, props.appInstanceId);
   const key = segment ? validateAgentKey(decodeURIComponent(segment)) : "";
   const agentPath = v2AgentPath(wireKey(prefix, key));
   const path = key
@@ -477,7 +478,7 @@ export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_
   };
 }
 
-export class CamelRunAppService extends WorkerEntrypoint<Env, Props> {
+export class CamelRunAppService extends WorkerEntrypoint<Env, CamelRunAppServiceProps> {
   fetch(request: Request) {
     return createCamelRunAppService({ env: this.env, props: this.ctx.props }).fetch(request);
   }

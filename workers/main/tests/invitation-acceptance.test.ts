@@ -1,18 +1,19 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it, vi } from "vitest";
-import { acceptInvitation } from "../../../src/lib/auth-do";
+import { assert, describe, expect, it, vi } from "vitest";
+import { acceptInvitation, createInvitation, createInvitations, updateOrgMemberRole } from "../../../src/lib/auth-do";
 import type { AuthEnv } from "../../../src/lib/auth-helpers";
 import { createOrg, createUser, createWorkspace, type TestEnv } from "./test-helpers";
 
 const testEnv = env as unknown as TestEnv;
+const authEnv = env as unknown as AuthEnv;
 
-async function invitationFixture() {
+async function invitationFixture(role: "admin" | "viewer" = "admin") {
   const owner = crypto.randomUUID();
   const { org: { id }, defaultWorkspaceId } = await createOrg(testEnv, "Invitations", owner);
   const org = testEnv.ORG.getByName(id);
   const allowed = await createWorkspace(testEnv, id, "Allowed", owner);
   const email = `invitee-${crypto.randomUUID()}@example.com`;
-  const invite = await org.createInvitation(email, "admin", owner, { [defaultWorkspaceId]: "none" });
+  const invite = await org.createInvitation(email, role, owner, { [defaultWorkspaceId]: "none" });
   return { orgId: id, org, owner, restricted: defaultWorkspaceId, allowed: allowed.id, email, invite };
 }
 
@@ -24,7 +25,50 @@ async function verifiedInvitee(email: string, verified = true) {
   return userId;
 }
 
+describe("organization role helpers", () => {
+  it("rejects single and bulk viewer invitations without persisting any", async () => {
+    const owner = crypto.randomUUID();
+    const { org } = await createOrg(testEnv, "Invitations", owner);
+    const emails = ["first@example.com", "second@example.com"];
+    const error = new Error("The viewer role isn't available yet.");
+
+    await expect(createInvitation(authEnv, org.id, emails[0], "viewer", owner)).rejects.toThrow(error);
+    await expect(createInvitations(authEnv, org.id, emails, "viewer", owner)).rejects.toThrow(error);
+    expect(await testEnv.ORG.getByName(org.id).getInvitations()).toEqual([]);
+  });
+
+  it("rejects changing a member to viewer in both membership records", async () => {
+    const owner = crypto.randomUUID();
+    const { org, defaultWorkspaceId } = await createOrg(testEnv, "Roles", owner);
+    const orgStub = testEnv.ORG.getByName(org.id);
+    const userId = await verifiedInvitee("member@example.com");
+    const user = testEnv.USER.getByName(userId);
+    await orgStub.addMember(userId, "member", owner);
+    await user.addOrg(org.id, "member", defaultWorkspaceId);
+
+    await expect(updateOrgMemberRole(authEnv, org.id, userId, "viewer", owner))
+      .rejects.toThrow(new Error("The viewer role isn't available yet."));
+    expect(await orgStub.getMember(userId)).toMatchObject({ role: "member" });
+    expect(await user.getOrgRole(org.id)).toBe("member");
+  });
+});
+
 describe("invitation acceptance", () => {
+  it("rejects a pre-existing viewer invitation without consuming it or linking the invitee", async () => {
+    const { org, orgId, email, invite } = await invitationFixture("viewer");
+    const userId = await verifiedInvitee(email);
+    const rejection = await acceptInvitation(
+      new Request("https://camelai.test"), authEnv, { user_id: userId, org_id: orgId }, orgId, invite.id,
+    ).then(() => undefined, (error: unknown) => error);
+
+    assert.instanceOf(rejection, Response);
+    expect(rejection.status).toBe(400);
+    await expect(rejection.json()).resolves.toEqual({ error: "The viewer role isn't available yet." });
+    expect(await org.getInvitation(invite.id)).toEqual(invite);
+    expect(await org.getMember(userId)).toBeNull();
+    expect(await testEnv.USER.getByName(userId).hasOrg(orgId)).toBe(false);
+  });
+
   it("commits workspace restrictions, removes stale grants, and consumes the invitation together", async () => {
     const { org, owner, restricted, allowed, email, invite } = await invitationFixture();
     const userId = crypto.randomUUID();

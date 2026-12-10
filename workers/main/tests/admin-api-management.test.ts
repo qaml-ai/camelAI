@@ -57,6 +57,12 @@ describe('admin API management routes', () => {
     expect((await callAdmin('PATCH', `/orgs/${org.id}`, {})).status).toBe(400);
 
     expect((await callAdmin('POST', `/orgs/${org.id}/members`, { user_id: memberId, role: 'member' })).status).toBe(201);
+    const rejected = await callAdmin('PATCH', `/orgs/${org.id}/members/${memberId}`, { role: 'viewer' });
+    expect(rejected.status).toBe(400);
+    await expect(rejected.json()).resolves.toEqual({ error: "The viewer role isn't available yet." });
+    expect(await testEnv.ORG.getByName(org.id).getMember(memberId)).toMatchObject({ role: 'member' });
+    expect(await testEnv.USER.getByName(memberId).getOrgRole(org.id)).toBe('member');
+
     expect((await callAdmin('PATCH', `/orgs/${org.id}/members/${memberId}`, { role: 'admin' })).status).toBe(200);
     expect((await callAdmin('POST', `/orgs/${org.id}/transfer-ownership`, { new_owner_id: memberId })).status).toBe(200);
 

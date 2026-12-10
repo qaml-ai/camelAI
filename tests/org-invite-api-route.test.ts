@@ -32,11 +32,11 @@ vi.mock("@/lib/email.server", () => ({
 
 const { action } = await import("@/routes/api/orgs.$id.invite");
 
-function makeRequest() {
+function makeRequest(role = "member") {
   return new Request("https://camelai.test/api/orgs/org_team/invite", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email: "new@example.com", role: "member" }),
+    body: JSON.stringify({ email: "new@example.com", role }),
   });
 }
 
@@ -77,18 +77,31 @@ describe("legacy organization invitation API capacity guard", () => {
     sendOrgInvitationEmailMock.mockResolvedValue({ status: "sent" });
   });
 
-  it("creates an invitation locally without a billing mutation", async () => {
+  it("rejects a viewer invitation before creating or emailing it", async () => {
+    const response = await action({
+      request: makeRequest("viewer"),
+      context: {},
+      params: { id: "org_team" },
+    } as never);
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "The viewer role isn't available yet." });
+    expect(createInvitationsMock).not.toHaveBeenCalled();
+    expect(sendOrgInvitationEmailMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["member", "admin"])("creates a %s invitation locally without a billing mutation", async (role) => {
     createInvitationsMock.mockResolvedValue([
       {
         id: "inv_new",
         email: "new@example.com",
-        role: "member",
+        role,
         expires_at: 1_800_000_000_000,
       },
     ]);
 
     const response = await action({
-      request: makeRequest(),
+      request: makeRequest(role),
       context: {},
       params: { id: "org_team" },
     } as never);
@@ -98,12 +111,13 @@ describe("legacy organization invitation API capacity guard", () => {
       env,
       "org_team",
       ["new@example.com"],
-      "member",
+      role,
       "owner_123",
     );
     await expect(response.json()).resolves.toMatchObject({
       id: "inv_new",
       email: "new@example.com",
+      role,
       email_delivery: "sent",
     });
   });

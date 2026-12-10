@@ -8,6 +8,7 @@
  */
 
 import { Hono } from "hono";
+import { isViewerRole, VIEWER_ROLE_UNAVAILABLE } from "../../../../../src/lib/org-roles";
 import { openApi } from "hono-zod-openapi";
 import { z } from "zod";
 import type { Env } from "../../types.js";
@@ -289,6 +290,7 @@ managementRoutes.patch(
   }),
   async (c) => {
     const { role } = c.req.valid("json");
+    if (isViewerRole(role)) return c.json({ error: VIEWER_ROLE_UNAVAILABLE }, 400);
     await updateOrgMemberRole(
       authEnv(c.env),
       c.req.param("id"),

@@ -23,7 +23,7 @@ import { bytesToBase64 } from "./base64-codec.js";
 import { SELFHOST_PLACEHOLDER_TOKEN_SIGNING_SECRET } from "./selfhost-placeholder-secrets.mjs";
 import { base64urlDecode } from "./signed-session.js";
 
-export type PlatformCacheNamespace = "bundle" | "asset" | "jwks" | "visibility";
+export type PlatformCacheNamespace = "bundle" | "asset" | "jwks" | "visibility" | "custom_domain";
 export const PLATFORM_CACHE_SIGNATURE_HEADER = "X-Chiridion-Cache-Signature";
 
 export type SignedCacheRead =

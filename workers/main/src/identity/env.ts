@@ -3,6 +3,7 @@ import type { OrgDO } from "./org-do";
 import type { WorkspaceDO } from "../workspace";
 import type { ChatThreadDO } from "../chat-thread-do";
 import type { EmailHandleDO } from "../email-handle-registry";
+import type { CustomDomainHostDO } from "../custom-domain-registry";
 import type { WorkspaceCronDO } from "../workspace-cron";
 import type { SignupDO } from "../signup-do";
 
@@ -20,6 +21,7 @@ export interface DOEnv {
   APP_KV: KVNamespace;
   TOKEN_SIGNING_SECRET: string;
   EMAIL_HANDLE?: DurableObjectNamespace<EmailHandleDO>;
+  CUSTOM_DOMAIN_HOST?: DurableObjectNamespace<CustomDomainHostDO>;
   WORKSPACE_CRON?: DurableObjectNamespace<WorkspaceCronDO>;
   WORKER_BASE_URL?: string;
   SELFHOST_AGENT_SKILLS_JSON?: string;

@@ -5,7 +5,7 @@ import { requireAuthContext } from '@/lib/auth.server';
 import { APP_BUILD_ID } from '@/lib/app-build-id';
 import { getEnv } from '@/lib/cloudflare.server';
 import type { AuthEnv } from '@/lib/auth-helpers';
-import { isOrgAdmin } from '@/lib/auth-do';
+import { isOrgAdmin, listUserWorkspaces } from '@/lib/auth-do';
 import { getCustomHostnameDnsTarget } from '@/lib/custom-domain-dns';
 import { refreshWorkerScriptCustomDomainStates } from '@/lib/custom-domain.server';
 import { Separator } from '@/components/ui/separator';
@@ -59,15 +59,17 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(authContext.currentOrg.id));
 
-  const [admin, scripts] = await Promise.all([
+  const [admin, scripts, workspaces] = await Promise.all([
     isOrgAdmin(authEnv, authContext.user.id, authContext.currentOrg.id),
     orgStub.listWorkerScripts(),
+    listUserWorkspaces(authEnv, authContext.user.id, authContext.currentOrg.id),
   ]);
 
+  const accessible = new Set(workspaces.filter(ws => ws.access_level !== 'none').map(ws => ws.id));
   const refreshedScripts = await refreshWorkerScriptCustomDomainStates(
     env,
     authContext.currentOrg.id,
-    scripts,
+    scripts.filter(script => script.workspace_id && accessible.has(script.workspace_id)),
     null
   );
 

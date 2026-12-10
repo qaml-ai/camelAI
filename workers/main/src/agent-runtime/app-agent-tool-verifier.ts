@@ -1,5 +1,6 @@
 import { RuntimeTokenError, verifyRuntimeToken } from '@camelai/run/server';
-import type { AgentToolIdentity } from '../app-agent-tools';
+import { APP_AGENT_RESERVED_CONTEXT_KEYS, type AgentToolIdentity } from '../app-agent-tools';
+import { appAgentContextApp, parseAppAgentContextApp } from '../camelrun-app-routes';
 import { base64urlDecode } from '../signed-session';
 import type { Env } from '../types';
 import { v2RuntimeUrl } from './runtime-api';
@@ -8,15 +9,16 @@ export interface AppAgentToolCall {
   token: string;
   url: string;
   appId: string;
+  appRegistration?: string | null;
+  appInstanceId?: string | null;
   orgId: string;
 }
 
 export type AppAgentToolVerification =
   | { ok: true; identity: AgentToolIdentity }
-  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' };
+  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' | 'wrong_app_instance' | 'stale_registration' };
 
 const CLOCK_SKEW_SECONDS = 60;
-const RESERVED_CONTEXT_KEYS = ['org', 'workspace', 'app', 'key', 'billing', 'thread'];
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -32,7 +34,7 @@ function decodeObject(segment: string): Record<string, unknown> | null {
   }
 }
 
-type VerifierEnv = Pick<Env, 'AGENT_RUNTIME_V2_TENANT' | 'WORKER_BASE_URL'>;
+type VerifierEnv = Pick<Env, 'AGENT_RUNTIME_V2_TENANT' | 'WORKER_BASE_URL' | 'ORG'>;
 
 export function createAppAgentToolVerifier(fetcher: typeof fetch) {
   // The SDK caches camelRun's public keys per fetch function, so this verifier keeps one fetch function for the
@@ -53,7 +55,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     return response;
   };
 
-  return async (env: VerifierEnv, { token, url, appId, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
+  return async (env: VerifierEnv, { token, url, appId, appInstanceId, appRegistration, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
     const tenant = env.AGENT_RUNTIME_V2_TENANT?.trim();
     if (!tenant) return { ok: false, reason: 'not_configured' };
     const parts = token.split('.');
@@ -93,8 +95,18 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     }
     const ctx = claims.ctx;
     if (!isObject(ctx)) return { ok: false, reason: 'malformed_token' };
-    if (!appId || ctx.app !== appId) return { ok: false, reason: 'wrong_app' };
+    if (!appId || typeof ctx.app !== 'string' || parseAppAgentContextApp(ctx.app).appId !== appId) return { ok: false, reason: 'wrong_app' };
     if (!orgId || ctx.org !== orgId) return { ok: false, reason: 'wrong_org' };
+    // Old dispatchers omit the registration. New ones send null for a legacy app.
+    if (appRegistration !== undefined) {
+      const org = env.ORG.get(env.ORG.idFromName(orgId));
+      const info = await org.getInfo();
+      const suffix = `--${info?.slug}`;
+      if (!info?.slug || !appId.endsWith(suffix) || appId.length === suffix.length) return { ok: false, reason: 'wrong_app' };
+      const row = await org.getWorkerScript(appId.slice(0, -suffix.length));
+      if (!row || (row.app_instance_id ?? null) !== appRegistration) return { ok: false, reason: 'stale_registration' };
+    }
+    if (ctx.app !== appAgentContextApp(appId, appInstanceId)) return { ok: false, reason: 'wrong_app_instance' };
     if (typeof ctx.key !== 'string' || !ctx.key || typeof claims.agent !== 'string' || !claims.agent ||
       typeof claims.sub !== 'string') return { ok: false, reason: 'malformed_token' };
     const { act, req, tcid } = claims;
@@ -107,7 +119,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
         agent: ctx.key,
         subject: claims.sub === claims.agent ? null : claims.sub,
         actor: act ?? null,
-        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !RESERVED_CONTEXT_KEYS.includes(name))),
+        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !APP_AGENT_RESERVED_CONTEXT_KEYS.includes(name))),
         runId: req ?? null,
         toolCallId: tcid ?? null,
       },

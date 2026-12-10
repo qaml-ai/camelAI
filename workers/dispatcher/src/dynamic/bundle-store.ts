@@ -7,6 +7,7 @@ import { Buffer } from 'node:buffer';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import {
+  APP_ENV_INSTANCE_MISMATCH,
   type AppQuotaTier,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
@@ -15,6 +16,7 @@ import { recordErrorEvent, recordObservabilityEvent, type ObservabilityEnv } fro
 import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import { kvBindingProps } from '../../../main/src/kv-virtual-namespace';
+import { camelRunBindingProps } from '../../../main/src/camelrun-app-routes';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import { retryDynamicR2Read } from './r2-read';
@@ -164,10 +166,10 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
-  appInstanceId?: string,
+  appInstanceId: string | null = null,
 ): Promise<ManagedAppEnvVar[]> {
-  // Imported secrets belong to the legacy app that owned this name.
-  if (appInstanceId) return [];
+  // WfP imports predate registration UUIDs.
+  if (appInstanceId !== null) return [];
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
   if (!hasRedactedSecret) return [];
@@ -353,7 +355,7 @@ export async function loadManagedEnvOverlay(
   scriptName: string,
   envVersion = 0,
   dispatchScriptName = scriptName,
-  appInstanceId?: string,
+  appInstanceId: string | null = null,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   if (!env.ORG) return { vars: [], envHash: '0' };
   const cacheKey = `${orgId}:${scriptName}:${envVersion}${appInstanceId ? `@${appInstanceId}` : ''}`;
@@ -365,7 +367,7 @@ export async function loadManagedEnvOverlay(
 
   const read = async () => {
     const stub = env.ORG!.get(env.ORG!.idFromName(orgId)) as unknown as {
-      getAppEnvVarsForDeploy?: (name: string, capability: string) => Promise<ManagedAppEnvVar[]>;
+      getAppEnvVarsForDeploy?: (name: string, capability: string, expectedInstanceId: string | null) => Promise<ManagedAppEnvVar[]>;
     };
     if (typeof stub.getAppEnvVarsForDeploy !== 'function') {
       return { vars: [] as ManagedAppEnvVar[], envHash: '0' };
@@ -373,6 +375,7 @@ export async function loadManagedEnvOverlay(
     const vars = await stub.getAppEnvVarsForDeploy(
       scriptName,
       await mintDoRpcCapability(env, 'OrgDO.getAppEnvVarsForDeploy'),
+      appInstanceId,
     );
     const envHash = await computeEnvHash(vars);
     setMetadataCacheEntry(envVarCache, cacheKey, { expiresAt: now + ENV_CACHE_TTL_MS, vars, envHash });
@@ -381,18 +384,18 @@ export async function loadManagedEnvOverlay(
   try {
     return await read();
   } catch (firstError) {
-    if (cached) {
-      return recoverOverlayRead(env, { operation: 'managed_env', dispatchScriptName, orgId }, firstError, {
-        vars: cached.vars,
-        envHash: cached.envHash,
-      });
+    const context = { operation: 'managed_env', dispatchScriptName, orgId } as const;
+    const instanceChanged = firstError instanceof Error && firstError.message === APP_ENV_INSTANCE_MISMATCH;
+    if (instanceChanged || cached) {
+      const stale = cached && !instanceChanged ? { vars: cached.vars, envHash: cached.envHash } : undefined;
+      return recoverOverlayRead(env, context, firstError, stale);
     }
     await new Promise((resolve) => setTimeout(resolve, MANAGED_ENV_COLD_RETRY_DELAY_MS));
     try {
       return await read();
     } catch (error) {
       return recoverOverlayRead<{ vars: ManagedAppEnvVar[]; envHash: string }>(
-        env, { operation: 'managed_env', dispatchScriptName, orgId }, error, undefined,
+        env, context, error, undefined,
       );
     }
   }
@@ -402,6 +405,7 @@ async function loadLegacyIntegrationEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'bindings'>,
   managedVars: ManagedAppEnvVar[],
+  appInstanceId: string | null,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const missingKeys = new Set<string>();
   for (const binding of record.bindings ?? []) {
@@ -427,7 +431,7 @@ async function loadLegacyIntegrationEnvOverlay(
   }
 
   const sortedKeys = [...missingKeys].sort();
-  const cacheKey = JSON.stringify([dispatchScriptName, orgId, workspaceId, sortedKeys]);
+  const cacheKey = JSON.stringify([dispatchScriptName, orgId, workspaceId, appInstanceId, sortedKeys]);
   const now = Date.now();
   const cached = legacyIntegrationEnvCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached;
@@ -457,13 +461,13 @@ export async function loadDynamicEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'scriptName' | 'bindings'>,
   envVersion = 0,
-  appInstanceId?: string,
+  appInstanceId: string | null = null,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
     loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName, appInstanceId),
     loadMigratedSecretsOverlay(env, record, appInstanceId),
   ]);
-  const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars);
+  const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars, appInstanceId);
 
   if (migratedSecrets.length === 0 && legacy.vars.length === 0) return managed;
 
@@ -651,6 +655,8 @@ function buildVirtualBindingsEnv(
         let effectiveProps = props;
         if (entrypoint === 'KVVirtualNamespace') {
           effectiveProps = kvBindingProps(props, appInstanceId);
+        } else if (entrypoint === 'CamelRunAppService') {
+          effectiveProps = camelRunBindingProps(props, appInstanceId);
         } else if (APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)) {
           effectiveProps = { ...props, ...(appId ? { appId } : {}), allowedR2Buckets };
         }

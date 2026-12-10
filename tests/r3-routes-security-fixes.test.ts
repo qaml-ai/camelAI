@@ -9,7 +9,6 @@ const getEnvMock = vi.fn();
 const getActiveOrgMemberMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
 const getWorkspaceAccessContextMock = vi.fn();
-const getWorkspaceAccessMock = vi.fn();
 const r2GetMock = vi.fn();
 const setWorkerScriptPublicMock = vi.fn();
 const deleteWorkerScriptMock = vi.fn();
@@ -443,7 +442,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       getInfo: async () => ({ archived: false }),
       getActiveOrgMember: getActiveOrgMemberMock,
       getWorkerScript: getWorkerScriptMock,
-      getWorkspaceAccess: getWorkspaceAccessMock,
+      getWorkspaceAccessContext: getWorkspaceAccessContextMock,
     };
     getEnvMock.mockReturnValue({
       USER: {},
@@ -485,7 +484,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       preview_status: "ready",
       preview_key: "previews/private-app.jpg",
     });
-    getWorkspaceAccessMock.mockResolvedValueOnce("none");
+    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access: "none" });
 
     const res = await appPreviewRoute.loader({
       request: new Request("https://camelai.test/api/apps/private-app/preview"),
@@ -494,7 +493,22 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     } as never);
 
     expect(res.status).toBe(404);
-    expect(getWorkspaceAccessMock).toHaveBeenCalledWith("ws_secret", "user_1");
+    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith("ws_secret", "user_1");
+    expect(r2GetMock).not.toHaveBeenCalled();
+  });
+
+  it("withholds the preview of a private app without a workspace", async () => {
+    getWorkerScriptMock.mockResolvedValueOnce({
+      workspace_id: "", is_public: false,
+      preview_status: "ready", preview_key: "previews/app.jpg",
+    });
+    getWorkspaceAccessContextMock.mockResolvedValue({ access: "full" });
+    const response = await appPreviewRoute.loader({
+      request: new Request("https://camelai.test/api/apps/app/preview"), context: {}, params: { scriptName: "app" },
+    } as never);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "Preview not available" });
+    expect(getWorkspaceAccessContextMock).not.toHaveBeenCalled();
     expect(r2GetMock).not.toHaveBeenCalled();
   });
 
@@ -506,7 +520,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       preview_status: "ready",
       preview_key: "previews/private-app.jpg",
     });
-    getWorkspaceAccessMock.mockResolvedValueOnce("viewer");
+    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access: "full" });
     r2GetMock.mockResolvedValueOnce({
       body: "jpeg-bytes",
       size: 10,
@@ -524,7 +538,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     expect(privateRes.status).toBe(status);
     expect(privateRes.headers.get("Cache-Control")).toBe("private, max-age=300");
     expect(privateRes.headers.get("ETag")).toBe('"etag-1"');
-    expect(getWorkspaceAccessMock).toHaveBeenCalledWith("ws_allowed", "user_1");
+    expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith("ws_allowed", "user_1");
   });
 
   it("serves a public app preview without workspace access", async () => {
@@ -549,6 +563,6 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
     } as never);
     expect(publicRes.status).toBe(200);
     expect(publicRes.headers.get("Cache-Control")).toBe("private, max-age=300");
-    expect(getWorkspaceAccessMock).not.toHaveBeenCalled();
+    expect(getWorkspaceAccessContextMock).not.toHaveBeenCalled();
   });
 });

@@ -1,12 +1,11 @@
+import { normalizeCustomDomainHostname, isValidCustomHostname } from '@/lib/custom-domain-hostname';
 import type { Route } from './+types/orgs.$id.custom-domain';
 import { requirePathOrgSession } from '@/lib/auth.server';
 import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
 import type { AuthEnv } from '@/lib/auth-helpers';
 import { getWorkerScript, listUserWorkspaces } from '@/lib/auth-do';
-import {
-  createOrRefreshCustomHostname,
-  deleteCustomHostname,
-} from '../../../workers/main/src/cf-api-proxy';
+import { cleanupDetachedCustomDomain } from '@/lib/custom-domain.server';
+import { createOrRefreshCustomHostname } from '../../../workers/main/src/cf-api-proxy';
 
 function getAuthEnv(env: CloudflareEnv): AuthEnv {
   return {
@@ -18,26 +17,6 @@ function getAuthEnv(env: CloudflareEnv): AuthEnv {
     APP_KV: env.APP_KV,
     TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
   };
-}
-
-function normalizeHostname(value: FormDataEntryValue | null): string {
-  return String(value ?? '').trim().toLowerCase().replace(/\.$/, '');
-}
-
-function isValidCustomHostname(hostname: string): boolean {
-  if (
-    !hostname ||
-    hostname.length > 253 ||
-    hostname.includes('*') ||
-    hostname.startsWith('.') ||
-    hostname.endsWith('.') ||
-    hostname.endsWith('.camelai.app') ||
-    hostname.endsWith('.camelai.dev')
-  ) {
-    return false;
-  }
-
-  return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(hostname);
 }
 
 // GET - Return exact custom domains configured on the org's apps.
@@ -97,7 +76,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const apiToken = env.CF_API_TOKEN?.trim();
 
   if (intent === 'set') {
-    const hostname = normalizeHostname(formData.get('hostname') ?? formData.get('domain'));
+    const hostname = normalizeCustomDomainHostname(String(formData.get('hostname') ?? formData.get('domain') ?? ''));
     if (!isValidCustomHostname(hostname)) {
       return Response.json(
         { error: 'Enter one exact hostname, like example.com or app.example.com. Wildcards are not supported.' },
@@ -105,72 +84,55 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       );
     }
 
-    const scripts = await orgStub.listWorkerScripts();
-    const conflictingScript = scripts.find(
-      (candidate) =>
-        candidate.script_name !== scriptName &&
-        candidate.custom_domain_hostname === hostname
-    );
-    if (conflictingScript) {
-      return Response.json(
-        { error: `That hostname is already assigned to ${conflictingScript.script_name}` },
-        { status: 409 }
-      );
-    }
-
     if (!zoneId || !apiToken) {
       return Response.json({ error: 'Cloudflare API is not configured' }, { status: 500 });
     }
 
+    const claim = await orgStub.claimWorkerScriptCustomDomain(scriptName, hostname);
+    if (!claim.ok) {
+      const status = { not_found: 404, invalid: 400, assigned_in_org: 409, plan_limit: 403, taken: 409, pending_removal: 409 }[claim.code];
+      return Response.json({ error: claim.error }, { status });
+    }
+
+    let record;
     try {
-      const record = await createOrRefreshCustomHostname(zoneId, apiToken, hostname);
-      if (!record) {
-        await orgStub.updateWorkerScriptCustomDomain(scriptName, {
-          hostname,
-          error: 'Failed to create or locate Cloudflare custom hostname',
-        });
-        return Response.json(
-          { error: 'Failed to create or locate Cloudflare custom hostname' },
-          { status: 502 }
-        );
-      }
-
-      if (
-        script.custom_domain_cf_hostname_id &&
-        script.custom_domain_cf_hostname_id !== record.id
-      ) {
-        await deleteCustomHostname(zoneId, apiToken, script.custom_domain_cf_hostname_id).catch(() => {});
-      }
-
-      const updated = await orgStub.updateWorkerScriptCustomDomain(scriptName, {
-        hostname,
-        cf_hostname_id: record.id,
-        status: record.status,
-        ssl_status: record.ssl.status,
-        error: null,
-        updated_at: Date.now(),
-      });
-
-      return Response.json({
-        success: true,
-        app: updated,
-      });
+      record = await createOrRefreshCustomHostname(zoneId, apiToken, hostname);
+      if (!record) throw new Error('Failed to create or locate Cloudflare custom hostname');
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to set custom domain';
-      await orgStub.updateWorkerScriptCustomDomain(scriptName, {
-        hostname,
-        error: message,
-        updated_at: Date.now(),
-      });
+      try {
+        if (!script.custom_domain_hostname || script.custom_domain_hostname === hostname) {
+          await orgStub.updateWorkerScriptCustomDomain(scriptName, {
+            hostname, expected_hostname: script.custom_domain_hostname ?? null, error: message, updated_at: Date.now(),
+          });
+        }
+      } finally {
+        await orgStub.releaseUnassignedCustomDomainClaim(scriptName, hostname)
+          .catch(error => console.error('Failed to release unassigned custom domain', error));
+      }
       return Response.json({ error: message }, { status: 502 });
     }
+    let assigned;
+    try {
+      assigned = await orgStub.assignWorkerScriptCustomDomain(scriptName, {
+        hostname, cf_hostname_id: record.id, status: record.status, ssl_status: record.ssl.status,
+        error: null, updated_at: Date.now(),
+      });
+    } catch (err) {
+      return Response.json({ error: err instanceof Error ? err.message : 'Failed to set custom domain' }, { status: 409 });
+    }
+    const { script: updated, detached } = assigned;
+    await cleanupDetachedCustomDomain(env, orgStub, scriptName, detached, record.id);
+    if (updated?.custom_domain_error) return Response.json({ error: updated.custom_domain_error }, { status: 409 });
+    if (!updated) return Response.json({ error: 'App not found' }, { status: 404 });
+    return Response.json({ success: true, app: updated });
   }
 
   if (intent === 'remove') {
-    if (zoneId && apiToken && script.custom_domain_cf_hostname_id) {
-      await deleteCustomHostname(zoneId, apiToken, script.custom_domain_cf_hostname_id).catch(() => {});
-    }
-    await orgStub.clearWorkerScriptCustomDomain(scriptName);
+    const { detached } = await orgStub.clearWorkerScriptCustomDomain(scriptName, {
+      hostname: script.custom_domain_hostname ?? null, workspaceId: script.workspace_id, appInstanceId: script.app_instance_id ?? null,
+    });
+    await cleanupDetachedCustomDomain(env, orgStub, scriptName, detached);
     return Response.json({ success: true });
   }
 

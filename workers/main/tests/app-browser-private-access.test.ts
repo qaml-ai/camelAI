@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const puppeteerMock = vi.hoisted(() => ({
@@ -34,14 +35,14 @@ describe('app preview tokens', () => {
     const now = 1_800_000_000_000;
     const { token, expiresAt } = await mintAppPreviewToken(
       SECRET,
-      { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID },
+      { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' },
       { now },
     );
     expect(expiresAt - now).toBeLessThanOrEqual(APP_PREVIEW_TOKEN_MAX_TTL_MS);
     expect(await verifyAppPreviewToken(SECRET, token, { app: DISPATCH_NAME, org: ORG_ID }, { now })).toMatchObject({
       app: DISPATCH_NAME,
       org: ORG_ID,
-      ws: WORKSPACE_ID,
+      ws: WORKSPACE_ID, inst: 'instance-1',
     });
     expect(await verifyAppPreviewToken(SECRET, token, { app: `other--${ORG_SLUG}`, org: ORG_ID }, { now })).toBeNull();
     expect(await verifyAppPreviewToken(SECRET, token, { app: DISPATCH_NAME, org: 'org-2' }, { now })).toBeNull();
@@ -53,12 +54,12 @@ describe('app preview tokens', () => {
     const now = 1_800_000_000_000;
     const { expiresAt } = await mintAppPreviewToken(
       SECRET,
-      { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID },
+      { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' },
       { now, ttlMs: 24 * 60 * 60_000 },
     );
     expect(expiresAt - now).toBe(APP_PREVIEW_TOKEN_MAX_TTL_MS);
 
-    const { token } = await mintAppPreviewToken(SECRET, { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID }, { now });
+    const { token } = await mintAppPreviewToken(SECRET, { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' }, { now });
     const [payload, signature] = token.slice('ap1_'.length).split('.');
     const forgedClaims = btoa(JSON.stringify({ app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, iat: now, exp: now + 86_400_000 }))
       .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -68,23 +69,23 @@ describe('app preview tokens', () => {
   });
 
   it('refuses to mint without a signing secret', async () => {
-    await expect(mintAppPreviewToken(undefined, { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID })).rejects.toThrow(
+    await expect(mintAppPreviewToken(undefined, { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' })).rejects.toThrow(
       'TOKEN_SIGNING_SECRET',
     );
   });
 });
 
 describe('dispatcher private-app access with a preview cookie', () => {
-  function dispatcherEnv(appFetch: ReturnType<typeof vi.fn>) {
+  function dispatcherEnv(appFetch: ReturnType<typeof vi.fn>, registryInstance = 'instance-1') {
     return {
       CF_ACCOUNT_ID: 'selfhost',
       MAIN_APP_URL: 'https://camel.example.test',
       TOKEN_SIGNING_SECRET: SECRET,
-      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: false }) }) },
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: false, workspace_id: WORKSPACE_ID, app_instance_id: 'instance-1' }) }) },
       APP_KV: {
         get: vi.fn(async (key: string) =>
           key === `script:${DISPATCH_NAME}`
-            ? JSON.stringify({ org_id: ORG_ID, org_slug: ORG_SLUG, is_public: false })
+            ? JSON.stringify({ org_id: ORG_ID, org_slug: ORG_SLUG, is_public: false, app_instance_id: registryInstance })
             : null),
         put: vi.fn(async () => undefined),
       },
@@ -97,7 +98,7 @@ describe('dispatcher private-app access with a preview cookie', () => {
 
   it('admits the app the token names and strips the token before the app sees the request', async () => {
     const appFetch = vi.fn(async (request: Request) => new Response(request.headers.get('Cookie') ?? ''));
-    const { token } = await mintAppPreviewToken(SECRET, { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID });
+    const { token } = await mintAppPreviewToken(SECRET, { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' });
     const response = await handleWorkerRequest(
       new Request(`https://${DISPATCH_NAME}.apps.example.test/dashboard`, {
         headers: { Cookie: `app_session=keep; ${APP_PREVIEW_COOKIE}=${token}` },
@@ -112,12 +113,36 @@ describe('dispatcher private-app access with a preview cookie', () => {
     expect(appFetch).toHaveBeenCalledOnce();
   });
 
+  it.each(['workspace', 'instance', 'registry', 'legacy'])('checks the signed preview binding (%s)', async kind => {
+    const claims = { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' };
+    const appFetch = vi.fn(async () => new Response('app'));
+    let token: string;
+    if (kind === 'legacy') {
+      const now = Date.now();
+      const payload = Buffer.from(JSON.stringify({ app: claims.app, org: claims.org, ws: claims.ws, iat: now, exp: now + 60_000 })).toString('base64url');
+      const signature = createHmac('sha256', SECRET).update('camelai-agent-app-preview.v1.' + payload).digest('base64url');
+      token = `ap1_${payload}.${signature}`;
+    } else {
+      if (kind === 'workspace') claims.ws = 'another-workspace';
+      if (kind === 'instance') claims.inst = 'old-instance';
+      ({ token } = await mintAppPreviewToken(SECRET, claims));
+    }
+    const response = await handleWorkerRequest(
+      new Request(`https://${DISPATCH_NAME}.camelai.app/`, { headers: { Cookie: `${APP_PREVIEW_COOKIE}=${token}` } }),
+      dispatcherEnv(appFetch, kind === 'registry' ? 'old-instance' : 'instance-1') as never,
+      {} as ExecutionContext, 'private-app', DISPATCH_NAME,
+    );
+    expect(response.status).toBe(kind === 'legacy' ? 200 : 302);
+    expect(appFetch).toHaveBeenCalledTimes(kind === 'legacy' ? 1 : 0);
+    if (kind === 'legacy') expect(await response.text()).toBe('app');
+  });
+
   it('sends a token for another app, or an expired one, to sign-in', async () => {
     const appFetch = vi.fn(async () => new Response('app'));
-    const other = await mintAppPreviewToken(SECRET, { app: `other--${ORG_SLUG}`, org: ORG_ID, ws: WORKSPACE_ID });
+    const other = await mintAppPreviewToken(SECRET, { app: `other--${ORG_SLUG}`, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' });
     const expired = await mintAppPreviewToken(
       SECRET,
-      { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID },
+      { app: DISPATCH_NAME, org: ORG_ID, ws: WORKSPACE_ID, inst: 'instance-1' },
       { now: Date.now() - 2 * APP_PREVIEW_TOKEN_MAX_TTL_MS },
     );
     for (const token of [other.token, expired.token, 'ap1_garbage.garbage']) {
@@ -202,6 +227,7 @@ function appEnv(options: { isPublic?: boolean; recorded?: Record<string, unknown
   const script = {
     script_name: 'private-app',
     workspace_id: WORKSPACE_ID,
+    app_instance_id: 'instance-1',
     is_public: isPublic,
     custom_domain_hostname: null,
     custom_domain_status: null,
@@ -279,7 +305,7 @@ describe('agent browser sessions on private apps', () => {
     });
     expect(cookie).not.toHaveProperty('domain');
     expect((cookie.expires as number) * 1000 - Date.now()).toBeLessThanOrEqual(APP_PREVIEW_TOKEN_MAX_TTL_MS);
-    expect(await verifyAppPreviewToken(SECRET, cookie.value as string, { app: DISPATCH_NAME, org: ORG_ID })).not.toBeNull();
+    expect(await verifyAppPreviewToken(SECRET, cookie.value as string, { app: DISPATCH_NAME, org: ORG_ID })).toMatchObject({ ws: WORKSPACE_ID, inst: 'instance-1' });
     // The credential never travels in a URL.
     expect(fake.state.gotoUrls.join(' ')).not.toContain(cookie.value as string);
     expect(target.pathname).toBe('/settings');

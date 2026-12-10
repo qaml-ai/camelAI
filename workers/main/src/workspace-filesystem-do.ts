@@ -468,6 +468,47 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       this.writeFileTo(this.projectWorkspace, normalized, content));
   }
 
+  async projectWriteFileIfUnchanged(path: string, content: string, baseSha256: string | null): Promise<
+    { success: true; written: boolean } | { success: false; code: "ECONFLICT" | "EWRITE"; error: string }
+  > {
+    const requested = normalizeWorkspacePath(path);
+    const conflict = { success: false, code: "ECONFLICT", error: "File changed since it was read" } as const;
+    const resolveTarget = async () => {
+      let target = requested;
+      const visited = new Set<string>();
+      while ((await this.projectWorkspace.lstat(target))?.type === "symlink") {
+        if (visited.size >= 40 || visited.has(target)) return null;
+        visited.add(target);
+        const link = await this.projectWorkspace.readlink(target);
+        const parent = target.slice(0, target.lastIndexOf("/") + 1);
+        // The store's own path rules: no `/workspace` alias for link targets.
+        target = normalizeStoreLinkPath(link.startsWith("/") ? link : parent + link);
+      }
+      return target;
+    };
+
+    try {
+      const target = await resolveTarget();
+      if (target === null) return conflict;
+      // Use the same queue as a Code view save of the file behind the link.
+      return await this.withFileMutationQueue("project", target, async () => {
+        if (await resolveTarget() !== target) return conflict;
+        const stat = await this.#codePathStat(target);
+        if (stat === "symlink" || (stat && stat.type !== "file")) return conflict;
+        const current = stat ? await this.projectWorkspace.readFileBytes(target) : null;
+        if (stat && !current) throw new Error("Could not read current file");
+        const currentSha = current ? await sha256Hex(current) : null;
+        const nextSha = await sha256Hex(new TextEncoder().encode(content));
+        if (currentSha === nextSha) return { success: true, written: false };
+        if (currentSha !== baseSha256) return conflict;
+        await this.projectWorkspace.writeFile(target, content);
+        return { success: true, written: true };
+      });
+    } catch (error) {
+      return { success: false, code: "EWRITE", error: errorMessage(error) };
+    }
+  }
+
   private async writeFileTo(files: Workspace, path: string, content: string): Promise<WorkspaceWriteResponse> {
     try {
       await files.writeFile(path, content);
@@ -2057,6 +2098,10 @@ export class ProjectFilesystemClient implements WorkspaceFileStoreLike {
     return this.stub.projectWriteFile(path, content);
   }
 
+  writeFileIfUnchanged(path: string, content: string, baseSha256: string | null) {
+    return this.stub.projectWriteFileIfUnchanged(path, content, baseSha256);
+  }
+
   editTextFile(path: string, edits: TextEdit[]): Promise<WorkspaceEditFileResponse> {
     return this.stub.projectEditTextFile(path, edits);
   }
@@ -2108,6 +2153,16 @@ export class ProjectFilesystemClient implements WorkspaceFileStoreLike {
   deleteSourceSnapshots(): Promise<{ snapshotsDeleted: number; blobsDeleted: number }> {
     return this.stub.projectDeleteSourceSnapshots();
   }
+}
+
+function normalizeStoreLinkPath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") parts.pop();
+    else parts.push(part);
+  }
+  return `/${parts.join("/")}`;
 }
 
 function normalizeRegistryId(value: unknown, fallback: string): string {

@@ -175,6 +175,7 @@ export async function dispatchDynamicWorkerEdge(input: {
 
   const worker = loadDynamicUserWorker({
     loader: env.USER_APP_LOADER,
+    observability: env,
     appInstanceId: storageInstanceId,
     record,
     exports,

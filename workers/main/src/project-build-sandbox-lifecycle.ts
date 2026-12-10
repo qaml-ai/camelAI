@@ -4,9 +4,7 @@ import {
 } from "./container-sizing.js";
 import type { ProjectBuildContainer } from "./project-build-container.js";
 import type { ProjectBuildSandboxLike } from "./project-worker-bundle.js";
-import { followSandboxGeneration, sandboxGenerationName } from "./sandbox-placement.js";
-
-const MAX_PROJECT_BUILD_SANDBOX_KEY_LENGTH = 63;
+import { followSandboxGeneration, parseSandboxGenerationName, sandboxGenerationName } from "./sandbox-placement.js";
 
 /**
  * Durable Object storage key holding the epoch-ms deadline until which an active
@@ -16,48 +14,34 @@ const MAX_PROJECT_BUILD_SANDBOX_KEY_LENGTH = 63;
  */
 export const PROJECT_BUILD_SESSION_ACTIVITY_KEY = "camelaiBuildSessionActiveUntilMs";
 
-/**
- * Stable Durable Object name for an org's shared project-build sandbox.
- * Kept short enough for Cloudflare sandbox id limits.
- */
-export function projectBuildSandboxKey(orgId: string): string {
-  const org = orgId.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
-  if (!org) throw new Error("orgId is required");
-  const readable = `org-${org}`;
-  if (readable.length <= MAX_PROJECT_BUILD_SANDBOX_KEY_LENGTH) return readable;
-  const hash = stableHexHash(org);
-  const prefixLength = MAX_PROJECT_BUILD_SANDBOX_KEY_LENGTH - hash.length - 1;
-  const prefix = readable.slice(0, prefixLength).replace(/-+$/g, "");
-  return `${prefix}-${hash}`;
+/** Workspace names must stay distinct from placement generations. */
+export function projectBuildSandboxKey(workspaceId: string): string {
+  if (!workspaceId.trim()) throw new Error("workspaceId is required");
+  const readable = `ws-${workspaceId}`;
+  if (workspaceId.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(workspaceId) &&
+      parseSandboxGenerationName(readable).generation === 0) {
+    return readable;
+  }
+  let hex = "";
+  for (let i = 0; i < workspaceId.length; i++) {
+    hex += workspaceId.charCodeAt(i).toString(16).padStart(4, "0");
+  }
+  return `ws.${hex}`;
 }
 
-/**
- * The org's build container: one ProjectBuildContainer instance per org, at
- * its current placement generation (sandbox-placement.ts). A rotated name is
- * the key plus `-g<N>`, which may pass 63 characters: that bound was the 0.x
- * Sandbox SDK's sandbox id, not a Durable Object name limit.
- */
+/** The workspace's build container at its current placement generation. */
 export function getProjectBuildSandbox(
   env: { PROJECT_BUILD_SANDBOX?: DurableObjectNamespace<ProjectBuildContainer> },
-  orgId: string,
+  workspaceId: string,
 ): ProjectBuildSandboxLike {
   const namespace = env.PROJECT_BUILD_SANDBOX;
   if (!namespace) {
     throw new Error("PROJECT_BUILD_SANDBOX container binding is not configured");
   }
-  const base = projectBuildSandboxKey(orgId);
+  const base = projectBuildSandboxKey(workspaceId);
   return followSandboxGeneration(
     (generation) => namespace.getByName(sandboxGenerationName(base, generation)) as unknown as ProjectBuildSandboxLike,
   );
-}
-
-function stableHexHash(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i += 1) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 /**

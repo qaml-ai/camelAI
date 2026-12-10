@@ -8,6 +8,8 @@ import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import {
   APP_ENV_INSTANCE_MISMATCH,
+  findWrapperModuleCollision,
+  HOSTED_WRAPPER_MODULE,
   type AppQuotaTier,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
@@ -698,6 +700,7 @@ function buildVirtualBindingsEnv(
 
 interface DynamicWorkerOptions {
   loader: WorkerLoader;
+  observability?: ObservabilityEnv;
   exports: DynamicRuntimeExports;
   managedOverlay: ManagedAppEnvVar[];
   envHash: string;
@@ -722,6 +725,24 @@ export type LoadDynamicWorkerOptions = DynamicWorkerOptions & (
       loadRecord: () => Promise<DynamicWorkerBundleRecord>;
     }
 );
+
+export function assertWrapperModuleAvailable(
+  env: ObservabilityEnv | undefined,
+  record: Pick<DynamicWorkerBundleRecord, 'mainModule' | 'modules' | 'dispatchScriptName' | 'orgId' | 'workspaceId'>,
+  wrapper: string,
+): void {
+  if (findWrapperModuleCollision(wrapper, record.mainModule, Object.keys(record.modules)) === undefined) return;
+  recordObservabilityEvent(env, {
+    event: 'dynamic_bundle_wrapper_collision',
+    severity: 'warn',
+    component: 'dispatcher_bundle_store',
+    status: 'refused',
+    orgId: record.orgId,
+    workspaceId: record.workspaceId,
+    sampleIndex: record.dispatchScriptName,
+  });
+  throw new Error(`Stored bundle conflicts with reserved platform module "${wrapper}".`);
+}
 
 export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStub {
   const {
@@ -757,13 +778,13 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const isolateId = cpuMs === undefined ? isolateIdBase : `${isolateIdBase}:cpu${cpuMs}`;
 
   const buildCode = (record: DynamicWorkerBundleRecord): WorkerLoaderWorkerCode => {
-    const modules: Record<string, WorkerLoaderModule | string> = {
-      '__chiridion_wrapper.js': generateDynamicWorkerWrapperSource(record),
-    };
+    assertWrapperModuleAvailable(opts.observability, record, HOSTED_WRAPPER_MODULE);
+    const modules: Record<string, WorkerLoaderModule | string> = {};
     for (const [moduleName, module] of Object.entries(record.modules)) {
       const normalized = normalizeModuleName(moduleName);
       modules[normalized] = toWorkerLoaderModule({ ...module, name: normalized });
     }
+    modules[HOSTED_WRAPPER_MODULE] = generateDynamicWorkerWrapperSource(record);
 
     const dynamicEnv: Record<string, unknown> = {
       ...buildPlainAndBlobEnv(record, managedOverlay),
@@ -851,7 +872,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     return {
       compatibilityDate: record.compatibilityDate || '2026-07-13',
       compatibilityFlags: record.compatibilityFlags,
-      mainModule: '__chiridion_wrapper.js',
+      mainModule: HOSTED_WRAPPER_MODULE,
       modules,
       env: dynamicEnv,
       ...(cpuMs === undefined ? {} : { limits: { cpuMs } }),

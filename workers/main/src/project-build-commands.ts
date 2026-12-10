@@ -13,6 +13,7 @@ import {
 import {
   __testing as projectBuildSourceTesting,
   collectProjectSourceFiles,
+  type ProjectBuildFileStore,
   materializeProjectSourceFiles,
   PROJECT_BUILD_ROOT,
   shellQuote,
@@ -21,7 +22,6 @@ import {
   validatePackageJsonBuildScript,
 } from "./project-build-source.js";
 import type { ProjectBuildSandboxLike } from "./project-worker-bundle.js";
-import type { WorkspaceFileStoreLike } from "./workspace-filesystem-do.js";
 
 /**
  * Container-side budget for `bun install && bun run build` (and for the
@@ -49,7 +49,7 @@ export const PROJECT_BUILD_COMMAND = [
 
 export async function runProjectBuild(input: {
   projectId: string;
-  files: WorkspaceFileStoreLike;
+  files: ProjectBuildFileStore;
   sandbox: ProjectBuildSandboxLike;
   timeoutMs?: number;
 }): Promise<ProjectBuildResult> {
@@ -117,9 +117,12 @@ export async function runProjectBuild(input: {
   const buildLog = cleanBuildLog(buildLogRaw) || buildLogRaw;
   const buildLogPersist = await persistProjectBuildLog(input.files, projectId, buildLog);
   const persistStartedAt = Date.now();
-  let lockfilePersisted = false;
+  let lockfile = { persisted: false, conflict: false };
   try {
-    lockfilePersisted = await persistSandboxTextFile(input.sandbox, input.files, workdir, "bun.lock", { required: false });
+    lockfile = await persistSandboxTextFile(input.sandbox, input.files, workdir, "bun.lock", {
+      required: false,
+      baseSha256: sourceCollection.entries.find(file => file.path === "bun.lock")?.sha256 ?? null,
+    });
   } catch (error) {
     if (result.exitCode === 0) throw error;
     console.warn("[project-build] lockfile persist failed after build failure", {
@@ -147,7 +150,8 @@ export async function runProjectBuild(input: {
       persistMs,
       totalMs: durationMs,
     }),
-    lockfilePersisted,
+    lockfilePersisted: lockfile.persisted,
+    ...(lockfile.conflict && { lockfileConflict: true }),
     buildLogPath: PROJECT_BUILD_LOG_PATH,
     buildLogPersisted: buildLogPersist.persisted,
     buildLogBytes: buildLogPersist.bytes,
@@ -163,7 +167,7 @@ export async function runProjectAddDependency(input: {
   projectId: string;
   dependency: string;
   dev?: boolean;
-  files: WorkspaceFileStoreLike;
+  files: ProjectBuildFileStore;
   sandbox: ProjectBuildSandboxLike;
 }): Promise<ProjectDependencyResult> {
   const startedAt = Date.now();
@@ -228,16 +232,17 @@ export async function runProjectAddDependency(input: {
     }, result);
   }
   const persistStartedAt = Date.now();
-  const packageJsonPersisted = result.exitCode === 0
-    ? await persistSandboxTextFile(input.sandbox, input.files, workdir, "package.json", { required: true })
-    : false;
-  const lockfilePersisted = result.exitCode === 0
-    ? await persistSandboxTextFile(input.sandbox, input.files, workdir, "bun.lock", { required: false })
-    : false;
+  const baseSha = (path: string) => sourceCollection.entries.find(file => file.path === path)?.sha256 ?? null;
+  const packageJson = result.exitCode === 0
+    ? await persistSandboxTextFile(input.sandbox, input.files, workdir, "package.json", { required: true, baseSha256: baseSha("package.json") })
+    : null;
+  const lockfile = packageJson?.persisted
+    ? await persistSandboxTextFile(input.sandbox, input.files, workdir, "bun.lock", { required: false, baseSha256: baseSha("bun.lock") })
+    : null;
   const persistMs = Date.now() - persistStartedAt;
   const durationMs = Date.now() - startedAt;
   return {
-    success: result.exitCode === 0,
+    success: result.exitCode === 0 && !packageJson?.conflict,
     projectId,
     workdir,
     dependency,
@@ -255,8 +260,13 @@ export async function runProjectAddDependency(input: {
       persistMs,
       totalMs: durationMs,
     }),
-    packageJsonPersisted,
-    lockfilePersisted,
+    packageJsonPersisted: packageJson?.persisted ?? false,
+    lockfilePersisted: lockfile?.persisted ?? false,
+    ...(lockfile?.conflict && { lockfileConflict: true }),
+    ...(packageJson?.conflict && {
+      packageJsonConflict: true,
+      error: "package.json changed while the dependency was being added, so it was not updated. Run add_dependency again.",
+    }),
     ...(result.exitCode === 0 ? {} : {
       error: result.stderr || result.stdout || `Dependency install failed with exit code ${result.exitCode}`,
     }),

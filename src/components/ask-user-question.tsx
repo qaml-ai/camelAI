@@ -560,7 +560,7 @@ export function AskUserQuestion({
               <span className="text-xs text-muted-foreground">
                 {currentQuestion.header}
               </span>
-              <p className="text-sm text-foreground">
+              <p className="max-h-[50vh] overflow-y-auto whitespace-pre-wrap break-words text-sm text-foreground">
                 {currentQuestion.question}
               </p>
             </div>

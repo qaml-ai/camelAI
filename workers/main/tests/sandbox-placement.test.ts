@@ -279,11 +279,11 @@ describe("followSandboxGeneration", () => {
       },
     };
     await getDbQueryContainer({ DB_QUERY_SANDBOX: namespace as never }, dbQueryContainerKey("W1")).start();
-    await getProjectBuildSandbox({ PROJECT_BUILD_SANDBOX: namespace as never }, "org1").exec("true");
+    await getProjectBuildSandbox({ PROJECT_BUILD_SANDBOX: namespace as never }, "W1").exec("true");
     await getAnalysisSandbox({ ANALYSIS_SANDBOX: namespace as never }, { mode: "app", workspaceId: "w1" }).prepare(
       { mode: "app", workspaceId: "w1" },
     );
-    expect(opened).toEqual(["ws-w1", "org-org1", "app-w1"]);
+    expect(opened).toEqual(["ws-w1", "ws-W1", "app-w1"]);
   });
 });
 

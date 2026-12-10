@@ -7,7 +7,7 @@ import { WorkspaceSkillDialog } from '@/components/settings/workspace-skill-dial
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
-import { getAuthEnv, requireAuthContext } from '@/lib/auth.server';
+import { getAuthEnv, hasCachedOrgAdminRole, hasOrgAdminAccess, requireAuthContext } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
 import { loadUserProfileSummaries } from '@/lib/user-profiles.server';
 import { workspaceGuidanceStub } from '@/lib/workspace-agent-guidance.server';
@@ -37,7 +37,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     updatedByName = editor?.name || editor?.email || null;
   }
   return {
-    workspace, canEdit: workspace.access_level === 'full', skills,
+    workspace, canEdit: workspace.access_level === 'full' && hasCachedOrgAdminRole(auth, auth.currentOrg.id), skills,
     selected: skill && { ...skill, updatedByName },
     selectedMissing: Boolean(id && id !== 'new' && !skill),
   };
@@ -47,6 +47,10 @@ export async function action({ request, context }: Route.ActionArgs) {
   const auth = await requireAuthContext(request, context);
   if (auth.currentWorkspace?.access_level !== 'full') {
     return Response.json({ error: 'Forbidden' }, { status: 403 });
+  }
+  const env = getEnv(context);
+  if (!await hasOrgAdminAccess(auth, auth.currentOrg.id, getAuthEnv(env))) {
+    return Response.json({ error: WORKSPACE_GUIDANCE_MESSAGES.forbidden }, { status: 403 });
   }
   const form = await request.formData();
   const intent = form.get('intent');
@@ -58,7 +62,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     return Response.json({ intent, ok: false, code: 'workspace_changed', message: WORKSPACE_GUIDANCE_MESSAGES.workspaceChanged }, { status: 409 });
   }
   const actorId = auth.user!.id;
-  const stub = workspaceGuidanceStub(getEnv(context), auth.currentOrg.id);
+  const stub = workspaceGuidanceStub(env, auth.currentOrg.id);
   const skillId = String(form.get('skillId') ?? '');
   if (intent === 'deleteSkill') {
     return { intent, ...await stub.deleteWorkspaceSkill(workspaceId, skillId, actorId) };
@@ -117,7 +121,9 @@ export default function WorkspaceSkillsPage() {
               <span className="rounded bg-muted px-1 py-0.5 font-medium text-foreground">/weekly-report</span>{' '}
               for the Monday metrics report, and it follows it whenever a request calls for it.
             </p>
-            {canEdit ? <Button className="mt-5" onClick={openNew}><Plus /> New skill</Button> : null}
+            {canEdit ? <Button className="mt-5" onClick={openNew}><Plus /> New skill</Button> : (
+              <p className="mt-5 text-xs text-muted-foreground">Only admins can add or edit skills.</p>
+            )}
           </div>
         ) : (
           <>
@@ -125,7 +131,9 @@ export default function WorkspaceSkillsPage() {
               <p className="text-sm text-muted-foreground">
                 {skillCount >= 40 ? `${skillCount} of ${WORKSPACE_SKILLS_MAX_COUNT} skills` : skillCount === 1 ? '1 skill' : `${skillCount} skills`}
               </p>
-              {canEdit ? <Button size="sm" onClick={openNew}><Plus /> New skill</Button> : null}
+              {canEdit ? <Button size="sm" onClick={openNew}><Plus /> New skill</Button> : (
+                <p className="text-xs text-muted-foreground">Only admins can add or edit skills.</p>
+              )}
             </div>
             <ul className="divide-y overflow-hidden rounded-lg border" aria-label="Workspace skills">
               {skills.map((skill) => (

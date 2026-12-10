@@ -70,7 +70,8 @@ describe('Bug 3: self-host DO bridge isolation, className validation, and Outbou
   });
 
   it('SelfhostAppRunner attaches OutboundGate and host-bound SelfhostDoRouter, and blocks HTTP facet smuggling', async () => {
-    const record = makeSelfhostRecord();
+    const record = makeSelfhostRecord({ mainModule: 'selfhost-wrapper.js' });
+    record.modules[record.mainModule] = { ...record.modules['index.js']!, name: record.mainModule };
     let capturedCode: Record<string, unknown> | undefined;
     const outboundGateSpy = vi.fn((opts: { props: Record<string, unknown> }) => ({
       kind: 'outbound-gate',
@@ -127,6 +128,13 @@ describe('Bug 3: self-host DO bridge isolation, className validation, and Outbou
       props: { appId: record.appId, classNames: ['Counter'] },
     });
     expect(capturedCode?.globalOutbound).toMatchObject({ kind: 'outbound-gate' });
+    expect(capturedCode).toMatchObject({
+      mainModule: '__chiridion_selfhost_wrapper.js',
+      modules: {
+        '__chiridion_selfhost_wrapper.js': dynamicWorkerWrapperSource(record),
+        'selfhost-wrapper.js': record.modules[record.mainModule]!.content,
+      },
+    });
     expect(JSON.stringify(capturedCode)).not.toContain('super-secret-signing-key');
     const capturedEnv = capturedCode?.env as Record<string, unknown> | undefined;
     expect(capturedEnv?.__SELFHOST_DO_DISPATCH).toBeUndefined();
@@ -146,6 +154,27 @@ describe('Bug 3: self-host DO bridge isolation, className validation, and Outbou
       new Request(`https://app-one--org1.apps.example.test/hello?appId=${record.appId}`),
     );
     expect(missingHeader.status).toBe(400);
+  });
+
+  it.each(['module', 'main module'])('refuses a stored self-host record with a reserved %s', async (field) => {
+    const name = './__chiridion_selfhost_wrapper.js';
+    const record = makeSelfhostRecord();
+    if (field === 'main module') record.mainModule = name;
+    else record.modules[name] = { ...record.modules['index.js']!, name };
+    const writeDataPoint = vi.fn();
+    const runner: SelfhostAppRunner = Object.create(SelfhostAppRunner.prototype, {
+      ctx: { value: { exports: {} } },
+      env: { value: {
+        APP_KV: { get: async () => JSON.stringify(record) },
+        OBSERVABILITY_EVENTS: { writeDataPoint },
+        // A cold load builds the worker code, which is where the check runs.
+        SELFHOST_WORKER_LOADER: { get: vi.fn((_id: string, build: () => unknown) => build()) },
+      } },
+    });
+    const request = new Request('https://app.example/hello', { headers: { 'x-camelai-selfhost-app-id': record.appId } });
+    await expect(runner.fetch(request)).rejects.toThrow('reserved platform module');
+    expect(writeDataPoint).toHaveBeenCalledOnce();
+    expect(writeDataPoint.mock.calls[0]![0].blobs).toEqual(expect.arrayContaining(['dynamic_bundle_wrapper_collision', 'refused']));
   });
 
   it('SelfhostDoRouter pins appId from immutable props and rejects unbound classes and internal methods', async () => {

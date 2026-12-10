@@ -8,7 +8,26 @@
  * followed by an automatic continuation turn, up to `maxIterations`.
  */
 
+import type { BillingPlan } from '../types';
+
 export const GOAL_COMMAND = '/goal';
+
+/** Each concurrent goal can spend the same remaining headroom. Enterprise caps bound runaway loops. */
+export function goalConcurrencyLimits(plan: BillingPlan): { org: number; user: number } {
+  switch (plan) {
+    case 'free':
+    case 'payg': return { org: 2, user: 2 };
+    case 'starter': return { org: 3, user: 3 };
+    case 'pro': return { org: 5, user: 3 };
+    case 'team': return { org: 10, user: 3 };
+    case 'enterprise': return { org: 25, user: 5 };
+  }
+}
+
+/** Only the server may submit runtime requests in this namespace. */
+export function isGoalRequestId(id?: string | null): boolean {
+  return typeof id === 'string' && /^goal[_-]/i.test(id);
+}
 
 /** Automatic continuations one goal may start before it pauses (server-enforced). */
 export const GOAL_DEFAULT_MAX_ITERATIONS = 20;
@@ -32,11 +51,12 @@ export type ThreadGoalBlockedReason = 'agent' | 'input';
 
 /**
  * Why a goal is paused: the user paused it from the goal bar (`user`), pressed
- * Stop (`stopped`), its last run failed or was cancelled, it used all its
+ * Stop (`stopped`), another person sent a message (`other_sender`),
+ * its last run failed or was cancelled, it used all its
  * continuations (`cap`), or a continuation turn was refused (`refused`:
  * credits, spend or daily limits, access, a ban).
  */
-export type ThreadGoalPausedReason = 'user' | 'stopped' | 'run_failed' | 'run_cancelled' | 'cap' | 'refused';
+export type ThreadGoalPausedReason = 'user' | 'stopped' | 'other_sender' | 'run_failed' | 'run_cancelled' | 'cap' | 'refused';
 
 export type ThreadGoalReason = ThreadGoalBlockedReason | ThreadGoalPausedReason;
 

@@ -460,10 +460,9 @@ function adminTools() {
         properties: {
           workspace_id: { type: "string" },
           project: { type: "string", description: "Project name within the workspace." },
-          org_id: { type: "string", description: "Org owning the workspace; keys the per-org build sandbox." },
           timeout_ms: { type: "integer", description: "Build timeout in milliseconds." },
         },
-        required: ["workspace_id", "project", "org_id"],
+        required: ["workspace_id", "project"],
         additionalProperties: false,
       },
     },
@@ -2414,7 +2413,7 @@ async function callTool(
     return fetchAdminApiTool(req, env, grant, {
       method: "POST",
       path: `/api/admin/workspaces/${encodeURIComponent(workspaceId)}/project-build-verify`,
-      body: pickBody(input, ["project", "org_id", "timeout_ms"]),
+      body: pickBody(input, ["project", "timeout_ms"]),
     });
   }
   if (name === TOOL_SEARCH_APPS) {

@@ -6,12 +6,12 @@ import type { ProjectBuildContainer } from "./project-build-container.js";
 const BUNDLE_READ_CONCURRENCY = 8;
 
 /**
- * What build code calls on the org's build container (ProjectBuildContainer,
+ * What build code calls on the workspace's build container (ProjectBuildContainer,
  * reached as a DO stub through getProjectBuildSandbox). Tests pass fakes.
  */
 export type ProjectBuildSandboxLike = Pick<
   ProjectBuildContainer,
-  "exec" | "mkdir" | "writeFile" | "readFile" | "readFileBytes" | "listFiles" | "noteBuildSessionActivity"
+  "exec" | "mkdir" | "writeFile" | "readFile" | "readFileBytes" | "realPath" | "listFiles" | "noteBuildSessionActivity"
 >;
 
 export interface ProjectWorkerBundle {
@@ -37,7 +37,17 @@ export async function collectWorkerBundleFromSandbox(
   manifestPath = "build/server/wrangler.json",
 ): Promise<ProjectWorkerBundle> {
   const absoluteManifestPath = joinSandboxPath(workdir, manifestPath);
-  const manifestBytes = await readSandboxFileBytes(sandbox, absoluteManifestPath);
+  const projectRoot = joinSandboxPath(workdir, "");
+  const lexicalServerRoot = dirnameSandboxPath(absoluteManifestPath);
+  const [realProjectRoot, serverRoot, realManifest] = await Promise.all([
+    sandbox.realPath(projectRoot),
+    resolveInsideProject(sandbox, projectRoot, lexicalServerRoot, "Build output directory", manifestPath),
+    resolveInsideProject(sandbox, projectRoot, absoluteManifestPath, "Build manifest", manifestPath),
+  ]);
+  // The workdir itself must be a real directory: a symlinked workdir would
+  // make "inside the project" mean wherever it points.
+  if (realProjectRoot !== projectRoot) throw new Error(`Build directory not found: ${workdir}`);
+  const manifestBytes = await readSandboxFileBytes(sandbox, realManifest);
   const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as DirectWorkerMetadata & {
     assets?: { directory?: string } | string;
     durable_objects?: { bindings?: unknown };
@@ -69,7 +79,6 @@ export async function collectWorkerBundleFromSandbox(
   manifest.main_module = mainModule;
   const metadata = normalizeWorkerBundleMetadata(manifest);
   const moduleRules = parseModuleRules(manifest.rules);
-  const serverRoot = dirnameSandboxPath(absoluteManifestPath);
   const listed = await sandbox.listFiles(serverRoot, { recursive: true, includeHidden: true });
   const candidateFiles = listed.files.filter((file) => file.type === "file").map((file) => {
     const absolutePath = file.absolutePath || joinSandboxPath(serverRoot, file.relativePath || file.name);
@@ -99,7 +108,7 @@ export async function collectWorkerBundleFromSandbox(
   return {
     metadata,
     modules,
-    assets: await collectAssetsFromManifest(sandbox, serverRoot, metadata),
+    assets: await collectAssetsFromManifest(sandbox, projectRoot, lexicalServerRoot, metadata),
     manifestPath,
     ...(configName ? { configName } : {}),
   };
@@ -324,6 +333,25 @@ function asBindingArray(value: unknown): Array<Record<string, unknown>> {
   );
 }
 
+// Build output is read as root by the platform, so every directory it reads
+// from must resolve (after symlinks) inside the project's own workdir.
+async function resolveInsideProject(
+  sandbox: ProjectBuildSandboxLike,
+  projectRoot: string,
+  path: string,
+  label: string,
+  manifestValue: string,
+): Promise<string> {
+  const real = await sandbox.realPath(path);
+  if (real === null) {
+    throw new Error(label === "Build manifest" ? `Build output is missing: ${path}` : `Directory not found: ${path}`);
+  }
+  if (real !== projectRoot && !real.startsWith(projectRoot + "/")) {
+    throw new Error(`${label} must be inside the project: ${manifestValue}`);
+  }
+  return real;
+}
+
 // List the build's client assets as lazy handles WITHOUT reading their bytes.
 // Asset-heavy projects (game textures/models, media) can be far larger than the
 // deploy isolate's 128 MB limit, so bytes are only ever read on demand by the
@@ -331,7 +359,8 @@ function asBindingArray(value: unknown): Array<Record<string, unknown>> {
 // file from the build sandbox when the deploy needs it.
 async function collectAssetsFromManifest(
   sandbox: ProjectBuildSandboxLike,
-  serverRoot: string,
+  projectRoot: string,
+  lexicalServerRoot: string,
   manifest: DirectWorkerMetadata & { assets?: { directory?: string } | string },
 ): Promise<DirectDeployAsset[]> {
   const rawDirectory = typeof manifest.assets === "string"
@@ -340,7 +369,7 @@ async function collectAssetsFromManifest(
       ? manifest.assets.directory
       : "";
   if (!rawDirectory) return [];
-  const assetsRoot = joinSandboxPath(serverRoot, rawDirectory);
+  const assetsRoot = await resolveInsideProject(sandbox, projectRoot, joinSandboxPath(lexicalServerRoot, rawDirectory), "Build assets directory", rawDirectory);
   const listed = await sandbox.listFiles(assetsRoot, { recursive: true, includeHidden: true });
   const assets = listed.files.filter((file) => file.type === "file").map((file) => {
     const absolutePath = file.absolutePath || joinSandboxPath(assetsRoot, file.relativePath || file.name);

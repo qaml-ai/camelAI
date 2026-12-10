@@ -224,6 +224,7 @@ function runningHeartbeat(env: Env, workspaceId: string, threadId: string | unde
 
 async function callConfirmedTool(
   env: Env, tools: ToolsFactory, props: CodeModeToolsProps, name: string, args: Record<string, unknown>, context: ToolContext,
+  version?: "v2",
 ): Promise<CallToolResult> {
   const org = getOrgStub(env, props.orgId);
   const key = context.idempotencyKey;
@@ -232,9 +233,15 @@ async function callConfirmedTool(
   let forget = true;
   try {
     const description = await tools(props).describeDestructiveConfirmation(name, args);
-    forget = description?.fingerprint !== undefined;
+    forget = name === "save_workspace_skill" || description?.fingerprint !== undefined;
     let confirmedFingerprint: string | undefined;
     if (description) {
+      if (version !== "v2" && description.question.length > 4000) {
+        const message = name === "save_workspace_skill"
+          ? "This skill is too long to review in the chat. Show the user the draft so an admin can add it in Settings → Workspace → Skills."
+          : "This confirmation is too long to show in the chat.";
+        return toMcpResult({ ok: true, data: { success: false, cancelled: true, message } });
+      }
       let accepted: boolean;
       try {
         accepted = await context.confirm(description.question);
@@ -283,7 +290,7 @@ export function agentToolServer(env: Env, tools: ToolsFactory, version?: "v2"): 
       const stopHeartbeat = runningHeartbeat(env, props.workspaceId, props.threadId);
       try {
         if (AGENT_MCP_CONFIRMED_TOOL_NAMES.has(name)) {
-          return await callConfirmedTool(env, tools, scoped, name, args, context);
+          return await callConfirmedTool(env, tools, scoped, name, args, context, version);
         }
         if (name === "prompt_app_secrets") {
           return await handlePromptAppSecrets(env, props, args, context);

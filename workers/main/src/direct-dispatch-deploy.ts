@@ -21,6 +21,9 @@ import {
   extractHasAssetsBinding,
   extractHasCodemodeLoaderBinding,
   extractLocalDoBindings,
+  findWrapperModuleCollision,
+  HOSTED_WRAPPER_MODULE,
+  SELFHOST_WRAPPER_MODULE,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerRegistryFields,
 } from "./dynamic-worker-registry.js";
@@ -162,13 +165,22 @@ type PreparedDeployArtifactCache = {
   record: Promise<DirectDeployArtifactCacheRecord>;
 };
 
+export interface AppDeployTarget {
+  orgId: string;
+  scriptName: string;
+  workspaceId: string;
+}
+
+export interface DirectDispatchDeployOptions {
+  assertDeployAllowed: (target: AppDeployTarget) => Promise<void>;
+  fetcher?: typeof fetch;
+  onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
+}
+
 export async function deployWorkerModulesDirect(
   env: DirectDispatchDeployEnv,
   request: DirectDispatchDeployRequest,
-  options: {
-    fetcher?: typeof fetch;
-    onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
-  } = {},
+  options: DirectDispatchDeployOptions,
 ): Promise<DirectDispatchDeployResult> {
   const startedAt = Date.now();
   const selfhostPublishingMode = isSelfhostDirectPublishingMode(env);
@@ -190,6 +202,14 @@ export async function deployWorkerModulesDirect(
     `Skipped static asset ${JSON.stringify(asset.path)} (${formatMiB(asset.size)} MiB, ${asset.size} bytes): ` +
     `Cloudflare Workers allows at most 25 MiB per asset. The deployed app will return 404 for this file.`
   );
+  const collision = findWrapperModuleCollision(
+    selfhostPublishingMode ? SELFHOST_WRAPPER_MODULE : HOSTED_WRAPPER_MODULE,
+    request.metadata.main_module,
+    request.modules.map((module) => module.name),
+  );
+  if (collision !== undefined) {
+    throw new Error(`Module name "${collision}" is reserved by the platform. Rename it.`);
+  }
   if (!request.modules.some((module) => module.name === request.metadata.main_module)) {
     throw new Error(`Direct deploy bundle is missing main module: ${request.metadata.main_module}`);
   }
@@ -199,6 +219,14 @@ export async function deployWorkerModulesDirect(
     const forbiddenList = validation.forbiddenBindings.map((binding) => `${binding.name} (${binding.type})`).join(", ");
     throw new Error(`Deploy blocked: forbidden bindings: ${forbiddenList}`);
   }
+
+  // A different workspace can still claim a brand-new name after this check.
+  // registerWorkerScript rejects that race after the live writes.
+  await options.assertDeployAllowed({
+    orgId: request.identity.orgId,
+    scriptName: request.scriptName,
+    workspaceId: request.identity.workspaceId,
+  });
 
   const dispatchScriptName = `${request.scriptName}--${request.identity.orgSlug}`;
   const baseTimings: DirectDispatchDeployTimings = {
@@ -302,10 +330,7 @@ async function deploySelfhostWorkerModulesDirect(
   warnings: string[],
   timings: DirectDispatchDeployTimings,
   startedAt: number,
-  options: {
-    fetcher?: typeof fetch;
-    onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
-  },
+  options: DirectDispatchDeployOptions,
 ): Promise<DirectDispatchDeployResult> {
   if (!env.APP_KV) {
     throw new Error("APP_KV is required for self-host app publishing");
@@ -431,10 +456,7 @@ async function deployDynamicWorkerModulesDirect(
   warnings: string[],
   timings: DirectDispatchDeployTimings,
   startedAt: number,
-  options: {
-    fetcher?: typeof fetch;
-    onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
-  },
+  options: DirectDispatchDeployOptions,
 ): Promise<DirectDispatchDeployResult> {
   if (!env.R2_BUCKET) {
     throw new Error("R2_BUCKET is required for Dynamic Worker publishing");
@@ -629,10 +651,7 @@ function mapDirectDispatchBindings(
 export async function rollbackWorkerDeployFromArtifactCache(
   env: DirectDispatchDeployEnv,
   request: DirectDeployRollbackRequest,
-  options: {
-    fetcher?: typeof fetch;
-    onDeploySideEffects?: (info: DeploySideEffectsInfo) => Promise<void>;
-  } = {},
+  options: DirectDispatchDeployOptions,
 ): Promise<DirectDispatchDeployResult> {
   if (!env.R2_BUCKET) throw new Error("R2_BUCKET is required for direct rollback");
 

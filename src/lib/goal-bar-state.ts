@@ -69,6 +69,8 @@ export function goalBarView(goal: ThreadGoal, { possiblyStalled = false } = {}):
       switch (goal.reason) {
         case 'stopped':
           return { ...paused, detail: 'You stopped camelAI. Resume to pick up where it left off.' };
+        case 'other_sender':
+          return { ...paused, detail: 'Paused because someone else sent a message. Resume to keep going.' };
         case 'run_cancelled':
           return { ...paused, detail: 'The last step was cancelled. Resume to pick up where it left off.' };
         case 'run_failed':

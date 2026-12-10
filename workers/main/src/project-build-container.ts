@@ -84,15 +84,13 @@ export interface ProjectBuildListedFile {
 export type ProjectBuildFiles = Pick<Files, "readFile" | "writeFile" | "mkdir">;
 
 /**
- * Per-org build container on the native Durable Object container API
+ * Per-workspace build container on the native Durable Object container API
  * (`scheduling_policy: "durable_object"`, Sandbox SDK 1.0).
  *
  * Bound as PROJECT_BUILD_SANDBOX and reached through getProjectBuildSandbox()
- * (one instance per org, `org-<org>`, or `org-<org>-g<N>` after its placement
- * rotated; sandbox-placement.ts). The container holds only a build cache:
- * source is re-materialized from the project store, and the source manifest
- * tells a cold workdir apart, so a lost container (or a rotated placement)
- * costs a cold build, never data.
+ * (`ws-<id>` or `ws.<hex>`, with `-g<N>` after placement rotation).
+ * The container holds only a build cache. Source is re-materialized from
+ * the project store after a cold start or a placement rotation.
  *
  * Contracts: a missing file reads as `null`, a command stopped at its timeout
  * comes back with `timedOut: true`, and a call that finds no running container
@@ -128,7 +126,7 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
           status: outcome.reason,
           durationMs: outcome.idleMs,
           count: outcome.inFlight,
-          orgId: this.orgId,
+          workspaceId: this.workspaceId,
         });
       },
     });
@@ -142,7 +140,7 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
         if (!env.PROJECT_BUILD_SANDBOX) throw new Error("PROJECT_BUILD_SANDBOX container binding is not configured");
         return env.PROJECT_BUILD_SANDBOX.getByName(base) as unknown as SandboxPlacementRegistry;
       },
-      scope: () => ({ orgId: this.orgId }),
+      scope: () => ({ workspaceId: this.workspaceId }),
     });
     // The inactivity timeout belongs to the DO instance: a restarted DO (a
     // deploy, an eviction) must set it again or the container stops shortly
@@ -214,6 +212,21 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
     });
   }
 
+  async realPath(path: string): Promise<string | null> {
+    return this.withContainer("realPath", async () => {
+      const child = await this.container.exec(["realpath", "-e", "--", path], { cwd: "/", env: { ...PROJECT_BUILD_BASE_ENV } });
+      const output = await child.output();
+      if (output.exitCode === 0) {
+        const real = decodeBuildPaths(output.stdout).replace(/\n$/, "");
+        if (!real.startsWith("/")) throw new Error("realpath returned a non-absolute path");
+        return real;
+      }
+      const stderr = new TextDecoder().decode(output.stderr).trim();
+      if (output.exitCode === 1 && stderr.includes("No such file or directory")) return null;
+      throw new Error(`realpath failed (exit ${output.exitCode}): ${stderr.slice(0, 500)}`);
+    });
+  }
+
   /**
    * Regular files and directories under `path`, with sizes, in one `find`
    * (Files would need a process per directory plus one per stat).
@@ -237,12 +250,12 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
         if (/No such file or directory/i.test(stderr)) throw new Error(`Directory not found: ${path}`);
         throw new Error(`Failed to list ${path} (exit ${output.exitCode})${stderr ? `: ${stderr.slice(0, 500)}` : ""}`);
       }
-      return { files: parseFindOutput(new TextDecoder().decode(output.stdout), root, options.includeHidden !== false) };
+      return { files: parseFindOutput(decodeBuildPaths(output.stdout), root, options.includeHidden !== false) };
     });
   }
 
   /**
-   * Keep the container warm for the org's build session: the window is stored
+   * Keep the container warm for the workspace's build session: the window is stored
    * and applied as the container's inactivity timeout. Called when a build
    * finishes; never starts a container.
    */
@@ -257,7 +270,7 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
     await this.idle.touch();
   }
 
-  /** Generation 0 only: moves this org's sandbox to a new DO (sandbox-placement.ts). */
+  /** Generation 0 only: moves this workspace's sandbox to a new DO (sandbox-placement.ts). */
   async rotateSandboxPlacement(request: RotationRequest): Promise<RotationResult> {
     return this.placement.rotate(request);
   }
@@ -275,11 +288,13 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
     return this.files;
   }
 
-  /** `org-<org>[-g<N>]` (projectBuildSandboxKey), for telemetry. */
-  private get orgId(): string | null {
+  private get workspaceId(): string | null {
     const name = this.ctx.id.name;
-    const base = name ? parseSandboxGenerationName(name).base : null;
-    return base?.startsWith("org-") ? base.slice("org-".length) : null;
+    if (!name) return null;
+    const { base } = parseSandboxGenerationName(name);
+    if (base.startsWith("ws-")) return base.slice(3);
+    if (!/^ws\.(?:[0-9a-f]{4})+$/.test(base)) return null;
+    return base.slice(3).replace(/.{4}/g, unit => String.fromCharCode(parseInt(unit, 16)));
   }
 
   /**
@@ -346,7 +361,7 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
           severity: "info",
           component: "ProjectBuildContainer",
           operation: "startContainer",
-          orgId: this.orgId,
+          workspaceId: this.workspaceId,
         });
       }
     }
@@ -382,7 +397,7 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
           severity: "info",
           component: "ProjectBuildContainer",
           operation: "startContainer",
-          orgId: this.orgId,
+          workspaceId: this.workspaceId,
         });
         await container.setInactivityTimeout(await this.inactivityTimeoutMs());
         signal.throwIfAborted();
@@ -400,7 +415,7 @@ export class ProjectBuildContainer extends DurableObject<Env> implements Sandbox
         if (container.running) await container.destroy();
       },
       onEvent: (event) =>
-        recordContainerStartEvent(this.env, event, { component: "ProjectBuildContainer", orgId: this.orgId }),
+        recordContainerStartEvent(this.env, event, { component: "ProjectBuildContainer", workspaceId: this.workspaceId }),
     }), async () => {
       if (container.running) await container.destroy();
     });
@@ -462,6 +477,14 @@ function execEnv(env: Record<string, string | undefined> | undefined): Record<st
 function parentDirectory(path: string): string | null {
   const index = path.lastIndexOf("/");
   return index > 0 ? path.slice(0, index) : null;
+}
+
+function decodeBuildPaths(stdout: ArrayBuffer): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(stdout);
+  } catch {
+    throw new Error("Build output has a file name that is not valid UTF-8");
+  }
 }
 
 /** Parses `find -printf '%y\t%s\t%P\0'` output. */

@@ -10,6 +10,7 @@ export interface ProjectBuildResult {
   durationMs: number;
   timings: ProjectBuildTimings;
   lockfilePersisted: boolean;
+  lockfileConflict?: true;
   buildLogPath?: string;
   buildLogPersisted?: boolean;
   buildLogBytes?: number;
@@ -30,7 +31,9 @@ export interface ProjectDependencyResult {
   durationMs: number;
   timings: ProjectBuildTimings;
   packageJsonPersisted: boolean;
+  packageJsonConflict?: true;
   lockfilePersisted: boolean;
+  lockfileConflict?: true;
   error?: string;
 }
 

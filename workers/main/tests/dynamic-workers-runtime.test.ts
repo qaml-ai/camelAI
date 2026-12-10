@@ -17,9 +17,12 @@ import {
   rollbackWorkerDeployFromArtifactCache,
   type DirectDeployAsset,
 } from "../src/direct-dispatch-deploy";
-import { refreshAppRegistryAfterDeploy } from "../src/services/deploy";
+import { assertAppDeployAllowed, handleDeploySideEffects, refreshAppRegistryAfterDeploy } from "../src/services/deploy";
+import { AssetsVirtualBinding } from "../src/assets-virtual-binding";
+import { selfhostAssetsKey } from "../src/selfhost-assets-registry";
+import { selfhostWorkerKey } from "../src/selfhost-worker-registry";
 import type { Env } from "../src/types";
-import { createOrg, createUser, type TestEnv } from "./test-helpers";
+import { createOrg, createUser, createWorkspace, type TestEnv } from "./test-helpers";
 import {
   checkShardQuota,
   createEmptyShardQuotaState,
@@ -210,6 +213,78 @@ describe("wrapper-generator", () => {
 });
 
 describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", () => {
+  it.each(["instance-from-registration", null])("binds the registry write to the instance returned by registration (%s)", async (appInstanceId) => {
+    const writeAppRegistryAfterDeploy = vi.fn(async () => {});
+    const org = {
+      registerWorkerScript: async () => ({ app_instance_id: appInstanceId, updated_at: 123 }),
+      writeAppRegistryAfterDeploy,
+      updateWorkerScriptPreview: async () => ({ stale: true }),
+    };
+    const env = { ORG: { idFromName: () => "org", get: () => org } } as unknown as Env;
+    await handleDeploySideEffects(env, {
+      orgId: "org", orgSlug: "acme", scriptName: "tracker", dispatchScriptName: "tracker--acme",
+      workspaceId: "workspace", hostname: "camelai.dev", scriptVersion: "version",
+    });
+    expect(writeAppRegistryAfterDeploy).toHaveBeenCalledExactlyOnceWith("tracker", expect.objectContaining({
+      scriptVersion: "version", expected: { workspaceId: "workspace", appInstanceId },
+    }));
+  });
+
+  it("queues the screenshot with the visibility committed after publication", async () => {
+    const send = vi.fn(async () => {});
+    const org = {
+      // Registration read visibility while a public grant was still being written.
+      registerWorkerScript: async () => ({ app_instance_id: "instance", updated_at: 123, is_public: false }),
+      writeAppRegistryAfterDeploy: vi.fn(async () => {}),
+      updateWorkerScriptPreview: async () => ({ stale: false, updated: true, script: { is_public: true, updated_at: 123 } }),
+    };
+    const env = { ORG: { idFromName: () => "org", get: () => org }, APP_SCREENSHOT_QUEUE: { send } } as unknown as Env;
+    await handleDeploySideEffects(env, {
+      orgId: "org", orgSlug: "acme", scriptName: "tracker", dispatchScriptName: "tracker--acme",
+      workspaceId: "workspace", hostname: "camelai.dev", scriptVersion: "version",
+    });
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ is_public: true, deploy_ts: 123 }), expect.anything());
+  });
+
+  it.each(["hosted", "selfhost"])("preserves the owner's published %s app when another workspace deploys to its name", async (mode) => {
+    const env = workerEnv as unknown as Env;
+    const bindings = workerEnv as unknown as TestEnv;
+    const { userId } = await createUser(bindings, `owner-${crypto.randomUUID()}@example.test`, "password123", "Owner");
+    const { org, defaultWorkspaceId } = await createOrg(bindings, "Publication Org", userId);
+    const other = await createWorkspace(bindings, org.id, "Other workspace", userId);
+    const scriptName = "shared-name";
+    const deploy = (workspaceId: string, content: string) => deployWorkerModulesDirect({
+      CF_ACCOUNT_ID: mode, APP_KV: env.APP_KV, R2_BUCKET: env.R2_BUCKET,
+    }, {
+      hostname: "camelai.dev",
+      scriptName,
+      identity: { orgId: org.id, orgSlug: org.slug, workspaceId, userId },
+      metadata: { main_module: "index.js", bindings: [{ type: "assets", name: "ASSETS" }] },
+      modules: [{ name: "index.js", contentType: "application/javascript+module", content: "export default {}" }],
+      assets: [makeAsset("index.html", content, "text/html")],
+    }, {
+      assertDeployAllowed: (target) => assertAppDeployAllowed(env, target),
+      onDeploySideEffects: (info) => handleDeploySideEffects(env, info),
+    });
+
+    const { dispatchScriptName, success } = await deploy(defaultWorkspaceId, "owner asset");
+    expect(success).toBe(true);
+    const keys = [`script:${dispatchScriptName}`, selfhostAssetsKey(dispatchScriptName)];
+    if (mode === "selfhost") keys.push(selfhostWorkerKey(dispatchScriptName));
+    const readPublished = () => Promise.all(keys.map((key) => env.APP_KV.get(key)));
+    const before = await readPublished();
+    for (const value of before) expect(value).toBeTruthy();
+
+    await expect(deploy(other.id, "other workspace asset")).rejects.toThrow(
+      `Script name "${scriptName}" is already in use by another workspace in this organization. Please choose a different name.`,
+    );
+    expect(await readPublished()).toEqual(before);
+    const assets = new AssetsVirtualBinding({ props: { appId: dispatchScriptName } } as unknown as ExecutionContext, env);
+    const response = await assets.fetch(new Request("https://app.example/index.html"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("owner asset");
+  });
+
   it("publishes directly to R2 bundle + APP_KV without calling WfP API", async () => {
     const bindings = workerEnv as unknown as TestEnv;
     const { userId } = await createUser(
@@ -272,6 +347,7 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
         assets: [makeAsset("index.html", "<h1>Hello</h1>", "text/html")],
       },
       {
+        assertDeployAllowed: (target) => assertAppDeployAllowed(bindings, target),
         fetcher: fetcher as unknown as typeof fetch,
         onDeploySideEffects: async (info) => {
           await refreshAppRegistryAfterDeploy(workerEnv as unknown as Env, info);
@@ -308,7 +384,7 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
         artifactCacheKey: result.sideEffects.artifactCacheKey!,
         hostname: "camelai.dev",
       },
-      { fetcher: fetcher as unknown as typeof fetch },
+      { assertDeployAllowed: (target) => assertAppDeployAllowed(bindings, target), fetcher: fetcher as unknown as typeof fetch },
     );
     expect(rollback.success).toBe(true);
     expect(fetcher).not.toHaveBeenCalled();

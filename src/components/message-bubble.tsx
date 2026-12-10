@@ -27,7 +27,7 @@ import {
   ChatApiErrorNotice,
 } from '@/components/chat-api-error-notice';
 import { isSupportedSlashCommand } from '@/lib/slash-commands';
-import { GOAL_COMMAND, parseGoalAutoMessage, parseGoalCommand } from '@/lib/thread-goal';
+import { GOAL_COMMAND, isGoalRequestId, parseGoalAutoMessage, parseGoalCommand } from '@/lib/thread-goal';
 import {
   getChatApiErrorPresentation,
 } from '@/lib/chat-api-errors';
@@ -665,7 +665,7 @@ function MessageBubbleBase({
     return <CompactSummaryCard content={message.content} workspaceId={workspaceId} />;
   }
 
-  const displayContent = filterContentForRenderMode(message.content, renderMode);
+  let displayContent = filterContentForRenderMode(message.content, renderMode);
 
   if (message.role === 'assistant' && isStoppedByUserStatusMessage(displayContent)) {
     return (
@@ -680,8 +680,9 @@ function MessageBubbleBase({
   // ── Special user-role messages with distinct rendering ──
 
   if (message.role === 'user') {
-    const auto = parseGoalAutoMessage(messageText(message.content));
-    if (auto) {
+    const text = messageText(message.content);
+    const auto = parseGoalAutoMessage(text);
+    if (auto && isGoalRequestId(message.clientMessageId)) {
       const Icon = auto.kind === 'continue' ? Target : Play;
       const label = auto.kind === 'continue'
         ? `Kept going on its own · follow-up ${auto.iteration}`
@@ -702,6 +703,10 @@ function MessageBubbleBase({
           </Tooltip>
         </div>
       );
+    }
+    // Show a user-supplied marker in their bubble, including text they put inside its wrapper.
+    if (auto && !hasVisibleContent(displayContent) && renderMode !== 'trace-only') {
+      displayContent = text.replace(/<camelai system message>(\s*\[camelai goal:[\s\S]*?)<\/camelai system message>/g, '$1');
     }
     // "[Request interrupted by user]" → grey italic "Stopped by user"
     if (isInterruptMessage(displayContent)) {

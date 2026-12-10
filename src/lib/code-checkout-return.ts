@@ -31,6 +31,8 @@ export function clearCodeCheckout() {
 }
 
 export function readCodeCheckout(location: { pathname: string; search: string; hash: string }, userId: string | undefined, workspaceId: string): Selection | null {
+  // Server render: the selection lives in this tab's session storage.
+  if (typeof window === "undefined") return null;
   const params = new URLSearchParams(location.search);
   const status = params.get("checkout");
   if (status !== "success" && status !== "cancelled") return null;

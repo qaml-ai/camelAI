@@ -15,7 +15,7 @@ import { PreviewToolbar } from "@/components/preview-panel/preview-toolbar";
 import { ProjectCodeLeaveGuardProvider, useProjectCodeLeaveGuard } from "@/components/project-code/project-code-leave-guard";
 import AppCodePage from "@/routes/_app.apps.$scriptName.code";
 import { SidebarProvider } from "@/components/ui/sidebar";
-import { readCodeCheckout, startCodeCheckout } from "@/lib/code-checkout-return.client";
+import { readCodeCheckout, startCodeCheckout } from "@/lib/code-checkout-return";
 import { consumeComposerPrefill } from "@/lib/composer-prefill.client";
 import { draftKey, loadDraft } from "@/hooks/use-draft-persistence";
 import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";

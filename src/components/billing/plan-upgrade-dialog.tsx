@@ -1,4 +1,4 @@
-import { startCodeCheckout } from "@/lib/code-checkout-return.client";
+import { startCodeCheckout } from "@/lib/code-checkout-return";
 import { useAuthData } from "@/hooks/use-auth-data";
 import { useEffect } from "react";
 import { useFetcher } from "react-router";

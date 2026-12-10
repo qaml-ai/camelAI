@@ -1,7 +1,7 @@
 "use client";
 
 import { chatGroupHref } from "@/lib/workspace-location";
-import { readCodeCheckout } from "@/lib/code-checkout-return.client";
+import { readCodeCheckout } from "@/lib/code-checkout-return";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import {

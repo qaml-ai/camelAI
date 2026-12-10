@@ -67,7 +67,7 @@ import {
 } from "@/lib/project-code-drafts";
 import { cn } from "@/lib/utils";
 import { CodeDiffView } from "./code-diff-view";
-import { clearCodeCheckout, readCodeCheckout, rememberCodeCheckout } from "@/lib/code-checkout-return.client";
+import { clearCodeCheckout, readCodeCheckout, rememberCodeCheckout } from "@/lib/code-checkout-return";
 import { useBillingDialogPresence } from "@/hooks/use-billing-dialog-presence";
 import { useCodeCheckoutReturn } from "./use-code-checkout-return";
 import { billingActionLabel, CodeEditAccess, editAccessCopy, heldEditsBody } from "./code-edit-access";

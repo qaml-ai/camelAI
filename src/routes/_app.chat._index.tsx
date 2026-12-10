@@ -30,6 +30,7 @@ import { waitUntil } from "@/lib/wait-until";
 import { getAuthEnv } from "@/lib/auth-helpers";
 import type { MentionableProject } from "@/lib/mentions";
 import { getWorkerScript } from "@/lib/auth-do";
+import { listWorkspaceSkillMenuItems } from "@/lib/workspace-agent-guidance.server";
 import { loadWorkspaceMentionSources } from "@/lib/mention-sources.server";
 import {
   getDefaultLlmModel,
@@ -452,6 +453,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         })
     : Promise.resolve([]);
 
+  const workspaceSkills = workspaceId
+    ? listWorkspaceSkillMenuItems(env, authContext.currentOrg.id, workspaceId).catch((error) => {
+        console.error("Failed to load workspace skills:", error);
+        return [];
+      })
+    : Promise.resolve([]);
   const mentionSourcesPromise = workspaceId
     ? loadWorkspaceMentionSources(env, workspaceId)
     : Promise.resolve({ connections: [], projects: [] });
@@ -636,6 +643,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     allApps: allAppsPromise,
     connections: connectionsPromise,
     projects: projectsPromise,
+    workspaceSkills,
     recentThreads: recentThreadsPromise,
     renderedAt,
     activeGroupId: groupId,
@@ -1032,6 +1040,7 @@ function ChatWelcomeContent({
     allApps,
     connections,
     projects,
+    workspaceSkills,
     recentThreads,
     renderedAt,
     activeGroupId,
@@ -1225,6 +1234,7 @@ function ChatWelcomeContent({
       <div className="flex min-h-0 flex-1 flex-col">
         <Chat
           goalModeEnabled={goalsEnabled}
+          workspaceSkills={workspaceSkills}
           workspaceId={workspaceId}
           hostname={hostname}
           orgSlug={orgSlug}

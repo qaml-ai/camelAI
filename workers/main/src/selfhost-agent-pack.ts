@@ -30,7 +30,7 @@ export type AgentSkillReadResult = {
   file: string;
   size: number;
   encoding: "utf8";
-  source: "bundled_skill" | "deployment_skill";
+  source: "bundled_skill" | "deployment_skill" | "workspace_skill";
 };
 
 type ParsedCustomSkills = {
@@ -114,6 +114,10 @@ export function resolveAgentSkillCatalog(
     hasCustomSkills: custom.names.length > 0,
     hasPromptCustomization: Boolean(promptAppend || promptPrepend),
   };
+}
+
+export function builtInSkillNames(env: SelfhostAgentPackEnv): Set<string> {
+  return new Set(resolveAgentSkillCatalog(env).skillNames);
 }
 
 export function readAgentSkillFile(

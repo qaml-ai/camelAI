@@ -18,6 +18,7 @@ import type {
 } from '@/types';
 import type { Attachment } from '@/components/attachment-list';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import type { WorkspaceSkillMenuItem } from '@/lib/workspace-skills';
 import { PromptInput, type PromptInputAutocompleteConfig } from '@/components/prompt-input';
 import { ConnectionPicker } from '@/components/connection-picker';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -49,6 +50,7 @@ import type {
 import type { RecentModelScope } from '@/lib/recent-model';
 
 interface WelcomeScreenProps {
+  skills?: WorkspaceSkillMenuItem[];
   userId: string | null;
   userName: string | null;
   workspaceId: string | null;
@@ -191,6 +193,7 @@ function AppsSection({
 }
 
 export function WelcomeScreen({
+  skills,
   userId,
   userName,
   workspaceId,
@@ -275,7 +278,8 @@ export function WelcomeScreen({
     setShuffleKey((k) => k + 1);
   }, []);
 
-  const shouldAnimatePlaceholder = !inputValue.trim();
+  const hasSkills = Boolean(skills?.length);
+  const shouldAnimatePlaceholder = !hasSkills && !inputValue.trim();
   const handlePromptSelect = useCallback((item: StarterPromptItem) => {
     onPromptChange(item.prompt);
     focusInput();
@@ -312,7 +316,7 @@ export function WelcomeScreen({
             value={inputValue}
             onChange={onPromptChange}
             onSubmit={onSubmit}
-            placeholder="Ask anything..."
+            placeholder={hasSkills ? "Ask anything, or type / for a skill..." : "Ask anything..."}
             animatedPlaceholder={
               shouldAnimatePlaceholder ? animatedText : undefined
             }
@@ -334,8 +338,10 @@ export function WelcomeScreen({
             showMoreModelsCta={showMoreModelsCta}
             pausedSection={pausedSection}
             recentModelScope={recentModelScope}
+            skills={skills}
             mentionables={mentionEntities}
             mentionMenuSide="top"
+            slashMenuSide="bottom"
             onMentionAddNewClick={() => navigate('/connections')}
             autocomplete={autocomplete}
           />

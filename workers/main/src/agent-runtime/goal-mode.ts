@@ -170,7 +170,7 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
   let accepted = false;
   let driveEnd = false;
   try {
-    result = await startRuntimeTurn(env, { ...input, text: message(goal, { kind: "reminder" }, input.text),
+    result = await startRuntimeTurn(env, { ...input, invocationText: input.text, text: message(goal, { kind: "reminder" }, input.text),
       afterAccepted: async turn => {
         accepted = true;
         // A continuation already accepted and marked runs first. The runtime queues this message behind it.

@@ -39,7 +39,7 @@ function ids(context: RuntimeThreadTelemetryContext) {
 /** The steps of a send, in the order they land on double6 onward of `runtime_thread_send_timing`. */
 export const SEND_TIMING_STEPS = [
   "ban", "prepare", "route", "access", "keyScope", "credit", "limits", "spent",
-  "configure", "activity", "patch", "uploads", "prompt",
+  "configure", "activity", "patch", "uploads", "prompt", "guidance",
 ] as const satisfies ReadonlyArray<keyof SendTimings>;
 
 /**
@@ -47,7 +47,7 @@ export const SEND_TIMING_STEPS = [
  * the send's time up to the runtime's answer to the prompt; double6 onward are
  * the milliseconds of each step in SEND_TIMING_STEPS (0: it did not run).
  * Steps overlap: ban, prepare and spent run at once, and so do access,
- * keyScope, credit and limits within prepare, and configure and uploads.
+ * keyScope, credit, limits and guidance within prepare, and configure and uploads.
  * Status is the result (accepted, busy, error) or `exception`; operation says
  * whether the thread's agent existed before (`send`) or not (`first_send`).
  */

@@ -11,10 +11,6 @@ vi.mock("../src/agent-runtime/runtime-api.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   runtimeApi: runtimeApiMock,
 }));
-vi.mock("../src/agent-runtime/run-gates.js", async (importOriginal) => ({
-  ...(await importOriginal<object>()),
-  runtimeSystemPromptAppend: () => "append",
-}));
 
 import {
   ChatThreadRuntimeMigration,
@@ -66,6 +62,7 @@ function harness(options: { runtimeEnv?: Record<string, string> } = {}) {
     payloads: [['{"role":"user","content":"hi"}'], ['{"role":"assistant"}']] as string[][],
   };
   const org = {
+    getWorkspaceAgentGuidance: vi.fn(async () => ({ instructions: "", skills: [], revision: 0 })),
     setThreadUiState: vi.fn(async () => ({})),
     claimThreadRuntimeAgent: vi.fn(async (_threadId: string, agentId: string) => ({ row: { ...ROW, agentId }, claimed: true })),
     getThreadRuntime: vi.fn(async () => null as typeof ROW | null),
@@ -160,6 +157,16 @@ describe("ChatThreadRuntimeMigration", () => {
     expect(h.record()).toMatchObject({ phase: "moved", agentId: "agt_new" });
     expect(h.migration.state()).toBe("moved");
     expect(await h.migration.migrate({ context, subject: "u1", agentModel })).toEqual({ status: "skipped", reason: "moved" });
+  });
+
+  it("migrates with the base prompt and marks guidance stale when the read fails", async () => {
+    const h = harness();
+    h.org.getWorkspaceAgentGuidance.mockRejectedValueOnce(new Error("read failed"));
+    expect(await h.migration.migrate({ context, subject: "u1", agentModel })).toMatchObject({ status: "migrated" });
+    expect((await createBody()).systemPromptAppend).toContain("Thread ID: t1");
+    expect(h.org.claimThreadRuntimeAgent).toHaveBeenCalledWith("t1", "agt_new", expect.objectContaining({
+      configured: expect.objectContaining({ workspaceGuidance: "stale" }),
+    }), "v1");
   });
 
   it("holds the thread while it moves", async () => {
@@ -676,12 +683,13 @@ describe("ChatThreadRuntimeMigration on camelRun v2", () => {
 
   it("makes the agent under the thread's own key, imports its history as v2 messages, and claims the row as v2", async () => {
     const h = harness({ runtimeEnv: V2_ENV });
+    h.org.getWorkspaceAgentGuidance.mockResolvedValueOnce({ instructions: "Migration convention.", skills: [], revision: 1 });
     h.state.history = [user("hi"), { role: "assistant", content: [{ type: "text", text: "hello" }, { type: "toolCall", id: "call_1", name: "camel__ls", arguments: { path: "/" } }], timestamp: 2 }, { role: "toolResult", toolCallId: "call_1", toolName: "camel__ls", content: [{ type: "text", text: "a b" }], isError: false, timestamp: 3 }];
     const calls = fakeV2();
     const result = await h.migration.migrate({ context, subject: "u1", agentModel: v2AgentModel, runtimeVersion: "v2" });
     expect(result).toMatchObject({ status: "migrated", archived: false });
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["PUT /v2/agents/chiridion-thread-t1", "POST /v2/agents/agt_v2/import-history"]);
-    expect(calls[0].body).toMatchObject({ model: v2AgentModel.model, instructions: "append", toolIdentity: { subject: "u1", context: { org: "org1", workspace: "ws1", thread: "t1" } } });
+    expect(calls[0].body).toMatchObject({ model: v2AgentModel.model, instructions: expect.stringContaining("<workspace_instructions>\nMigration convention."), toolIdentity: { subject: "u1", context: { org: "org1", workspace: "ws1", thread: "t1" } } });
     expect(calls[0].body).not.toHaveProperty("keyScope");
     const imported = calls[1].body as { messages: Array<Record<string, unknown>>; append: boolean };
     expect(imported.append).toBe(false);
@@ -693,7 +701,7 @@ describe("ChatThreadRuntimeMigration on camelRun v2", () => {
     expect(h.org.claimThreadRuntimeAgent).toHaveBeenCalledWith("t1", "agt_v2", {
       model: v2AgentModel.model,
       keyScope: "hosted",
-      configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION, agentKey: "chiridion-thread-t1" },
+      configured: { thinkingLevel: "medium", promptVersion: RUNTIME_PROMPT_VERSION, workspaceGuidance: expect.stringMatching(/^1:[a-f0-9]{16}$/), agentKey: "chiridion-thread-t1" },
     }, "v2");
     expect(h.record()).toMatchObject({ phase: "moved", agentId: "agt_v2" });
   });

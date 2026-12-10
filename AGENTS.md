@@ -312,6 +312,7 @@ if any of them drift apart.
 - Workspace file API routes live under `/api/workspaces/:id/fs/*`.
 - File safety logic lives in `workers/main/src/file-safety.ts` and is applied before agent turns for suspicious uploaded-file/deploy/bridge workflows.
 - The agent system prompt is assembled by `workers/main/src/pi-system-prompt.ts` and appended per run from `agent-runtime/run-gates.ts` (`runtimeSystemPromptAppend`); print it with `bun run print:pi-system-prompt`. Keep security-relevant prompt changes explicit and tested.
+- Workspace instructions and skills live in OrgDO (`identity/org/workspace-guidance.ts`). `runtimeSystemPromptAppend` reapplies them when `configured.workspaceGuidance` changes, and `read_skill` serves skill bodies. Tests: `bun run test:workers -- workspace-guidance`.
 
 ### Integration secret key rotation
 

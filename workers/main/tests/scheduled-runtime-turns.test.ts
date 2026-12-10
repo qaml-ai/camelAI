@@ -170,6 +170,14 @@ describe("WorkspaceCronDO scheduled run outcomes for direct threads", () => {
     return runs[`scheduled_prompt:${promptId}`]![0]!;
   }
 
+  it("passes the unprefixed stored prompt from the cron dispatcher", async () => {
+    const { cron, workspaceId, promptId } = await startedRun();
+    const input = startRuntimeTurnMock.mock.calls.at(-1)![1];
+    expect(input.invocationText).toBe("Summarize.");
+    expect(input.text).toContain("Scheduled prompt");
+    expect((await latestRun(cron, workspaceId, promptId)).id).toBe(input.clientMessageId);
+  });
+
   it.each([CAMEL_CODE_LLM_MODEL, "gpt-6-luna"] as const)(
     "checks native eligibility for a new %s scheduled chat and preserves an existing schedule's thread",
     async (model) => {

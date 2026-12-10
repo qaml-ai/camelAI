@@ -586,7 +586,11 @@ Rules:
 - Customization is **additive**. Full system-prompt replacement is not
   supported; stock safety, tool, and evidence rules always remain.
 - Custom skills appear in `## Available Skills` and are served by `read_skill`.
-- A custom skill with the same name as a bundled skill **overrides** it.
+- Deployment skills take precedence over bundled skills, and workspace skills
+  (Settings → Workspace → Skills) cannot use a bundled or deployment skill’s name.
+  If a deployment skill later takes a workspace skill’s name, camelAI uses the
+  deployment skill and skips the workspace skill until a member renames it.
+- Workspace instructions follow the deployment’s appended instructions.
 - After editing the pack, restart the app (`bun run selfhost:up` or recreate the
   `app` container) so workerd-config regenerates bindings.
 - Escape hatches: `SELFHOST_AGENT_PROMPT_APPEND`, `SELFHOST_AGENT_PROMPT_PREPEND`,

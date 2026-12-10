@@ -34,6 +34,13 @@ export const RUNTIME_PROMPT_PREAMBLE = [
  */
 export const RUNTIME_PROMPT_VERSION = 8;
 
+export function runtimePromptConfiguration(workspaceGuidance: string | null) {
+  return {
+    promptVersion: RUNTIME_PROMPT_VERSION,
+    ...(workspaceGuidance === null ? {} : { workspaceGuidance }),
+  };
+}
+
 /** A run's configuration: a Pi model id (or the Codex forwarder's), its key scope, and its spend limit. */
 export interface RuntimeRunConfig {
   model: string;

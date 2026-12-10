@@ -151,7 +151,7 @@ describe("agent MCP", () => {
       "connections_query", "connections_invoke", "browser_launch", "browser_action",
       "generate_image", "transcribe_audio", "http_request",
       // Confirmed through the runtime's human input.
-      "delete_app", "delete_project", "delete_connection", "prompt_connection_setup",
+      "delete_app", "delete_project", "delete_connection", "save_workspace_skill", "prompt_connection_setup",
     ]));
     for (const excluded of [
       "AskUserQuestion",
@@ -231,6 +231,14 @@ describe("agent MCP", () => {
     expect(tools).not.toHaveBeenCalled();
   });
 
+  it("requires workspace access before describing or executing a workspace skill save", async () => {
+    const denied = setup({ access: () => ({ ok: false, reason: "forbidden" }) });
+    expect(await rt.callTool(denied.handler, MCP_URL, "save_workspace_skill", {
+      name: "weekly-report", description: "Team reports", body: "Write the report.",
+    }, ALICE)).toMatchObject({ isError: true, content: [{ text: "Forbidden (forbidden)" }] });
+    expect(denied.tools).not.toHaveBeenCalled();
+  });
+
   it("passes Pi file tool content blocks through, images included", async () => {
     const content = [
       { type: "text", text: "Read image file [image/png]" },
@@ -276,7 +284,7 @@ describe("agent MCP", () => {
 
   it("confirms a destructive tool through the runtime before running it preconfirmed", async () => {
     const { handler, tools, callToolEnvelope } = setup({ result: { ok: true, data: { success: true, deleted: "shop" } } });
-    const describe = vi.fn(async () => 'Delete deployed app "shop"?');
+    const describe = vi.fn(async () => ({ question: 'Delete deployed app "shop"?' }));
     tools.mockImplementation(() => ({ callToolEnvelope, describeDestructiveConfirmation: describe }));
     const call = async (extra: Record<string, unknown> = {}) => {
       const response = await handler(await rt.request(MCP_URL, {

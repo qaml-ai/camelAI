@@ -152,6 +152,7 @@ export async function startChannelRuntimeTurn(env: ChatEnv, request: ChannelTurn
     context,
     row,
     sender: { userId: request.userId, userName: request.userName ?? null, userEmail: request.userEmail ?? null },
+    invocationText: request.message,
     text,
     clientMessageId: channelRequestId(request.clientMessageId),
     source: request.channelKind,

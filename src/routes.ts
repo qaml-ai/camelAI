@@ -93,6 +93,14 @@ export default [
           "routes/_app.settings.workspace.general.tsx",
         ),
         route(
+          "settings/workspace/instructions",
+          "routes/_app.settings.workspace.instructions.tsx",
+        ),
+        route(
+          "settings/workspace/skills",
+          "routes/_app.settings.workspace.skills.tsx",
+        ),
+        route(
           "settings/workspace/connections",
           "routes/_app.settings.workspace.connections.tsx",
         ),

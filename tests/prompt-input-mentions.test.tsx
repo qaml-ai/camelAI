@@ -3,8 +3,9 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
-import { PromptInput } from '@/components/prompt-input';
+import { PromptInput, type PromptInputAutocompleteConfig } from '@/components/prompt-input';
 import type { AtMentionEntity, Integration } from '@/types';
+import type { WorkspaceSkillMenuItem } from '@/lib/workspace-skills';
 import { projectsToMentionables } from '@/lib/mentions';
 
 vi.mock('@/hooks/use-voice-recording', () => ({
@@ -73,12 +74,20 @@ const mixedMentionables: AtMentionEntity[] = [
 
 function ControlledPromptInput({
   mentionMenuSide,
+  slashMenuSide,
+  skills,
+  autocomplete,
   mentionables = mixedMentionables,
   onMentionAddNewClick,
+  onSubmit = vi.fn(),
 }: {
   mentionMenuSide?: 'top' | 'bottom';
+  slashMenuSide?: 'top' | 'bottom';
+  skills?: WorkspaceSkillMenuItem[];
+  autocomplete?: PromptInputAutocompleteConfig;
   mentionables?: AtMentionEntity[];
   onMentionAddNewClick?: () => void;
+  onSubmit?: () => void;
 }) {
   const [value, setValue] = useState('');
 
@@ -86,10 +95,13 @@ function ControlledPromptInput({
     <PromptInput
       value={value}
       onChange={setValue}
-      onSubmit={vi.fn()}
+      onSubmit={onSubmit}
       enableVoiceRecording={false}
+      skills={skills}
+      autocomplete={autocomplete}
       mentionables={mentionables}
       mentionMenuSide={mentionMenuSide}
+      slashMenuSide={slashMenuSide}
       onMentionAddNewClick={onMentionAddNewClick}
     />
   );
@@ -297,5 +309,129 @@ describe('PromptInput mentions', () => {
     expect(screen.queryByText('Alpha Site v2')).not.toBeInTheDocument();
     expect(screen.getByText('Project')).toBeInTheDocument();
     expect(screen.queryByText('Clone')).not.toBeInTheDocument();
+  });
+});
+
+describe('PromptInput workspace skills', () => {
+  const skills = [
+    { name: 'daily', description: 'Daily metrics' },
+    { name: 'weekly-report', description: 'Monday metrics' },
+  ];
+
+  it('filters workspace skills, accepts with Enter and preserves the remaining text', async () => {
+    const user = userEvent.setup();
+    render(<ControlledPromptInput skills={skills} mentionMenuSide="bottom" />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/');
+    expect(await screen.findByText('Workspace skills')).toBeVisible();
+    expect(screen.getByRole('listbox').closest('[data-slot="popover-content"]')).toHaveAttribute('data-side', 'top');
+    expect(screen.getByRole('option', { name: /daily/ })).toBeVisible();
+    await user.keyboard('wee later{Home}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}');
+    expect(await screen.findByText('Monday metrics')).toBeVisible();
+    expect(screen.queryByRole('option', { name: /daily/ })).toBeNull();
+    await user.keyboard('{Enter}');
+    expect(input).toHaveValue('/weekly-report later');
+    await waitFor(() => expect(input).toHaveProperty('selectionStart', '/weekly-report '.length));
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('submits a built-in command even when a skill name starts with it', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(<ControlledPromptInput skills={[{ name: 'compact-report', description: 'Short report' }]} onSubmit={onSubmit} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/compact');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    await user.keyboard('{Enter}');
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(input).toHaveValue('/compact');
+    await user.keyboard('-');
+    expect(await screen.findByRole('option', { name: /compact-report/ })).toBeVisible();
+  });
+
+  it.each(['/monday', '/report'])('submits %s with Enter and accepts its non-prefix match with Tab', async (query) => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(<ControlledPromptInput skills={skills} onSubmit={onSubmit} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, query);
+    expect(await screen.findByRole('option', { name: /weekly-report/ })).toBeVisible();
+    await user.keyboard('{Enter}');
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(input).toHaveValue(query);
+    await user.keyboard('{Tab}');
+    expect(input).toHaveValue('/weekly-report ');
+  });
+
+  it('accepts a description match with arrow navigation and Enter', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(<ControlledPromptInput skills={skills} onSubmit={onSubmit} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/metrics');
+    expect(await screen.findByRole('option', { name: /weekly-report/ })).toBeVisible();
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(input).toHaveValue('/weekly-report ');
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    await user.clear(input);
+    await user.type(input, '/metrics{Enter}');
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(input).toHaveValue('/metrics');
+  });
+
+  it.each([' rest', '  rest', ''])('replaces the whole skill token with trailing text %j', async (rest) => {
+    const user = userEvent.setup();
+    render(<ControlledPromptInput skills={skills} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/weekly-report' + rest);
+    await user.keyboard('{Home}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}');
+    expect(input).toHaveProperty('selectionStart', '/wee'.length);
+    await user.click(await screen.findByRole('option', { name: /weekly-report/ }));
+    expect(input).toHaveValue('/weekly-report' + (rest || ' '));
+    await waitFor(() => {
+      expect(input).toHaveProperty('selectionStart', '/weekly-report '.length);
+      expect(input).toHaveProperty('selectionEnd', '/weekly-report '.length);
+    });
+  });
+
+  it('keeps Escape dismissed until the value changes and accepts the highlighted skill with Tab', async () => {
+    const user = userEvent.setup();
+    render(<ControlledPromptInput skills={skills} autocomplete={{
+      enabled: true, contextKey: 'workspace-skill', getSuggestions: vi.fn(async () => [{ id: 'one', text: 'ghost' }]),
+    }} />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/');
+    await screen.findByRole('listbox');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(input).toHaveFocus();
+    await user.keyboard('{ArrowLeft}{ArrowRight}');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    await user.keyboard('d{Backspace}');
+    await screen.findByRole('listbox');
+    await user.keyboard('{ArrowDown}{Tab}');
+    expect(input).toHaveValue('/weekly-report ');
+    expect(input).toHaveFocus();
+  });
+
+  it('filters by description and accepts a click without blurring the composer', async () => {
+    const user = userEvent.setup();
+    render(<ControlledPromptInput skills={skills} mentionMenuSide="top" slashMenuSide="bottom" />);
+    const input = screen.getByRole('textbox');
+    await user.type(input, '/monday');
+    const list = await screen.findByRole('listbox');
+    expect(list.closest('[data-slot="popover-content"]')).toHaveAttribute('data-side', 'bottom');
+    expect(list.style.maxHeight).toBe('min(320px, 40vh, var(--radix-popover-content-available-height, 320px))');
+    await user.click(await screen.findByRole('option', { name: /weekly-report/ }));
+    expect(input).toHaveValue('/weekly-report ');
+    expect(input).toHaveFocus();
+  });
+
+  it.each([{ available: [] }, { available: skills }])('hides the menu without any matches', async ({ available }) => {
+    const user = userEvent.setup();
+    render(<ControlledPromptInput skills={available} />);
+    await user.type(screen.getByRole('textbox'), available.length ? '/zzz' : '/');
+    expect(screen.queryByRole('listbox')).toBeNull();
   });
 });

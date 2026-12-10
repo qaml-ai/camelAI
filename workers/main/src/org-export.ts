@@ -61,6 +61,8 @@ export const ORG_EXPORT_SETS = {
   members: ['members', 'user_id role joined_at workspace_access_default'],
   invitations: ['invitations', 'email role invited_by created_at expires_at workspace_access'],
   workspaces: ['workspaces', 'id name description created_at created_by archived archived_at archived_by avatar_color avatar_content compute_tier email_handle'],
+  workspace_instructions: ['workspace_instructions', 'workspace_id content updated_by updated_at'],
+  workspace_skills: ['workspace_skills', 'id workspace_id name description body created_by created_at updated_by updated_at'],
   workspace_access: ['workspace_memberships', 'workspace_id user_id access_level granted_by granted_at'],
   integrations: ['integrations', 'id workspace_id integration_type definition_id name category auth_method config enabled created_by created_at updated_at'],
   integration_definitions: ['integration_definitions', 'id workspace_id slug payload source source_url created_by created_at updated_at'],

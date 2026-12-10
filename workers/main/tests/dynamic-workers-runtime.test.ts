@@ -521,7 +521,7 @@ describe("enterprise tier & usage analytics", () => {
 });
 
 describe("virtual binding broker routing", () => {
-  it("routes platform services via zero-drift Dynamic* broker proxies while keeping R2/KV/Assets local on dispatcher", () => {
+  it.each([undefined, "registry-instance"])("routes brokered and local services with registry instance %s", (appInstanceId) => {
     const brokerAi = vi.fn(({ props }) => ({ kind: "broker-ai", props }));
     const brokerConn = vi.fn(({ props }) => ({ kind: "broker-conn", props }));
     const brokerAnalysis = vi.fn(({ props }) => ({ kind: "broker-analysis", props }));
@@ -554,13 +554,14 @@ describe("virtual binding broker routing", () => {
         { type: "service", name: "AI", entrypoint: "AIVirtualBinding", props: { orgId: "org-1", workspaceId: "ws-1" } },
         { type: "service", name: "CONNECTIONS", entrypoint: "ConnectionsService", props: { orgId: "org-1", workspaceId: "ws-1" } },
         { type: "service", name: "ANALYSIS", entrypoint: "AnalysisAppService", props: { orgId: "org-1", workspaceId: "ws-1" } },
-        { type: "service", name: "FILES", entrypoint: "R2VirtualBucket", props: { workspaceId: "ws-1", bucketName: "uploads" } },
-        { type: "service", name: "KV", entrypoint: "KVVirtualNamespace", props: { workspaceId: "ws-1", appId: "app--acme", namespaceId: "cache" } },
+        { type: "service", name: "FILES", entrypoint: "R2VirtualBucket", props: { workspaceId: "ws-1", bucketName: "uploads", appInstanceId: "stored-instance" } },
+        { type: "service", name: "KV", entrypoint: "KVVirtualNamespace", props: { workspaceId: "ws-1", appId: "app--acme", namespaceId: "cache", appInstanceId: "stored-instance" } },
+        { type: "kv_namespace", name: "RAW_KV", namespace_id: "cache", props: { appInstanceId: "stored-instance" } },
       ],
       doBindings: {},
       doClasses: [],
       hasAssets: false,
-      hasCodemodeLoader: false,
+      hasCodemodeLoader: true,
     };
 
     loadDynamicUserWorker({
@@ -572,7 +573,9 @@ describe("virtual binding broker routing", () => {
         DynamicAnalysisAppService: brokerAnalysis,
         R2VirtualBucket: localR2,
         KVVirtualNamespace: localKv,
+        CodemodeLoaderProxy: ({ props }) => props,
       },
+      appInstanceId,
       managedOverlay: [],
       envHash: "0",
       quotaTier: "enterprise",
@@ -585,8 +588,15 @@ describe("virtual binding broker routing", () => {
       kind: "broker-analysis",
       props: { orgId: "org-1", workspaceId: "ws-1", appId: "app--acme", allowedR2Buckets: ["uploads"] },
     });
-    expect(capturedCode?.env?.FILES).toEqual({ kind: "local-r2", props: { workspaceId: "ws-1", bucketName: "uploads" } });
-    expect(capturedCode?.env?.KV).toEqual({ kind: "local-kv", props: { workspaceId: "ws-1", appId: "app--acme", namespaceId: "cache" } });
+    expect(capturedCode?.env?.FILES).toEqual({ kind: "local-r2", props: { workspaceId: "ws-1", bucketName: "uploads", appInstanceId: "stored-instance" } });
+    const kv = { kind: "local-kv", props: {
+      workspaceId: "ws-1", appId: "app--acme", namespaceId: "cache", ...(appInstanceId ? { appInstanceId } : {}),
+    } };
+    expect(capturedCode?.env?.KV).toStrictEqual(kv);
+    expect(capturedCode?.env?.RAW_KV).toStrictEqual(kv);
+    expect(capturedCode?.env?.__CHIRIDION_CODEMODE_PROXY).toStrictEqual({
+      dispatchScriptName: "app--acme", orgId: "org-1", ...(appInstanceId ? { appInstanceId } : {}),
+    });
   });
 
   it("gives DynamicAnalysisAppService an empty allowedR2Buckets list when the app declares no R2 buckets", () => {

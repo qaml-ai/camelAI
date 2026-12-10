@@ -649,7 +649,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version),
+      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, identity.appInstanceId),
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 

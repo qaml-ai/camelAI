@@ -75,19 +75,24 @@ describe("OrgDO app registry writes", () => {
   });
 
   it("deletes only the app instance the caller authorized", async () => {
-    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    const { orgStub, org, userId, defaultWorkspaceId, key } = await registerApp();
+    const assetsKey = `selfhost:assets:visibility-app--${org.slug}`;
     const original = await orgStub.getWorkerScript(scriptName);
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    await testEnv.APP_KV.put(assetsKey, "original manifest");
     await expect(orgStub.deleteWorkerScript(scriptName, userId, original!.app_instance_id)).resolves.toBe(true);
     await expect(orgStub.getWorkerScript(scriptName)).resolves.toBeNull();
+    await expect(testEnv.APP_KV.get(assetsKey)).resolves.toBeNull();
 
     // A replacement takes the name; a delayed delete of the original must not remove it.
     const replacement = await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    await testEnv.APP_KV.put(assetsKey, "replacement manifest");
     const registry = await testEnv.APP_KV.get(key);
     await expect(orgStub.deleteWorkerScript(scriptName, userId, original!.app_instance_id)).resolves.toBe(false);
     await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ app_instance_id: replacement.app_instance_id });
     expect(await testEnv.APP_KV.get(key)).toBe(registry);
+    await expect(testEnv.APP_KV.get(assetsKey)).resolves.toBe("replacement manifest");
 
     // Without an expected instance (operator tools), deletion behaves as before.
     await expect(orgStub.deleteWorkerScript(scriptName, userId)).resolves.toBe(true);

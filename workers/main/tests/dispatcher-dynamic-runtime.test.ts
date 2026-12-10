@@ -1,4 +1,5 @@
 import { env as workerEnv } from 'cloudflare:test';
+import { exports as workerExports } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkerAccessInfo } from '../../dispatcher/src/access-control';
@@ -9,6 +10,7 @@ import { currentUtcDayBucket, nextUtcDayStartMs, quotaExceededMessage, QUOTA_LIM
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
 import { dynamicBundleObjectKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { KVVirtualNamespace } from '../src/kv-virtual-namespace';
 import { createOrg, createUser, type TestEnv } from './test-helpers';
 
 const appId = 'dynamic-test--acme';
@@ -263,6 +265,87 @@ it('gives a replacement app fresh ItemStore storage and a fresh HTTP isolate for
   expect(replacementId).not.toBe(readId);
   expect(readId).toContain(`http:${dispatchScriptName}@${original.app_instance_id}:${bundleSha}:`);
   expect(replacementId).toContain(`http:${dispatchScriptName}@${replacement.app_instance_id}:${bundleSha}:`);
+});
+
+const kvExports = workerExports as unknown as {
+  KVVirtualNamespace(options: { props: Record<string, unknown> }): Service<KVVirtualNamespace>;
+};
+
+it('gives a replacement app fresh KV through the same deployed service binding', async () => {
+  const bindings = workerEnv as unknown as TestEnv;
+  const { userId } = await createUser(bindings, `kv-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
+  const { org, defaultWorkspaceId } = await createOrg(bindings, 'KV Org', userId);
+  const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+  const scriptName = 'cache';
+  const dispatchScriptName = `${scriptName}--${org.slug}`;
+  const key = dynamicBundleObjectKey(dispatchScriptName, bundleSha);
+  const props = { workspaceId: defaultWorkspaceId, appId: dispatchScriptName, namespaceId: 'cache' };
+  const code = `export default {
+    async fetch(request, env) {
+      if (request.method === 'POST') await env.KV.put('k', await request.text());
+      return Response.json({ value: await env.KV.get('k'), keys: (await env.KV.list()).keys.map(key => key.name) });
+    }
+  };`;
+  const record: DynamicWorkerBundleRecord = {
+    ...bundle, appId: dispatchScriptName, dispatchScriptName, scriptName, orgId: org.id, orgSlug: org.slug,
+    workspaceId: defaultWorkspaceId, doClasses: [], doBindings: {},
+    modules: { 'index.js': { name: 'index.js', type: 'js', content: code } },
+    bindings: [{ type: 'service', name: 'KV', entrypoint: 'KVVirtualNamespace', props }],
+  };
+  const env = { APP_KV: bindings.APP_KV, R2_BUCKET: workerEnv.R2_BUCKET, USER_APP_LOADER: workerEnv.CODE_MODE_LOADER };
+  await env.R2_BUCKET.put(key, JSON.stringify(record));
+  const deploy = async (isPublic: boolean) => {
+    await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    await orgStub.setWorkerScriptPublic(scriptName, isPublic, userId);
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: {
+      runtime_mode: 'dynamic', bundle_r2_key: key, bundle_sha: bundleSha, do_classes: [], has_assets: false,
+    } });
+    const access = await bindings.APP_KV.get<WorkerAccessInfo>(`script:${dispatchScriptName}`, 'json');
+    expect(access?.is_public).toBe(isPublic);
+    expect(access?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    return access!;
+  };
+  const serve = async (accessInfo: WorkerAccessInfo, init?: RequestInit) => {
+    const response = await dispatchDynamicWorkerEdge({
+      request: new Request('https://cache.example/', init), env, ctx: {} as ExecutionContext,
+      dispatchScriptName, accessInfo, exports: { KVVirtualNamespace: opts => kvExports.KVVirtualNamespace(opts) },
+    });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const original = await deploy(false);
+  expect(await serve(original, { method: 'POST', body: 'private' })).toEqual({ value: 'private', keys: ['k'] });
+  await orgStub.deleteWorkerScript(scriptName, userId);
+  const replacement = await deploy(true);
+  expect(replacement.app_instance_id).not.toBe(original.app_instance_id);
+  expect(await serve(replacement)).toEqual({ value: null, keys: [] });
+  expect(await bindings.APP_KV.get(`selfhost:user-kv/${defaultWorkspaceId}/${dispatchScriptName}@${original.app_instance_id}/cache/k`)).toBe('private');
+});
+
+it('keeps legacy and instance KV prefixes disjoint and returns relative key names', async () => {
+  const props = { workspaceId: 'ws-1', appId: 'app--acme', namespaceId: 'cache' };
+  const legacy = kvExports.KVVirtualNamespace({ props });
+  const instance = kvExports.KVVirtualNamespace({ props: { ...props, appInstanceId: 'c8e1137a-15a6-4df3-b869-6acc4fb34d3b' } });
+  await legacy.put('k', 'legacy');
+  expect(await workerEnv.APP_KV.get('selfhost:user-kv/ws-1/app--acme/cache/k')).toBe('legacy');
+  expect((await legacy.list()).keys.map(key => key.name)).toEqual(['k']);
+  for (const appInstanceId of [null, '']) {
+    expect(await kvExports.KVVirtualNamespace({ props: { ...props, appInstanceId } }).get('k')).toBe('legacy');
+  }
+  expect((await instance.list()).keys).toEqual([]);
+  await instance.put('k', 'instance');
+  expect(await workerEnv.APP_KV.get('selfhost:user-kv/ws-1/app--acme@c8e1137a-15a6-4df3-b869-6acc4fb34d3b/cache/k')).toBe('instance');
+  await legacy.delete('k');
+  expect((await legacy.list()).keys).toEqual([]);
+  expect((await instance.list({ prefix: 'k' })).keys.map(key => key.name)).toEqual(['k']);
+  expect((await instance.list({ prefix: 'other' })).keys).toEqual([]);
+});
+
+it('rejects invalid KV app instances', async () => {
+  const props = { workspaceId: 'ws-1', appId: 'app--acme', namespaceId: 'cache', appInstanceId: 'a/b' };
+  const kv = new KVVirtualNamespace({ props } as ExecutionContext<typeof props>, { APP_KV: workerEnv.APP_KV });
+  await expect(kv.put('k', 'value')).rejects.toThrow('Invalid KV app instance ID');
+  await expect(kv.list()).rejects.toThrow('Invalid KV app instance ID');
 });
 
 it('isolates cached edge assets by app instance for identical bundle SHAs', async () => {

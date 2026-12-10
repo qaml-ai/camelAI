@@ -306,6 +306,29 @@ describe("dispatcher env overlay read failures", () => {
     return { env, writeDataPoint };
   }
 
+  it("keeps warm and last-good managed env entries separate for same-version app instances", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const getVars = vi.fn()
+      .mockResolvedValueOnce([secret("APP_SECRET", "original")])
+      .mockResolvedValueOnce([secret("APP_SECRET", "replacement")])
+      .mockRejectedValue(new Error("OrgDO unavailable"));
+    const { env } = orgEnv(getVars);
+    const record = makeRecord([]);
+    const load = (instance: string) => loadDynamicEnvOverlay(env, record, 3, instance);
+
+    expect((await load("first")).vars).toEqual([secret("APP_SECRET", "original")]);
+    const replacement = await load("second");
+    expect(replacement.vars).toEqual([secret("APP_SECRET", "replacement")]);
+    await expect(load("second")).resolves.toEqual(replacement);
+    expect(getVars).toHaveBeenCalledTimes(2);
+
+    clock.mockReturnValue(now + ENV_TTL_MS);
+    await expect(load("second")).resolves.toEqual(replacement);
+    await expect(load("third")).rejects.toThrow("OrgDO unavailable");
+  });
+
   it("retries a cold managed env read once after a transient OrgDO failure and boots on success", async () => {
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     const getAppEnvVarsForDeploy = vi.fn(async () => [] as ManagedAppEnvVar[]);
@@ -413,6 +436,18 @@ describe("dispatcher migrated secrets decrypt failures", () => {
     };
     return { env, writeDataPoint };
   }
+
+  it("skips both cold and cached name-keyed secrets for an instance app", async () => {
+    const envelope = await encryptSecretsPayload("key", { APP_SECRET: "legacy" });
+    const { env } = secretsEnv(() => envelope, "key");
+    const record = makeRecord([redacted("APP_SECRET")]);
+    const instanceOverlay = () => loadDynamicEnvOverlay(env, record, 0, "replacement");
+    await expect(instanceOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
+    expect(env.R2_BUCKET.get).not.toHaveBeenCalled();
+    expect((await loadDynamicEnvOverlay(env, record)).vars).toEqual([secret("APP_SECRET", "legacy")]);
+    await expect(instanceOverlay()).resolves.toEqual({ vars: [], envHash: "0" });
+    expect(env.R2_BUCKET.get).toHaveBeenCalledTimes(1);
+  });
 
   it("refuses to boot the app when the envelope was written with another master key, naming the key ids", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});

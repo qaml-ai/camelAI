@@ -167,7 +167,7 @@ export async function dispatchDynamicWorkerEdge(input: {
   }
 
   const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-    loadDynamicEnvOverlay(env, record, accessInfo.env_version),
+    loadDynamicEnvOverlay(env, record, accessInfo.env_version, accessInfo.app_instance_id),
     isDynamicLogsTailEnabled(env, record),
   ]);
 

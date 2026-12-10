@@ -1495,7 +1495,9 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   }
 
   renewCodeArchiveLease(leaseId: string) {
-    this.ctx.storage.sql.exec("UPDATE code_archive_leases SET expires_at_ms = ? WHERE id = ?", Date.now() + CODE_ARCHIVE_LEASE_MS, leaseId);
+    return this.ctx.storage.sql.exec(
+      "UPDATE code_archive_leases SET expires_at_ms = ? WHERE id = ?", Date.now() + CODE_ARCHIVE_LEASE_MS, leaseId,
+    ).rowsWritten > 0;
   }
 
   releaseCodeArchiveLease(leaseId: string) {

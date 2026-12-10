@@ -3300,9 +3300,6 @@ class CodeModeToolsExecutor {
     destination: CodeModeMoveEndpoint,
     sourceIsDirectory: boolean,
   ): Promise<void> {
-    if (source.location !== destination.location) return;
-    if (source.location === "project" && projectNameKey(source.project) !== projectNameKey(destination.project)) return;
-
     const sourcePath = await this.comparableMovePath(source);
     const destinationPath = await this.comparableMovePath(destination);
     const overlaps = (root: string, target: string) => sourceIsDirectory
@@ -3340,19 +3337,33 @@ class CodeModeToolsExecutor {
     const listing = sourceStore ? await this.collectFileStoreMoveFiles(sourceStore, source) : await this.collectR2MoveFiles(source);
     const { files, sourceIsDirectory } = listing;
     if (files.length === 0) throw new Error(`No files found at ${source.path}`);
-    if (deleteSource) {
-      if (sourceStore && normalizeDurableWorkspacePath(source.path) === "/") throw new Error("Cannot move the root directory");
-      await this.assertSafeMoveDeleteDestination(source, destination, sourceIsDirectory);
+    if (deleteSource && sourceStore && normalizeDurableWorkspacePath(source.path) === "/") throw new Error("Cannot move the root directory");
+
+    const useDestinationAsRoot = sourceIsDirectory || files.length > 1;
+    const copies = files.map(file => {
+      const destinationPath = useDestinationAsRoot
+        ? joinMoveDestinationPath(destination.location, destination.path, file.relativePath)
+        : destination.path;
+      // The tool normalizes a destination before writing, then the file store normalizes it again.
+      const storedPath = destination.location === "r2" ? this.resolveCodeModeR2Path({ path: destinationPath }).key
+        : normalizeDurableWorkspacePath(normalizeDurableWorkspacePath(destinationPath));
+      return { file, destinationPath, storedPath };
+    });
+    if (source.location === destination.location &&
+        (source.location !== "project" || projectNameKey(source.project) === projectNameKey(destination.project))) {
+      if (deleteSource) await this.assertSafeMoveDeleteDestination(source, destination, sourceIsDirectory);
+      // Collected source paths already have the tool's normalization.
+      const sourcePaths = new Set(files.map(file => source.location === "r2"
+        ? this.resolveCodeModeR2Path({ path: file.path }).key : normalizeDurableWorkspacePath(file.path)));
+      if (copies.some(({ storedPath }) => sourcePaths.has(storedPath))) {
+        throw new Error("move cannot overwrite a source file in the same location");
+      }
     }
 
     const copied: Array<{ from: string; to: string; bytes: number }> = [];
     const copiedSources: { path: string; sha256: string }[] = [];
     let totalBytes = 0;
-    const useDestinationAsRoot = sourceIsDirectory || files.length > 1;
-    for (const file of files) {
-      const destinationPath = useDestinationAsRoot
-        ? joinMoveDestinationPath(destination.location, destination.path, file.relativePath)
-        : destination.path;
+    for (const { file, destinationPath } of copies) {
       if (source.location === "r2" && destination.location === "r2") {
         const srcTarget = this.resolveCodeModeR2Path({ ...source, path: file.path });
         const dstTarget = this.resolveCodeModeR2Path({ ...destination, path: destinationPath }, { requireWritable: true });

@@ -696,6 +696,34 @@ describe("project code", () => {
     expect(await (await env.R2_BUCKET.get(key))?.text()).toBe("keep");
   });
 
+  it.each([
+    ["workspace", "/"], ["workspace", "/workspace/workspace"], ["project", "/"], ["r2", "outputs"],
+  ] as const)("refuses to overwrite any source in a %s directory before copying to %s", async (location, destination) => {
+    const { workspace, id } = fixture();
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { orgId: "org", workspaceId: id } } as never);
+    const record = location === "project" && await workspace.createProject({ name: "Reports", description: "Move test" });
+    const store = record ? new ProjectFilesystemClient(env, record.id) : workspace;
+    const prefix = `org/${id}/user-outputs`;
+    const source = "/reports/reports";
+    const originals = [[source + "/a.txt", "first"], [source + "/reports/z.txt", "nested"], [source + "/z.txt", "original"]];
+    for (const [path, content] of originals) {
+      if (location === "r2") await env.R2_BUCKET.put(prefix + path, content);
+      else await store.writeFile(path, content);
+    }
+    const read = async (path: string) => location === "r2"
+      ? (await env.R2_BUCKET.get(prefix + path))?.text()
+      : (await store.readFile(path)).content;
+    for (const deleteSource of [true, false]) {
+      await expect(tools.callTool("move", {
+        source: { location, project: "Reports", path: location === "r2" ? "outputs" + source : source },
+        destination: { location, project: "reports", path: destination },
+        deleteSource,
+      })).rejects.toThrow(/overwrite a source file/);
+      expect(await read("/reports/a.txt")).toBeUndefined();
+      for (const [path, content] of originals) expect(await read(path)).toBe(content);
+    }
+  });
+
   it("keeps an edited source and a newly created file when moving a directory", async () => {
     const { workspace, id } = fixture();
     const record = await workspace.createProject({ name: "demo", description: "Move test" });
@@ -774,7 +802,7 @@ describe("project code", () => {
       state.storage.sql.exec("UPDATE code_archive_leases SET expires_at_ms = ? WHERE id = ?", Date.now() + 1_000, lease.leaseId);
     });
     const now = Date.now();
-    await workspace.renewCodeArchiveLease(lease.leaseId);
+    expect(await workspace.renewCodeArchiveLease(lease.leaseId)).toBe(true);
     await runInDurableObject(stub, async (_, state) => {
       const { expires_at_ms } = state.storage.sql.exec<{ expires_at_ms: number }>(
         "SELECT expires_at_ms FROM code_archive_leases WHERE id = ?", lease.leaseId).one();
@@ -782,7 +810,7 @@ describe("project code", () => {
       expect(expires_at_ms).toBeLessThanOrEqual(Date.now() + 600_000);
     });
     await workspace.releaseCodeArchiveLease(lease.leaseId);
-    await workspace.renewCodeArchiveLease(lease.leaseId);
+    expect(await workspace.renewCodeArchiveLease(lease.leaseId)).toBe(false);
     await runInDurableObject(stub, async (_, state) => {
       expect(state.storage.sql.exec("SELECT id FROM code_archive_leases").toArray()).toEqual([]);
     });

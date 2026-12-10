@@ -348,18 +348,19 @@ describe("project ZIP and deployed app lookup", () => {
   });
 
   it("keeps the lease alive during twelve minutes of reads and renews at most once per minute", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.useFakeTimers();
     try {
       let expiresAt = Date.now() + 600_000;
       workspace.renewCodeArchiveLease.mockImplementation(async (id: string) => {
         expect(id).toBe("lease");
         expiresAt = Date.now() + 600_000;
+        return true;
       });
       const stream = new ReadableStream({ pull(controller) { controller.enqueue(Uint8Array.of(1)); } });
       project.projectCodeArchive.mockResolvedValue({ ok: true, stream, fileCount: 1, totalBytes: 24 });
       const reader = (await archive(args())).body!.getReader();
       for (let i = 0; i < 24; i++) {
-        vi.advanceTimersByTime(30_000);
+        await vi.advanceTimersByTimeAsync(30_000);
         expect(Date.now()).toBeLessThan(expiresAt);
         expect((await reader.read()).done).toBe(false);
         expect(workspace.renewCodeArchiveLease).toHaveBeenCalledTimes(Math.floor((i + 1) / 2));
@@ -368,6 +369,50 @@ describe("project ZIP and deployed app lookup", () => {
       expect(waitUntil).toHaveBeenCalledTimes(12);
       await reader.cancel();
       expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a paused archive leased for twelve minutes and stops renewing on cancel", async () => {
+    vi.useFakeTimers();
+    try {
+      let expiresAt = Date.now() + 600_000;
+      workspace.renewCodeArchiveLease.mockImplementation(async () => {
+        if (Date.now() >= expiresAt) return false;
+        expiresAt = Date.now() + 600_000;
+        return true;
+      });
+      const stream = new ReadableStream({ pull(controller) { controller.enqueue(Uint8Array.of(1)); } }, { highWaterMark: 0 });
+      project.projectCodeArchive.mockResolvedValue({ ok: true, stream, fileCount: 1, totalBytes: 10 });
+      const reader = (await archive(args())).body!.getReader();
+      await vi.advanceTimersByTimeAsync(720_000);
+      expect(Date.now()).toBeLessThan(expiresAt);
+      expect(await reader.read()).toEqual({ done: false, value: Uint8Array.of(1) });
+      expect(workspace.releaseCodeArchiveLease).not.toHaveBeenCalled();
+      await reader.cancel();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(workspace.renewCodeArchiveLease).toHaveBeenCalledTimes(12);
+      expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("errors a paused archive on the next renewal after its lease is deleted", async () => {
+    vi.useFakeTimers();
+    try {
+      workspace.renewCodeArchiveLease.mockResolvedValueOnce(true).mockResolvedValue(false);
+      const cancel = vi.fn();
+      const stream = new ReadableStream({ pull(controller) { controller.enqueue(Uint8Array.of(1)); }, cancel }, { highWaterMark: 0 });
+      project.projectCodeArchive.mockResolvedValue({ ok: true, stream, fileCount: 1, totalBytes: 10 });
+      const reader = (await archive(args())).body!.getReader();
+      await vi.advanceTimersByTimeAsync(120_000);
+      await expect(reader.read()).rejects.toThrow(/lease/);
+      expect(cancel).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(workspace.renewCodeArchiveLease).toHaveBeenCalledTimes(2);
+      expect(workspace.releaseCodeArchiveLease).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

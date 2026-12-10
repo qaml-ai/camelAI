@@ -7,16 +7,39 @@ import { recordObservabilityEvent } from "../../../workers/main/src/observabilit
 import { requireWorkspaceAccess } from "./workspaces.utils";
 import { cacheControl, codeJson, codeRouteError, freshAuthRequest, requireCodeProject } from "./workspace-project-code.server";
 
-function leasedStream(stream: ReadableStream<Uint8Array>, renew: () => void, release: () => void) {
+function leasedStream(stream: ReadableStream<Uint8Array>, renew: () => Promise<boolean>, release: () => void) {
   const reader = stream.getReader();
-  // The source may error between downstream reads. Cancellation also settles reader.closed.
-  void reader.closed.then(release, release);
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      let open = true;
+      const scheduleRenewal = () => setTimeout(() => waitUntil(renewLease()), 60_000);
+      async function renewLease() {
+        try {
+          if (await renew() || !open) return;
+          open = false;
+          const error = new Error("Project archive lease no longer exists");
+          controller.error(error);
+          await reader.cancel(error).catch(reason => console.error("Failed to cancel project archive", reason));
+          reader.releaseLock();
+        } catch (error) {
+          console.error("Failed to renew project archive lease", error);
+        } finally {
+          if (open) timer = scheduleRenewal();
+        }
+      }
+      let timer = scheduleRenewal();
+      // Close, error and cancellation settle this promise even between downstream reads.
+      const finish = () => {
+        clearTimeout(timer);
+        if (open) release();
+        open = false;
+      };
+      void reader.closed.then(finish, finish);
+    },
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
         if (!done) {
-          renew();
           controller.enqueue(value);
           return;
         }
@@ -51,13 +74,6 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       });
     }
     let released = false;
-    let lastRenewed = Date.now();
-    const renew = () => {
-      const now = Date.now();
-      if (released || now - lastRenewed < 60_000) return;
-      lastRenewed = now;
-      waitUntil(workspace.renewCodeArchiveLease(lease.leaseId).catch(error => console.error("Failed to renew project archive lease", error)));
-    };
     release = () => {
       if (released) return;
       released = true;
@@ -78,7 +94,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 
     recordObservabilityEvent(env, { event: "project_code_archive_exported", component: "project_code",
       workspaceId: auth.workspaceId, orgId: auth.orgId, userId: auth.userId, count: archive.fileCount, size: archive.totalBytes });
-    stream = leasedStream(stream, renew, release);
+    stream = leasedStream(stream, () => workspace.renewCodeArchiveLease(lease.leaseId), release);
     return new Response(stream, { headers });
   } catch (error) {
     release?.();

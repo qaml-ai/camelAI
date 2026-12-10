@@ -1033,14 +1033,16 @@ it("wraps unchanged and changed diff lines at their own indentation, counting ta
 });
 
 it.each([
-  ["workspace/src/a.ts", "/src/a.ts"], ["src/../b.ts", "/b.ts"], ["a%2Fb.ts", null],
-] as const)("opens exactly the Preview target %j when switching to Code", async (previewPath, expected) => {
-  const target = { kind: "file", source: "project", project: "Demo", workspaceId: "w", path: previewPath, filename: previewPath } as const;
+  ["workspace/src/a.ts", "a.ts", "/src/a.ts"], ["src/../b.ts", "b.ts", "/b.ts"],
+  ["a%2Fb.ts", "image.png", null], ["a%2Fb.ts", "b.ts", "/a%2Fb.ts"],
+  ["progress-100%.md", "progress-100%.md", "/progress-100%.md"], ["a%2Fb.png", "a%2Fb.png", null],
+] as const)("opens exactly the Preview target %j shown as %j when switching to Code", async (previewPath, filename, expected) => {
+  const target = { kind: "file", source: "project", project: "Demo", workspaceId: "w", path: previewPath, filename } as const;
   const tabId = "preview";
   const state: TabRenderState = {
     tabId, target, appPreviewUrl: "", vanityHost: "", iframeKey: 0, isLoading: false,
     filePreviewUrl: "", filePreviewOpenUrl: "", fileTextPreviewUrl: "", fileFullTextPreviewUrl: "",
-    previewFileName: previewPath, notebookViewMode: "report", fileViewMode: "source", isNotebookPreview: false,
+    previewFileName: filename, notebookViewMode: "report", fileViewMode: "source", isNotebookPreview: false,
   };
   const file = vi.fn((filePath: string) => ({ ...text, path: filePath }));
   mockApi({ file });
@@ -1096,8 +1098,9 @@ it("places the Apps card's View code tooltip to the left of its link", async () 
 });
 
 it.each([
-  ["current", "chat"], ["different", "chat"], ["different", "deploy"],
-])("starts a thread in the %s workspace for the %s action", async (workspace, action) => {
+  ["current", "chat", false], ["different", "chat", false], ["different", "deploy", false],
+  ["current", "chat", true], ["different", "chat", true],
+] as const)("starts a thread in the %s workspace for the %s action (unsaved edits %s)", async (workspace, action, dirty) => {
   const loaderData = { orgId: "page-org", scriptName: "demo", workspaceId: "w", projectId: "id", appUrl: "https://demo.example.com" };
   const context = buildAppWorkSystemMessage(loaderData);
   const target = { id: "w", name: "Target", avatar: { content: "T", color: "#123456" } };
@@ -1120,6 +1123,12 @@ it.each([
   expect(open).toHaveAttribute("href", loaderData.appUrl);
   expect(open).toHaveAttribute("target", "_blank");
   expect(open).toHaveAttribute("rel", "noopener noreferrer");
+  async function confirmWorkspaceSwitch() {
+    const dialog = await screen.findByRole("alertdialog", { name: "Switch workspace?" });
+    expect(dialog).toHaveTextContent(action === "deploy" ? "to ask camelCode to deploy it." : "to start a chat about this app.");
+    expect(submissions).toHaveLength(0);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Switch workspace" }));
+  }
   if (action === "deploy") {
     await edit();
     expect(fetcher.mock.calls[0][0]).toBe(codeTreeUrl("w", "id", { byId: true }));
@@ -1127,16 +1136,29 @@ it.each([
     await screen.findByText("1 file saved · not live yet");
     fireEvent.click(button("Ask camelCode to deploy"));
   } else {
+    if (dirty) await edit();
+    else await screen.findByRole("textbox", { name: path });
     fireEvent.click(button("Chat about this app"));
   }
   if (workspace === "different") {
-    const dialog = await screen.findByRole("alertdialog");
-    expect(dialog).toHaveTextContent(action === "deploy" ? "to ask camelCode to deploy it." : "to start a chat about this app.");
-    expect(submissions).toHaveLength(0);
     fetcher.mockResolvedValueOnce(json({}));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Switch workspace" }));
+    await confirmWorkspaceSwitch();
+  }
+  if (dirty) {
+    const dialog = await screen.findByRole("alertdialog", { name: "Save your changes?" });
+    expect(submissions).toHaveLength(0);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+    expect(fetcher.mock.calls.some(([url]) => url === "/api/auth/switch-workspace")).toBe(false);
+    expect(submissions).toHaveLength(0);
+    fireEvent.click(button("Chat about this app"));
+    if (workspace === "different") await confirmWorkspaceSwitch();
+    const retry = await screen.findByRole("alertdialog", { name: "Save your changes?" });
+    expect(submissions).toHaveLength(0);
+    fireEvent.click(within(retry).getByRole("button", { name: "Discard" }));
   }
   await screen.findByText("Started chat");
+  expect(submissions).toHaveLength(1);
   expect(Object.fromEntries(submissions[0])).toMatchObject({
     intent: "createThreadAndStart", previewApps: "demo", scopeOrgId: "page-org", scopeWorkspaceId: "w",
     firstMessage: action === "deploy"

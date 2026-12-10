@@ -354,7 +354,8 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
       codeView = <LazyAppCodeView workspaceId={workspaceId} scriptName={target.scriptName} refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
     } else if (target.kind === "file" && target.project) {
       codeView = <LazyProjectCodeView workspaceId={target.workspaceId} projectRef={target.project}
-        initialPath={previewCodePath(target.path)} layout="panel" refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
+        initialPath={previewCodePath(target.path, activeTabState.previewFileName, target.contentType)}
+        layout="panel" refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
     }
   }
 

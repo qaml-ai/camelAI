@@ -1,9 +1,9 @@
 import { normalizeWorkspacePath, normalizeWorkspaceRoutePath } from "../../workers/main/src/workspace-path";
 import { parseProjectCodePath } from "../../workers/main/src/project-code-access";
+import { getPreviewType, isBinarySpreadsheet, usesTextPreviewRoute } from "@/components/chat-file-preview/file-type-utils";
 
-export function previewCodePath(path: string): string | null {
-  // isWellFormed is missing in older browsers; those fall through to the same checks without it.
-  if (path.includes("%") || (typeof path.isWellFormed === "function" && !path.isWellFormed())) return null;
+function rawPreviewPath(path: string): string | null {
+  if (path.includes("%")) return null;
   // The browser resolves dot segments before the route sees the decoded path.
   // Empty segments count toward its depth, and a final dot segment leaves a slash.
   const segments = path.replace(/^\/+/, "").split("/");
@@ -17,11 +17,19 @@ export function previewCodePath(path: string): string | null {
     }
   }
   if (segments.at(-1) === "." || segments.at(-1) === "..") resolved.push("");
+  return "/" + resolved.join("/");
+}
+
+export function previewCodePath(path: string, filename: string, contentType?: string): string | null {
+  if (typeof path.isWellFormed === "function" && !path.isWellFormed()) return null;
+  const type = getPreviewType(filename, contentType);
+  const textRoute = usesTextPreviewRoute(type, isBinarySpreadsheet(filename, contentType));
+  const routePath = textRoute ? path : rawPreviewPath(path);
+  if (routePath === null) return null;
   try {
-    const routePath = normalizeWorkspaceRoutePath("/" + resolved.join("/"));
-    return parseProjectCodePath(normalizeWorkspacePath(routePath));
+    return parseProjectCodePath(normalizeWorkspacePath(normalizeWorkspaceRoutePath(routePath)));
   } catch {
-    return null; // Trimming the decoded path can expose another "..".
+    return null; // The route rejects traversal above the workspace root.
   }
 }
 

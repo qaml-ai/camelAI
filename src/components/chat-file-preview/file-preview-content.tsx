@@ -6,7 +6,7 @@ import { PREVIEW_INITIAL_MAX_LINES } from '@/lib/file-preview-limits';
 import { cn } from '@/lib/utils';
 import { MarkdownRenderer } from '@/components/markdown-renderer';
 import { CodePreview, SourcePreview } from './code-preview';
-import { getPreviewType, isBinarySpreadsheet } from './file-type-utils';
+import { getPreviewType, isBinarySpreadsheet, usesTextPreviewRoute } from './file-type-utils';
 import { NotebookPreview } from './notebook-preview';
 import type { NotebookFile } from './notebook-preview';
 import { PreviewTruncationFooter } from './preview-truncation-footer';
@@ -311,25 +311,12 @@ function FilePreviewContentComponent({
   }, [previewType]);
 
   useLayoutEffect(() => {
-    const shouldFetchText =
-      previewType === 'text' ||
-      previewType === 'code' ||
-      previewType === 'spreadsheet' ||
-      previewType === 'notebook' ||
-      previewType === 'markdown' ||
-      (previewType === 'html' && currentFileViewMode === 'source') ||
-      (previewType === 'svg' && currentFileViewMode === 'source') ||
-      previewType === 'json' ||
-      previewType === 'jsonl';
-    if (!shouldFetchText) return;
+    const textRoute = usesTextPreviewRoute(previewType, binarySpreadsheet, currentFileViewMode);
+    if (!textRoute && previewType !== 'notebook' && !binarySpreadsheet) return;
 
     const controller = new AbortController();
     let cancelled = false;
-    const shouldUseTextPreviewRoute = Boolean(
-      fileTextPreviewUrl &&
-        previewType !== 'notebook' &&
-        !(previewType === 'spreadsheet' && binarySpreadsheet)
-    );
+    const shouldUseTextPreviewRoute = Boolean(fileTextPreviewUrl && textRoute);
     const fetchUrl = shouldUseTextPreviewRoute ? fileTextPreviewUrl! : previewUrl;
 
     fullLoadControllerRef.current?.abort();

@@ -152,8 +152,16 @@ describe("project code tree", () => {
     ["../x", null], ["///a/../../x", null], [".. ", null], ["~/x", "/~/x"],
     ["dir/..\\workspace/x", "/workspace/x"], ["./workspace/x ", "/x"],
     ["a%2Fb.ts", null], ["/", null], ["a\nb.ts", null],
-  ] as const)("maps the preview path %j to its exact Code path", (input, expected) => {
-    expect(previewCodePath(input)).toBe(expected);
+  ] as const)("maps the raw preview path %j to its exact Code path", (input, expected) => {
+    expect(previewCodePath(input, "image.png")).toBe(expected);
+  });
+  it.each([
+    ["progress-100%.md", "/progress-100%.md"], ["a%2Fb.ts", "/a%2Fb.ts"], ["a%2Fb.png", null],
+    ["x%.txt", "/x%.txt"], ["x%.json", "/x%.json"], ["x%.jsonl", "/x%.jsonl"],
+    ["x%.csv", "/x%.csv"], ["x%.xlsx", null], ["x%.html", null], ["x%.pdf", null],
+    ["workspace/src/a.ts", "/src/a.ts"], ["a//../b.md", "/b.md"], ["../x.md", null],
+  ] as const)("uses the preview route for %j", (input, expected) => {
+    expect(previewCodePath(input, input)).toBe(expected);
   });
   it("displays control, formatting and line separator characters, preserving RTL letters", () => {
     expect(displayCodePath("אב\t\u0085\u202E\u2028\u2029\u{E0001}"))

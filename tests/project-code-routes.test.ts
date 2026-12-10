@@ -1,16 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { codeFileUrl } from "@/lib/project-code";
 import { PROJECT_CODE_MAX_FILE_BYTES } from "../workers/main/src/project-code-access";
 
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
     findProject = workspace.findProject;
-    saveRegisteredCodeFile = workspace.saveRegisteredCodeFile;
   },
   ProjectFilesystemClient: class {
+    writeCodeFile = project.projectWriteCodeFile;
     codeTree = project.projectCodeTree;
     readCodeFile = project.projectReadCodeFile;
     codeArchive = project.projectCodeArchive;
-    readFileStream = project.projectReadFileStream;
+    readCodeFileStream = project.projectReadCodeFileStream;
   },
   projectNameKey: (name: string) => name.toLowerCase().replaceAll(" ", "-"),
 }));
@@ -27,8 +28,8 @@ import { loader as archive } from "@/routes/api/workspaces.$id.projects.$project
 import { loader as app } from "@/routes/api/workspaces.$id.apps.$scriptName.project";
 import { loader as raw } from "@/routes/api/workspaces.$id.projects.$project.code.raw";
 
-const workspace = { findProject: vi.fn(), saveRegisteredCodeFile: vi.fn() };
-const project = { projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadFileStream: vi.fn() };
+const workspace = { findProject: vi.fn() };
+const project = { projectWriteCodeFile: vi.fn(), projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadCodeFileStream: vi.fn() };
 const writeDataPoint = vi.fn();
 const context = { cloudflare: { env: {
   OBSERVABILITY_EVENTS: { writeDataPoint },
@@ -55,7 +56,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(requireWorkspaceAccess).mockResolvedValue(auth);
   workspace.findProject.mockResolvedValue(ref);
-  workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: true, ...saved });
+  project.projectWriteCodeFile.mockResolvedValue({ ok: true, ...saved });
 });
 
 describe("project code reads", () => {
@@ -72,7 +73,7 @@ describe("project code reads", () => {
   it("returns the storage error message on both read and save", async () => {
     const result = { ok: false, code: "storage_error" };
     project.projectReadCodeFile.mockResolvedValue(result);
-    workspace.saveRegisteredCodeFile.mockResolvedValue(result);
+    project.projectWriteCodeFile.mockResolvedValue(result);
     for (const response of [await file(args("?path=/x")), await save(put(input))]) {
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual({
@@ -95,6 +96,24 @@ describe("project code reads", () => {
     project.projectReadCodeFile.mockResolvedValue({ ok: true, file: dto });
     expect(await (await file(args("?path=.//x"))).json()).toEqual(dto);
     expect(project.projectReadCodeFile).toHaveBeenCalledWith("/x");
+  });
+
+  it.each(["/settings ", " settings "])("round-trips %j through the client URL, file loader and save action", async inputPath => {
+    const path = inputPath.startsWith("/") ? inputPath : "/" + inputPath;
+    const files = new Map([["/settings", "plain"], [path, "spaced"]]);
+    project.projectReadCodeFile.mockImplementation((path: string) => ({
+      ok: true, file: { ...saved, path, kind: "text", content: files.get(path) },
+    }));
+    project.projectWriteCodeFile.mockImplementation(({ path, content }) => {
+      files.set(path, content);
+      return { ok: true, ...saved, path };
+    });
+    const url = new URL(codeFileUrl(params.id, params.project, inputPath), "https://example.test");
+    const dto = await (await file(args(url.search))).json() as { path: string; version: string; content: string };
+    expect(dto).toMatchObject({ path, content: "spaced" });
+    const res = await save(put({ ...input, path: dto.path, baseVersion: dto.version, content: "edited" }));
+    expect(res.status).toBe(200);
+    expect([...files]).toEqual([["/settings", "plain"], [path, "edited"]]);
   });
 
   it.each([["not_found", 404, "File not found"], ["invalid_path", 400, "Invalid file path"], ["is_directory", 400, "That path is a folder"]])(
@@ -122,12 +141,20 @@ describe("project code saves", () => {
     expect(await save(put(input))).toBe(denied);
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws", { requireWrite: true });
     expect(workspace.findProject).not.toHaveBeenCalled();
-    expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing project before writing any file", async () => {
+    workspace.findProject.mockResolvedValue(null);
+    const res = await save(put(input));
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ code: "project_not_found" });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
   });
 
   it("returns a conflict for a recreated project", async () => {
-    workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: false, code: "project_changed" });
     const res = await save(put({ ...input, projectCreatedAt: "another creation time" }));
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ code: "project_changed", error: "This project was deleted and recreated since you opened it, so your edits can't be saved here." });
   });
@@ -136,11 +163,11 @@ describe("project code saves", () => {
     const res = await save(put({ ...input, projectCreatedAt }));
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ code: "invalid_request" });
-    expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
   });
 
   it("returns the latest version on conflict", async () => {
-    workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: false, code: "conflict", currentVersion: version });
+    project.projectWriteCodeFile.mockResolvedValue({ ok: false, code: "conflict", currentVersion: version });
     const res = await save(put(input));
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ code: "conflict", error: "This file changed since you opened it.", currentVersion: version });
@@ -153,7 +180,7 @@ describe("project code saves", () => {
       const res = await save(put(body));
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ code: "invalid_request" });
-      expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
+      expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
     },
   );
 
@@ -169,7 +196,7 @@ describe("project code saves", () => {
     const overFileLimit = await save(put({ ...input, content: "é".repeat(PROJECT_CODE_MAX_FILE_BYTES / 2 + 1) }));
     expect(overFileLimit.status).toBe(413);
     expect(await overFileLimit.json()).toEqual({ code: "too_large", limit: PROJECT_CODE_MAX_FILE_BYTES });
-    expect(workspace.saveRegisteredCodeFile).not.toHaveBeenCalled();
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
   });
 
   it("accepts a sub-MiB file that expands beyond 1.5 MiB in JSON", async () => {
@@ -177,12 +204,12 @@ describe("project code saves", () => {
     const body = { ...input, content };
     expect(JSON.stringify(body).length).toBeGreaterThan(PROJECT_CODE_MAX_FILE_BYTES * 1.5);
     expect((await save(put(body))).status).toBe(200);
-    expect(workspace.saveRegisteredCodeFile).toHaveBeenCalledWith("My App", { ...input, content });
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith({ ...input, content });
   });
 
-  it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413], ["project_changed", 409], ["project_not_found", 404]])(
+  it.each([["symlink", 400], ["binary", 400], ["is_directory", 400], ["invalid_path", 400], ["not_found", 404], ["too_large", 413], ["project_changed", 409]])(
     "maps save failure %s", async (code, status) => {
-      workspace.saveRegisteredCodeFile.mockResolvedValue({ ok: false, code });
+      project.projectWriteCodeFile.mockResolvedValue({ ok: false, code });
       const res = await save(put(input));
       expect(res.status).toBe(status);
       expect(await res.json()).toMatchObject(code === "too_large" ? { code, limit: PROJECT_CODE_MAX_FILE_BYTES } : { code });
@@ -193,7 +220,7 @@ describe("project code saves", () => {
     const res = await save(put(input));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(saved);
-    expect(workspace.saveRegisteredCodeFile).toHaveBeenCalledWith("My App", input);
+    expect(project.projectWriteCodeFile).toHaveBeenCalledWith(input);
     const points = writeDataPoint.mock.calls.map(([point]) => point);
     const saves = points.filter(point => point.blobs[0] === "project_code_file_saved");
     expect(saves).toHaveLength(1);
@@ -255,10 +282,10 @@ describe("project ZIP and deployed app lookup", () => {
 
 describe("project code raw bytes", () => {
   it("streams an image inline with the untrusted-file headers, without following symlinks", async () => {
-    project.projectReadFileStream.mockResolvedValue({ success: true, stream: new Response("png").body, size: 3 });
+    project.projectReadCodeFileStream.mockResolvedValue({ success: true, stream: new Response("png").body, size: 3 });
     const res = await raw(args("?path=" + encodeURIComponent("/public/logo.png")));
     expect(res.status).toBe(200);
-    expect(project.projectReadFileStream).toHaveBeenCalledWith("/public/logo.png", { noFollow: true });
+    expect(project.projectReadCodeFileStream).toHaveBeenCalledWith("/public/logo.png");
     expect(workspace.findProject).toHaveBeenCalledWith("My App");
     expect(res.headers.get("Content-Type")).toBe("image/png");
     expect(res.headers.get("Content-Disposition")).toBe('inline; filename="logo.png"');
@@ -270,10 +297,10 @@ describe("project code raw bytes", () => {
   });
 
   it("forces a download when asked and for types that never render inline", async () => {
-    project.projectReadFileStream.mockResolvedValue({ success: true, stream: new Response("x").body });
+    project.projectReadCodeFileStream.mockResolvedValue({ success: true, stream: new Response("x").body });
     const forced = await raw(args("?download=1&path=" + encodeURIComponent("/public/logo.png")));
     expect(forced.headers.get("Content-Disposition")).toBe('attachment; filename="logo.png"');
-    project.projectReadFileStream.mockResolvedValue({ success: true, stream: new Response("x").body });
+    project.projectReadCodeFileStream.mockResolvedValue({ success: true, stream: new Response("x").body });
     const binary = await raw(args("?path=" + encodeURIComponent("/bin/tool.wasm")));
     expect(binary.headers.get("Content-Type")).toBe("application/octet-stream");
     expect(binary.headers.get("Content-Disposition")).toBe('attachment; filename="tool.wasm"');
@@ -289,7 +316,7 @@ describe("project code raw bytes", () => {
   ])("refuses unsafe path query %j without reading", async query => {
     const res = await raw(args(query));
     expect(res.status).toBe(400);
-    expect(project.projectReadFileStream).not.toHaveBeenCalled();
+    expect(project.projectReadCodeFileStream).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -297,7 +324,7 @@ describe("project code raw bytes", () => {
     ["EISDIR", 400, "is_directory"],
     ["ELOOP", 400, "symlink"],
   ])("maps %s to %i", async (errorCode, status, code) => {
-    project.projectReadFileStream.mockResolvedValue({ success: false, code: errorCode });
+    project.projectReadCodeFileStream.mockResolvedValue({ success: false, code: errorCode });
     const res = await raw(args("?path=%2Fx"));
     expect(res.status).toBe(status);
     expect(((await res.json()) as { code?: string }).code).toBe(code);
@@ -307,6 +334,6 @@ describe("project code raw bytes", () => {
     vi.mocked(requireWorkspaceAccess).mockRejectedValue(Response.json({ error: "Workspace not found" }, { status: 404 }));
     const res = await raw(args("?path=%2Fx"));
     expect(res.status).toBe(404);
-    expect(project.projectReadFileStream).not.toHaveBeenCalled();
+    expect(project.projectReadCodeFileStream).not.toHaveBeenCalled();
   });
 });

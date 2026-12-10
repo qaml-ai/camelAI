@@ -38,8 +38,7 @@ type StoredFileRow = {
 };
 
 type ArchiveFile = Pick<FileInfo, "path" | "updatedAt">;
-type RegisteredCodeSaveResult = ProjectCodeWriteResult | { ok: false; code: "project_not_found" };
-type ProjectIdentity = { createdAt: string } | { deleted: true };
+type ProjectIdentity = { createdAt: string } | { deleted: true; createdAt?: string };
 const PROJECT_IDENTITY_KEY = "project-identity:v1";
 
 /**
@@ -308,32 +307,9 @@ interface ReadyArtifactsRepoInfo extends ArtifactsRepoInfo {
   remote: string;
 }
 
-// Register each acquisition before yielding. Readers arriving after a writer wait
-// on that writer, even while it is still waiting for earlier readers.
-class FileMutationGate {
-  private writer = Promise.resolve();
-  private readonly readers = new Set<Promise<void>>();
-
-  async run<T>(mode: "shared" | "exclusive", operation: () => Promise<T>): Promise<T> {
-    const previous = mode === "exclusive" ? Promise.all([this.writer, ...this.readers]) : this.writer;
-    const slot = Promise.withResolvers<void>();
-    if (mode === "exclusive") this.writer = slot.promise;
-    else this.readers.add(slot.promise);
-    try {
-      await previous;
-      return await operation();
-    } finally {
-      this.readers.delete(slot.promise);
-      slot.resolve();
-    }
-  }
-}
-
 export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv> {
   private workspaceFiles?: Workspace;
   private projectFiles?: Workspace;
-  private readonly mutationGates = { workspace: new FileMutationGate(), project: new FileMutationGate() };
-  private readonly projectRegistryGate = new FileMutationGate();
   private readonly fileMutationQueues = new Map<string, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: WorkspaceFilesystemEnv) {
@@ -367,18 +343,20 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     operation: () => Promise<T>,
   ): Promise<T> {
     const key = `${scope}:${normalizedPath}`;
-    return this.mutationGates[scope].run("shared", async () => {
-      const previous = this.fileMutationQueues.get(key) ?? Promise.resolve();
-      const current = Promise.withResolvers<void>();
-      this.fileMutationQueues.set(key, current.promise);
-      await previous;
-      try {
-        return await operation();
-      } finally {
-        current.resolve();
-        if (this.fileMutationQueues.get(key) === current.promise) this.fileMutationQueues.delete(key);
-      }
+    const previous = this.fileMutationQueues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    const tail = previous.then(() => current);
+    this.fileMutationQueues.set(key, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (this.fileMutationQueues.get(key) === tail) this.fileMutationQueues.delete(key);
+    }
   }
 
   async fetch(_request: Request): Promise<Response> {
@@ -435,22 +413,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return this.readFileStreamFrom(this.workspace, path);
   }
 
-  async projectReadFileStream(path: string, options?: { noFollow: boolean }): Promise<WorkspaceReadFileStreamResponse> {
-    if (options?.noFollow) {
-      const entry = await this.#codePathStat(path);
-      if (entry === "symlink" || entry?.type === "symlink") {
-        return { success: false, code: "ELOOP", error: "Cannot archive a symlink" };
-      }
-      if (entry?.type === "directory") {
-        return { success: false, code: "EISDIR", error: "Cannot archive a directory as a file" };
-      }
-      if (entry) {
-        // Open the exact row. The shell stream reader resolves links and treats a missing R2 blob as empty.
-        const file = await this.#readStoredFileStream(path, "project");
-        if (file) return { success: true, ...file, size: entry.size };
-      }
-      return { success: false, error: "File not found", code: "ENOENT" };
-    }
+  async projectReadFileStream(path: string): Promise<WorkspaceReadFileStreamResponse> {
     return this.readFileStreamFrom(this.projectWorkspace, path);
   }
 
@@ -529,11 +492,11 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   private async editTextFileIn(
     files: Workspace,
     path: string,
-    normalized: string,
+    normalizedPath: string,
     edits: TextEdit[],
   ): Promise<WorkspaceEditFileResponse> {
     try {
-      const bytes = await files.readFileBytes(normalized);
+      const bytes = await files.readFileBytes(normalizedPath);
       if (!bytes) return { success: false, error: `File not found: ${path}`, code: "ENOENT" };
       const decoded = decodeMaybeText(bytes);
       if (decoded.isBinary) {
@@ -562,7 +525,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       const details = after === applied.after
         ? applied
         : generateTextEditDetails(path, applied.before, after);
-      await files.writeFile(normalized, after);
+      await files.writeFile(normalizedPath, after);
       return {
         success: true,
         before: applied.before,
@@ -707,11 +670,6 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   async projectRegisterUploadedR2Objects(
     input: { cursor?: string; limit?: number } = {},
   ): Promise<{ success: boolean; registered: number; cursor: string | null; done: boolean; error?: string }> {
-    // The listing and its row writes together mutate a whole page of paths.
-    return this.mutationGates.project.run("exclusive", () => this.#registerUploadedR2Objects(input));
-  }
-
-  async #registerUploadedR2Objects(input: { cursor?: string; limit?: number }) {
     if (!this.env.R2_BUCKET) {
       return { success: false, registered: 0, cursor: null, done: false, error: "R2 bucket is not configured" };
     }
@@ -782,196 +740,6 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return this.listFilesFrom(this.workspace, path, options);
   }
 
-  async #codePathStat(path: string): Promise<FileInfo | "symlink" | null> {
-    const files = this.projectWorkspace;
-    // lstat only inspects the named row. Check parents separately, in order.
-    for (let slash = path.indexOf("/", 1); slash !== -1; slash = path.indexOf("/", slash + 1)) {
-      const parent = await files.lstat(path.slice(0, slash));
-      if (parent?.type === "symlink") return "symlink";
-      if (parent?.type !== "directory") return null;
-    }
-    return files.lstat(path);
-  }
-
-  *#walkProjectCode(forArchive: boolean, limit: number) {
-    const sql = this.ctx.storage.sql;
-    if (!exportTableExists(sql, WORKSPACE_STORE_TABLE)) return;
-    const directories = ["/"];
-    let remaining = limit;
-    for (const directory of directories) {
-      const children = sql.exec<{
-        path: string; name: string; type: ProjectCodeTreeEntry["type"]; size: number; modified_at: number;
-      }>(`SELECT path, name, type, size, modified_at FROM ${WORKSPACE_STORE_TABLE} WHERE parent_path = ? ORDER BY (type = 'directory') DESC, name LIMIT ?`,
-        directory, remaining + 1).toArray();
-      for (const child of children) {
-        yield child;
-        if (--remaining < 0) return;
-        if (child.type === "directory" && (!forArchive || !isProjectCodeArchiveIgnored(child.path))) {
-          directories.push(child.path);
-        }
-      }
-    }
-  }
-
-  async projectCodeTree(options: { limit?: number } = {}): Promise<{ entries: ProjectCodeTreeEntry[]; truncated: boolean }> {
-    const limit = Math.max(1, Math.min(PROJECT_CODE_TREE_MAX_LIMIT, Math.floor(options.limit ?? PROJECT_CODE_TREE_LIMIT)));
-    const entries: ProjectCodeTreeEntry[] = [];
-    for (const child of this.#walkProjectCode(false, limit)) {
-      if (entries.length === limit) return { entries, truncated: true };
-      entries.push({ path: child.path, type: child.type, size: child.size, modifiedAt: new Date(child.modified_at * 1000).toISOString() });
-    }
-    return { entries, truncated: false };
-  }
-
-  async projectCodeArchive(input: { rootName: string }): Promise<ProjectCodeArchiveResult> {
-    const files: ArchiveFile[] = [];
-    let walked = 0;
-    let totalBytes = 0;
-    for (const child of this.#walkProjectCode(true, PROJECT_CODE_TREE_MAX_LIMIT)) {
-      if (++walked > PROJECT_CODE_TREE_MAX_LIMIT) return { ok: false, code: "too_large" };
-      if (child.type !== "file") continue;
-      totalBytes += child.size;
-      if (files.length === PROJECT_CODE_ARCHIVE_MAX_FILES || totalBytes > PROJECT_CODE_ARCHIVE_MAX_BYTES) {
-        return { ok: false, code: "too_large" };
-      }
-      files.push({ path: child.path, updatedAt: child.modified_at * 1000 });
-    }
-    const stream = createZipStream(this.#archiveEntries(input.rootName, files), {
-      maxTotalBytes: PROJECT_CODE_ARCHIVE_MAX_BYTES,
-      onSizeLimit: () => console.warn("Project archive exceeded its size limit"),
-    });
-    return { ok: true, stream, fileCount: files.length, totalBytes };
-  }
-
-  *#archiveEntries(rootName: string, files: ArchiveFile[]): Generator<ZipStreamEntry> {
-    let skipped = 0;
-    try {
-      for (const { path, updatedAt } of files) {
-        yield {
-          name: rootName + path,
-          modifiedAt: new Date(updatedAt),
-          open: async () => {
-            const stream = await this.#openArchiveFile(path);
-            if (!stream) skipped++;
-            return stream;
-          },
-        };
-      }
-    } finally {
-      if (skipped) console.warn("Skipped project archive files", { count: skipped });
-    }
-  }
-
-  async #openArchiveFile(path: string) {
-    const stat = await this.#codePathStat(path);
-    if (!stat || stat === "symlink" || stat.type !== "file") return null;
-    try {
-      const file = await this.#readStoredFileStream(path, "project");
-      return file?.stream ?? null;
-    } catch (error) {
-      if (!(error instanceof FileBackingKeyOutsideExportScope)) throw error;
-      console.error("Skipped project archive file with an out-of-scope backing key", { count: 1 });
-      return null;
-    }
-  }
-
-  async #readCodeFileBytes(path: string) {
-    try {
-      const row = this.#storedFileRow(path, "project");
-      if (!row) return { code: "not_found" } as const;
-      if (row.size > PROJECT_CODE_MAX_FILE_BYTES) return { code: "too_large", size: row.size } as const;
-      if (row.storage_backend !== "r2") return { bytes: this.#inlineFileBytes(row) };
-      const object = await this.#storedFileObject(row);
-      if (object.size > PROJECT_CODE_MAX_FILE_BYTES) {
-        await object.body.cancel();
-        return { code: "too_large", size: object.size } as const;
-      }
-      const reader = object.body.getReader();
-      let size = 0;
-      const chunks: Uint8Array[] = [];
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > PROJECT_CODE_MAX_FILE_BYTES) {
-            await reader.cancel();
-            return { code: "too_large", size } as const;
-          }
-          chunks.push(value);
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      const bytes = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return { bytes };
-    } catch (error) {
-      if (error instanceof FileBackingKeyOutsideExportScope) return { code: "storage_error" } as const;
-      throw error;
-    }
-  }
-
-  async projectReadCodeFile(rawPath: string): Promise<ProjectCodeReadResult> {
-    const path = parseProjectCodePath(rawPath);
-    if (!path) return { ok: false, code: "invalid_path" };
-    const stat = await this.#codePathStat(path);
-    if (!stat || stat === "symlink") return { ok: false, code: "not_found" };
-    if (stat.type === "directory") return { ok: false, code: "is_directory" };
-    const modifiedAt = new Date(stat.updatedAt).toISOString();
-    if (stat.type === "symlink") return { ok: true, file: { path, kind: "symlink", modifiedAt } };
-    const { bytes, code, size } = await this.#readCodeFileBytes(path);
-    if (code === "too_large") {
-      return { ok: true, file: { path, kind: "too_large", size, modifiedAt, limit: PROJECT_CODE_MAX_FILE_BYTES } };
-    }
-    if (code) return { ok: false, code };
-    const info = { path, modifiedAt, size: bytes.byteLength };
-    const { content, isBinary } = decodeMaybeText(bytes);
-    if (isBinary) return { ok: true, file: { ...info, kind: "binary" } };
-    return { ok: true, file: { ...info, kind: "text", content, version: await sha256HexOfBytes(bytes) } };
-  }
-
-  async setProjectIdentity(identity: ProjectIdentity): Promise<void> {
-    await this.mutationGates.project.run("exclusive", async () => {
-      this.ctx.storage.kv.put(PROJECT_IDENTITY_KEY, identity);
-    });
-  }
-
-  async projectWriteCodeFile(input: ProjectCodeWriteInput): Promise<ProjectCodeWriteResult> {
-    const path = parseProjectCodePath(input.path);
-    if (!path) return { ok: false, code: "invalid_path" };
-    return this.withFileMutationQueue("project", path, async () => {
-      const identity = this.ctx.storage.kv.get<ProjectIdentity>(PROJECT_IDENTITY_KEY);
-      if (!input.projectCreatedAt || (identity && ("deleted" in identity || identity.createdAt !== input.projectCreatedAt))) {
-        return { ok: false, code: "project_changed" };
-      }
-      if (!identity) this.ctx.storage.kv.put(PROJECT_IDENTITY_KEY, { createdAt: input.projectCreatedAt });
-      const stat = await this.#codePathStat(path);
-      if (!stat) return { ok: false, code: "not_found" };
-      if (stat === "symlink" || stat.type === "symlink") return { ok: false, code: "symlink" };
-      if (stat.type === "directory") return { ok: false, code: "is_directory" };
-      const { bytes: current, code } = await this.#readCodeFileBytes(path);
-      if (code) return { ok: false, code };
-      let content = input.content;
-      if (current[0] === 0xef && current[1] === 0xbb && current[2] === 0xbf && !content.startsWith("\uFEFF")) {
-        content = "\uFEFF" + content;
-      }
-      const next = new TextEncoder().encode(content);
-      if (next.byteLength > PROJECT_CODE_MAX_FILE_BYTES) return { ok: false, code: "too_large" };
-      if (decodeMaybeText(current).isBinary) return { ok: false, code: "binary" };
-      const currentVersion = await sha256HexOfBytes(current);
-      if (currentVersion !== input.baseVersion) return { ok: false, code: "conflict", currentVersion };
-      await this.projectWorkspace.writeFile(path, content);
-      const saved = await this.projectWorkspace.lstat(path);
-      if (!saved || saved.type !== "file") throw new Error("Saved project file is missing");
-      return { ok: true, path, size: next.byteLength, version: await sha256HexOfBytes(next), modifiedAt: new Date(saved.updatedAt).toISOString() };
-    });
-  }
-
   async projectListFiles(
     path: string,
     options: { recursive?: boolean; includeHidden?: boolean; limit?: number } = {},
@@ -1020,18 +788,16 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   }
 
   async mkdir(path: string, options: { recursive?: boolean } = {}): Promise<WorkspaceWriteResponse> {
-    const normalized = normalizeWorkspacePath(path);
-    return this.withFileMutationQueue("workspace", normalized, () => this.mkdirIn(this.workspace, normalized, options));
+    return this.mkdirIn(this.workspace, path, options);
   }
 
   async projectMkdir(path: string, options: { recursive?: boolean } = {}): Promise<WorkspaceWriteResponse> {
-    const normalized = normalizeWorkspacePath(path);
-    return this.withFileMutationQueue("project", normalized, () => this.mkdirIn(this.projectWorkspace, normalized, options));
+    return this.mkdirIn(this.projectWorkspace, path, options);
   }
 
   private async mkdirIn(files: Workspace, path: string, options: { recursive?: boolean } = {}): Promise<WorkspaceWriteResponse> {
     try {
-      await files.mkdir(path, { recursive: options.recursive === true });
+      await files.mkdir(normalizeWorkspacePath(path), { recursive: options.recursive === true });
       return { success: true };
     } catch (error) {
       return { success: false, error: errorMessage(error), code: "EMKDIR" };
@@ -1042,79 +808,30 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     path: string,
     options: { recursive?: boolean; force?: boolean } = {},
   ): Promise<WorkspaceWriteResponse> {
-    return this.deleteFileFrom("workspace", this.workspace, normalizeWorkspacePath(path), options);
+    const normalized = normalizeWorkspacePath(path);
+    return this.withFileMutationQueue("workspace", normalized, () =>
+      this.deleteFileFrom(this.workspace, normalized, options));
   }
 
   async projectDeleteFile(
     path: string,
     options: { recursive?: boolean; force?: boolean } = {},
   ): Promise<WorkspaceWriteResponse> {
-    return this.deleteFileFrom("project", this.projectWorkspace, normalizeWorkspacePath(path), options);
-  }
-
-  deleteFileIfUnchanged(path: string, sha256: string) {
-    return this.#deleteFileIfUnchanged("workspace", this.workspace, normalizeWorkspacePath(path), sha256);
-  }
-
-  projectDeleteFileIfUnchanged(path: string, sha256: string) {
-    return this.#deleteFileIfUnchanged("project", this.projectWorkspace, normalizeWorkspacePath(path), sha256);
-  }
-
-  #deleteFileIfUnchanged(scope: FileStoreScope, files: Workspace, path: string, sha256: string): Promise<WorkspaceWriteResponse> {
-    return this.withFileMutationQueue(scope, path, async () => {
-      try {
-        const stat = await files.stat(path);
-        if (!stat) return { success: false, code: "ENOENT" };
-        if (stat.type !== "file") return { success: false, code: "conflict" };
-        const bytes = await files.readFileBytes(path);
-        if (!bytes) return { success: false, code: "ENOENT" };
-        if (await sha256HexOfBytes(bytes) !== sha256) return { success: false, code: "conflict" };
-        await files.rm(path);
-        return { success: true };
-      } catch (error) {
-        return { success: false, code: "EDELETE", error: errorMessage(error) };
-      }
-    });
-  }
-
-  removeEmptyDirectory(path: string) {
-    return this.#removeEmptyDirectory("workspace", this.workspace, normalizeWorkspacePath(path));
-  }
-
-  projectRemoveEmptyDirectory(path: string) {
-    return this.#removeEmptyDirectory("project", this.projectWorkspace, normalizeWorkspacePath(path));
-  }
-
-  #removeEmptyDirectory(scope: FileStoreScope, files: Workspace, path: string): Promise<WorkspaceWriteResponse> {
-    // Child creation uses a different path queue. Exclude it across the empty check and unlink.
-    return this.mutationGates[scope].run("exclusive", async () => {
-      const stat = await files.lstat(path);
-      if (!stat) return { success: true };
-      if (stat.type !== "directory") return { success: false, code: "conflict" };
-      if ((await files.readDir(path, { limit: 1 })).length) return { success: false, code: "ENOTEMPTY" };
-      await files.rm(path, { recursive: false });
-      return { success: true };
-    });
+    const normalized = normalizeWorkspacePath(path);
+    return this.withFileMutationQueue("project", normalized, () =>
+      this.deleteFileFrom(this.projectWorkspace, normalized, options));
   }
 
   private async deleteFileFrom(
-    scope: FileStoreScope,
     files: Workspace,
-    normalized: string,
+    path: string,
     options: { recursive?: boolean; force?: boolean } = {},
   ): Promise<WorkspaceWriteResponse> {
     try {
-      const recursive = options.recursive === true && (await files.lstat(normalized))?.type === "directory";
-      const remove = async () => {
-        if (options.recursive && !recursive && (await files.lstat(normalized))?.type === "directory") {
-          throw new Error("Delete target changed to a directory");
-        }
-        await files.rm(normalized, { recursive, force: options.force === true });
-      };
-      // Under the shared gate rm always gets recursive=false, even if the
-      // target became a directory while waiting for its path.
-      if (recursive) await this.mutationGates[scope].run("exclusive", remove);
-      else await this.withFileMutationQueue(scope, normalized, remove);
+      await files.rm(path, {
+        recursive: options.recursive === true,
+        force: options.force === true,
+      });
       return { success: true };
     } catch (error) {
       return { success: false, error: errorMessage(error), code: "EDELETE" };
@@ -1258,10 +975,6 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   }
 
   async projectRestoreSourceSnapshot(snapshotId: unknown): Promise<ProjectSourceSnapshot> {
-    return this.mutationGates.project.run("exclusive", () => this.#restoreSourceSnapshot(snapshotId));
-  }
-
-  async #restoreSourceSnapshot(snapshotId: unknown): Promise<ProjectSourceSnapshot> {
     const id = requireSnapshotId(snapshotId);
     const snapshot = await this.ctx.storage.kv.get<ProjectSourceSnapshot>(`${PROJECT_SNAPSHOT_PREFIX}${id}`);
     if (!snapshot) throw new Error(`Project source snapshot not found: ${id}`);
@@ -1377,6 +1090,221 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return { stream: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } }), mimeType: row.mime_type };
   }
 
+  async #codePathStat(path: string): Promise<FileInfo | "symlink" | null> {
+    const files = this.projectWorkspace;
+    // lstat only inspects the named row. Check parents separately, in order.
+    for (let slash = path.indexOf("/", 1); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+      const parent = await files.lstat(path.slice(0, slash));
+      if (parent?.type === "symlink") return "symlink";
+      if (parent?.type !== "directory") return null;
+    }
+    return files.lstat(path);
+  }
+
+  *#walkProjectCode(forArchive: boolean, limit: number) {
+    const sql = this.ctx.storage.sql;
+    if (!exportTableExists(sql, WORKSPACE_STORE_TABLE)) return;
+    const directories = ["/"];
+    let remaining = limit;
+    for (const directory of directories) {
+      const children = sql.exec<{
+        path: string; name: string; type: ProjectCodeTreeEntry["type"]; size: number; modified_at: number;
+      }>(`SELECT path, name, type, size, modified_at FROM ${WORKSPACE_STORE_TABLE} WHERE parent_path = ? ORDER BY (type = 'directory') DESC, name LIMIT ?`,
+        directory, remaining + 1).toArray();
+      for (const child of children) {
+        yield child;
+        if (--remaining < 0) return;
+        if (child.type === "directory" && (!forArchive || !isProjectCodeArchiveIgnored(child.path))) {
+          directories.push(child.path);
+        }
+      }
+    }
+  }
+
+  async projectCodeTree(options: { limit?: number } = {}): Promise<{ entries: ProjectCodeTreeEntry[]; truncated: boolean }> {
+    const limit = Math.max(1, Math.min(PROJECT_CODE_TREE_MAX_LIMIT, Math.floor(options.limit ?? PROJECT_CODE_TREE_LIMIT)));
+    const entries: ProjectCodeTreeEntry[] = [];
+    for (const child of this.#walkProjectCode(false, limit)) {
+      if (entries.length === limit) return { entries, truncated: true };
+      entries.push({ path: child.path, type: child.type, size: child.size, modifiedAt: new Date(child.modified_at * 1000).toISOString() });
+    }
+    return { entries, truncated: false };
+  }
+
+  async projectCodeArchive(input: { rootName: string }): Promise<ProjectCodeArchiveResult> {
+    const files: ArchiveFile[] = [];
+    let walked = 0;
+    let totalBytes = 0;
+    for (const child of this.#walkProjectCode(true, PROJECT_CODE_TREE_MAX_LIMIT)) {
+      if (++walked > PROJECT_CODE_TREE_MAX_LIMIT) return { ok: false, code: "too_large" };
+      if (child.type !== "file") continue;
+      totalBytes += child.size;
+      if (files.length === PROJECT_CODE_ARCHIVE_MAX_FILES || totalBytes > PROJECT_CODE_ARCHIVE_MAX_BYTES) {
+        return { ok: false, code: "too_large" };
+      }
+      files.push({ path: child.path, updatedAt: child.modified_at * 1000 });
+    }
+    const stream = createZipStream(this.#archiveEntries(input.rootName, files), {
+      maxTotalBytes: PROJECT_CODE_ARCHIVE_MAX_BYTES,
+      onSizeLimit: () => console.warn("Project archive exceeded its size limit"),
+    });
+    return { ok: true, stream, fileCount: files.length, totalBytes };
+  }
+
+  *#archiveEntries(rootName: string, files: ArchiveFile[]): Generator<ZipStreamEntry> {
+    let skipped = 0;
+    try {
+      for (const { path, updatedAt } of files) {
+        yield {
+          name: rootName + path,
+          modifiedAt: new Date(updatedAt),
+          open: async () => {
+            const stream = await this.#openArchiveFile(path);
+            if (!stream) skipped++;
+            return stream;
+          },
+        };
+      }
+    } finally {
+      if (skipped) console.warn("Skipped project archive files", { count: skipped });
+    }
+  }
+
+  async #openArchiveFile(path: string) {
+    const stat = await this.#codePathStat(path);
+    if (!stat || stat === "symlink" || stat.type !== "file") return null;
+    try {
+      const file = await this.#readStoredFileStream(path, "project");
+      return file?.stream ?? null;
+    } catch (error) {
+      if (!(error instanceof FileBackingKeyOutsideExportScope)) throw error;
+      console.error("Skipped project archive file with an out-of-scope backing key", { count: 1 });
+      return null;
+    }
+  }
+
+  async #readCodeFileBytes(path: string) {
+    try {
+      const row = this.#storedFileRow(path, "project");
+      if (!row) return { code: "not_found" } as const;
+      if (row.size > PROJECT_CODE_MAX_FILE_BYTES) return { code: "too_large", size: row.size } as const;
+      if (row.storage_backend !== "r2") return { bytes: this.#inlineFileBytes(row) };
+      const object = await this.#storedFileObject(row);
+      if (object.size > PROJECT_CODE_MAX_FILE_BYTES) {
+        await object.body.cancel();
+        return { code: "too_large", size: object.size } as const;
+      }
+      const reader = object.body.getReader();
+      let size = 0;
+      const chunks: Uint8Array[] = [];
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > PROJECT_CODE_MAX_FILE_BYTES) {
+            await reader.cancel();
+            return { code: "too_large", size } as const;
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return { bytes };
+    } catch (error) {
+      if (error instanceof FileBackingKeyOutsideExportScope) return { code: "storage_error" } as const;
+      throw error;
+    }
+  }
+
+  async projectReadCodeFileStream(rawPath: string): Promise<WorkspaceReadFileStreamResponse> {
+    const path = parseProjectCodePath(rawPath);
+    if (!path) return { success: false, code: "EINVAL", error: "Invalid file path" };
+    const entry = await this.#codePathStat(path);
+    if (entry === "symlink" || entry?.type === "symlink") {
+      return { success: false, code: "ELOOP", error: "Cannot open a symlink" };
+    }
+    if (entry?.type === "directory") {
+      return { success: false, code: "EISDIR", error: "Cannot open a directory as a file" };
+    }
+    if (entry) {
+      const file = await this.#readStoredFileStream(path, "project");
+      if (file) return { success: true, ...file, size: entry.size };
+    }
+    return { success: false, error: "File not found", code: "ENOENT" };
+  }
+
+  async projectReadCodeFile(rawPath: string): Promise<ProjectCodeReadResult> {
+    const path = parseProjectCodePath(rawPath);
+    if (!path) return { ok: false, code: "invalid_path" };
+    const stat = await this.#codePathStat(path);
+    if (!stat || stat === "symlink") return { ok: false, code: "not_found" };
+    if (stat.type === "directory") return { ok: false, code: "is_directory" };
+    const modifiedAt = new Date(stat.updatedAt).toISOString();
+    if (stat.type === "symlink") return { ok: true, file: { path, kind: "symlink", modifiedAt } };
+    const { bytes, code, size } = await this.#readCodeFileBytes(path);
+    if (code === "too_large") {
+      return { ok: true, file: { path, kind: "too_large", size, modifiedAt, limit: PROJECT_CODE_MAX_FILE_BYTES } };
+    }
+    if (code) return { ok: false, code };
+    const info = { path, modifiedAt, size: bytes.byteLength };
+    const { content, isBinary } = decodeMaybeText(bytes);
+    if (isBinary) return { ok: true, file: { ...info, kind: "binary" } };
+    return { ok: true, file: { ...info, kind: "text", content, version: await sha256HexOfBytes(bytes) } };
+  }
+
+  async setProjectIdentity(identity: ProjectIdentity): Promise<void> {
+    const current = this.ctx.storage.kv.get<ProjectIdentity>(PROJECT_IDENTITY_KEY);
+    // Delayed stamps cannot revive a deleted generation or tombstone its replacement.
+    if (current?.createdAt && identity.createdAt) {
+      if (current.createdAt > identity.createdAt) return;
+      if (current.createdAt === identity.createdAt && "deleted" in current) return;
+    }
+    this.ctx.storage.kv.put(PROJECT_IDENTITY_KEY, identity);
+  }
+
+  async projectWriteCodeFile(input: ProjectCodeWriteInput): Promise<ProjectCodeWriteResult> {
+    const path = parseProjectCodePath(input.path);
+    if (!path) return { ok: false, code: "invalid_path" };
+    // An editor save landing during an agent move of the same file can be lost.
+    // A save racing a project deletion may land in the deleted project.
+    // A save racing a snapshot restore or recursive delete of the same file is not serialized with it.
+    // An agent edit through a symlink can race an editor save of the link's target.
+    return this.withFileMutationQueue("project", path, async () => {
+      const identity = this.ctx.storage.kv.get<ProjectIdentity>(PROJECT_IDENTITY_KEY);
+      if (!input.projectCreatedAt || (identity && ("deleted" in identity || identity.createdAt !== input.projectCreatedAt))) {
+        return { ok: false, code: "project_changed" };
+      }
+      if (!identity) this.ctx.storage.kv.put(PROJECT_IDENTITY_KEY, { createdAt: input.projectCreatedAt });
+      const stat = await this.#codePathStat(path);
+      if (!stat) return { ok: false, code: "not_found" };
+      if (stat === "symlink" || stat.type === "symlink") return { ok: false, code: "symlink" };
+      if (stat.type === "directory") return { ok: false, code: "is_directory" };
+      const { bytes: current, code } = await this.#readCodeFileBytes(path);
+      if (code) return { ok: false, code };
+      let content = input.content;
+      if (current[0] === 0xef && current[1] === 0xbb && current[2] === 0xbf && !content.startsWith("\uFEFF")) {
+        content = "\uFEFF" + content;
+      }
+      const next = new TextEncoder().encode(content);
+      if (next.byteLength > PROJECT_CODE_MAX_FILE_BYTES) return { ok: false, code: "too_large" };
+      if (decodeMaybeText(current).isBinary) return { ok: false, code: "binary" };
+      const currentVersion = await sha256HexOfBytes(current);
+      if (currentVersion !== input.baseVersion) return { ok: false, code: "conflict", currentVersion };
+      await this.projectWorkspace.writeFile(path, content);
+      const saved = await this.projectWorkspace.lstat(path);
+      if (!saved || saved.type !== "file") throw new Error("Saved project file is missing");
+      return { ok: true, path, size: next.byteLength, version: await sha256HexOfBytes(next), modifiedAt: new Date(saved.updatedAt).toISOString() };
+    });
+  }
+
   #storedFileRow(path: string, scope: FileStoreScope) {
     const sql = this.ctx.storage.sql;
     const row = sql.exec<StoredFileRow>(
@@ -1439,16 +1367,6 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     return project ? { id: project.id, name: project.name, createdAt: project.createdAt } : null;
   }
 
-  saveRegisteredCodeFile(ref: string, input: ProjectCodeWriteInput): Promise<RegisteredCodeSaveResult> {
-    // A removal must drain accepted saves before it commits, even if a later tombstone RPC fails.
-    return this.projectRegistryGate.run("shared", async () => {
-      const project = await this.findProject(ref);
-      if (!project) return { ok: false, code: "project_not_found" } as const;
-      if (project.createdAt !== input.projectCreatedAt) return { ok: false, code: "project_changed" } as const;
-      return this.#projectStub(project.id).projectWriteCodeFile(input);
-    });
-  }
-
   async getProjectByName(project: unknown): Promise<WorkspaceProject | null> {
     const nameKey = requireProjectNameKey(project, "project");
     const existing = (await this.readProjects()).find((candidate) => projectNameKey(candidate.name) === nameKey);
@@ -1457,19 +1375,39 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
 
   async deleteProjectsForWorkspace(workspaceId: unknown = this.ctx.id.toString()): Promise<{ deleted: WorkspaceProject[]; retained: WorkspaceProject[] }> {
     requireWorkspaceId(workspaceId);
-    return this.projectRegistryGate.run("exclusive", () => this.#removeProjects(null));
+    const projects = await this.readProjects();
+    if (projects.length > 0) {
+      await this.#persistProjectRemoval(projects, []);
+    }
+
+    return {
+      deleted: projects.map(toPublicProject),
+      retained: [],
+    };
   }
 
   async removeProjects(projectIds: string[]): Promise<{ deleted: WorkspaceProject[]; retained: WorkspaceProject[] }> {
-    const ids = new Set(projectIds.filter(id => typeof id === "string").map(id => id.trim()).filter(Boolean));
-    return this.projectRegistryGate.run("exclusive", () => this.#removeProjects(ids));
+    const idSet = new Set(
+      projectIds
+        .map((projectId) => (typeof projectId === "string" ? projectId.trim() : ""))
+        .filter(Boolean),
+    );
+    if (idSet.size === 0) {
+      return { deleted: [], retained: (await this.readProjects()).map(toPublicProject) };
+    }
+    const projects = await this.readProjects();
+    const deleted = projects.filter((project) => idSet.has(project.id));
+    const retained = projects.filter((project) => !idSet.has(project.id));
+    if (deleted.length > 0) {
+      await this.#persistProjectRemoval(deleted, retained);
+    }
+    return {
+      deleted: deleted.map(toPublicProject),
+      retained: retained.map(toPublicProject),
+    };
   }
 
-  async #removeProjects(ids: Set<string> | null) {
-    const projects = this.readProjects();
-    const deleted = projects.filter(project => !ids || ids.has(project.id));
-    const retained = projects.filter(project => ids && !ids.has(project.id));
-    if (!deleted.length) return { deleted: [], retained: retained.map(toPublicProject) };
+  async #persistProjectRemoval(deleted: WorkspaceProject[], retained: WorkspaceProject[]) {
     this.ctx.storage.transactionSync(() => {
       // Legacy registrations predate the creation timestamp counter.
       const previous = this.ctx.storage.kv.get<number>(PROJECT_LAST_CREATED_AT_KEY) ?? 0;
@@ -1479,34 +1417,41 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     });
     await Promise.all(deleted.map(async project => {
       try {
-        await this.#projectStub(project.id).setProjectIdentity({ deleted: true });
+        await this.#projectStub(project.id).setProjectIdentity({ deleted: true, createdAt: project.createdAt });
       } catch {
         console.error("Failed to persist project identity tombstone");
       }
     }));
-    return { deleted: deleted.map(toPublicProject), retained: retained.map(toPublicProject) };
   }
 
   #projectStub(id: string) {
     return this.env.WORKSPACE_FS.get(this.env.WORKSPACE_FS.idFromName(normalizeGlobalProjectId(id)));
   }
 
-  #registerProject(project: WorkspaceProject) {
-    return this.projectRegistryGate.run("exclusive", async () => {
+  async #registerProject(project: WorkspaceProject) {
+    const kv = this.ctx.storage.kv;
+    const checkAvailable = () => {
       const projects = this.readProjects();
       if (projects.some(existing => existing.id === project.id || projectNameKey(existing.name) === projectNameKey(project.name))) {
         throw new Error(`Project already exists: ${project.name}`);
       }
-      // Recreating a project within one clock tick must still give it a distinct identity.
-      const previous = this.ctx.storage.kv.get<number>(PROJECT_LAST_CREATED_AT_KEY) ?? 0;
-      const timestamp = Math.max(Date.now(), previous + 1);
-      project.createdAt = new Date(timestamp).toISOString();
-      project.updatedAt = project.createdAt;
-      await this.#projectStub(project.id).setProjectIdentity({ createdAt: project.createdAt });
-      this.ctx.storage.kv.put(PROJECT_LAST_CREATED_AT_KEY, timestamp);
-      this.ctx.storage.kv.put(PROJECTS_KEY, [...this.readProjects(), project]);
-      return toPublicProject(project);
-    });
+      return projects;
+    };
+    checkAvailable();
+    // Concurrent creates for one id must stamp the same generation before either can publish it.
+    const pendingKey = `project-pending-created-at:${project.id}`;
+    const previous = kv.get<number>(PROJECT_LAST_CREATED_AT_KEY) ?? 0;
+    const timestamp = kv.get<number>(pendingKey) ?? Math.max(Date.now(), previous + 1);
+    kv.put(pendingKey, timestamp);
+    kv.put(PROJECT_LAST_CREATED_AT_KEY, Math.max(previous, timestamp));
+    project.createdAt = new Date(timestamp).toISOString();
+    project.updatedAt = project.createdAt;
+    await this.#projectStub(project.id).setProjectIdentity({ createdAt: project.createdAt });
+    const projects = checkAvailable();
+    if (kv.get<number>(pendingKey) !== timestamp) throw new Error(`Project registration changed: ${project.name}`);
+    kv.put(PROJECTS_KEY, [...projects, project]);
+    kv.delete(pendingKey);
+    return toPublicProject(project);
   }
 
   async createProject(input: {
@@ -1544,7 +1489,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   async setProjectDescription(input: { project?: unknown; projectId?: unknown; description?: unknown } = {}): Promise<WorkspaceProject> {
     const projectName = input.project;
     const description = requireProjectDescription(input.description);
-    const projects = this.readProjects();
+    const projects = await this.readProjects();
     const index = typeof projectName === "string" && projectName.trim()
       ? projects.findIndex((project) => projectNameKey(project.name) === requireProjectNameKey(projectName, "project"))
       : projects.findIndex((project) => project.id === requireProjectId(input.projectId, "project"));
@@ -1810,14 +1755,6 @@ export class WorkspaceFilesystemClient implements WorkspaceFilesystemLike {
     return this.stub.mkdir(path, options);
   }
 
-  removeEmptyDirectory(path: string) {
-    return this.stub.removeEmptyDirectory(path);
-  }
-
-  deleteFileIfUnchanged(path: string, sha256: string) {
-    return this.stub.deleteFileIfUnchanged(path, sha256);
-  }
-
   deleteFile(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<WorkspaceWriteResponse> {
     return this.stub.deleteFile(path, options);
   }
@@ -1836,10 +1773,6 @@ export class WorkspaceFilesystemClient implements WorkspaceFilesystemLike {
 
   async findProject(ref: unknown) {
     return this.stub.findProject(ref);
-  }
-
-  saveRegisteredCodeFile(ref: string, input: ProjectCodeWriteInput): Promise<RegisteredCodeSaveResult> {
-    return this.stub.saveRegisteredCodeFile(ref, input);
   }
 
   getProjectByName(project: unknown): Promise<WorkspaceProject | null> {
@@ -1920,8 +1853,12 @@ export class ProjectFilesystemClient implements WorkspaceFileStoreLike {
     return this.stub.projectWriteCodeFile(input);
   }
 
-  readFileStream(path: string, options?: { noFollow: boolean }): Promise<WorkspaceReadFileStreamResponse> {
-    return this.stub.projectReadFileStream(path, options);
+  readCodeFileStream(path: string): Promise<WorkspaceReadFileStreamResponse> {
+    return this.stub.projectReadCodeFileStream(path);
+  }
+
+  readFileStream(path: string): Promise<WorkspaceReadFileStreamResponse> {
+    return this.stub.projectReadFileStream(path);
   }
 
   writeFile(path: string, content: string): Promise<WorkspaceWriteResponse> {
@@ -1954,14 +1891,6 @@ export class ProjectFilesystemClient implements WorkspaceFileStoreLike {
 
   mkdir(path: string, options?: { recursive?: boolean }): Promise<WorkspaceWriteResponse> {
     return this.stub.projectMkdir(path, options);
-  }
-
-  removeEmptyDirectory(path: string) {
-    return this.stub.projectRemoveEmptyDirectory(path);
-  }
-
-  deleteFileIfUnchanged(path: string, sha256: string) {
-    return this.stub.projectDeleteFileIfUnchanged(path, sha256);
   }
 
   deleteFile(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<WorkspaceWriteResponse> {

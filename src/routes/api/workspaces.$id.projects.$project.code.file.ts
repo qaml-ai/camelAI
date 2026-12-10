@@ -87,12 +87,16 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       return fileError("invalid_path");
     }
     const workspace = new WorkspaceFilesystemClient(env, params.id);
-    const result = await workspace.saveRegisteredCodeFile(params.project, {
+    const project = await requireCodeProject(workspace, params.project);
+    if (project.createdAt !== body.projectCreatedAt) {
+      status = "project_changed";
+      return fileError("project_changed");
+    }
+    const result = await new ProjectFilesystemClient(env, project.id).writeCodeFile({
       path, content: body.content, baseVersion: body.baseVersion, projectCreatedAt: body.projectCreatedAt,
     });
     if (!result.ok) {
       status = result.code;
-      if (result.code === "project_not_found") return codeJson({ error: "Project not found", code: result.code }, 404);
       if (result.code === "conflict") return codeJson({ error: "This file changed since you opened it.", code: result.code, currentVersion: result.currentVersion }, 409);
       if (result.code === "too_large") return tooLarge();
       return fileError(result.code);

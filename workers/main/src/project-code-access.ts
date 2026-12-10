@@ -31,9 +31,9 @@ export type ProjectCodeArchiveResult =
 
 export function parseProjectCodePath(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw || raw.length > 1024) return null;
-  // oxlint-disable-next-line no-control-regex -- Reject ASCII controls before trimming.
+  // oxlint-disable-next-line no-control-regex -- Reject ASCII control characters in filenames.
   if (/[\\\x00-\x1f\x7f]/.test(raw)) return null;
-  const parts = raw.trim().split("/").filter(part => part && part !== ".");
+  const parts = raw.split("/").filter(part => part && part !== ".");
   if (!parts.length || parts.includes("..")) return null;
   const path = "/" + parts.join("/");
   return path.length <= 1024 ? path : null;

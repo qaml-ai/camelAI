@@ -1,6 +1,5 @@
 import type { WorkspaceFilesystemClient } from "../../../workers/main/src/workspace-filesystem-do";
-import { parseProjectCodePath } from "../../../workers/main/src/project-code-access";
-import { normalizeWorkspacePath } from "./workspaces.utils";
+export { parseProjectCodePath as codePath } from "../../../workers/main/src/project-code-access";
 
 export const cacheControl = "private, no-store";
 
@@ -15,11 +14,6 @@ export function codeRouteError(error: unknown, message: string) {
   }
   console.error(message, error);
   return codeJson({ error: message }, 500);
-}
-
-export function codePath(raw: unknown) {
-  const parsed = parseProjectCodePath(raw);
-  return parsed && normalizeWorkspacePath(parsed);
 }
 
 export async function requireCodeProject(workspace: WorkspaceFilesystemClient, ref: string) {

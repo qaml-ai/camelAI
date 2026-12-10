@@ -51,12 +51,30 @@ describe("project code", () => {
     expect(await project.readCodeFile("/linked/App.tsx")).toEqual({ ok: false, code: "not_found" });
     for (const path of ["/linked/App.tsx", "/shortcut"]) {
       expect(await project.writeCodeFile({ projectCreatedAt, path, content: "changed", baseVersion: version })).toEqual({ ok: false, code: "symlink" });
-      expect(await project.readFileStream(path, { noFollow: true })).toMatchObject({ success: false, code: "ELOOP" });
+      expect(await project.readCodeFileStream(path)).toMatchObject({ success: false, code: "ELOOP" });
     }
     for (const [path, code] of [["/missing", "not_found"], ["/src", "is_directory"], ["/src/../a", "invalid_path"]]) {
       expect(await project.readCodeFile(path)).toEqual({ ok: false, code });
       expect(await project.writeCodeFile({ projectCreatedAt, path, content: "x", baseVersion: version })).toEqual({ ok: false, code });
     }
+  });
+
+  it("reads and saves only the selected sibling when a filename ends in a space", async () => {
+    const { stub, project } = fixture();
+    await runInDurableObject(stub, async instance => {
+      const files = instance["projectWorkspace"];
+      await files.writeFile("/settings", "plain");
+      await files.writeFile("/settings ", "spaced");
+    });
+    const path = "/settings ";
+    expect((await project.codeTree()).entries.map(entry => entry.path)).toEqual(["/settings", path]);
+    const read = await project.readCodeFile(path);
+    if (!read.ok || read.file.kind !== "text") throw new Error("Expected text");
+    expect(read.file).toMatchObject({ path, content: "spaced" });
+    expect(await project.writeCodeFile({ projectCreatedAt, path, content: "edited", baseVersion: read.file.version }))
+      .toMatchObject({ ok: true, path });
+    expect(await project.readCodeFile("/settings")).toMatchObject({ file: { content: "plain" } });
+    expect(await new Response((await project.readCodeFileStream(path)).stream).text()).toBe("edited");
   });
 
   it("returns only the limit and reports whether any entries were omitted", async () => {
@@ -268,14 +286,31 @@ describe("project code", () => {
     await files.writeFile("/code", "scaffold");
     const save = { path: "/code", baseVersion: await hash("scaffold"), content: "old draft", projectCreatedAt: old.createdAt };
     await workspace.removeProjects([old.id]);
+    const stub = env.WORKSPACE_FS.get(env.WORKSPACE_FS.idFromName(old.id));
+    await stub.setProjectIdentity({ createdAt: old.createdAt });
     expect(await files.writeCodeFile(save)).toEqual({ ok: false, code: "project_changed" });
     const replacement = await workspace.createProject(description);
     expect(replacement.id).toBe(old.id);
     expect(replacement.createdAt).not.toBe(old.createdAt);
+    await stub.setProjectIdentity({ deleted: true, createdAt: old.createdAt });
     await files.writeFile("/code", "scaffold");
     expect(await files.writeCodeFile(save)).toEqual({ ok: false, code: "project_changed" });
     expect(await files.readCodeFile("/code")).toMatchObject({ file: { content: "scaffold" } });
     expect(await files.writeCodeFile({ ...save, projectCreatedAt: replacement.createdAt })).toMatchObject({ ok: true });
+  });
+
+  it("keeps one registered identity for concurrent creates with the same project id", async () => {
+    const { workspace } = fixture();
+    const input = { name: "Same", description: "Code editor project" };
+    const results = await Promise.allSettled([workspace.createProject(input), workspace.createProject(input)]);
+    expect(results.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const records = await workspace.listProjectsForMigrationReset();
+    expect(records).toHaveLength(1);
+    const project = new ProjectFilesystemClient(env, records[0].id);
+    await project.writeFile("/src", "original");
+    expect(await project.writeCodeFile({
+      path: "/src", projectCreatedAt: records[0].createdAt, baseVersion: await hash("original"), content: "edited",
+    })).toMatchObject({ ok: true });
   });
 
   it("claims a legacy project's missing identity on the first save", async () => {
@@ -353,87 +388,6 @@ describe("project code", () => {
     expect(await project.readCodeFile(path)).toMatchObject({ file: { kind: "text", size: PROJECT_CODE_MAX_FILE_BYTES } });
   });
 
-  it.each(["restore", "recursive delete"])("a stale editor save waits for an in-flight %s", async operation => {
-    const { stub, project } = fixture();
-    const path = "/src/edited";
-    await project.writeFile(path, "snapshot");
-    const snapshot = await project.createSourceSnapshot();
-    await project.writeFile(path, "old bytes");
-    const opened = await project.readCodeFile(path);
-    if (!opened.ok || opened.file.kind !== "text") throw new Error("Expected text");
-    const baseVersion = opened.file.version;
-    await runInDurableObject(stub, async instance => {
-      const files = instance["projectWorkspace"];
-      const entered = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      const pause = async () => { entered.resolve(); await resume.promise; };
-      const write = files.writeFileBytes.bind(files);
-      const remove = files.rm.bind(files);
-      const hook = operation === "restore"
-        ? vi.spyOn(files, "writeFileBytes").mockImplementation(async (...args) => { await pause(); return write(...args); })
-        : vi.spyOn(files, "rm").mockImplementation(async (...args) => { await pause(); return remove(...args); });
-      try {
-        const mutation = operation === "restore"
-          ? instance.projectRestoreSourceSnapshot(snapshot.id)
-          : instance.projectDeleteFile("/src", { recursive: true });
-        await entered.promise;
-        const save = instance.projectWriteCodeFile({ projectCreatedAt, path, baseVersion, content: "stale" });
-        let finished = false;
-        void save.then(() => { finished = true; });
-        await scheduler.wait(0);
-        expect(finished).toBe(false);
-        resume.resolve();
-        await mutation;
-        const result = await save;
-        if (operation === "restore") {
-          expect(result).toEqual({ ok: false, code: "conflict", currentVersion: await hash("snapshot") });
-          expect(await instance.projectReadCodeFile(path)).toMatchObject({ file: { content: "snapshot" } });
-        } else {
-          expect(result).toEqual({ ok: false, code: "not_found" });
-          expect(await instance.projectReadCodeFile(path)).toEqual(result);
-        }
-      } finally {
-        resume.resolve();
-        hook.mockRestore();
-      }
-    });
-  });
-
-  it("moves one workspace file while an unrelated write is held open", async () => {
-    const { id, stub, workspace } = fixture();
-    await workspace.writeFile("/source", "one");
-    await runInDurableObject(stub, async instance => {
-      const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
-      const files = instance["workspace"];
-      const entered = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const write = files.writeFile.bind(files);
-      const hook = vi.spyOn(files, "writeFile").mockImplementationOnce(async (...args) => {
-        entered.resolve();
-        await release.promise;
-        return write(...args);
-      });
-      const remove = vi.spyOn(WorkspaceFilesystemClient.prototype, "deleteFileIfUnchanged");
-      const copiedHash = await hash("one");
-      const slow = instance.writeFile("/slow", "pending");
-      try {
-        await entered.promise;
-        const move = tools.callTool("move", {
-          source: { location: "workspace", path: "/source" },
-          destination: { location: "workspace", path: "/destination" }, deleteSource: true,
-        });
-        await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("/source", copiedHash));
-        expect(await move).toMatchObject({ details: { count: 1, deleteSource: true } });
-        expect(await instance.writeFile("/later", "done")).toEqual({ success: true });
-      } finally {
-        release.resolve();
-        await slow;
-        hook.mockRestore();
-        remove.mockRestore();
-      }
-    });
-  });
-
   it.each(["workspace", "project"] as const)("serializes a held write and delete of workspace/config.txt in %s", async scope => {
     const { stub } = fixture();
     await runInDurableObject(stub, async instance => {
@@ -473,148 +427,26 @@ describe("project code", () => {
         await instance.projectWriteBinaryFile(path, btoa("data"));
         await instance.projectAdoptR2File(path, new Response("r2").body!, 2);
         await instance.projectWriteCodeFile({ projectCreatedAt, path: "/" + path, content: "edit", baseVersion: await hash("r2") });
-        await instance.projectDeleteFileIfUnchanged(path, await hash("different"));
         await instance.projectDeleteFile(path);
-        await instance.projectMkdir(path);
-        expect(keys.mock.calls.map(([key]) => key)).toEqual(Array(8).fill("project:/workspace/config.txt"));
+        // mkdir stays as on main (it never entered the per-path queue).
+        expect(keys.mock.calls.map(([key]) => key)).toEqual(Array(6).fill("project:/workspace/config.txt"));
       } finally { keys.mockRestore(); }
     });
   });
 
-  it("uses main's copy targets and keeps a workspace-prefixed source with different bytes", async () => {
+  it("uses main's copy and delete targets for a workspace-prefixed source", async () => {
     const { id, workspace } = fixture();
     const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
     await workspace.writeFile("workspace/config.txt", "nested");
     await workspace.writeFile("/config.txt", "root");
     // On main the tool passes normalized paths to readFile/writeBinaryFile, but passes the
-    // incoming source path to deleteFile. The source at that delete target must now match the copy.
-    await expect(tools.callTool("move", { source: { location: "workspace", path: "workspace/config.txt" },
-      destination: { location: "workspace", path: "workspace/moved.txt" }, deleteSource: true })).rejects.toThrow(/conflict.*workspace\/config.txt/i);
+    // incoming source path to deleteFile.
+    await tools.callTool("move", { source: { location: "workspace", path: "workspace/config.txt" },
+      destination: { location: "workspace", path: "workspace/moved.txt" }, deleteSource: true });
     expect(await workspace.readFile("/moved.txt")).toMatchObject({ content: "root" });
     expect(await workspace.exists("workspace/moved.txt")).toEqual({ exists: false });
     expect(await workspace.readFile("/config.txt")).toMatchObject({ content: "root" });
-    expect(await workspace.readFile("workspace/config.txt")).toMatchObject({ content: "nested" });
-  });
-
-  it.each(["file", "symlink", "directory"])("uses the exclusive delete gate only for directories (%s)", async type => {
-    const { stub, project } = fixture();
-    await project.writeFile("/dir/child", "keep");
-    await runInDurableObject(stub, async instance => {
-      const files = instance["projectWorkspace"];
-      const path = type === "directory" ? "/dir" : "/single";
-      if (type === "file") await files.writeFile(path, "single");
-      if (type === "symlink") await files.symlink("/dir", path);
-      const entered = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const write = files.writeFile.bind(files);
-      const hook = vi.spyOn(files, "writeFile").mockImplementationOnce(async (...args) => {
-        entered.resolve();
-        await release.promise;
-        return write(...args);
-      });
-      const slow = instance.projectWriteFile("/slow", "pending");
-      try {
-        await entered.promise;
-        const completed: string[] = [];
-        const deletion = instance.projectDeleteFile(path, { recursive: true }).then(result => { completed.push("delete"); return result; });
-        await scheduler.wait(0);
-        const later = instance.projectWriteFile("/later", "done").then(result => { completed.push("write"); return result; });
-        await scheduler.wait(0);
-        expect(completed).toEqual(type === "directory" ? [] : ["delete", "write"]);
-        release.resolve();
-        expect(await deletion).toEqual({ success: true });
-        expect(await later).toEqual({ success: true });
-      } finally {
-        release.resolve();
-        await slow;
-        hook.mockRestore();
-      }
-    });
-  });
-
-  it("refuses a recursive delete when a shared-path target becomes a directory", async () => {
-    const { stub, project } = fixture();
-    await project.writeFile("/target", "file");
-    await runInDurableObject(stub, async instance => {
-      const files = instance["projectWorkspace"];
-      const stat = files.lstat.bind(files);
-      const hook = vi.spyOn(files, "lstat").mockImplementationOnce(async path => {
-        const original = await stat(path);
-        await files.rm(path);
-        await files.mkdir(path);
-        await files.writeFile(path + "/child", "keep");
-        return original;
-      });
-      try {
-        expect(await instance.projectDeleteFile("/target", { recursive: true })).toMatchObject({ success: false, code: "EDELETE" });
-        expect(await files.readFile("/target/child")).toBe("keep");
-      } finally { hook.mockRestore(); }
-    });
-  });
-
-  it("workspace recursive deletion serializes with mutations of its children", async () => {
-    const { stub, workspace } = fixture();
-    await workspace.writeFile("/dir/file", "old");
-    await runInDurableObject(stub, async instance => {
-      const files = instance["workspace"];
-      const entered = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      const remove = files.rm.bind(files);
-      const hook = vi.spyOn(files, "rm").mockImplementationOnce(async (...args) => {
-        entered.resolve();
-        await resume.promise;
-        return remove(...args);
-      });
-      try {
-        const deletion = instance.deleteFile("/dir", { recursive: true });
-        await entered.promise;
-        const edit = instance.editTextFile("/dir/file", [{ oldText: "old", newText: "new" }]);
-        await scheduler.wait(0);
-        resume.resolve();
-        expect(await deletion).toEqual({ success: true });
-        expect(await edit).toMatchObject({ success: false, code: "ENOENT" });
-      } finally {
-        resume.resolve();
-        hook.mockRestore();
-      }
-    });
-  });
-
-  it("a queued restore waits for an in-flight save and precedes later saves", async () => {
-    const { stub, project } = fixture();
-    const path = "/file";
-    await project.writeFile(path, "snapshot");
-    const snapshot = await project.createSourceSnapshot();
-    await project.writeFile(path, "old");
-    await runInDurableObject(stub, async instance => {
-      const files = instance["projectWorkspace"];
-      const entered = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      const write = files.writeFile.bind(files);
-      const hook = vi.spyOn(files, "writeFile").mockImplementationOnce(async (...args) => {
-        entered.resolve();
-        await resume.promise;
-        return write(...args);
-      });
-      const list = vi.spyOn(instance, "projectListFiles");
-      try {
-        const first = instance.projectWriteCodeFile({ projectCreatedAt, path, content: "first", baseVersion: await hash("old") });
-        await entered.promise;
-        const restore = instance.projectRestoreSourceSnapshot(snapshot.id);
-        const later = instance.projectWriteCodeFile({ projectCreatedAt, path, content: "later", baseVersion: await hash("first") });
-        await scheduler.wait(0);
-        expect(list).not.toHaveBeenCalled();
-        resume.resolve();
-        expect(await first).toMatchObject({ ok: true });
-        await restore;
-        expect(await later).toEqual({ ok: false, code: "conflict", currentVersion: await hash("snapshot") });
-        expect(await instance.projectReadCodeFile(path)).toMatchObject({ file: { content: "snapshot" } });
-      } finally {
-        resume.resolve();
-        hook.mockRestore();
-        list.mockRestore();
-      }
-    });
+    expect(await workspace.exists("workspace/config.txt")).toEqual({ exists: false });
   });
 
   it("saves against exact bytes, rejects stale saves and serializes concurrent edits on the same path", async () => {
@@ -723,59 +555,6 @@ describe("project filesystem compatibility with main", () => {
   });
 });
 
-describe("move source comparison", () => {
-  it.each(["file", "directory"])("keeps an editor save between copy and delete of a %s", async kind => {
-    const { id, workspace } = fixture();
-    const registered = await workspace.createProject({ name: "App", description: "Move source" });
-    const project = new ProjectFilesystemClient(env, registered.id);
-    const directory = kind === "directory";
-    const changed = directory ? "/source/parent/child/edited" : "/source";
-    await project.writeFile(changed, "copied");
-    if (directory) {
-      await project.writeFile("/source/unchanged/sibling", "also copied");
-      await project.mkdir("/source/empty", { recursive: true });
-    }
-    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
-    // Deliver a real editor save after the last destination write, just before the first CAS delete.
-    const remove = ProjectFilesystemClient.prototype.deleteFileIfUnchanged;
-    const hook = vi.spyOn(ProjectFilesystemClient.prototype, "deleteFileIfUnchanged").mockImplementationOnce(async function (
-      this: ProjectFilesystemClient, path, sha256,
-    ) {
-      expect(await workspace.saveRegisteredCodeFile(registered.id, {
-        path: changed, content: "saved", projectCreatedAt: registered.createdAt, baseVersion: await hash("copied"),
-      })).toMatchObject({ ok: true });
-      return remove.call(this, path, sha256);
-    });
-    try {
-      const move = tools.callTool("move", { source: { location: "project", project: "App", path: "/source" },
-        destination: { location: "workspace", path: "/dest" }, deleteSource: true });
-      await expect(move).rejects.toThrow("the destination was written, but the source changed during the move, so it was kept: " + changed);
-    } finally { hook.mockRestore(); }
-    expect(await project.readFile(changed)).toMatchObject({ content: "saved" });
-    expect(await workspace.readFile(directory ? "/dest" + changed : "/dest")).toMatchObject({ content: "copied" });
-    if (directory) {
-      for (const path of ["/source", "/source/parent", "/source/parent/child"]) {
-        expect(await project.exists(path)).toMatchObject({ isDirectory: true });
-      }
-      for (const path of ["/source/unchanged/sibling", "/source/unchanged", "/source/empty"]) {
-        expect(await project.exists(path)).toEqual({ exists: false });
-      }
-      expect(await workspace.readFile("/dest/source/unchanged/sibling")).toMatchObject({ content: "also copied" });
-    }
-  });
-
-  it("moves unchanged bytes including a UTF-8 BOM and removes the source", async () => {
-    const { id, workspace } = fixture();
-    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
-    await workspace.writeFile("/from", "\uFEFFtext");
-    await tools.callTool("move", { source: { location: "workspace", path: "/from" },
-      destination: { location: "workspace", path: "/to" }, deleteSource: true });
-    expect(await workspace.exists("/from")).toEqual({ exists: false });
-    const copied = await workspace.readFileStream("/to");
-    expect(new Uint8Array(await new Response(copied.stream).arrayBuffer())).toEqual(new TextEncoder().encode("\uFEFFtext"));
-  });
-});
-
 describe("project registry removal", () => {
   async function registeredProjects() {
     const { workspace, stub } = fixture();
@@ -786,13 +565,13 @@ describe("project registry removal", () => {
       records.push(record);
     }
     const baseVersion = await hash("original");
-    const save = (record: WorkspaceProject) => workspace.saveRegisteredCodeFile(record.id, {
+    const save = (record: WorkspaceProject) => new ProjectFilesystemClient(env, record.id).writeCodeFile({
       path: "/src", content: "saved", baseVersion, projectCreatedAt: record.createdAt,
     });
     return { workspace, stub, records, save };
   }
 
-  it("removes both registry entries before tombstoning and refuses stale saves if a tombstone fails", async () => {
+  it("removes both registry entries before tombstoning and keeps them removed if a tombstone fails", async () => {
     const { workspace, records, save } = await registeredProjects();
     const persisted = WorkspaceFilesystemDO.prototype.setProjectIdentity;
     const registryAtTombstone: unknown[] = [];
@@ -812,9 +591,9 @@ describe("project registry removal", () => {
     } finally { hook.mockRestore(); logged.mockRestore(); }
     for (const record of records) {
       expect(await workspace.findProject(record.id)).toBeNull();
-      expect(await save(record)).toEqual({ ok: false, code: "project_not_found" });
       expect(await new ProjectFilesystemClient(env, record.id).readFile("/src")).toMatchObject({ content: "original" });
     }
+    expect(await save(records[1])).toEqual({ ok: false, code: "project_changed" });
   });
 
   it("writes no tombstones when the registry write fails and both identities stay writable", async () => {

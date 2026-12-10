@@ -18,7 +18,6 @@ import type { ThreadRuntimeRecord } from "./identity/org-do";
 import { Type, type TSchema } from "typebox";
 import type { WorkspaceDO } from "./workspace";
 import type { ScheduledRunOutcomeStatus, WorkspaceCronDO } from "./workspace-cron";
-import { sha256Hex } from "./sha256";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, normalizeWorkspacePath as normalizeDurableWorkspacePath, type WorkspaceFileStoreLike, type WorkspaceProject, type WorkspaceProjectCloneSummary, projectNameKey } from "./workspace-filesystem-do";
 import { getPreferredAppUrl } from "../../../src/lib/app-url";
 import { deleteDeployedAppRuntime } from "../../../src/lib/deployed-app-delete.server";
@@ -251,15 +250,8 @@ interface CodeModeMoveEndpoint {
   contentType?: string;
 }
 
-interface CodeModeMoveSource {
-  files: CodeModeMoveFile[];
-  sourceIsDirectory: boolean;
-  directories?: string[];
-}
-
 interface CodeModeMoveFile {
   path: string;
-  deletePath?: string;
   relativePath: string;
   size?: number;
   contentType?: string;
@@ -3087,10 +3079,24 @@ class CodeModeToolsExecutor {
     return { location, path, project, contentType };
   }
 
+  private async collectMoveSourceFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
+    if (source.location === "workspace") return this.collectWorkspaceMoveFiles(source);
+    if (source.location === "project") return this.collectProjectMoveFiles(source);
+    return this.collectR2MoveFiles(source);
+  }
+
+  private async collectWorkspaceMoveFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
+    return this.collectFileStoreMoveFiles(this.workspaceFs, source);
+  }
+
+  private async collectProjectMoveFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
+    return this.collectFileStoreMoveFiles(await this.projectFileStore(source as unknown as Record<string, unknown>), source);
+  }
+
   private async collectFileStoreMoveFiles(
     fileStore: WorkspaceFileStoreLike,
     source: CodeModeMoveEndpoint,
-  ): Promise<CodeModeMoveSource> {
+  ): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
     const path = normalizeDurableWorkspacePath(source.path);
     const exists = await fileStore.exists(path);
     if (!exists.exists) throw new Error(`Path not found: ${path}`);
@@ -3108,20 +3114,15 @@ class CodeModeToolsExecutor {
       .filter((entry) => entry.type === "file")
       .map((entry) => ({
         path: normalizeDurableWorkspacePath(entry.absolutePath),
-        deletePath: joinMoveDestinationPath(source.location, source.path, entry.relativePath),
         relativePath: joinRelativeMovePath(rootName, entry.relativePath),
         size: entry.size,
         contentType: entry.mimeType,
       }))
       .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
-    const directories = listing.files.filter(entry => entry.type === "directory")
-      .map(entry => joinMoveDestinationPath(source.location, source.path, entry.relativePath));
-    directories.sort((a, b) => b.split("/").length - a.split("/").length);
-    directories.push(source.path);
-    return { files, sourceIsDirectory: true, directories };
+    return { files, sourceIsDirectory: true };
   }
 
-  private async collectR2MoveFiles(source: CodeModeMoveEndpoint): Promise<CodeModeMoveSource> {
+  private async collectR2MoveFiles(source: CodeModeMoveEndpoint): Promise<{ files: CodeModeMoveFile[]; sourceIsDirectory: boolean }> {
     const target = this.resolveCodeModeR2Path(source as unknown as Record<string, unknown>, { allowDirectory: true });
     if (target.relativePath) {
       const head = await this.env.R2_BUCKET.head(target.key);
@@ -3246,38 +3247,21 @@ class CodeModeToolsExecutor {
     return { path: target.path, bytes: bytes.byteLength };
   }
 
-  private async deleteMoveSource(
-    source: CodeModeMoveEndpoint,
-    listing: CodeModeMoveSource,
-    store: WorkspaceFilesystemClient | ProjectFilesystemClient | undefined,
-    copiedSources: { path: string; sha256: string }[],
-  ): Promise<void> {
-    if (store) {
-      if (normalizeDurableWorkspacePath(source.path) === "/") throw new Error("The destination was written, but the root directory cannot be removed");
-      const changed = new Set<string>();
-      const errors: string[] = [];
-      for (const file of copiedSources) {
-        const removed = await store.deleteFileIfUnchanged(file.path, file.sha256);
-        if (removed.success) continue;
-        if (removed.code === "conflict" || removed.code === "ENOENT") changed.add(file.path);
-        else errors.push(`${file.path}: ${removed.error ?? removed.code}`);
-      }
-      for (const directory of listing.directories ?? []) {
-        const removed = await store.removeEmptyDirectory(directory);
-        if (removed.success) continue;
-        // A changed child keeps its ancestors nonempty. A newly added child can also keep a directory.
-        if (removed.code === "ENOTEMPTY" && [...changed].some(path => path.startsWith(directory.replace(/\/+$/, "") + "/"))) continue;
-        changed.add(directory);
-      }
-      const messages: string[] = [];
-      if (changed.size) messages.push(`Move conflict: the destination was written, but the source changed during the move, so it was kept: ${[...changed].join(", ")}.`);
-      if (errors.length) messages.push(`The destination was written, but source deletion failed: ${errors.join(", ")}.`);
-      if (messages.length) throw new Error(messages.join(" "));
+  private async deleteMoveSource(source: CodeModeMoveEndpoint, files: CodeModeMoveFile[]): Promise<void> {
+    if (source.location === "workspace") {
+      const result = await this.workspaceFs.deleteFile(source.path, { recursive: true });
+      if (!result.success) throw new Error(result.error || `Failed to delete ${source.path}`);
+      return;
+    }
+    if (source.location === "project") {
+      const fileStore = await this.projectFileStore(source as unknown as Record<string, unknown>);
+      const result = await fileStore.deleteFile(source.path, { recursive: true });
+      if (!result.success) throw new Error(result.error || `Failed to delete ${source.path}`);
       return;
     }
     const target = this.resolveCodeModeR2Path(source as unknown as Record<string, unknown>, { allowDirectory: true });
     if (target.mount === "uploads") throw new Error("uploads/ is read-only");
-    for (const file of listing.files) {
+    for (const file of files) {
       const fileTarget = this.resolveCodeModeR2Path({ ...source, path: file.path }, { requireWritable: true });
       await this.env.R2_BUCKET.delete(fileTarget.key);
     }
@@ -3305,21 +3289,14 @@ class CodeModeToolsExecutor {
     sourceIsDirectory: boolean,
   ): Promise<void> {
     if (source.location !== destination.location) return;
-    if (source.location === "project" && projectNameKey(source.project) !== projectNameKey(destination.project)) return;
+    if (source.location === "project" && source.project !== destination.project) return;
 
     const sourcePath = await this.comparableMovePath(source);
     const destinationPath = await this.comparableMovePath(destination);
-    const overlaps = (from: string, to: string) => sourceIsDirectory
-      ? this.isMovePathEqualOrDescendant(from, to)
-      : from === to;
-    // Directory copies include the source basename under the destination. Account for both the
-    // tool's legacy path conversion and the store's /workspace alias before deleting any source.
-    const copyRoot = sourceIsDirectory
-      ? joinMoveDestinationPath(destination.location, destination.path, basenameForMove(sourcePath))
-      : destination.path;
-    const storedDestination = normalizeDurableWorkspacePath(normalizeDurableWorkspacePath(copyRoot));
-    if (overlaps(sourcePath, destinationPath) || (source.location !== "r2" &&
-        (overlaps(sourcePath, storedDestination) || overlaps(normalizeDurableWorkspacePath(sourcePath), storedDestination)))) {
+    const overlaps = sourceIsDirectory
+      ? this.isMovePathEqualOrDescendant(sourcePath, destinationPath)
+      : sourcePath === destinationPath;
+    if (overlaps) {
       throw new Error("move with deleteSource cannot use an equal or descendant destination in the same location");
     }
   }
@@ -3336,17 +3313,13 @@ class CodeModeToolsExecutor {
       this.resolveCodeModeR2Path(destination as unknown as Record<string, unknown>, { allowDirectory: true, requireWritable: true });
     }
 
-    const sourceStore = source.location === "workspace" ? this.workspaceFs
-      : source.location === "project" ? await this.projectFileStore(source as unknown as Record<string, unknown>) : undefined;
-    const listing = sourceStore ? await this.collectFileStoreMoveFiles(sourceStore, source) : await this.collectR2MoveFiles(source);
-    const { files, sourceIsDirectory } = listing;
+    const { files, sourceIsDirectory } = await this.collectMoveSourceFiles(source);
     if (files.length === 0) throw new Error(`No files found at ${source.path}`);
     if (deleteSource) {
       await this.assertSafeMoveDeleteDestination(source, destination, sourceIsDirectory);
     }
 
     const copied: Array<{ from: string; to: string; bytes: number }> = [];
-    const copiedSources: { path: string; sha256: string }[] = [];
     let totalBytes = 0;
     const useDestinationAsRoot = sourceIsDirectory || files.length > 1;
     for (const file of files) {
@@ -3373,23 +3346,13 @@ class CodeModeToolsExecutor {
         copied.push({ from: file.path, to: dstTarget.path, bytes: object.size });
         continue;
       }
-      // Read raw bytes for a destructive move. Decoding and re-encoding text would strip a UTF-8 BOM.
-      let read: { bytes: Uint8Array; contentType?: string };
-      if (deleteSource && sourceStore) {
-        const result = await sourceStore.readFileStream(file.path);
-        if (!result.success || !result.stream) throw new Error(result.error || `Failed to read ${file.path}`);
-        read = { bytes: new Uint8Array(await new Response(result.stream).arrayBuffer()), contentType: result.mimeType ?? file.contentType };
-        // Preserve the original delete target even when legacy listings alias a workspace-prefixed path.
-        copiedSources.push({ path: file.deletePath ?? source.path, sha256: await sha256Hex(read.bytes) });
-      } else {
-        read = await this.readMoveSourceFile(source, file);
-      }
+      const read = await this.readMoveSourceFile(source, file);
       const written = await this.writeMoveDestinationFile(destination, destinationPath, read.bytes, read.contentType);
       totalBytes += written.bytes;
       copied.push({ from: file.path, to: written.path, bytes: written.bytes });
     }
 
-    if (deleteSource) await this.deleteMoveSource(source, listing, sourceStore, copiedSources);
+    if (deleteSource) await this.deleteMoveSource(source, files);
 
     const verb = deleteSource ? "Moved" : "Copied";
     const text = `${verb} ${copied.length} file${copied.length === 1 ? "" : "s"} (${totalBytes} bytes)`;

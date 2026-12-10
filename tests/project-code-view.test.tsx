@@ -133,6 +133,21 @@ describe("ProjectCodeView", () => {
     }
   });
 
+  it("shows a link icon and a read-only preview for a symbolic link", async () => {
+    const link = "/shortcut";
+    mockApi({
+      data: { ...tree, entries: [{ ...tree.entries[0], path: link, type: "symlink" }] },
+      file: () => ({ path: link, kind: "symlink", modifiedAt: "today" }),
+    });
+    show();
+    const row = await screen.findByRole("treeitem", { name: "shortcut" });
+    expect(row.querySelector("svg.lucide-link-2")).toBeInTheDocument();
+    fireEvent.click(row);
+    await screen.findByText("This is a link to another file");
+    expect(screen.queryByRole("textbox", { name: link })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
   it("requires Edit before changing text and remembers the choice on the next visit", async () => {
     mockApi();
     const first = show();

@@ -274,6 +274,8 @@ describe('workspace instructions', () => {
     mount(instructionsPath);
     expect(await screen.findByRole('textbox')).toHaveAttribute('readonly');
     expect(screen.getByText('Only admins can edit these instructions.')).toBeVisible();
+    expect(screen.queryByText(/keep them short/)).toBeNull();
+    expect(screen.queryByRole('link', { name: 'create a skill' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Save instructions' })).toBeNull();
   });
 });

@@ -725,15 +725,19 @@ describe("project code", () => {
     }
   });
 
-  it("moves a directory containing a file and a relative symlink to it", async () => {
+  it.each([false, true])("moves a directory containing a file and a relative symlink to it (chain=%s)", async chain => {
     const { workspace, stub, id } = fixture();
     await workspace.writeFile("/src/current", "release");
-    await runInDurableObject(stub, instance => instance["workspace"].symlink("current", "/src/latest"));
+    await runInDurableObject(stub, async instance => {
+      await instance["workspace"].symlink("current", "/src/latest");
+      if (chain) await instance["workspace"].symlink("latest", "/src/next");
+    });
     const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
     const move = () => tools.callTool("move", { source: { location: "workspace", path: "/src" },
       destination: { location: "workspace", path: "/dest" }, deleteSource: true });
-    await expect(move()).resolves.toMatchObject({ details: { count: 2, keptChanged: [], keptDirectories: [] } });
-    for (const name of ["current", "latest"]) {
+    const names = chain ? ["current", "latest", "next"] : ["current", "latest"];
+    await expect(move()).resolves.toMatchObject({ details: { count: names.length, keptChanged: [], keptDirectories: [] } });
+    for (const name of names) {
       expect(await workspace.readFile("/dest/src/" + name)).toMatchObject({ content: "release" });
     }
     expect(await workspace.exists("/src")).toEqual({ exists: false });
@@ -741,11 +745,12 @@ describe("project code", () => {
   });
 
   it.each([
-    ["symlink", "/different"], ["file", "/different"], ["symlink", "/missing"],
+    ["symlink", "/different"], ["file", "/different"], ["symlink", "/missing"], ["symlink", "/src/file"],
   ])("keeps a copied %s replaced with a link to %s before move cleanup", async (sourceType, target) => {
     const { workspace, stub, id } = fixture();
     const path = "/src/file";
     await workspace.writeFile("/different", "changed");
+    await workspace.writeFile("/src/sibling", "unchanged");
     if (sourceType === "file") await workspace.writeFile(path, "original");
     else {
       await workspace.writeFile("/original", "original");
@@ -766,8 +771,35 @@ describe("project code", () => {
         destination: { location: "workspace", path: "/dest" }, deleteSource: true }))
         .resolves.toMatchObject({ details: { keptChanged: [path], keptDirectories: ["/src"] } });
       expect(await workspace.readFile("/dest" + path)).toMatchObject({ content: "original" });
+      expect(await workspace.exists("/src/sibling")).toEqual({ exists: false });
+      expect(await workspace.readFile("/dest/src/sibling")).toMatchObject({ content: "unchanged" });
       expect(await runInDurableObject(stub, instance => instance["workspace"].readlink(path))).toBe(target);
     } finally { cleanup.mockRestore(); }
+  });
+
+  it.each(["/target", "/alias"])("serializes a write to %s with move cleanup of a link to that target", async writePath => {
+    const { stub } = fixture();
+    await runInDurableObject(stub, async instance => {
+      const store = instance["projectWorkspace"];
+      await store.writeFile("/target", "original");
+      await store.symlink("/target", "/link");
+      await store.symlink("/target", "/alias");
+      const stat = store.stat.bind(store);
+      let edit: ReturnType<typeof instance.projectWriteFile> | undefined;
+      const hook = vi.spyOn(store, "stat").mockImplementationOnce(async path => {
+        const target = await stat(path);
+        edit = instance.projectWriteFile(writePath, "edited");
+        await scheduler.wait(0);
+        return target;
+      });
+      try {
+        const report = await instance.projectDeleteFilesIfUnchanged([{ path: "/link", sha256: await hash("original") }]);
+        expect(await edit).toEqual({ success: true });
+        expect(report).toEqual({ keptChanged: [], keptDirectories: [] });
+        expect(await store.lstat("/link")).toBeNull();
+        expect(await store.readFile("/target")).toBe("edited");
+      } finally { hook.mockRestore(); }
+    });
   });
 
   it("finishes move cleanup while a later write to the same descendant is still pending", async () => {
@@ -853,6 +885,13 @@ describe("project code", () => {
     expect(required).not.toContain("project_id");
   });
 
+  it.each(["revert_project", "list_commits"])("%s requires a project name even when given an exact id", async tool => {
+    const { workspace, id } = fixture();
+    const project = await workspace.createProject({ name: "reports", description: "Name required" });
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
+    await expect(tools.callTool(tool, { project_id: project.id })).rejects.toThrow("project is required");
+  });
+
   it("deploys by exact id or by name, including names starting with id:", async () => {
     const { workspace, id } = fixture();
     const original = await workspace.createProject({ name: "reports", description: "Deploy by id" });
@@ -873,12 +912,20 @@ describe("project code", () => {
     for (const name of [namesake.name, "missing", ""]) {
       await expect(deploy({ project: name, project_id: original.id })).rejects.toThrow("project and project_id name different projects");
     }
-    for (const unknown of [original.name, original.id.toUpperCase(), "missing"]) {
-      await expect(deploy({ project_id: unknown })).rejects.toThrow("Project not found");
+    for (const unknown of [original.name, "missing"]) {
+      await expect(deploy({ project_id: unknown })).rejects.toThrow(`Project not found: ${unknown}`);
     }
-    for (const args of [{}, { project_id: "" }]) {
-      await expect(deploy(args)).rejects.toThrow("project or project_id is required");
+    await expect(deploy({})).rejects.toThrow("project or project_id is required");
+    for (const invalid of ["", original.id.toUpperCase()]) {
+      await expect(deploy({ project_id: invalid })).rejects.toThrow("project_id is invalid");
     }
+    const publish = vi.fn();
+    Object.assign(tools, { deployNotebookProject: publish });
+    for (const invalid of [" ", null, 12]) {
+      await expect(tools.callTool("deploy_project", { project: "reports", project_id: invalid, publish_intent: "user_requested" }))
+        .rejects.toThrow("project_id is invalid");
+    }
+    expect(publish).not.toHaveBeenCalled();
   });
 
   it("passes the restored project's exact id to its follow-up deploy", async () => {

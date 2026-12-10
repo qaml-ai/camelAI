@@ -2512,16 +2512,7 @@ class CodeModeToolsExecutor {
 
   private async resolveProjectForAction(args: Record<string, unknown>): Promise<WorkspaceProject> {
     const name = typeof args.project === "string" ? args.project.trim() : "";
-    const id = args.project_id;
-    if (typeof id === "string" && id.trim()) {
-      const project = normalizeGlobalProjectId(id) === id ? await this.workspaceFs.getProject(id) : null;
-      if (!project) throw new Error(`Project not found: ${id}`);
-      if (args.project !== undefined && (!name || (await this.workspaceFs.getProjectByName(name))?.id !== id)) {
-        throw new Error("project and project_id name different projects");
-      }
-      return project;
-    }
-    if (!name) throw new Error("project or project_id is required");
+    if (!name) throw new Error("project is required");
     const project = await this.workspaceFs.getProjectByName(name);
     if (!project) throw new Error(`Project not found: ${name}`);
     return project;
@@ -5108,6 +5099,22 @@ class CodeModeToolsExecutor {
     };
   }
 
+  private async resolveProjectForDeploy(args: Record<string, unknown>): Promise<WorkspaceProject> {
+    const id = args.project_id;
+    const name = typeof args.project === "string" ? args.project.trim() : "";
+    if (id === undefined) {
+      if (!name) throw new Error("project or project_id is required");
+      return this.resolveDoBackedProjectForAction(args, "deploy_project");
+    }
+    if (typeof id !== "string" || !id || normalizeGlobalProjectId(id) !== id) throw new Error("project_id is invalid");
+    const project = await this.workspaceFs.getProject(id);
+    if (!project) throw new Error(`Project not found: ${id}`);
+    if (args.project !== undefined && (!name || (await this.workspaceFs.getProjectByName(name))?.id !== id)) {
+      throw new Error("project and project_id name different projects");
+    }
+    return project;
+  }
+
   private async deployProject(args: Record<string, unknown>): Promise<unknown> {
     const gate = this.projectBuildReadinessGate("deploy_project");
     // ONE budget for the whole tool call, shared by every ladder attempt: a
@@ -5118,7 +5125,7 @@ class CodeModeToolsExecutor {
       PROJECT_BUILD_EXEC_LIMITS,
     );
     return gate.annotate(await withProjectBuildServiceErrorMapping("deploy_project", async () => {
-      const project = await this.resolveDoBackedProjectForAction(args, "deploy_project");
+      const project = await this.resolveProjectForDeploy(args);
       const notebookProjectFiles = new ProjectFilesystemClient(this.env, project.id);
       const notebookPath = await resolveNotebookDeployPath(
         notebookProjectFiles,

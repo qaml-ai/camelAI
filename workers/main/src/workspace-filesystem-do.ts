@@ -859,7 +859,6 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   async #deleteCopiedSources(scope: FileStoreScope, store: Workspace, files: CopiedSourceFile[], directories: string[]) {
     const keptChanged: string[] = [];
     const keptDirectories: string[] = [];
-    // Check links while their target files are still in place.
     const links: CopiedSourceFile[] = [];
     const others: CopiedSourceFile[] = [];
     for (const file of files) {
@@ -867,13 +866,27 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       const batch = (await store.lstat(path))?.type === "symlink" ? links : others;
       batch.push({ path, sha256: file.sha256 });
     }
-    for (const { path, sha256 } of [...links, ...others]) {
+    const matchesCopy = async (target: FileInfo | null, sha256: string) => {
+      const current = target?.type === "file" ? await this.#readStoredFileStream(target.path, scope) : null;
+      return current !== null && await sha256Stream(current.stream) === sha256;
+    };
+    if (links.length) {
+      await this.mutationGates[scope].run("exclusive", async () => {
+        // A link can resolve through another copied link. Verify the whole chain before unlinking any row.
+        const verified = new Set<string>();
+        for (const { path, sha256 } of links) {
+          const matches = await store.stat(path).then(target => matchesCopy(target, sha256)).catch(() => false);
+          if (matches) verified.add(path);
+          else keptChanged.push(path);
+        }
+        for (const path of verified) await store.rm(path);
+      });
+    }
+    for (const { path, sha256 } of others) {
       await this.withFileMutationQueue(scope, path, async () => {
         const stat = await store.lstat(path);
         if (!stat) return;
-        const target = stat.type === "symlink" ? await store.stat(path) : stat;
-        const current = target?.type === "file" ? await this.#readStoredFileStream(target.path, scope) : null;
-        if (!current || await sha256Stream(current.stream) !== sha256) {
+        if (!await matchesCopy(stat, sha256)) {
           keptChanged.push(path);
           return;
         }

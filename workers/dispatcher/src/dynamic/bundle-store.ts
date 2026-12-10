@@ -694,6 +694,7 @@ interface DynamicWorkerOptions {
   cpuMs?: number;
   quotaLimits?: ShardQuotaLimits | null;
   observedQuotaLimits?: ShardQuotaLimits | null;
+  appInstanceId?: string;
   supervisorKey?: string;
   dailyRowsRead?: number;
   dailyRowsWritten?: number;
@@ -720,6 +721,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     cpuMs,
     quotaLimits,
     observedQuotaLimits,
+    appInstanceId,
     supervisorKey,
     dailyRowsRead = 0,
     dailyRowsWritten = 0,
@@ -734,9 +736,10 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const quotaIdentity = observedQuotaLimits || quotaLimits
     ? JSON.stringify([observedQuotaLimits ?? null, quotaLimits ?? null])
     : 'unlimited';
+  const httpAppId = appInstanceId ? `${dispatchScriptName}@${appInstanceId}` : dispatchScriptName;
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
-    : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
+    : `http:${httpAppId}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
   // Worker Loader caches code and limits together. Only explicit overrides change
   // the ID; unlisted apps must retain the existing warm isolate identity.
   const isolateId = cpuMs === undefined ? isolateIdBase : `${isolateIdBase}:cpu${cpuMs}`;
@@ -762,6 +765,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       dynamicEnv.__CHIRIDION_DO_ROUTER = exports.TenantDoRouter({
         props: {
           dispatchScriptName: record.dispatchScriptName,
+          ...(appInstanceId ? { appInstanceId } : {}),
           orgId: record.orgId,
           quotaTier,
           bundleR2Key: `dynamic-bundles/${encodeURIComponent(record.dispatchScriptName)}/${record.bundleSha}.json`,

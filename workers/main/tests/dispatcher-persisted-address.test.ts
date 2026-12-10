@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TenantDoRouter } from '../../dispatcher/src/dynamic/entrypoints';
-import { TenantObjectSupervisorDO, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
+import { tenantSupervisorKey, TenantObjectSupervisorDO, type SupervisorIdentity } from '../../dispatcher/src/dynamic/supervisor-do';
 
 const appId = 'persisted-address--acme';
 const className = 'Store';
@@ -10,13 +10,13 @@ const bareId = 'room';
 const routeKey = '__chiridion_meta:legacy_route';
 const coordinatorKey = '__chiridion_meta:hex_route';
 
-function identity(objectId: string): SupervisorIdentity {
-  return { objectId, dispatchScriptName: appId, className, supervisorKey: `${appId}:${className}:${objectId}` };
+function identity(objectId: string, appInstanceId?: string): SupervisorIdentity {
+  return { objectId, dispatchScriptName: appId, className, appInstanceId, supervisorKey: tenantSupervisorKey(appId, className, objectId, appInstanceId) };
 }
 
 function cluster(
   records: Record<string, Record<string, unknown>>,
-  options: { marker?: boolean; rowsWritten?: number; sourceFetch?: (request: Request) => Promise<Response> } = {},
+  options: { appInstanceId?: string; marker?: boolean; rowsWritten?: number; sourceFetch?: (request: Request) => Promise<Response> } = {},
 ) {
   const nodes = new Map<string, TenantObjectSupervisorDO>();
   const stores = new Map<string, Map<string, unknown>>();
@@ -31,11 +31,11 @@ function cluster(
   const namespace: { idFromName(key: string): string; get(key: string): TenantObjectSupervisorDO } = {
     idFromName: (key: string) => key,
     get: (key: string) => {
-      const objectId = key.slice(`${appId}:${className}:`.length);
+      const objectId = key.slice(identity('', options.appInstanceId).supervisorKey.length);
       let node = nodes.get(objectId);
       if (!node) {
         const store = new Map<string, unknown>(Object.entries(records[objectId] ?? {}));
-        store.set('__chiridion_meta:identity', identity(objectId));
+        store.set('__chiridion_meta:identity', identity(objectId, options.appInstanceId));
         stores.set(objectId, store);
         const ctx = {
           waitUntil: () => {},
@@ -78,7 +78,7 @@ function cluster(
     },
   };
   return {
-    node: (id: string) => namespace.get(identity(id).supervisorKey),
+    node: (id: string) => namespace.get(identity(id, options.appInstanceId).supervisorKey),
     fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch, markerRead, kvPut, namespace,
   };
 }
@@ -212,6 +212,15 @@ describe('persisted Dynamic Worker facet addresses', () => {
     await expect(c.node(namedId).rpcCall(identity(namedId), 'read', [])).resolves.toEqual({ objectId: namedId });
     expect(c.sourceFetch).not.toHaveBeenCalled();
   });
+
+  it('keeps a replacement on its own named facet without reading import markers or resolving the historical name', async () => {
+    const appInstanceId = 'replacement';
+    const c = cluster({}, { marker: true, appInstanceId });
+    await expect(c.node(namedId).rpcCall(identity(namedId, appInstanceId), 'read', [])).resolves.toEqual({ objectId: namedId });
+    expect(c.markerRead).not.toHaveBeenCalled();
+    expect(c.sourceFetch).not.toHaveBeenCalled();
+  });
+
   it('keeps a native named facet local on a marked app without consulting the source', async () => {
     const c = cluster({ [namedId]: { '__chiridion_meta:migration': { status: 'native' } } }, { marker: true });
     expect(await (await c.node(namedId).fetch(request(namedId))).json()).toEqual({ objectId: namedId });
@@ -248,16 +257,22 @@ describe('persisted Dynamic Worker facet addresses', () => {
     expect(c.called).toEqual([hexId]);
   });
 
-  it.each([null, bareId])('normalizes uppercase router hex lookups before reading alias %s', async (alias) => {
-    const c = cluster({});
+  it.each([
+    { alias: null, appInstanceId: undefined },
+    { alias: bareId, appInstanceId: undefined },
+    { alias: bareId, appInstanceId: 'replacement' },
+  ])('normalizes router hex ids and consults legacy aliases only for their owner (alias=$alias, instance=$appInstanceId)', async ({ alias, appInstanceId }) => {
+    const c = cluster({}, { appInstanceId });
     const get = vi.fn(async () => alias);
     const router = Object.create(TenantDoRouter.prototype, {
-      ctx: { value: { props: { dispatchScriptName: appId, orgId: 'org-1', classNames: [className] }, waitUntil() {} } },
+      ctx: { value: { props: { dispatchScriptName: appId, orgId: 'org-1', appInstanceId, classNames: [className] }, waitUntil() {} } },
       env: { value: { APP_KV: { get }, TENANT_DO_SUPERVISOR: c.namespace } },
     }) as TenantDoRouter;
-    await expect(router.rpcObject(appId, className, hexId.toUpperCase(), 'read', [])).resolves.toEqual({ objectId: alias ?? hexId });
-    expect(get).toHaveBeenCalledWith(`do_alias:${appId}:${className}:${hexId}`);
-    expect(c.called).toEqual([alias ?? hexId]);
+    const destination = appInstanceId ? hexId : alias ?? hexId;
+    await expect(router.rpcObject(appId, className, hexId.toUpperCase(), 'read', [])).resolves.toEqual({ objectId: destination });
+    if (appInstanceId) expect(get).not.toHaveBeenCalled();
+    else expect(get).toHaveBeenCalledWith(`do_alias:${appId}:${className}:${hexId}`);
+    expect(c.called).toEqual([destination]);
   });
 
 });

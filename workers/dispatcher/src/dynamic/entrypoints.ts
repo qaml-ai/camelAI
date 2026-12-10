@@ -15,7 +15,7 @@ import {
 } from '../../../main/src/dynamic-worker-registry';
 import { forwardRpcResult, forwardRpcStream, materializeRpcResult, unwrapRpcOutcome, type RpcStreamForwardScope } from '../../../main/src/rpc-result';
 import { currentUtcDayBucket, observedQuotaLimitsForTier, quotaExceededMessage, quotaExceededResponse, quotaLimitsForTier, reportTierQuotaTrip, resolveQuotaTier, type AppTierQuotaEnv } from './quota-policy';
-import type { SupervisorIdentity, TenantObjectSupervisorDO } from './supervisor-do';
+import { tenantSupervisorKey, type SupervisorIdentity, type TenantObjectSupervisorDO } from './supervisor-do';
 import { assertValidClassIdentifier } from './wrapper-generator';
 
 export interface EntrypointsEnv extends AppTierQuotaEnv {
@@ -28,6 +28,7 @@ export interface EntrypointsEnv extends AppTierQuotaEnv {
 
 export interface TenantDoRouterProps {
   dispatchScriptName: string;
+  appInstanceId?: string;
   orgId: string;
   quotaTier?: AppQuotaTier;
   bundleR2Key?: string;
@@ -184,10 +185,12 @@ async function resolveCanonicalObjectId(
   appId: string,
   className: string,
   rawObjectId: string,
+  appInstanceId?: string,
 ): Promise<string> {
   if (HEX_DO_ID_RE.test(rawObjectId)) {
     // Existing imports may have stored their physical facet under a named alias.
     const hexId = rawObjectId.toLowerCase();
+    if (appInstanceId) return hexId;
     const aliased = await env.APP_KV.get(dynamicDoAliasKey(appId, className, hexId));
     if (aliased) return HEX_DO_ID_RE.test(aliased) ? aliased.toLowerCase() : aliased;
     return hexId;
@@ -208,8 +211,9 @@ async function getTenantDoSupervisor(
   if (!env.TENANT_DO_SUPERVISOR) {
     throw new Error('TENANT_DO_SUPERVISOR binding is not configured on dispatcher');
   }
-  const canonicalId = await resolveCanonicalObjectId(env, appId, className, rawObjectId);
-  const supervisorKey = `${appId}:${className}:${canonicalId}`;
+  const appInstanceId = props?.appInstanceId;
+  const canonicalId = await resolveCanonicalObjectId(env, appId, className, rawObjectId, appInstanceId);
+  const supervisorKey = tenantSupervisorKey(appId, className, canonicalId, appInstanceId);
   const stub = env.TENANT_DO_SUPERVISOR.get(
     env.TENANT_DO_SUPERVISOR.idFromName(supervisorKey),
   );
@@ -218,6 +222,7 @@ async function getTenantDoSupervisor(
     identity: {
       supervisorKey,
       dispatchScriptName: appId,
+      appInstanceId,
       className,
       objectId: canonicalId,
       ...(props?.bundleR2Key ? { bundleR2Key: props.bundleR2Key } : {}),
@@ -267,6 +272,8 @@ export class TenantDoRouter extends WorkerEntrypoint<EntrypointsEnv, TenantDoRou
       const { stub, identity } = await getTenantDoSupervisor(this.env, this.ctx.props, appId, className, objectId);
       const headers = new Headers(request.headers);
       headers.set('x-chiridion-app-id', identity.dispatchScriptName);
+      if (identity.appInstanceId) headers.set('x-chiridion-app-instance', identity.appInstanceId);
+      else headers.delete('x-chiridion-app-instance');
       headers.set('x-chiridion-do-class', identity.className);
       headers.set('x-chiridion-do-id', identity.objectId);
       headers.set('x-chiridion-supervisor-key', identity.supervisorKey);

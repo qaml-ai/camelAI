@@ -12,6 +12,7 @@ const { writeDraftMock } = vi.hoisted(() => ({
 
 vi.mock("@/hooks/use-auth-data", () => ({
   useAuthData: () => ({
+    user: { id: "user_1" },
     currentOrg: { id: "org_1" },
     currentWorkspace: { id: "ws_1" },
     orgs: [{ org_id: "org_1", role: "admin" }],
@@ -138,7 +139,7 @@ describe("ConnectionsClient mention slugs", () => {
     const openButtons = screen.getAllByRole("button", { name: "Open in chat" });
     await user.click(openButtons[openButtons.length - 1]!);
 
-    expect(writeDraftMock).toHaveBeenCalledWith("ws_1", null, "@foo ", []);
+    expect(writeDraftMock).toHaveBeenCalledWith("user_1", "ws_1", null, "@foo ", []);
   });
 
   it("swaps selected panel content and row highlight immediately", async () => {

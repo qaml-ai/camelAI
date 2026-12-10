@@ -4792,10 +4792,22 @@ class CodeModeToolsExecutor {
       orgStub: this.orgStub,
       workspaceId: this.ctx.props.workspaceId,
       userId: this.ctx.props.userId,
+      authorizeManagement: () => this.authorizeConnectionManagement(),
+      confirmCreation: (question) => this.confirmDestructive(question),
       // A runtime thread has no chat form: the MCP server sends the user to
       // the connections page through the runtime instead.
       promptConnectionSetup: () => Promise.resolve({ requestId: "", cancelled: true }),
     });
+  }
+
+  private async authorizeConnectionManagement(): Promise<string | null> {
+    const { workspaceId, userId } = this.ctx.props;
+    if (userId) {
+      const org = this.orgStub;
+      const [access, admin] = await Promise.all([org.getWorkspaceAccess(workspaceId, userId), org.isAdmin(userId)]);
+      if (access === "full" && admin) return null;
+    }
+    return "Only organization admins can manage connections.";
   }
 
   /** While set, a destructive tool reports its confirmation question instead of asking it. */
@@ -4911,6 +4923,8 @@ class CodeModeToolsExecutor {
 
     const entry = await findConnectionMethodEntry(this.env, this.connectionsContext, connection);
     const summary = entry.connection;
+    const error = await this.authorizeConnectionManagement();
+    if (error) return { success: false, error };
     const question =
       `Delete connection "${summary.name}" (${summary.type})? This removes its stored configuration and cannot be undone.`;
     const confirmation = await this.confirmDestructive(

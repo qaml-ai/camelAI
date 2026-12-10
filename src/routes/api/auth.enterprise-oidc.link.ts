@@ -1,3 +1,4 @@
+import { staleUserResponse } from "@/lib/settings-scope";
 import { redirect } from "react-router";
 import type { Route } from "./+types/auth.enterprise-oidc.link";
 import { requireAuthContext } from "@/lib/auth.server";
@@ -21,6 +22,8 @@ export async function action({ request, context }: Route.ActionArgs) {
     return Response.json({ error: "Superuser accounts cannot be linked to organization SSO" }, { status: 403 });
   }
   const form = await request.formData();
+  const stale = staleUserResponse(request, form, auth.user.id);
+  if (stale) return stale;
   const orgId = String(form.get("org_id") ?? "");
   if (!orgId || auth.currentOrg.id !== orgId) {
     return Response.json({ error: "SSO linking must target the current organization" }, { status: 403 });

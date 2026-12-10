@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createSignedSession } from "../workers/main/src/signed-session";
 
 const getEnvMock = vi.fn();
 const createSessionCookieHeaderMock = vi.fn();
 const createSessionMock = vi.fn();
+const markEmailVerified = vi.fn();
 const getUserOrgsMock = vi.fn();
 const listUserWorkspacesMock = vi.fn();
 const getBanForEmailMock = vi.fn();
@@ -12,7 +14,8 @@ vi.mock("@/lib/cloudflare.server", () => ({
   getEnv: getEnvMock,
 }));
 
-vi.mock("@/lib/cookies.server", () => ({
+vi.mock("@/lib/cookies.server", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/cookies.server")>(),
   createSessionCookieHeader: createSessionCookieHeaderMock,
 }));
 
@@ -42,7 +45,7 @@ describe("auth verify-email route", () => {
         email: "test@example.com",
         name: "Test User",
       }),
-      markEmailVerified: vi.fn().mockResolvedValue(undefined),
+      markEmailVerified,
     };
 
     getEnvMock.mockReturnValue({
@@ -121,5 +124,36 @@ describe("auth verify-email route", () => {
     );
     expect(response.headers.get("Set-Cookie")).toBeNull();
     expect(createSessionMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["different-user", "/invitations/org/invite", "/login?emailVerified=1&redirect=%2Finvitations%2Forg%2Finvite"],
+    ["different-user", "//outside.example/path", "/login?emailVerified=1"],
+    ["user-123", "/invitations/org/invite", "/invitations/org/invite"],
+    [null, "/invitations/org/invite", "/invitations/org/invite"],
+    [null, "/invitations/org/invite?elsewhere=1", "/onboarding?emailVerified=1"],
+    [null, "/invitations/org/../../api/private", "/onboarding?emailVerified=1"],
+  ] as const)("handles session %s and next %s", async (sessionUser, next, destination) => {
+    validateEmailVerificationTokenMock.mockResolvedValue({ user_id: "user-123", email: "test@example.com" });
+    const url = new URL("https://camelai.dev/api/auth/verify-email?token=test-token");
+    url.searchParams.set("next", next);
+    const headers = new Headers();
+    if (sessionUser) {
+      const token = await createSignedSession("secret", {
+        user_id: sessionUser, org_id: "org", workspace_id: null, created_at: Date.now(),
+      });
+      headers.set("Cookie", `__Host-chiridion_session_v3=${token}`);
+    }
+    const response = await loader({ request: new Request(url, { headers }), context: {} } as never);
+    expect(response.headers.get("Location")).toBe(`https://camelai.dev${destination}`);
+    expect(markEmailVerified).toHaveBeenCalledOnce();
+    if (sessionUser === "different-user") {
+      expect(response.headers.get("Set-Cookie")).toBeNull();
+      expect(createSessionMock).not.toHaveBeenCalled();
+      expect(getUserOrgsMock).not.toHaveBeenCalled();
+    } else {
+      expect(createSessionMock).toHaveBeenCalledOnce();
+      expect(response.headers.get("Set-Cookie")).toContain("signed-session");
+    }
   });
 });

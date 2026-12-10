@@ -5505,14 +5505,34 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return true;
   }
 
-  async acceptInvitation(
+  async acceptInvitationAtomic(
     invitationId: string,
     userId: string,
-  ): Promise<OrgInvitation | null> {
+    normalizedEmail: string,
+  ): Promise<(OrgInvitation & { addedMember: boolean; workspaceIds: string[] }) | null> {
+    const result = await this.#commitInvitation(invitationId, userId, email => email.toLowerCase() === normalizedEmail);
+    if (!result) return null;
+    const { invitation, addedMember, workspaceIds } = result;
+    return { ...invitation, addedMember, workspaceIds };
+  }
+
+  // Compat for the previous main Worker, which checks neither email
+  // verification nor (here) the email itself; remove after rollout.
+  async acceptInvitation(invitationId: string, userId: string): Promise<OrgInvitation | null> {
+    const profile = await this.env.USER.get(this.env.USER.idFromName(userId)).getProfile();
+    if (!profile || profile.email_verified_at == null) return null;
+    const email = profile.email.trim().toLowerCase();
+    const result = await this.#commitInvitation(invitationId, userId, (rowEmail) => rowEmail.toLowerCase() === email);
+    return result?.invitation ?? null;
+  }
+
+  async #commitInvitation(invitationId: string, userId: string, matchesEmail: (email: string) => boolean) {
+    const workspaces = await this.getWorkspaces();
+    const memberIds = new Set((await this.getMembers()).map((member) => member.user_id));
+    await Promise.all(workspaces.map(({ id }) => this.ensureWorkspaceAccessMigrated(id, memberIds)));
+
     const now = Date.now();
-    let invitation: OrgInvitation | null = null;
-    let existingMember: OrgMember | null = null;
-    this.ctx.storage.transactionSync(() => {
+    const accepted = this.ctx.storage.transactionSync(() => {
       const row = this.sql
         .exec<{
           id: string;
@@ -5528,16 +5548,16 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
           now,
         )
         .next().value;
-      if (!row) return;
+      if (!row || !matchesEmail(row.email)) return null;
       this.assertScanLoginMember(userId, row.role);
 
-      invitation = {
+      const invitation: OrgInvitation = {
         ...row,
         workspace_access: row.workspace_access
           ? JSON.parse(row.workspace_access)
           : null,
       };
-      existingMember =
+      const existingMember =
         (this.sql
           .exec<OrgMember & Record<string, SqlStorageValue>>(
             "SELECT user_id, role, joined_at, workspace_access_default FROM members WHERE user_id = ?",
@@ -5568,10 +5588,6 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         existingMember && roleRank[existingMember.role] >= roleRank[row.role]
           ? existingMember.role
           : row.role;
-      invitation = {
-        ...invitation,
-        role: effectiveRole,
-      };
 
       this.sql.exec(
         "INSERT OR REPLACE INTO members (user_id, role, joined_at, workspace_access_default) VALUES (?, ?, ?, ?)",
@@ -5580,6 +5596,21 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         existingMember?.joined_at ?? now,
         existingMember?.workspace_access_default ?? "full",
       );
+      const workspaceIds: string[] = [];
+      if (!existingMember) {
+        this.markWorkspaceMembershipsDirty(userId);
+        this.sql.exec("DELETE FROM workspace_memberships WHERE user_id = ?", userId);
+        for (const { id } of this.sql.exec<{ id: string }>("SELECT id FROM workspaces WHERE archived = 0").toArray()) {
+          workspaceIds.push(id);
+          if (invitation.workspace_access?.[id] === "none") {
+            this.sql.exec(
+              `INSERT INTO workspace_memberships (workspace_id, user_id, access_level, granted_by, granted_at)
+               VALUES (?, ?, 'none', ?, ?)`,
+              id, userId, row.invited_by, now,
+            );
+          }
+        }
+      }
       this.sql.exec(
         "UPDATE enterprise_sso_identities SET membership_revoked = 0 WHERE user_id = ?",
         userId,
@@ -5587,16 +5618,15 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       this.sql.exec("DELETE FROM invitations WHERE id = ?", invitationId);
       this.markMirrorDirty("invitation", invitationId);
       this.markMembershipDirty(userId);
+      return { invitation: { ...invitation, role: effectiveRole }, addedMember: !existingMember, workspaceIds };
     });
 
-    const acceptedInvitation = invitation as OrgInvitation | null;
-    if (!acceptedInvitation) return null;
-    if (!existingMember) {
+    if (accepted?.addedMember) {
       this.log("member_added", userId, userId, {
-        role: acceptedInvitation.role,
+        role: accepted.invitation.role,
       });
     }
-    return acceptedInvitation;
+    return accepted;
   }
 
   /** Returns encrypted credential blobs: capability-gated (src/lib/do-rpc-capability.ts). */

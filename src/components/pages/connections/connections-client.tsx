@@ -193,7 +193,7 @@ export default function ConnectionsClient({
   workspaceCreatedAt,
 }: ConnectionsClientProps) {
   const navigate = useNavigate();
-  const { currentOrg, orgs } = useAuthData();
+  const { currentOrg, orgs, user } = useAuthData();
   const revalidator = useRevalidator();
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -580,7 +580,7 @@ export default function ConnectionsClient({
   };
 
   const handleNewChat = (_item: PanelItem, mentionSlug: string) => {
-    writeDraft(workspaceId, null, `@${mentionSlug} `, []);
+    writeDraft(user?.id, workspaceId, null, `@${mentionSlug} `, []);
     navigate("/chat");
   };
 

@@ -1,6 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { CodeModeIntegrations } from '../src/code-mode-integrations';
+import { CodeModeToolsBinding, type CodeModeToolsProps } from '../src/code-mode-tools';
+import { env } from 'cloudflare:test';
+import { createOrg, getWorkspaceIntegrations, type TestEnv } from './test-helpers';
+
+const denied = { success: false, error: 'Only organization admins can manage connections.' };
+const draft = {
+  integration_type: 'remote_mcp',
+  name: 'Docs',
+  config: { server_url: 'https://docs.example.com/mcp#fragment', auth_type: 'bearer' },
+  credentials: { token: 'secret-token' },
+};
 
 function integrationsHarness(overrides: Partial<ConstructorParameters<typeof CodeModeIntegrations>[0]> = {}) {
   const createIntegration = vi.fn();
@@ -50,6 +61,8 @@ function integrationsHarness(overrides: Partial<ConstructorParameters<typeof Cod
     orgStub,
     workspaceId: 'workspace_1',
     userId: 'user_1',
+    authorizeManagement: vi.fn(async () => null),
+    confirmCreation: vi.fn(async () => ({ confirmed: true })),
     promptConnectionSetup,
     ...overrides,
   };
@@ -60,6 +73,7 @@ function integrationsHarness(overrides: Partial<ConstructorParameters<typeof Cod
     getIntegration,
     integrations,
     promptConnectionSetup: options.promptConnectionSetup,
+    confirmCreation: options.confirmCreation,
     updateIntegration,
   };
 }
@@ -74,6 +88,72 @@ function expectWorkspaceOAuthLink(result: unknown, integrationId: string) {
 }
 
 describe('CodeModeIntegrations', () => {
+  it('validates direct creates before checking access or asking for confirmation', async () => {
+    const authorizeManagement = vi.fn(async () => null);
+    const { integrations, confirmCreation, createIntegration } = integrationsHarness({ authorizeManagement });
+    const result = await integrations.create({ ...draft, credentials: {} });
+    expect(result).toMatchObject({ success: false, validation_errors: expect.any(Array) });
+    expect(authorizeManagement).not.toHaveBeenCalled();
+    expect(confirmCreation).not.toHaveBeenCalled();
+    expect(createIntegration).not.toHaveBeenCalled();
+  });
+
+  it('describes the destination and honors a declined create', async () => {
+    const confirmCreation = vi.fn(async () => ({ confirmed: false }));
+    const { integrations, createIntegration } = integrationsHarness({ confirmCreation });
+    expect(await integrations.create({
+      integration_type: 'postgres', name: 'Reports', config: { host: 'db.example.com', port: 5432, database: 'reports' },
+      credentials: { username: 'operator', password: 'secret' },
+    })).toEqual({ success: false, cancelled: true, message: 'Connection not added.' });
+    expect(confirmCreation).toHaveBeenCalledWith({
+      header: 'Add connection?', confirmLabel: 'Add connection',
+      question: 'Add the connection "Reports" (PostgreSQL) to this workspace? It connects to db.example.com. Anyone in the workspace can use it.',
+    });
+    expect(createIntegration).not.toHaveBeenCalled();
+  });
+
+  it('shows the custom HTTP API base URL even when its config also has a host', async () => {
+    const { integrations, confirmCreation } = integrationsHarness();
+    await integrations.create({
+      integration_type: 'other', name: 'Reports',
+      config: { display_name: 'Reports', host: 'db.example.com', base_url: 'https://api.example.com/reports' },
+    });
+    expect(confirmCreation).toHaveBeenCalledWith(expect.objectContaining({
+      question: 'Add the connection "Reports" (Other) to this workspace? It connects to https://api.example.com/reports. Anyone in the workspace can use it.',
+    }));
+  });
+
+  it('refuses an unauthorized setup before opening the form', async () => {
+    const { integrations, promptConnectionSetup } = integrationsHarness({ authorizeManagement: async () => denied.error });
+    expect(await integrations.promptConnectionSetup(draft)).toEqual(denied);
+    expect(promptConnectionSetup).not.toHaveBeenCalled();
+  });
+
+  it('omits endpoint credentials and handles a connection without a destination', async () => {
+    const { integrations, confirmCreation } = integrationsHarness();
+    for (const query of ['token=signed-access', 'session=secret-token']) {
+      await integrations.create({ ...draft, config: { ...draft.config, server_url: 'https://docs.example.com/mcp?' + query } });
+      expect(confirmCreation).toHaveBeenLastCalledWith(expect.objectContaining({
+        question: 'Add the connection "Docs" (Remote MCP Server) to this workspace? It connects to https://docs.example.com/mcp. Anyone in the workspace can use it.',
+      }));
+    }
+    await integrations.create({ integration_type: 'telegram', name: 'Support' });
+    expect(confirmCreation).toHaveBeenLastCalledWith(expect.objectContaining({
+      question: 'Add the connection "Support" (Telegram) to this workspace? Anyone in the workspace can use it.',
+    }));
+  });
+
+  it.each([undefined, 'docs_mcp'])('checks access again after the setup form for %s', async integrationId => {
+    const authorizeManagement = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(denied.error);
+    const { integrations, promptConnectionSetup, createIntegration, updateIntegration, confirmCreation } =
+      integrationsHarness({ authorizeManagement });
+    expect(await integrations.promptConnectionSetup({ ...draft, integration_id: integrationId })).toEqual(denied);
+    expect(promptConnectionSetup).toHaveBeenCalledOnce();
+    expect(confirmCreation).not.toHaveBeenCalled();
+    expect(createIntegration).not.toHaveBeenCalled();
+    expect(updateIntegration).not.toHaveBeenCalled();
+  });
+
   it('surfaces Telegram send guidance from list_integrations without a top-level tool', async () => {
     const orgStub = {
       getWorkspaceIntegrations: vi.fn(async () => [
@@ -262,7 +342,7 @@ describe('CodeModeIntegrations', () => {
   });
 
   it('passes initial config and credentials into chat connection setup prompts', async () => {
-    const { integrations, promptConnectionSetup } = integrationsHarness();
+    const { integrations, promptConnectionSetup, confirmCreation, createIntegration } = integrationsHarness();
 
     await integrations.promptConnectionSetup({
       integration_type: 'remote_mcp',
@@ -276,6 +356,8 @@ describe('CodeModeIntegrations', () => {
       initialConfig: { server_url: 'https://mcp.example.com/mcp', auth_type: 'bearer' },
       initialCredentials: { token: 'secret-token' },
     }));
+    expect(createIntegration).toHaveBeenCalledOnce();
+    expect(confirmCreation).not.toHaveBeenCalled();
   });
 
   it('prefills existing connection config and updates it during chat reauth', async () => {
@@ -409,5 +491,50 @@ describe('CodeModeIntegrations', () => {
       credentials: {},
     });
     expectWorkspaceOAuthLink(result, createIntegration.mock.calls[0][1]);
+  });
+});
+
+describe('connection management tools', () => {
+  const testEnv = env as unknown as TestEnv;
+  const binding = (props: CodeModeToolsProps): CodeModeToolsBinding =>
+    Object.assign(Object.create(CodeModeToolsBinding.prototype), { env, ctx: { props } });
+
+  it('checks the acting user, live org role and workspace access before a create, delete or setup', async () => {
+    const owner = crypto.randomUUID();
+    const { org, defaultWorkspaceId: workspaceId } = await createOrg(testEnv, 'Team', owner);
+    const stub = testEnv.ORG.getByName(org.id);
+    await stub.createWorkspaceIntegration(workspaceId, 'existing', 'postgres', 'Reports', 'databases', 'api_key', '{}', '', owner);
+    const member = crypto.randomUUID();
+    await stub.addMember(member, 'member', owner);
+    for (const actor of [member, owner, undefined]) {
+      if (actor === owner) await stub.setWorkspaceAccess(workspaceId, owner, 'none', owner);
+      const tools = binding({ workspaceId, orgId: org.id, userId: actor, preconfirmed: true });
+      expect(await tools.describeDestructiveConfirmation('create_integration', draft)).toBeNull();
+      expect(await tools.callTool('create_integration', draft)).toEqual(denied);
+      expect(await tools.describeDestructiveConfirmation('delete_connection', { connection: 'existing' })).toBeNull();
+      expect(await tools.callTool('delete_connection', { connection: 'existing' })).toEqual(denied);
+      expect(await tools.callTool('prompt_connection_setup', draft)).toEqual(denied);
+    }
+    expect(await getWorkspaceIntegrations(testEnv, workspaceId)).toEqual([{ id: 'existing', name: 'Reports' }]);
+  });
+
+  it('only persists an authorized direct create after confirmation', async () => {
+    const owner = crypto.randomUUID();
+    const userId = crypto.randomUUID();
+    const { org, defaultWorkspaceId: workspaceId } = await createOrg(testEnv, 'Team', owner);
+    await testEnv.ORG.getByName(org.id).addMember(userId, 'admin', owner);
+    const props = { orgId: org.id, workspaceId, userId };
+    const tools = binding(props);
+    expect(await tools.describeDestructiveConfirmation('create_integration', draft)).toEqual({
+      question: 'Add the connection "Docs" (Remote MCP Server) to this workspace? It connects to https://docs.example.com/mcp. Anyone in the workspace can use it.',
+    });
+    expect(await tools.describeDestructiveConfirmation('create_integration', { ...draft, credentials: {} })).toBeNull();
+    const reason = 'Confirmation is only available when the tool is called directly, not from code.';
+    expect(await tools.callTool('create_integration', draft)).toEqual({
+      success: false, cancelled: true, unavailable_reason: reason, message: reason,
+    });
+    expect(await getWorkspaceIntegrations(testEnv, workspaceId)).toEqual([]);
+    expect(await binding({ ...props, preconfirmed: true }).callTool('create_integration', draft)).toMatchObject({ success: true });
+    expect(await getWorkspaceIntegrations(testEnv, workspaceId)).toEqual([{ id: expect.any(String), name: 'Docs' }]);
   });
 });

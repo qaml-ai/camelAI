@@ -6,7 +6,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { resolveTabWorkspace } from "../../../src/lib/tab-workspace.server";
 import { getAuthContext, getSession, requireAuthContext, requireSessionWorkspaceAccess } from "../../../src/lib/auth.server";
-import { tabWorkspaceHeaders } from "../../../src/lib/tab-workspace";
+import { TAB_USER_HEADER, tabWorkspaceHeaders } from "../../../src/lib/tab-workspace";
 import { requireRuntimeThreadAccess } from "../../../src/lib/runtime-threads.server";
 import { createSignedSession, parseSignedSession, ENTERPRISE_OIDC_AUTH_SOURCE } from "../src/signed-session";
 import { requireSession } from "../src/helpers/auth";
@@ -15,6 +15,9 @@ import { loader as readVisibility } from "../../../src/routes/api/workspaces.$id
 import { action as writeProvider } from "../../../src/routes/api/orgs.$id.llm-provider";
 import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
 import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-workspace";
+import { action as login } from "../../../src/routes/api/auth.login";
+import { action as signup } from "../../../src/routes/api/auth.signup";
+import { action as logout } from "../../../src/routes/api/auth.logout";
 // Imported up front: loading the route module inside the test can exceed its timeout under a full parallel run.
 import { action as renameWorkspaceAction } from "../../../src/routes/_app.settings.workspace.general";
 import { handleSlackOAuthStart } from "../src/routes/integrations";
@@ -104,6 +107,66 @@ it("resolves the pin in both auth stacks while a fresh tab retains the signed de
   await expect(getSession(new Request(url, { headers }), context as never)).resolves.toMatchObject({ session: { workspace_id: first.defaultWorkspaceId } });
 });
 
+it("checks the rendered account on writes in both auth stacks, including cookie-only reads", async () => {
+  const { bindings, context, headers, userId } = await setup();
+  const request = (method: string, user?: string) => new Request(url, {
+    method, headers: user === undefined ? headers : { ...headers, [TAB_USER_HEADER]: user },
+  });
+  for (const options of [undefined, { cookieOnly: true }] as const) {
+    const stale = request("POST", "previous-user");
+    const routerError = await getSession(stale, context as never, options).catch(error => error);
+    const workerAuth = await requireSession(stale, bindings, options);
+    expect(workerAuth).toHaveProperty("error");
+    if (!("error" in workerAuth)) throw new Error("Expected the worker to refuse the write");
+    for (const response of [routerError, workerAuth.error]) {
+      expect(response.status).toBe(409);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        code: "tab_user_changed",
+        error: "You're signed in to a different account in another tab. Your change wasn't saved. Reload to continue.",
+      });
+    }
+    for (const allowed of [
+      request("POST", userId), request("POST"), request("POST", ""), request("GET", "previous-user"), request("HEAD", "previous-user"),
+    ]) {
+      await expect(getSession(allowed, context as never, options)).resolves.toMatchObject({ session: { user_id: userId } });
+      await expect(requireSession(allowed, bindings, options)).resolves.toMatchObject({ session: { user_id: userId } });
+    }
+  }
+  await expect(requireAuthContext(request("PATCH", "previous-user"), context as never)).rejects.toMatchObject({ status: 409 });
+});
+
+it("allows signup and password login with a stale rendered account", async () => {
+  const { bindings, headers } = await setup();
+  const context = { cloudflare: { env: { ...bindings, NEXTJS_ENV: "development" } } };
+  const credentials = { email: `stale-pin-${crypto.randomUUID()}@example.com`, password: "test-password" };
+  for (const [name, action] of [["signup", signup], ["login", login]] as const) {
+    const request = new Request(`https://camelai.dev/api/auth/${name}`, {
+      method: "POST", headers: { ...headers, [TAB_USER_HEADER]: "previous-user", "Content-Type": "application/json" },
+      body: JSON.stringify(credentials),
+    });
+    const response = await action({ request, context } as never);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true });
+    expect(response.headers.get("Set-Cookie")).toBeTruthy();
+  }
+});
+
+it("preserves the signed session when logout comes from a different rendered account", async () => {
+  const { bindings, context, headers, userId } = await setup();
+  const request = new Request("https://camelai.dev/api/auth/logout", {
+    method: "POST", headers: {
+      Cookie: `__Host-chiridion_session_v3=${headers["X-Chiridion-Session-Id"]}`,
+      [TAB_USER_HEADER]: "previous-user",
+    },
+  });
+  const response = await logout({ request, context } as never);
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ code: "tab_user_changed" });
+  expect(response.headers.has("Set-Cookie")).toBe(false);
+  expect(await bindings.USER.getByName(userId).getSessionInvalidatedAt()).toBeNull();
+});
+
 it("authorizes a runtime request with a matching cookie pin in the thread RPC", async () => {
   const { bindings, headers, first, userId } = await setup();
   const org = bindings.ORG.getByName(first.org.id);
@@ -135,7 +198,7 @@ it("renames the workspace rendered in tab A after tab B changes the shared cooki
   const request = new Request(url, {
     method: "POST",
     headers: { Cookie: `__Host-chiridion_session_v3=${token}`, ...tabWorkspaceHeaders(first.org.id, first.defaultWorkspaceId) },
-    body: new URLSearchParams({ scopeOrgId: first.org.id, scopeWorkspaceId: first.defaultWorkspaceId, intent: "updateWorkspace", name: "Tab A renamed" }),
+    body: new URLSearchParams({ scopeUserId: userId, scopeOrgId: first.org.id, scopeWorkspaceId: first.defaultWorkspaceId, intent: "updateWorkspace", name: "Tab A renamed" }),
   });
   expect(await renameWorkspaceAction({ request, context } as never)).toMatchObject({ success: true });
   expect((await getWorkspace(testEnv, tabB.id))?.name).toBe("Tab B");
@@ -151,6 +214,9 @@ it("pins local auth bypass sessions in both auth stacks", async () => {
   const pinned = new Request(request, { headers: tabWorkspaceHeaders(initial.org_id, target.id) });
   expect((await getSession(pinned, context as never))?.session.workspace_id).toBe(target.id);
   await expect(requireSession(pinned, bindings)).resolves.toMatchObject({ session: { workspace_id: target.id } });
+  const stale = new Request(request, { method: "POST", headers: { [TAB_USER_HEADER]: "previous-user" } });
+  await expect(getSession(stale, context as never)).rejects.toMatchObject({ status: 409 });
+  await expect(requireSession(stale, bindings)).resolves.toMatchObject({ error: { status: 409 } });
 });
 
 it("sends the cookie and directive together on both explicit switch endpoints", async () => {
@@ -241,12 +307,12 @@ it("creates the first workspace in the org-only pin while another org is the coo
 });
 
 it("refuses a stale rename and a stale create-workspace before either writes", async () => {
-  const { testEnv, headers, context, first, second, bindings } = await setup();
+  const { testEnv, headers, context, first, second, bindings, userId } = await setup();
   const org = bindings.ORG.get(bindings.ORG.idFromName(first.org.id));
   const prior = await org.getWorkspaces();
   const request = (body: Record<string, string>) => new Request(url, { method: "POST", headers, body: new URLSearchParams(body) });
   expect(await renameWorkspaceAction({ context, request: request({
-    scopeOrgId: first.org.id, scopeWorkspaceId: second.defaultWorkspaceId, intent: "updateWorkspace", name: "Stale draft",
+    scopeUserId: userId, scopeOrgId: first.org.id, scopeWorkspaceId: second.defaultWorkspaceId, intent: "updateWorkspace", name: "Stale draft",
   }) } as never)).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
   expect(await createWorkspaceAction({ context, request: request({
     scopeOrgId: second.org.id, intent: "createWorkspace", name: "Stale draft",
@@ -356,12 +422,12 @@ it("authorizes app and provider APIs against the path even after the cookie and 
 });
 
 it("checks native page POST targets and gives the pin precedence", async () => {
-  const { headers, first, second, testEnv, context } = await setup();
+  const { headers, first, second, testEnv, context, userId } = await setup();
   await getAppIndexDatabase(context.cloudflare.env)!.ensureSchema();
   const submit = (target: string, pin = {}) => renameWorkspaceAction({
     request: new Request(url + "?workspaceId=" + target, {
       method: "POST", headers: { ...headers, ...pin },
-      body: new URLSearchParams({ intent: "updateWorkspace", scopeOrgId: second.org.id, scopeWorkspaceId: second.defaultWorkspaceId, name: "Native rename" }),
+      body: new URLSearchParams({ scopeUserId: userId, intent: "updateWorkspace", scopeOrgId: second.org.id, scopeWorkspaceId: second.defaultWorkspaceId, name: "Native rename" }),
     }), context,
   } as never);
   expect(await submit(second.defaultWorkspaceId)).toMatchObject({ success: true });

@@ -24,6 +24,7 @@ vi.mock("@/hooks/use-auth-data", () => ({
     currentWorkspace: { id: "ws_1" },
     orgs: [{ org_id: "org_1", role: authState.role }],
   }),
+  useOptionalAuthData: () => null,
 }));
 
 vi.mock("@/hooks/use-draft-persistence", () => ({

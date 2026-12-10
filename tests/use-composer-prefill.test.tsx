@@ -1,8 +1,12 @@
 import { render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { useComposerPrefill } from "@/hooks/use-composer-prefill";
 import { draftKey } from "@/hooks/use-draft-persistence";
 import { stageComposerPrefill } from "@/lib/composer-prefill.client";
+
+vi.mock("@/hooks/use-auth-data", () => ({
+  useAuthData: () => ({ user: { id: "user-1" } }),
+}));
 
 function Probe({ workspaceId, locationKey, seen }: { workspaceId: string; locationKey: string; seen: Array<string | null> }) {
   seen.push(useComposerPrefill(workspaceId, locationKey));
@@ -11,7 +15,7 @@ function Probe({ workspaceId, locationKey, seen }: { workspaceId: string; locati
 
 function saveDraft(workspaceId: string, text: string) {
   window.localStorage.setItem(
-    draftKey(workspaceId, null),
+    draftKey("user-1", workspaceId, null),
     JSON.stringify({ text, attachments: [], savedAt: Date.now() }),
   );
 }

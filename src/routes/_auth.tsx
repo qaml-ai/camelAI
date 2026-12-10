@@ -18,6 +18,9 @@ import {
 export async function loader({ request, context }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const redirectTo = safeRedirectPath(url.searchParams.get('redirect'));
+  if (url.pathname === '/login' && url.searchParams.get('emailVerified') === '1') {
+    return { redirectTo };
+  }
   // A fetcher submission can revalidate this loader before the form handles success.
   const redirectAfterSignIn = requiresDocumentNavigation(redirectTo) ? redirectDocument : redirect;
 

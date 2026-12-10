@@ -5,6 +5,10 @@ import AutomationsClient from "@/components/pages/automations/automations-client
 import { SidebarProvider } from "@/components/ui/sidebar";
 import type { AutomationListItem } from "@/lib/automations-shared";
 
+vi.mock("@/hooks/use-auth-data", () => ({
+  useAuthData: () => ({ currentOrg: { id: "org_1" }, currentWorkspace: { id: "ws_1" } }),
+}));
+
 const runningAutomation: AutomationListItem = {
   id: "automation_1",
   kind: "workflow",

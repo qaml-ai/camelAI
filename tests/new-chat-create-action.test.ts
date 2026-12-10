@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { tabUserChanged, tabWorkspaceUnavailable } from '@/lib/tab-workspace.server';
 
 const waitUntilMock = vi.fn();
 const requireSessionWorkspaceAccessMock = vi.fn();
@@ -72,6 +73,8 @@ function makeCreateThreadFormData() {
   const formData = new FormData();
   formData.set('intent', 'createThread');
   formData.set('clientBuildId', CLIENT_BUILD_ID);
+  formData.set('scopeOrgId', 'org_123');
+  formData.set('scopeWorkspaceId', 'ws_123');
   return formData;
 }
 
@@ -125,6 +128,54 @@ describe('new chat create action', () => {
     });
     startInitialUserMessageMock.mockResolvedValue({ status: 'accepted' });
     pinNewWebThreadMock.mockResolvedValue({ threadId: 'thread_123', agentId: null, model: null, keyScope: null, configured: null, createdAt: 1, updatedAt: 1 });
+  });
+
+  it('returns an account change to the composer and keeps other access denials thrown', async () => {
+    const submit = () => action({
+      request: new Request('https://camelai.dev/chat', { method: 'POST', body: makeCreateThreadFormData() }),
+      context: {},
+    } as never);
+    const changed = tabUserChanged();
+    requireSessionWorkspaceAccessMock.mockRejectedValueOnce(changed);
+    const response = await submit();
+    expect(response).toBe(changed);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ code: 'tab_user_changed' });
+
+    const unavailable = tabWorkspaceUnavailable();
+    requireSessionWorkspaceAccessMock.mockRejectedValueOnce(unavailable);
+    await expect(submit()).rejects.toBe(unavailable);
+    expect(createThreadMock).not.toHaveBeenCalled();
+    expect(createThreadWithValidatedAccessMock).not.toHaveBeenCalled();
+  });
+
+  describe.each(['createThread', 'createThreadAndStart'])('%s scope', intent => {
+    it.each([
+      [null, null],
+      ['', ''],
+      ['org_123', null],
+      ['other_org', 'ws_123'],
+      ['org_123', 'other_workspace'],
+    ])('refuses scope %s / %s before creating anything', async (org, workspace) => {
+      const body = new FormData();
+      body.set('intent', intent);
+      if (org !== null) body.set('scopeOrgId', org);
+      if (workspace !== null) body.set('scopeWorkspaceId', workspace);
+      const response = await action({
+        request: new Request('https://camelai.dev/chat', { method: 'POST', body }),
+        context: {},
+      } as never);
+
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toEqual({
+        code: 'stale_scope',
+        error: org === null && workspace === null
+          ? 'Not sent. This page is out of date. Copy your message, then reload and try again.'
+          : 'Not saved. This page is out of date. Reload it and try again.',
+      });
+      expect(createThreadMock).not.toHaveBeenCalled();
+      expect(createThreadWithValidatedAccessMock).not.toHaveBeenCalled();
+    });
   });
 
   it('does not use the first user message as the initial chat group name', async () => {

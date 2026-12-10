@@ -5,10 +5,13 @@ import { useNavigate, useRevalidator } from 'react-router';
 import { clearAllCodeDrafts } from '@/lib/project-code-drafts';
 import { workspaceLandingDestination } from "@/lib/workspace-location";
 import { resetAllAutocompleteSessions } from '@/hooks/use-chat-autocomplete';
+import { announceAccountChange } from '@/lib/account-sync.client';
+import { setTabUser, setTabWorkspace } from '@/lib/tab-workspace.client';
 
 type AuthActionResponse = {
   success?: boolean;
   error?: string;
+  code?: string;
   redirect?: string;
   accessLogoutUrl?: string | null;
 };
@@ -38,8 +41,9 @@ async function postJsonAction(
     : {};
 
   if (!response.ok || data.error) {
-    throw new Error(
-      data.error ?? `Request failed with status ${response.status}`,
+    throw Object.assign(
+      new Error(data.error ?? `Request failed with status ${response.status}`),
+      { code: data.code },
     );
   }
 
@@ -63,12 +67,19 @@ export function useLogout() {
       const data = await postJsonAction('/api/auth/logout');
       clearAllCodeDrafts();
       resetAllAutocompleteSessions();
+      setTabWorkspace(null);
+      setTabUser(null);
+      announceAccountChange();
       if (data.accessLogoutUrl) {
         window.location.assign(data.accessLogoutUrl);
         return;
       }
       navigate('/login');
     } catch (caught) {
+      if (caught instanceof Error && 'code' in caught && caught.code === 'tab_user_changed') {
+        window.location.reload();
+        return;
+      }
       const nextError =
         caught instanceof Error ? caught.message : 'Failed to log out';
       setError(nextError);

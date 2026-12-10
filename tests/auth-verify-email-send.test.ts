@@ -84,4 +84,19 @@ describe("auth verify-email send route", () => {
     });
     expect(sendUserVerificationEmailMock).not.toHaveBeenCalled();
   });
+
+  it.each(["json", "form"])("accepts an invitation return path in %s", async format => {
+    const next = "/invitations/org/invite";
+    const response = await action({
+      request: new Request("https://camelai.dev/api/auth/verify-email/send", {
+        method: "POST",
+        ...(format === "json"
+          ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ next }) }
+          : { body: new URLSearchParams({ next }) }),
+      }),
+      context: {},
+    } as never);
+    expect(response.status).toBe(200);
+    expect(sendUserVerificationEmailMock).toHaveBeenCalledWith(expect.objectContaining({ next }));
+  });
 });

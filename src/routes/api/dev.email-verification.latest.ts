@@ -8,7 +8,7 @@ import {
 
 const VERIFICATION_EMAIL_SUBJECT = "Verify your email for camelAI";
 const VERIFICATION_URL_PATTERN =
-  /https?:\/\/[^\s<>()"']+\/api\/auth\/verify-email\?token=[A-Za-z0-9._~-]+/;
+  /https?:\/\/[^\s<>()"']+\/api\/auth\/verify-email\?token=[A-Za-z0-9._~-]+(?:&next=[A-Za-z0-9%._~-]+)?/;
 
 function extractVerificationUrl(textBody: string): string | null {
   return textBody.match(VERIFICATION_URL_PATTERN)?.[0] ?? null;

@@ -35,7 +35,13 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
   }
   // Tabs render as iframes and links: keep only well-formed targets, and
   // files only from this thread's workspace.
-  const preview = normalizePreviewTabs(body?.tabs, body?.activeTabId, threadContext.workspaceId, threadContext.threadId);
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.tabs)) {
+    return Response.json({ error: "Invalid preview state" }, { status: 400 });
+  }
+  const preview = normalizePreviewTabs(body.tabs, body.activeTabId, threadContext.workspaceId, threadContext.threadId);
+  if (body.tabs.length > 0 && preview.tabs.length === 0) {
+    return Response.json({ error: "Invalid preview state" }, { status: 400 });
+  }
   const saved = await org.setThreadUiState(threadContext.threadId, preview);
   return Response.json({ previewVersion: saved?.previewVersion ?? null });
 }

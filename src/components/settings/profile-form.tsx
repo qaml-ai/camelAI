@@ -104,6 +104,7 @@ export function ProfileForm({ user }: ProfileFormProps) {
       </div>
 
       <Form method="post" {...getFormProps(form)} className="space-y-6">
+        <input type="hidden" name="scopeUserId" value={user.id} />
         <input type="hidden" name="intent" value="updateProfile" />
         <input type="hidden" name="avatarColor" value={avatar.color} />
         <input type="hidden" name="avatarContent" value={avatar.content} />

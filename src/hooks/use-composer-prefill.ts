@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { consumeComposerPrefill } from "@/lib/composer-prefill.client";
+import { useAuthData } from "@/hooks/use-auth-data";
 import { isComposerVisiblyEmpty, loadDraft } from "@/hooks/use-draft-persistence";
 
 /**
@@ -12,16 +13,17 @@ import { isComposerVisiblyEmpty, loadDraft } from "@/hooks/use-draft-persistence
  *   a later workspace switch or re-render can never write it again.
  */
 export function useComposerPrefill(workspaceId: string | null, locationKey: string): string | null {
+  const userId = useAuthData().user?.id ?? null;
   const [prefill, setPrefill] = useState<{ text: string; workspaceId: string } | null>(null);
 
   useEffect(() => {
     if (!workspaceId) return;
     const text = consumeComposerPrefill(workspaceId);
     if (!text) return;
-    const saved = loadDraft(workspaceId, null);
+    const saved = loadDraft(userId, workspaceId, null);
     if (saved && !isComposerVisiblyEmpty(saved.text, saved.attachments)) return;
     setPrefill({ text, workspaceId });
-  }, [locationKey, workspaceId]);
+  }, [locationKey, userId, workspaceId]);
 
   useEffect(() => {
     if (prefill) setPrefill(null);

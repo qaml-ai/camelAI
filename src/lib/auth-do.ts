@@ -27,7 +27,7 @@ import {
 } from "./email-domain-blocklist";
 import { getBillingPlanLimits } from "./billing-plans";
 import { isSelfhostRuntime } from "./selfhost-runtime";
-import { retryTransientDurableObjectRead } from "./do-rpc-retry.server";
+import { isMissingRpcMethodError, retryTransientDurableObjectRead } from "./do-rpc-retry.server";
 
 import {
   type AuthEnv,
@@ -305,7 +305,21 @@ export async function completePasswordSignup(
     throw new Error("SIGNUP Durable Object binding is not configured");
   }
   const stub = env.SIGNUP.get(env.SIGNUP.idFromName(normalizedEmail));
-  return stub.completePasswordSignup({ ...input, email: normalizedEmail });
+  const signup = { ...input, email: normalizedEmail };
+  try {
+    return await stub.completePasswordSignupV2(signup);
+  } catch (error) {
+    if (!isMissingRpcMethodError(error, "completePasswordSignupV2")) throw error;
+  }
+  const userId = await env.EMAIL_TO_USER.get(`email:${normalizedEmail}`);
+  if (!userId) return stub.completePasswordSignup(signup);
+
+  const userStub = env.USER.get(env.USER.idFromName(userId));
+  if (await userStub.verifyPassword(input.password)) {
+    const user = await userStub.getProfile();
+    if (user) return { status: "completed" as const, userId, user };
+  }
+  return { status: "exists" as const };
 }
 
 export async function isSignupIpBlocked(
@@ -1638,54 +1652,111 @@ export async function acceptInvitation(
   invitationId: string,
 ): Promise<{ workspaceId: string | null } | null> {
   const userId = session.user_id;
+  const userStub = env.USER.get(env.USER.idFromName(userId));
   if (userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX) &&
-      await env.USER.get(env.USER.idFromName(userId)).getScanLoginAccount()) {
+      await userStub.getScanLoginAccount()) {
     return null;
   }
   const denial = await orgEntryBeforeMembershipDenial(request, env, session, orgId);
   if (denial) throw denial;
 
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
-  const existingMember = await orgStub.getMember(userId);
-  const acceptedInvitation = await orgStub.acceptInvitation(
-    invitationId,
-    userId,
-  );
+  const [profile, invitation] = await Promise.all([
+    userStub.getProfile(),
+    orgStub.getInvitation(invitationId),
+  ]);
+  if (profile?.email_verified_at == null || !invitation) return null;
+  const email = profile.email.trim().toLowerCase();
+  if (email !== invitation.email.toLowerCase()) return null;
+  let acceptedInvitation;
+  try {
+    acceptedInvitation = await orgStub.acceptInvitationAtomic(invitationId, userId, email);
+  } catch (error) {
+    if (!isMissingRpcMethodError(error, "acceptInvitationAtomic")) throw error;
+    acceptedInvitation = await acceptOnPreviousOrgDO(env, orgId, invitationId, userId, invitation);
+  }
   if (!acceptedInvitation) return null;
 
-  // Apply workspace access from invitation for new members; do not overwrite
-  // an existing member's (or owner's) workspace permissions on re-acceptance.
-  if (!existingMember) {
-    const workspaces = await listOrgWorkspaces(env, orgId);
-    const presetAccess = acceptedInvitation.workspace_access;
+  // OrgDO has committed the grants. Keep the legacy WorkspaceDO copy in sync.
+  if (acceptedInvitation.addedMember) {
     await Promise.all(
-      workspaces.map(async (ws) => {
-        const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(ws.id));
-        const access = presetAccess?.[ws.id] ?? "full";
-        await (
-          orgStub as unknown as {
-            setWorkspaceAccess(
-              workspaceId: string,
-              userId: string,
-              accessLevel: WorkspaceAccessLevel,
-              actorId: string,
-            ): Promise<void>;
-          }
-        ).setWorkspaceAccess(ws.id, userId, access, userId);
-        await wsStub.setMemberAccess(userId, access, userId);
+      acceptedInvitation.workspaceIds.map(async (workspaceId) => {
+        try {
+          const wsStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId));
+          await wsStub.setMemberAccess(userId, acceptedInvitation.workspace_access?.[workspaceId] ?? "full", userId);
+        } catch (error) {
+          console.error("Failed to copy invitation access to WorkspaceDO", { orgId, workspaceId, userId, error });
+        }
       }),
     );
   }
 
+  return linkInvitationMember(env, userId, orgId, acceptedInvitation.role);
+}
+
+/**
+ * Rollout compat: an OrgDO instance still on the previous code has no
+ * acceptInvitationAtomic. Its acceptInvitation commits the membership with full
+ * access and consumes the invitation; the invitation's restrictions are applied
+ * right after, also when its reply was lost, and the new member is removed again
+ * if they cannot be. Full access exists only in between. Remove after rollout.
+ */
+async function acceptOnPreviousOrgDO(
+  env: AuthEnv,
+  orgId: string,
+  invitationId: string,
+  userId: string,
+  invitation: { workspace_access?: Record<string, "full" | "none"> | null },
+) {
+  const org = () => env.ORG.get(env.ORG.idFromName(orgId));
+  const existingMember = await org().getMember(userId);
+  let accepted: Awaited<ReturnType<ReturnType<typeof org>["acceptInvitation"]>> = null;
+  let acceptError: unknown = null;
+  try {
+    accepted = await org().acceptInvitation(invitationId, userId);
+  } catch (error) {
+    acceptError = error;
+  }
+  const addedMember = !existingMember && (accepted !== null || Boolean(await org().getMember(userId)));
+  if (addedMember) {
+    try {
+      for (const [id, access] of Object.entries((accepted ?? invitation).workspace_access ?? {})) {
+        if (access === "none") {
+          await retryInvitationWrite(() => org().setWorkspaceAccess(id, userId, "none", userId));
+        }
+      }
+    } catch (restrictionError) {
+      await retryInvitationWrite(() => org().removeMember(userId, userId));
+      throw restrictionError;
+    }
+  }
+  if (acceptError) throw acceptError;
+  if (!accepted) return null;
+  const workspaceIds = addedMember ? (await listOrgWorkspaces(env, orgId)).map((ws) => ws.id) : [];
+  return { ...accepted, addedMember, workspaceIds };
+}
+
+async function retryInvitationWrite<T>(write: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await write();
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await new Promise(resolve => setTimeout(resolve, 25 * attempt));
+    }
+  }
+}
+
+export async function linkInvitationMember(env: AuthEnv, userId: string, orgId: string, role: OrgRole) {
   const accessible = await listUserWorkspaces(env, userId, orgId);
   const workspaceId = accessible[0]?.id ?? null;
-  const userStub = env.USER.get(env.USER.idFromName(userId));
-  if (existingMember && await userStub.hasOrg(orgId)) {
-    await userStub.updateOrgRole(orgId, acceptedInvitation.role);
-  } else {
-    await userStub.addOrg(orgId, acceptedInvitation.role, workspaceId);
-  }
-  await userStub.setOrphaned(false);
+  await retryInvitationWrite(async () => {
+    const user = env.USER.get(env.USER.idFromName(userId));
+    if (!await user.ensureOrg(orgId, role, workspaceId)) {
+      await user.updateOrgRole(orgId, role);
+    }
+    await user.setOrphaned(false);
+  });
   return { workspaceId };
 }
 

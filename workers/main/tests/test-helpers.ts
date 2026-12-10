@@ -452,7 +452,7 @@ export async function getInvitation(
 }
 
 /**
- * Delegates to production auth-do.ts acceptInvitation.
+ * Completes email verification for the fixture user before accepting their invitation.
  * TestEnv is structurally compatible with AuthEnv.
  */
 export async function acceptInvitation(
@@ -461,6 +461,7 @@ export async function acceptInvitation(
   invitationId: string,
   userId: string
 ): Promise<boolean> {
+  await env.USER.getByName(userId).markEmailVerified();
   const request = new Request(`https://camelai.test/api/invitations/${orgId}/${invitationId}`, { method: "POST" });
   const accepted = await prodAcceptInvitation(request, env as unknown as AuthEnv, { user_id: userId, org_id: orgId }, orgId, invitationId);
   return accepted !== null;

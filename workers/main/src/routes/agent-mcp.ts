@@ -37,6 +37,7 @@ export const AGENT_MCP_EXCLUDED_TOOL_NAMES: ReadonlySet<string> = new Set<string
 export const AGENT_MCP_CONFIRMED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "delete_app",
   "delete_project",
+  "create_integration",
   "delete_connection",
   "save_workspace_skill",
 ]);
@@ -252,7 +253,8 @@ async function callConfirmedTool(
         throw error;
       }
       if (!accepted) {
-        const message = name === "save_workspace_skill" ? "Skill not saved." : "The user declined.";
+        const message = name === "create_integration" ? "Connection not added."
+          : name === "save_workspace_skill" ? "Skill not saved." : "The user declined.";
         return toMcpResult({ ok: true, data: { success: false, cancelled: true, message } });
       }
       if (description.fingerprint !== undefined) {
@@ -264,7 +266,7 @@ async function callConfirmedTool(
       }
     }
     return toMcpResult(await tools({
-      ...props, preconfirmed: true, confirmedFingerprint,
+      ...props, preconfirmed: description !== null, confirmedFingerprint,
     }).callToolEnvelope(name, args));
   } finally {
     if (forget) await org.forgetToolConfirmation(key);

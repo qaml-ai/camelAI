@@ -8,6 +8,15 @@ const TRANSIENT_DO_ERROR_PATTERNS = [
   "network connection lost",
 ];
 
+/** workerd: `The RPC receiver does not implement the method "<name>".` (an old DO instance). */
+export function isMissingRpcMethodError(error: unknown, methodName: string): boolean {
+  return (
+    error instanceof Error &&
+    error.message.includes("does not implement") &&
+    error.message.includes(`"${methodName}"`)
+  );
+}
+
 function getBooleanErrorProperty(error: Error, key: string): boolean {
   return (error as Error & Record<string, unknown>)[key] === true;
 }

@@ -1,6 +1,7 @@
-import { TAB_ORG_HEADER, TAB_WORKSPACE_HEADER, type TabWorkspace } from "./tab-workspace";
+import { TAB_ORG_HEADER, TAB_USER_HEADER, TAB_WORKSPACE_HEADER, type TabWorkspace } from "./tab-workspace";
 
 let pin: TabWorkspace | null = null;
+let tabUser: string | null = null;
 let installed = false;
 
 export function setTabWorkspace(orgId?: string | null, workspaceId?: string | null) {
@@ -10,6 +11,14 @@ export function setTabWorkspace(orgId?: string | null, workspaceId?: string | nu
 
 export function getTabWorkspace() {
   return pin;
+}
+
+export function setTabUser(userId: string | null) {
+  tabUser = userId;
+}
+
+export function getTabUser() {
+  return tabUser;
 }
 
 export function installTabWorkspaceFetch() {
@@ -23,11 +32,14 @@ export function installTabWorkspaceFetch() {
     const url = new URL(request?.url ?? input.toString(), window.location.href);
     if (url.origin !== window.location.origin) return fetch(input, init);
 
-    if (pin) {
+    if (pin || tabUser) {
       // Fetch uses init.headers in place of Request.headers when supplied.
       const headers = new Headers(init?.headers ?? request?.headers);
-      if (!headers.has(TAB_ORG_HEADER)) headers.set(TAB_ORG_HEADER, pin.orgId);
-      if (!headers.has(TAB_WORKSPACE_HEADER)) headers.set(TAB_WORKSPACE_HEADER, pin.workspaceId ?? "");
+      if (pin) {
+        if (!headers.has(TAB_ORG_HEADER)) headers.set(TAB_ORG_HEADER, pin.orgId);
+        if (!headers.has(TAB_WORKSPACE_HEADER)) headers.set(TAB_WORKSPACE_HEADER, pin.workspaceId ?? "");
+      }
+      if (tabUser && !headers.has(TAB_USER_HEADER)) headers.set(TAB_USER_HEADER, tabUser);
       init = { ...init, headers };
     }
 

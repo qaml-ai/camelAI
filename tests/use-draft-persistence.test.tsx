@@ -30,7 +30,7 @@ function DraftSaver({
   text: string;
   attachments: Attachment[];
 }) {
-  const { saveDraft } = useDraftPersistence(workspaceId, threadId);
+  const { saveDraft } = useDraftPersistence('user-1', workspaceId, threadId);
 
   useEffect(() => {
     saveDraft(text, attachments);
@@ -50,7 +50,7 @@ function DraftSaveThenClear({
   text: string;
   attachments: Attachment[];
 }) {
-  const { saveDraft, clearDraft } = useDraftPersistence(workspaceId, threadId);
+  const { saveDraft, clearDraft } = useDraftPersistence('user-1', workspaceId, threadId);
 
   useEffect(() => {
     saveDraft(text, attachments);
@@ -97,9 +97,9 @@ describe('use-draft-persistence', () => {
       },
     ];
 
-    writeDraft('ws-1', 'thread-1', 'hello world', attachments);
+    writeDraft('user-1', 'ws-1', 'thread-1', 'hello world', attachments);
 
-    expect(loadDraft('ws-1', 'thread-1')).toEqual({
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')).toEqual({
       text: 'hello world',
       attachments: [
         {
@@ -133,8 +133,9 @@ describe('use-draft-persistence', () => {
       },
     ];
 
-    writeDraft('ws-1', 'thread-1', 'use this', attachments);
+    writeDraft('user-1', 'ws-1', 'thread-1', 'use this', attachments);
     writeDeliveryDraft(
+      'user-1',
       'ws-1',
       'thread-1',
       'client-1',
@@ -157,10 +158,10 @@ describe('use-draft-persistence', () => {
       snippet: 'Plan the rollout',
     };
 
-    expect(loadDraft('ws-1', 'thread-1')?.attachments).toEqual([
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')?.attachments).toEqual([
       expectedAttachment,
     ]);
-    expect(loadDeliveryDraft('ws-1', 'thread-1')?.attachments).toEqual([
+    expect(loadDeliveryDraft('user-1', 'ws-1', 'thread-1')?.attachments).toEqual([
       expectedAttachment,
     ]);
   });
@@ -176,9 +177,9 @@ describe('use-draft-persistence', () => {
       },
     ];
 
-    writeDraft('ws-1', 'thread-1', 'reuse this file', attachments);
+    writeDraft('user-1', 'ws-1', 'thread-1', 'reuse this file', attachments);
 
-    expect(loadDraft('ws-1', 'thread-1')?.attachments).toEqual([
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')?.attachments).toEqual([
       {
         id: 'recent-attachment-1',
         name: 'report.csv',
@@ -196,29 +197,97 @@ describe('use-draft-persistence', () => {
   });
 
   it('removes the stored draft when text and attachments are empty', () => {
-    writeDraft('ws-1', 'thread-1', 'hello', []);
-    expect(loadDraft('ws-1', 'thread-1')?.text).toBe('hello');
+    writeDraft('user-1', 'ws-1', 'thread-1', 'hello', []);
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')?.text).toBe('hello');
 
-    writeDraft('ws-1', 'thread-1', '   ', []);
-    expect(loadDraft('ws-1', 'thread-1')).toBeNull();
+    writeDraft('user-1', 'ws-1', 'thread-1', '   ', []);
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')).toBeNull();
 
-    removeDraft('ws-1', 'thread-1');
-    expect(localStorage.getItem(draftKey('ws-1', 'thread-1'))).toBeNull();
+    removeDraft('user-1', 'ws-1', 'thread-1');
+    expect(localStorage.getItem(draftKey('user-1', 'ws-1', 'thread-1'))).toBeNull();
   });
 
   it('evicts the oldest drafts once the limit is exceeded', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-03-14T00:00:00.000Z'));
+    localStorage.setItem('draft:legacy-workspace:new', JSON.stringify({ text: 'legacy', savedAt: Date.now() }));
+    localStorage.setItem('delivery-draft:legacy-workspace:new', JSON.stringify({ text: 'legacy send', clientMessageId: 'old' }));
+    writeDraft('user-2', 'ws-1', null, 'another account', []);
+    vi.setSystemTime(Date.now() + 1000);
 
     for (let index = 0; index <= 50; index += 1) {
-      writeDraft('ws-1', `thread-${index}`, `draft ${index}`, []);
+      writeDraft('user-1', 'ws-1', `thread-${index}`, `draft ${index}`, []);
       vi.setSystemTime(Date.now() + 1000);
     }
 
-    expect(localStorage.length).toBe(50);
-    expect(loadDraft('ws-1', 'thread-0')).toBeNull();
-    expect(loadDraft('ws-1', 'thread-1')?.text).toBe('draft 1');
-    expect(loadDraft('ws-1', 'thread-50')?.text).toBe('draft 50');
+    expect(Object.keys(localStorage).filter(key => key.startsWith('draft-v2:user-1:'))).toHaveLength(50);
+    expect(loadDraft('user-2', 'ws-1', null)?.text).toBe('another account');
+    expect(localStorage.getItem('draft:legacy-workspace:new')).toContain('legacy');
+    expect(localStorage.getItem('delivery-draft:legacy-workspace:new')).toContain('legacy send');
+    expect(loadDraft('user-1', 'ws-1', 'thread-0')).toBeNull();
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')?.text).toBe('draft 1');
+    expect(loadDraft('user-1', 'ws-1', 'thread-50')?.text).toBe('draft 50');
+  });
+
+  it.each(['thread', null])('isolates drafts, deliveries and acknowledgements by account in %s', thread => {
+    const attachments: Attachment[] = [{
+      id: 'a', name: 'chat.md', path: 'uploads/chat.md',
+      status: 'complete', kind: 'transcript', snippet: 'Private note',
+    }];
+    writeDraft('alice', 'ws', thread, 'private', attachments);
+    writeDeliveryDraft('alice', 'ws', thread, 'send', 'private', attachments);
+    rememberDeliverySend('alice', 'send');
+
+    expect(loadDraft('bob', 'ws', thread)).toBeNull();
+    expect(loadDeliveryDraft('bob', 'ws', thread)).toBeNull();
+    expect(markDeliveryDraftAccepted('bob', 'ws', thread, 'send')).toBeNull();
+    removeDraft('bob', 'ws', thread);
+    removeDeliveryDraft('bob', 'ws', thread, 'send');
+    writeDraft('bob', 'ws', thread, 'different draft', []);
+    writeDeliveryDraft('bob', 'ws', thread, 'send', 'different delivery', []);
+    expect(loadOwnDeliveryDraft('bob', 'ws', thread)).toBeNull();
+    expect(loadOwnDeliveryDraft('alice', 'ws', thread)).toMatchObject({ text: 'private', attachments, acceptedAt: null });
+    expect(loadDraft('alice', 'ws', thread)).toMatchObject({ text: 'private', attachments });
+  });
+
+  it('keeps pre-deploy drafts and deliveries for the first account to use drafts', () => {
+    const legacy = JSON.stringify({ text: 'private', attachments: [], savedAt: 1, clientMessageId: 'old' });
+    localStorage.setItem('draft:ws:new', legacy);
+    localStorage.setItem('delivery-draft:ws:new', legacy);
+    writeDraft('alice', 'ws', 'other', 'new message', []);
+    expect(localStorage.getItem('camelai:legacy-drafts-owner')).toBe('alice');
+    expect(loadDraft('bob', 'ws', null)).toBeNull();
+    expect(loadDeliveryDraft('bob', 'ws', null)).toBeNull();
+    expect(localStorage.getItem('delivery-draft:ws:new')).toBe(legacy);
+    expect(loadDraft('alice', 'ws', null)?.text).toBe('private');
+    expect(localStorage.getItem('draft:ws:new')).toBeNull();
+    expect(localStorage.getItem(draftKey('alice', 'ws', null))).toBe(legacy);
+    rememberDeliverySend('alice', 'old');
+    expect(loadOwnDeliveryDraft('alice', 'ws', null)?.text).toBe('private');
+    expect(localStorage.getItem('delivery-draft:ws:new')).toBeNull();
+    expect(localStorage.getItem(deliveryDraftKey('alice', 'ws', null))).toBe(legacy);
+    expect(loadDeliveryDraft('bob', 'ws', null)).toBeNull();
+  });
+
+  it('skips storage when signed out', () => {
+    const read = vi.spyOn(Storage.prototype, 'getItem');
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const remove = vi.spyOn(Storage.prototype, 'removeItem');
+    try {
+      expect(writeDraft(null, 'ws', null, 'private', [])).toBeNull();
+      expect(writeDeliveryDraft(undefined, 'ws', null, 'send', 'private', [])).toBeNull();
+      expect(loadDraft(null, 'ws', null)).toBeNull();
+      expect(loadDeliveryDraft(undefined, 'ws', null)).toBeNull();
+      removeDraft(null, 'ws', null);
+      removeDeliveryDraft(undefined, 'ws', null, 'send');
+      expect(read).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      write.mockRestore();
+      remove.mockRestore();
+    }
   });
 
   it('returns null instead of throwing when localStorage writes fail', () => {
@@ -227,8 +296,8 @@ describe('use-draft-persistence', () => {
       throw new DOMException('Quota exceeded', 'QuotaExceededError');
     });
 
-    expect(writeDraft('ws-1', null, 'hello world', [])).toBeNull();
-    expect(loadDraft('ws-1', null)).toBeNull();
+    expect(writeDraft('user-1', 'ws-1', null, 'hello world', [])).toBeNull();
+    expect(loadDraft('user-1', 'ws-1', null)).toBeNull();
     expect(warnSpy).toHaveBeenCalledWith(
       'Failed to persist draft',
       expect.any(DOMException)
@@ -250,13 +319,13 @@ describe('use-draft-persistence', () => {
       />
     );
 
-    expect(loadDraft('ws-1', 'thread-1')).toBeNull();
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')).toBeNull();
 
     act(() => {
       unmount();
     });
 
-    expect(loadDraft('ws-1', 'thread-1')).toEqual({
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')).toEqual({
       text: 'typed but not yet debounced',
       attachments: [],
       savedAt: expect.any(Number),
@@ -273,118 +342,118 @@ describe('use-draft-persistence', () => {
       />,
     );
 
-    expect(loadDraft('ws-1', null)).toBeNull();
+    expect(loadDraft('user-1', 'ws-1', null)).toBeNull();
 
     act(() => {
       unmount();
     });
 
-    expect(loadDraft('ws-1', null)).toBeNull();
+    expect(loadDraft('user-1', 'ws-1', null)).toBeNull();
   });
 
   it('keeps delivery backups separate from normal drafts', () => {
-    writeDeliveryDraft('ws-1', 'thread-1', 'client-1', 'in flight', [], null);
+    writeDeliveryDraft('user-1', 'ws-1', 'thread-1', 'client-1', 'in flight', [], null);
 
-    expect(loadDraft('ws-1', 'thread-1')).toBeNull();
-    expect(loadDeliveryDraft('ws-1', 'thread-1')).toMatchObject({
+    expect(loadDraft('user-1', 'ws-1', 'thread-1')).toBeNull();
+    expect(loadDeliveryDraft('user-1', 'ws-1', 'thread-1')).toMatchObject({
       text: 'in flight',
       clientMessageId: 'client-1',
       acceptedAt: null,
     });
 
-    const accepted = markDeliveryDraftAccepted('ws-1', 'thread-1', 'client-1');
+    const accepted = markDeliveryDraftAccepted('user-1', 'ws-1', 'thread-1', 'client-1');
     expect(accepted).toMatchObject({
       text: 'in flight',
       clientMessageId: 'client-1',
       acceptedAt: expect.any(Number),
     });
 
-    removeDeliveryDraft('ws-1', 'thread-1', 'client-1');
-    expect(localStorage.getItem(deliveryDraftKey('ws-1', 'thread-1'))).toBeNull();
+    removeDeliveryDraft('user-1', 'ws-1', 'thread-1', 'client-1');
+    expect(localStorage.getItem(deliveryDraftKey('user-1', 'ws-1', 'thread-1'))).toBeNull();
   });
 
   it("only restores, acknowledges and removes the matching tab's delivery backup", () => {
-    rememberDeliverySend('my-send');
-    writeDeliveryDraft('ws', 'thread', 'my-send', 'mine', []);
-    expect(loadOwnDeliveryDraft('ws', 'thread')?.text).toBe('mine');
-    writeDeliveryDraft('ws', 'thread', 'peer-send', 'theirs', []);
-    expect(loadOwnDeliveryDraft('ws', 'thread')).toBeNull();
-    expect(markDeliveryDraftAccepted('ws', 'thread', 'my-send')).toBeNull();
-    removeDeliveryDraft('ws', 'thread', 'my-send');
-    expect(loadDeliveryDraft('ws', 'thread')).toMatchObject({ clientMessageId: 'peer-send', acceptedAt: null });
+    rememberDeliverySend('user-1', 'my-send');
+    writeDeliveryDraft('user-1', 'ws', 'thread', 'my-send', 'mine', []);
+    expect(loadOwnDeliveryDraft('user-1', 'ws', 'thread')?.text).toBe('mine');
+    writeDeliveryDraft('user-1', 'ws', 'thread', 'peer-send', 'theirs', []);
+    expect(loadOwnDeliveryDraft('user-1', 'ws', 'thread')).toBeNull();
+    expect(markDeliveryDraftAccepted('user-1', 'ws', 'thread', 'my-send')).toBeNull();
+    removeDeliveryDraft('user-1', 'ws', 'thread', 'my-send');
+    expect(loadDeliveryDraft('user-1', 'ws', 'thread')).toMatchObject({ clientMessageId: 'peer-send', acceptedAt: null });
   });
 
   it.each(['thread', null])('compares the exact submitted text before removing or replacing draft %s', thread => {
-    writeDraft('ws', thread, ' a ', []);
-    replaceSubmittedDraft('ws', thread, { text: 'a', attachments: [] }, '', []);
-    replaceSubmittedDraft('ws', thread, { text: 'a', attachments: [] }, 'other', []);
-    expect(loadDraft('ws', thread)?.text).toBe(' a ');
-    replaceSubmittedDraft('ws', thread, { text: ' a ', attachments: [] }, 'next', []);
-    expect(loadDraft('ws', thread)?.text).toBe('next');
-    replaceSubmittedDraft('ws', thread, { text: 'next', attachments: [] }, '', []);
-    expect(loadDraft('ws', thread)).toBeNull();
+    writeDraft('user-1', 'ws', thread, ' a ', []);
+    replaceSubmittedDraft('user-1', 'ws', thread, { text: 'a', attachments: [] }, '', []);
+    replaceSubmittedDraft('user-1', 'ws', thread, { text: 'a', attachments: [] }, 'other', []);
+    expect(loadDraft('user-1', 'ws', thread)?.text).toBe(' a ');
+    replaceSubmittedDraft('user-1', 'ws', thread, { text: ' a ', attachments: [] }, 'next', []);
+    expect(loadDraft('user-1', 'ws', thread)?.text).toBe('next');
+    replaceSubmittedDraft('user-1', 'ws', thread, { text: 'next', attachments: [] }, '', []);
+    expect(loadDraft('user-1', 'ws', thread)).toBeNull();
   });
 
   it("keeps another tab's attachment draft on acknowledgement and clears an exact match", () => {
     const file: Attachment = { id: 'a', name: 'report.csv', path: 'uploads/a', status: 'complete' };
     const submitted = { text: 'Review', attachments: [file] };
-    writeDraft('ws', 'thread', submitted.text, submitted.attachments);
-    const peer = writeDraft('ws', 'thread', 'Review', [{ ...file, id: 'b', path: 'uploads/b' }]);
+    writeDraft('user-1', 'ws', 'thread', submitted.text, submitted.attachments);
+    const peer = writeDraft('user-1', 'ws', 'thread', 'Review', [{ ...file, id: 'b', path: 'uploads/b' }]);
 
-    replaceSubmittedDraft('ws', 'thread', submitted, '', []);
-    expect(loadDraft('ws', 'thread')).toEqual(peer);
+    replaceSubmittedDraft('user-1', 'ws', 'thread', submitted, '', []);
+    expect(loadDraft('user-1', 'ws', 'thread')).toEqual(peer);
 
-    writeDraft('ws', 'thread', 'Review', [{ ...file, previewUrl: 'blob:restored' }]);
-    replaceSubmittedDraft('ws', 'thread', submitted, '', []);
-    expect(loadDraft('ws', 'thread')).toBeNull();
+    writeDraft('user-1', 'ws', 'thread', 'Review', [{ ...file, previewUrl: 'blob:restored' }]);
+    replaceSubmittedDraft('user-1', 'ws', 'thread', submitted, '', []);
+    expect(loadDraft('user-1', 'ws', 'thread')).toBeNull();
   });
 
   it("preserves the other tab's newer new-chat draft when cancelling a pending save", () => {
-    writeDraft('ws', null, 'newer', []);
+    writeDraft('user-1', 'ws', null, 'newer', []);
     const page = render(<DraftSaveThenClear workspaceId="ws" threadId={null} text="sent" attachments={[]} />);
     page.unmount();
-    expect(loadDraft('ws', null)?.text).toBe('newer');
+    expect(loadDraft('user-1', 'ws', null)?.text).toBe('newer');
   });
 
   it.each([false, true])('clears its saved prefix on submit unless a peer replaced it: %s', peerEdited => {
     vi.useFakeTimers();
-    const { result, unmount } = renderHook(() => useDraftPersistence('ws', null));
+    const { result, unmount } = renderHook(() => useDraftPersistence('user-1', 'ws', null));
     act(() => {
       result.current.saveDraft('first', []);
       vi.advanceTimersByTime(500);
       result.current.saveDraft('first and last', []);
     });
-    expect(loadDraft('ws', null)?.text).toBe('first');
-    if (peerEdited) writeDraft('ws', null, 'from another tab', []);
+    expect(loadDraft('user-1', 'ws', null)?.text).toBe('first');
+    if (peerEdited) writeDraft('user-1', 'ws', null, 'from another tab', []);
     act(() => result.current.clearDraft({ text: 'first and last', attachments: [] }));
     unmount();
-    expect(loadDraft('ws', null)?.text ?? null).toBe(peerEdited ? 'from another tab' : null);
+    expect(loadDraft('user-1', 'ws', null)?.text ?? null).toBe(peerEdited ? 'from another tab' : null);
   });
 
   it('removes a restored draft edited and submitted before its first debounced write', () => {
-    writeDraft('ws', null, 'restored', []);
-    const { result } = renderHook(() => useDraftPersistence('ws', null));
+    writeDraft('user-1', 'ws', null, 'restored', []);
+    const { result } = renderHook(() => useDraftPersistence('user-1', 'ws', null));
     act(() => {
       result.current.saveDraft('restored', []);
       result.current.saveDraft('restored with edits', []);
       result.current.clearDraft({ text: 'restored with edits', attachments: [] });
     });
-    expect(loadDraft('ws', null)).toBeNull();
+    expect(loadDraft('user-1', 'ws', null)).toBeNull();
   });
 
   it("checks attachments on both the submitted and last saved new-chat drafts", () => {
     const mine: Attachment = { id: 'a', name: 'report.csv', path: 'uploads/a', status: 'complete' };
-    const { result, unmount } = renderHook(() => useDraftPersistence('ws', null));
+    const { result, unmount } = renderHook(() => useDraftPersistence('user-1', 'ws', null));
     act(() => {
       result.current.saveDraft('Review', [mine]);
       result.current.flushSave();
     });
-    const peer = writeDraft('ws', null, 'Review', [{ ...mine, id: 'b', path: 'uploads/b' }]);
+    const peer = writeDraft('user-1', 'ws', null, 'Review', [{ ...mine, id: 'b', path: 'uploads/b' }]);
     act(() => {
       result.current.saveDraft('Review', [mine]);
       result.current.clearDraft({ text: 'Review', attachments: [mine] });
     });
     unmount();
-    expect(loadDraft('ws', null)).toEqual(peer);
+    expect(loadDraft('user-1', 'ws', null)).toEqual(peer);
   });
 });

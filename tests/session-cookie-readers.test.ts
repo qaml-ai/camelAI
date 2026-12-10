@@ -13,6 +13,8 @@ const ALLOWED = new Set([
   "src/lib/auth.server.ts",
   "src/lib/cookies.server.ts",
   "src/routes/api/auth.logout.ts",
+  // Email verification compares only the signed-in user, never its org/workspace.
+  "src/routes/api/auth.verify-email.ts",
   "workers/main/src/cookies.ts",
   "workers/main/src/helpers/auth.ts",
   // Private-app sign-in targets the app's org from its own state, never the session's.

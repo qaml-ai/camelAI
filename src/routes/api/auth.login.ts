@@ -1,16 +1,8 @@
-import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from "./+types/auth.login";
 import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
-import { createSessionCookieHeader } from "@/lib/cookies.server";
 import { type AuthEnv } from "@/lib/auth-helpers";
-import {
-  getUserByEmail,
-  checkUserOrphaned,
-  handleOrphanedUserLogin,
-  getUserOrgs,
-  listUserWorkspaces,
-  createSession,
-} from "@/lib/auth-do";
+import { getUserByEmail } from "@/lib/auth-do";
+import { completePasswordLogin } from "@/lib/login-destination.server";
 import { getBanForEmail } from "@/lib/ban.server";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
@@ -72,58 +64,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       return Response.json({ error: "Invalid credentials" }, { status: 401 });
     }
 
-    const isOrphaned = await checkUserOrphaned(authEnv, userResult.userId);
-
-    let orgId: string;
-    let workspaceId: string | null = null;
-
-    if (isOrphaned) {
-      const result = await handleOrphanedUserLogin(authEnv, userResult.userId);
-      if (!result) {
-        return Response.json(
-          { error: "Failed to create organization" },
-          { status: 500 },
-        );
-      }
-      orgId = result.org.id;
-      workspaceId = result.workspace.id;
-    } else {
-      const orgs = await getUserOrgs(authEnv, userResult.userId);
-      if (orgs.length === 0) {
-        return Response.json(
-          { error: "User has no organizations" },
-          { status: 400 },
-        );
-      }
-      orgId = orgs[0].org_id;
-      const workspaces = await listUserWorkspaces(
-        authEnv,
-        userResult.userId,
-        orgId,
-      );
-      workspaceId = workspaces[0]?.id ?? null;
-    }
-
-    const { signedToken } = await createSession(
-      authEnv,
-      userResult.userId,
-      orgId,
-      workspaceId,
-      {
-        name: userResult.user.name,
-        email: userResult.user.email,
-      },
-    );
-
-    return Response.json(
-      { success: true },
-      {
-        headers: {
-          ...tabWorkspaceHeaders(orgId, workspaceId),
-          "Set-Cookie": createSessionCookieHeader(signedToken, request),
-        },
-      },
-    );
+    return await completePasswordLogin(request, authEnv, userResult);
   } catch (error) {
     console.error("Login error:", error);
     return Response.json({ error: "Login failed" }, { status: 500 });

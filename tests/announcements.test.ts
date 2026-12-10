@@ -11,6 +11,29 @@ import {
 } from "@/lib/announcements";
 import { ANNOUNCEMENT_DIALOG_ATTRIBUTE, isOtherDialogOpen } from "@/lib/announcement-dialog-guard";
 import { COMPOSER_PREFILL_MAX_AGE_MS, consumeComposerPrefill, stageComposerPrefill } from "@/lib/composer-prefill.client";
+import { action as markSeen } from "@/routes/api/announcements";
+
+const markAnnouncementSeen = vi.fn();
+vi.mock("@/lib/auth.server", () => ({
+  getSession: async () => ({ session: { user_id: "session-user" } }),
+  getAuthEnv: () => ({ USER: { idFromName: String, get: () => ({ markAnnouncementSeen }) } }),
+}));
+
+describe("announcement dismissal", () => {
+  it.each([undefined, "rendered-user"])("rejects userId %s before writing", async userId => {
+    const request = new Request("https://camel.test/api/announcements", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: ANNOUNCEMENTS[0].id, userId }),
+    });
+    const context = { cloudflare: { env: {} } } as Parameters<typeof markSeen>[0]["context"];
+    const response = await markSeen({ request, context, params: {}, url: new URL(request.url), pattern: "/api/announcements" });
+    expect(response.status).toBe(409);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.json()).toMatchObject({ code: "tab_user_changed" });
+    expect(markAnnouncementSeen).not.toHaveBeenCalled();
+  });
+});
 
 describe("announcement registry", () => {
   it("has unique stable IDs and is ordered newest first", () => {

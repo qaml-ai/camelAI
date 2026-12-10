@@ -120,7 +120,7 @@ describe("/api/announcements", () => {
     expect(initial.headers.get("Cache-Control")).toBe("no-store");
     expect(await initial.json()).toEqual(selected);
 
-    const markSeen = post(JSON.stringify({ id: announcement.id }));
+    const markSeen = post(JSON.stringify({ id: announcement.id, userId }));
     const response = await requestRoute(firstDevice, markSeen);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
@@ -177,7 +177,7 @@ describe("/api/announcements", () => {
   it("rejects unknown IDs and malformed JSON without recording anything", async () => {
     const userId = await createAccount();
     const token = await signSession(userId);
-    for (const body of ['{"id":"unknown-release"}', "{", "null", '{"id":42}']) {
+    for (const body of [JSON.stringify({ id: "unknown-release", userId }), "{", "null", JSON.stringify({ id: 42, userId })]) {
       const response = await requestRoute(token, post(body));
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ error: "Unknown announcement" });

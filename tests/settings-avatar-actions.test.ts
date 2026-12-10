@@ -23,10 +23,12 @@ vi.mock("@/lib/auth-do", () => ({
 }));
 
 const profileRoute = await import("@/routes/_app.settings.profile");
+const orgRoute = await import("@/routes/_app.settings.organization.general");
 const workspaceRoute = await import("@/routes/_app.settings.workspace.general");
 
-function postForm(entries: Record<string, string>) {
+function postForm(entries: Record<string, string>, scopeUserId: string | null = "user_1", headers?: HeadersInit) {
   const formData = new FormData();
+  if (scopeUserId !== null) formData.set("scopeUserId", scopeUserId);
   formData.set("scopeOrgId", "org_1");
   formData.set("scopeWorkspaceId", "workspace_1");
   for (const [key, value] of Object.entries(entries)) {
@@ -35,6 +37,7 @@ function postForm(entries: Record<string, string>) {
   return new Request("https://camelai.com/settings", {
     method: "POST",
     body: formData,
+    headers,
   });
 }
 
@@ -53,6 +56,38 @@ describe("settings avatar action intents", () => {
     });
     updateUserMock.mockResolvedValue({});
     updateWorkspaceMock.mockResolvedValue({});
+  });
+
+  it.each([null, "other-user"])("refuses headerless native forms rendered for %s before writing", async scopeUserId => {
+    for (const action of [profileRoute.action, workspaceRoute.action, orgRoute.action]) {
+      const result = await action({
+        request: postForm({ name: "Changed" }, scopeUserId),
+        context: {}, params: {},
+      } as never);
+      expect(result).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
+    }
+    expect(updateUserMock).not.toHaveBeenCalled();
+    expect(updateWorkspaceMock).not.toHaveBeenCalled();
+    expect(getAuthEnvMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a stale profile SSO link before minting its link cookie", async () => {
+    const origin = "https://camelai.com";
+    getEnvMock.mockReturnValue({ WORKER_BASE_URL: origin });
+    const { action } = await import("@/routes/api/auth.enterprise-oidc.link");
+    const result = await action({
+      request: postForm({ org_id: "org_1" }, "previous-user", { Origin: origin }),
+      context: {}, params: {},
+    } as never);
+    expect(result).toMatchObject({ init: { status: 409 }, data: { code: "stale_scope" } });
+  });
+
+  it("accepts the matching header on a profile POST without a body scope", async () => {
+    const result = await profileRoute.action({
+      request: postForm({ intent: "updateProfile", name: "Updated" }, null, { "X-Camel-User": "user_1" }), context: {}, params: {},
+    } as never);
+    expect(result).toMatchObject({ success: true });
+    expect(updateUserMock).toHaveBeenCalledWith(authEnv, "user_1", { name: "Updated" });
   });
 
   it("updates only the profile avatar without requiring a name", async () => {

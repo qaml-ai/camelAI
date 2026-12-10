@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { Attachment } from '@/components/attachment-list';
 
-const DRAFT_PREFIX = 'draft:';
-const DELIVERY_DRAFT_PREFIX = 'delivery-draft:';
+const DRAFT_PREFIX = 'draft-v2:';
+const LEGACY_OWNER_KEY = 'camelai:legacy-drafts-owner';
 const MAX_DRAFTS = 50;
 
 export function isComposerVisiblyEmpty(text: string, attachments: readonly Attachment[]): boolean {
@@ -36,24 +36,32 @@ export interface DeliveryDraftData extends DraftData {
   acceptedAt: number | null;
 }
 
-function getStorage(): Storage | null {
-  if (typeof window === 'undefined') {
+// Pre-deploy drafts have no owner: they belong to the first account that uses
+// drafts in this browser afterwards, and no other account reads or removes them.
+function getStorage(userId: string | null | undefined): Storage | null {
+  if (!userId || typeof window === 'undefined') {
     return null;
   }
 
   try {
-    return window.localStorage;
+    const storage = window.localStorage;
+    try {
+      if (storage.getItem(LEGACY_OWNER_KEY) === null) storage.setItem(LEGACY_OWNER_KEY, userId);
+    } catch {
+      // Scoped drafts remain readable when the browser is at its storage quota.
+    }
+    return storage;
   } catch {
     return null;
   }
 }
 
-export function draftKey(workspaceId: string, threadId: string | null): string {
-  return `${DRAFT_PREFIX}${workspaceId}:${threadId ?? 'new'}`;
+export function draftKey(userId: string, workspaceId: string, threadId: string | null): string {
+  return `${DRAFT_PREFIX}${encodeURIComponent(userId)}:${encodeURIComponent(workspaceId)}:${encodeURIComponent(threadId ?? 'new')}`;
 }
 
-export function deliveryDraftKey(workspaceId: string, threadId: string | null): string {
-  return `${DELIVERY_DRAFT_PREFIX}${workspaceId}:${threadId ?? 'new'}`;
+export function deliveryDraftKey(userId: string, workspaceId: string, threadId: string | null): string {
+  return `delivery-${draftKey(userId, workspaceId, threadId)}`;
 }
 
 export function serializeAttachments(attachments: Attachment[]): SerializedAttachment[] {
@@ -171,12 +179,13 @@ function parseDeliveryDraft(raw: string): DeliveryDraftData | null {
   return { ...draft, clientMessageId, acceptedAt };
 }
 
-function evictOldDrafts(storage: Storage, maxDrafts: number) {
+/** Caps one account's drafts; never touches another account's. */
+function evictOldDrafts(storage: Storage, userId: string, maxDrafts: number) {
   const drafts: Array<{ key: string; savedAt: number }> = [];
+  const ownPrefix = `${DRAFT_PREFIX}${encodeURIComponent(userId)}:`;
 
-  for (let index = 0; index < storage.length; index += 1) {
-    const key = storage.key(index);
-    if (!key?.startsWith(DRAFT_PREFIX)) {
+  for (const key of Object.keys(storage)) {
+    if (!key.startsWith(ownPrefix)) {
       continue;
     }
 
@@ -207,19 +216,35 @@ function evictOldDrafts(storage: Storage, maxDrafts: number) {
   }
 }
 
+function readScopedDraft(storage: Storage, key: string, legacyKey: string, userId: string) {
+  const scoped = storage.getItem(key);
+  if (scoped !== null || storage.getItem(LEGACY_OWNER_KEY) !== userId) return scoped;
+  const legacy = storage.getItem(legacyKey);
+  if (legacy !== null) {
+    try {
+      storage.setItem(key, legacy);
+      storage.removeItem(legacyKey);
+    } catch {
+      // Keep the original available if there is no room to copy it.
+    }
+  }
+  return legacy;
+}
+
 export function loadDraft(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined,
   threadId: string | null
 ): DraftData | null {
-  const storage = getStorage();
-  if (!storage || !workspaceId) {
+  const storage = getStorage(userId);
+  if (!userId || !workspaceId || !storage) {
     return null;
   }
 
-  const key = draftKey(workspaceId, threadId);
+  const key = draftKey(userId, workspaceId, threadId);
 
   try {
-    const raw = storage.getItem(key);
+    const raw = readScopedDraft(storage, key, `draft:${workspaceId}:${threadId ?? 'new'}`, userId);
     if (!raw) {
       return null;
     }
@@ -238,17 +263,18 @@ export function loadDraft(
 }
 
 export function writeDraft(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined,
   threadId: string | null,
   text: string,
   attachments: Attachment[]
 ): DraftData | null {
-  const storage = getStorage();
-  if (!storage || !workspaceId) {
+  const storage = getStorage(userId);
+  if (!userId || !workspaceId || !storage) {
     return null;
   }
 
-  const key = draftKey(workspaceId, threadId);
+  const key = draftKey(userId, workspaceId, threadId);
   const serializedAttachments = serializeAttachments(attachments);
   if (!text.trim() && serializedAttachments.length === 0) {
     storage.removeItem(key);
@@ -263,7 +289,7 @@ export function writeDraft(
 
   try {
     storage.setItem(key, JSON.stringify(draft));
-    evictOldDrafts(storage, MAX_DRAFTS);
+    evictOldDrafts(storage, userId, MAX_DRAFTS);
     return draft;
   } catch (error) {
     console.warn('Failed to persist draft', error);
@@ -271,13 +297,17 @@ export function writeDraft(
   }
 }
 
-export function removeDraft(workspaceId: string | null | undefined, threadId: string | null) {
-  const storage = getStorage();
-  if (!storage || !workspaceId) {
+export function removeDraft(
+  userId: string | null | undefined,
+  workspaceId: string | null | undefined,
+  threadId: string | null,
+) {
+  const storage = getStorage(userId);
+  if (!userId || !workspaceId || !storage) {
     return;
   }
 
-  storage.removeItem(draftKey(workspaceId, threadId));
+  storage.removeItem(draftKey(userId, workspaceId, threadId));
 }
 
 type DraftContent = { text: string; attachments: Attachment[] };
@@ -290,40 +320,48 @@ export function draftsMatch(left: DraftContent, right: DraftContent): boolean {
 
 /** An acknowledgement can arrive after another tab edited the shared draft. */
 export function replaceSubmittedDraft(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined, threadId: string | null,
   submitted: DraftContent, text: string, attachments: Attachment[],
 ) {
-  const stored = loadDraft(workspaceId, threadId);
+  const stored = loadDraft(userId, workspaceId, threadId);
   if (stored && draftsMatch(stored, submitted)) {
-    writeDraft(workspaceId, threadId, text, attachments);
+    writeDraft(userId, workspaceId, threadId, text, attachments);
   }
 }
 
 // Browser sends populate this set. Ownership survives a chat component remount
 // in this tab, and is never copied to another tab through storage.
 const sentDeliveryIds = new Set<string>();
-export function rememberDeliverySend(clientMessageId: string) {
-  sentDeliveryIds.add(clientMessageId);
+export function rememberDeliverySend(userId: string | null | undefined, clientMessageId: string) {
+  if (!userId) return;
+  getStorage(userId);
+  sentDeliveryIds.add(`${encodeURIComponent(userId)}:${clientMessageId}`);
 }
 
-export function loadOwnDeliveryDraft(workspaceId: string, threadId: string | null) {
-  const draft = loadDeliveryDraft(workspaceId, threadId);
-  return draft && sentDeliveryIds.has(draft.clientMessageId) ? draft : null;
+export function loadOwnDeliveryDraft(
+  userId: string | null | undefined,
+  workspaceId: string,
+  threadId: string | null,
+) {
+  const draft = loadDeliveryDraft(userId, workspaceId, threadId);
+  return draft && userId && sentDeliveryIds.has(`${encodeURIComponent(userId)}:${draft.clientMessageId}`) ? draft : null;
 }
 
 export function loadDeliveryDraft(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined,
   threadId: string | null
 ): DeliveryDraftData | null {
-  const storage = getStorage();
-  if (!storage || !workspaceId) {
+  const storage = getStorage(userId);
+  if (!userId || !workspaceId || !storage) {
     return null;
   }
 
-  const key = deliveryDraftKey(workspaceId, threadId);
+  const key = deliveryDraftKey(userId, workspaceId, threadId);
 
   try {
-    const raw = storage.getItem(key);
+    const raw = readScopedDraft(storage, key, `delivery-draft:${workspaceId}:${threadId ?? 'new'}`, userId);
     if (!raw) {
       return null;
     }
@@ -342,6 +380,7 @@ export function loadDeliveryDraft(
 }
 
 export function writeDeliveryDraft(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined,
   threadId: string | null,
   clientMessageId: string,
@@ -349,12 +388,12 @@ export function writeDeliveryDraft(
   attachments: Attachment[],
   acceptedAt: number | null = null
 ): DeliveryDraftData | null {
-  const storage = getStorage();
-  if (!storage || !workspaceId || !clientMessageId) {
+  const storage = getStorage(userId);
+  if (!userId || !workspaceId || !storage || !clientMessageId) {
     return null;
   }
 
-  const key = deliveryDraftKey(workspaceId, threadId);
+  const key = deliveryDraftKey(userId, workspaceId, threadId);
   const serializedAttachments = serializeAttachments(attachments);
   if (!text.trim() && serializedAttachments.length === 0) {
     storage.removeItem(key);
@@ -379,16 +418,18 @@ export function writeDeliveryDraft(
 }
 
 export function markDeliveryDraftAccepted(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined,
   threadId: string | null,
   clientMessageId: string
 ): DeliveryDraftData | null {
-  const draft = loadDeliveryDraft(workspaceId, threadId);
+  const draft = loadDeliveryDraft(userId, workspaceId, threadId);
   if (!draft || draft.clientMessageId !== clientMessageId) {
     return null;
   }
 
   return writeDeliveryDraft(
+    userId,
     workspaceId,
     threadId,
     clientMessageId,
@@ -399,19 +440,24 @@ export function markDeliveryDraftAccepted(
 }
 
 export function removeDeliveryDraft(
+  userId: string | null | undefined,
   workspaceId: string | null | undefined,
   threadId: string | null,
   clientMessageId: string,
 ) {
-  const storage = getStorage();
-  if (!storage || !workspaceId || loadDeliveryDraft(workspaceId, threadId)?.clientMessageId !== clientMessageId) {
+  const storage = getStorage(userId);
+  if (!userId || !workspaceId || !storage || loadDeliveryDraft(userId, workspaceId, threadId)?.clientMessageId !== clientMessageId) {
     return;
   }
 
-  storage.removeItem(deliveryDraftKey(workspaceId, threadId));
+  storage.removeItem(deliveryDraftKey(userId, workspaceId, threadId));
 }
 
-export function useDraftPersistence(workspaceId: string | undefined, threadId: string | null) {
+export function useDraftPersistence(
+  userId: string | null | undefined,
+  workspaceId: string | undefined,
+  threadId: string | null,
+) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSave = useRef<(() => void) | null>(null);
   const lastSaved = useRef<{ key: string; draft: DraftData } | null>(null);
@@ -429,13 +475,13 @@ export function useDraftPersistence(workspaceId: string | undefined, threadId: s
   }, [cancelSave]);
 
   const saveDraft = useCallback((text: string, attachments: Attachment[]) => {
-    if (!workspaceId) {
+    if (!userId || !workspaceId) {
       return;
     }
 
     cancelSave();
-    const storage = getStorage();
-    const key = draftKey(workspaceId, threadId);
+    const storage = getStorage(userId);
+    const key = draftKey(userId, workspaceId, threadId);
     const before = storage?.getItem(key);
     // A restored draft can be edited again before its first debounce fires.
     const restored = before ? parseDraft(before) : null;
@@ -443,26 +489,26 @@ export function useDraftPersistence(workspaceId: string | undefined, threadId: s
     pendingSave.current = () => {
       // Another tab can save between the keystroke and this debounce (or unmount).
       if (storage?.getItem(key) !== before) return;
-      const saved = writeDraft(workspaceId, threadId, text, attachments);
+      const saved = writeDraft(userId, workspaceId, threadId, text, attachments);
       if (saved) lastSaved.current = { key, draft: saved };
       else if (!storage?.getItem(key)) lastSaved.current = null;
     };
     timerRef.current = setTimeout(flushSave, 500);
-  }, [threadId, workspaceId, cancelSave, flushSave]);
+  }, [userId, threadId, workspaceId, cancelSave, flushSave]);
 
   const clearDraft = useCallback((submitted: DraftContent) => {
     cancelSave();
-    if (!workspaceId) return;
-    const key = draftKey(workspaceId, threadId);
-    const stored = loadDraft(workspaceId, threadId);
+    if (!userId || !workspaceId) return;
+    const key = draftKey(userId, workspaceId, threadId);
+    const stored = loadDraft(userId, workspaceId, threadId);
     if (stored && (draftsMatch(stored, submitted) ||
         (lastSaved.current?.key === key && draftsMatch(stored, lastSaved.current.draft)))) {
-      removeDraft(workspaceId, threadId);
+      removeDraft(userId, workspaceId, threadId);
     }
     lastSaved.current = null;
-  }, [cancelSave, threadId, workspaceId]);
+  }, [cancelSave, userId, threadId, workspaceId]);
 
-  useEffect(() => flushSave, [threadId, workspaceId, flushSave]);
+  useEffect(() => flushSave, [userId, threadId, workspaceId, flushSave]);
 
   return { saveDraft, flushSave, cancelSave, clearDraft };
 }

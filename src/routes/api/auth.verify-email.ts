@@ -1,7 +1,7 @@
 import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { AppLoadContext } from "react-router";
 import { getEnv } from "@/lib/cloudflare.server";
-import { createSessionCookieHeader } from "@/lib/cookies.server";
+import { createSessionCookieHeader, getSignedSessionFromRequest } from "@/lib/cookies.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
 import {
   createSession,
@@ -10,6 +10,7 @@ import {
 } from "@/lib/auth-do";
 import { getBanForEmail } from "@/lib/ban.server";
 import { validateEmailVerificationToken } from "@/lib/email-verification-token";
+import { invitationVerificationPath } from "@/lib/email-verification.server";
 
 function redirectWithParams(
   request: Request,
@@ -70,6 +71,15 @@ export async function loader({
 
   await userStub.markEmailVerified();
 
+  const next = invitationVerificationPath(url.searchParams.get("next"));
+  const session = await getSignedSessionFromRequest(request, env.TOKEN_SIGNING_SECRET);
+  if (session && session.user_id !== payload.user_id) {
+    return redirectWithParams(request, "/login", {
+      emailVerified: "1",
+      ...(next ? { redirect: next } : {}),
+    });
+  }
+
   const authEnv = getAuthEnv(env);
   const orgs = await getUserOrgs(authEnv, payload.user_id);
   if (orgs.length === 0) {
@@ -89,9 +99,7 @@ export async function loader({
     { name: profile.name, email: profile.email },
   );
 
-  return redirectWithParams(request, "/onboarding", {
-    emailVerified: "1",
-  }, {
+  return redirectWithParams(request, next ?? "/onboarding", next ? {} : { emailVerified: "1" }, {
     ...tabWorkspaceHeaders(orgId, workspaceId),
     "Set-Cookie": createSessionCookieHeader(signedToken, request),
   });

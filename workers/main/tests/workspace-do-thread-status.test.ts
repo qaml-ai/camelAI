@@ -49,6 +49,8 @@ type WorkspaceStatusStub = DurableObjectStub<{
   >;
 }>;
 
+const allowStatusStream = async () => true;
+
 const testEmail = () =>
   `workspace-status-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`;
 
@@ -61,6 +63,7 @@ type StatusFrame = Record<string, unknown>;
 function readStatusStream(response: Response): {
   frames: StatusFrame[];
   comments: string[];
+  closed: Promise<void>;
   cancel: () => Promise<void>;
 } {
   const reader = response
@@ -68,7 +71,7 @@ function readStatusStream(response: Response): {
     .getReader();
   const frames: StatusFrame[] = [];
   const comments: string[] = [];
-  void (async () => {
+  const closed = (async () => {
     let buffer = "";
     try {
       for (;;) {
@@ -93,7 +96,7 @@ function readStatusStream(response: Response): {
       // Cancelling the reader is how these tests end a stream.
     }
   })();
-  return { frames, comments, cancel: () => reader.cancel() };
+  return { frames, comments, closed, cancel: () => reader.cancel() };
 }
 
 async function waitForFrames(
@@ -450,7 +453,7 @@ describe("WorkspaceDO thread status", () => {
       activityAt: 4242,
     });
 
-    const response = await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal);
+    const response = await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe(
       "text/event-stream; charset=utf-8",
@@ -488,10 +491,10 @@ describe("WorkspaceDO thread status", () => {
     const threadId = crypto.randomUUID();
 
     const first = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
     const second = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
 
     try {
@@ -544,7 +547,7 @@ describe("WorkspaceDO thread status", () => {
       );
     });
     const stream = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
     try {
       await waitForFrames(stream.frames, 1);
@@ -557,7 +560,7 @@ describe("WorkspaceDO thread status", () => {
   it("closes the internal socket when the SSE reader cancels", async () => {
     const workspaceStub = await createWorkspaceStatusStub();
     const stream = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
     await waitForFrames(stream.frames, 1);
     await stream.cancel();
@@ -576,7 +579,7 @@ describe("WorkspaceDO thread status", () => {
     const threadId = crypto.randomUUID();
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const stream = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
     try {
       await waitForFrames(stream.frames, 1);
@@ -608,7 +611,7 @@ describe("WorkspaceDO thread status", () => {
     });
     expect(legacyResponse.status).toBe(200);
     const legacy = readStatusStream(legacyResponse);
-    const current = readStatusStream(await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal));
+    const current = readStatusStream(await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream));
     const threadId = crypto.randomUUID();
     try {
       await waitForFrames(legacy.frames, 1);
@@ -629,10 +632,52 @@ describe("WorkspaceDO thread status", () => {
       headers: { 'content-type': 'text/event-stream; charset=utf-8' },
     });
     const fetch = vi.fn(async () => original);
-    const response = await bridgeWorkspaceStatusStream({ fetch }, new AbortController().signal);
-    expect(response).toBe(original);
+    const response = await bridgeWorkspaceStatusStream({ fetch }, new AbortController().signal, allowStatusStream);
+    expect(response.headers.get("content-type")).toBe(original.headers.get("content-type"));
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(await response.text()).toContain('thread_status_snapshot');
+  });
+
+  it.each(["denied", "error"])("reauthorizes every minute and closes the socket when the check returns %s", async reason => {
+    const workspace = await createWorkspaceStatusStub();
+    const reauthorize = vi.fn(async () => true);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const stream = readStatusStream(await bridgeWorkspaceStatusStream(workspace, new AbortController().signal, reauthorize));
+    try {
+      await waitForFrames(stream.frames, 1);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reauthorize).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reauthorize).toHaveBeenCalledOnce();
+      await workspace.recordThreadStreaming("still-visible", true);
+      await waitForFrames(stream.frames, 2);
+      if (reason === "error") reauthorize.mockRejectedValueOnce(new Error("unavailable"));
+      else reauthorize.mockResolvedValueOnce(false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await stream.closed;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(reauthorize).toHaveBeenCalledTimes(2);
+    } finally {
+      await stream.cancel().catch(() => {});
+      vi.useRealTimers();
+    }
+  });
+
+  it("also cancels the legacy SSE upstream on revocation", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const cancel = vi.fn();
+    const legacy = new Response(new ReadableStream({ cancel }), { headers: { "content-type": "text/event-stream" } });
+    const stream = readStatusStream(await bridgeWorkspaceStatusStream(
+      { fetch: async () => legacy }, new AbortController().signal, async () => false,
+    ));
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await stream.closed;
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      await stream.cancel().catch(() => {});
+      vi.useRealTimers();
+    }
   });
 
   it("closes the internal socket when an SSE reader stops draining", async () => {
@@ -640,7 +685,7 @@ describe("WorkspaceDO thread status", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     let response: Response | undefined;
     try {
-      response = await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal);
+      response = await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream);
       // Leave the snapshot write pending, as a disconnected buffering proxy can.
       await new Promise((resolve) => setTimeout(resolve, 20));
       await vi.advanceTimersByTimeAsync(50_000);
@@ -782,7 +827,7 @@ describe("WorkspaceDO thread status", () => {
     const threadId = crypto.randomUUID();
 
     const stream = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
     await waitForFrames(stream.frames, 1);
     expect(stream.frames[0]).toMatchObject({
@@ -811,7 +856,7 @@ describe("WorkspaceDO thread status", () => {
 
   it("lets the old DO retirement sweep close restored bridge sockets on rollback", async () => {
     const workspaceStub = await createWorkspaceStatusStub();
-    const response = await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal);
+    const response = await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream);
     const reader = response.body!.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toContain('thread_status_snapshot');
     await evictDurableObject(workspaceStub, { webSockets: "hibernate" });
@@ -879,7 +924,7 @@ describe("WorkspaceDO thread status", () => {
     await workspaceStub.recordThreadStreaming(threadId, true);
 
     const stream = readStatusStream(
-      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal),
+      await bridgeWorkspaceStatusStream(workspaceStub, new AbortController().signal, allowStatusStream),
     );
     const frames = stream.frames;
     await waitForFrames(frames, 1);

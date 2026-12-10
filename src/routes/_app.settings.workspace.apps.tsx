@@ -96,6 +96,9 @@ export async function action({ request, context }: Route.ActionArgs) {
       if (!script) {
         return { error: 'App not found or you do not have permission to delete it' };
       }
+      if (!authContext.workspaces.some((ws) => ws.id === script.workspace_id && ws.access_level === 'full')) {
+        return Response.json({ error: 'Forbidden' }, { status: 403 });
+      }
 
       await deleteDeployedAppRuntime(env, {
         scriptName,
@@ -103,12 +106,16 @@ export async function action({ request, context }: Route.ActionArgs) {
       });
 
       // Delete from database and KV index
-      await deleteWorkerScript(
+      const deleted = await deleteWorkerScript(
         authEnv,
         authContext.currentOrg.id,
         scriptName,
-        authContext.user.id
+        authContext.user.id,
+        script.app_instance_id ?? null,
       );
+      if (!deleted) {
+        return { error: 'This app changed while it was being deleted. Refresh and try again.' };
+      }
 
       return { success: true };
     } catch (err) {
@@ -151,17 +158,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   // Fetch all scripts from OrgDO
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(authContext.currentOrg.id));
   const scripts = await orgStub.listWorkerScripts();
-  const refreshedScripts = await refreshWorkerScriptCustomDomainStates(
+  const filteredScripts = await refreshWorkerScriptCustomDomainStates(
     env,
     authContext.currentOrg.id,
-    scripts,
+    scripts.filter((script) => filter === 'all-workspaces'
+      ? workspaceNameMap.has(script.workspace_id)
+      : script.workspace_id === workspaceId),
     null
   );
-
-  // Filter based on scope
-  const filteredScripts = filter === 'all-workspaces'
-    ? refreshedScripts
-    : refreshedScripts.filter((s) => s.workspace_id === workspaceId);
 
   const creatorMap = await loadUserProfileSummaries(
     authEnv,

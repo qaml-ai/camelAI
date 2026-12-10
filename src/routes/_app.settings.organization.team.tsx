@@ -365,8 +365,11 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   if (intent === 'updateOrgMemberRole') {
     const userId = formData.get('userId') as string;
-    const role = formData.get('role') as OrgRole;
-    if (!userId || !role) {
+    const role = formData.get('role');
+    if (role !== 'admin' && role !== 'member' && role !== 'viewer') {
+      return { error: 'Valid role is required' };
+    }
+    if (!userId) {
       return { error: 'User ID and role are required' };
     }
     await updateOrgMemberRole(authEnv, orgId, userId, role, actorId);
@@ -511,7 +514,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   return {
     org: authContext.currentOrg,
     members,
-    invitations,
+    invitations: canManageMembers ? invitations : invitations.map((invitation, index) => ({
+      ...invitation,
+      id: `pending-${index}`,
+      invited_by: '',
+    })),
     teamInviteBillingContext:
       getOrgBillingPlan(authContext.currentOrg) === 'team' &&
       authContext.currentOrg.billing_status !== 'enterprise'

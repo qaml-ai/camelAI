@@ -671,11 +671,21 @@ export async function action({ request, context }: Route.ActionArgs) {
   // without loading full auth context.
   const accessStartedAt = Date.now();
   const accessTimings: { session?: number; access?: number } = {};
-  const { orgId, workspaceId, userId, session } =
-    await requireSessionWorkspaceAccess(request, context, undefined, {
+  let access;
+  try {
+    access = await requireSessionWorkspaceAccess(request, context, undefined, {
       requireWrite: true,
       timings: accessTimings,
     });
+  } catch (error) {
+    if (error instanceof Response && error.status === 409) {
+      const body = await error.clone().json<{ code?: string }>().catch(() => null);
+      // Keep the composer mounted so it can restore the submitted draft.
+      if (body?.code === "tab_user_changed") return error;
+    }
+    throw error;
+  }
+  const { orgId, workspaceId, userId, session } = access;
   traceIds.orgId = orgId;
   traceIds.workspaceId = workspaceId;
   traceIds.userId = userId;
@@ -699,11 +709,17 @@ export async function action({ request, context }: Route.ActionArgs) {
   const authEnv = getAuthEnv(env);
 
   const formData = await formDataPromise;
+  const intent = formData.get("intent");
+  const creatingThread = intent === "createThread" || intent === "createThreadAndStart";
   if (formData.has("scopeOrgId") || formData.has("scopeWorkspaceId")) {
     const stale = staleScopeResponse(formData, { orgId, workspaceId });
     if (stale) return Response.json(stale.data, stale.init ?? undefined);
+  } else if (creatingThread) {
+    return Response.json({
+      error: "Not sent. This page is out of date. Copy your message, then reload and try again.",
+      code: "stale_scope",
+    }, { status: 409 });
   }
-  const intent = formData.get("intent");
   recordChatCreateThreadStage(
     env,
     traceContext,
@@ -712,7 +728,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     formStartedAt,
   );
 
-  if (intent === "createThread" || intent === "createThreadAndStart") {
+  if (creatingThread) {
     try {
       const shouldStartAndRedirect = intent === "createThreadAndStart";
       const initialTitle = formStringValue(formData, "initialTitle");

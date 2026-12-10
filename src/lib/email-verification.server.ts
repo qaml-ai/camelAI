@@ -1,4 +1,5 @@
 import type { CloudflareEnv } from "./cloudflare.server";
+import { safeRedirectPath } from "./safe-redirect";
 import {
   resolveAppBaseUrl,
   sendEmailVerificationEmail,
@@ -8,6 +9,11 @@ import {
   createEmailVerificationToken,
   EMAIL_VERIFICATION_TOKEN_TTL_MS,
 } from "./email-verification-token";
+
+export function invitationVerificationPath(next: unknown): string | null {
+  const path = safeRedirectPath(typeof next === "string" ? next : null);
+  return /^\/invitations\/[^/?#]+\/[^/?#]+$/.test(path) ? path : null;
+}
 
 export async function sendUserVerificationEmail(args: {
   env: Pick<
@@ -22,6 +28,7 @@ export async function sendUserVerificationEmail(args: {
   requestUrl: URL;
   userId: string;
   email: string;
+  next?: string | null;
 }): Promise<EmailDeliveryResult> {
   const { env, requestUrl, userId } = args;
   const email = args.email.trim().toLowerCase();
@@ -38,6 +45,8 @@ export async function sendUserVerificationEmail(args: {
   const baseUrl = resolveAppBaseUrl(env, requestUrl);
   const verificationUrl = new URL("/api/auth/verify-email", baseUrl);
   verificationUrl.searchParams.set("token", token);
+  const next = invitationVerificationPath(args.next);
+  if (next) verificationUrl.searchParams.set("next", next);
 
   return sendEmailVerificationEmail({
     env,

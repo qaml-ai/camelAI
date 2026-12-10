@@ -2,6 +2,7 @@ import { isRouteErrorResponse, type HeadersFunction } from "react-router";
 
 export const TAB_ORG_HEADER = "X-Camel-Org";
 export const TAB_WORKSPACE_HEADER = "X-Camel-Workspace";
+export const TAB_USER_HEADER = "X-Camel-User";
 
 export interface TabWorkspace {
   orgId: string;
@@ -22,8 +23,7 @@ export const tabWorkspaceActionHeaders: HeadersFunction = ({ parentHeaders, acti
   return headers;
 };
 
-/** The server refused a write because this tab's workspace is no longer available (409). */
-export function isTabWorkspaceUnavailable(error: unknown): boolean {
+function isTabConflict(error: unknown, code: string): boolean {
   if (!isRouteErrorResponse(error) || error.status !== 409) return false;
   const data: unknown =
     typeof error.data === "string"
@@ -38,6 +38,15 @@ export function isTabWorkspaceUnavailable(error: unknown): boolean {
   return (
     !!data &&
     typeof data === "object" &&
-    (data as { code?: unknown }).code === "tab_workspace_unavailable"
+    (data as { code?: unknown }).code === code
   );
+}
+
+/** The server refused a write because this tab's workspace is no longer available (409). */
+export function isTabWorkspaceUnavailable(error: unknown): boolean {
+  return isTabConflict(error, "tab_workspace_unavailable");
+}
+
+export function isTabUserChanged(error: unknown): boolean {
+  return isTabConflict(error, "tab_user_changed");
 }

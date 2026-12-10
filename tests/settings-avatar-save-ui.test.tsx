@@ -59,6 +59,7 @@ vi.mock("react-router", async () => {
   return {
     Form: ({ children, ...props }: { children?: ReactNode; [key: string]: unknown }) =>
       React.createElement("form", props, children),
+    useRouteLoaderData: () => ({ authState: { user } }),
     useActionData: () => actionDataState.current,
     useFetcher: () => fetcherState.current,
     useNavigation: () => ({ state: "idle" }),
@@ -117,6 +118,7 @@ describe("settings avatar modal saves", () => {
 
   it("submits and previews a profile avatar when the modal Save is pressed", async () => {
     const { container, rerender } = render(<ProfileForm user={user} />);
+    expect(new FormData(container.querySelector("form")!).get("scopeUserId")).toBe(user.id);
     const formSubmit = vi.fn((event: Event) => event.preventDefault());
     container.querySelector("form")?.addEventListener("submit", formSubmit);
 
@@ -270,7 +272,7 @@ it("posts the rendered General scope and keeps the edited fields after a stale r
   fireEvent.change(name, { target: { value: "Draft rename" } });
   const sent = new FormData(view.container.querySelector("form")!);
   expect(Object.fromEntries(sent)).toMatchObject({
-    scopeOrgId: workspace.org_id, scopeWorkspaceId: workspace.id, name: "Draft rename",
+    scopeUserId: user.id, scopeOrgId: workspace.org_id, scopeWorkspaceId: workspace.id, name: "Draft rename",
   });
   const error = "Not saved. This page is out of date. Reload it and try again.";
   resetActionData({ code: "stale_scope", error });

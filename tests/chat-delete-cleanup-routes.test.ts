@@ -104,12 +104,12 @@ describe("chat delete cleanup routes", () => {
     );
   });
 
-  it("does not remove org group memberships when settings delete is a no-op", async () => {
+  it("refuses a thread outside the submitted workspace without removing group memberships", async () => {
     deleteThreadMock.mockResolvedValue(false);
 
-    await expect(settingsChatsRoute.action(makeDeleteArgs())).resolves.toEqual({
-      error: "Thread not found",
-    });
+    const response = await settingsChatsRoute.action(makeDeleteArgs()) as Response;
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Forbidden" });
     expect(removeDeletedThreadFromOrgGroupsMock).not.toHaveBeenCalled();
   });
 

@@ -4,13 +4,15 @@ import { goalModeEnabled, requireSameOriginJson } from "@/lib/agent-runtime-shar
 import { findAnnouncement, selectAnnouncement } from "@/lib/announcements";
 import { getAuthEnv, getSession } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
+import { tabUserChanged } from "@/lib/tab-workspace.server";
 
 async function announcementUser(request: Request, context: Route.LoaderArgs["context"]) {
   const session = await getSession(request, context, { cookieOnly: true });
   if (!session) return null;
   const env = getEnv(context);
   const { USER } = getAuthEnv(env);
-  return { env, userStub: USER.get(USER.idFromName(session.session.user_id)) };
+  const userId = session.session.user_id;
+  return { env, userId, userStub: USER.get(USER.idFromName(userId)) };
 }
 
 export async function loader({ request, context }: Route.LoaderArgs) {
@@ -36,7 +38,8 @@ export async function action({ request, context }: Route.ActionArgs) {
   const user = await announcementUser(request, context);
   if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
-  const body = await request.json().catch(() => null) as { id?: unknown } | null;
+  const body = await request.json().catch(() => null) as { id?: unknown; userId?: unknown } | null;
+  if (body && body.userId !== user.userId) return tabUserChanged();
   if (typeof body?.id !== "string" || !findAnnouncement(body.id)) {
     return Response.json({ error: "Unknown announcement" }, { status: 400 });
   }

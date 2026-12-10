@@ -159,6 +159,8 @@ export default function AppsClient({
     submit(
       {
         intent: 'createThreadAndStart',
+        scopeOrgId: orgId,
+        scopeWorkspaceId,
         clientBuildId: APP_BUILD_ID,
         initialTitle: threadTitle,
         firstMessage: systemMessage,
@@ -166,7 +168,7 @@ export default function AppsClient({
       },
       { method: 'post', action: '/chat' }
     );
-  }, [chatLoading, currentWorkspace?.id, hostname, orgCustomDomain, orgSlug, submit, workspaceMap]);
+  }, [chatLoading, currentWorkspace?.id, hostname, orgCustomDomain, orgId, orgSlug, scopeWorkspaceId, submit, workspaceMap]);
 
   const currentMembership = orgs.find((entry) => entry.org_id === currentOrg?.id);
   const isAdmin = currentMembership?.role === 'owner' || currentMembership?.role === 'admin';
@@ -231,6 +233,8 @@ export default function AppsClient({
         submit(
           {
             intent: 'createThreadAndStart',
+            scopeOrgId: orgId,
+            scopeWorkspaceId: targetWorkspace.id,
             clientBuildId: APP_BUILD_ID,
             initialTitle: threadTitle,
             firstMessage: systemMessage,
@@ -246,7 +250,7 @@ export default function AppsClient({
     } finally {
       setSwitchingWorkspace(false);
     }
-  }, [hostname, orgCustomDomain, orgSlug, switchDialog, switchWorkspace, submit]);
+  }, [hostname, orgCustomDomain, orgId, orgSlug, switchDialog, switchWorkspace, submit]);
 
   return (
     <>

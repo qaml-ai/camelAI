@@ -11,7 +11,6 @@ import {
 import { useBlocker } from "react-router";
 import {
   CircleAlert,
-  Eye,
   FileCode2,
   FileQuestion,
   FolderOpen,
@@ -64,6 +63,7 @@ import {
 } from "@/lib/project-code-drafts";
 import { cn } from "@/lib/utils";
 import { CodeDiffView } from "./code-diff-view";
+import { CodeEditAccess } from "./code-edit-access";
 import { CodeEditor } from "./code-editor";
 import { CodeFileTree } from "./code-file-tree";
 import { CodeFilePreview } from "./code-file-preview";
@@ -502,7 +502,9 @@ function ProjectCodeSession({
           case 403:
             dispatch({
               type: "save_error",
-              message: "You have view-only access to this workspace.",
+              message: detail.code === "code_editing_requires_paid_plan"
+                ? detail.error || response.statusText
+                : "You have view-only access to this workspace.",
               retryable: false,
             });
             break;
@@ -957,15 +959,8 @@ function ProjectCodeSession({
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {state.justUpdated && <span className="text-xs text-muted-foreground">Updated just now</span>}
-                {state.file?.kind === "text" && !tree.canEdit && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span tabIndex={0} className="flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                        <Eye className="size-3" />View only
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent>You have view-only access to this workspace, so you can look at files but not change them.</TooltipContent>
-                  </Tooltip>
+                {state.file?.kind === "text" && (
+                  <CodeEditAccess editAccess={tree.editAccess} canManageBilling={tree.canManageBilling} />
                 )}
                 {state.file?.kind === "text" && tree.canEdit && !state.dirty && !conflict && (
                   <Tooltip>

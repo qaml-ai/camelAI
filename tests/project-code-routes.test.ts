@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { codeFileUrl } from "@/lib/project-code";
+import type { BillingPlan, BillingStatus } from "@/types";
 import { PROJECT_CODE_MAX_FILE_BYTES } from "../workers/main/src/project-code-access";
 
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
@@ -20,12 +21,12 @@ vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
 }));
 vi.mock("@/lib/wait-until", () => ({ waitUntil: vi.fn() }));
 vi.mock("@/lib/auth.server", () => ({ getSession: vi.fn() }));
-vi.mock("@/lib/auth-do", () => ({ getWorkerScript: vi.fn(), getWorkspaceAccessContext: vi.fn() }));
+vi.mock("@/lib/auth-do", () => ({ getWorkerScript: vi.fn(), getWorkspaceAccessContext: vi.fn(), getOrg: vi.fn(), isOrgAdmin: vi.fn() }));
 vi.mock("@/routes/api/workspaces.utils", async importOriginal => ({
   ...await importOriginal<typeof import("@/routes/api/workspaces.utils")>(), requireWorkspaceAccess: vi.fn(),
 }));
 import { waitUntil } from "@/lib/wait-until";
-import { getWorkerScript } from "@/lib/auth-do";
+import { getOrg, getWorkerScript, isOrgAdmin } from "@/lib/auth-do";
 import { requireWorkspaceAccess } from "@/routes/api/workspaces.utils";
 import { loader as tree } from "@/routes/api/workspaces.$id.projects.$project.code";
 import { loader as file, action as save } from "@/routes/api/workspaces.$id.projects.$project.code.file";
@@ -56,10 +57,15 @@ function put(body: unknown, options: RequestInit = {}) {
 function entry(path: string, type = "file", size = 4) {
   return { path, type, size, modifiedAt };
 }
+function setPlan(billing_plan: BillingPlan, billing_status: BillingStatus) {
+  vi.mocked(getOrg, { partial: true }).mockResolvedValue({ billing_plan, billing_status });
+}
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(requireWorkspaceAccess).mockResolvedValue(auth);
+  setPlan("starter", "active");
+  vi.mocked(isOrgAdmin).mockResolvedValue(false);
   workspace.resolveCodeProject.mockResolvedValue(ref);
   workspace.acquireCodeArchiveLease.mockResolvedValue({ ok: true, leaseId: "lease" });
   workspace.releaseCodeArchiveLease.mockResolvedValue(undefined);
@@ -73,8 +79,38 @@ describe("project code reads", () => {
     project.projectCodeTree.mockResolvedValue(listing);
     const res = await tree(args());
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
-    expect(await res.json()).toEqual({ project: ref, canEdit: canWrite, ...listing });
+    expect(await res.json()).toEqual({ project: ref, canEdit: canWrite, editAccess: canWrite ? "allowed" : "role", canManageBilling: false, ...listing });
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws");
+  });
+
+  it.each([
+    { canWrite: true, admin: true, editAccess: "plan" },
+    { canWrite: true, admin: false, editAccess: "plan" },
+    { canWrite: false, admin: false, editAccess: "role" },
+  ])("keeps code and downloads available on Free (write=$canWrite, admin=$admin)", async ({ canWrite, admin, editAccess }) => {
+    setPlan("free", "inactive");
+    vi.mocked(requireWorkspaceAccess).mockResolvedValue({ ...auth, canWrite });
+    vi.mocked(isOrgAdmin).mockResolvedValue(admin);
+    const listing = { entries: [entry("/x")], truncated: false };
+    const dto = { ...saved, kind: "text", content: "é" };
+    project.projectCodeTree.mockResolvedValue(listing);
+    project.projectReadCodeFile.mockResolvedValue({ ok: true, file: dto });
+    project.projectReadCodeFileStream.mockResolvedValue({ success: true, stream: new Response("é").body, size: 2 });
+    project.projectCodeArchive.mockResolvedValue({ ok: true, stream: new Response("zip").body, fileCount: 1, totalBytes: 2 });
+
+    const treeResponse = await tree(args());
+    expect(treeResponse.status).toBe(200);
+    expect(await treeResponse.json()).toEqual({ project: ref, ...listing, canEdit: false, editAccess, canManageBilling: admin });
+    expect(isOrgAdmin).toHaveBeenCalledWith(context.cloudflare.env, auth.userId, auth.orgId);
+    const read = await file(args("?path=/x"));
+    expect(read.status).toBe(200);
+    expect(await read.json()).toEqual(dto);
+    const download = await raw(args("?path=/x&download=1"));
+    expect(download.status).toBe(200);
+    expect(await download.text()).toBe("é");
+    const zip = await archive(args());
+    expect(zip.status).toBe(200);
+    expect(await zip.text()).toBe("zip");
   });
 
   it("returns the storage error message on both read and save", async () => {
@@ -158,11 +194,70 @@ describe("project code reads", () => {
 });
 
 describe("project code saves", () => {
+  async function expectPlanRefusal(response: Response) {
+    expect(response.status).toBe(403);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({ code: "code_editing_requires_paid_plan", error: "Editing code is available on paid plans." });
+    expect(project.projectWriteCodeFile).not.toHaveBeenCalled();
+    const events = writeDataPoint.mock.calls.map(([point]) => point.blobs);
+    expect(events.map(blobs => [blobs[0], blobs[4]])).toEqual([
+      ["project_code_edit_refused", "plan_required"],
+      ["project_code_file_saved", "plan_required"],
+    ]);
+    expect(events[0].slice(2, 4)).toEqual(["project_code", "save"]);
+    expect(events[0].slice(9, 12)).toEqual(["ws", "org", "u"]);
+    expect(events[0][14]).toBe("payg");
+  }
+
+  it.each([
+    ["free", "active", false],
+    ["payg", "active", false],
+    ["starter", "active", true],
+    ["pro", "active", true],
+    ["team", "active", true],
+    ["enterprise", "enterprise", true],
+    ["payg", "enterprise", true],
+    ["enterprise", "active", false],
+    ["pro", "canceled", false],
+    ["pro", "past_due", false],
+    ["starter", "trialing", true],
+  ] as const)("gates a save for plan %s with status %s (allowed=%s)", async (plan, status, allowed) => {
+    setPlan(plan, status);
+    const requestArgs = put(input);
+    const response = await save(requestArgs);
+    expect(getOrg).toHaveBeenCalledWith(context.cloudflare.env, auth.orgId);
+    if (allowed) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(saved);
+      expect(project.projectWriteCodeFile).toHaveBeenCalledExactlyOnceWith({ ...input, actorUserId: auth.userId, projectId: ref.id });
+      expect(writeDataPoint.mock.calls.map(([point]) => point.blobs[0])).toEqual(["project_code_file_saved"]);
+    } else {
+      await expectPlanRefusal(response);
+      expect((requestArgs as { request: Request }).request.bodyUsed).toBe(false);
+    }
+  });
+
+  it("refuses admission when a paid subscription is canceled while reading the body", async () => {
+    setPlan("pro", "active");
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        expect(getOrg).toHaveBeenCalledTimes(1);
+        setPlan("pro", "canceled");
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(input)));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    await expectPlanRefusal(await save(put(null, { body, duplex: "half" } as RequestInit)));
+    expect(getOrg).toHaveBeenCalledTimes(2);
+  });
+
   it("checks write permission first and passes through the access failure", async () => {
     const denied = Response.json({ error: "Read-only workspace access" }, { status: 403 });
     vi.mocked(requireWorkspaceAccess).mockRejectedValue(denied);
     const requestArgs = put(input);
     expect(await save(requestArgs)).toBe(denied);
+    expect(getOrg).not.toHaveBeenCalled();
+    expect(writeDataPoint.mock.calls.map(([point]) => [point.blobs[0], point.blobs[4]])).toEqual([["project_code_file_saved", "forbidden"]]);
     expect((requestArgs as { request: Request }).request.bodyUsed).toBe(false);
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws", { requireWrite: true });
     expect(workspace.resolveCodeProject).not.toHaveBeenCalled();

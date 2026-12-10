@@ -115,8 +115,11 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     status = "ok";
     return codeJson({ path: result.path, version: result.version, size: result.size, modifiedAt: result.modifiedAt });
   } catch (error) {
-    if (error instanceof Response) {
-      status = ({ 400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: auth ? "project_not_found" : "not_found", 409: "ambiguous_project", 413: "too_large" } as Record<number, string>)[error.status] ?? "exception";
+    if (error instanceof Response && error.status === 403) {
+      const detail = await error.clone().json<{ code?: string }>().catch(() => null);
+      status = detail?.code === "code_editing_requires_paid_plan" ? "plan_required" : "forbidden";
+    } else if (error instanceof Response) {
+      status = ({ 400: "invalid_request", 401: "unauthorized", 404: auth ? "project_not_found" : "not_found", 409: "ambiguous_project", 413: "too_large" } as Record<number, string>)[error.status] ?? "exception";
     }
     return codeRouteError(error, "Failed to save project file");
   } finally {

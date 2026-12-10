@@ -1,4 +1,4 @@
-import { createRef, useState } from "react";
+import { createRef, useEffect, useState } from "react";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, redirect, RouterProvider, type RouteObject } from "react-router";
@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectCodeView, type ProjectCodeViewProps } from "@/components/project-code/project-code-view";
 import { toast } from "sonner";
 import { useLogout } from "@/hooks/use-auth-actions";
+import { BillingDialogPresenceProvider, useBillingDialogPresence } from "@/hooks/use-billing-dialog-presence";
 import { AppCodeView } from "@/components/project-code/app-code-view";
 import { AppCard } from "@/components/pages/apps/AppCard";
 import { CodeDiffView } from "@/components/project-code/code-diff-view";
@@ -47,6 +48,8 @@ const text = { path, kind: "text" as const, content: "old", version: "1", size: 
 const tree: CodeTreeResponse = {
   project: { id: "id", name: "Demo", createdAt: "2026-01-01" },
   canEdit: true,
+  editAccess: "allowed",
+  canManageBilling: false,
   truncated: false,
   entries: [path, other].map((path) => ({ path, type: "file", size: 3, modifiedAt: "today" })),
 };
@@ -257,11 +260,55 @@ describe("ProjectCodeView", () => {
 
   it("shows a read-only editor with view-only access", async () => {
     localStorage.setItem("camelai:code-edit-mode:v1", "on");
-    mockApi({ data: { ...tree, canEdit: false } });
+    mockApi({ data: { ...tree, canEdit: false, editAccess: "role" } });
     show();
     await checkTooltip(await screen.findByText("View only"), "You have view-only access to this workspace, so you can look at files but not change them.");
     expect(screen.getByRole("textbox", { name: path })).toHaveAttribute("readonly");
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByText("Editing is on paid plans.")).toBeNull();
+  });
+
+  it.each([true, false])("keeps the editor read-only on Free and offers the appropriate upgrade action (admin=%s)", async canManageBilling => {
+    localStorage.setItem("camelai:code-edit-mode:v1", "on");
+    mockApi({ data: { ...tree, editAccess: "plan", canEdit: false, canManageBilling } });
+    const openUpgrade = vi.fn();
+    function CodePage() {
+      const { registerOpenPlanUpgrade } = useBillingDialogPresence();
+      useEffect(() => {
+        registerOpenPlanUpgrade(openUpgrade);
+        return () => registerOpenPlanUpgrade(null);
+      }, [registerOpenPlanUpgrade]);
+      return <ProjectCodeView {...props} />;
+    }
+    const router = signedInRouter([{ path: "/", element: <BillingDialogPresenceProvider><CodePage /></BillingDialogPresenceProvider> }]);
+    render(<RouterProvider router={router} />);
+
+    expect(await screen.findByText("View only")).toBeInTheDocument();
+    expect(screen.getByText("Editing is on paid plans.")).toBeInTheDocument();
+    expect(await screen.findByRole("textbox", { name: path })).toHaveAttribute("readonly");
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(openUpgrade).not.toHaveBeenCalled();
+    if (canManageBilling) {
+      expect(screen.queryByText("Ask an admin to upgrade.")).toBeNull();
+      fireEvent.click(button("Upgrade"));
+      expect(openUpgrade).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.getByText("Ask an admin to upgrade.")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Upgrade" })).toBeNull();
+    }
+  });
+
+  it.each([
+    ["code_editing_requires_paid_plan", "Editing code is available on paid plans.", "Editing code is available on paid plans."],
+    [undefined, "Read-only workspace access", "You have view-only access to this workspace."],
+  ])("shows the appropriate save-error banner for a 403 (%s)", async (code, error, message) => {
+    mockApi({ put: () => json({ code, error }, 403) });
+    show();
+    await edit();
+    fireEvent.click(button("Save"));
+    expect(await screen.findByText("Couldn't save your changes")).toBeInTheDocument();
+    expect(screen.getByText(message!)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
   });
 
   it("counts distinct saved files, restores the bar on each save and hands only the project identity to chat", async () => {
@@ -496,7 +543,7 @@ describe("ProjectCodeView", () => {
 
   it.each([true, false])("purges another user's draft before opening a file (canEdit=%s)", async canEdit => {
     saveCodeDraft({ ...location, userId: "former-user" }, { content: "private edits", baseVersion: "1" });
-    mockApi({ data: { ...tree, canEdit } });
+    mockApi({ data: { ...tree, canEdit, editAccess: canEdit ? "allowed" : "role" } });
     show();
     expect(await screen.findByRole("textbox", { name: path })).toHaveValue("old");
     expect(sessionStorage.length).toBe(0);
@@ -590,7 +637,7 @@ describe("ProjectCodeView", () => {
 
   it("offers only discard or keep editing for a restored draft with view-only access", async () => {
     saveCodeDraft(location, { content: "my draft", baseVersion: "1" });
-    mockApi({ data: { ...tree, canEdit: false } });
+    mockApi({ data: { ...tree, canEdit: false, editAccess: "role" } });
     show();
     await screen.findByText("View only");
     fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));

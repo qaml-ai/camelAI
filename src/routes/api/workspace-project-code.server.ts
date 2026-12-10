@@ -1,5 +1,11 @@
 import type { AppLoadContext } from "react-router";
+import { getOrg } from "@/lib/auth-do";
+import { BILLING_PLAN_LIMITS } from "@/lib/billing-plans";
+import { getCamelCodeAllowancePlan } from "@/lib/camel-code-allowance";
+import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
+import type { Organization } from "@/types";
 import { requireWorkspaceAccess, type WorkspaceAccessAuth } from "./workspaces.utils";
+import { recordObservabilityEvent } from "../../../workers/main/src/observability";
 import type { WorkspaceFilesystemClient } from "../../../workers/main/src/workspace-filesystem-do";
 export { parseProjectCodePath as codePath } from "../../../workers/main/src/project-code-access";
 
@@ -18,9 +24,29 @@ export function codeRouteError(error: unknown, message: string) {
   return codeJson({ error: message }, 500);
 }
 
-/** Single server-side authorization point for Code view saves. A plan or billing gate for editing belongs here. */
-export function authorizeProjectCodeSave(request: Request, context: AppLoadContext, workspaceId: string): Promise<WorkspaceAccessAuth> {
-  return requireWorkspaceAccess(request, context, workspaceId, { requireWrite: true });
+export async function requireCodeOrg(env: CloudflareEnv, orgId: string) {
+  const org = await getOrg(env, orgId);
+  if (!org) throw codeJson({ error: "Organization not found" }, 404);
+  return org;
+}
+
+export function canEditProjectCode(org: Organization): boolean {
+  return BILLING_PLAN_LIMITS[getCamelCodeAllowancePlan(org)].codeEditing;
+}
+
+/** Require workspace write access and a plan that permits editing before reading the save body and again at admission. */
+export async function authorizeProjectCodeSave(request: Request, context: AppLoadContext, workspaceId: string): Promise<WorkspaceAccessAuth> {
+  const auth = await requireWorkspaceAccess(request, context, workspaceId, { requireWrite: true });
+  const env = getEnv(context);
+  const org = await requireCodeOrg(env, auth.orgId);
+  if (!canEditProjectCode(org)) {
+    recordObservabilityEvent(env, {
+      event: "project_code_edit_refused", component: "project_code", operation: "save", status: "plan_required",
+      workspaceId, orgId: auth.orgId, userId: auth.userId, model: getCamelCodeAllowancePlan(org),
+    });
+    throw codeJson({ code: "code_editing_requires_paid_plan", error: "Editing code is available on paid plans." }, 403);
+  }
+  return auth;
 }
 
 /** Session and workspace access are cached by Request identity. */

@@ -56,6 +56,8 @@ export type AppProjectResponse = { project: CodeProject | null };
 export type CodeApiError = { error?: string; code?: string; currentVersion?: string; limit?: number };
 export type CodeTreeResponse = {
   project: CodeProject;
+  editAccess: "allowed" | "plan" | "role";
+  canManageBilling: boolean;
   canEdit: boolean;
   entries: CodeTreeEntry[];
   truncated: boolean;

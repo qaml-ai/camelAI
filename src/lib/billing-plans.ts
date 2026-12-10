@@ -27,6 +27,7 @@ export interface BillingPlanLimits {
   minCronIntervalMs: number | null;
   byokOnly: boolean;
   emailInbox: boolean;
+  codeEditing: boolean;
 }
 
 const MINUTE_MS = 60 * 1000;
@@ -52,6 +53,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     minCronIntervalMs: DAY_MS,
     byokOnly: true,
     emailInbox: false,
+    codeEditing: false,
   },
   payg: {
     plan: "payg",
@@ -71,6 +73,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     minCronIntervalMs: DAY_MS,
     byokOnly: false,
     emailInbox: false,
+    codeEditing: false,
   },
   starter: {
     plan: "starter",
@@ -90,6 +93,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     minCronIntervalMs: HOUR_MS,
     byokOnly: false,
     emailInbox: true,
+    codeEditing: true,
   },
   pro: {
     plan: "pro",
@@ -109,6 +113,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     minCronIntervalMs: 5 * MINUTE_MS,
     byokOnly: false,
     emailInbox: true,
+    codeEditing: true,
   },
   team: {
     plan: "team",
@@ -128,6 +133,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     minCronIntervalMs: 5 * MINUTE_MS,
     byokOnly: false,
     emailInbox: true,
+    codeEditing: true,
   },
   enterprise: {
     plan: "enterprise",
@@ -147,6 +153,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     minCronIntervalMs: null,
     byokOnly: false,
     emailInbox: true,
+    codeEditing: true,
   },
 };
 

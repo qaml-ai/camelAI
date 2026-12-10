@@ -142,3 +142,16 @@ describe("email inbox plan limits", () => {
     expect(BILLING_PLAN_LIMITS.enterprise.emailInbox).toBe(true);
   });
 });
+
+describe("Code view plan limits", () => {
+  it.each([
+    ["free", false],
+    ["payg", false],
+    ["starter", true],
+    ["pro", true],
+    ["team", true],
+    ["enterprise", true],
+  ] as const)("sets codeEditing for %s to %s", (plan, allowed) => {
+    expect(BILLING_PLAN_LIMITS[plan].codeEditing).toBe(allowed);
+  });
+});

@@ -20,10 +20,12 @@ function selected(featureIds: string[]): SelectedAnnouncement {
 }
 
 let posts: Array<{ id: string }> = [];
+let gets = 0;
 let serverAnnouncement: SelectedAnnouncement | null = null;
 
 function installFetch() {
   posts = [];
+  gets = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -32,6 +34,7 @@ function installFetch() {
         posts.push(JSON.parse(String(init.body)) as { id: string });
         return Response.json({ ok: true });
       }
+      gets += 1;
       return Response.json({ announcement: serverAnnouncement });
     }),
   );
@@ -49,7 +52,7 @@ function renderHost() {
         path: "*",
         element: (
           <>
-            <WhatsNewHost userId="user-1" />
+            <WhatsNewHost userId="user-1" workspaceId="ws-a" />
             <LocationProbe />
           </>
         ),
@@ -139,6 +142,7 @@ describe("WhatsNewHost", () => {
       await vi.advanceTimersByTimeAsync(WHATS_NEW_SETTLE_MS - 100);
     });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(gets).toBe(0);
 
     await settle();
     expect(screen.getByRole("dialog", { name: announcement.title })).toBeInTheDocument();
@@ -146,6 +150,43 @@ describe("WhatsNewHost", () => {
     expect(screen.queryByText("Goals")).not.toBeInTheDocument();
     expect(events()).toEqual(["whats_new_shown"]);
     expect(posts).toEqual([]);
+  });
+
+  it("asks the server at show time: a dismissal on another device during the settle delay wins", async () => {
+    renderHost();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WHATS_NEW_SETTLE_MS - 100);
+    });
+    serverAnnouncement = null; // dismissed on another device meanwhile
+    await settle();
+    expect(gets).toBe(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(events()).toEqual([]);
+  });
+
+  it("a tab that was hidden when the announcement was eligible asks again once it is shown", async () => {
+    let visibility: DocumentVisibilityState = "hidden";
+    const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    try {
+      renderHost();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(gets).toBe(0);
+
+      serverAnnouncement = null; // dismissed on another device while this tab sat in the background
+      await act(async () => {
+        visibility = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await settle();
+      expect(gets).toBe(1);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+      if (descriptor) expect(document.visibilityState).toBe("visible");
+    }
   });
 
   it("shows nothing when the server has nothing for this user", async () => {
@@ -223,6 +264,7 @@ describe("WhatsNewHost", () => {
     });
     expect(posts).toEqual([{ id: announcement.id }]);
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/chat$/);
-    expect(consumeComposerPrefill()).toBe("/goal ");
+    // Staged for the workspace it was clicked in, and no other.
+    expect(consumeComposerPrefill("ws-a")).toBe("/goal ");
   });
 });

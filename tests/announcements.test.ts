@@ -147,38 +147,52 @@ describe("composer prefill", () => {
   });
 
   it("preserves the staged text, including trailing whitespace, once in the current tab", () => {
-    expect(stageComposerPrefill("/goal ", undefined, 100)).toBe(true);
-    expect(consumeComposerPrefill(undefined, 100 + COMPOSER_PREFILL_MAX_AGE_MS)).toBe("/goal ");
-    expect(consumeComposerPrefill()).toBeNull();
+    expect(stageComposerPrefill("/goal ", "ws-a", undefined, 100)).toBe(true);
+    expect(consumeComposerPrefill("ws-a", undefined, 100 + COMPOSER_PREFILL_MAX_AGE_MS)).toBe("/goal ");
+    expect(consumeComposerPrefill("ws-a")).toBeNull();
+  });
+
+  it("only hands the text to the workspace it was staged in, and drops it for any other", () => {
+    stageComposerPrefill("/goal ", "ws-a", undefined, 100);
+    expect(consumeComposerPrefill("ws-b", undefined, 100)).toBeNull();
+    expect(window.sessionStorage.length).toBe(0);
+    expect(consumeComposerPrefill("ws-a", undefined, 100)).toBeNull();
   });
 
   it("discards expired and oversized values", () => {
-    stageComposerPrefill("/goal ", undefined, 100);
-    expect(consumeComposerPrefill(undefined, 101 + COMPOSER_PREFILL_MAX_AGE_MS)).toBeNull();
+    stageComposerPrefill("/goal ", "ws-a", undefined, 100);
+    expect(consumeComposerPrefill("ws-a", undefined, 101 + COMPOSER_PREFILL_MAX_AGE_MS)).toBeNull();
     expect(window.sessionStorage.length).toBe(0);
-    stageComposerPrefill("a".repeat(2001), undefined, 100);
-    expect(consumeComposerPrefill(undefined, 100)).toBeNull();
+    stageComposerPrefill("a".repeat(2001), "ws-a", undefined, 100);
+    expect(consumeComposerPrefill("ws-a", undefined, 100)).toBeNull();
     expect(window.sessionStorage.length).toBe(0);
   });
 
-  it.each(["{", "null", '{"text":7,"at":100}', '{"text":"hello"}', '{"text":"hello","at":"100"}'])(
+  it.each([
+    "{",
+    "null",
+    '{"text":7,"workspaceId":"ws-a","at":100}',
+    '{"text":"hello","workspaceId":"ws-a"}',
+    '{"text":"hello","workspaceId":"ws-a","at":"100"}',
+    '{"text":"hello","at":100}',
+  ])(
     "discards malformed data %j", raw => {
       window.sessionStorage.setItem("camelai:composer-prefill", raw);
-      expect(consumeComposerPrefill(undefined, 100)).toBeNull();
+      expect(consumeComposerPrefill("ws-a", undefined, 100)).toBeNull();
       expect(window.sessionStorage.length).toBe(0);
     },
   );
 
   it("handles missing or inaccessible session storage", () => {
-    expect(stageComposerPrefill("hello", null)).toBe(false);
-    expect(consumeComposerPrefill(null)).toBeNull();
+    expect(stageComposerPrefill("hello", "ws-a", null)).toBe(false);
+    expect(consumeComposerPrefill("ws-a", null)).toBeNull();
     const denied = () => { throw new Error("Storage denied"); };
     const storage = { getItem: denied, setItem: denied, removeItem: denied };
-    expect(stageComposerPrefill("hello", storage)).toBe(false);
-    expect(consumeComposerPrefill(storage)).toBeNull();
-    expect(consumeComposerPrefill({ ...storage, getItem: () => '{"text":"hello","at":100}' }, 100)).toBeNull();
+    expect(stageComposerPrefill("hello", "ws-a", storage)).toBe(false);
+    expect(consumeComposerPrefill("ws-a", storage)).toBeNull();
+    expect(consumeComposerPrefill("ws-a", { ...storage, getItem: () => '{"text":"hello","workspaceId":"ws-a","at":100}' }, 100)).toBeNull();
     vi.spyOn(window, "sessionStorage", "get").mockImplementation(denied);
-    expect(stageComposerPrefill("hello")).toBe(false);
-    expect(consumeComposerPrefill()).toBeNull();
+    expect(stageComposerPrefill("hello", "ws-a")).toBe(false);
+    expect(consumeComposerPrefill("ws-a")).toBeNull();
   });
 });

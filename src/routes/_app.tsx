@@ -302,7 +302,10 @@ export default function AppLayout() {
               ) : null}
             </SidebarInset>
             {!embedMode && appRouteAccessible ? (
-              <WhatsNewHost userId={authState.user?.id ?? null} />
+              <WhatsNewHost
+                userId={authState.user?.id ?? null}
+                workspaceId={authState.currentWorkspace?.id ?? null}
+              />
             ) : null}
           </ChatThreadSnapshotsProvider>
         </BillingDialogPresenceProvider>

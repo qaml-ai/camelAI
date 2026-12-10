@@ -1,8 +1,8 @@
 import { chatGroupHref } from "@/lib/workspace-location";
 import { staleScopeResponse } from "@/lib/settings-scope";
 import { goalModeEnabled } from "@/lib/agent-runtime-shared";
-import { consumeComposerPrefill } from "@/lib/composer-prefill.client";
-import { Suspense, useEffect, useState } from "react";
+import { useComposerPrefill } from "@/hooks/use-composer-prefill";
+import { Suspense } from "react";
 import {
   Await,
   redirect,
@@ -1069,11 +1069,7 @@ function ChatWelcomeContent({
   } = interactive;
   const navigate = useNavigate();
   const location = useLocation();
-  const [composerPrefill, setComposerPrefill] = useState<string | null>(null);
-  useEffect(() => {
-    const text = consumeComposerPrefill();
-    if (text) setComposerPrefill(text);
-  }, [location.key]);
+  const composerPrefill = useComposerPrefill(workspaceId, location.key);
   const revalidator = useRevalidator();
   const { groups: liveChatGroups } = useChatGroups();
   const actionError =

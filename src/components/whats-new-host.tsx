@@ -51,12 +51,20 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 
 /**
  * Shows the newest "What's new" announcement this user has not seen, once per
- * page load at most. The server decides eligibility (seen state per user in
- * UserDO, account age, what this deployment offers). It never stacks: if
+ * page load at most. It asks the server at show time, which decides
+ * eligibility (seen state per user in UserDO, account age, what this
+ * deployment offers). It never stacks: if
  * another dialog, popover or menu is open when it is about to show, it skips
  * this load; if one opens on top of it, it steps aside unseen.
  */
-export function WhatsNewHost({ userId }: { userId: string | null }) {
+export function WhatsNewHost({
+  userId,
+  workspaceId,
+}: {
+  userId: string | null;
+  /** The tab's workspace: "Try /goal" stages its text for this workspace's new chat only. */
+  workspaceId: string | null;
+}) {
   const navigate = useNavigate();
   const [shown, setShown] = useState<Shown | null>(null);
   const [open, setOpen] = useState(false);
@@ -90,20 +98,24 @@ export function WhatsNewHost({ userId }: { userId: string | null }) {
     const { signal } = controller;
     let selectedId: string | null = null;
     (async () => {
+      // Ask only at show time, once the tab is visible and the page has
+      // settled: a response fetched earlier (a background tab, a laptop that
+      // slept) could predate a dismissal on another device.
+      await waitUntilVisible(signal);
+      await delay(WHATS_NEW_SETTLE_MS, signal);
+      if (signal.aborted) return;
       const response = await fetch(ANNOUNCEMENTS_ENDPOINT, {
         headers: { accept: "application/json" },
         credentials: "same-origin",
+        cache: "no-store",
         signal,
       });
       if (!response.ok) throw new Error(`GET ${ANNOUNCEMENTS_ENDPOINT} answered ${response.status}`);
       const body = (await response.json()) as { announcement: SelectedAnnouncement | null };
-      if (!body.announcement) return;
+      if (signal.aborted || !body.announcement) return;
       selectedId = body.announcement.id;
       const resolved = resolveSelectedAnnouncement(body.announcement);
-      if (!resolved) return;
-      await waitUntilVisible(signal);
-      await delay(WHATS_NEW_SETTLE_MS, signal);
-      if (signal.aborted || seenElsewhereRef.current.has(resolved.announcement.id)) return;
+      if (!resolved || seenElsewhereRef.current.has(resolved.announcement.id)) return;
       if (isOtherDialogOpen(document)) {
         // Never chain or stack modals: try again on the next page load.
         report("whats_new_skipped", resolved.announcement.id, { status: "other_dialog" });
@@ -189,13 +201,13 @@ export function WhatsNewHost({ userId }: { userId: string | null }) {
       report("whats_new_action", shown.announcement.id, { status: feature.id });
       const action = feature.action;
       if (action.kind === "composer") {
-        stageComposerPrefill(action.text);
+        if (workspaceId) stageComposerPrefill(action.text, workspaceId);
         navigate("/chat");
       } else {
         navigate(action.href);
       }
     },
-    [markSeen, navigate, shown],
+    [markSeen, navigate, shown, workspaceId],
   );
 
   if (!shown) return null;

@@ -21,6 +21,7 @@ import {
   ancestorDirs,
   buildCodeTree,
   codeLanguageForPath,
+  displayCodePath,
   filterCodeTree,
   type CodeTreeEntry,
   type CodeTreeNode,
@@ -158,7 +159,8 @@ export function CodeFileTree({
               const directory = node.type === "directory";
               const Icon = directory ? (open ? FolderOpen : Folder) : fileIcon(node);
               const active = !directory && selected === node.path;
-              const match = query ? node.name.toLowerCase().indexOf(query.toLowerCase()) : -1;
+              const label = displayCodePath(node.name);
+              const match = query ? label.toLowerCase().indexOf(query.toLowerCase()) : -1;
               return (
                 <button
                   key={node.path}
@@ -188,12 +190,12 @@ export function CodeFileTree({
                     <span className="w-3 shrink-0" />
                   )}
                   <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate" title={node.path}>
-                    {match < 0 ? node.name : (
+                  <span className="min-w-0 flex-1 truncate" title={displayCodePath(node.path)}>
+                    {match < 0 ? label : (
                       <>
-                        {node.name.slice(0, match)}
-                        <span className="font-semibold text-foreground">{node.name.slice(match, match + query.length)}</span>
-                        {node.name.slice(match + query.length)}
+                        {label.slice(0, match)}
+                        <span className="font-semibold text-foreground">{label.slice(match, match + query.length)}</span>
+                        {label.slice(match + query.length)}
                       </>
                     )}
                   </span>

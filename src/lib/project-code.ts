@@ -1,3 +1,44 @@
+import { normalizeWorkspacePath, normalizeWorkspaceRoutePath } from "../../workers/main/src/workspace-path";
+import { parseProjectCodePath } from "../../workers/main/src/project-code-access";
+import { getPreviewType, isBinarySpreadsheet, usesTextPreviewRoute } from "@/components/chat-file-preview/file-type-utils";
+
+function rawPreviewPath(path: string): string | null {
+  if (path.includes("%")) return null;
+  // The browser resolves dot segments before the route sees the decoded path.
+  // Empty segments count toward its depth, and a final dot segment leaves a slash.
+  const segments = path.replace(/^\/+/, "").split("/");
+  const resolved: string[] = [];
+  for (const part of segments) {
+    if (part === "..") {
+      if (!resolved.length) return null;
+      resolved.pop();
+    } else if (part !== ".") {
+      resolved.push(part);
+    }
+  }
+  if (segments.at(-1) === "." || segments.at(-1) === "..") resolved.push("");
+  return "/" + resolved.join("/");
+}
+
+export function previewCodePath(path: string, filename: string, contentType?: string): string | null {
+  if (typeof path.isWellFormed === "function" && !path.isWellFormed()) return null;
+  const type = getPreviewType(filename, contentType);
+  const textRoute = usesTextPreviewRoute(type, isBinarySpreadsheet(filename, contentType));
+  const routePath = textRoute ? path : rawPreviewPath(path);
+  if (routePath === null) return null;
+  try {
+    return parseProjectCodePath(normalizeWorkspacePath(normalizeWorkspaceRoutePath(routePath)));
+  } catch {
+    return null; // The route rejects traversal above the workspace root.
+  }
+}
+
+export function displayCodePath(text: string): string {
+  return text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, char =>
+    `[U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}]`,
+  );
+}
+
 export type CodeTreeEntry = {
   path: string;
   type: "file" | "directory" | "symlink";
@@ -15,6 +56,8 @@ export type AppProjectResponse = { project: CodeProject | null };
 export type CodeApiError = { error?: string; code?: string; currentVersion?: string; limit?: number };
 export type CodeTreeResponse = {
   project: CodeProject;
+  editAccess: "allowed" | "plan" | "role";
+  canManageBilling: boolean;
   canEdit: boolean;
   entries: CodeTreeEntry[];
   truncated: boolean;
@@ -80,7 +123,7 @@ export function filterCodeTree(nodes: CodeTreeNode[], query: string) {
   const search = query.toLowerCase();
   function filter(list: CodeTreeNode[]): CodeTreeNode[] {
     return list.flatMap((node) => {
-      if (!node.children) return node.path.slice(1).toLowerCase().includes(search) ? [node] : [];
+      if (!node.children) return displayCodePath(node.path.slice(1)).toLowerCase().includes(search) ? [node] : [];
       const children = filter(node.children);
       if (!children.length) return [];
       expanded.add(node.path);
@@ -173,14 +216,6 @@ export function formatCodeBytes(bytes: number) {
   return `${value.toFixed(value < 10 ? 1 : 0)} ${mb ? "MB" : "KB"}`;
 }
 
-export function describeEditedFiles(paths: string[]) {
-  const names = paths.map((path) => path.replace(/^\/+/, ""));
-  if (names.length <= 1) return names[0] ?? "";
-  if (names.length <= 3) return names.slice(0, -1).join(", ") + " and " + names.at(-1);
-  const others = names.length - 3;
-  return names.slice(0, 3).join(", ") + ` and ${others} other file${others === 1 ? "" : "s"}`;
-}
-
 export function mergeDeployRequestIntoDraft(current: string, request: string): string {
   if (!current.trim()) return request;
   if (current.includes(request)) return current;
@@ -188,29 +223,37 @@ export function mergeDeployRequestIntoDraft(current: string, request: string): s
 }
 
 export function buildDeployRequestMessage({
-  paths,
   appName,
-  projectName,
+  projectId,
 }: {
-  paths: string[];
   appName?: string | null;
-  projectName: string;
+  projectId: string;
 }) {
-  const list = describeEditedFiles(paths);
-  return appName
-    ? `I edited ${list} in the Code view. Please redeploy ${appName} so the changes go live.`
-    : `I edited ${list} in the Code view of the ${projectName} project. Please deploy it so the changes go live.`;
+  if (appName != null) {
+    const target = typeof appName === "string" && /^[a-z0-9][a-z0-9-]{0,62}$/.test(appName) ? appName : "it";
+    return `I edited this app's code in the Code view. Please redeploy ${target} so the changes go live.`;
+  }
+  const target = typeof projectId === "string" && /^[a-z0-9-]{1,63}$/.test(projectId) ? `the project with project_id ${projectId}` : "it";
+  return `I edited this project's code in the Code view. Please deploy ${target} so the changes go live.`;
 }
 
-function projectUrl(workspaceId: string, projectRef: string) {
-  return `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectRef)}`;
+type ProjectLookup = { byId?: boolean };
+
+function codeUrl(workspaceId: string, project: string, endpoint: string, options?: ProjectLookup, path?: string) {
+  const params = new URLSearchParams();
+  if (path !== undefined) params.set("path", path);
+  if (options?.byId) params.set("by", "id");
+  const base = `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(project)}/code${endpoint}`;
+  return params.size ? base + "?" + params.toString() : base;
 }
-export const codeTreeUrl = (id: string, project: string) => projectUrl(id, project) + "/code";
-export const codeFileUrl = (id: string, project: string, path?: string) =>
-  codeTreeUrl(id, project) + "/file" + (path === undefined ? "" : "?path=" + encodeURIComponent(path));
-export const codeArchiveUrl = (id: string, project: string) => codeTreeUrl(id, project) + "/archive";
-export const codeRawFileUrl = (id: string, projectRef: string, path: string) =>
-  `${projectUrl(id, projectRef)}/code/raw?path=${encodeURIComponent(path.startsWith("/") ? path : `/${path}`)}`;
+export const codeTreeUrl = (id: string, project: string, options?: ProjectLookup) =>
+  codeUrl(id, project, "", options);
+export const codeFileUrl = (id: string, project: string, path?: string, options?: ProjectLookup) =>
+  codeUrl(id, project, "/file", options, path);
+export const codeArchiveUrl = (id: string, project: string, options?: ProjectLookup) =>
+  codeUrl(id, project, "/archive", options);
+export const codeRawFileUrl = (id: string, project: string, path: string, options?: ProjectLookup) =>
+  codeUrl(id, project, "/raw", options, path.startsWith("/") ? path : "/" + path);
 export const appProjectUrl = (id: string, scriptName: string) =>
   `/api/workspaces/${encodeURIComponent(id)}/apps/${encodeURIComponent(scriptName)}/project`;
 
@@ -257,6 +300,7 @@ export const initialCodeFileState: CodeFileState = {
 
 type CodeFileAction =
   | { type: "open"; path: string }
+  | { type: "drafts_cleared"; latest: CodeFile | null }
   | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null }
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
@@ -310,6 +354,11 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
       return { ...initialCodeFileState, path: state.path, status: "error" };
     case "edit":
       return { ...state, draft: action.text, dirty: action.text !== state.baseContent, justSaved: false };
+    case "drafts_cleared":
+      if (!state.dirty && !state.saving && !state.problem) return state;
+      if (state.problem?.kind === "deleted" || state.problem?.kind === "project_changed")
+        return { ...initialCodeFileState, path: state.path, status: "error" };
+      return state.file ? loaded(action.latest ?? state.file) : state;
     case "discard":
       return state.file ? loaded(state.file) : initialCodeFileState;
     case "save_start":

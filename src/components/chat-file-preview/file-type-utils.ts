@@ -214,6 +214,11 @@ export function isBinarySpreadsheet(filename: string, contentType?: string): boo
   return normalizedContentType ? BINARY_SPREADSHEET_CONTENT_TYPES.has(normalizedContentType) : false;
 }
 
+export function usesTextPreviewRoute(type: PreviewType, binarySpreadsheet: boolean, viewMode: 'preview' | 'source' = 'preview'): boolean {
+  return type === 'text' || type === 'code' || type === 'markdown' || type === 'json' || type === 'jsonl' ||
+    (type === 'spreadsheet' && !binarySpreadsheet) || ((type === 'html' || type === 'svg') && viewMode === 'source');
+}
+
 export function getFileIcon(category: FileCategory): LucideIcon {
   switch (category) {
     case 'image':

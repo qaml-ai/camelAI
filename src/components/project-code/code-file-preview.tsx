@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Download, FileWarning, FileX2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { formatCodeBytes, type CodeFile } from "@/lib/project-code";
+import { displayCodePath, formatCodeBytes, type CodeFile } from "@/lib/project-code";
 import { CodeViewState } from "./code-view-state";
 
 export function CodeFilePreview({ file, rawUrl }: {
@@ -15,7 +15,7 @@ export function CodeFilePreview({ file, rawUrl }: {
   const scale = natural && Math.max(natural.width, natural.height) < 128
     ? 128 / Math.max(natural.width, natural.height, 1)
     : 1;
-  const filename = file.path.split("/").pop() ?? file.path;
+  const filename = displayCodePath(file.path.split("/").pop() ?? file.path);
   const size = formatCodeBytes(file.size);
   const download = (
     <Button variant="outline" size="sm" asChild>

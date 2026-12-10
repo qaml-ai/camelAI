@@ -313,6 +313,7 @@ describe("billing helpers", () => {
       minCronIntervalMs: 24 * 60 * 60 * 1000,
       byokOnly: true,
       emailInbox: false,
+      codeEditing: false,
     });
 
     expect(BILLING_PLAN_LIMITS.starter).toMatchObject({
@@ -329,6 +330,7 @@ describe("billing helpers", () => {
       minCronIntervalMs: 60 * 60 * 1000,
       byokOnly: false,
       emailInbox: true,
+      codeEditing: true,
     });
 
     expect(BILLING_PLAN_LIMITS.pro).toMatchObject({
@@ -345,6 +347,7 @@ describe("billing helpers", () => {
       minCronIntervalMs: 5 * 60 * 1000,
       byokOnly: false,
       emailInbox: true,
+      codeEditing: true,
     });
 
     expect(BILLING_PLAN_LIMITS.team).toMatchObject({
@@ -361,6 +364,7 @@ describe("billing helpers", () => {
       minCronIntervalMs: 5 * 60 * 1000,
       byokOnly: false,
       emailInbox: true,
+      codeEditing: true,
     });
   });
 

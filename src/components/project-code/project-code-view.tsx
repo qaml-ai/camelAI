@@ -11,7 +11,6 @@ import {
 import { useBlocker } from "react-router";
 import {
   CircleAlert,
-  Eye,
   FileCode2,
   FileQuestion,
   FolderOpen,
@@ -47,6 +46,7 @@ import {
   codeFileUrl,
   codeRawFileUrl,
   codeTreeUrl,
+  displayCodePath,
   initialCodeFileState,
   pickDefaultCodeFile,
   type CodeApiError,
@@ -56,9 +56,14 @@ import {
   type CodeTextFile,
   type CodeTreeResponse,
 } from "@/lib/project-code";
-import { clearCodeDraft, loadCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
+import { useOptionalAuthData } from "@/hooks/use-auth-data";
+import {
+  checkForMissedDraftClear, clearCodeDraft, clearLocalCodeDrafts, codeDraftEpoch, loadCodeDraft,
+  onCodeDraftsCleared, purgeCodeDraftsExcept, saveCodeDraft,
+} from "@/lib/project-code-drafts";
 import { cn } from "@/lib/utils";
 import { CodeDiffView } from "./code-diff-view";
+import { CodeEditAccess } from "./code-edit-access";
 import { CodeEditor } from "./code-editor";
 import { CodeFileTree } from "./code-file-tree";
 import { CodeFilePreview } from "./code-file-preview";
@@ -69,6 +74,8 @@ import { useRegisterProjectCodeView } from "./project-code-leave-guard";
 export type ProjectCodeViewProps = {
   workspaceId: string;
   projectRef: string;
+  refIsProjectId?: boolean;
+  /** Omit to open the default file, or pass null to leave the selection empty. */
   initialPath?: string | null;
   layout: "panel" | "page";
   refreshKey?: number;
@@ -136,23 +143,26 @@ type ReadMode = "open" | "refresh" | "review" | "latest";
 type Dialog = "leave" | "discard" | "latest" | "replace";
 
 function ProjectCodeSession({
+  userId,
   workspaceId,
   projectRef,
+  refIsProjectId,
   initialPath,
   layout,
   refreshKey,
   appName,
   onRequestDeploy,
   onRequestChat,
-}: ProjectCodeViewProps) {
+}: ProjectCodeViewProps & { userId?: string }) {
   const [tree, setTree] = useState<CodeTreeResponse | null>(null);
-  const [treeError, setTreeError] = useState<"missing" | "error" | null>(null);
+  const [treeError, setTreeError] = useState<"missing" | "ambiguous" | "error" | null>(null);
   const [retry, setRetry] = useState(0);
   const [state, dispatch] = useReducer(codeFileReducer, initialCodeFileState);
   const current = useRef(state);
   useLayoutEffect(() => {
     current.current = state;
   }, [state]);
+  const latestRead = useRef<CodeFile | null>(null);
   const fileRequest = useRef<AbortController | null>(null);
   const saveRequest = useRef<AbortController | null>(null);
   const refreshAfterSave = useRef(false);
@@ -217,16 +227,38 @@ function ProjectCodeSession({
   }, [narrow, treeShown, dialog]);
 
   useLayoutEffect(() => {
-    if (!project || !state.path || !state.baseVersion || !state.dirty) {
+    if (!userId || !project || !state.path || !state.baseVersion || !state.dirty) {
       flushDraft.current = null;
       return;
     }
-    const location = { workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path };
+    const location = { userId, workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path };
     const draft = { content: state.draft, baseVersion: state.baseVersion };
-    flushDraft.current = () => saveCodeDraft(location, draft);
-    const timer = window.setTimeout(() => flushDraft.current?.(), 300);
+    const epoch = codeDraftEpoch();
+    const flush = () => saveCodeDraft(location, draft, epoch);
+    flushDraft.current = flush;
+    const timer = window.setTimeout(() => {
+      if (flushDraft.current === flush) flush();
+    }, 300);
     return () => window.clearTimeout(timer);
-  }, [workspaceId, project, state.path, state.draft, state.baseVersion, state.dirty]);
+  }, [userId, workspaceId, project, state.path, state.draft, state.baseVersion, state.dirty]);
+
+  useLayoutEffect(() => {
+    if (userId) purgeCodeDraftsExcept(userId);
+    return onCodeDraftsCleared(() => {
+      flushDraft.current = null;
+      saveRequest.current?.abort();
+      saveRequest.current = null;
+      // Leave ordinary file loads running. A pending conflict review belongs to the discarded draft.
+      if (current.current.dirty) fileRequest.current?.abort();
+      const action = { type: "drafts_cleared", latest: latestRead.current } as const;
+      // Logout can navigate before React commits the discard. Release the navigation guards now.
+      current.current = codeFileReducer(current.current, action);
+      dispatch(action);
+      setDialog(null);
+      leave.current?.(false);
+      leave.current = null;
+    });
+  }, [userId]);
 
   useEffect(
     () => () => {
@@ -241,6 +273,7 @@ function ProjectCodeSession({
   useEffect(() => {
     if (!state.dirty) return;
     function beforeUnload(e: BeforeUnloadEvent) {
+      if (!current.current.dirty) return;
       flushDraft.current?.();
       e.preventDefault();
       e.returnValue = "";
@@ -278,7 +311,7 @@ function ProjectCodeSession({
     });
   }, []);
   useRegisterProjectCodeView({ dirty: state.dirty, requestLeave });
-  const blocker = useBlocker(state.dirty);
+  const blocker = useBlocker(useCallback(() => current.current.dirty, []));
   useEffect(() => {
     if (blocker.state !== "blocked") return;
     void requestLeave().then((ok) => (ok ? blocker.proceed() : blocker.reset()));
@@ -289,9 +322,12 @@ function ProjectCodeSession({
       fileRequest.current?.abort();
       const request = new AbortController();
       fileRequest.current = request;
-      if (mode === "open") dispatch({ type: "open", path });
+      if (mode === "open") {
+        latestRead.current = null;
+        dispatch({ type: "open", path });
+      }
       try {
-        const response = await fetch(codeFileUrl(workspaceId, projectRef, path), {
+        const response = await fetch(codeFileUrl(workspaceId, project.id, path, { byId: true }), {
           credentials: "same-origin",
           signal: request.signal,
         });
@@ -303,10 +339,11 @@ function ProjectCodeSession({
         if (!response.ok) throw await responseError(response);
         const file: CodeFile = await response.json();
         if (request.signal.aborted) return;
-        const location = { workspaceId, projectId: project.id, createdAt: project.createdAt, path };
+        latestRead.current = file;
+        const location = userId ? { userId, workspaceId, projectId: project.id, createdAt: project.createdAt, path } : null;
         switch (mode) {
           case "open": {
-            const draft = loadCodeDraft(location);
+            const draft = location && loadCodeDraft(location);
             if (file.kind === "text" && draft && draft.content !== file.content) setEditMode(true);
             dispatch({ type: "load_success", file, draft });
             break;
@@ -320,7 +357,7 @@ function ProjectCodeSession({
             break;
           case "latest":
             flushDraft.current = null;
-            clearCodeDraft(location);
+            if (location) clearCodeDraft(location);
             dispatch({ type: "use_latest", file });
             break;
         }
@@ -333,13 +370,15 @@ function ProjectCodeSession({
         else toast.error(message);
       }
     },
-    [workspaceId, projectRef],
+    [userId, workspaceId],
   );
 
   useEffect(() => {
     const request = new AbortController();
     async function loadTree() {
-      const response = await fetch(codeTreeUrl(workspaceId, projectRef), {
+      const pinnedId = loadedProject.current?.id;
+      const url = codeTreeUrl(workspaceId, pinnedId ?? projectRef, { byId: !!pinnedId || refIsProjectId });
+      const response = await fetch(url, {
         credentials: "same-origin",
         signal: request.signal,
       });
@@ -348,7 +387,15 @@ function ProjectCodeSession({
         setTreeError("missing");
         return;
       }
-      if (!response.ok) throw await responseError(response);
+      if (!response.ok) {
+        const error = await responseError(response);
+        if (request.signal.aborted) return;
+        if (response.status === 409 && error.code === "ambiguous_project") {
+          setTreeError("ambiguous");
+          return;
+        }
+        throw error;
+      }
       const result: CodeTreeResponse = await response.json();
       if (request.signal.aborted) return;
       setTreeError(null);
@@ -379,7 +426,7 @@ function ProjectCodeSession({
           void readFile(open.path, result.project, open.status === "ready" ? "refresh" : "open");
         }
       } else {
-        const path = initialPath ?? pickDefaultCodeFile(result.entries);
+        const path = initialPath === undefined ? pickDefaultCodeFile(result.entries) : initialPath;
         if (path) void readFile(path, result.project, "open");
       }
     }
@@ -390,14 +437,15 @@ function ProjectCodeSession({
       }
     });
     return () => request.abort();
-  }, [workspaceId, projectRef, initialPath, readFile, retry, refreshKey]);
+  }, [workspaceId, projectRef, refIsProjectId, initialPath, readFile, retry, refreshKey]);
 
   const clearDraft = () => {
     flushDraft.current = null;
-    if (state.path && project) clearCodeDraft({ workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path });
+    if (userId && state.path && project) clearCodeDraft({ userId, workspaceId, projectId: project.id, createdAt: project.createdAt, path: state.path });
   };
 
   async function save(reviewedFile?: CodeTextFile): Promise<boolean> {
+    if (checkForMissedDraftClear()) return false;
     const open = current.current;
     const version = reviewedFile?.version ?? open.baseVersion;
     if (
@@ -419,7 +467,7 @@ function ProjectCodeSession({
     if (reviewedFile) dispatch({ type: "keep_mine_rebase", latestVersion: reviewedFile.version, latest: reviewedFile });
     dispatch({ type: "save_start" });
     try {
-      const response = await fetch(codeFileUrl(workspaceId, projectRef), {
+      const response = await fetch(codeFileUrl(workspaceId, tree.project.id, undefined, { byId: true }), {
         method: "PUT",
         credentials: "same-origin",
         signal: request.signal,
@@ -429,6 +477,7 @@ function ProjectCodeSession({
       if (response.ok) {
         const saved: CodeSaveResponse = await response.json();
         if (request.signal.aborted) return false;
+        latestRead.current = null; // The successful PUT advances the saved copy in the reducer.
         clearDraft();
         dispatch({ type: "save_success", ...saved });
         setSavedPaths((paths) => (paths.includes(path) ? paths : [...paths, path]));
@@ -453,8 +502,17 @@ function ProjectCodeSession({
           case 403:
             dispatch({
               type: "save_error",
-              message: "You have view-only access to this workspace.",
+              message: detail.code === "code_editing_requires_paid_plan"
+                ? detail.error || response.statusText
+                : "You have view-only access to this workspace.",
               retryable: false,
+            });
+            break;
+          case 429:
+            dispatch({
+              type: "save_error",
+              message: detail.error || "This file is busy saving other changes. Try again in a moment.",
+              retryable: true,
             });
             break;
           case 413:
@@ -533,44 +591,48 @@ function ProjectCodeSession({
 
   function requestDeployment() {
     if (!onRequestDeploy || !tree) return;
-    onRequestDeploy(buildDeployRequestMessage({ paths: savedPaths, appName, projectName: tree.project.name }));
+    onRequestDeploy(buildDeployRequestMessage({ appName, projectId: tree.project.id }));
     if (layout === "panel") {
       deployHandedOff.current = true;
       setDeployBar("message_added");
     }
   }
 
-  const filename = state.path?.split("/").pop() ?? "";
+  const displayedPath = displayCodePath(state.path ?? "");
+  const segments = displayedPath.split("/").filter(Boolean);
+  const filename = segments.at(-1);
+  const dialogPath = <span className="break-all font-mono">{segments.join("/")}</span>;
   const conflict = state.problem?.kind === "conflict";
   const targetGone = state.problem?.kind === "deleted" || state.problem?.kind === "project_changed";
   const canSaveAndContinue = dialog === "leave" && tree?.canEdit && !conflict && !targetGone;
   const dialogCopy = {
     leave: {
-      title: canSaveAndContinue ? `Save changes to ${filename}?` : "Discard unsaved changes?",
-      description: canSaveAndContinue ? "You have unsaved edits." : `Your edits to ${filename} haven't been saved.`,
+      title: canSaveAndContinue ? "Save your changes?" : "Discard unsaved changes?",
+      description: canSaveAndContinue
+        ? <>You have unsaved edits to {dialogPath}.</>
+        : <>Your edits to {dialogPath} haven't been saved.</>,
       cancel: "Keep editing",
       action: "Discard",
     },
     discard: {
       title: "Discard your changes?",
-      description: `${filename} goes back to its last saved version.`,
+      description: <>{dialogPath} goes back to its last saved version.</>,
       cancel: "Keep editing",
       action: "Discard",
     },
     latest: {
       title: "Discard your edits?",
-      description: `${filename} will be replaced by the newer saved version.`,
+      description: <>{dialogPath} will be replaced by the newer saved version.</>,
       cancel: "Cancel",
       action: "Discard my edits",
     },
     replace: {
       title: "Replace the newer version?",
-      description: `Your edits to ${filename} will replace the version that was saved while you were editing.`,
+      description: <>Your edits to {dialogPath} will replace the version that was saved while you were editing.</>,
       cancel: "Cancel",
       action: "Keep my edits",
     },
   }[dialog ?? "leave"];
-  const segments = state.path?.split("/").filter(Boolean) ?? [];
   const toggleLabel = treeShown ? "Hide files" : "Show files";
   const saveLabel =
     typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
@@ -685,7 +747,7 @@ function ProjectCodeSession({
           description="Links can't be opened here."
         />
       );
-    return <CodeFilePreview key={file.path} file={file} rawUrl={codeRawFileUrl(workspaceId, tree.project.id, file.path)} />;
+    return <CodeFilePreview key={file.path} file={file} rawUrl={codeRawFileUrl(workspaceId, tree.project.id, file.path, { byId: true })} />;
   }
 
   function banners() {
@@ -798,7 +860,13 @@ function ProjectCodeSession({
       )}
       {treeError ? (
         <div className="flex-1">
-          {treeError === "missing" ? (
+          {treeError === "ambiguous" ? (
+            <CodeViewState
+              icon={CircleAlert}
+              title="Couldn't open this project's code"
+              description="More than one project matches this name."
+            />
+          ) : treeError === "missing" ? (
             <CodeViewState
               icon={FolderX}
               title="Project not found"
@@ -851,7 +919,7 @@ function ProjectCodeSession({
               onSelect={select}
               onClose={narrow ? () => setTreePreference(false) : undefined}
               truncated={tree.truncated}
-              archiveUrl={codeArchiveUrl(workspaceId, projectRef)}
+              archiveUrl={codeArchiveUrl(workspaceId, tree.project.id, { byId: true })}
             />
           </div>
           <div className="@container/editor flex min-w-0 flex-1 flex-col">
@@ -871,7 +939,7 @@ function ProjectCodeSession({
                 </TooltipTrigger>
                 <TooltipContent>{toggleLabel}</TooltipContent>
               </Tooltip>
-              <div className="flex min-w-0 flex-1 items-center font-mono text-xs" title={state.path ?? undefined}>
+              <div className="flex min-w-0 flex-1 items-center font-mono text-xs" title={displayedPath || undefined}>
                 {segments.length > 1 && (
                   <span className="min-w-0 shrink truncate text-muted-foreground [direction:rtl]">
                     <bdi dir="ltr">
@@ -891,15 +959,8 @@ function ProjectCodeSession({
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {state.justUpdated && <span className="text-xs text-muted-foreground">Updated just now</span>}
-                {state.file?.kind === "text" && !tree.canEdit && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span tabIndex={0} className="flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                        <Eye className="size-3" />View only
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent>You have view-only access to this workspace, so you can look at files but not change them.</TooltipContent>
-                  </Tooltip>
+                {state.file?.kind === "text" && (
+                  <CodeEditAccess editAccess={tree.editAccess} canManageBilling={tree.canManageBilling} />
                 )}
                 {state.file?.kind === "text" && tree.canEdit && !state.dirty && !conflict && (
                   <Tooltip>
@@ -995,11 +1056,15 @@ function ProjectCodeSession({
 }
 
 export function ProjectCodeView(props: ProjectCodeViewProps) {
-  return (
-    <ProjectCodeSession
-      key={JSON.stringify([props.workspaceId, props.projectRef, props.initialPath])}
-      {...props}
-    />
-  );
+  const userId = useOptionalAuthData()?.user?.id;
+  const previousUser = useRef(userId);
+  useLayoutEffect(() => {
+    if (previousUser.current !== userId) clearLocalCodeDrafts();
+    previousUser.current = userId;
+  }, [userId]);
+
+  const { workspaceId, projectRef, refIsProjectId, initialPath } = props;
+  const sessionKey = JSON.stringify({ userId, workspaceId, projectRef, refIsProjectId, initialPath });
+  return <ProjectCodeSession key={sessionKey} userId={userId} {...props} />;
 }
 export default ProjectCodeView;

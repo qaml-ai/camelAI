@@ -3,7 +3,7 @@ import { isRasterImageType, readableWhenEmbedded, untrustedFileHeaders } from "@
 
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
-    findProject = findProject;
+    resolveCodeProject = resolveCodeProject;
   },
   ProjectFilesystemClient: class {
     readCodeFileStream = readCodeFileStream;
@@ -17,7 +17,7 @@ vi.mock("@/routes/api/workspaces.utils", async importOriginal => ({
 import { requireWorkspaceAccess } from "@/routes/api/workspaces.utils";
 import { loader as raw } from "@/routes/api/workspaces.$id.projects.$project.code.raw";
 
-const findProject = vi.fn();
+const resolveCodeProject = vi.fn();
 const readCodeFileStream = vi.fn();
 const context = { cloudflare: { env: { OBSERVABILITY_EVENTS: { writeDataPoint: vi.fn() } } } };
 
@@ -34,7 +34,7 @@ beforeEach(() => {
   vi.mocked(requireWorkspaceAccess).mockResolvedValue(
     { userId: "u", workspaceId: "ws", orgId: "org", access: "full", canWrite: true } as never,
   );
-  findProject.mockResolvedValue({ id: "p", name: "p", createdAt: "2026-01-01T00:00:00.000Z" });
+  resolveCodeProject.mockResolvedValue({ id: "p", name: "p", createdAt: "2026-01-01T00:00:00.000Z" });
   readCodeFileStream.mockImplementation(async () => ({ success: true, stream: new Response("x").body, size: 1 }));
 });
 

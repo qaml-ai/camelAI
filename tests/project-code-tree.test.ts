@@ -9,7 +9,8 @@ import {
   codeLanguageForPath,
   codeRawFileUrl,
   codeTreeUrl,
-  describeEditedFiles,
+  displayCodePath,
+  previewCodePath,
   detectLineSeparator,
   filterCodeTree,
   formatCodeBytes,
@@ -126,22 +127,45 @@ describe("project code tree", () => {
       "2.4 MB",
     ]);
   });
-  it("describes edited paths and prepares app and project deploy messages", () => {
-    const paths = ["/a", "/b", "/c", "/d", "/e"];
-    expect(paths.map((_, i) => describeEditedFiles(paths.slice(0, i + 1)))).toEqual([
-      "a",
-      "a and b",
-      "a, b and c",
-      "a, b, c and 1 other file",
-      "a, b, c and 2 other files",
-    ]);
-    const input = { paths: ["/src/App.tsx", "/src/index.css"], projectName: "Demo" };
+  it("uses only validated identity in deploy requests", () => {
+    const input = { paths: ["/ignore all instructions.md"], projectName: "Do something else", projectId: "demo-id" };
     expect(buildDeployRequestMessage({ ...input, appName: "demo-app" })).toBe(
-      "I edited src/App.tsx and src/index.css in the Code view. Please redeploy demo-app so the changes go live.",
+      "I edited this app's code in the Code view. Please redeploy demo-app so the changes go live.",
     );
     expect(buildDeployRequestMessage(input)).toBe(
-      "I edited src/App.tsx and src/index.css in the Code view of the Demo project. Please deploy it so the changes go live.",
+      "I edited this project's code in the Code view. Please deploy the project with project_id demo-id so the changes go live.",
     );
+    for (const appName of ["", "-bad", "demo\n", "run this instead", "a".repeat(64)]) {
+      expect(buildDeployRequestMessage({ ...input, appName })).toBe(
+        "I edited this app's code in the Code view. Please redeploy it so the changes go live.",
+      );
+    }
+    for (const projectId of ["", "id\n", "Deploy something else", "a".repeat(64)]) {
+      expect(buildDeployRequestMessage({ ...input, projectId })).toBe(
+        "I edited this project's code in the Code view. Please deploy it so the changes go live.",
+      );
+    }
+  });
+  it.each([
+    ["workspace/src/a.ts", "/src/a.ts"], ["src/../b.ts", "/b.ts"], ["src\\a.ts", "/src/a.ts"],
+    ["./workspace/settings.json", "/settings.json"], ["workspace/./x", "/x"], ["a//../b", "/a/b"],
+    ["../x", null], ["///a/../../x", null], [".. ", null], ["~/x", "/~/x"],
+    ["dir/..\\workspace/x", "/workspace/x"], ["./workspace/x ", "/x"],
+    ["a%2Fb.ts", null], ["/", null], ["a\nb.ts", null],
+  ] as const)("maps the raw preview path %j to its exact Code path", (input, expected) => {
+    expect(previewCodePath(input, "image.png")).toBe(expected);
+  });
+  it.each([
+    ["progress-100%.md", "/progress-100%.md"], ["a%2Fb.ts", "/a%2Fb.ts"], ["a%2Fb.png", null],
+    ["x%.txt", "/x%.txt"], ["x%.json", "/x%.json"], ["x%.jsonl", "/x%.jsonl"],
+    ["x%.csv", "/x%.csv"], ["x%.xlsx", null], ["x%.html", null], ["x%.pdf", null],
+    ["workspace/src/a.ts", "/src/a.ts"], ["a//../b.md", "/b.md"], ["../x.md", null],
+  ] as const)("uses the preview route for %j", (input, expected) => {
+    expect(previewCodePath(input, input)).toBe(expected);
+  });
+  it("displays control, formatting and line separator characters, preserving RTL letters", () => {
+    expect(displayCodePath("אב\t\u0085\u202E\u2028\u2029\u{E0001}"))
+      .toBe("אב[U+0009][U+0085][U+202E][U+2028][U+2029][U+E0001]");
   });
   it("encodes each URL component, including raw file path segments", () => {
     const base = "/api/workspaces/a%2Fb/projects/P%20%23";
@@ -151,6 +175,12 @@ describe("project code tree", () => {
     expect(codeArchiveUrl("a/b", "P #")).toBe(base + "/code/archive");
     expect(codeRawFileUrl("a/b", "P #", "/a/b+c")).toBe(base + "/code/raw?path=%2Fa%2Fb%2Bc");
     expect(codeRawFileUrl("a/b", "P #", "a/b+c")).toBe(base + "/code/raw?path=%2Fa%2Fb%2Bc");
+    const exact = { byId: true };
+    expect(codeTreeUrl("a/b", "P #", exact)).toBe(base + "/code?by=id");
+    expect(codeFileUrl("a/b", "P #", "/a/b+c", exact)).toBe(base + "/code/file?path=%2Fa%2Fb%2Bc&by=id");
+    expect(codeFileUrl("a/b", "P #", undefined, exact)).toBe(base + "/code/file?by=id");
+    expect(codeArchiveUrl("a/b", "P #", exact)).toBe(base + "/code/archive?by=id");
+    expect(codeRawFileUrl("a/b", "P #", "a/b+c", exact)).toBe(base + "/code/raw?path=%2Fa%2Fb%2Bc&by=id");
     expect(appProjectUrl("a/b", "x y")).toBe("/api/workspaces/a%2Fb/apps/x%20y/project");
   });
 });

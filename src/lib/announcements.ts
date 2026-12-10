@@ -81,7 +81,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const CODE_VIEW_FEATURE: AnnouncementFeature = {
   id: "code-view",
   title: "Code view",
-  body: "For developers: browse, edit or download any app's code.",
+  body: "For developers: browse or download any app's code. Paid plans can also edit it.",
   icon: Code2,
   action: { kind: "link", label: "Open Apps", href: "/apps" },
 };

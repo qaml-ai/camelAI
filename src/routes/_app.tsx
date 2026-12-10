@@ -1,3 +1,4 @@
+import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
 import {
   Outlet,
   redirect,
@@ -95,6 +96,7 @@ export function shouldRevalidate({
     return false;
   }
 
+  if (nextUrl && currentUrl?.pathname !== nextUrl.pathname && /^\/chat\/[^/]+/.test(nextUrl.pathname)) return true;
   return defaultShouldRevalidate;
 }
 
@@ -275,6 +277,7 @@ export default function AppLayout() {
     embedMode,
   } =
     useLoaderData<typeof loader>();
+  useTabWorkspaceFromLoader(authState, authState.currentOrg?.id, authState.currentWorkspace?.id);
   return (
     <SidebarProvider defaultOpen={defaultSidebarOpen}>
       <ChatGroupsProvider disableLiveStatus={embedMode}>

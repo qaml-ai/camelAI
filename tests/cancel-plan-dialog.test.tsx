@@ -61,6 +61,7 @@ describe("CancelPlanDialog", () => {
 
     render(
       <CancelPlanDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         planLabel="Pro"
@@ -84,6 +85,7 @@ describe("CancelPlanDialog", () => {
 
     render(
       <CancelPlanDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         planLabel="Pro"
@@ -110,6 +112,7 @@ describe("CancelPlanDialog", () => {
 
     render(
       <CancelPlanDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         planLabel="Pro"
@@ -134,6 +137,7 @@ describe("CancelPlanDialog", () => {
 
     render(
       <CancelPlanDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         planLabel="Pro"

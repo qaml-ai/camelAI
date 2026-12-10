@@ -1,5 +1,6 @@
 'use client';
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useEffect, useRef, useState } from 'react';
 import { useFetcher } from 'react-router';
 import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Search } from 'lucide-react';
@@ -35,6 +36,8 @@ interface ImportResult {
 }
 
 interface ImportConnectionDialogProps {
+  workspaceId: string;
+  orgId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
@@ -78,6 +81,8 @@ function sourceLabel(definition: WorkspaceIntegrationDefinition): string {
 }
 
 export function ImportConnectionDialog({
+  workspaceId,
+  orgId,
   open,
   onOpenChange,
   onSuccess,
@@ -161,7 +166,7 @@ export function ImportConnectionDialog({
     setError(null);
     mode.current = 'discover';
     fetcher.submit(
-      { intent: 'discoverIntegration', source_url: sourceUrl.trim() },
+      { scopeOrgId: orgId, scopeWorkspaceId: workspaceId, intent: 'discoverIntegration', source_url: sourceUrl.trim() },
       { method: 'POST', action: '/connections' },
     );
   };
@@ -175,6 +180,7 @@ export function ImportConnectionDialog({
     mode.current = 'create';
     fetcher.submit(
       {
+        scopeOrgId: orgId, scopeWorkspaceId: workspaceId,
         intent: 'createDiscoveredIntegration',
         source_url: sourceUrl.trim(),
         surface_slug: definition?.slug ?? '',
@@ -226,6 +232,7 @@ export function ImportConnectionDialog({
 
         {!definition ? (
           <form onSubmit={discover} className="space-y-4">
+            <ScopeFields orgId={orgId} workspaceId={workspaceId} />
             <div className="grid gap-1.5">
               <Label htmlFor="integration-source-url">Service or integration URL</Label>
               <Input
@@ -260,6 +267,7 @@ export function ImportConnectionDialog({
           </form>
         ) : (
           <form onSubmit={create} className="space-y-4">
+            <ScopeFields orgId={orgId} workspaceId={workspaceId} />
             <Alert>
               <CheckCircle2 className="size-4" />
               <AlertTitle>{definition.surface === 'mcp' ? 'Remote MCP server discovered' : definition.surface === 'graphql' ? 'GraphQL endpoint discovered' : definition.surface === 'openapi' ? 'OpenAPI definition discovered' : 'HTTP API discovered'}</AlertTitle>

@@ -78,8 +78,8 @@ describe("scan login account lifecycle", () => {
     });
     const invite = await otherOrg.createInvitation(email, "admin", unrelated.org.created_by);
     await expect(
-      acceptInvitation(authEnv, unrelated.org.id, invite.id, account.id),
-    ).resolves.toBe(false);
+      acceptInvitation(new Request("https://camelai.test"), authEnv, { user_id: account.id, org_id: account.orgId }, unrelated.org.id, invite.id),
+    ).resolves.toBeNull();
     await expect(otherOrg.getMember(account.id)).resolves.toBeNull();
 
     const beforeRemoval = Date.now();

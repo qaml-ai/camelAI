@@ -49,6 +49,7 @@ describe("billing start-subscription route", () => {
 
   it("creates checkout with chat return URLs for the takeover flow", async () => {
     const formData = new FormData();
+    formData.set("scopeOrgId", "org_123");
     formData.set("plan", "team");
 
     const response = await action({
@@ -83,6 +84,7 @@ describe("billing start-subscription route", () => {
 
   it("rejects non-subscription plans", async () => {
     const formData = new FormData();
+    formData.set("scopeOrgId", "org_123");
     formData.set("plan", "free");
 
     const response = await action({
@@ -111,6 +113,7 @@ describe("billing start-subscription route", () => {
     requireOrgAdminMock.mockRejectedValueOnce(redirectResponse);
 
     const formData = new FormData();
+    formData.set("scopeOrgId", "org_123");
     formData.set("plan", "team");
     const request = new Request(
       "https://camelai.test/api/billing/start-subscription",

@@ -102,3 +102,52 @@ export async function validateSessionIdentityMapsToOrg(
     orgId,
   );
 }
+
+/**
+ * Guard for routes that mint or re-sign a session cookie for `orgId`. A
+ * proxy-backed cookie is only accepted for orgs the live identity maps to, so
+ * switching into an unmapped org would mint a cookie that every subsequent
+ * request rejects. Returns an error Response to send back, or null when the
+ * switch is allowed (including for non-proxy sessions).
+ */
+export async function requireProxyMappedOrg(
+  request: Request,
+  env: unknown,
+  session: {
+    auth_source?: string | null;
+    user_email?: string | null;
+    org_id?: string | null;
+  },
+  orgId: string,
+): Promise<Response | null> {
+  if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {
+    return session.org_id === orgId
+      ? null
+      : Response.json(
+          { error: "This SSO session is restricted to its organization" },
+          { status: 403 },
+        );
+  }
+  const provider = providerForAuthSource(session.auth_source);
+  if (!provider) return null;
+  const validation = await validateProxyIdentityMapsToOrg(
+    request,
+    env as ProxyAuthValidationEnv,
+    provider,
+    session.user_email,
+    orgId,
+  );
+  if (validation === "unavailable") {
+    return Response.json(
+      { error: "Identity proxy validation is temporarily unavailable" },
+      { status: 503 },
+    );
+  }
+  if (validation !== "valid") {
+    return Response.json(
+      { error: "Your login does not include this organization" },
+      { status: 403 },
+    );
+  }
+  return null;
+}

@@ -7,6 +7,7 @@ import {
   handleWorkerRequest,
   isAppSetCookieAllowed,
   isReservedAppCookieName,
+  parseAcceptMediaRanges,
   sanitizeAppResponseCookies,
   stripPlatformAuthMaterial,
 } from '../../dispatcher/src/index';
@@ -122,6 +123,27 @@ describe('deployed-app Set-Cookie filtering', () => {
   });
 });
 
+describe('parseAcceptMediaRanges', () => {
+  it('defaults missing quality to 1 and parses whitespace and case-insensitive ranges and weights', () => {
+    expect(parseAcceptMediaRanges(' TEXT/HTML ; charset=utf-8,\tTEXT/* ; Q = 0.001 , */*;q=1.000 ')).toEqual([
+      { mediaRange: 'text/html', quality: 1 },
+      { mediaRange: 'text/*', quality: 0.001 },
+      { mediaRange: '*/*', quality: 1 },
+    ]);
+  });
+
+  it('keeps quoted parameter delimiters inside their range', () => {
+    expect(parseAcceptMediaRanges(String.raw`application/json;profile="a\",text/html;q=0", text/html;q=0; charset=utf-8`)).toEqual([
+      { mediaRange: 'application/json', quality: 1 },
+      { mediaRange: 'text/html', quality: 0 },
+    ]);
+  });
+
+  it.each(['0', '0.000', '-0.1', '1.001', '2', 'nonsense', ''])('gives text/html;q=%s zero quality', (value) => {
+    expect(parseAcceptMediaRanges(`text/html;q=${value}`)).toEqual([{ mediaRange: 'text/html', quality: 0 }]);
+  });
+});
+
 describe('private apps on *.apps.camelai.dev', () => {
   function kvStore(isPublic: boolean) {
     const store = new Map<string, string>([
@@ -140,19 +162,109 @@ describe('private apps on *.apps.camelai.dev', () => {
     };
   }
 
-  it('remembers the original path+query across the /auth/worker round trip', async () => {
+  it.each([
+    ['GET', { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' }],
+    ['GET', { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe' }],
+    ['GET', {}],
+    ['HEAD', {}],
+    ['GET', { Accept: '*/*' }],
+    ['HEAD', { Accept: '*/*' }],
+    ['GET', { Accept: '*/*;q=0.5' }],
+    ['GET', { Accept: 'application/xhtml+xml, text/html;q=0' }],
+    ['GET', { Accept: 'application/json, TEXT/*;Q=0.5' }],
+    ['GET', { 'Sec-Fetch-Mode': 'navigate', Accept: 'application/json, text/html;q=0' }],
+    ['POST', { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' }],
+    ['POST', { Accept: 'application/xhtml+xml,text/html;q=0.9' }],
+  ])('starts sign-in and remembers the return path for %s with headers %j', async (method, headers) => {
     const { store, kv } = kvStore(false);
     const env = { ...dispatcherEnv(vi.fn(), false), APP_KV: kv };
     const response = await handleWorkerRequest(
-      new Request(`https://${APP_HOST}/reports/q3?tab=2`),
+      new Request(`https://${APP_HOST}/reports/q3?tab=2`, { method, headers: headers as HeadersInit }),
       env as never,
       {} as ExecutionContext,
       'my-app',
       DISPATCH_NAME,
     );
     expect(response.status).toBe(302);
-    const state = new URL(response.headers.get('Location')!).searchParams.get('state')!;
+    const location = new URL(response.headers.get('Location')!);
+    expect(location.pathname).toBe('/auth/worker');
+    const state = location.searchParams.get('state')!;
+    expect(kv.put).toHaveBeenCalledWith(`wauth_state:${state}`, expect.any(String), { expirationTtl: 900 });
+    expect(kv.put).toHaveBeenCalledWith(`wauth_return:${state}`, '/reports/q3?tab=2', { expirationTtl: 900 });
     expect(store.get(`wauth_return:${state}`)).toBe('/reports/q3?tab=2');
+  });
+
+  it.each([
+    ['GET', { 'Sec-Fetch-Mode': 'cors' }],
+    ['GET', { 'Sec-Fetch-Mode': 'no-cors' }],
+    ['GET', { 'Sec-Fetch-Mode': 'same-origin' }],
+    ['GET', { Accept: 'application/json' }],
+    ['HEAD', { Accept: 'application/json' }],
+    ['GET', { Accept: 'application/json, */*' }],
+    ['GET', { Accept: 'application/json, text/plain, */*' }],
+    ['GET', { Accept: 'text/html;q=0, */*;q=0.9' }],
+    ['GET', { Accept: 'application/xhtml+xml;q=0, text/*;q=0' }],
+    ['GET', { Accept: '*/*;q=0' }],
+    ['POST', { Accept: '*/*;q=0.5' }],
+    ['POST', { 'Sec-Fetch-Mode': 'cors', Accept: 'text/html' }],
+    ['POST', {}],
+    ['POST', { Accept: 'application/json' }],
+  ])('returns a read-only 401 for unauthenticated %s with headers %j', async (method, headers) => {
+    const { kv } = kvStore(false);
+    const appFetch = vi.fn();
+    const env = { ...dispatcherEnv(appFetch, false), APP_KV: kv };
+    const response = await handleWorkerRequest(
+      new Request(`https://${APP_HOST}/reports/q3?tab=2`, {
+        method,
+        headers: headers as HeadersInit,
+      }),
+      env as never,
+      {} as ExecutionContext,
+      'my-app',
+      DISPATCH_NAME,
+    );
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(response.headers.has('Location')).toBe(false);
+    await expect(response.json()).resolves.toEqual({ error: 'Sign in required' });
+    expect(kv.put).not.toHaveBeenCalled();
+    expect(kv.delete).not.toHaveBeenCalled();
+    expect(appFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('leaves app session KV untouched on a background 401 (expired: %s)', async (expired) => {
+    const { kv } = kvStore(false);
+    const { store, kv: sessions } = kvStore(false);
+    const sessionId = 'stale-session';
+    store.set(`worker_session:${sessionId}`, JSON.stringify({
+      security_version: 1,
+      user_id: 'user-1',
+      org_id: ORG_ID,
+      created_at: 1,
+      expires_at: expired ? Date.now() - 1 : null,
+    }));
+    const env = {
+      ...dispatcherEnv(vi.fn(), false),
+      APP_KV: kv,
+      SESSIONS: sessions,
+      USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => 2 }) },
+    };
+    const response = await handleWorkerRequest(
+      new Request(`https://${APP_HOST}/reports`, {
+        headers: { Accept: 'application/json, text/html;q=0', Cookie: `chiridion_run_session=${sessionId}` },
+      }),
+      env as never,
+      {} as ExecutionContext,
+      'my-app',
+      DISPATCH_NAME,
+    );
+
+    expect(response.status).toBe(401);
+    expect(kv.put).not.toHaveBeenCalled();
+    expect(kv.delete).not.toHaveBeenCalled();
+    expect(sessions.put).not.toHaveBeenCalled();
+    expect(sessions.delete).not.toHaveBeenCalled();
   });
 
   it.each([

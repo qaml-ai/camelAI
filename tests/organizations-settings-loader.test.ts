@@ -238,6 +238,7 @@ describe("organizations settings loader", () => {
 
   it("does not let an enterprise session leave a different organization", async () => {
     requireAuthContextMock.mockResolvedValueOnce({
+      currentOrg: { id: "org_1" },
       user: { id: "user_1" },
       session: {
         auth_source: "enterprise_oidc",
@@ -245,6 +246,7 @@ describe("organizations settings loader", () => {
       },
     });
     const formData = new FormData();
+    formData.set("scopeOrgId", "org_1");
     formData.set("intent", "leaveOrg");
     formData.set("orgId", "org_2");
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useFetcher } from "react-router";
 import { ChevronDown, Globe, Loader2, Lock } from "lucide-react";
 import { toast } from "sonner";
@@ -27,7 +27,8 @@ import { cn } from "@/lib/utils";
 
 interface ShareStatusButtonProps {
   threadId?: string;
-  workspaceId?: string;
+  orgId: string;
+  workspaceId: string;
   scriptName: string;
   isPublic: boolean;
   isAdmin: boolean;
@@ -37,6 +38,7 @@ interface ShareStatusButtonProps {
 
 export function ShareStatusButton({
   threadId,
+  orgId,
   workspaceId,
   scriptName,
   isPublic,
@@ -46,12 +48,11 @@ export function ShareStatusButton({
 }: ShareStatusButtonProps) {
   const fetcher = useFetcher<{ success?: boolean; isPublic?: boolean; error?: string }>();
   const visibility = useFetcher<{ is_public?: boolean; can_change?: boolean }>();
+  const [confirmedIsPublic, setConfirmedIsPublic] = useState<boolean | null>(null);
   const canChange = typeof visibility.data?.can_change === "boolean" ? visibility.data.can_change : isAdmin;
   const load = visibility.load;
   const reloadVisibility = useCallback(() => {
-    if (workspaceId) {
-      void load(`/api/workspaces/${encodeURIComponent(workspaceId)}/apps/${encodeURIComponent(scriptName)}/visibility`);
-    }
+    void load(`/api/workspaces/${encodeURIComponent(workspaceId)}/apps/${encodeURIComponent(scriptName)}/visibility`);
   }, [load, workspaceId, scriptName]);
   useEffect(reloadVisibility, [reloadVisibility]);
 
@@ -74,31 +75,30 @@ export function ShareStatusButton({
   const pendingValueRef = useRef<boolean | null>(null);
   const isPending = fetcher.state !== "idle";
   const savedValue = typeof fetcher.data?.isPublic === "boolean" ? fetcher.data.isPublic : pendingValueRef.current;
-  const confirmedValue = fetcher.data?.success && pendingValueRef.current !== null ? savedValue : null;
+  const confirmedSave = fetcher.data?.success && pendingValueRef.current !== null ? savedValue : null;
   // While saving, name the change in progress rather than a state that is not true yet.
   const savingIsPublic = isPending && fetcher.formData ? fetcher.formData.get("isPublic") === "true" : null;
-  const optimisticIsPublic = savingIsPublic ?? confirmedValue ?? isPublic;
+  const optimisticIsPublic = savingIsPublic ?? confirmedSave ?? confirmedIsPublic ?? isPublic;
 
   useSettledFetcherResult(fetcher.state, fetcher.data, (result) => {
-    if (result.success && confirmedValue !== null) {
-      notifyStatus(confirmedValue);
+    pendingValueRef.current = null;
+    if (result.success && confirmedSave !== null) {
+      setConfirmedIsPublic(confirmedSave);
+      notifyStatus(confirmedSave);
       // Bottom right: the default corner covers the preview toolbar and this button.
-      toast.success(appVisibilitySavedMessage(scriptName, confirmedValue), { position: "bottom-right" });
+      toast.success(appVisibilitySavedMessage(scriptName, confirmedSave), { position: "bottom-right" });
     } else if (result.error) {
-      pendingValueRef.current = null;
       toast.error(result.error, { position: "bottom-right" });
       reloadVisibility();
     }
   });
-  useEffect(() => {
-    if (!isPending && confirmedValue === isPublic) pendingValueRef.current = null;
-  }, [isPending, confirmedValue, isPublic]);
 
-  // Apply each loader response once, after any submitting fetcher has revalidated it.
+  // A save and its loader revalidation can settle together. Apply the save
+  // once in that case. A later visibility load can supersede it.
   useSettledFetcherResult(isPending ? "loading" : visibility.state, visibility.data, (result) => {
-    if (workspaceId && typeof result.is_public === "boolean" && result.is_public !== isPublic) {
-      notifyStatus(result.is_public);
-    }
+    if (confirmedSave !== null || typeof result.is_public !== "boolean") return;
+    setConfirmedIsPublic(result.is_public);
+    if (result.is_public !== isPublic) notifyStatus(result.is_public);
   });
 
   const handleChange = (value: string) => {
@@ -111,6 +111,8 @@ export function ShareStatusButton({
     pendingValueRef.current = nextIsPublic;
     fetcher.submit(
       buildSetAppPublicPayload({
+        scopeOrgId: orgId,
+        scopeWorkspaceId: workspaceId,
         scriptName,
         isPublic: nextIsPublic,
         threadId,

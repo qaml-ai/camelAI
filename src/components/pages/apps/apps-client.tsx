@@ -52,6 +52,8 @@ function getDbCapForTier(tier: string): { capMb: number; warnBytes: number; labe
 
 interface AppsClientProps {
   initialApps: WorkerScriptWithCreator[];
+  orgId: string;
+  scopeWorkspaceId: string;
   orgSlug: string;
   orgQuotaTier?: string;
   hostname?: AppUrlInput;
@@ -61,6 +63,8 @@ interface AppsClientProps {
 
 export default function AppsClient({
   initialApps,
+  orgId,
+  scopeWorkspaceId,
   orgSlug,
   orgQuotaTier = 'free',
   hostname,
@@ -415,6 +419,8 @@ export default function AppsClient({
 
       {selectedApp && (
         <AppSettingsDialog
+          scopeWorkspaceId={scopeWorkspaceId}
+          orgId={orgId}
           open={settingsDialogOpen}
           onOpenChange={handleSettingsDialogOpenChange}
           app={selectedApp}

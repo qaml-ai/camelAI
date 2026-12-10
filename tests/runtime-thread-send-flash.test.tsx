@@ -54,7 +54,7 @@ const history = [
 ];
 const seed: RuntimeThreadSeed = {
   agentId: "agt_1", token: "abt", expiresAt: Date.now() + 900_000, url: "https://agents.test",
-  page: { entries: history, next: null }, previewTabs: [], activeTabId: null,
+  page: { entries: history, next: null }, previewTabs: [], activeTabId: null, previewVersion: 0,
 };
 
 beforeEach(() => {

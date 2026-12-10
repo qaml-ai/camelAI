@@ -11,15 +11,21 @@ export function appVisibilitySavedMessage(scriptName: string, isPublic: boolean)
 }
 
 export function buildSetAppPublicPayload({
+  scopeOrgId,
+  scopeWorkspaceId,
   scriptName,
   isPublic,
   threadId,
 }: {
+  scopeOrgId: string;
+  scopeWorkspaceId: string;
   scriptName: string;
   isPublic: boolean;
   threadId?: string;
 }) {
   return {
+    scopeOrgId,
+    scopeWorkspaceId,
     intent: 'setAppPublic',
     scriptName,
     isPublic: String(isPublic),

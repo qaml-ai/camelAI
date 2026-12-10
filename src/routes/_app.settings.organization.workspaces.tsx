@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/_app.settings.organization.workspaces";
 import {
@@ -48,8 +49,10 @@ async function loadWorkspaceSummaryCounts(
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
-  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return stale;
+  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const intent = formData.get("intent");
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
@@ -167,7 +170,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 }
 
 export default function WorkspacesPage() {
-  const { workspaces, currentWorkspaceId, canManage, orgWorkspaceCount } =
+  const { org, workspaces, currentWorkspaceId, canManage, orgWorkspaceCount } =
     useLoaderData<typeof loader>();
 
   return (
@@ -178,6 +181,7 @@ export default function WorkspacesPage() {
       />
       <Separator />
       <WorkspacesList
+        orgId={org.id}
         workspaces={workspaces}
         canManage={canManage}
         currentWorkspaceId={currentWorkspaceId ?? null}

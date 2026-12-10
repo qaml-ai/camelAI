@@ -1416,16 +1416,24 @@ export async function handleWorkerRequest(
   }
 
   // Private worker - check session
+  // Only a navigation (a page, an iframe, a top-level form post) can follow the
+  // sign-in redirect. fetch/XHR/EventSource get a 401 instead, with no KV writes:
+  // N open tabs polling after a session expiry would otherwise mint N sign-in
+  // states per poll and still fail as an opaque cross-origin redirect. Older
+  // browsers omit Sec-Fetch-Mode, including on form posts that accept HTML.
+  const canRedirectToAuth = isAppNavigation(request);
   const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
 
   let sessionCheckFailed = false;
   if (dispatcherSessionId) {
     const orgId = accessInfo.org_id;
     const validate = async () => {
-      const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId);
+      const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId, {
+        deleteInvalid: canRedirectToAuth,
+      });
       if (!session || session.org_id !== orgId) return false;
       if (await validateWorkerSessionForOrg(env, session, orgId)) return true;
-      await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
+      if (canRedirectToAuth) await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
       return false;
     };
     try {
@@ -1462,6 +1470,13 @@ export async function handleWorkerRequest(
     response.headers.set('Retry-After', '5');
     response.headers.set('Cache-Control', 'no-store');
     return response;
+  }
+
+  if (!canRedirectToAuth) {
+    return Response.json({ error: 'Sign in required' }, {
+      status: 401,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   }
 
   // No valid app session - redirect through the main app to mint a host-only
@@ -1778,6 +1793,36 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
   ]) {
     headers.delete(header);
   }
+}
+
+export function parseAcceptMediaRanges(accept: string): { mediaRange: string; quality: number }[] {
+  // Mask quoted parameter values so their commas and semicolons stay inside the value.
+  const ranges = accept.replace(/"(?:[^"\\]|\\.)*(?:"|\\?$)/g, '""').split(',');
+  return ranges.map(range => range.trim()).filter(Boolean).map(range => {
+    const [mediaRange, ...parameters] = range.split(';');
+    const weight = parameters.find(parameter => /^q(?:\s*=|$)/i.test(parameter.trim()));
+    const value = weight === undefined ? '1' : weight.slice(weight.indexOf('=') + 1).trim();
+    const quality = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(value) ? Number(value) : 0;
+    return { mediaRange: mediaRange.trim().toLowerCase(), quality };
+  });
+}
+
+function isAppNavigation(request: Request): boolean {
+  const fetchMode = request.headers.get('Sec-Fetch-Mode');
+  if (fetchMode !== null) return fetchMode === 'navigate';
+
+  const accept = request.headers.get('Accept');
+  const isGetOrHead = request.method === 'GET' || request.method === 'HEAD';
+  if (accept === null) return isGetOrHead;
+
+  const ranges = parseAcceptMediaRanges(accept);
+  // Browsers and webviews without fetch metadata may send only */* on a page load.
+  if (ranges.length === 1 && ranges[0].mediaRange === '*/*') {
+    return isGetOrHead && ranges[0].quality > 0;
+  }
+  return ranges.some(({ mediaRange, quality }) => quality > 0 && (
+    mediaRange === 'text/html' || mediaRange === 'application/xhtml+xml' || mediaRange === 'text/*'
+  ));
 }
 
 /**

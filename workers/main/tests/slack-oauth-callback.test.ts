@@ -4,7 +4,7 @@ import { createIntegrationOAuthState } from "../src/integration-oauth-state.js";
 import { handleSlackOAuthCallback } from "../src/routes/integrations.js";
 
 vi.mock("../src/helpers/auth.js", () => ({
-  requireSession: vi.fn(async () => ({ session: { user_id: "user_1" } })),
+  requireSession: vi.fn(async () => ({ session: { user_id: "user_1", workspace_id: "ws_other" } })),
 }));
 
 afterEach(() => {
@@ -46,8 +46,9 @@ function createEnv() {
       org_id: "org_1",
       archived: false,
     })),
-    getWorkspaceAccess: vi.fn(async () => "full"),
-    isMember: vi.fn(async () => true),
+    getWorkspaceAccessContext: vi.fn(async () => ({
+      workspace: { id: "ws_1", org_id: "org_1" }, orgAccess: "member", access: "full",
+    })),
     isAdmin: vi.fn(async () => true),
     getWorkspaceIntegration: vi.fn(async () => null),
     createWorkspaceIntegration: vi.fn(async () => undefined),
@@ -130,7 +131,7 @@ describe("handleSlackOAuthCallback", () => {
 
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_1",
     );
     expect(env.APP_KV.get).toBeDefined();
     expect(workspaceStub.createIntegration).not.toHaveBeenCalled();
@@ -254,7 +255,7 @@ describe("handleSlackOAuthCallback", () => {
 
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_1",
     );
     expect(orgStub.createWorkspaceIntegration).toHaveBeenCalledOnce();
     expect(slackTeamRegistryStub.upsertInstallation).toHaveBeenCalledOnce();
@@ -315,7 +316,7 @@ describe("handleSlackOAuthCallback", () => {
 
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_1",
     );
     expect(slackTeamRegistryStub.removeInstallationsByIds).toHaveBeenCalledWith([
       "int_deleted",
@@ -344,8 +345,9 @@ describe("handleSlackOAuthCallback", () => {
         org_id: "org_a",
         archived: false,
       })),
-      getWorkspaceAccess: vi.fn(async () => "full"),
-      isMember: vi.fn(async () => true),
+      getWorkspaceAccessContext: vi.fn(async () => ({
+        workspace: { id: "ws_a", org_id: "org_a" }, orgAccess: "member", access: "full",
+      })),
       isAdmin: vi.fn(async () => true),
       getWorkspaceIntegration: vi.fn(async () => null),
       createWorkspaceIntegration: vi.fn(async () => undefined),
@@ -358,8 +360,9 @@ describe("handleSlackOAuthCallback", () => {
         org_id: "org_b",
         archived: false,
       })),
-      getWorkspaceAccess: vi.fn(async () => "full"),
-      isMember: vi.fn(async () => true),
+      getWorkspaceAccessContext: vi.fn(async () => ({
+        workspace: { id: "ws_b", org_id: "org_b" }, orgAccess: "member", access: "full",
+      })),
       isAdmin: vi.fn(async () => true),
       getWorkspaceIntegration: vi.fn(async () => null),
       createWorkspaceIntegration: vi.fn(async () => undefined),
@@ -472,7 +475,7 @@ describe("handleSlackOAuthCallback", () => {
     const responseA = await callbackAPromise;
     expect(responseA.status).toBe(302);
     expect(responseA.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_a",
     );
 
     // Now let Callback B finish its stale check and prune int_stale.
@@ -551,7 +554,7 @@ describe("handleSlackOAuthCallback", () => {
 
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_1",
     );
     expect(orgStub.createWorkspaceIntegration).not.toHaveBeenCalled();
     expect(orgStub.updateWorkspaceIntegration).toHaveBeenCalledWith(
@@ -778,7 +781,7 @@ describe("handleSlackOAuthCallback", () => {
     } as never);
     expect(responseB.status).toBe(302);
     expect(responseB.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_1",
     );
 
     // Resume A's stale T1 cleanup; it must NOT delete B's fresh T1 record.
@@ -786,7 +789,7 @@ describe("handleSlackOAuthCallback", () => {
     const responseA = await callbackAPromise;
     expect(responseA.status).toBe(302);
     expect(responseA.headers.get("Location")).toBe(
-      "https://camelai.dev/connections?success=slack_connected",
+      "https://camelai.dev/connections?success=slack_connected&workspaceId=ws_1",
     );
 
     const team1Records = await realRegistry1.listInstallations();

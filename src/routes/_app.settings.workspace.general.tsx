@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useLoaderData } from 'react-router';
 import { parseWithZod } from '@conform-to/zod/v4';
 import type { Route } from './+types/_app.settings.workspace.general';
@@ -20,6 +21,9 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id });
+  if (stale) return stale;
   if (
     !authContext.currentWorkspace ||
     authContext.currentWorkspace.access_level !== 'full'
@@ -27,7 +31,6 @@ export async function action({ request, context }: Route.ActionArgs) {
     return Response.json({ error: 'Forbidden' }, { status: 403 });
   }
 
-  const formData = await request.formData();
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const workspaceId = authContext.currentWorkspace.id;

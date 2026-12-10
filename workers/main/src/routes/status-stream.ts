@@ -4,9 +4,10 @@
 
 import type { RouteContext } from '../types.js';
 import { requireSession } from '../helpers/auth.js';
-import { getOrgStub, getWorkspaceStub } from '../helpers/stubs.js';
+import { getWorkspaceStub } from '../helpers/stubs.js';
+import { readRequestWorkspaceAccess } from '../../../../src/lib/tab-workspace.server';
 import { text } from '../helpers/response.js';
-import { validateSessionIdentityMapsToOrg } from '../helpers/proxy-auth-providers.js';
+import { orgEntryDenial } from '../../../../src/lib/org-entry.server';
 import { bridgeWorkspaceStatusStream } from '../workspace-status-stream.js';
 
 export async function handleWorkspaceStatusStream({
@@ -19,7 +20,7 @@ export async function handleWorkspaceStatusStream({
     return text('Missing workspaceId', 400);
   }
 
-  const auth = await requireSession(req, env);
+  const auth = await requireSession(req, env, { cookieOnly: true });
   if ('error' in auth) return auth.error;
   const { session } = auth;
   const userId = session.user_id;
@@ -32,27 +33,10 @@ export async function handleWorkspaceStatusStream({
     const wsInfo = await wsStub.getInfo();
     if (!wsInfo || wsInfo.archived) return text('Workspace not found', 404);
 
-    if (wsInfo.org_id !== session.org_id) {
-      const proxyValidation = await validateSessionIdentityMapsToOrg(
-        req,
-        env,
-        session,
-        wsInfo.org_id,
-      );
-      if (proxyValidation === 'unavailable') {
-        return text('Identity proxy validation is temporarily unavailable', 503);
-      }
-      if (proxyValidation !== 'valid') {
-        return text('Forbidden', 403);
-      }
-    }
-
-    const orgStub = getOrgStub(env, wsInfo.org_id);
-    const orgInfo = await orgStub.getInfo();
-    if (!orgInfo || orgInfo.archived) return text('Organization not found', 404);
-
-    if (!(await orgStub.isMember(userId))) return text('Forbidden', 403);
-    if ((await orgStub.getWorkspaceAccess(workspaceId, userId)) !== 'full') {
+    const { orgAccess, access } = await readRequestWorkspaceAccess(req, env, wsInfo.org_id, workspaceId, userId);
+    const denial = await orgEntryDenial(req, env, session, wsInfo.org_id, orgAccess === "member");
+    if (denial) return denial;
+    if (access !== 'full') {
       return text('Forbidden', 403);
     }
 

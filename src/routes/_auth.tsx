@@ -1,5 +1,5 @@
-import { safeRedirectPath } from "@/lib/safe-redirect";
-import { Outlet, redirect, data } from 'react-router';
+import { requiresDocumentNavigation, safeRedirectPath } from "@/lib/safe-redirect";
+import { Outlet, redirect, redirectDocument, data } from 'react-router';
 import type { Route } from './+types/_auth';
 import { getAuthContext, getSession } from '@/lib/auth.server';
 import {
@@ -18,11 +18,20 @@ import {
 export async function loader({ request, context }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const redirectTo = safeRedirectPath(url.searchParams.get('redirect'));
+  // A fetcher submission can revalidate this loader before the form handles success.
+  const redirectAfterSignIn = requiresDocumentNavigation(redirectTo) ? redirectDocument : redirect;
 
-  const sessionContext = await getSession(request, context);
+  const sessionContext = await getSession(request, context, { orgAccess: "resource" });
   if (sessionContext) {
+    // Ordinary signed sessions get both org entry and page context from the bootstrap.
+    if (!sessionContext.createdSessionCookie && await getAuthContext(request, context)) {
+      throw redirectAfterSignIn(redirectTo);
+    }
+    // A newly provisioned session needs an entry check before setting its cookie.
+    // If full auth failed, keep the identity cookie for users with no usable org.
+    if (!await getSession(request, context)) return { redirectTo };
     if (sessionContext.createdSessionCookie) {
-      throw redirect(redirectTo, {
+      throw redirectAfterSignIn(redirectTo, {
         headers: {
           'Set-Cookie': createSessionCookieHeader(
             sessionContext.createdSessionCookie,
@@ -30,11 +39,6 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           ),
         },
       });
-    }
-    // Session cookie is valid — check if full auth context can be built
-    const authContext = await getAuthContext(request, context);
-    if (authContext) {
-      throw redirect(redirectTo);
     }
     // Session exists but auth context failed (corrupted profile/org) —
     // clear the stale cookie to break the redirect loop with _app routes.

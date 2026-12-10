@@ -18,11 +18,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const currentUserOrg = authContext.orgs.find((o) => o.org_id === authContext.currentOrg.id);
   const isOrgAdmin = currentUserOrg?.role === 'owner' || currentUserOrg?.role === 'admin';
   const isOrgOwner = currentUserOrg?.role === 'owner';
-  return { isOrgAdmin, isOrgOwner, selfhostRuntime: isSelfhostRuntime(env) };
+  return { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id, isOrgAdmin, isOrgOwner, selfhostRuntime: isSelfhostRuntime(env) };
 }
 
 export default function SettingsLayout() {
-  const { isOrgAdmin, isOrgOwner, selfhostRuntime } = useLoaderData<typeof loader>();
+  const { orgId, workspaceId, isOrgAdmin, isOrgOwner, selfhostRuntime } = useLoaderData<typeof loader>();
   return (
     <div className="flex h-full flex-col overflow-hidden">
       <PageHeader breadcrumbs={[{ label: 'Settings' }]} />
@@ -38,7 +38,7 @@ export default function SettingsLayout() {
           <main className="flex-1 overflow-y-auto p-4 md:p-8">
             <SettingsRefreshWrapper>
               <Suspense fallback={<SettingsContentSkeleton />}>
-                <Outlet />
+                <Outlet key={JSON.stringify([orgId, workspaceId])} />
               </Suspense>
             </SettingsRefreshWrapper>
           </main>

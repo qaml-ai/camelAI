@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from "./+types/auth.signup";
 import { getEnv } from "@/lib/cloudflare.server";
 import { createSessionCookieHeader } from "@/lib/cookies.server";
@@ -25,6 +26,8 @@ import { SELFHOST_PASSWORD_SIGNUP_DISABLED_MESSAGE } from "@/lib/selfhost-capabi
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 export const loader = actionOnlyLoader('POST');
+
+export { tabWorkspaceActionHeaders as headers } from "@/lib/tab-workspace";
 
 export async function action({ request, context }: Route.ActionArgs) {
   if (request.method !== "POST") {
@@ -183,6 +186,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       { success: true },
       {
         headers: {
+          ...tabWorkspaceHeaders(orgId, workspaceId),
           "Set-Cookie": createSessionCookieHeader(signedToken, request),
         },
       },

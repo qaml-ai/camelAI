@@ -574,6 +574,7 @@ export interface AppUsageSummary {
 }
 
 export interface WorkerScriptWithCreator extends WorkerScript {
+  org_id?: string;
   creator?: AppCreator;
   usage?: AppUsageSummary;
 }

@@ -54,6 +54,7 @@ interface WorkspaceSummary {
 }
 
 interface WorkspacesListProps {
+  orgId: string;
   workspaces: WorkspaceSummary[]
   canManage: boolean
   currentWorkspaceId: string | null
@@ -67,6 +68,7 @@ const computeLabels: Record<ComputeTier, string> = {
 }
 
 export function WorkspacesList({
+  orgId,
   workspaces,
   canManage,
   currentWorkspaceId,
@@ -118,7 +120,7 @@ export function WorkspacesList({
   const handleArchive = (workspaceId: string) => {
     pendingArchiveRef.current = workspaceId
     fetcher.submit(
-      { intent: "archiveWorkspace", workspaceId },
+      { scopeOrgId: orgId, intent: "archiveWorkspace", workspaceId },
       { method: "POST" }
     )
   }
@@ -171,6 +173,7 @@ export function WorkspacesList({
         </div>
 
         <CreateWorkspaceDialog
+          orgId={orgId}
           open={createOpen}
           onOpenChange={setCreateOpen}
         />
@@ -341,6 +344,7 @@ export function WorkspacesList({
       </div>
 
       <CreateWorkspaceDialog
+        orgId={orgId}
         open={createOpen}
         onOpenChange={setCreateOpen}
       />

@@ -113,6 +113,7 @@ function oauthRouteType(integrationType: string): string {
 }
 
 interface ConnectionsClientProps {
+  orgId: string;
   initialConnections: ConnectionListItem[];
   initialMentionProjects: MentionableProject[];
   connectionTypes: IntegrationDefinition[];
@@ -175,6 +176,7 @@ function useMediaQuery(query: string): boolean {
 }
 
 export default function ConnectionsClient({
+  orgId,
   initialConnections,
   initialMentionProjects,
   connectionTypes,
@@ -191,7 +193,7 @@ export default function ConnectionsClient({
   workspaceCreatedAt,
 }: ConnectionsClientProps) {
   const navigate = useNavigate();
-  const { currentOrg, currentWorkspace, orgs } = useAuthData();
+  const { currentOrg, orgs } = useAuthData();
   const revalidator = useRevalidator();
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -387,12 +389,12 @@ export default function ConnectionsClient({
   const startReauth = useCallback(
     (connection: ConnectionListItem) => {
       window.location.href = `/api/integrations/${encodeURIComponent(oauthRouteType(connection.integration_type))}/oauth?${new URLSearchParams({
-        workspace_id: currentWorkspace?.id ?? "",
+        workspaceId,
         integration_id: connection.id,
         redirect: "/connections",
       }).toString()}`;
     },
-    [currentWorkspace?.id],
+    [workspaceId],
   );
 
   useLayoutEffect(() => {
@@ -446,7 +448,10 @@ export default function ConnectionsClient({
 
     if (fetcher.data.success) {
       if (pending.intent === "clone") toast.success("Connection cloned to workspace");
-      if (pending.intent === "rename") toast.success("Connection renamed");
+      if (pending.intent === "rename") {
+        setRenaming(null);
+        toast.success("Connection renamed");
+      }
       if (pending.intent === "delete") toast.success("Connection deleted");
       if (pending.intent === "verify") {
         const verification = "verification" in fetcher.data
@@ -522,6 +527,7 @@ export default function ConnectionsClient({
     }
     fetcher.submit(
       {
+        scopeOrgId: orgId, scopeWorkspaceId: workspaceId,
         intent: "deleteIntegration",
         integrationId: deleteTarget.id,
       },
@@ -533,7 +539,7 @@ export default function ConnectionsClient({
   const handleAddClick = (type: string) => {
     const definition = connectionTypes.find((candidate) => candidate.type === type);
     if (hasManagedOAuthFlow(definition) && type !== "discord_channel") {
-      window.location.href = `/api/integrations/${encodeURIComponent(oauthRouteType(type))}/oauth?redirect=/connections`;
+      window.location.href = `/api/integrations/${encodeURIComponent(oauthRouteType(type))}/oauth?${new URLSearchParams({ workspaceId, redirect: "/connections" })}`;
       return;
     }
 
@@ -555,13 +561,13 @@ export default function ConnectionsClient({
     pendingAction.current = { intent: "clone", workspaceId };
     fetcher.submit(
       {
+        scopeOrgId: orgId, scopeWorkspaceId: workspaceId,
         intent: "duplicateIntegration",
         integrationId: connection.id,
         targetWorkspaceId,
       },
       { method: "post", action: "/connections" },
     );
-    setCopyTarget(null);
   };
 
   const handleConfigure = (
@@ -620,13 +626,13 @@ export default function ConnectionsClient({
     );
     fetcher.submit(
       {
+        scopeOrgId: orgId, scopeWorkspaceId: workspaceId,
         intent: "updateIntegration",
         integrationId: renaming.id,
         name,
       },
       { method: "post", action: "/connections" },
     );
-    setRenaming(null);
   };
 
   const handleAddSuccess = () => {
@@ -681,7 +687,7 @@ export default function ConnectionsClient({
       targetId: connection.id,
     };
     fetcher.submit(
-      { intent: "verifyIntegration", integrationId: connection.id },
+      { scopeOrgId: orgId, scopeWorkspaceId: workspaceId, intent: "verifyIntegration", integrationId: connection.id },
       { method: "post" },
     );
   };
@@ -802,6 +808,8 @@ export default function ConnectionsClient({
         >
           {selectedItem ? (
             <ConnectionPanel
+              orgId={orgId}
+              workspaceId={workspaceId}
               item={selectedItem}
               isAdmin={isAdmin}
               otherWorkspacesCount={otherWorkspaces.length}
@@ -844,6 +852,8 @@ export default function ConnectionsClient({
           </SheetDescription>
           {selectedItem ? (
             <ConnectionPanel
+              orgId={orgId}
+              workspaceId={workspaceId}
               item={selectedItem}
               isAdmin={isAdmin}
               otherWorkspacesCount={otherWorkspaces.length}
@@ -970,6 +980,8 @@ export default function ConnectionsClient({
 
       {selectedType ? (
         <AddConnectionDialog
+          orgId={orgId}
+          workspaceId={workspaceId}
           open={addDialogOpen}
           onOpenChange={handleAddDialogOpenChange}
           connectionType={selectedType}
@@ -980,6 +992,8 @@ export default function ConnectionsClient({
 
       {selectedConnection ? (
         <EditConnectionDialog
+          orgId={orgId}
+          workspaceId={workspaceId}
           open={editDialogOpen}
           onOpenChange={handleEditDialogOpenChange}
           connection={selectedConnection}
@@ -990,6 +1004,8 @@ export default function ConnectionsClient({
       ) : null}
 
       <ImportConnectionDialog
+        workspaceId={workspaceId}
+        orgId={orgId}
         open={customConnectionModalOpen}
         onOpenChange={setCustomConnectionModalOpen}
         onSuccess={() => {
@@ -1036,6 +1052,7 @@ export default function ConnectionsClient({
               <button
                 key={workspace.id}
                 type="button"
+                disabled={fetcher.state !== "idle"}
                 className="flex w-full items-center justify-between rounded-md border p-3 text-sm transition-colors hover:bg-accent"
                 onClick={() => {
                   if (copyTarget) {

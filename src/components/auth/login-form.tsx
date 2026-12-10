@@ -11,6 +11,7 @@ import { SlotMachinePrompt } from "@/components/ui/slot-machine-prompt";
 import { AlertCircle, CheckCircle2 } from "lucide-react";
 import { FullLogo } from "@/components/ui/logo";
 import { OAuthButtons, OAuthDivider } from "@/components/auth/oauth-buttons";
+import { requiresDocumentNavigation } from "@/lib/safe-redirect";
 
 const inspirationalPrompts = [
   "Alert me in Slack whenever someone signs up with a .edu email address",
@@ -47,14 +48,13 @@ export function LoginForm({
 
   // Navigate on successful login
   useEffect(() => {
-    const redirectTarget = fetcher.data?.redirect as string | undefined;
-    if (fetcher.state === "idle" && redirectTarget) {
-      navigate(redirectTarget);
-      return;
-    }
-    if (fetcher.state === "idle" && fetcher.data && !fetcher.data.error) {
-      navigate(redirectTo);
-    }
+    if (fetcher.state !== "idle" || !fetcher.data) return;
+    const redirectTarget = fetcher.data.redirect as string | undefined;
+    if (!redirectTarget && fetcher.data.error) return;
+
+    const target = redirectTarget || redirectTo;
+    if (requiresDocumentNavigation(target)) window.location.assign(target);
+    else navigate(target);
   }, [fetcher.state, fetcher.data, navigate, redirectTo]);
 
   const handleSubmit = (e: React.FormEvent) => {

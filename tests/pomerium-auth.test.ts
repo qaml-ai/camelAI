@@ -63,7 +63,7 @@ function authEnvWithExistingOrg() {
   ]);
   const orgStub = {
     getInfo: vi.fn(async () => ({ id: "org-austin", name: "Austin" })),
-    getWorkspaces: vi.fn(async () => [
+    listUserWorkspaces: vi.fn(async () => [
       { id: "workspace-austin", archived: false },
     ]),
     getMember: vi.fn(async () => ({ role: "member" })),
@@ -102,7 +102,7 @@ function authEnvWithExistingOrg() {
 function authEnvWithMissingOrg() {
   const createdOrgStub = {
     getInfo: vi.fn(async () => ({ id: "org-created", name: "Austin" })),
-    getWorkspaces: vi.fn(async () => [
+    listUserWorkspaces: vi.fn(async () => [
       { id: "workspace-created", archived: false },
     ]),
     getMember: vi.fn(async () => ({ role: "member" })),

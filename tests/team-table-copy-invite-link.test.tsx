@@ -214,7 +214,7 @@ describe('TeamTable - copy invite link', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel invitation' }));
 
     expect(fetcherSubmitMock).toHaveBeenCalledWith(
-      { intent: 'deleteInvitation', invitationId: INVITATION_ID },
+      { scopeOrgId: ORG_ID, intent: 'deleteInvitation', invitationId: INVITATION_ID },
       { method: 'POST' }
     );
   });

@@ -43,7 +43,8 @@ describe("requireSessionWorkspaceAccess", () => {
     getSessionInvalidatedAt: ReturnType<typeof vi.fn>;
   };
   let orgStub: {
-    isMember: ReturnType<typeof vi.fn>;
+    getInfo: ReturnType<typeof vi.fn>;
+    getActiveOrgMember: ReturnType<typeof vi.fn>;
     getWorkspaceAccessContext: ReturnType<typeof vi.fn>;
   };
   let workspaceStub: {
@@ -58,8 +59,10 @@ describe("requireSessionWorkspaceAccess", () => {
       getSessionInvalidatedAt: vi.fn().mockResolvedValue(null),
     };
     orgStub = {
-      isMember: vi.fn().mockResolvedValue(true),
+      getInfo: vi.fn(async () => ({ archived: false })),
+      getActiveOrgMember: vi.fn().mockResolvedValue({ role: "member" }),
       getWorkspaceAccessContext: vi.fn().mockResolvedValue({
+        orgAccess: "member",
         workspace: {
           id: "ws_123",
           org_id: "org_123",
@@ -91,6 +94,7 @@ describe("requireSessionWorkspaceAccess", () => {
     };
     getEnvMock.mockReturnValue({
       TOKEN_SIGNING_SECRET,
+      APP_KV: { get: async () => null },
       USER: {
         idFromName: (id: string) => id,
         get: () => userStub,
@@ -119,6 +123,8 @@ describe("requireSessionWorkspaceAccess", () => {
       access: "full",
     });
 
+    expect(orgStub.getActiveOrgMember).not.toHaveBeenCalled();
+    expect(orgStub.getInfo).not.toHaveBeenCalled();
     expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledWith(
       "ws_123",
       "user_123",
@@ -126,7 +132,19 @@ describe("requireSessionWorkspaceAccess", () => {
     expect(workspaceStub.getInfoAndMemberAccess).not.toHaveBeenCalled();
     expect(workspaceStub.getInfo).not.toHaveBeenCalled();
     expect(workspaceStub.getMemberAccess).not.toHaveBeenCalled();
-    expect(orgStub.isMember).toHaveBeenCalledWith("user_123");
+  });
+
+  it("reuses the validated pin without reading the other tab's cookie workspace", async () => {
+    const request = await makeRequest();
+    request.headers.set("X-Camel-Org", "org_123");
+    request.headers.set("X-Camel-Workspace", "pinned");
+    orgStub.getWorkspaceAccessContext.mockResolvedValue({
+      orgAccess: "member", workspace: { id: "pinned", org_id: "org_123", archived: false }, access: "full",
+    });
+    await expect(requireSessionWorkspaceAccess(request, {})).resolves.toMatchObject({ workspaceId: "pinned" });
+    expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledExactlyOnceWith("pinned", "user_123");
+    expect(orgStub.getActiveOrgMember).not.toHaveBeenCalled();
+    expect(orgStub.getInfo).not.toHaveBeenCalled();
   });
 
   it("fails when the workspace access bootstrap RPC is missing", async () => {
@@ -149,6 +167,7 @@ describe("requireSessionWorkspaceAccess", () => {
         new Error("Durable Object reset because its code was updated."),
       )
       .mockResolvedValueOnce({
+        orgAccess: "member",
         workspace: {
           id: "ws_123",
           org_id: "org_123",
@@ -179,7 +198,6 @@ describe("requireSessionWorkspaceAccess", () => {
     const request = await makeRequest();
     const pending = requireSessionWorkspaceAccess(request, {});
     await vi.waitFor(() => expect(orgStub.getWorkspaceAccessContext).toHaveBeenCalledWith("ws_123", "user_123"));
-    expect(orgStub.isMember).toHaveBeenCalledWith("user_123");
     // A logout since the cookie was issued still refuses it.
     releaseInvalidation(Date.now() + 60_000);
     await expect(pending).rejects.toMatchObject({ status: 302 });

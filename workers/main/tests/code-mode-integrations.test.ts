@@ -64,6 +64,15 @@ function integrationsHarness(overrides: Partial<ConstructorParameters<typeof Cod
   };
 }
 
+function expectWorkspaceOAuthLink(result: unknown, integrationId: string) {
+  expect(result).toMatchObject({ success: true, oauth_url: expect.any(String) });
+  const url = new URL((result as { oauth_url: string }).oauth_url, 'https://camel.example.test');
+  expect(url.pathname).toBe('/api/integrations/remote_mcp/oauth');
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    integration_id: integrationId, workspaceId: 'workspace_1', redirect: '/connections',
+  });
+}
+
 describe('CodeModeIntegrations', () => {
   it('surfaces Telegram send guidance from list_integrations without a top-level tool', async () => {
     const orgStub = {
@@ -352,13 +361,11 @@ describe('CodeModeIntegrations', () => {
       })),
     });
 
-    await expect(integrations.promptConnectionSetup({
+    const result = await integrations.promptConnectionSetup({
       integration_id: 'docs_mcp',
       integration_type: 'remote_mcp',
-    })).resolves.toMatchObject({
-      success: true,
-      oauth_url: expect.stringContaining('/api/integrations/remote_mcp/oauth?'),
     });
+    expectWorkspaceOAuthLink(result, 'docs_mcp');
 
     expect(updateIntegration).toHaveBeenCalledWith(
       'workspace_1',
@@ -393,16 +400,14 @@ describe('CodeModeIntegrations', () => {
   });
 
   it('returns an OAuth URL for remote MCP OAuth connections', async () => {
-    const { integrations } = integrationsHarness();
+    const { integrations, createIntegration } = integrationsHarness();
 
-    await expect(integrations.create({
+    const result = await integrations.create({
       integration_type: 'remote_mcp',
       name: 'OAuth MCP',
       config: { server_url: 'https://mcp.example.com/mcp', auth_type: 'oauth' },
       credentials: {},
-    })).resolves.toMatchObject({
-      success: true,
-      oauth_url: expect.stringContaining('/api/integrations/remote_mcp/oauth?'),
     });
+    expectWorkspaceOAuthLink(result, createIntegration.mock.calls[0][1]);
   });
 });

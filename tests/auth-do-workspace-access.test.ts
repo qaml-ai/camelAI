@@ -54,6 +54,7 @@ describe("getWorkspaceAccess", () => {
         archived: false,
       }),
       getWorkspaceAccessContext: vi.fn().mockResolvedValue({
+        orgAccess: "member",
         workspace: {
           id: "ws_123",
           org_id: "org_123",
@@ -95,6 +96,7 @@ describe("getWorkspaceAccess", () => {
       "ws_123",
       "user_123",
     );
+    expect(orgStub.getWorkspaceRecord).not.toHaveBeenCalled();
     expect(workspaceStub.getInfoAndMemberAccess).not.toHaveBeenCalled();
     expect(workspaceStub.getInfo).not.toHaveBeenCalled();
     expect(workspaceStub.getMemberAccess).not.toHaveBeenCalled();
@@ -142,6 +144,7 @@ describe("getWorkspaceAccess", () => {
         new Error("Durable Object reset because its code was updated."),
       )
       .mockResolvedValueOnce({
+        orgAccess: "member",
         workspace: {
           id: "ws_123",
           org_id: "org_123",

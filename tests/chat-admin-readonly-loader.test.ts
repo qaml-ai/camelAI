@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as tabWorkspace from '@/lib/tab-workspace.server';
 
 const requireSuperuserMock = vi.fn();
 const requireAuthContextMock = vi.fn();
@@ -10,6 +11,7 @@ const getThreadMock = vi.fn();
 const getWorkspaceModelPickerStateMock = vi.fn();
 const getOrgBillingOverviewMock = vi.fn();
 const getOrgMock = vi.fn();
+const switchSessionWorkspaceMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
 const listWorkspaceIntegrationRecordsMock = vi.fn();
 const readThreadMessagesMock = vi.fn();
@@ -56,6 +58,7 @@ vi.mock('@/lib/runtime-threads.server', () => ({
 vi.mock('@/lib/wait-until', () => ({ waitUntil: vi.fn() }));
 
 vi.mock('@/lib/auth-do', () => ({
+  switchSessionWorkspace: switchSessionWorkspaceMock,
   getOrg: getOrgMock,
   getWorkerScript: getWorkerScriptMock,
   listWorkspaceIntegrationRecords: listWorkspaceIntegrationRecordsMock,
@@ -198,7 +201,7 @@ describe('chat loader workspace mismatch handling', () => {
         }),
       },
     });
-    getAuthEnvMock.mockReturnValue({});
+    getAuthEnvMock.mockReturnValue({ ORG: { idFromName: (id: string) => id, get: () => ({ getThread: async () => null }) } });
     requireSessionWorkspaceAccessMock.mockResolvedValue({
       orgId: 'org_active',
       workspaceId: 'ws_active',
@@ -219,6 +222,35 @@ describe('chat loader workspace mismatch handling', () => {
       userId: 'user_123',
       access: 'full',
     });
+  });
+
+  it('renders the thread reached from another workspace without writing a selection', async () => {
+    const request = new Request('https://camelai.com/chat/thread_123');
+    const thread = { id: 'thread_123', workspace_id: 'ws_target', title: 'Linked thread' };
+    const org = {
+      getThread: vi.fn(async () => thread),
+      getInfo: async () => ({ archived: false }),
+      getActiveOrgMember: async () => ({ role: "member" }),
+      getWorkspaceAccessContext: async () => ({ orgAccess: "member", workspace: { id: 'ws_target', org_id: 'org_active' }, access: 'full' }),
+    };
+    const setOrgLastWorkspace = vi.fn();
+    const env = {
+      ORG: { idFromName: String, get: () => org },
+      USER: { idFromName: String, get: () => ({ setOrgLastWorkspace }) },
+      APP_KV: { get: async () => null },
+    };
+    const effective = await tabWorkspace.resolveTabWorkspace(request, env as never, {
+      org_id: 'org_active', user_id: 'user_123', workspace_id: 'ws_initial', created_at: 1, last_accessed: 1,
+    });
+    requireAuthContextMock.mockResolvedValue({
+      session: effective, currentWorkspace: { id: effective.workspace_id }, currentOrg: { id: effective.org_id }, orgs: [],
+    });
+    getThreadMock.mockResolvedValue(thread);
+    const result = await loader({ request, params: { id: thread.id }, context: {} } as never);
+    expect(result).toMatchObject({ workspaceId: 'ws_target', threadTitle: 'Linked thread' });
+    expect(result).not.toBeInstanceOf(Response);
+    expect(switchSessionWorkspaceMock).not.toHaveBeenCalled();
+    expect(setOrgLastWorkspace).not.toHaveBeenCalled();
   });
 
   it('redirects to /chat when the thread is not in the active workspace', async () => {
@@ -242,6 +274,7 @@ describe('chat loader workspace mismatch handling', () => {
     });
 
     expect(getThreadMock).toHaveBeenCalledWith({}, 'thread_123', 'ws_active', {
+      request: expect.any(Request),
       orgId: 'org_active',
     });
     // A thread id from another workspace is never moved to the runtime.

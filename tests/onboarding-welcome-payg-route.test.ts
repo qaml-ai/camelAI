@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const requireSessionMock = vi.fn();
+const requireAuthContextMock = vi.fn();
 const getAuthEnvMock = vi.fn();
 const getEnvMock = vi.fn();
 const getOrgOnboardingWelcomeContextMock = vi.fn();
 
 vi.mock("@/lib/auth.server", () => ({
   getAuthEnv: getAuthEnvMock,
-  requireSession: requireSessionMock,
+  requireAuthContext: requireAuthContextMock,
 }));
 
 vi.mock("@/lib/cloudflare.server", () => ({
@@ -25,11 +25,9 @@ describe("OnboardingWelcomeRoute loader", () => {
     vi.clearAllMocks();
     getEnvMock.mockReturnValue({ STRIPE_MODE: "test" });
     getAuthEnvMock.mockReturnValue({ auth: true });
-    requireSessionMock.mockResolvedValue({
-      session: {
-        org_id: "org_123",
-        workspace_id: "ws_123",
-      },
+    requireAuthContextMock.mockResolvedValue({
+      currentOrg: { id: "org_123" },
+      currentWorkspace: { id: "ws_123" },
     });
     getOrgOnboardingWelcomeContextMock.mockResolvedValue({
       info: {

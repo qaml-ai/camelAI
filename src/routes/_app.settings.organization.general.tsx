@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useLoaderData } from 'react-router';
 import { parseWithZod } from '@conform-to/zod/v4';
 import type { Route } from './+types/_app.settings.organization.general';
@@ -21,6 +22,8 @@ export function meta() {
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return stale;
   const intent = formData.get('intent');
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
@@ -114,9 +117,9 @@ export default function OrganizationGeneralPage() {
             </div>
             <div className="rounded-lg border border-destructive/50 p-4 space-y-6">
               {transferCandidates.length > 0 ? (
-                <TransferOwnershipSection candidates={transferCandidates} orgName={org.name} />
+                <TransferOwnershipSection orgId={org.id} candidates={transferCandidates} orgName={org.name} />
               ) : null}
-              <ArchiveOrgSection orgName={org.name} />
+              <ArchiveOrgSection orgId={org.id} orgName={org.name} />
             </div>
           </div>
         </>

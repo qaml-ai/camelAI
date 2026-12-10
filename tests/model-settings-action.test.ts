@@ -26,13 +26,20 @@ vi.mock('@/lib/auth-do', () => ({
   listOrgWorkspaces: listOrgWorkspacesMock,
 }));
 
-const { action, loader } = await import('@/routes/_app.settings.organization.models');
+const { action: modelsAction, loader } = await import('@/routes/_app.settings.organization.models');
+
+async function action(args: Parameters<typeof modelsAction>[0]) {
+  const result = await modelsAction(args);
+  return result instanceof Response ? result : Response.json(result.data, result.init ?? undefined);
+}
 
 function formRequest(
   fields: Record<string, string>,
   search = '?scope=ws&workspaceId=ws_123',
 ) {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_123");
+  formData.set("workspaceId", new URLSearchParams(search).get("workspaceId") ?? "");
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
   }
@@ -64,6 +71,7 @@ function mockAuthContext(
   overrides: Record<string, unknown> = {},
 ) {
   requireAuthContextMock.mockResolvedValue({
+    currentWorkspace: { id: "ws_123" },
     currentOrg: { id: 'org_123' },
     currentOrgLlmProviderConfig: null,
     user: { id: 'user_123' },
@@ -119,6 +127,17 @@ describe('organization model settings actions', () => {
       default_model: null,
     });
     workspaceSetModelPickerConfigMock.mockImplementation(async (config) => config);
+  });
+
+  it('accepts an already-open form with the selected workspace in its action URL', async () => {
+    mockAuthContext({ currentWorkspace: null });
+    const request = new Request('https://camelai.com/settings/organization/models?scope=ws&workspaceId=ws_123', {
+      method: 'POST',
+      body: new URLSearchParams({ scopeOrgId: 'org_123', intent: 'setUseOrgDefaults', useOrgDefaults: 'false' }),
+    });
+    expect((await action({ request, context: {}, params: {} } as never)).status).toBe(200);
+    expect(workspaceSetModelPickerConfigMock).toHaveBeenCalledWith(expect.objectContaining({ use_org_defaults: false }),
+      expect.objectContaining({ details: expect.objectContaining({ workspace_id: 'ws_123' }) }));
   });
 
   it('seeds frozen workspace picker overrides from platform defaults when disabling org defaults', async () => {

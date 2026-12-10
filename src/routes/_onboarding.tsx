@@ -1,9 +1,9 @@
+import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Outlet, redirect, useLoaderData, useNavigate } from "react-router";
 import type { Route } from "./+types/_onboarding";
-import { getAuthEnv, requireSession } from "@/lib/auth.server";
-import { getOrgProviderContext } from "@/lib/auth-do";
+import { requireAuthContext } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import {
   isOrgBillingAccessReady,
@@ -17,6 +17,8 @@ import { Button } from "@/components/ui/button";
 import { trackMarketingEventOnce } from "@/lib/marketing-attribution.client";
 
 interface OnboardingLoaderData {
+  orgId: string;
+  workspaceId: string | null;
   userEmail: string;
   teamMode: boolean;
   onboardingComplete: boolean;
@@ -67,38 +69,21 @@ export interface OnboardingRouteContext {
 }
 
 export async function loader({ request, context }: Route.LoaderArgs) {
-  const sessionContext = await requireSession(request, context);
+  const auth = await requireAuthContext(request, context);
   const env = getEnv(context);
-  const authEnv = getAuthEnv(env);
-  const userStub = authEnv.USER.get(
-    authEnv.USER.idFromName(sessionContext.session.user_id),
-  );
-  const authBootstrap = await userStub.getAuthBootstrap();
-
-  if (!authBootstrap.profile) {
-    const url = new URL(request.url);
-    const redirectTo = encodeURIComponent(url.pathname + url.search);
-    throw redirect(`/login?redirect=${redirectTo}`);
-  }
-
   const url = new URL(request.url);
   const teamMode = url.searchParams.get("team") === "1";
-  const onboarding = authBootstrap.onboarding;
-  const onboardingComplete = hasCompletedOnboarding(onboarding);
-  const emailVerificationStatus = authBootstrap.emailVerification;
+  const onboardingComplete = hasCompletedOnboarding(auth.onboarding);
+  const emailVerificationStatus = auth.emailVerification;
   const emailVerificationRequired =
     emailVerificationStatus.required && !emailVerificationStatus.verified;
-  const { info: orgInfo, llmProviderConfig } = await getOrgProviderContext(
-    authEnv,
-    sessionContext.session.org_id,
-  );
   const effectiveLlmProviderConfig = getEffectiveLlmProviderConfig(
     env,
-    llmProviderConfig,
+    auth.currentOrgLlmProviderConfig,
   );
   const billingAccess = resolveOrgBillingAccess({
     env,
-    org: orgInfo,
+    org: auth.currentOrg,
     llmProviderConfig: effectiveLlmProviderConfig,
   });
   const billingAccessReady = isOrgBillingAccessReady(billingAccess);
@@ -112,7 +97,9 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   return {
-    userEmail: authBootstrap.profile.email,
+    orgId: auth.currentOrg.id,
+    workspaceId: auth.currentWorkspace?.id ?? null,
+    userEmail: auth.user.email,
     teamMode,
     onboardingComplete,
     billingAccessReady,
@@ -123,6 +110,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export default function OnboardingRoute() {
   const loaderData = useLoaderData<typeof loader>() as OnboardingLoaderData;
+  useTabWorkspaceFromLoader(loaderData, loaderData.orgId, loaderData.workspaceId);
   const navigate = useNavigate();
   const [autoCompleteError, setAutoCompleteError] = useState<string | null>(
     null,
@@ -155,7 +143,12 @@ export default function OnboardingRoute() {
         if (!response.ok) {
           let errorMessage = "Failed to complete onboarding";
           try {
-            const data = (await response.json()) as { error?: string };
+            const data = (await response.json()) as { error?: string; code?: string };
+            if (response.status === 409 && data.code === "tab_workspace_unavailable") {
+              // Reload the document so the loaders can select an accessible workspace.
+              navigate(0);
+              return;
+            }
             if (data.error) {
               errorMessage = data.error;
             }

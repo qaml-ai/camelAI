@@ -52,6 +52,8 @@ const settingsChatsRoute = await import("@/routes/_app.settings.workspace.chats"
 
 function makeDeleteArgs() {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_1");
+  formData.set("scopeWorkspaceId", "ws_1");
   formData.set("intent", "deleteThread");
   formData.set("threadId", "thread_1");
   formData.set("workspaceId", "ws_1");
@@ -69,6 +71,7 @@ describe("chat delete cleanup routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     requireAuthContextMock.mockResolvedValue({
+      currentWorkspace: { id: "ws_1" },
       currentOrg: { id: "org_1" },
       workspaces: [
         { id: "ws_1", access_level: "full" },

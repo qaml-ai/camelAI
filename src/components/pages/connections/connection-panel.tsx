@@ -1,5 +1,6 @@
 "use client";
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import {
   useCallback,
   useEffect,
@@ -8,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useFetcher } from "react-router";
+import { useFetcher, useNavigate } from "react-router";
 import {
   Copy,
   ExternalLink,
@@ -79,6 +80,8 @@ interface RenameState {
 }
 
 interface ConnectionPanelProps extends ConnectionActionHandlers {
+  orgId: string;
+  workspaceId: string;
   item: PanelItem;
   isAdmin: boolean;
   otherWorkspacesCount: number;
@@ -630,12 +633,17 @@ interface DiscordSetupActionData {
 }
 
 function DiscordDestination({
+  orgId,
+  workspaceId,
   connection,
   canManage,
 }: {
+  orgId: string;
+  workspaceId: string;
   connection: ConnectionListItem;
   canManage: boolean;
 }) {
+  const navigate = useNavigate();
   const fetcher = useFetcher<DiscordSetupActionData>();
   const metadata = getDiscordChannelMetadata(connection);
   const active = metadata.status === "active";
@@ -662,6 +670,7 @@ function DiscordDestination({
   const guildName = formatValue(metadata.guild_name);
   const parentChannelName = formatValue(metadata.parent_channel_name);
   const reinstallHref = `/api/integrations/discord/oauth?${new URLSearchParams({
+    workspaceId,
     integration_id: connection.id,
     redirect: "/connections",
   }).toString()}`;
@@ -722,13 +731,13 @@ function DiscordDestination({
         fetcher.data.returnTo?.startsWith("/") &&
         !fetcher.data.returnTo.startsWith("//")
       ) {
-        window.location.assign(fetcher.data.returnTo);
+        void navigate(fetcher.data.returnTo);
         return;
       }
       setSelecting(false);
       setAcknowledged(false);
     }
-  }, [fetcher.data, fetcher.state]);
+  }, [fetcher.data, fetcher.state, navigate]);
 
   useEffect(() => {
     autoLoadAttempted.current = null;
@@ -747,10 +756,10 @@ function DiscordDestination({
   const loadChannels = useCallback(() => {
     autoLoadAttempted.current = connection.id;
     fetcher.submit(
-      { intent: "discordListChannels", integrationId: connection.id },
+      { scopeOrgId: orgId, scopeWorkspaceId: workspaceId, intent: "discordListChannels", integrationId: connection.id },
       { method: "post", action: "/connections" },
     );
-  }, [connection.id, fetcher]);
+  }, [connection.id, fetcher, orgId, workspaceId]);
 
   useEffect(() => {
     if (
@@ -774,7 +783,7 @@ function DiscordDestination({
 
   const disconnect = () => {
     fetcher.submit(
-      { intent: "discordDisconnect", integrationId: connection.id },
+      { scopeOrgId: orgId, scopeWorkspaceId: workspaceId, intent: "discordDisconnect", integrationId: connection.id },
       { method: "post", action: "/connections" },
     );
   };
@@ -842,6 +851,7 @@ function DiscordDestination({
   const channelPicker = showSelector ? (
     <div className="rounded-md border bg-muted/20 p-3">
       <fetcher.Form method="post" action="/connections" className="space-y-3">
+        <ScopeFields orgId={orgId} workspaceId={workspaceId} />
         <input type="hidden" name="intent" value="discordActivateChannel" />
         <input type="hidden" name="integrationId" value={connection.id} />
         <input type="hidden" name="parentChannelId" value={selectedChannelId} />
@@ -1176,6 +1186,8 @@ function EmailHousekeeping({
 }
 
 function ChannelBody({
+  orgId,
+  workspaceId,
   item,
   mentionSlug,
   canManage,
@@ -1184,6 +1196,8 @@ function ChannelBody({
   onManageEmailSettings,
   onVerify,
 }: {
+  orgId: string;
+  workspaceId: string;
   item: Extract<PanelItem, { kind: "channel" }>;
   mentionSlug: string | null;
   canManage: boolean;
@@ -1214,7 +1228,7 @@ function ChannelBody({
       {item.channel === "slack" ? (
         <SlackDestination connection={connection} />
       ) : item.channel === "discord_channel" ? (
-        <DiscordDestination connection={connection} canManage={canManage} />
+        <DiscordDestination orgId={orgId} workspaceId={workspaceId} connection={connection} canManage={canManage} />
       ) : (
         <TelegramDestination connection={connection} />
       )}
@@ -1240,6 +1254,8 @@ function ChannelBody({
 }
 
 export function ConnectionPanel({
+  orgId,
+  workspaceId,
   item,
   isAdmin,
   otherWorkspacesCount,
@@ -1348,6 +1364,7 @@ export function ConnectionPanel({
             />
           ) : (
             <ChannelBody
+              orgId={orgId} workspaceId={workspaceId}
               item={item}
               mentionSlug={mentionSlug}
               canManage={isAdmin}

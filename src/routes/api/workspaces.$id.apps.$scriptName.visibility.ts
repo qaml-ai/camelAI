@@ -12,7 +12,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return Response.json({ error: 'Workspace ID and app name required' }, { status: 400 });
     }
 
-    const auth = await requireWorkspaceAccess(request, context, workspaceId);
+    const auth = await requireWorkspaceAccess(request, context, workspaceId, { pathTarget: true });
     const env = getEnv(context) as unknown as AuthEnv;
     const script = await getWorkerScript(env, auth.orgId, scriptName);
 

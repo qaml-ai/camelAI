@@ -1,5 +1,6 @@
 "use client"
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useEffect, useRef, useState } from "react"
 import { Form, useActionData, useFetcher, useNavigation, useRevalidator } from "react-router"
 import { useForm, getFormProps, getInputProps, getTextareaProps, type SubmissionResult } from "@conform-to/react"
@@ -35,7 +36,7 @@ export function WorkspaceGeneralForm({
   canEdit,
 }: WorkspaceGeneralFormProps) {
   const revalidator = useRevalidator()
-  const actionData = useActionData<{ result?: SubmissionResult<string[]>; success?: boolean }>()
+  const actionData = useActionData<{ result?: SubmissionResult<string[]>; success?: boolean; error?: string }>()
   const avatarFetcher = useFetcher<AvatarSaveResponse>()
   const navigation = useNavigation()
   const [avatarOpen, setAvatarOpen] = useState(false)
@@ -116,6 +117,8 @@ export function WorkspaceGeneralForm({
       </div>
 
       <Form method="post" {...getFormProps(form)} className="space-y-6 max-w-2xl">
+        <ScopeFields orgId={workspace.org_id} workspaceId={workspace.id} />
+        {actionData?.error && <p role="alert" className="text-sm text-destructive">{actionData.error}</p>}
         <input type="hidden" name="intent" value="updateWorkspace" />
         <input type="hidden" name="avatarColor" value={avatar.color} />
         <input type="hidden" name="avatarContent" value={avatar.content} />
@@ -194,6 +197,7 @@ export function WorkspaceGeneralForm({
           setAvatar(nextAvatar)
           avatarFetcher.submit(
             {
+              scopeOrgId: workspace.org_id, scopeWorkspaceId: workspace.id,
               intent: "updateAvatar",
               avatarColor: nextAvatar.color,
               avatarContent: nextAvatar.content,

@@ -150,7 +150,7 @@ describe('MessageBubble scratch files', () => {
     render(<MessageBubble message={userMessage([{ type: 'text', text: 'look' }, file('q3.png')])} copiedId={null} onCopy={vi.fn()} />);
     const chip = screen.getByTestId('file-preview-chip');
     expect(chip.textContent).toBe('q3.png');
-    expect(chip.getAttribute('data-url')).toBe('/api/threads/thread-1/files/workspace/out/q3.png');
+    expect(chip.getAttribute('data-url')).toBe('/api/threads/thread-1/files/workspace/out/q3.png?workspaceId=ws-1');
   });
 
   it('shows a file the agent handed over, with its caption, in the reply', () => {

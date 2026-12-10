@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { normalizeIntegrationTokens } from '@/lib/integration-token';
 import { Suspense } from 'react';
 import { Await, useLoaderData } from 'react-router';
@@ -354,6 +355,9 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id });
+  if (stale) return stale;
   const env = getEnv(context);
 
   const workspaceId = authContext.currentWorkspace?.id;
@@ -364,7 +368,6 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   const authEnv = getAuthEnv(env);
   const discord = discordBridgeClient(env.DISCORD_BRIDGE);
-  const formData = await request.formData();
   const intent = formData.get('intent');
 
   if (typeof intent === 'string' && CONNECTION_MANAGEMENT_INTENTS.has(intent)) {
@@ -754,6 +757,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       );
       if (integrationType === 'remote_mcp' && config.auth_type === 'oauth') {
         const params = new URLSearchParams({
+          workspaceId,
           integration_id: integrationId,
           redirect: '/connections',
         });
@@ -873,6 +877,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         );
         if (authType === 'oauth2') {
           const params = new URLSearchParams({
+            workspaceId,
             integration_id: integrationId,
             redirect: '/connections',
           });
@@ -1248,6 +1253,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 export default function ConnectionsPage() {
   const {
     pageData,
+    orgId,
     integrations,
     categories,
     workspaceId,
@@ -1272,6 +1278,7 @@ export default function ConnectionsPage() {
       <Await resolve={pageData}>
         {({ connections, projects }) => (
           <ConnectionsClient
+            orgId={orgId}
             key={workspaceId}
             initialConnections={connections}
             initialMentionProjects={projects}

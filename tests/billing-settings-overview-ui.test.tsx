@@ -12,12 +12,14 @@ const testState = vi.hoisted(() => ({
     submit: vi.fn(),
   },
   revalidate: vi.fn(),
+  navigate: vi.fn(),
 }));
 
 vi.mock("react-router", () => ({
   Form: (props: ComponentProps<"form">) => <form {...props} />,
   redirect: vi.fn(),
   useFetcher: () => testState.fetcher,
+  useNavigate: () => testState.navigate,
   useLoaderData: () => testState.loaderData.current,
   useRevalidator: () => ({
     state: "idle",
@@ -252,7 +254,7 @@ describe("BillingPage overview", () => {
 
     fireEvent.click(manageButton);
     expect(testState.fetcher.submit).toHaveBeenCalledWith(
-      { intent: "manageBilling", plan: "pro" },
+      { scopeOrgId: "org_123", intent: "manageBilling", plan: "pro" },
       { method: "post" },
     );
   });
@@ -279,7 +281,7 @@ describe("BillingPage overview", () => {
     await user.click(screen.getByRole("button", { name: "Subscribe" }));
 
     expect(testState.fetcher.submit).toHaveBeenCalledWith(
-      { intent: "changePlan", plan: "team" },
+      { scopeOrgId: "org_123", intent: "changePlan", plan: "team" },
       { method: "post" },
     );
     expect(

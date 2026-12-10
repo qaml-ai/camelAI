@@ -166,6 +166,11 @@ function parseConfig(config: string): Record<string, unknown> {
   }
 }
 
+function remoteMcpOAuthUrl(workspaceId: string, integrationId: string) {
+  const query = new URLSearchParams({ integration_id: integrationId, workspaceId, redirect: "/connections" });
+  return `/api/integrations/remote_mcp/oauth?${query}`;
+}
+
 export class CodeModeIntegrations {
   constructor(private readonly options: CodeModeIntegrationsOptions) {}
 
@@ -370,12 +375,7 @@ export class CodeModeIntegrations {
         recommended_access: recommendedAccess({ id: integrationId, type: integrationType, config }),
       },
       ...(integrationType === "remote_mcp" && config.auth_type === "oauth"
-        ? {
-            oauth_url: `/api/integrations/remote_mcp/oauth?${new URLSearchParams({
-              integration_id: integrationId,
-              redirect: "/connections",
-            }).toString()}`,
-          }
+        ? { oauth_url: remoteMcpOAuthUrl(this.options.workspaceId, integrationId) }
         : {}),
       message:
         integrationType === "remote_mcp" && config.auth_type === "oauth"
@@ -471,12 +471,7 @@ export class CodeModeIntegrations {
         recommended_access: recommendedAccess({ id: integrationId, type: args.type, config }),
       },
       ...(args.type === "remote_mcp" && config.auth_type === "oauth"
-        ? {
-            oauth_url: `/api/integrations/remote_mcp/oauth?${new URLSearchParams({
-              integration_id: integrationId,
-              redirect: "/connections",
-            }).toString()}`,
-          }
+        ? { oauth_url: remoteMcpOAuthUrl(this.options.workspaceId, integrationId) }
         : {}),
       message:
         args.type === "remote_mcp" && config.auth_type === "oauth"

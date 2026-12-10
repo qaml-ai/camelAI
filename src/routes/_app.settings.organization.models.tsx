@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect } from "react";
 import {
@@ -5,7 +6,6 @@ import {
   Link,
   useFetcher,
   useLoaderData,
-  useLocation,
   useNavigate,
 } from "react-router";
 import { Lock, Star } from "lucide-react";
@@ -230,7 +230,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const orgId = authContext.currentOrg.id;
   const url = new URL(request.url);
   const scope = getScope(url);
-  const selectedWorkspaceId = url.searchParams.get("workspaceId");
+  const selectedWorkspaceId = url.searchParams.get("modelWorkspaceId") ?? url.searchParams.get("workspaceId");
 
   const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
   const [orgConfig, workspaces, openAiSubscription] = await Promise.all([
@@ -316,6 +316,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   return {
     scope,
+    orgId,
     selectedWorkspaceId: selectedWorkspace?.id ?? null,
     workspaces: workspaces.map<LoaderWorkspace>((workspace) => ({
       id: workspace.id,
@@ -345,10 +346,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 }
 
 async function loadActionTarget(args: {
+  workspaceId: string | null;
   request: Request;
   context: Route.ActionArgs["context"];
+  authContext: Awaited<ReturnType<typeof requireAuthContext>>;
 }): Promise<ActionTarget> {
-  const authContext = await requireAuthContext(args.request, args.context);
+  const { authContext } = args;
   await requireOrgAdmin(args.request, args.context, authContext.currentOrg.id);
   const env = getEnv(args.context);
   const authEnv = getAuthEnv(env);
@@ -389,7 +392,7 @@ async function loadActionTarget(args: {
 
   const workspaces = await listOrgWorkspaces(authEnv, orgId);
   const workspace = requireWorkspaceInOrg(
-    url.searchParams.get("workspaceId"),
+    args.workspaceId ?? url.searchParams.get("modelWorkspaceId") ?? url.searchParams.get("workspaceId"),
     workspaces,
   );
   const workspaceStub = getWorkspaceStub(authEnv, workspace.id);
@@ -543,8 +546,16 @@ function validateModelForProvider(
 }
 
 export async function action({ request, context }: Route.ActionArgs) {
-  const target = await loadActionTarget({ request, context });
+  const authContext = await requireAuthContext(request, context);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return stale;
+  const target = await loadActionTarget({
+    request,
+    context,
+    authContext,
+    workspaceId: formData.get("workspaceId")?.toString() ?? null,
+  });
   const intent = formData.get("intent");
 
   if (intent === "setUseOrgDefaults") {
@@ -837,7 +848,6 @@ export default function OrganizationModelsPage() {
   const data = useLoaderData<typeof loader>();
   const fetcher = useFetcher<ActionResponse>();
   const navigate = useNavigate();
-  const location = useLocation();
   const isSubmitting = fetcher.state !== "idle";
   const pendingSource: Source | null =
     fetcher.formData?.get("intent") === "setUseOrgDefaults"
@@ -913,9 +923,13 @@ export default function OrganizationModelsPage() {
   }, [fetcher.data, fetcher.state]);
 
   function submitForm(fields: Record<string, string>) {
-    fetcher.submit(fields, {
+    fetcher.submit({
+      ...fields,
+      scopeOrgId: data.orgId,
+      ...(data.selectedWorkspaceId ? { workspaceId: data.selectedWorkspaceId } : {}),
+    }, {
       method: "post",
-      action: `${location.pathname}${location.search}`,
+      action: `?scope=${data.scope}`,
     });
   }
 
@@ -946,7 +960,7 @@ export default function OrganizationModelsPage() {
       navigate("/settings/organization/models");
       return;
     }
-    navigate(`/settings/organization/models?scope=ws&workspaceId=${value}`);
+    navigate(`/settings/organization/models?scope=ws&modelWorkspaceId=${encodeURIComponent(value)}`);
   }
 
   return (

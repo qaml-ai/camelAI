@@ -1,5 +1,5 @@
 /**
- * Styled error pages for the dispatcher worker.
+ * Styled error pages for deployed apps and private-app sign-in.
  *
  * Renders self-contained HTML error pages with:
  * - Radial grid background animation (ported from RadialGridBackground React component)
@@ -32,8 +32,8 @@ interface ErrorPageOptions {
   detail?: string;
   /** Optional custom primary action button (defaults to "Go home") */
   primaryAction?: ErrorPageAction;
-  /** Optional custom secondary action button (defaults to "Sign in") */
-  secondaryAction?: ErrorPageAction;
+  /** Secondary action button (defaults to "Sign in", or omit with null) */
+  secondaryAction?: ErrorPageAction | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -45,6 +45,8 @@ const ICON_LOCK = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24
 const ICON_FILE_X = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m14.5 12.5-5 5"/><path d="m9.5 12.5 5 5"/></svg>`;
 
 const ICON_LOG_IN = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" x2="3" y1="12" y2="12"/></svg>`;
+
+const ICON_BUILDING = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg>`;
 
 const ICON_ALERT_TRIANGLE = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`;
 
@@ -85,6 +87,58 @@ export function error401Page(homeUrl: string): ErrorPageOptions {
     description: 'You need to sign in to view this private app.',
     homeUrl,
     icon: ICON_LOG_IN,
+  };
+}
+
+export function workerAuthExpiredPage(homeUrl: string): ErrorPageOptions {
+  return {
+    statusCode: 400,
+    statusLabel: 'SIGN-IN TIMED OUT',
+    title: 'Your sign-in timed out',
+    description:
+      'Reopen the app from its link or bookmark. If you\u2019ve signed in from another tab, it will open right away.',
+    detail: 'Sign-in requests expire after 15 minutes.',
+    homeUrl,
+    icon: ICON_LOG_IN,
+    primaryAction: { label: 'View apps', href: `${homeUrl}/apps` },
+    secondaryAction: null,
+  };
+}
+
+/**
+ * The visitor's sign-in does not cover the app's organization. `identity`:
+ * `sso` for an enterprise SSO session (scoped to one organization), `proxy`
+ * for a Cloudflare Access / Pomerium identity the admin has not mapped to it.
+ * `signedInAs`: the visitor's own current organization (never the app's).
+ */
+export function workerAuthWrongOrgPage(
+  homeUrl: string,
+  options: {
+    identity: 'sso' | 'proxy';
+    signedInAs?: string | null;
+    switchOrg?: { name: string; slug: string; returnPath: string };
+  },
+): ErrorPageOptions {
+  const { switchOrg } = options;
+  const homeAction = { label: 'Go to camelAI', href: homeUrl };
+  const signInAction = switchOrg && {
+    label: `Sign in to ${switchOrg.name}`,
+    href: `${homeUrl}/sso/${encodeURIComponent(switchOrg.slug)}?${new URLSearchParams({ redirect: switchOrg.returnPath })}`,
+  };
+  return {
+    statusCode: 403,
+    statusLabel: 'DIFFERENT ORGANIZATION',
+    title: 'You\u2019re signed in to a different organization',
+    description: switchOrg
+      ? `This app belongs to ${switchOrg.name}. Signing in to ${switchOrg.name} switches camelAI to it in every tab of this browser.`
+      : options.identity === 'sso'
+        ? 'Your current sign-in doesn\u2019t include the organization this app belongs to. To open the app without signing out here, open it in a private window and sign in to that organization there, or ask your admin for access.'
+        : 'Your account isn\u2019t linked to the organization this app belongs to. Ask your admin to give you access.',
+    ...(options.signedInAs ? { detail: `Signed in to ${options.signedInAs}` } : {}),
+    homeUrl,
+    icon: ICON_BUILDING,
+    primaryAction: signInAction ?? homeAction,
+    secondaryAction: switchOrg ? homeAction : null,
   };
 }
 
@@ -254,7 +308,7 @@ export function errorResponse(options: ErrorPageOptions): Response {
 function renderErrorPage(opts: ErrorPageOptions): string {
   const { statusCode, statusLabel, title, description, homeUrl, icon, detail, primaryAction, secondaryAction } = opts;
   const primary = primaryAction ?? { label: 'Go home', href: `${homeUrl}/` };
-  const secondary = secondaryAction ?? { label: 'Sign in', href: `${homeUrl}/login` };
+  const secondary = secondaryAction === undefined ? { label: 'Sign in', href: `${homeUrl}/login` } : secondaryAction;
 
   // Escape HTML entities in dynamic strings
   const esc = (s: string) =>
@@ -392,7 +446,7 @@ body{
       ${detail ? `<p class="detail">${esc(detail)}</p>` : ''}
       <div class="actions">
         <a href="${esc(primary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-primary">${esc(primary.label)}</a>
-        <a href="${esc(secondary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-ghost">${esc(secondary.label)}</a>
+        ${secondary ? `<a href="${esc(secondary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-ghost">${esc(secondary.label)}</a>` : ''}
       </div>
     </div>
     <div class="code-col">

@@ -255,30 +255,33 @@ export default function AutomationsClient({
   );
 
   useEffect(() => {
-    if (!hasInFlightAutomation) return;
-    const interval = window.setInterval(() => {
+    let interval: number | null = null;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
       revalidator.revalidate();
       if (selectedRunsKey && runsLoading !== "more") {
         loadRunsPage(selectedRunsKey, null, null);
       }
       setNow(Date.now());
-    }, 10_000);
-    return () => window.clearInterval(interval);
-  }, [hasInFlightAutomation, loadRunsPage, revalidator, runsLoading, selectedRunsKey]);
-
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        revalidator.revalidate();
-        if (selectedRunsKey && runsLoading !== "more") {
-          loadRunsPage(selectedRunsKey, null, null);
-        }
-        setNow(Date.now());
+    };
+    const syncPolling = () => {
+      if (interval !== null) window.clearInterval(interval);
+      interval = null;
+      if (hasInFlightAutomation && document.visibilityState === "visible") {
+        interval = window.setInterval(refresh, 10_000);
       }
     };
+    const onVisibilityChange = () => {
+      syncPolling();
+      refresh();
+    };
+    syncPolling();
     document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [loadRunsPage, revalidator, runsLoading, selectedRunsKey]);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (interval !== null) window.clearInterval(interval);
+    };
+  }, [hasInFlightAutomation, loadRunsPage, revalidator, runsLoading, selectedRunsKey]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

@@ -113,7 +113,7 @@ describe("self-host dispatcher authentication", () => {
     expect(kvPut).toHaveBeenCalledWith(
       expect.stringMatching(/^wauth_state:/),
       expect.any(String),
-      { expirationTtl: 60 },
+      { expirationTtl: 900 },
     );
     expect(appFetch).not.toHaveBeenCalled();
   });

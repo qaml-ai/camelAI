@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import {
   ArrowRight,
   CircleAlert,
@@ -44,7 +45,7 @@ export function ChatApiErrorNotice({
             <div className="flex flex-wrap gap-2">
               {actions.map((action, index) => (
                 <Button key={action.href} asChild size="sm" variant={index === 0 ? "default" : "outline"} className="h-7">
-                  <a href={action.href}>{action.label}</a>
+                  <Link to={action.href}>{action.label}</Link>
                 </Button>
               ))}
             </div>

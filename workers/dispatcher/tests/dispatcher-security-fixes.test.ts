@@ -1,5 +1,8 @@
+import { env as workerEnv } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import DispatcherEntrypoint, {
+  DataProxyService,
+  R2VirtualBucket,
   SelfhostAppRunner,
   SelfhostDoRouter,
   dynamicWorkerWrapperSource,
@@ -13,6 +16,7 @@ import {
   type SelfhostWorkerRecord,
 } from '../../main/src/selfhost-worker-registry';
 import { toBrokeredFailure } from '../../main/src/rpc-result';
+import type { Env } from '../../main/src/types';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -46,6 +50,103 @@ function makeSelfhostRecord(overrides: Partial<SelfhostWorkerRecord> = {}): Self
     ...overrides,
   };
 }
+
+async function loadSelfhostBindingEnv(record: SelfhostWorkerRecord, exports: Record<string, unknown>, path = '/') {
+  let appEnv: Record<string, unknown> = {};
+  const runner: SelfhostAppRunner = Object.create(SelfhostAppRunner.prototype, {
+    ctx: { value: { exports } },
+    env: { value: {
+      APP_KV: { get: async (key: string) => key === selfhostWorkerKey(record.appId) ? JSON.stringify(record) : null },
+      SELFHOST_WORKER_LOADER: {
+        get: (_id: string, build: () => { env: Record<string, unknown> }) => {
+          appEnv = build().env;
+          return { getEntrypoint: () => ({ fetch: () => new Response() }) };
+        },
+      },
+    } },
+  });
+  const response = await runner.fetch(new Request(new URL(path, 'https://app.example'), {
+    headers: { 'x-camelai-selfhost-app-id': record.appId },
+  }));
+  expect(response.status).toBe(200);
+  return appEnv;
+}
+
+describe('self-host service bindings', () => {
+  const staleScope = { workspaceId: 'ws-other', orgId: 'org-other', appId: 'app-other', userId: 'user-other', appInstanceId: 'instance-other' };
+  const service = (name: string, entrypoint: string, props: Record<string, unknown> = staleScope) => ({
+    type: 'service', name, entrypoint, props,
+  });
+
+  it('loads an old DATA_PROXY as a data proxy and confines bucket reads to the owning workspace', async () => {
+    const env = workerEnv as unknown as Env;
+    const stored = { ...staleScope, bucketName: 'uploads' };
+    const record = makeSelfhostRecord({ bindings: [
+      service('DATA_PROXY', 'R2VirtualBucket', stored),
+      service('BUCKET', 'R2VirtualBucket', stored),
+    ] });
+    await env.R2_BUCKET.put(`user-data/${staleScope.workspaceId}/uploads/other-only`, 'other fixture');
+    await env.R2_BUCKET.put(`user-data/${record.workspaceId}/uploads/own-only`, 'own fixture');
+    const dataProxy = vi.fn((ctx: ExecutionContext) => new DataProxyService(ctx, env));
+    const bucket = vi.fn((ctx: ExecutionContext) => new R2VirtualBucket(ctx, env));
+    const appEnv = await loadSelfhostBindingEnv(record, {
+      DataProxyService: dataProxy, R2VirtualBucket: bucket,
+    });
+    expect(dataProxy).toHaveBeenCalledExactlyOnceWith({ props: { workspaceId: record.workspaceId, orgId: record.orgId } });
+    expect(bucket).toHaveBeenCalledExactlyOnceWith({ props: { workspaceId: record.workspaceId, bucketName: 'uploads' } });
+    expect(appEnv.DATA_PROXY).toBeInstanceOf(DataProxyService);
+    expect(appEnv.DATA_PROXY).not.toHaveProperty('get');
+    const uploads = appEnv.BUCKET as R2VirtualBucket;
+    expect(await uploads.get('own-only')).toMatchObject({ key: 'own-only', size: 'own fixture'.length });
+    expect(await uploads.get('other-only')).toBeNull();
+  });
+
+  it.each([undefined, 'user-1'])('scopes platform services to the record with user %s', async (userId) => {
+    const record = makeSelfhostRecord({ appId: 'storage-id', userId, bindings: [
+      service('CONNECTIONS', 'R2VirtualBucket'),
+      service('CAMELAI', 'AssetsVirtualBinding'),
+      service('CAMELRUN', 'ConnectionsService'),
+      service('ANALYSIS', 'R2VirtualBucket'),
+      service('WAREHOUSE', 'R2VirtualBucket'),
+      service('ALIAS', 'DataProxyService'),
+      service('UNKNOWN', 'UnsupportedService'),
+    ] });
+    const identify = (entrypoint: string) => ({ props }: { props: unknown }) => ({ entrypoint, props });
+    const appEnv = await loadSelfhostBindingEnv(record, {
+      ConnectionsService: identify('ConnectionsService'),
+      CamelAiService: identify('CamelAiService'),
+      DynamicCamelRunService: identify('DynamicCamelRunService'),
+    }, '/favicon.ico');
+    const props = { workspaceId: record.workspaceId, orgId: record.orgId, ...(userId ? { userId } : {}) };
+    expect(appEnv).toEqual({
+      CONNECTIONS: { entrypoint: 'ConnectionsService', props },
+      CAMELAI: { entrypoint: 'CamelAiService', props },
+      CAMELRUN: { entrypoint: 'DynamicCamelRunService', props: { ...props, appId: record.dispatchScriptName } },
+    });
+  });
+
+  it('keeps only local resource names from legacy storage-style service bindings', async () => {
+    const record = makeSelfhostRecord({ appId: 'storage-id', bindings: [
+      service('CACHE', 'KVVirtualNamespace', { ...staleScope, namespaceId: 'sessions' }),
+      service('DEFAULT_KV', 'KVVirtualNamespace'),
+      service('DEFAULT_BUCKET', 'R2VirtualBucket'),
+      service('ASSETS', 'AssetsVirtualBinding'),
+      service('AI', 'AIVirtualBinding'),
+    ] });
+    const propsOf = ({ props }: { props: unknown }) => props;
+    const appEnv = await loadSelfhostBindingEnv(record, {
+      KVVirtualNamespace: propsOf, R2VirtualBucket: propsOf, AssetsVirtualBinding: propsOf, AIVirtualBinding: propsOf,
+    });
+    const { workspaceId, orgId, appId } = record;
+    expect(appEnv).toEqual({
+      CACHE: { workspaceId, appId, namespaceId: 'sessions' },
+      DEFAULT_KV: { workspaceId, appId, namespaceId: 'DEFAULT_KV' },
+      DEFAULT_BUCKET: { workspaceId, bucketName: 'DEFAULT_BUCKET' },
+      ASSETS: { appId },
+      AI: { workspaceId, orgId },
+    });
+  });
+});
 
 describe('Bug 3: self-host DO bridge isolation, className validation, and OutboundGate', () => {
   it('rejects invalid className in dynamicWorkerWrapperSource and embeds no secrets or HTTP loopback', () => {

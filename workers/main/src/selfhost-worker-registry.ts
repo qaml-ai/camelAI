@@ -14,6 +14,7 @@ export interface SelfhostWorkerRecord {
   orgId: string;
   orgSlug: string;
   workspaceId: string;
+  userId?: string;
   version: string;
   createdAt: string;
   compatibilityDate: string;

@@ -73,6 +73,13 @@ describe("deployWorkerModulesDirect", () => {
       "text/html; charset=utf-8",
     );
     oversizedForCloudflare.size = 26 * 1024 * 1024;
+    const nativeBindings = [
+      { type: "r2_bucket", name: "BUCKET", bucket_name: "uploads" },
+      { type: "kv_namespace", name: "CACHE", namespace_id: "guestbook" },
+      { type: "ai", name: "AI" },
+      { type: "plain_text", name: "GREETING", text: "hello" },
+      { type: "text_blob", name: "INTRO", part: "intro.txt" },
+    ];
 
     const result = await deployWorkerModulesDirect({
       CF_ACCOUNT_ID: "selfhost",
@@ -89,11 +96,14 @@ describe("deployWorkerModulesDirect", () => {
         compatibility_flags: ["nodejs_compat"],
         assets: { directory: "../client" },
         bindings: [
+          ...nativeBindings,
+          { type: "plain_text", name: "CAMELRUN", text: "tenant value" },
           { type: "durable_object_namespace", name: "GUESTBOOK", class_name: "Guestbook" },
           { type: "worker_loader", name: "LOADER" },
         ],
       },
       modules: [
+        { name: "intro.txt", contentType: "text/plain", content: "guestbook" },
         {
           name: "index.js",
           contentType: "application/javascript+module",
@@ -128,6 +138,7 @@ describe("deployWorkerModulesDirect", () => {
     );
     expect(worker).toMatchObject({
       appId: "guestbook--acme",
+      userId: identity.userId,
       mainModule: "index.js",
       compatibilityFlags: ["nodejs_compat"],
       modules: {
@@ -143,6 +154,17 @@ describe("deployWorkerModulesDirect", () => {
       class_name: "Guestbook",
     });
     expect(worker.bindings).toContainEqual({ type: "assets", name: "ASSETS" });
+    const workspaceScope = { workspaceId: identity.workspaceId, orgId: identity.orgId };
+    const userScope = { ...workspaceScope, userId: identity.userId };
+    const service = { type: "service", service: "chiridion-app" };
+    expect(worker.bindings).toEqual(expect.arrayContaining([
+      ...nativeBindings,
+      { ...service, name: "CONNECTIONS", entrypoint: "ConnectionsService", props: userScope },
+      { ...service, name: "CAMELAI", entrypoint: "CamelAiService", props: userScope },
+    ]));
+    expect(worker.bindings.filter((binding: { name: string }) => binding.name === "CAMELRUN")).toEqual([
+      { ...service, name: "CAMELRUN", entrypoint: "CamelRunAppService", props: { ...userScope, appId: result.dispatchScriptName } },
+    ]);
     expect(worker.bindings).not.toContainEqual(
       expect.objectContaining({ type: "worker_loader" }),
     );
@@ -211,6 +233,47 @@ describe("deployWorkerModulesDirect", () => {
       expect.objectContaining({ name: "CACHE", entrypoint: "KVVirtualNamespace", props: { workspaceId: identity.workspaceId, appId: "guestbook--acme", namespaceId: "my-cache" } }),
       expect.objectContaining({ name: "AI", entrypoint: "AIVirtualBinding", props: { workspaceId: identity.workspaceId, orgId: identity.orgId, userId: identity.userId } }),
     ]));
+  });
+
+  it.each([
+    { props: {} },
+    { entrypoint: "R2VirtualBucket", props: { workspaceId: "another-workspace", bucketName: "uploads" } },
+  ])("rejects self-host service props %j before authorization or writes", async (fields) => {
+    const { environment } = dynamicEnv();
+    const options = { assertDeployAllowed: vi.fn(assertDeployAllowed), onDeploySideEffects: vi.fn() };
+    const binding = { type: "service", name: "DATA_PROXY", service: "x", ...fields };
+    await expect(deployWorkerModulesDirect({ ...environment, CF_ACCOUNT_ID: "selfhost" }, {
+      ...request, metadata: { ...request.metadata, bindings: [binding] },
+    }, options)).rejects.toThrow('Service binding "DATA_PROXY" cannot set props. Remove them from wrangler.jsonc.');
+    expect(options.assertDeployAllowed).not.toHaveBeenCalled();
+    expect(environment.APP_KV.put).not.toHaveBeenCalled();
+    expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
+    expect(options.onDeploySideEffects).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["CAMELAI", "LocalCamelAiService", "CamelAiService"],
+    ["DATA_PROXY", "R2VirtualBucket", "DataProxyService"],
+  ])("ignores a self-host %s entrypoint %s and stores %s with the app's scope", async (name, entrypoint, expected) => {
+    const { environment, kv } = dynamicEnv();
+    const result = await deployWorkerModulesDirect({ ...environment, CF_ACCOUNT_ID: "selfhost" }, {
+      ...request, metadata: { ...request.metadata, bindings: [{ type: "service", name, service: "demo-app", entrypoint }] },
+    }, { assertDeployAllowed });
+    const worker = JSON.parse(kv.get(selfhostWorkerKey(result.dispatchScriptName))!);
+    expect(worker.bindings).toContainEqual(expect.objectContaining({
+      name, entrypoint: expected, props: expect.objectContaining({ workspaceId: identity.workspaceId, orgId: identity.orgId }),
+    }));
+  });
+
+  it.each([true, false])("omits disabled self-host CONNECTIONS (explicitly requested: %s)", async (declared) => {
+    const { environment, kv } = dynamicEnv();
+    const bindings = declared ? [{ type: "service", name: "CONNECTIONS", service: "x" }] : [];
+    const result = await deployWorkerModulesDirect({
+      ...environment, CF_ACCOUNT_ID: "selfhost", CONNECTIONS_BINDING_ENABLED: "false",
+    }, { ...request, metadata: { ...request.metadata, bindings } }, { assertDeployAllowed });
+    const worker = JSON.parse(kv.get(selfhostWorkerKey(result.dispatchScriptName))!);
+    expect(worker.bindings).not.toContainEqual(expect.objectContaining({ name: "CONNECTIONS" }));
+    expect(worker.bindings).toContainEqual(expect.objectContaining({ name: "CAMELRUN", service: env.CF_WORKER_NAME }));
   });
 
   it("validates forbidden bindings and the main module before writing bundles", async () => {

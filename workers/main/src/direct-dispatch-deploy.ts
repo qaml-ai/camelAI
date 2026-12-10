@@ -1,10 +1,10 @@
 import {
-  camelRunAppBinding,
   mapVirtualizedBindings,
   validateBindings,
   type DeploySideEffectsInfo,
   type WorkerBinding,
 } from "./cf-api-proxy.js";
+import { connectionsBindingEnabled, type ConnectionsBindingEnv } from "../../../src/lib/connections-binding.js";
 import {
   normalizeSelfhostAssetPath,
   selfhostAssetObjectKey,
@@ -44,7 +44,7 @@ const CLOUDFLARE_STATIC_ASSET_MAX_BYTES = 25 * 1024 * 1024;
 // if every asset were read up front (see collectWorkerBundleFromSandbox).
 const DIRECT_DEPLOY_ASSET_BATCH_SIZE = 8;
 
-export interface DirectDispatchDeployEnv extends UserAppCostControlsEnv {
+export interface DirectDispatchDeployEnv extends UserAppCostControlsEnv, ConnectionsBindingEnv {
   CF_API_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
   CF_DISPATCH_NAMESPACE?: string;
@@ -214,7 +214,17 @@ export async function deployWorkerModulesDirect(
     throw new Error(`Direct deploy bundle is missing main module: ${request.metadata.main_module}`);
   }
 
-  const validation = validateBindings(request.metadata.bindings ?? []);
+  const bindings = request.metadata.bindings ?? [];
+  // Self-host service bindings are rewritten by name below, so a stored
+  // entrypoint is ignored (apps from the retired starter declare CAMELAI with
+  // one); props would carry another scope and are refused.
+  if (selfhostPublishingMode) {
+    const override = bindings.find(binding => binding.type === "service" && "props" in binding);
+    if (override) {
+      throw new Error(`Service binding "${override.name}" cannot set props. Remove them from wrangler.jsonc.`);
+    }
+  }
+  const validation = validateBindings(bindings);
   if (!validation.valid) {
     const forbiddenList = validation.forbiddenBindings.map((binding) => `${binding.name} (${binding.type})`).join(", ");
     throw new Error(`Deploy blocked: forbidden bindings: ${forbiddenList}`);
@@ -336,14 +346,20 @@ async function deploySelfhostWorkerModulesDirect(
     throw new Error("APP_KV is required for self-host app publishing");
   }
 
-  const bindings = normalizedDirectBindings(request.metadata).filter(
-    (binding) => binding.type !== "worker_loader",
+  const bindings = normalizedDirectBindings(request.metadata);
+  const nativeBindings = bindings.filter(binding =>
+    binding.type !== "service" && binding.type !== "worker_loader" && binding.name !== "CAMELRUN"
   );
-  // Self-host keeps native bindings. CAMELRUN still needs a trusted app scope
-  // and returns the standard 501 response on installations without v2.
-  const camelRun = camelRunAppBinding(
+  // Default services fill unused names. CAMELRUN is reserved even if declared as a native binding.
+  const nativeNames = new Set(nativeBindings.map(binding => binding.name));
+  const serviceBindings = mapVirtualizedBindings(
+    bindings.filter(binding => binding.type === "service"),
     request.identity.workspaceId,
-    request.identity.orgId, request.identity.userId, env.CF_WORKER_NAME ?? "chiridion-app", dispatchScriptName,
+    request.identity.orgId,
+    request.identity.userId,
+    env.CF_WORKER_NAME?.trim() || "chiridion-app",
+    dispatchScriptName,
+    { connectionsBindingEnabled: connectionsBindingEnabled(env) },
   );
   const version = crypto.randomUUID();
   const createdAt = new Date().toISOString();
@@ -355,6 +371,7 @@ async function deploySelfhostWorkerModulesDirect(
     orgId: request.identity.orgId,
     orgSlug: request.identity.orgSlug,
     workspaceId: request.identity.workspaceId,
+    userId: request.identity.userId,
     version,
     createdAt,
     compatibilityDate:
@@ -369,7 +386,7 @@ async function deploySelfhostWorkerModulesDirect(
       : [],
     mainModule: request.metadata.main_module,
     modules: selfhostWorkerModules(request.modules, request.metadata),
-    bindings: [...bindings.filter(binding => binding.name !== "CAMELRUN"), camelRun] as Array<Record<string, unknown>>,
+    bindings: [...nativeBindings, ...serviceBindings.filter(binding => !nativeNames.has(binding.name))],
   };
 
   const storeAssetsStartedAt = Date.now();

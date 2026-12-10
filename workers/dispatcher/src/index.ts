@@ -313,7 +313,7 @@ function shouldTrySelfhostAssets(request: Request, url: URL): boolean {
 function hasAssetsBinding(record: SelfhostWorkerRecord): boolean {
   return record.bindings.some((binding) =>
     binding.type === 'assets' ||
-    (binding.type === 'service' && binding.entrypoint === 'AssetsVirtualBinding')
+    (binding.type === 'service' && selfhostServiceEntrypoint(binding) === 'AssetsVirtualBinding')
   );
 }
 
@@ -335,54 +335,68 @@ function getServiceBindingProps(binding: Record<string, unknown>): Record<string
     : {};
 }
 
+// Older records can carry tenant-supplied entrypoints and props. Platform
+// names always resolve by name, including on the static-asset fast path.
+function selfhostServiceEntrypoint(binding: Record<string, unknown>) {
+  if (typeof binding.name !== 'string') return;
+  switch (binding.name) {
+    case 'DATA_PROXY': return 'DataProxyService';
+    case 'CONNECTIONS': return 'ConnectionsService';
+    case 'CAMELAI': return 'CamelAiService';
+    case 'CAMELRUN': return 'DynamicCamelRunService';
+    case 'WAREHOUSE':
+    case 'ANALYSIS': return undefined;
+  }
+  switch (binding.entrypoint) {
+    case 'R2VirtualBucket':
+    case 'KVVirtualNamespace':
+    case 'AssetsVirtualBinding':
+    case 'AIVirtualBinding': return binding.entrypoint;
+  }
+}
+
 function addVirtualServiceBinding(
   result: Record<string, unknown>,
   binding: Record<string, unknown>,
+  record: SelfhostWorkerRecord,
   exports: SelfhostRuntimeExports,
 ): void {
-  if (typeof binding.name !== 'string') return;
-  const props = getServiceBindingProps(binding);
-  const entrypoint = typeof binding.entrypoint === 'string' ? binding.entrypoint : '';
+  const name = binding.name;
+  if (typeof name !== 'string') return;
+  const entrypoint = selfhostServiceEntrypoint(binding);
+  if (!entrypoint) return;
+  const factory = exports[entrypoint];
+  if (!factory) throw new Error(`${entrypoint} is not exported`);
 
-  if (entrypoint === 'R2VirtualBucket') {
-    if (!exports.R2VirtualBucket) throw new Error('R2VirtualBucket is not exported');
-    result[binding.name] = exports.R2VirtualBucket({ props });
-    return;
+  const { workspaceId, orgId, appId, userId } = record;
+  let props: Record<string, unknown>;
+  switch (entrypoint) {
+    case 'R2VirtualBucket':
+      props = { workspaceId, bucketName: getServiceBindingProps(binding).bucketName ?? name };
+      break;
+    case 'KVVirtualNamespace':
+      props = kvBindingProps({
+        workspaceId, appId, namespaceId: getServiceBindingProps(binding).namespaceId ?? name,
+      });
+      break;
+    case 'AssetsVirtualBinding':
+      props = { appId };
+      break;
+    case 'AIVirtualBinding':
+    case 'DataProxyService':
+      props = { workspaceId, orgId };
+      break;
+    case 'ConnectionsService':
+    case 'CamelAiService':
+      props = { workspaceId, orgId, ...(userId ? { userId } : {}) };
+      break;
+    case 'DynamicCamelRunService':
+      props = camelRunBindingProps({
+        workspaceId, orgId, appId: record.dispatchScriptName, ...(userId ? { userId } : {}),
+      });
+      break;
   }
-  if (entrypoint === 'KVVirtualNamespace') {
-    if (!exports.KVVirtualNamespace) throw new Error('KVVirtualNamespace is not exported');
-    result[binding.name] = exports.KVVirtualNamespace({ props: kvBindingProps(props) });
-    return;
-  }
-  if (entrypoint === 'AssetsVirtualBinding') {
-    if (!exports.AssetsVirtualBinding) throw new Error('AssetsVirtualBinding is not exported');
-    result[binding.name] = exports.AssetsVirtualBinding({ props });
-    return;
-  }
-  if (entrypoint === 'AIVirtualBinding') {
-    if (!exports.AIVirtualBinding) throw new Error('AIVirtualBinding is not exported');
-    result[binding.name] = exports.AIVirtualBinding({ props });
-    return;
-  }
-  if (entrypoint === 'DataProxyService') {
-    if (!exports.DataProxyService) throw new Error('DataProxyService is not exported');
-    result[binding.name] = exports.DataProxyService({ props });
-    return;
-  }
-  if (entrypoint === 'ConnectionsService') {
-    if (!exports.ConnectionsService) throw new Error('ConnectionsService is not exported');
-    result[binding.name] = exports.ConnectionsService({ props });
-    return;
-  }
-  if (binding.name === 'CAMELRUN' && entrypoint === 'CamelRunAppService') {
-    if (!exports.DynamicCamelRunService) throw new Error('DynamicCamelRunService is not exported');
-    result[binding.name] = exports.DynamicCamelRunService({ props: camelRunBindingProps(props) });
-    return;
-  }
-  if (entrypoint === 'CamelAiService') {
-    if (!exports.CamelAiService) throw new Error('CamelAiService is not exported');
-    result[binding.name] = exports.CamelAiService({ props });
-  }
+  result[name] = factory({ props });
 }
 
 function getVirtualBindingEnv(
@@ -394,7 +408,7 @@ function getVirtualBindingEnv(
     if (typeof binding.name !== 'string') continue;
 
     if (binding.type === 'service') {
-      addVirtualServiceBinding(result, binding, exports);
+      addVirtualServiceBinding(result, binding, record, exports);
       continue;
     }
 

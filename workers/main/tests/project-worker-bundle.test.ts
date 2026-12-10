@@ -1,7 +1,10 @@
+import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 
+import { deployWorkerModulesDirect } from "../src/direct-dispatch-deploy";
 import { collectWorkerBundleFromSandbox, findUnexportedDurableObjectClasses, type ProjectBuildSandboxLike } from "../src/project-worker-bundle";
 import type { ProjectWorkerBundle } from "../src/project-worker-bundle";
+import { selfhostWorkerKey, type SelfhostWorkerRecord } from "../src/selfhost-worker-registry";
 
 function fakeBundleSandbox(files: Map<string, string>, links = new Map<string, string>()): ProjectBuildSandboxLike {
   return {
@@ -218,6 +221,31 @@ describe("collectWorkerBundleFromSandbox", () => {
       props: { local: true },
     }]);
     expect(bundle.metadata.services).toBeUndefined();
+  });
+
+  it("publishes a name-only Wrangler service on self-host and preserves native binding names", async () => {
+    const files = new Map([
+      ["/workspace/demo/build/server/wrangler.json", JSON.stringify({
+        main: "index.js",
+        services: [{ binding: "DATA_PROXY", service: "x" }],
+        vars: { CAMELAI: "existing app variable" },
+      })],
+      ["/workspace/demo/build/server/index.js", "export default {};"],
+    ]);
+    const bundle = await collectWorkerBundleFromSandbox(fakeBundleSandbox(files), "/workspace/demo");
+    const { APP_KV } = env as unknown as { APP_KV: KVNamespace };
+    const result = await deployWorkerModulesDirect({ CF_ACCOUNT_ID: "selfhost", APP_KV }, {
+      ...bundle, scriptName: "demo", hostname: "apps.example.test",
+      identity: { workspaceId: "ws", orgId: "org", orgSlug: "acme" },
+    }, { assertDeployAllowed: async () => {} });
+    const worker = await APP_KV.get<SelfhostWorkerRecord>(selfhostWorkerKey(result.dispatchScriptName), "json");
+    expect(worker?.bindings).toContainEqual({
+      type: "service", name: "DATA_PROXY", service: "chiridion-app", entrypoint: "DataProxyService",
+      props: { workspaceId: "ws", orgId: "org" },
+    });
+    expect(worker?.bindings.filter(binding => binding.name === "CAMELAI")).toEqual([
+      { type: "plain_text", name: "CAMELAI", text: "existing app variable" },
+    ]);
   });
 
   it("does not duplicate a binding already present in manifest.bindings", async () => {

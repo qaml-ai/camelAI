@@ -12,7 +12,7 @@ const { loader: uploads } = await import('@/routes/api/workspaces.$id.uploads.$'
 const { loader: outputs } = await import('@/routes/api/workspaces.$id.outputs.$');
 
 // Uploads and outputs serve the Content-Type stored with the object, so the
-// script check must follow that, not only the file name.
+// script/stylesheet check must follow that, not only the file name.
 describe.each([['uploads', uploads], ['outputs', outputs]] as const)('%s raw files', (route, loader) => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -36,7 +36,10 @@ describe.each([['uploads', uploads], ['outputs', outputs]] as const)('%s raw fil
     ['payload', 'application/javascript'],
     ['notes.txt', 'text/javascript; charset=utf-8'],
     ['app.js', undefined],
-  ])('lets only camelAI load %s served as a script', async (name, contentType) => {
+    ['style.css', 'text/css'],
+    ['theme', 'text/css; charset=utf-8'],
+    ['site.css', undefined],
+  ])('lets only camelAI load %s served as a script or stylesheet', async (name, contentType) => {
     const response = await serve(name, contentType);
     expect(response.status).toBe(200);
     expect(response.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
@@ -44,8 +47,8 @@ describe.each([['uploads', uploads], ['outputs', outputs]] as const)('%s raw fil
 
   it.each([
     ['figure.png', 'image/png'],
-    ['style.css', 'text/css'],
     ['clip.mp4', undefined],
+    ['font.woff2', 'font/woff2'],
   ])('keeps %s loadable by sandboxed previews', async (name, contentType) => {
     const response = await serve(name, contentType);
     expect(response.headers.get('Cross-Origin-Resource-Policy')).toBeNull();

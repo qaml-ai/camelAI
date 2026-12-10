@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { isRasterImageType, servesAsScript, untrustedFileHeaders } from "@/lib/file-content-headers";
+import { isRasterImageType, readableWhenEmbedded, untrustedFileHeaders } from "@/lib/file-content-headers";
 
 vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
@@ -39,25 +39,27 @@ beforeEach(() => {
 });
 
 describe("untrusted file headers", () => {
-  it.each([true, false])("let only camelAI's own pages load a private script (inline %s)", inline => {
-    for (const name of ["a.js", "A.JS", "mod.mjs", "lib.cjs"]) {
+  it.each([true, false])("let only camelAI's own pages load a private script or stylesheet (inline %s)", inline => {
+    for (const name of ["a.js", "A.JS", "mod.mjs", "lib.cjs", "style.css", "THEME.CSS"]) {
       expect(untrustedFileHeaders(name, inline, "application/octet-stream")).toMatchObject({
         "Cross-Origin-Resource-Policy": "same-origin",
         "Content-Security-Policy": expect.stringContaining("sandbox"),
         "X-Content-Type-Options": "nosniff",
       });
     }
-    expect(servesAsScript("a.js", "application/octet-stream")).toBe(true);
-    expect(servesAsScript("payload", "text/javascript; charset=utf-8")).toBe(true);
+    expect(readableWhenEmbedded("a.js", "application/octet-stream")).toBe(true);
+    expect(readableWhenEmbedded("payload", "text/javascript; charset=utf-8")).toBe(true);
+    expect(readableWhenEmbedded("payload", "TEXT/CSS; charset=utf-8")).toBe(true);
     expect(untrustedFileHeaders("payload", false, "application/x-javascript")).toHaveProperty("Cross-Origin-Resource-Policy", "same-origin");
+    expect(untrustedFileHeaders("payload", false, "text/css")).toHaveProperty("Cross-Origin-Resource-Policy", "same-origin");
   });
 
-  it("keep images, media, stylesheets and documents loadable by sandboxed HTML previews", () => {
-    for (const name of ["figure.png", "photo.jpg", "clip.mp4", "style.css", "font.woff2", "report.html", "icon.svg", "data.json", "notes.ts"]) {
+  it("keep images, media and documents loadable by sandboxed HTML previews", () => {
+    for (const name of ["figure.png", "photo.jpg", "clip.mp4", "font.woff2", "report.html", "icon.svg", "data.json", "notes.ts", "styles.scss"]) {
       const headers = untrustedFileHeaders(name, true, "application/octet-stream");
       expect(headers).not.toHaveProperty("Cross-Origin-Resource-Policy");
       expect(headers["X-Content-Type-Options"]).toBe("nosniff");
-      expect(servesAsScript(name, "image/png")).toBe(false);
+      expect(readableWhenEmbedded(name, "image/png")).toBe(false);
     }
   });
 

@@ -79,17 +79,24 @@ const JAVASCRIPT_MIME_TYPES = new Set([
   'text/javascript1.5', 'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript',
 ]);
 
-const isJavaScriptMimeType = (type: string) =>
-  JAVASCRIPT_MIME_TYPES.has(type.split(';')[0].trim().toLowerCase());
+// A stylesheet's values are readable by the page that includes it (computed styles, custom
+// properties, `content:` strings).
+const STYLESHEET_MIME_TYPE = 'text/css';
+
+const isEmbedReadableMimeType = (type: string) => {
+  const normalized = type.split(';')[0].trim().toLowerCase();
+  return JAVASCRIPT_MIME_TYPES.has(normalized) || normalized === STYLESHEET_MIME_TYPE;
+};
 
 /**
- * Whether a response could run as a script: its served Content-Type (which
- * may come from stored metadata, not the name) or its name says JavaScript.
+ * Whether a page that includes this response could run or read it: a script
+ * or a stylesheet, by its served Content-Type (which may come from stored
+ * metadata, not the name) or by its name.
  */
-export function servesAsScript(filename: string, contentType: string): boolean {
-  return /\.[cm]?js$/i.test(filename)
-    || isJavaScriptMimeType(contentType)
-    || isJavaScriptMimeType(getMimeType(filename));
+export function readableWhenEmbedded(filename: string, contentType: string): boolean {
+  return /\.(?:[cm]?js|css)$/i.test(filename)
+    || isEmbedReadableMimeType(contentType)
+    || isEmbedReadableMimeType(getMimeType(filename));
 }
 
 /** `contentType` is the Content-Type the response is actually served with. */
@@ -99,9 +106,10 @@ export function untrustedFileHeaders(filename: string, inline: boolean, contentT
     "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${safeName}"`,
     "Content-Security-Policy": FILE_SANDBOX_CSP,
     // A sibling app host is same-site, so a page there could run a private
-    // script as the signed-in reader: only camelAI's own pages may load one.
-    // Images, media and stylesheets stay loadable by sandboxed HTML previews.
-    ...(servesAsScript(filename, contentType) ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
+    // script or read a private stylesheet as the signed-in reader: only
+    // camelAI's own pages may load those. Images and media stay loadable by
+    // sandboxed HTML previews.
+    ...(readableWhenEmbedded(filename, contentType) ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   };

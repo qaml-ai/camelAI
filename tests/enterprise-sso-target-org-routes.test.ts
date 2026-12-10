@@ -5,6 +5,7 @@ const getSessionMock = vi.fn();
 const requirePathOrgSessionMock = vi.fn();
 const createInvitationsMock = vi.fn();
 const getInvitationMock = vi.fn();
+const deleteInvitationMock = vi.fn();
 const getActiveOrgMemberMock = vi.fn();
 const r2GetMock = vi.fn();
 
@@ -40,11 +41,15 @@ describe("enterprise SSO target organization routes", () => {
     vi.clearAllMocks();
     const orgStub = {
       getWorkerScript: vi.fn(),
+      deleteInvitation: deleteInvitationMock,
       getInfo: async () => ({ archived: false }),
       getActiveOrgMember: getActiveOrgMemberMock,
     };
     getEnvMock.mockReturnValue({
-      USER: {},
+      USER: {
+        idFromName: (id: string) => id,
+        get: () => ({ getProfile: async () => ({ email: "member@example.com", email_verified_at: 1 }) }),
+      },
       ORG: {
         idFromName: vi.fn((id: string) => id),
         get: vi.fn(() => orgStub),
@@ -87,6 +92,22 @@ describe("enterprise SSO target organization routes", () => {
     expect(requirePathOrgSessionMock).toHaveBeenCalledWith(expect.any(Request), {}, "org-2", "admin");
     expect(createInvitationsMock).not.toHaveBeenCalled();
     expect(getInvitationMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves an invitation addressed to a verified user signed in through another SSO organization", async () => {
+    getInvitationMock.mockResolvedValueOnce({ email: "member@example.com" });
+    const response = await invitationAction({
+      request: new Request("https://camelai.test/api/orgs/org-2/invite", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invitation_id: "invitation-1" }),
+      }),
+      context: {},
+      params: { id: "org-2" },
+    } as never);
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toEqual({ error: "This SSO session is restricted to its organization" });
+    expect(deleteInvitationMock).not.toHaveBeenCalled();
   });
 
   it("checks private app preview access against the signed SSO organization", async () => {

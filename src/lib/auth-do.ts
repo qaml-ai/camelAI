@@ -305,7 +305,7 @@ export async function completePasswordSignup(
     throw new Error("SIGNUP Durable Object binding is not configured");
   }
   const stub = env.SIGNUP.get(env.SIGNUP.idFromName(normalizedEmail));
-  return stub.completePasswordSignup({ ...input, email: normalizedEmail });
+  return stub.completePasswordSignupV2({ ...input, email: normalizedEmail });
 }
 
 export async function isSignupIpBlocked(

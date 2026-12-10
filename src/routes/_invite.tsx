@@ -2,7 +2,7 @@ import { Outlet, useLoaderData } from 'react-router';
 import type { Route } from './+types/_invite';
 import { getUserContext } from '@/lib/auth.server';
 import { useTabUserFromLoader } from '@/hooks/use-tab-workspace';
-import { useReloadOnAccountChange } from '@/lib/account-sync.client';
+import { useAnnounceRenderedAccount, useReloadOnAccountChange } from '@/lib/account-sync.client';
 
 /**
  * Layout for invitation pages. Fetches optional auth state
@@ -18,7 +18,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export default function InviteLayout() {
   const data = useLoaderData<typeof loader>();
-  useTabUserFromLoader(data, data.user?.id);
+  useTabUserFromLoader(data.user?.id);
   useReloadOnAccountChange?.();
+  useAnnounceRenderedAccount?.(data.user?.id);
   return <Outlet />;
 }

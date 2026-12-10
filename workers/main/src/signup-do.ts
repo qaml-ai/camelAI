@@ -12,6 +12,7 @@ interface SignupEnv {
 }
 
 interface PasswordSignupState {
+  version?: 2;
   attemptId: string;
   email: string;
   orgName?: string;
@@ -45,7 +46,7 @@ export type CompletePasswordSignupResult =
  * the stable ids needed to resume cross-Durable-Object provisioning.
  */
 export class SignupDO extends DurableObject<SignupEnv> {
-  async completePasswordSignup(
+  async completePasswordSignupV2(
     input: CompletePasswordSignupInput,
   ): Promise<CompletePasswordSignupResult> {
     return this.ctx.blockConcurrencyWhile(() =>
@@ -73,6 +74,7 @@ export class SignupDO extends DurableObject<SignupEnv> {
         return { status: "exists" };
       }
       state = {
+        version: 2,
         attemptId,
         email,
         orgName: input.name?.trim() || email.split("@")[0],
@@ -95,7 +97,7 @@ export class SignupDO extends DurableObject<SignupEnv> {
       if (!user) throw new Error("signup_profile_missing");
       if (state.completedAt == null) {
         const orgStub = this.env.ORG.get(this.env.ORG.idFromName(state.orgId));
-        const member = await orgStub.getMember(state.userId);
+        const member = await orgStub.getActiveOrgMember(state.userId);
         if (member && !await userStub.hasOrg(state.orgId)) {
           await userStub.ensureOrg(state.orgId, member.role, null);
         }
@@ -103,6 +105,9 @@ export class SignupDO extends DurableObject<SignupEnv> {
       }
       return { status: "completed", userId: state.userId, user };
     }
+
+    // An unmapped legacy record can outlive a hard-deleted account.
+    if (state.version !== 2) return { status: "exists" };
 
     const orgStub = this.env.ORG.get(this.env.ORG.idFromName(state.orgId));
     const [user] = await Promise.all([

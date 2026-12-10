@@ -2,6 +2,7 @@ import type { Route } from './+types/orgs.$id.invite';
 import { getEnv } from '@/lib/cloudflare.server';
 import { getAuthEnv } from '@/lib/auth-helpers';
 import { getSession, requirePathOrgSession } from '@/lib/auth.server';
+import { orgEntryBeforeMembershipDenial } from '@/lib/org-entry.server';
 import {
   createInvitations,
   getInvitation,
@@ -147,6 +148,9 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
       if (user.email_verified_at == null || user.email.toLowerCase() !== invitation.email.toLowerCase()) {
         await requirePathOrgSession(request, context, orgId, 'admin');
+      } else {
+        const denial = await orgEntryBeforeMembershipDenial(request, env, cookie.session, orgId);
+        if (denial) return denial;
       }
 
       const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));

@@ -175,7 +175,9 @@ function remoteMcpOAuthUrl(workspaceId: string, integrationId: string) {
 }
 
 function confirmationDestination(type: string, config: Record<string, unknown>, credentials: Record<string, unknown>): string | undefined {
-  const fields = type === "remote_mcp" ? ["server_url"] : ["host", "hostname", "url", "base_url", "endpoint", "server_url"];
+  const fields = type === "remote_mcp" ? ["server_url"]
+    : type === "other" ? ["base_url"]
+    : ["host", "hostname", "url", "endpoint", "server_url", "base_url"];
   const secrets = Object.values(credentials).filter((value): value is string => typeof value === "string" && !!value);
   for (const field of fields) {
     const value = config[field];

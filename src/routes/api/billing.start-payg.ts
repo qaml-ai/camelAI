@@ -13,7 +13,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const authContext = await requireAuthContext(request, context);
-  const formData = await request.formData();
+  const formData = await request.formData().catch(() => new FormData());
   const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
   if (stale) return Response.json(stale.data, stale.init ?? undefined);
   await requireOrgAdmin(request, context, authContext.currentOrg.id);

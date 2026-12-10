@@ -34,6 +34,17 @@ describe("Pay as you go activation", () => {
     expect(activatePayAsYouGoPlan).not.toHaveBeenCalled();
   });
 
+  it.each([undefined, "unparseable"])("rejects a POST with body %s as stale", async body => {
+    const response = await action({
+      request: new Request("https://camelai.dev/api/billing/start-payg", { method: "POST", body }),
+      context: {},
+    } as never);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ code: "stale_scope" });
+    expect(requireOrgAdmin).not.toHaveBeenCalled();
+    expect(activatePayAsYouGoPlan).not.toHaveBeenCalled();
+  });
+
   it("authorizes and activates the rendered organization", async () => {
     const response = await startPayg("org-1");
     expect(response.status).toBe(200);

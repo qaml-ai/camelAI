@@ -1,4 +1,5 @@
 import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
+import { useAnnounceRenderedAccount, useReloadOnAccountChange } from "@/lib/account-sync.client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Outlet, redirect, useLoaderData, useNavigate } from "react-router";
@@ -113,6 +114,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 export default function OnboardingRoute() {
   const loaderData = useLoaderData<typeof loader>() as OnboardingLoaderData;
   useTabWorkspaceFromLoader(loaderData, loaderData.orgId, loaderData.workspaceId, loaderData.userId);
+  useReloadOnAccountChange?.();
+  useAnnounceRenderedAccount?.(loaderData.userId);
   const navigate = useNavigate();
   const [autoCompleteError, setAutoCompleteError] = useState<string | null>(
     null,

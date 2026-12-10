@@ -1,14 +1,14 @@
 import { useNavigate, useLocation } from "react-router";
 import { workspaceLandingDestination } from "@/lib/workspace-location";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { setTabUser, setTabWorkspace } from "@/lib/tab-workspace.client";
 
-export function useTabUserFromLoader(data: object, userId: string | null | undefined) {
-  const lastData = useRef<object | null>(null);
-  if (typeof window !== "undefined" && lastData.current !== data) {
-    lastData.current = data;
+const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+
+export function useTabUserFromLoader(userId: string | null | undefined) {
+  useIsomorphicLayoutEffect(() => {
     setTabUser(userId ?? null);
-  }
+  }, [userId]);
 }
 
 export function useTabWorkspaceFromLoader(
@@ -23,8 +23,8 @@ export function useTabWorkspaceFromLoader(
   if (typeof window !== "undefined" && lastData.current !== data) {
     lastData.current = data;
     setTabWorkspace(orgId, workspaceId);
-    setTabUser(userId ?? null);
   }
+  useTabUserFromLoader(userId);
   const navigate = useNavigate();
   const location = useLocation();
   useEffect(() => {

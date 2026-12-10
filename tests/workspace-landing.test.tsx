@@ -1,6 +1,7 @@
-import { render, waitFor } from "@testing-library/react";
-import { createBrowserRouter, createMemoryRouter, RouterProvider } from "react-router";
-import { afterEach, expect, it } from "vitest";
+import { act, render, waitFor } from "@testing-library/react";
+import { startTransition, Suspense, use, useEffect } from "react";
+import { createBrowserRouter, createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
+import { afterEach, expect, it, vi } from "vitest";
 import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
 import { getTabUser, getTabWorkspace, setTabUser, setTabWorkspace } from "@/lib/tab-workspace.client";
 import { workspaceLandingDestination } from "@/lib/workspace-location";
@@ -40,15 +41,40 @@ it("retains chat location on hydration and clears the old target when switching"
   expect(workspaceLandingDestination(models, true)).toBe("/settings/organization/models");
 });
 
-it.each(["invitee", null])("pins only the invitation layout's rendered user (%s) before rendering its child", userId => {
+it("keeps the committed user pinned while a workspace loader render suspends", async () => {
+  const pending = Promise.withResolvers<void>();
+  function Account({ userId }: { userId: string }) {
+    useTabWorkspaceFromLoader({ userId }, "org", userId + "-workspace", userId);
+    if (userId === "second") use(pending.promise);
+    return <span>{userId}</span>;
+  }
+  const page = (userId: string) => (
+    <MemoryRouter><Suspense fallback={null}><Account userId={userId} /></Suspense></MemoryRouter>
+  );
+  const view = render(page("first"));
+  await act(async () => startTransition(() => view.rerender(page("second"))));
+  expect(getTabWorkspace()?.workspaceId).toBe("second-workspace");
+  expect(view.getByText("first")).toBeInTheDocument();
+  expect(getTabUser()).toBe("first");
+  await act(async () => pending.resolve());
+  expect(view.getByText("second")).toBeInTheDocument();
+  expect(getTabUser()).toBe("second");
+});
+
+it.each(["invitee", null])("pins the invitation layout's rendered user (%s) before child passive effects", userId => {
   setTabUser("previous-user");
   setTabWorkspace("org-A", "workspace-A");
+  const observePin = vi.fn();
+  function Child() {
+    useEffect(() => { observePin(getTabUser()); }, []);
+    return null;
+  }
   const router = createMemoryRouter([{
     id: "invite", Component: InviteLayout,
-    children: [{ index: true, Component: () => <span>{getTabUser() ?? "signed out"}</span> }],
+    children: [{ index: true, Component: Child }],
   }], { hydrationData: { loaderData: { invite: { user: userId && { id: userId } } } } });
-  const view = render(<RouterProvider router={router} />);
-  expect(view.getByText(userId ?? "signed out")).toBeInTheDocument();
+  render(<RouterProvider router={router} />);
+  expect(observePin).toHaveBeenCalledWith(userId);
   expect(getTabWorkspace()).toEqual({ orgId: "org-A", workspaceId: "workspace-A" });
   router.dispose();
 });

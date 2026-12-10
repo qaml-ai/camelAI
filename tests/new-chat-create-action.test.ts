@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { tabUserChanged, tabWorkspaceUnavailable } from '@/lib/tab-workspace.server';
 
 const waitUntilMock = vi.fn();
 const requireSessionWorkspaceAccessMock = vi.fn();
@@ -127,6 +128,25 @@ describe('new chat create action', () => {
     });
     startInitialUserMessageMock.mockResolvedValue({ status: 'accepted' });
     pinNewWebThreadMock.mockResolvedValue({ threadId: 'thread_123', agentId: null, model: null, keyScope: null, configured: null, createdAt: 1, updatedAt: 1 });
+  });
+
+  it('returns an account change to the composer and keeps other access denials thrown', async () => {
+    const submit = () => action({
+      request: new Request('https://camelai.dev/chat', { method: 'POST', body: makeCreateThreadFormData() }),
+      context: {},
+    } as never);
+    const changed = tabUserChanged();
+    requireSessionWorkspaceAccessMock.mockRejectedValueOnce(changed);
+    const response = await submit();
+    expect(response).toBe(changed);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ code: 'tab_user_changed' });
+
+    const unavailable = tabWorkspaceUnavailable();
+    requireSessionWorkspaceAccessMock.mockRejectedValueOnce(unavailable);
+    await expect(submit()).rejects.toBe(unavailable);
+    expect(createThreadMock).not.toHaveBeenCalled();
+    expect(createThreadWithValidatedAccessMock).not.toHaveBeenCalled();
   });
 
   describe.each(['createThread', 'createThreadAndStart'])('%s scope', intent => {

@@ -112,6 +112,17 @@ describe('CodeModeIntegrations', () => {
     expect(createIntegration).not.toHaveBeenCalled();
   });
 
+  it('shows the custom HTTP API base URL even when its config also has a host', async () => {
+    const { integrations, confirmCreation } = integrationsHarness();
+    await integrations.create({
+      integration_type: 'other', name: 'Reports',
+      config: { display_name: 'Reports', host: 'db.example.com', base_url: 'https://api.example.com/reports' },
+    });
+    expect(confirmCreation).toHaveBeenCalledWith(expect.objectContaining({
+      question: 'Add the connection "Reports" (Other) to this workspace? It connects to https://api.example.com/reports. Anyone in the workspace can use it.',
+    }));
+  });
+
   it('refuses an unauthorized setup before opening the form', async () => {
     const { integrations, promptConnectionSetup } = integrationsHarness({ authorizeManagement: async () => denied.error });
     expect(await integrations.promptConnectionSetup(draft)).toEqual(denied);

@@ -1,3 +1,4 @@
+import type { ProjectBuildFileStore } from "./project-build-source.js";
 import { base64ToBytes } from "./base64-codec.js";
 import type { ProjectBuildTimings } from "./project-build-contracts.js";
 import type { ProjectBuildSandboxLike } from "./project-worker-bundle.js";
@@ -107,20 +108,24 @@ export async function persistProjectBuildLog(
 
 export async function persistSandboxTextFile(
   sandbox: ProjectBuildSandboxLike,
-  files: WorkspaceFileStoreLike,
+  files: Pick<ProjectBuildFileStore, "writeFileIfUnchanged">,
   workdir: string,
   path: string,
-  options: { required: boolean },
-): Promise<boolean> {
+  options: { required: boolean; baseSha256: string | null },
+): Promise<{ persisted: boolean; conflict: boolean }> {
   const read = await sandbox.readFile(`${workdir}/${path}`, { encoding: "base64" });
   if (read === null) {
     if (options.required) throw new Error(`Build output is missing: ${path}`);
-    return false;
+    return { persisted: false, conflict: false };
   }
-  const content = new TextDecoder().decode(base64ToBytes(read.content));
-  const result = await files.writeFile(`/${path}`, content);
-  if (!result.success) throw new Error(result.error || `Failed to persist ${path}`);
-  return true;
+  const bytes = base64ToBytes(read.content);
+  const result = await files.writeFileIfUnchanged(`/${path}`, new TextDecoder().decode(bytes), options.baseSha256);
+  if (!result.success) {
+    if (result.code !== "ECONFLICT") throw new Error(result.error || `Failed to persist ${path}`);
+    console.warn("[project-build] writeback conflict", { path });
+    return { persisted: false, conflict: true };
+  }
+  return { persisted: true, conflict: false };
 }
 
 export function normalizeDependencySpec(value: unknown): string {

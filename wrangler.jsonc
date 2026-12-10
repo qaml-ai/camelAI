@@ -62,7 +62,7 @@
 	],
 	"containers": [
 		{
-			// Per-org Vite/bun builds with a prewarmed bun cache, on the native
+			// Per-workspace Vite/bun builds with a prewarmed bun cache, on the native
 			// Durable Object container API (Sandbox SDK 1.0). The durable_object
 			// policy takes no image/instance_type/max_instances: the instance size
 			// (standard-3) is chosen in start(), see

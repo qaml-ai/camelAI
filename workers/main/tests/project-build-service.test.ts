@@ -9,10 +9,12 @@ import {
 } from "../src/project-build-service";
 import { PROJECT_BUILD_COMMAND } from "../src/project-build-commands";
 import { logProjectCommandFailure } from "../src/project-build-result-policy";
+import type { ProjectBuildFileStore } from "../src/project-build-source";
 import type { ProjectBuildSandboxLike } from "../src/project-worker-bundle";
-import type { WorkspaceFileStoreLike, WorkspaceListEntry } from "../src/workspace-filesystem-do";
+import { sha256Hex } from "../src/sha256";
+import type { WorkspaceListEntry } from "../src/workspace-filesystem-do";
 
-function fakeFileStore(files: Record<string, string>): WorkspaceFileStoreLike {
+function fakeFileStore(files: Record<string, string>): ProjectBuildFileStore {
   const entries: WorkspaceListEntry[] = Object.entries(files).map(([path, content]) => {
     const absolutePath = path.startsWith("/") ? path : `/${path}`;
     return {
@@ -24,6 +26,10 @@ function fakeFileStore(files: Record<string, string>): WorkspaceFileStoreLike {
       absolutePath,
     };
   });
+  const writeFile = vi.fn(async (path: string, content: string) => {
+    files[path] = content;
+    return { success: true };
+  });
   return {
     exists: vi.fn(async () => ({ exists: true })),
     readFile: vi.fn(async (path: string) => {
@@ -33,7 +39,16 @@ function fakeFileStore(files: Record<string, string>): WorkspaceFileStoreLike {
         : { success: true, content, encoding: "utf8" as const, isBinary: false, size: content.length };
     }),
     readFileStream: vi.fn(async () => ({ success: false })),
-    writeFile: vi.fn(async () => ({ success: true })),
+    writeFile,
+    writeFileIfUnchanged: vi.fn(async (path: string, content: string, base: string | null) => {
+      const current = files[path] ?? files[path.replace(/^\/+/, "")];
+      if (current === content) return { success: true, written: false } as const;
+      if ((current === undefined ? null : await sha256Hex(current)) !== base) {
+        return { success: false, code: "ECONFLICT", error: "changed" } as const;
+      }
+      await writeFile(path, content);
+      return { success: true, written: true } as const;
+    }),
     writeBinaryFile: vi.fn(async () => ({ success: true })),
     listFiles: vi.fn(async () => ({ success: true, files: entries, count: entries.length, path: "/" })),
     mkdir: vi.fn(async () => ({ success: true })),
@@ -53,6 +68,10 @@ function fakeSandbox(): ProjectBuildSandboxLike & {
       ? { success: true, stdout: "built", stderr: "", exitCode: 0 }
       : { success: true, stdout: "", stderr: "", exitCode: 0 }),
     mkdir: vi.fn(async () => undefined),
+    realPath: vi.fn(async path => path),
+    readFileBytes: vi.fn(async () => null),
+    listFiles: vi.fn(async () => ({ files: [] })),
+    noteBuildSessionActivity: vi.fn(async () => undefined),
     writeFile: vi.fn(async () => undefined),
     exists: vi.fn(async () => ({ exists: false })),
     readFile: vi.fn(async () => null),
@@ -257,6 +276,46 @@ describe("runProjectBuild", () => {
     expect(sandbox.readFile).toHaveBeenCalledWith("/workspace/demo/bun.lock", { encoding: "base64" });
   });
 
+  it.each([
+    { name: "counts identical contents as persisted", current: "base", output: "base", written: false, conflict: false },
+    { name: "writes new contents against the collected base", current: "base", output: "built", written: true, conflict: false },
+    { name: "preserves a concurrent project edit", current: "edit", output: "built", written: false, conflict: true },
+  ])("$name when persisting bun.lock", async ({ current, output, written, conflict }) => {
+    const contents = { "/package.json": '{"scripts":{"build":"vite build"}}', "/bun.lock": "base" };
+    const files = fakeFileStore(contents);
+    const sandbox = fakeSandbox();
+    sandbox.readFile.mockImplementation(async (path: string) => {
+      if (!path.endsWith("/bun.lock")) return null;
+      contents["/bun.lock"] = current;
+      return { content: btoa(output) };
+    });
+    const result = await runProjectBuild({ projectId: "demo", files, sandbox });
+    expect(result.success).toBe(true);
+    expect(result.lockfilePersisted).toBe(!conflict);
+    expect(result.lockfileConflict).toBe(conflict || undefined);
+    expect(files.writeFileIfUnchanged).toHaveBeenCalledExactlyOnceWith("/bun.lock", output, await sha256Hex("base"));
+    expect(files.writeFileIfUnchanged).toHaveResolvedWith(conflict
+      ? expect.objectContaining({ code: "ECONFLICT" }) : { success: true, written });
+    expect(contents["/bun.lock"]).toBe(conflict ? current : output);
+  });
+
+  it("reads bun.lock for the writeback base even when its size and timestamp match the manifest", async () => {
+    const contents = { "/package.json": '{"scripts":{"build":"vite build"}}', "/bun.lock": "edit" };
+    const files = fakeFileStore(contents);
+    const sandbox = fakeSandbox();
+    const manifest = {
+      schemaVersion: 2,
+      files: [{ path: "bun.lock", size: 4, modifiedAt: new Date(0).toISOString(), sha256: await sha256Hex("base") }],
+    };
+    sandbox.readFile.mockImplementation(async (path: string) =>
+      path.endsWith(".source-manifest.json") ? { content: JSON.stringify(manifest) } : { content: btoa("built") });
+    const result = await runProjectBuild({ projectId: "demo", files, sandbox });
+    expect(files.readFileStream).toHaveBeenCalledWith("/bun.lock");
+    expect(files.writeFileIfUnchanged).toHaveBeenCalledExactlyOnceWith("/bun.lock", "built", await sha256Hex("edit"));
+    expect(result.lockfilePersisted).toBe(true);
+    expect(contents["/bun.lock"]).toBe("built");
+  });
+
   it("reports build-log persistence failures without changing a successful command result", async () => {
     const files = fakeFileStore({
       "/package.json": JSON.stringify({ scripts: { build: "vite build" } }),
@@ -324,6 +383,29 @@ describe("runProjectAddDependency", () => {
     expect(files.writeFile).toHaveBeenCalledWith("/bun.lock", "# lockfile\n");
   });
 
+  it.each(["package.json", "bun.lock"])("preserves a concurrent edit to %s during bun add", async path => {
+    const contents: Record<string, string> = { "/package.json": "{}", "/bun.lock": "base" };
+    const files = fakeFileStore(contents);
+    const sandbox = fakeSandbox();
+    sandbox.readFile.mockImplementation(async (outputPath: string) => {
+      if (outputPath.endsWith(".source-manifest.json")) return null;
+      contents["/" + path] = "edited";
+      return { content: btoa(outputPath.endsWith("package.json") ? '{"dependencies":{"x":"1"}}' : "new lock") };
+    });
+    const result = await runProjectAddDependency({ projectId: "demo", dependency: "x", files, sandbox });
+    expect(contents["/" + path]).toBe("edited");
+    if (path === "package.json") {
+      expect(result).toMatchObject({
+        success: false, packageJsonPersisted: false, packageJsonConflict: true, lockfilePersisted: false,
+        error: "package.json changed while the dependency was being added, so it was not updated. Run add_dependency again.",
+      });
+      expect(files.writeFileIfUnchanged).toHaveBeenCalledExactlyOnceWith("/package.json", '{"dependencies":{"x":"1"}}', await sha256Hex("{}"));
+      expect(contents["/bun.lock"]).toBe("base");
+    } else {
+      expect(result).toMatchObject({ success: true, packageJsonPersisted: true, lockfilePersisted: false, lockfileConflict: true });
+    }
+  });
+
   it("returns structured failures from bun add", async () => {
     const files = fakeFileStore({ "/package.json": "{}" });
     const sandbox = fakeSandbox();
@@ -365,22 +447,41 @@ describe("runProjectAddDependency", () => {
   });
 });
 
+describe("admin project-build-verify", () => {
+  it("uses the workspace in the URL for the build container", async () => {
+    const files = fakeFileStore({ "/package.json": '{"scripts":{"build":"vite build"}}' });
+    const stub = {
+      getProjectByName: async () => ({ id: "demo", name: "demo" }),
+      projectListFiles: files.listFiles,
+      projectReadFile: files.readFile,
+      projectReadFileStream: files.readFileStream,
+      projectWriteFile: files.writeFile,
+    };
+    const getByName = vi.fn(() => fakeSandbox());
+    const { handleAdminApi } = await import("../src/routes/admin/index");
+    const req = new Request("http://example/api/admin/workspaces/Workspace_1/project-build-verify", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-admin-key", "Content-Type": "application/json" },
+      body: JSON.stringify({ project: "demo" }),
+    });
+    const response = await handleAdminApi({
+      req, url: new URL(req.url), match: req.url.match(/^.*$/)!, ctx: {} as ExecutionContext,
+      env: {
+        ADMIN_API_KEY: "test-admin-key",
+        WORKSPACE_FS: { idFromName: (id: string) => id, get: () => stub },
+        PROJECT_BUILD_SANDBOX: { getByName },
+      } as never,
+    });
+    expect(response?.status).toBe(200);
+    expect(await response?.json()).toMatchObject({ success: true, file_count: 1 });
+    expect(getByName).toHaveBeenCalledExactlyOnceWith("ws-Workspace_1");
+  }, 60_000);
+});
+
 describe("projectBuildSandboxKey", () => {
-  it("isolates build sandboxes by org", () => {
-    expect(projectBuildSandboxKey("Org A")).toBe("org-org-a");
-    expect(projectBuildSandboxKey("Org B")).toBe("org-org-b");
-  });
-
-  it("keeps long org sandbox keys within the Cloudflare container id limit", () => {
-    const key = projectBuildSandboxKey(
-      "local-dev-org-with-a-very-long-name-that-still-needs-a-stable-build-sandbox-key",
-    );
-
-    expect(key.length).toBeLessThanOrEqual(63);
-    expect(key).toMatch(/^org-local-dev-org-with-a-very-long-name-that-still-nee-[a-f0-9]{8}$/);
-    expect(projectBuildSandboxKey(
-      "local-dev-org-with-a-very-long-name-that-still-needs-a-different-stable-build-sandbox-key",
-    )).not.toBe(key);
+  it("isolates workspaces including ids with punctuation or case differences", () => {
+    const ids = ["WS_A", "ws_a", "WS-A", "WS A", " WS A "];
+    expect(new Set(ids.map(projectBuildSandboxKey)).size).toBe(ids.length);
   });
 });
 

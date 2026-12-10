@@ -68,7 +68,7 @@ export interface Env
   R2_S3_ENDPOINT?: string;
   R2_S3_ACCESS_KEY_ID?: string;
   R2_S3_SECRET_ACCESS_KEY?: string;
-  // Warm native-toolchain build container for DO+R2-backed projects (per-org).
+  // Warm native-toolchain build container for DO+R2-backed projects (per-workspace).
   PROJECT_BUILD_SANDBOX?: DurableObjectNamespace<import('./project-build-container.js').ProjectBuildContainer>;
   // Trusted query-execution container with static-IP database egress via the
   // sandbox-host SOCKS relay (docs/db-egress-relay.md).

@@ -18,7 +18,7 @@
  */
 
 /**
- * Per-org `bun install && bun run build` with a prewarmed bun cache.
+ * Per-workspace `bun install && bun run build` with a prewarmed bun cache.
  * standard-3 (2 vCPU) keeps Vite/esbuild parallelism without standard-4 memory.
  */
 export const PROJECT_BUILD_INSTANCE_TYPE = "standard-3";

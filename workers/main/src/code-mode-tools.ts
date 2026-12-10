@@ -1953,6 +1953,7 @@ function summarizeProjectBuildResult(build: ProjectBuildResult): Record<string, 
     durationMs: build.durationMs,
     timings: build.timings,
     lockfilePersisted: build.lockfilePersisted,
+    ...(build.lockfileConflict ? { lockfileConflict: true } : {}),
     ...(build.buildLogPath ? { buildLogPath: build.buildLogPath } : {}),
     ...(typeof build.buildLogPersisted === "boolean" ? { buildLogPersisted: build.buildLogPersisted } : {}),
     ...(typeof build.buildLogBytes === "number" ? { buildLogBytes: build.buildLogBytes } : {}),
@@ -2413,9 +2414,9 @@ class CodeModeToolsExecutor {
   }
 
   private projectBuildSandbox(): ProjectBuildSandboxLike {
-    const { orgId } = this.ctx.props;
-    if (!orgId) throw new Error("Project builds require org scope");
-    return getProjectBuildSandbox(this.env, orgId);
+    const { workspaceId } = this.ctx.props;
+    if (!workspaceId) throw new Error("Project builds require workspace scope");
+    return getProjectBuildSandbox(this.env, workspaceId);
   }
 
   /**
@@ -2423,7 +2424,7 @@ class CodeModeToolsExecutor {
    *
    * The gate itself lives in project-build-readiness.ts (the admin verify route
    * runs the same one); this only binds it to the binding's own telemetry,
-   * progress streaming and org scope.
+   * progress streaming and workspace scope.
    */
   private projectBuildReadinessGate(
     operation: "add_dependency" | "deploy_project",
@@ -2445,7 +2446,7 @@ class CodeModeToolsExecutor {
         console.warn("[project-build] waiting for build container", {
           operation,
           message,
-          orgId: this.ctx?.props?.orgId,
+          workspaceId: this.ctx?.props?.workspaceId,
         });
       },
       onEvent: (event) => this.recordProjectBuildReadinessEvent(operation, event),
@@ -2455,7 +2456,7 @@ class CodeModeToolsExecutor {
         operation,
         waitedMs: readiness.waitedMs,
         attempts: readiness.attempts,
-        orgId: this.ctx?.props?.orgId,
+        workspaceId: this.ctx?.props?.workspaceId,
       });
     }
     return readiness;
@@ -5172,12 +5173,14 @@ class CodeModeToolsExecutor {
           ...(args.dry_run === true ? { dryRun: true } : {}),
         };
       }
+      const buildWarnings = build.lockfileConflict ? ["bun.lock changed during the build and was not overwritten."] : [];
       if (args.dry_run === true) {
         return {
           ...summarizeProjectBuildResult(build),
           ...(build.stdout ? { stdout: buildLogTail(build.stdout) } : {}),
           success: true,
           dryRun: true,
+          ...(buildWarnings.length > 0 && { warnings: buildWarnings }),
           stage: "build",
           project: project.name,
           backend: "do-r2",
@@ -5251,7 +5254,7 @@ class CodeModeToolsExecutor {
         };
       }
       const appUrl = await this.appUrlForScriptName(scriptName);
-      const warnings = [...(deploy.warnings ?? []), ...this.localDeployReachabilityWarnings()];
+      const warnings = [...(deploy.warnings ?? []), ...this.localDeployReachabilityWarnings(), ...buildWarnings];
       const preview = await this.setPreview({ app_name: scriptName });
       const message = this.ctx.props.threadId
         ? `Deployed and previewed at ${appUrl}`

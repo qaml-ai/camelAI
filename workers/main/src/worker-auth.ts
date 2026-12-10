@@ -12,7 +12,9 @@
  * - Dispatcher session: worker_session:{uuid} in SESSIONS KV (30d TTL)
  */
 
+import { isAdmittedOrgMember } from '../../../src/lib/org-entry.server.js';
 import type { OrgDO, UserDO } from './auth.js';
+import { isProxyAuthSource } from './helpers/proxy-auth-providers.js';
 import { validateOrgSsoSession } from './org-sso.js';
 import {
   ENTERPRISE_OIDC_AUTH_SOURCE,
@@ -30,6 +32,8 @@ const MAX_RETURN_PATH_LENGTH = 2048;
 const AUTH_STATE_TTL_SECONDS = 15 * 60;
 const AUTH_TOKEN_TTL_SECONDS = 60;
 const DISPATCHER_SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
+/** How long a Cloudflare Access or Pomerium private-app session lasts before `/auth/worker` must check the live identity again. */
+export const PRIVATE_APP_PROXY_IDENTITY_REPROOF_MS = 60 * 60 * 1000;
 
 // Token prefix for one-time tokens
 const TOKEN_PREFIX = 'wtok_';
@@ -92,29 +96,27 @@ export async function validateWorkerSessionForOrg(
   session: WorkerSessionConstraints & { user_id: string; org_id: string; created_at: number },
   requiredOrgId: string,
 ): Promise<boolean> {
-  if (session.expires_at !== null && session.expires_at <= Date.now()) return false;
-  if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE && session.org_id !== requiredOrgId) {
+  const now = Date.now();
+  if (!requiredOrgId || (session.expires_at !== null && session.expires_at <= now)) return false;
+  const isEnterpriseSso = session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE;
+  if (isEnterpriseSso && (session.org_id !== requiredOrgId || !Number.isFinite(session.expires_at))) {
+    return false;
+  }
+  // /auth/worker proved the proxy mapping at sign-in. App hosts carry no assertion,
+  // so after an hour navigation returns there for proof and background requests get 401.
+  if (isProxyAuthSource(session.auth_source) && now - session.created_at >= PRIVATE_APP_PROXY_IDENTITY_REPROOF_MS) {
     return false;
   }
   // Logout ("sign out everywhere"), password change, bans and deletion stamp
   // sessionInvalidatedAt on the UserDO; a private-app session minted before
   // that stamp is revoked with the main session it came from.
-  const invalidatedAt = await env.USER
-    .get(env.USER.idFromName(session.user_id))
-    .getSessionInvalidatedAt();
+  const [invalidatedAt, admitted, ssoValid] = await Promise.all([
+    env.USER.get(env.USER.idFromName(session.user_id)).getSessionInvalidatedAt(),
+    isAdmittedOrgMember(env, session.user_id, requiredOrgId),
+    isEnterpriseSso ? validateOrgSsoSession(env, session) : true,
+  ]);
   if (invalidatedAt && session.created_at < invalidatedAt) return false;
-  if (session.auth_source !== ENTERPRISE_OIDC_AUTH_SOURCE) {
-    const orgStub = env.ORG.get(env.ORG.idFromName(requiredOrgId));
-    return orgStub.isMember(session.user_id);
-  }
-  if (
-    session.org_id !== requiredOrgId ||
-    session.expires_at === null ||
-    !Number.isFinite(session.expires_at)
-  ) {
-    return false;
-  }
-  return validateOrgSsoSession(env, session);
+  return admitted && ssoValid;
 }
 
 /**
@@ -283,11 +285,12 @@ export async function validateAndConsumeAuthToken(
   await kv.delete(key);
 
   // Additional timestamp and format validation.
-  const age = Date.now() - data.created_at;
+  const now = Date.now();
   if (
     data.security_version !== 1 ||
-    age > AUTH_TOKEN_TTL_SECONDS * 1000 ||
-    (data.expires_at !== null && data.expires_at <= Date.now())
+    !Number.isFinite(data.created_at) ||
+    now - data.created_at > AUTH_TOKEN_TTL_SECONDS * 1000 ||
+    (data.expires_at !== null && data.expires_at <= now)
   ) {
     return null;
   }
@@ -305,17 +308,20 @@ export async function validateAndConsumeAuthToken(
  */
 export async function createDispatcherSession(
   kv: KVNamespace,
-  data: Omit<DispatcherSession, 'created_at' | 'last_accessed' | 'security_version'>,
+  data: Omit<DispatcherSession, 'last_accessed' | 'security_version'>,
 ): Promise<{ sessionId: string; session: DispatcherSession }> {
   const sessionId = crypto.randomUUID();
   const now = Date.now();
+  if (!Number.isFinite(data.created_at)) {
+    throw new Error('Invalid dispatcher sign-in time');
+  }
   if (data.expires_at !== null && data.expires_at <= now) {
     throw new Error('Cannot create an expired dispatcher session');
   }
   const session: DispatcherSession = {
     ...data,
     security_version: 1,
-    created_at: now,
+    created_at: Math.min(data.created_at, now),
     last_accessed: now,
   };
   await kv.put(

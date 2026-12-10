@@ -1323,6 +1323,7 @@ export async function handleAuthCallback(
   const { sessionId } = await createDispatcherSession(env.SESSIONS, {
     user_id: tokenData.user_id,
     org_id: tokenData.org_id,
+    created_at: tokenData.created_at,
     auth_source: tokenData.auth_source,
     user_email: tokenData.user_email,
     expires_at: tokenData.expires_at,

@@ -35,6 +35,68 @@ function skillTool(orgId: string, workspaceId: string, deploymentPack?: string) 
 }
 
 describe("workspace guidance storage", () => {
+  it("rechecks membership, role and effective workspace access on every write", async () => {
+    const { org, workspace, actor } = await setup();
+    const original = value(await org.setWorkspaceInstructions(workspace, "Original", actor, null));
+    const skill = value(await org.createWorkspaceSkill(workspace, report, actor));
+    const guidance = await org.getWorkspaceAgentGuidance(workspace);
+    const forbidden = { ok: false, code: "forbidden", message: messages.forbidden };
+    async function denied(user: string) {
+      expect(await org.canManageWorkspaceGuidance(user, workspace)).toBe(false);
+      expect(await org.setWorkspaceInstructions(workspace, "Changed", user, original.updatedAt)).toEqual(forbidden);
+      expect(await org.createWorkspaceSkill(workspace, { ...report, name: "another" }, user)).toEqual(forbidden);
+      expect(await org.updateWorkspaceSkill(workspace, skill.id, { ...report, body: "Changed" }, user, skill.updatedAt)).toEqual(forbidden);
+      expect(await org.deleteWorkspaceSkill(workspace, skill.id, user)).toEqual(forbidden);
+      expect(await org.getWorkspaceInstructions(workspace)).toEqual(original);
+      expect(await org.getWorkspaceSkill(workspace, skill.id)).toEqual(skill);
+      expect(await org.getWorkspaceAgentGuidance(workspace)).toEqual(guidance);
+    }
+
+    expect(await org.canManageWorkspaceGuidance(actor, workspace)).toBe(true);
+    await org.addMember("viewer", "viewer", actor);
+    await denied("viewer");
+    await org.addMember("editor", "member", actor);
+    await denied("editor");
+    await org.setWorkspaceAccess(workspace, "editor", "none", actor);
+    await denied("editor");
+    await org.updateMemberRole("editor", "admin", actor);
+    await denied("editor");
+    await org.setWorkspaceAccess(workspace, "editor", "full", actor);
+    expect(await org.canManageWorkspaceGuidance("editor", workspace)).toBe(true);
+    await org.updateMemberRole("editor", "member", actor);
+    await denied("editor");
+    await org.updateMemberRole("editor", "admin", actor);
+    await org.removeMember("editor", actor);
+    await denied("editor");
+
+    await org.addMember("editor", "member", actor, { workspaceAccessDefault: "none" });
+    await org.updateMemberRole("editor", "admin", actor);
+    await denied("editor");
+    await org.setWorkspaceAccess(workspace, "editor", "full", actor);
+    expect(await org.canManageWorkspaceGuidance("editor", workspace)).toBe(true);
+    value(await org.setWorkspaceInstructions(workspace, "Edited", "editor", original.updatedAt));
+    const created = value(await org.createWorkspaceSkill(workspace, { ...report, name: "another" }, "editor"));
+    value(await org.updateWorkspaceSkill(workspace, created.id, { ...created, body: "Edited" }, "editor", created.updatedAt));
+    value(await org.deleteWorkspaceSkill(workspace, created.id, "editor"));
+
+    await org.archiveOrg(actor);
+    expect(await org.canManageWorkspaceGuidance(actor, workspace)).toBe(false);
+    expect(await org.deleteWorkspaceSkill(workspace, skill.id, actor)).toEqual(forbidden);
+    expect(await org.getWorkspaceSkill(workspace, skill.id)).toEqual(skill);
+  });
+
+  it("migrates legacy workspace restrictions before authorizing a write", async () => {
+    const { org, workspace, actor } = await setup();
+    const legacy = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(workspace));
+    await legacy.setMemberAccess(actor, "none", actor);
+    await runInDurableObject(org, (_instance, state) => {
+      state.storage.kv.delete("workspaceTenantDataMigrated:access:" + workspace);
+    });
+    expect(await org.createWorkspaceSkill(workspace, report, actor)).toEqual({ ok: false, code: "forbidden", message: messages.forbidden });
+    expect(await org.canManageWorkspaceGuidance(actor, workspace)).toBe(false);
+    expect(await org.listWorkspaceSkills(workspace)).toEqual([]);
+  });
+
   it("saves and clears normalized instructions with compare-and-set and a content-free audit", async () => {
     const { org, workspace, actor } = await setup();
     expect(await org.getWorkspaceInstructions(workspace)).toEqual(emptyInstructions);
@@ -70,6 +132,7 @@ describe("workspace guidance storage", () => {
     });
     expect(await org.updateWorkspaceSkill(workspace, saved.id, { ...report, name: other.name }, actor, saved.updatedAt))
       .toMatchObject({ code: "invalid", fieldErrors: { name: messages.nameTaken(other.name) } });
+    await org.addMember("editor", "admin", actor);
     const edited = value(await org.updateWorkspaceSkill(workspace, saved.id, { ...report, body: "New body" }, "editor", saved.updatedAt));
     expect(edited.updatedAt).toBeGreaterThan(saved.updatedAt);
     expect(await org.updateWorkspaceSkill(workspace, saved.id, report, actor, saved.updatedAt))
@@ -157,7 +220,8 @@ describe("workspace guidance storage", () => {
       expect(await org.getWorkspaceAgentGuidance(id)).toEqual(emptyGuidance);
       expect(await org.getWorkspaceSkill(id, skill.id)).toBeNull();
       expect(await org.getWorkspaceSkillByName(id, report.name)).toBeNull();
-      const error = { ok: false, code: "workspace_not_found", message: messages.workspaceNotFound };
+      expect(await org.canManageWorkspaceGuidance(actor, id)).toBe(false);
+      const error = { ok: false, code: "forbidden", message: messages.forbidden };
       expect(await org.setWorkspaceInstructions(id, "New", actor, null)).toEqual(error);
       expect(await org.createWorkspaceSkill(id, report, actor)).toEqual(error);
       expect(await org.updateWorkspaceSkill(id, skill.id, report, actor, skill.updatedAt)).toEqual(error);
@@ -178,8 +242,8 @@ describe("workspace guidance storage", () => {
       expect(await org.listWorkspaceSkills(workspaceId)).toEqual([]);
       expect(await org.getWorkspaceSkill(workspaceId, saved.id)).toBeNull();
       expect(await org.getWorkspaceSkillByName(workspaceId, report.name)).toBeNull();
-      expect(await org.updateWorkspaceSkill(workspaceId, saved.id, report, a.actor, saved.updatedAt)).toMatchObject({ code: exists ? "not_found" : "workspace_not_found" });
-      expect(await org.deleteWorkspaceSkill(workspaceId, saved.id, a.actor)).toMatchObject({ code: exists ? "not_found" : "workspace_not_found" });
+      expect(await org.updateWorkspaceSkill(workspaceId, saved.id, report, owner.actor, saved.updatedAt)).toMatchObject({ code: exists ? "not_found" : "forbidden" });
+      expect(await org.deleteWorkspaceSkill(workspaceId, saved.id, owner.actor)).toMatchObject({ code: exists ? "not_found" : "forbidden" });
       const context = { orgId, workspaceId, threadId: "t", userId: null, userName: null, userEmail: null };
       const guidance = await loadWorkspaceAgentGuidance(chatEnv, context);
       expect(guidance).toEqual({ ...emptyGuidance, revision: null });

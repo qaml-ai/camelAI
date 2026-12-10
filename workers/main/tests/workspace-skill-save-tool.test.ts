@@ -7,6 +7,7 @@ import {
   WORKSPACE_SKILLS_MAX_COUNT,
 } from "../../../src/lib/workspace-skills";
 import { CodeModeToolsBinding, type CodeModeToolsProps, toolValueFailureMessage } from "../src/code-mode-tools";
+import { sha256Hex } from "../src/sha256";
 import { agentMcpHandler, agentMcpTools } from "../src/routes/agent-mcp";
 import type { Env } from "../src/types";
 import { createOrg, createWorkspace, type TestEnv } from "./test-helpers";
@@ -18,6 +19,13 @@ const draft = {
   description: "Use when someone asks for the Monday metrics report.",
   body: "1. Read the weekly metrics.\n2. Summarize changes.",
 };
+
+const adminOnlyMessage = "Only admins can save workspace skills. Show the user the draft so an admin can add it in Settings → Workspace → Skills.";
+const unavailable = { success: false, cancelled: true, unavailable_reason: adminOnlyMessage, message: adminOnlyMessage };
+
+function draftHash(input = draft) {
+  return sha256Hex(JSON.stringify([input.name, input.description, input.body]));
+}
 
 function binding(props: CodeModeToolsProps): CodeModeToolsBinding {
   return Object.assign(Object.create(CodeModeToolsBinding.prototype), { env, ctx: { props } });
@@ -48,24 +56,37 @@ describe("save_workspace_skill", () => {
     const { props, org, tools } = await setup();
     const other = await createWorkspace(testEnv, props.orgId, "Other workspace", props.userId);
     const raw = { name: ` ${draft.name} `, description: draft.description.replace("when ", "when\r\n"), body: draft.body.replace("\n", "\r\n") };
+    const createFingerprint = `create:${await draftHash()}`;
     expect(await tools.describeDestructiveConfirmation(tool, raw))
-      .toMatchObject({ fingerprint: "create", question: `Save /weekly-report as a skill in this workspace? Everyone in the workspace can use it. ${draft.description}` });
+      .toMatchObject({ fingerprint: createFingerprint, question: `Save /weekly-report as a skill everyone in this workspace can use?\n\nDescription: ${draft.description}\n\nSteps:\n${draft.body}` });
     expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
-    const result = await binding({ ...props, preconfirmed: true, confirmedFingerprint: "create" }).callTool(tool, raw);
+    const result = await binding({ ...props, preconfirmed: true, confirmedFingerprint: createFingerprint }).callTool(tool, raw);
     const saved = await org.getWorkspaceSkillByName(props.workspaceId, draft.name);
     expect(saved).toMatchObject({ ...draft, createdBy: props.userId, updatedBy: props.userId });
     const success = {
       success: true, created: true, skill: { name: draft.name, description: draft.description },
       settings_path: `/settings/workspace/skills?skill=${saved!.id}`,
-      message: "Saved /weekly-report. Anyone in this workspace can type /weekly-report in a chat to use it, or edit it in Settings → Workspace → Skills.",
+      message: "Saved /weekly-report. Anyone in this workspace can type /weekly-report in a chat to use it. Admins can edit it in Settings → Workspace → Skills.",
     };
     expect(result).toEqual(success);
     const next = { ...draft, description: "Use when the team requests a summary.", body: "1. Compare this week with last week." };
-    expect(await tools.describeDestructiveConfirmation(tool, next))
-      .toMatchObject({ fingerprint: `replace:${saved!.id}:${saved!.updatedAt}`, question: `Replace the workspace skill /weekly-report with this draft? Its description and steps will be overwritten. ${next.description}` });
+    const replaceFingerprint = `replace:${saved!.id}:${saved!.updatedAt}:${await draftHash(next)}`;
+    expect(await tools.describeDestructiveConfirmation(tool, next)).toMatchObject({
+      fingerprint: replaceFingerprint,
+      question: [
+        "Replace the workspace skill /weekly-report? Everyone in this workspace uses it.", "",
+        `Description was: ${draft.description}`, `Description now: ${next.description}`, "",
+        "Changes to the steps:", "@@ -1,2 +1,1 @@", "-1. Read the weekly metrics.", "-2. Summarize changes.",
+        "\\ No newline at end of file", "+1. Compare this week with last week.", "\\ No newline at end of file",
+      ].join("\n"),
+    });
+    expect(await tools.describeDestructiveConfirmation(tool, draft)).toMatchObject({
+      question: `Replace the workspace skill /weekly-report? Everyone in this workspace uses it.\n\nDescription: ${draft.description}\n\nThe steps are unchanged.`,
+    });
     expect(await org.getWorkspaceSkillByName(props.workspaceId, draft.name)).toEqual(saved);
     const editor = crypto.randomUUID();
-    expect(await binding({ ...props, userId: editor, preconfirmed: true, confirmedFingerprint: `replace:${saved!.id}:${saved!.updatedAt}` }).callTool(tool, next))
+    await org.addMember(editor, "admin", props.userId);
+    expect(await binding({ ...props, userId: editor, preconfirmed: true, confirmedFingerprint: replaceFingerprint }).callTool(tool, next))
       .toEqual({ ...success, created: false, skill: { name: next.name, description: next.description } });
     expect(await org.getWorkspaceSkillByName(props.workspaceId, draft.name))
       .toMatchObject({ ...next, id: saved!.id, createdBy: props.userId, updatedBy: editor });
@@ -101,13 +122,17 @@ describe("save_workspace_skill", () => {
     const result = await tools.callTool(tool, draft);
     expect(result).toEqual({ success: false, cancelled: true, unavailable_reason: reason, message: reason });
     expect(toolValueFailureMessage(result)).toBeNull();
-    await expect(binding({ ...props, userId: undefined, preconfirmed: true, confirmedFingerprint: "create" }).callTool(tool, draft))
-      .rejects.toThrow("Saving a skill needs the user who asked for it.");
+    expect(await binding({ ...props, userId: undefined, preconfirmed: true }).callTool(tool, draft)).toEqual(unavailable);
     expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
   });
 
-  async function confirmedCall() {
+  async function confirmedCall(role?: "admin" | "member") {
     const { props, org } = await setup();
+    const owner = props.userId;
+    if (role) {
+      props.userId = crypto.randomUUID();
+      await org.addMember(props.userId, role, owner);
+    }
     const thread = await org.createThread(props.workspaceId, "Chat", props.userId);
     const runtime = await testRuntime();
     const handler = agentMcpHandler({
@@ -122,7 +147,7 @@ describe("save_workspace_skill", () => {
       return (await response.json() as { result: { structuredContent?: unknown } }).result;
     };
     const remembered = () => runInDurableObject(org, (_instance, state) => state.storage.kv.get("tool-confirmation:" + key) ?? null);
-    return { call, org, props, remembered, key };
+    return { call, org, props, owner, remembered, key };
   }
 
   it("leaves the workspace empty when the user declines through MCP", async () => {
@@ -139,13 +164,62 @@ describe("save_workspace_skill", () => {
   const changed = { success: false, cancelled: true, changed: true, message: "The skill changed while you were confirming. Ask the user again." };
   const accept = { inputResponses: { input_1: { action: "accept", content: {} } } };
 
+  it("refuses a member before validating the draft or requesting confirmation", async () => {
+    const { call, org, props, remembered } = await confirmedCall("member");
+    expect((await call({ arguments: { ...draft, name: "bad/name" } })).structuredContent).toEqual(unavailable);
+    expect(await remembered()).toBeNull();
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+  });
+
+  it("binds both the MCP answer and the preconfirmed tool call to the exact draft", async () => {
+    const { call, props, org, remembered } = await confirmedCall("admin");
+    const altered = { ...draft, body: draft.body + " Send it to the team." };
+    const fingerprint = `create:${await draftHash()}`;
+    expect(await call()).toMatchObject({ resultType: "input_required" });
+    expect(await remembered()).toMatchObject({ fingerprint });
+    expect((await binding(props).describeDestructiveConfirmation(tool, altered))?.fingerprint).not.toBe(fingerprint);
+    expect((await call({ ...accept, arguments: altered })).structuredContent).toEqual(changed);
+    expect(await binding({ ...props, preconfirmed: true, confirmedFingerprint: fingerprint }).callTool(tool, altered)).toEqual(changed);
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+  });
+
+  it("refuses an admin demoted while the question was open", async () => {
+    const { call, org, props, owner, remembered } = await confirmedCall("admin");
+    expect(await call()).toMatchObject({ resultType: "input_required" });
+    await org.updateMemberRole(props.userId, "member", owner);
+    expect((await call(accept)).structuredContent).toEqual(unavailable);
+    expect(await remembered()).toBeNull();
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+  });
+
+  it("returns the forbidden write result if the admin loses permission after the tool's check", async () => {
+    const { props, org } = await setup();
+    const actor = crypto.randomUUID();
+    await org.addMember(actor, "admin", props.userId);
+    const tools = binding({ ...props, userId: actor, preconfirmed: true, confirmedFingerprint: `create:${await draftHash()}` });
+    const stub = {
+      canManageWorkspaceGuidance: async (userId: string, workspaceId: string) => {
+        const allowed = await org.canManageWorkspaceGuidance(userId, workspaceId);
+        await org.updateMemberRole(actor, "member", props.userId);
+        return allowed;
+      },
+      getWorkspaceSkillByName: org.getWorkspaceSkillByName,
+      listWorkspaceSkills: org.listWorkspaceSkills,
+      createWorkspaceSkill: org.createWorkspaceSkill,
+    };
+    Object.assign(tools, { env: { ...env, ORG: { idFromName: (id: string) => id, get: () => stub } } });
+    expect(await tools.callTool(tool, draft)).toEqual({ success: false, cancelled: true, message: messages.forbidden });
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+  });
+
   it.each(["missing", "expired"])("refuses an accepted answer with a %s fingerprint", async state => {
     const { call, org, props, key, remembered } = await confirmedCall();
     if (state === "expired") {
       expect(await call()).toMatchObject({ resultType: "input_required" });
-      expect(await org.getToolConfirmation(key)).toBe("create");
+      const fingerprint = `create:${await draftHash()}`;
+      expect(await org.getToolConfirmation(key)).toBe(fingerprint);
       await runInDurableObject(org, (_instance, state) => {
-        state.storage.kv.put("tool-confirmation:" + key, { fingerprint: "create", expires: Date.now() - 1 });
+        state.storage.kv.put("tool-confirmation:" + key, { fingerprint, expires: Date.now() - 1 });
       });
     }
     expect(await org.getToolConfirmation(key)).toBeNull();
@@ -156,10 +230,12 @@ describe("save_workspace_skill", () => {
 
   it.each(["create", "replace"] as const)("refuses a changed %s on the resumed call and at the tool itself", async mode => {
     const { call, props, org, remembered } = await confirmedCall();
+    await org.addMember("colleague", "admin", props.userId);
     const create = (body: string) => org.createWorkspaceSkill(props.workspaceId, { ...draft, body }, "colleague");
     if (mode === "replace") expect((await create("Original")).ok).toBe(true);
     const before = await org.getWorkspaceSkillByName(props.workspaceId, draft.name);
-    const fingerprint = before ? `replace:${before.id}:${before.updatedAt}` : "create";
+    const hash = await draftHash();
+    const fingerprint = before ? `replace:${before.id}:${before.updatedAt}:${hash}` : `create:${hash}`;
     expect(await call()).toMatchObject({ resultType: "input_required", inputRequests: { input_1: { params: {
       message: expect.stringContaining(before ? "Replace the workspace skill" : "Save /weekly-report"),
     } } } });
@@ -168,6 +244,9 @@ describe("save_workspace_skill", () => {
       ? await org.updateWorkspaceSkill(props.workspaceId, before.id, { ...draft, body: "Colleague's edit" }, "colleague", before.updatedAt)
       : await create("Colleague's creation");
     if (!colleague.ok) throw new Error(colleague.message);
+    expect(await binding(props).describeDestructiveConfirmation(tool, draft)).toMatchObject({
+      fingerprint: `replace:${colleague.value.id}:${colleague.value.updatedAt}:${hash}`,
+    });
     expect((await call(accept)).structuredContent).toEqual(changed);
     expect(await remembered()).toBeNull();
     expect(await binding({ ...props, preconfirmed: true, confirmedFingerprint: fingerprint }).callTool(tool, draft)).toEqual(changed);

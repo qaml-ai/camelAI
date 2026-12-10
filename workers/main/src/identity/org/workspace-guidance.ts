@@ -16,11 +16,13 @@ import {
 
 type Context = {
   sql: SqlStorage;
+  isActiveOrg(): boolean;
   log(action: string, actorId: string, targetId: string, details: Record<string, unknown>): void;
   reservedSkillNames: ReadonlySet<string>;
 };
 
 const missingWorkspace = { ok: false, code: "workspace_not_found", message: messages.workspaceNotFound } as const;
+const forbidden = { ok: false, code: "forbidden", message: messages.forbidden } as const;
 const missingSkill = { ok: false, code: "not_found", message: messages.skillNotFound } as const;
 const emptyInstructions: WorkspaceInstructions = { content: "", updatedBy: null, updatedAt: null };
 const summaryColumns = `id, name, description, created_by AS createdBy, created_at AS createdAt,
@@ -28,6 +30,23 @@ const summaryColumns = `id, name, description, created_by AS createdBy, created_
 
 function workspaceExists({ sql }: Context, workspaceId: string): boolean {
   return sql.exec("SELECT 1 FROM workspaces WHERE id = ? AND archived = 0", workspaceId).toArray().length > 0;
+}
+
+// The caller migrates legacy workspace memberships before entering the write transaction.
+export function canManageWorkspaceGuidance(ctx: Context, userId: string, workspaceId: string): boolean {
+  return ctx.isActiveOrg() && ctx.sql.exec(
+    `SELECT 1 FROM workspaces w
+     JOIN members m ON m.user_id = ?
+     LEFT JOIN workspace_memberships a ON a.workspace_id = w.id AND a.user_id = m.user_id
+     WHERE w.id = ? AND w.archived = 0 AND m.role IN ('owner', 'admin')
+       AND COALESCE(a.access_level, m.workspace_access_default, 'full') = 'full'`,
+    userId, workspaceId,
+  ).toArray().length > 0;
+}
+
+function writeDenied(ctx: Context, actorId: string, workspaceId: string) {
+  if (!workspaceExists(ctx, workspaceId)) return missingWorkspace;
+  return canManageWorkspaceGuidance(ctx, actorId, workspaceId) ? null : forbidden;
 }
 
 function bumpRevision(ctx: Context, workspaceId: string): void {
@@ -48,7 +67,8 @@ export function getWorkspaceInstructions(ctx: Context, workspaceId: string): Wor
 export function setWorkspaceInstructions(
   ctx: Context, workspaceId: string, raw: string, actorId: string, expectedUpdatedAt: number | null,
 ): WorkspaceGuidanceResult<WorkspaceInstructions> {
-  if (!workspaceExists(ctx, workspaceId)) return missingWorkspace;
+  const denied = writeDenied(ctx, actorId, workspaceId);
+  if (denied) return denied;
   const content = normalizeWorkspaceMarkdown(raw);
   const message = workspaceInstructionsError(content);
   if (message) return { ok: false, code: "invalid", message };
@@ -117,7 +137,8 @@ function skillInputError(
 export function createWorkspaceSkill(
   ctx: Context, workspaceId: string, raw: WorkspaceSkillInput, actorId: string,
 ): WorkspaceGuidanceResult<WorkspaceSkill> {
-  if (!workspaceExists(ctx, workspaceId)) return missingWorkspace;
+  const denied = writeDenied(ctx, actorId, workspaceId);
+  if (denied) return denied;
   const input = normalizeWorkspaceSkillInput(raw);
   const error = skillInputError(ctx, workspaceId, input);
   if (error) return error;
@@ -139,7 +160,8 @@ export function createWorkspaceSkill(
 export function updateWorkspaceSkill(
   ctx: Context, workspaceId: string, skillId: string, raw: WorkspaceSkillInput, actorId: string, expectedUpdatedAt: number,
 ): WorkspaceGuidanceResult<WorkspaceSkill> {
-  if (!workspaceExists(ctx, workspaceId)) return missingWorkspace;
+  const denied = writeDenied(ctx, actorId, workspaceId);
+  if (denied) return denied;
   const previous = readSkill(ctx, workspaceId, "id", skillId);
   if (!previous) return missingSkill;
   if (previous.updatedAt !== expectedUpdatedAt) return { ok: false, code: "conflict", message: messages.skillConflict };
@@ -160,7 +182,8 @@ export function updateWorkspaceSkill(
 export function deleteWorkspaceSkill(
   ctx: Context, workspaceId: string, skillId: string, actorId: string,
 ): WorkspaceGuidanceResult<{ id: string }> {
-  if (!workspaceExists(ctx, workspaceId)) return missingWorkspace;
+  const denied = writeDenied(ctx, actorId, workspaceId);
+  if (denied) return denied;
   const row = ctx.sql.exec<{ name: string }>(
     "DELETE FROM workspace_skills WHERE workspace_id = ? AND id = ? RETURNING name", workspaceId, skillId,
   ).toArray()[0];

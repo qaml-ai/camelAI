@@ -231,7 +231,7 @@ async function callConfirmedTool(
   let forget = true;
   try {
     const description = await tools(props).describeDestructiveConfirmation(name, args);
-    forget = description?.fingerprint !== undefined;
+    forget = name === "save_workspace_skill" || description?.fingerprint !== undefined;
     let confirmedFingerprint: string | undefined;
     if (description) {
       let accepted: boolean;

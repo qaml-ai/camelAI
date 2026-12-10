@@ -7789,15 +7789,20 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   #workspaceGuidanceContext() {
-    return { sql: this.sql, reservedSkillNames: builtInSkillNames(this.env), log: this.log.bind(this) };
+    return { sql: this.sql, isActiveOrg: () => this.isActiveOrg(), reservedSkillNames: builtInSkillNames(this.env), log: this.log.bind(this) };
   }
 
-  // The settings routes and agent MCP entry authorize the caller before using these workspace guidance RPCs.
+  async canManageWorkspaceGuidance(userId: string, workspaceId: string): Promise<boolean> {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
+    return workspaceGuidance.canManageWorkspaceGuidance(this.#workspaceGuidanceContext(), userId, workspaceId);
+  }
+
   async getWorkspaceInstructions(workspaceId: string) {
     return workspaceGuidance.getWorkspaceInstructions(this.#workspaceGuidanceContext(), workspaceId);
   }
 
   async setWorkspaceInstructions(workspaceId: string, content: string, actorId: string, expectedUpdatedAt: number | null) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.setWorkspaceInstructions(this.#workspaceGuidanceContext(), workspaceId, content, actorId, expectedUpdatedAt));
   }
 
@@ -7810,14 +7815,17 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   async createWorkspaceSkill(workspaceId: string, input: WorkspaceSkillInput, actorId: string) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.createWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, input, actorId));
   }
 
   async updateWorkspaceSkill(workspaceId: string, skillId: string, input: WorkspaceSkillInput, actorId: string, expectedUpdatedAt: number) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.updateWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId, input, actorId, expectedUpdatedAt));
   }
 
   async deleteWorkspaceSkill(workspaceId: string, skillId: string, actorId: string) {
+    await this.ensureWorkspaceAccessMigrated(workspaceId);
     return this.ctx.storage.transactionSync(() => workspaceGuidance.deleteWorkspaceSkill(this.#workspaceGuidanceContext(), workspaceId, skillId, actorId));
   }
 
@@ -10097,6 +10105,10 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   beginGuidanceApply(threadId: string, revision: number | null) {
+    // A first send or prewarm can arrive with an empty row after another caller installed guidance.
+    if (revision === null && typeof this.getThreadRuntime(threadId)?.configured?.workspaceGuidance === "string") {
+      return { proceed: false } as const;
+    }
     const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, revision);
     // Invalidate before issuing the write, including if its response is lost.
     if (begin.proceed) this.#recordGuidanceRevision(threadId, "stale");

@@ -19,7 +19,7 @@ import {
   type RuntimeInputAnswer,
 } from "../../../../src/lib/agent-runtime-shared";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
-import type { ThreadRuntimeAgentUpdate, ThreadRuntimeRecord } from "../identity/org-do";
+import type { OrgDO, ThreadRuntimeAgentUpdate, ThreadRuntimeRecord } from "../identity/org-do";
 import { ChatThreadMetadata, type ChatThreadMetadataEnv } from "../chat-thread/metadata";
 import { RUNTIME_PROMPT_VERSION, runtimePromptConfiguration } from "./runtime-prompt";
 import { isOrgBanned } from "../ban-list";
@@ -34,6 +34,7 @@ import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry
 import { RuntimeApiError, runtimeApi, runtimeUrl } from "./runtime-api";
 import { attachV2Uploads, createV2ThreadAgent, isV2NativeImageContentType, v2AgentPath, v2Json, type V2Run } from "./runtime-v2";
 import {
+  requireAvailableWorkspaceGuidance,
   tryLoadWorkspaceAgentGuidance,
   UNAVAILABLE_WORKSPACE_GUIDANCE,
   prepareThreadRuntimeRun,
@@ -135,6 +136,12 @@ export async function ensureLegacyThreadPromotedToV2(
 ): Promise<ThreadRuntimeRecord> {
   if (row.runtimeVersion === "v2" && row.agentId) return row;
   if (!v2RuntimeConfigured(env)) return row;
+  return (await promoteLegacyThread(env, context, row, userId, preparedRun)).row;
+}
+
+async function promoteLegacyThread(
+  env: ChatEnv, context: ChatContextState, row: ThreadRuntimeRecord, userId: string | null, preparedRun?: PreparedRuntimeRun,
+) {
   const org = orgStub(env, context.orgId);
   const thread = await org.getThread(context.threadId).catch(() => null);
   const subject = thread?.created_by?.trim() || userId || context.userId || context.orgId;
@@ -158,12 +165,14 @@ export async function ensureLegacyThreadPromotedToV2(
   const agentKey = v1AgentId ? `chiridion-thread-${context.threadId}-v2` : `chiridion-thread-${context.threadId}`;
   const compactThresholdTokens = v2CompactThresholdTokens(model);
   const guidance = preparedRun ? preparedRun.workspaceGuidance : await tryLoadWorkspaceAgentGuidance(env, context);
-  const promoted = await applyRuntimeGuidance(env, context, guidance, async snapshot => {
+  checkInstalledGuidance(row, guidance);
+  let historySeed: HistorySeedRecord | undefined;
+  return applyRuntimeGuidance(env, context, guidance, async snapshot => {
     const agentId = await createV2ThreadAgent(
       env, context, subject, model, snapshot ?? UNAVAILABLE_WORKSPACE_GUIDANCE, agentKey, v2WireKeyScope(keyScope),
     );
     // Seed the v2 agent with the history ChatThreadDO still holds from before the move to v1.
-    const historySeed = await seedV2AgentHistory(env, context, agentId, "promote");
+    historySeed ??= await seedV2AgentHistory(env, context, agentId, "promote");
     return {
       agentId, model, keyScope, runtimeVersion: "v2",
       configured: {
@@ -173,7 +182,6 @@ export async function ensureLegacyThreadPromotedToV2(
       },
     };
   }, "promote");
-  return promoted.row;
 }
 
 /**
@@ -349,6 +357,10 @@ async function rememberAgentThread(env: ChatEnv, agentId: string, context: ChatC
 type ConfiguredThreadAgent = { agentId: string; guidance: WorkspaceAgentGuidance | null };
 type GuidanceApplyTarget = "create" | "claim" | "promote" | { row: ThreadRuntimeRecord; modelConfigurationChanged: boolean };
 
+function checkInstalledGuidance(row: ThreadRuntimeRecord | null | undefined, guidance: WorkspaceAgentGuidance | null) {
+  if (row?.agentId && typeof row.configured?.workspaceGuidance === "string") requireAvailableWorkspaceGuidance(guidance);
+}
+
 // Any write that installs instructions on a shared agent completes its ticket with the row write.
 async function applyRuntimeGuidance(
   env: ChatEnv, context: ChatContextState, guidance: WorkspaceAgentGuidance | null,
@@ -357,11 +369,13 @@ async function applyRuntimeGuidance(
 ): Promise<ConfiguredThreadAgent & { row: ThreadRuntimeRecord }> {
   const org = env.ORG.get(env.ORG.idFromName(context.orgId));
   let row: ThreadRuntimeRecord | null | undefined;
-  for (let attempt = 0; ; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) guidance = requireAvailableWorkspaceGuidance(await tryLoadWorkspaceAgentGuidance(env, context));
     if (guidance === null && typeof target === "object") {
       row = target.modelConfigurationChanged
         ? await org.setThreadRuntimeModelConfiguration(context.threadId, await write(null))
         : target.row;
+      checkInstalledGuidance(row, guidance);
       break;
     }
 
@@ -369,8 +383,7 @@ async function applyRuntimeGuidance(
     const generation = guidance ? Number.parseInt(guidance.revision ?? "0", 10) : null;
     const apply = await org.beginGuidanceApply(context.threadId, generation);
     if (!apply.proceed) {
-      if (attempt > 0) throw new RuntimeApiError("The workspace guidance changed again. Retry the message.", 409, "runtime_changed");
-      guidance = await tryLoadWorkspaceAgentGuidance(env, context);
+      requireAvailableWorkspaceGuidance(guidance);
       continue;
     }
 
@@ -384,9 +397,18 @@ async function applyRuntimeGuidance(
     const revision = (guidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE).revision;
     update.configured = { ...update.configured, ...runtimePromptConfiguration(revision) };
     const mode = target === "claim" || target === "promote" ? target : "set";
-    const finish = () => org.endGuidanceApply(context.threadId, apply.ticket, update, mode);
-    row = (target === "promote" ? await onceMore("promote_v2", finish) : await finish()).row;
-    break;
+    const finish = (): Promise<ReturnType<OrgDO["endGuidanceApply"]>> =>
+      org.endGuidanceApply(context.threadId, apply.ticket, update, mode);
+    const result = target === "promote" ? await onceMore("promote_v2", finish) : await finish();
+    if (result.clean) {
+      row = result.row;
+      // A concurrent promotion may have pinned a different agent.
+      if (row?.agentId !== update.agentId) checkInstalledGuidance(row, guidance);
+      break;
+    }
+  }
+  if (row === undefined) {
+    throw new RuntimeApiError("This workspace's instructions changed while sending. Try again.", 503, "workspace_guidance_changed");
   }
   if (!row?.agentId) throw new RuntimeApiError("The chat runtime changed. Refresh and retry the message.", 409, "runtime_changed");
   return { agentId: row.agentId, guidance, row };
@@ -516,6 +538,7 @@ async function ensureConfiguredAgent(
   timings: SendTimings,
 ): Promise<ConfiguredThreadAgent> {
   if (!row.agentId) return createThreadAgent(env, context, run, row.runtimeVersion);
+  checkInstalledGuidance(row, run.workspaceGuidance);
   const id = row.agentId;
   const current = { agentId: id, guidance: run.workspaceGuidance };
   const promptChanged = run.workspaceGuidance !== null && (row.configured?.promptVersion !== RUNTIME_PROMPT_VERSION
@@ -722,14 +745,16 @@ async function sendRuntimeTurn(
   let usedV2 = input.row.runtimeVersion === "v2";
   let promptStarted = false;
   try {
-    const row = input.row.runtimeVersion === "v2"
-      ? input.row
-      : await timed(timings, "configure", () =>
-          ensureLegacyThreadPromotedToV2(env, context, input.row, sender.userId, run));
+    const promoted = input.row.runtimeVersion !== "v2" && v2RuntimeConfigured(env)
+      ? await timed(timings, "configure", () => promoteLegacyThread(env, context, input.row, sender.userId, run))
+      : null;
+    const row = promoted?.row ?? input.row;
+    // Promotion may have re-read guidance, or just installed the base prompt for this first send.
+    const configuration = promoted ? { ...run, workspaceGuidance: promoted.guidance ?? UNAVAILABLE_WORKSPACE_GUIDANCE } : run;
     // Configuring is idempotent (the agent's Idempotency-Key, PUT/PATCH), so
     // a Durable Object reset under it (a deploy) is ridden out, once.
     const configured = timed(timings, "configure", () =>
-      onceMore("configure_agent", () => ensureConfiguredAgent(env, context, row, run, input.clientMessageId, timings)));
+      onceMore("configure_agent", () => ensureConfiguredAgent(env, context, row, configuration, input.clientMessageId, timings)));
     // The message's uploads, attached as runtime files too (native images and
     // PDFs); alongside the configuration when the agent already exists.
     const v2 = row.runtimeVersion === "v2";

@@ -4,7 +4,7 @@ import { NoWorkspacesError } from '@/components/no-workspaces-error';
 import { SettingsHeader } from '@/components/settings/settings-header';
 import { WorkspaceInstructionsForm } from '@/components/settings/workspace-instructions-form';
 import { Separator } from '@/components/ui/separator';
-import { getAuthEnv, requireAuthContext } from '@/lib/auth.server';
+import { getAuthEnv, hasCachedOrgAdminRole, hasOrgAdminAccess, requireAuthContext } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
 import { loadUserProfileSummaries } from '@/lib/user-profiles.server';
 import { workspaceGuidanceStub } from '@/lib/workspace-agent-guidance.server';
@@ -27,13 +27,17 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     request, preloadedUsers: [auth.user], allowPartialFailures: true,
   });
   const editor = instructions.updatedBy ? editors.get(instructions.updatedBy) : null;
-  return { workspace, canEdit: workspace.access_level === 'full', instructions, updatedByName: editor?.name || editor?.email || null };
+  return { workspace, canEdit: workspace.access_level === 'full' && hasCachedOrgAdminRole(auth, auth.currentOrg.id), instructions, updatedByName: editor?.name || editor?.email || null };
 }
 
 export async function action({ request, context }: Route.ActionArgs) {
   const auth = await requireAuthContext(request, context);
   if (auth.currentWorkspace?.access_level !== 'full') {
     return Response.json({ error: 'Forbidden' }, { status: 403 });
+  }
+  const env = getEnv(context);
+  if (!await hasOrgAdminAccess(auth, auth.currentOrg.id, getAuthEnv(env))) {
+    return Response.json({ error: WORKSPACE_GUIDANCE_MESSAGES.forbidden }, { status: 403 });
   }
   const form = await request.formData();
   const intent = form.get('intent');
@@ -44,7 +48,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     return Response.json({ intent, ok: false, code: 'workspace_changed', message: WORKSPACE_GUIDANCE_MESSAGES.workspaceChanged }, { status: 409 });
   }
   const expectedUpdatedAt = form.get('expectedUpdatedAt');
-  return workspaceGuidanceStub(getEnv(context), auth.currentOrg.id).setWorkspaceInstructions(
+  return workspaceGuidanceStub(env, auth.currentOrg.id).setWorkspaceInstructions(
     auth.currentWorkspace.id, String(form.get('content') ?? ''), auth.user!.id,
     expectedUpdatedAt === '' ? null : Number(expectedUpdatedAt),
   );

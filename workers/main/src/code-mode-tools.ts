@@ -23,6 +23,8 @@ import { ProjectFilesystemClient, WorkspaceFilesystemClient, normalizeWorkspaceP
 import { getPreferredAppUrl } from "../../../src/lib/app-url";
 import { deleteDeployedAppRuntime } from "../../../src/lib/deployed-app-delete.server";
 import { findConnectionMethodEntry, getConnection, invokeConnectionMethod, listConnectionMethods, listConnections, listConnectionTools, testConnectionMethodEntry, verifyConnection } from "./connections-runtime";
+import { createPatch } from "diff";
+import { sha256Hex } from "./sha256";
 import { confirmDestructiveAction, DESTRUCTIVE_CONFIRM_LABEL } from "./confirmed-destructive-action";
 import { collectProjectDeletionTargets } from "./project-deletion";
 import {
@@ -37,6 +39,8 @@ import {
   type AgentSkillReadResult,
 } from "./selfhost-agent-pack";
 import {
+  type WorkspaceSkill,
+  type WorkspaceSkillInput,
   normalizeWorkspaceSkillInput,
   validateWorkspaceSkillInput,
   WORKSPACE_GUIDANCE_MESSAGES,
@@ -133,6 +137,20 @@ export type DestructiveConfirmation = { question: string } & (
 );
 
 const skillChangedMessage = "The skill changed while you were confirming. Ask the user again.";
+
+function workspaceSkillSaveQuestion({ name, description, body }: WorkspaceSkillInput, existing: WorkspaceSkill | null): string {
+  if (!existing) return `Save /${name} as a skill everyone in this workspace can use?\n\nDescription: ${description}\n\nSteps:\n${body}`;
+  const descriptionPart = existing.description === description
+    ? `Description: ${description}`
+    : `Description was: ${existing.description}\nDescription now: ${description}`;
+  let stepsPart = "The steps are unchanged.";
+  if (existing.body !== body) {
+    const patch = createPatch("steps", existing.body, body, undefined, undefined, { context: 3 });
+    const hunks = patch.slice(patch.indexOf("@@"), -1);
+    stepsPart = `Changes to the steps:\n${hunks}`;
+  }
+  return `Replace the workspace skill /${name}? Everyone in this workspace uses it.\n\n${descriptionPart}\n\n${stepsPart}`;
+}
 
 export function changedToolConfirmation(message: string) {
   return { success: false, cancelled: true, changed: true, message };
@@ -4795,6 +4813,13 @@ class CodeModeToolsExecutor {
   }
 
   private async saveWorkspaceSkill(args: Record<string, unknown>): Promise<unknown> {
+    const { workspaceId, userId } = this.ctx.props;
+    const org = this.orgStub;
+    // On v2 this is the run actor. camelRun only accepts confirmation answers from that actor.
+    if (!userId || !await org.canManageWorkspaceGuidance(userId, workspaceId)) {
+      const message = "Only admins can save workspace skills. Show the user the draft so an admin can add it in Settings → Workspace → Skills.";
+      return { success: false, cancelled: true, unavailable_reason: message, message };
+    }
     const input = normalizeWorkspaceSkillInput(args);
     const { name, description } = input;
     const errors = validateWorkspaceSkillInput(input);
@@ -4804,10 +4829,9 @@ class CodeModeToolsExecutor {
     const error = errors.name ?? errors.description ?? errors.body;
     if (error) throw new Error(`Cannot save this skill: ${error}`);
 
-    const { workspaceId, userId } = this.ctx.props;
-    const org = this.orgStub;
     const existing = await org.getWorkspaceSkillByName(workspaceId, name);
-    const fingerprint = existing ? `replace:${existing.id}:${existing.updatedAt}` : "create";
+    const draftHash = await sha256Hex(JSON.stringify([name, description, input.body]));
+    const fingerprint = existing ? `replace:${existing.id}:${existing.updatedAt}:${draftHash}` : `create:${draftHash}`;
     if (this.ctx.props.preconfirmed && this.ctx.props.confirmedFingerprint !== fingerprint) {
       return changedToolConfirmation(skillChangedMessage);
     }
@@ -4815,25 +4839,21 @@ class CodeModeToolsExecutor {
       throw new Error(`Cannot save this skill: ${WORKSPACE_GUIDANCE_MESSAGES.limitReached}`);
     }
 
-    const confirmation = await this.confirmDestructive(existing ? {
-      question: `Replace the workspace skill /${name} with this draft? Its description and steps will be overwritten. ${description}`,
-      header: "Replace skill?",
-      confirmLabel: "Replace skill",
-    } : {
-      question: `Save /${name} as a skill in this workspace? Everyone in the workspace can use it. ${description}`,
-      header: "Save skill?",
-      confirmLabel: "Save skill",
+    const confirmation = await this.confirmDestructive({
+      question: workspaceSkillSaveQuestion(input, existing),
+      header: existing ? "Replace skill?" : "Save skill?",
+      confirmLabel: existing ? "Replace skill" : "Save skill",
     }, { fingerprint, changedMessage: skillChangedMessage });
     if (confirmation.unavailableReason) {
       return { success: false, cancelled: true, unavailable_reason: confirmation.unavailableReason, message: confirmation.unavailableReason };
     }
     if (!confirmation.confirmed) return { success: false, cancelled: true, message: "Skill not saved." };
-    if (!userId) throw new Error("Saving a skill needs the user who asked for it.");
 
     const result = existing
       ? await org.updateWorkspaceSkill(workspaceId, existing.id, input, userId, existing.updatedAt)
       : await org.createWorkspaceSkill(workspaceId, input, userId);
     if (!result.ok) {
+      if (result.code === "forbidden") return { success: false, cancelled: true, message: result.message };
       const nameTaken = result.code === "invalid" && result.fieldErrors?.name === WORKSPACE_GUIDANCE_MESSAGES.nameTaken(name);
       if (nameTaken || result.code === "conflict" || result.code === "not_found") {
         return changedToolConfirmation(skillChangedMessage);
@@ -4845,7 +4865,7 @@ class CodeModeToolsExecutor {
       created: !existing,
       skill: { name, description },
       settings_path: `/settings/workspace/skills?skill=${result.value.id}`,
-      message: `Saved /${name}. Anyone in this workspace can type /${name} in a chat to use it, or edit it in Settings → Workspace → Skills.`,
+      message: `Saved /${name}. Anyone in this workspace can type /${name} in a chat to use it. Admins can edit it in Settings → Workspace → Skills.`,
     };
   }
 

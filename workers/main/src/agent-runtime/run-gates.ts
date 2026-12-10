@@ -35,6 +35,7 @@ import {
 } from "../chat-thread/pi-model-config";
 import { PiModelMapping } from "../pi-model-resolution";
 import { assertUserLlmUsageAccess, UserLlmUsageLimitError } from "../user-llm-usage-policy";
+import { RuntimeApiError } from "./runtime-api";
 import { sha256Hex } from "../sha256";
 import type { WorkspaceSkillMenuItem } from "../../../../src/lib/workspace-skills";
 import { fitWorkspaceGuidance, PROMPT_BUDGET_MARGIN_CHARS, V1_SYSTEM_PROMPT_APPEND_MAX_CHARS, WORKSPACE_GUIDANCE_PROMPT_MAX_CHARS } from "./workspace-guidance-prompt";
@@ -231,6 +232,13 @@ export async function loadWorkspaceAgentGuidance(env: ChatEnv, context: ChatCont
 
 // A new agent still needs the base prompt when guidance is unavailable.
 export const UNAVAILABLE_WORKSPACE_GUIDANCE: WorkspaceAgentGuidance = { instructions: "", skills: [], revision: "stale" };
+
+export function requireAvailableWorkspaceGuidance(guidance: WorkspaceAgentGuidance | null): WorkspaceAgentGuidance {
+  if (guidance === null) {
+    throw new RuntimeApiError("Couldn't load this workspace's instructions. Try again in a moment.", 503, "workspace_guidance_unavailable");
+  }
+  return guidance;
+}
 
 export async function tryLoadWorkspaceAgentGuidance(
   env: ChatEnv, context: ChatContextState, withDeadline?: <T>(read: Promise<T>) => Promise<T>,

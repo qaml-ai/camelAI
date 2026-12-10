@@ -113,7 +113,7 @@ export function WorkspaceInstructionsForm({ workspaceId, canEdit, instructions, 
           ) : null}
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">Only members with full access to this workspace can edit its instructions.</p>
+        <p className="text-xs text-muted-foreground">Only admins can edit these instructions.</p>
       )}
     </fetcher.Form>
   );

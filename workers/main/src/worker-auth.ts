@@ -7,12 +7,15 @@
  * - Dispatcher sessions: Sessions for authenticated access to workers
  *
  * All stored in existing KV namespaces with prefixes:
- * - Auth state and return path: wauth_state:{uuid} and wauth_return:{uuid} in APP_KV KV (15m TTL)
+ * - Auth state, return path and browser binding: wauth_state:, wauth_return: and wauth_bind: in APP_KV (15m TTL)
  * - One-time token: wauth_token:{token} in APP_KV KV (60s TTL)
- * - Dispatcher session: worker_session:{uuid} in SESSIONS KV (30d TTL)
+ * - Dispatcher session: worker_session:{sessionId} in SESSIONS KV (30d TTL)
  */
 
 import { isAdmittedOrgMember } from '../../../src/lib/org-entry.server.js';
+import { checkAppViewerAccess, type AppViewerDenial } from './app-viewer-access.js';
+import { isUserBanned } from './ban-list.js';
+import { sha256Hex } from './sha256.js';
 import type { OrgDO, UserDO } from './auth.js';
 import { isProxyAuthSource } from './helpers/proxy-auth-providers.js';
 import { validateOrgSsoSession } from './org-sso.js';
@@ -26,6 +29,8 @@ const AUTH_STATE_PREFIX = 'wauth_state:';
 const AUTH_TOKEN_PREFIX = 'wauth_token:';
 const DISPATCHER_SESSION_PREFIX = 'worker_session:';
 const AUTH_RETURN_PATH_PREFIX = 'wauth_return:';
+const AUTH_BROWSER_BINDING_PREFIX = 'wauth_bind:';
+const BROWSER_NONCE = /^[A-Za-z0-9_-]{43}$/;
 const MAX_RETURN_PATH_LENGTH = 2048;
 
 // TTLs (KV requires minimum 60 seconds)
@@ -45,6 +50,7 @@ const TOKEN_PREFIX = 'wtok_';
 export interface WorkerAuthState {
   return_url: string;
   script_name: string;
+  app_script_name?: string;
   required_org_id: string;
   created_at: number;
 }
@@ -91,9 +97,16 @@ function dispatcherSessionTtl(
   return Math.max(60, Math.min(DISPATCHER_SESSION_TTL_SECONDS, remainingSeconds));
 }
 
+type WorkerSessionEnv = {
+  ORG: DurableObjectNamespace<OrgDO>;
+  USER: DurableObjectNamespace<UserDO>;
+  APP_KV: KVNamespace;
+};
+type WorkerSessionForValidation = WorkerSessionConstraints & { user_id: string; org_id: string; created_at: number };
+
 export async function validateWorkerSessionForOrg(
-  env: { ORG: DurableObjectNamespace<OrgDO>; USER: DurableObjectNamespace<UserDO> },
-  session: WorkerSessionConstraints & { user_id: string; org_id: string; created_at: number },
+  env: WorkerSessionEnv,
+  session: WorkerSessionForValidation,
   requiredOrgId: string,
 ): Promise<boolean> {
   const now = Date.now();
@@ -109,14 +122,45 @@ export async function validateWorkerSessionForOrg(
   }
   // Logout ("sign out everywhere"), password change, bans and deletion stamp
   // sessionInvalidatedAt on the UserDO; a private-app session minted before
-  // that stamp is revoked with the main session it came from.
-  const [invalidatedAt, admitted, ssoValid] = await Promise.all([
+  // that stamp is revoked with the main session it came from. That stamp is
+  // best-effort for bans, so the ban records (the user's here, the org's in
+  // isAdmittedOrgMember) are read directly as well.
+  const [invalidatedAt, admitted, ssoValid, userBan] = await Promise.all([
     env.USER.get(env.USER.idFromName(session.user_id)).getSessionInvalidatedAt(),
     isAdmittedOrgMember(env, session.user_id, requiredOrgId),
     isEnterpriseSso ? validateOrgSsoSession(env, session) : true,
+    isUserBanned(env.APP_KV, { userId: session.user_id, email: session.user_email }),
   ]);
   if (invalidatedAt && session.created_at < invalidatedAt) return false;
-  return admitted && ssoValid;
+  return admitted && ssoValid && !userBan;
+}
+
+export type WorkerSessionAppAccess = 'allowed' | 'invalid_session' | AppViewerDenial;
+
+/**
+ * Private-app admission for a dispatcher session: the session, ban and org
+ * checks of validateWorkerSessionForOrg, then the app's own viewer policy
+ * (checkAppViewerAccess: access to the workspace that owns the app, for the
+ * app instance the dispatcher is about to serve). Both reads start together.
+ */
+export async function validateWorkerSessionForApp(
+  env: WorkerSessionEnv,
+  session: WorkerSessionForValidation,
+  app: { orgId: string; scriptName: string | null; expectedInstanceId: string | null },
+): Promise<WorkerSessionAppAccess> {
+  const viewer = app.scriptName === null
+    ? Promise.resolve({ allowed: false, reason: 'app_not_found' } as const)
+    : checkAppViewerAccess(env, {
+      orgId: app.orgId,
+      scriptName: app.scriptName,
+      userId: session.user_id,
+      expectedInstanceId: app.expectedInstanceId,
+    });
+  // Only a valid session waits for the viewer result or surfaces its error.
+  void viewer.catch(() => {});
+  if (!(await validateWorkerSessionForOrg(env, session, app.orgId))) return 'invalid_session';
+  const access = await viewer;
+  return access.allowed ? 'allowed' : access.reason;
 }
 
 /**
@@ -125,11 +169,11 @@ export async function validateWorkerSessionForOrg(
 function generateSecureToken(prefix: string = ''): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
-  const base64 = btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=/g, '');
-  return prefix + base64;
+  return prefix + base64url(bytes);
+}
+
+function base64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 // ============================================================================
@@ -193,6 +237,37 @@ export async function saveWorkerAuthReturnPath(
   await kv.put(`${AUTH_RETURN_PATH_PREFIX}${state}`, path, {
     expirationTtl: AUTH_STATE_TTL_SECONDS,
   });
+}
+
+export function getWorkerAuthBrowserNonce(cookie: string | null): string {
+  return cookie && BROWSER_NONCE.test(cookie) ? cookie : generateSecureToken();
+}
+
+export async function saveWorkerAuthBrowserBinding(kv: KVNamespace, state: string, nonce: string): Promise<void> {
+  await kv.put(`${AUTH_BROWSER_BINDING_PREFIX}${state}`, await sha256Hex(nonce), { expirationTtl: AUTH_STATE_TTL_SECONDS });
+}
+
+export async function matchesWorkerAuthBrowserBinding(kv: KVNamespace, state: string, nonce: string): Promise<boolean> {
+  if (!BROWSER_NONCE.test(nonce)) return false;
+  const stored = await kv.get(`${AUTH_BROWSER_BINDING_PREFIX}${state}`);
+  if (!stored || !/^[0-9a-f]{64}$/.test(stored)) return false;
+  const digest = await sha256Hex(nonce);
+  let difference = 0;
+  for (let i = 0; i < digest.length; i++) difference |= digest.charCodeAt(i) ^ stored.charCodeAt(i);
+  return difference === 0;
+}
+
+export function deleteWorkerAuthBrowserBinding(kv: KVNamespace, state: string): Promise<void> {
+  return kv.delete(`${AUTH_BROWSER_BINDING_PREFIX}${state}`);
+}
+
+export function peekWorkerAuthReturnPath(kv: KVNamespace, state: string): Promise<string | null> {
+  return kv.get(`${AUTH_RETURN_PATH_PREFIX}${state}`);
+}
+
+export async function deriveDispatcherSessionId(token: string, nonce: string): Promise<string> {
+  const input = new TextEncoder().encode(`chiridion-dispatcher-session.v2\n${token}\n${nonce}`);
+  return 'ds2_' + base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', input)));
 }
 
 /** Reads and deletes the remembered return path for a completed sign-in. */
@@ -309,8 +384,9 @@ export async function validateAndConsumeAuthToken(
 export async function createDispatcherSession(
   kv: KVNamespace,
   data: Omit<DispatcherSession, 'last_accessed' | 'security_version'>,
+  options?: { sessionId?: string },
 ): Promise<{ sessionId: string; session: DispatcherSession }> {
-  const sessionId = crypto.randomUUID();
+  const sessionId = options?.sessionId ?? crypto.randomUUID();
   const now = Date.now();
   if (!Number.isFinite(data.created_at)) {
     throw new Error('Invalid dispatcher sign-in time');
@@ -401,4 +477,6 @@ export function isWorkerAuthCallbackOriginValid(
 }
 
 // Cookie name for dispatcher sessions
-export const DISPATCHER_SESSION_COOKIE = 'chiridion_run_session';
+export const DISPATCHER_SESSION_COOKIE = '__Host-chiridion_run_session';
+export const LEGACY_DISPATCHER_SESSION_COOKIE = 'chiridion_run_session';
+export const WORKER_AUTH_NONCE_COOKIE = '__Host-chiridion_app_signin';

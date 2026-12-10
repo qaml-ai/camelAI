@@ -3,24 +3,46 @@ import {
   APP_PUBLIC_ACCESS_STREAM_RECHECK_MS,
 } from '../../main/src/app-public-access';
 
-const revokedReason = 'App is no longer public';
+// Bound the rate and duration of private rechecks to the invocation's subrequest budget.
+export const APP_PRIVATE_ACCESS_RECHECK_MS = 30_000;
+export const APP_PRIVATE_LIVE_CONNECTION_MAX_MS = 30 * 60_000;
+export const APP_PRIVATE_ACCESS_RECHECK_TIMEOUT_MS = 10_000;
+
+interface LeaseOptions {
+  recheckMs: number;
+  maxLifetimeMs: number;
+  revokedReason: string;
+  now?: () => number;
+  method?: string;
+}
 
 export function makeRevocablePublicResponse(
   response: Response,
   stillPublic: () => Promise<boolean>,
-  {
-    recheckMs = APP_PUBLIC_ACCESS_STREAM_RECHECK_MS,
-    maxLifetimeMs = APP_PUBLIC_ACCESS_LIVE_CONNECTION_MAX_MS,
-    now = Date.now,
-    method,
-  }: { recheckMs?: number; maxLifetimeMs?: number; now?: () => number; method?: string } = {},
+  options: Partial<Omit<LeaseOptions, 'revokedReason'>> = {},
+): Response {
+  return makeRevocableResponse(response, stillPublic, {
+    ...options,
+    recheckMs: options.recheckMs ?? APP_PUBLIC_ACCESS_STREAM_RECHECK_MS,
+    maxLifetimeMs: options.maxLifetimeMs ?? APP_PUBLIC_ACCESS_LIVE_CONNECTION_MAX_MS,
+    revokedReason: 'App is no longer public',
+  });
+}
+
+export function makeRevocableResponse(
+  response: Response,
+  stillAuthorized: () => Promise<boolean>,
+  { recheckMs, maxLifetimeMs, revokedReason, now = Date.now, method }: LeaseOptions,
 ): Response {
   const { status, statusText, headers } = response;
+  if (method === 'HEAD' || status === 204 || status === 304) return response;
   const upstream = status === 101 ? response.webSocket : null;
-  const mediaType = headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
-  if (!upstream && (method === 'HEAD' || status === 206 || !response.body || mediaType !== 'text/event-stream')) {
-    return response;
-  }
+  const eventStream = status !== 206 && headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
+  const rawLength = headers.get('Content-Length') ?? '';
+  const length = /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
+  const hasLength = Number.isSafeInteger(length);
+  // A declared length bounds a regular body to the bytes authorized at admission.
+  if (!upstream && (!response.body || (!eventStream && status !== 206 && hasLength))) return response;
 
   let lastConfirmed = now();
   let pending: Promise<void> | undefined;
@@ -28,7 +50,7 @@ export function makeRevocablePublicResponse(
   let revoke: () => void;
   let reconnect: () => void;
   const timer = setInterval(check, recheckMs);
-  const lifetime = setTimeout(() => reconnect(), maxLifetimeMs);
+  const lifetime = upstream || eventStream ? setTimeout(() => reconnect(), maxLifetimeMs) : undefined;
   function stop() {
     stopped = true;
     clearInterval(timer);
@@ -38,11 +60,11 @@ export function makeRevocablePublicResponse(
     pending ??= (async () => {
       const started = now();
       try {
-        if (await stillPublic()) {
+        if (await stillAuthorized()) {
           lastConfirmed = started;
           return;
         }
-      } catch { /* Failed rechecks revoke public access. */ }
+      } catch { /* Failed rechecks revoke access. */ }
       if (!stopped) revoke();
     })().finally(() => { pending = undefined; });
     return pending;
@@ -90,7 +112,9 @@ export function makeRevocablePublicResponse(
   }
 
   const source = response.body!.getReader();
-  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const encoding = headers.get('Content-Encoding')?.toLowerCase();
+  const preserveLength = !eventStream && hasLength && (encoding === undefined || encoding === 'identity');
+  const stream = preserveLength ? new FixedLengthStream(length) : new TransformStream<Uint8Array, Uint8Array>();
   const writer = stream.writable.getWriter();
   function finish(error?: unknown) {
     if (stopped) return;
@@ -112,8 +136,7 @@ export function makeRevocablePublicResponse(
     }
     finish();
   })().catch(finish);
-  // A reconnect can end this response before the upstream's declared length.
   const streamHeaders = new Headers(headers);
-  streamHeaders.delete('Content-Length');
+  if (!preserveLength) streamHeaders.delete('Content-Length');
   return new Response(stream.readable, { status, statusText, headers: streamHeaders });
 }

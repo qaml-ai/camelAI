@@ -55,7 +55,9 @@ import { getSignedSessionFromRequest } from "../src/cookies";
 import { ensureDefaultOrgWorkspace } from "../src/services/oauth";
 import { getOrgBanIdKey } from "../src/ban-list";
 import { handleWorkerAuth } from "../src/routes/worker-auth";
-import { createAuthState, getAuthState, validateAndConsumeAuthToken } from "../src/worker-auth";
+import {
+  createAuthState, getAuthState, saveWorkerAuthBrowserBinding, validateAndConsumeAuthToken, WORKER_AUTH_NONCE_COOKIE,
+} from "../src/worker-auth";
 import { createAccessJwt, createPomeriumJwt } from "../../../tests/helpers/access-jwt";
 
 // Agent creation is an external call. Keep the real model routing, runtime-row pin and group write.
@@ -345,7 +347,10 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     } as never);
     const redeemedAt = mintedAt + 30_000;
     clock.mockReturnValue(redeemedAt);
-    const redeemed = await dispatcher.fetch(new Request(callback));
+    // The browser that started sign-in carries the nonce the dispatcher bound to its state.
+    const nonce = "n".repeat(43);
+    await saveWorkerAuthBrowserBinding(bindings.APP_KV, state, nonce);
+    const redeemed = await dispatcher.fetch(new Request(callback, { headers: { Cookie: `${WORKER_AUTH_NONCE_COOKIE}=${nonce}` } }));
     expect(redeemed.status).toBe(302);
     const cookie = responseCookie(redeemed);
     expect(await validateAndConsumeAuthToken(bindings.APP_KV, appToken)).toBeNull();

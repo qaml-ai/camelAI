@@ -2,6 +2,7 @@ import type { Route } from './+types/apps.$scriptName.preview';
 import { getEnv } from '@/lib/cloudflare.server';
 import { getSession } from '@/lib/auth.server';
 import { orgEntryDenial } from '@/lib/org-entry.server';
+import { checkAppViewerAccess } from '../../../workers/main/src/app-viewer-access';
 
 // Screenshots are app content behind a session. Only browsers may cache them briefly.
 const PREVIEW_CACHE_CONTROL = 'private, max-age=300';
@@ -31,14 +32,16 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return Response.json({ error: 'Preview not available' }, { status: 404 });
     }
 
-    if (script.workspace_id && !script.is_public) {
-      const workspaceAccess = await orgStub.getWorkspaceAccess(
-        script.workspace_id,
-        session.user_id,
-      );
-      if (workspaceAccess === 'none') {
+    try {
+      const access = await checkAppViewerAccess(env, {
+        orgId, scriptName: normalized, userId: session.user_id, script,
+      });
+      if (!access.allowed) {
         return Response.json({ error: 'Preview not available' }, { status: 404 });
       }
+    } catch (error) {
+      console.error('App preview access check failed:', error);
+      return Response.json({ error: 'Preview not available' }, { status: 503 });
     }
 
     const object = await env.R2_BUCKET.get(script.preview_key);

@@ -14,6 +14,7 @@ import {
   buildWorkspaceAppUrl,
   isWorkspaceAppHostname,
   resolveWorkspaceAppRoute,
+  type WorkspaceAppRoute,
   type WorkspaceAppFetcherEnv,
   type WorkspaceAppHostIndex,
 } from './workspace-app-fetcher.js';
@@ -94,7 +95,7 @@ export async function appPreviewCookie(
   env: Pick<AppBrowserBindingEnv, 'TOKEN_SIGNING_SECRET'>,
   context: AppBrowserBindingProps,
   origin: URL,
-  dispatchScriptName: string,
+  route: WorkspaceAppRoute,
   now = Date.now(),
 ): Promise<{
   name: string;
@@ -108,7 +109,7 @@ export async function appPreviewCookie(
 }> {
   const { token, expiresAt } = await mintAppPreviewToken(
     env.TOKEN_SIGNING_SECRET,
-    { app: dispatchScriptName, org: context.orgId, ws: context.workspaceId },
+    { app: route.dispatchScriptName, org: context.orgId, ws: context.workspaceId, inst: route.appInstanceId ?? '' },
     { now },
   );
   return {
@@ -965,7 +966,7 @@ async function installPrivateAppAccess(
     // Re-mint when less than a minute is left; a fresh cookie per call keeps
     // a driven session signed in and lets an abandoned one lapse.
     if ((granted.get(url.origin) ?? 0) - now > 60_000) return;
-    const cookie = await appPreviewCookie(env, context, url, route.dispatchScriptName, now);
+    const cookie = await appPreviewCookie(env, context, url, route, now);
     await page.setCookie(cookie);
     granted.set(url.origin, cookie.expires * 1000);
   };

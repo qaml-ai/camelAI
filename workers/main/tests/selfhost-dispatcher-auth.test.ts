@@ -93,7 +93,7 @@ describe("self-host dispatcher authentication", () => {
   it("uses host-only dispatcher cookies for multi-label enterprise domains", () => {
     const cookie = createSessionCookie("session-1");
 
-    expect(cookie).toContain("chiridion_run_session=session-1");
+    expect(cookie).toMatch(/^__Host-chiridion_run_session=session-1;/);
     expect(cookie).not.toContain("Domain=");
   });
 

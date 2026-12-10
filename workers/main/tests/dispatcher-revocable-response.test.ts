@@ -58,11 +58,32 @@ describe('revocable public responses', () => {
   });
 
   it.each([
-    ['GET', 206], ['HEAD', 200], ['GET', 304],
+    ['GET', 204], ['HEAD', 200], ['GET', 304],
   ] as const)('passes through %s status %i untouched', (method, status) => {
-    const response = new Response(status === 304 ? null : 'bytes', { status, headers: sseHeaders });
+    const response = new Response(status === 204 || status === 304 ? null : 'bytes', { status, headers: sseHeaders });
     expect(makeRevocablePublicResponse(response, async () => false, { method })).toBe(response);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [200, null, null], [200, 'invalid', null], [206, null, null], [206, '10', null], [206, '10', 'gzip'],
+  ] as const)('aborts a download on revocation (status=%s, length=%s, encoding=%s)', async (status, length, encoding) => {
+    const cancel = vi.fn();
+    const headers = new Headers();
+    if (length) headers.set('Content-Length', length);
+    if (encoding) headers.set('Content-Encoding', encoding);
+    const response = new Response(new ReadableStream({ cancel }), { status, headers });
+    const check = vi.fn(async () => true);
+    const wrapped = makeRevocablePublicResponse(response, check, { recheckMs, maxLifetimeMs: 2 });
+    expect(wrapped.headers.get('Content-Length')).toBe(length === '10' && !encoding ? '10' : null);
+    const ended = expect(wrapped.body!.getReader().read()).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(recheckMs);
+    expect(check).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
+    check.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(recheckMs);
+    await ended;
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it('ends SSE normally and cancels its source at the lifetime cap', async () => {

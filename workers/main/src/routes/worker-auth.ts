@@ -16,6 +16,8 @@
 
 import type { RouteContext } from '../types.js';
 import { isAdmittedOrgMember } from '../../../../src/lib/org-entry.server.js';
+import { checkAppViewerAccess } from '../app-viewer-access.js';
+import { isUserBanned } from '../ban-list.js';
 import { redirect, text } from '../helpers/response.js';
 import { getSignedSessionFromRequest } from '../cookies.js';
 import {
@@ -28,6 +30,8 @@ import { ENTERPRISE_OIDC_AUTH_SOURCE } from '../signed-session.js';
 import type { OrgDO, UserDO } from '../auth.js';
 import {
   errorResponse,
+  error403Page,
+  error404Page,
   workerAuthExpiredPage,
   workerAuthWrongOrgPage,
 } from '../../../dispatcher/src/error-pages.js';
@@ -77,13 +81,18 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return authErrorResponse(env, workerAuthExpiredPage);
   }
 
-  // Check if this session was invalidated (e.g. by logout).
+  // Check if this session was invalidated (e.g. by logout), and read the
+  // user's ban record directly: ban-time session invalidation is best-effort.
   const userNs = env.USER as DurableObjectNamespace<UserDO>;
-  const invalidatedAt = await userNs
-    .get(userNs.idFromName(session.user_id))
-    .getSessionInvalidatedAt();
+  const [invalidatedAt, userBan] = await Promise.all([
+    userNs.get(userNs.idFromName(session.user_id)).getSessionInvalidatedAt(),
+    isUserBanned(env.APP_KV, { userId: session.user_id, email: session.user_email }),
+  ]);
   if (invalidatedAt && session.created_at < invalidatedAt) {
     return loginRedirect(url);
+  }
+  if (userBan) {
+    return redirect(new URL('/banned', url.origin).toString());
   }
 
   // Persisted membership can outlive a revoked proxy group. Check the live
@@ -133,11 +142,29 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return text('Organization check is temporarily unavailable', 503);
   }
 
+  // On top of org admission, the app's own policy: a private app admits only
+  // people with access to its workspace. The dispatcher applies the same one.
+  try {
+    const access = await checkAppViewerAccess(env, {
+      orgId: stateData.required_org_id,
+      // States written by a dispatcher older than app_script_name carry only the hostname's name.
+      scriptName: stateData.app_script_name ?? stateData.script_name,
+      userId: session.user_id,
+    });
+    if (!access.allowed) {
+      return authErrorResponse(env, access.reason === 'no_workspace_access' ? error403Page : error404Page);
+    }
+  } catch (error) {
+    console.error('App access check failed:', error);
+    return text('App access check is temporarily unavailable', 503);
+  }
+
   const consumedStateData = await validateAndConsumeAuthState(env.APP_KV, state);
   if (
     !consumedStateData ||
     consumedStateData.required_org_id !== stateData.required_org_id ||
     consumedStateData.script_name !== stateData.script_name ||
+    consumedStateData.app_script_name !== stateData.app_script_name ||
     consumedStateData.return_url !== stateData.return_url
   ) {
     return authErrorResponse(env, workerAuthExpiredPage);
@@ -162,5 +189,8 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
   callbackUrl.searchParams.set('token', token);
   callbackUrl.searchParams.set('state', state);
 
-  return redirect(callbackUrl.toString());
+  return new Response(null, {
+    status: 302,
+    headers: { Location: callbackUrl.toString(), 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
+  });
 }

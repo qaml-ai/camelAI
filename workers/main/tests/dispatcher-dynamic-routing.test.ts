@@ -46,12 +46,14 @@ function setup(access: { is_public: boolean; [field: string]: unknown } = regist
   const getAssets = vi.fn(() => ({ fetch: () => Promise.resolve(new Response(null, { status: 404 })) }));
   const verify = vi.fn<DynamicServiceBroker['verifyAppAgentToolCall']>().mockResolvedValue({ ok: false, reason: 'invalid_token' });
   const recordEvent = vi.fn();
+  const row = { is_public: access.is_public, workspace_id: 'workspace-1', app_instance_id: access.app_instance_id };
+  const getWorkerScript = vi.fn(async (): Promise<typeof row | null> => row);
   const dispatcher = new DispatcherEntrypoint(
     { waitUntil: vi.fn(), exports: { AssetsVirtualBinding: getAssets } } as unknown as ExecutionContext,
     {
       APP_KV: { get: getRegistry, put: vi.fn(async () => undefined) },
       TOKEN_SIGNING_SECRET: 'test-dispatch-secret',
-      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: access.is_public }) }) },
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript }) },
       DISPATCHER: { get: getLegacyWorker },
       R2_BUCKET: { get: getR2, put: putR2 },
       USER_APP_LOADER: options.dynamic === false ? undefined : { get: getDynamicWorker },
@@ -60,7 +62,7 @@ function setup(access: { is_public: boolean; [field: string]: unknown } = regist
       SKIP_AUTH: options.skipAuth ? 'true' : undefined,
     } as unknown as ConstructorParameters<typeof DispatcherEntrypoint>[1],
   );
-  return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry, verify, recordEvent };
+  return { dispatcher, legacyFetch, getLegacyWorker, dynamicFetch, getR2, putR2, getAssets, getRegistry, verify, recordEvent, getWorkerScript };
 }
 
 beforeEach(clearBundleStoreCachesForTest);
@@ -219,6 +221,40 @@ describe('dispatcher workspace app quarantine', () => {
     expect(app.getRegistry).toHaveBeenCalledWith(`script:${appId}`);
     expect(app.getR2).toHaveBeenCalledWith(bundleKey);
   });
+
+  it.each(['matching', 'workspace', 'instance', 'registry', 'missing header', 'missing row', 'unbound', 'unavailable'])(
+    'checks the trusted platform dispatch binding (%s)', async kind => {
+      const app = setup({ ...registry, app_instance_id: 'instance-1' });
+      const headers = new Headers({
+        'x-camelai-platform-dispatch-script': appId, 'x-camelai-platform-script-name': 'orders',
+      });
+      if (kind !== 'unbound') {
+        headers.set('x-camelai-platform-workspace', kind === 'workspace' ? 'wrong' : 'workspace-1');
+        if (kind !== 'missing header') headers.set('x-camelai-platform-app-instance', kind === 'instance' ? 'wrong' : 'instance-1');
+      }
+      if (kind === 'registry') app.getRegistry.mockResolvedValue(JSON.stringify({ ...registry, app_instance_id: 'replaced' }));
+      if (kind === 'missing row') app.getWorkerScript.mockResolvedValue(null);
+      if (kind === 'unavailable') app.getWorkerScript.mockRejectedValue(new Error('OrgDO unavailable'));
+      const response = await app.dispatcher.fetchWorkspaceApp(new Request(appUrl, { headers }));
+      if (kind === 'matching' || kind === 'unbound') {
+        expect(await response.text()).toBe('dynamic');
+        expect(app.getRegistry.mock.calls.filter(([key]) => key === `script:${appId}`)).toHaveLength(1);
+        const forwarded = app.dynamicFetch.mock.calls[0][0];
+        for (const name of headers.keys()) expect(forwarded.headers.has(name)).toBe(false);
+        if (kind === 'unbound') {
+          expect(app.getWorkerScript).not.toHaveBeenCalled();
+          expect(app.recordEvent.mock.calls[0][0].blobs[0]).toBe('platform_app_fetch_unbound');
+        } else {
+          expect(app.getWorkerScript).toHaveBeenCalledExactlyOnceWith('orders');
+        }
+      } else {
+        expect(response.status).toBe(kind === 'unavailable' ? 503 : 409);
+        expect(response.headers.get('Cache-Control')).toBe('no-store');
+        if (response.status === 409) expect(await response.json()).toEqual({ error: 'This app was replaced or removed. Look it up again.' });
+        expect(app.dynamicFetch).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it('returns a retryable error when registry access fails', async () => {
     const app = setup();

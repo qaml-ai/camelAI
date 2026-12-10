@@ -61,6 +61,7 @@ describe('requireWorkspaceAccess superuser override', () => {
 
     expect(result.orgId).toBe('org_current');
     expect(result.workspaceId).toBe('ws_123');
+    expect(result.canWrite).toBe(true);
     expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_123', 'user_123', expect.any(Request));
     expect(getProfileMock).not.toHaveBeenCalled();
   });
@@ -89,6 +90,7 @@ describe('requireWorkspaceAccess superuser override', () => {
     expect(result.orgId).toBe('org_current');
     expect(result.workspaceId).toBe('ws_123');
     expect(result.access).toBe('full');
+    expect(result.canWrite).toBe(false);
     expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_123', 'user_123', expect.any(Request));
   });
 
@@ -164,6 +166,7 @@ describe('requireWorkspaceAccess superuser override', () => {
     expect(result.orgId).toBe('org_foreign');
     expect(result.workspaceId).toBe('ws_foreign');
     expect(result.access).toBe('full');
+    expect(result.canWrite).toBe(false);
     expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith(expect.anything(), 'ws_foreign', 'user_123', expect.any(Request));
   });
 

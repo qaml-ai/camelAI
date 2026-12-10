@@ -1,11 +1,21 @@
 export const CAMELRUN_APP_TIMEOUT_MS = 60_000;
-export const APP_AGENT_INSTANCE_CONTEXT_KEY = "appInstance";
+
+// Only the reserved app field can prove ownership for both legacy and scoped agents.
+export function appAgentContextApp(appId: string | undefined, appInstanceId?: string | null): string {
+  if (typeof appId !== "string" || !appId || /[.@]/.test(appId)) throw new Error("Missing app scope");
+  if (appInstanceId == null || appInstanceId === "") return appId;
+  if (typeof appInstanceId !== "string" || /[^A-Za-z0-9-]/.test(appInstanceId)) throw new Error("Missing app scope");
+  return `${appId}@${appInstanceId}`;
+}
+
+export function parseAppAgentContextApp(value: string) {
+  const separator = value.indexOf("@");
+  return separator < 0 ? { appId: value, appInstanceId: null }
+    : { appId: value.slice(0, separator), appInstanceId: value.slice(separator + 1) };
+}
 
 export function appAgentKeyPrefix(appId: string | undefined, appInstanceId?: string | null): string {
-  if (typeof appId !== "string" || !appId || /[.@]/.test(appId)) throw new Error("Missing app scope");
-  if (appInstanceId == null || appInstanceId === "") return `capp.${appId}.`;
-  if (typeof appInstanceId !== "string" || /[^A-Za-z0-9-]/.test(appInstanceId)) throw new Error("Missing app scope");
-  return `capp.${appId}@${appInstanceId}.`;
+  return `capp.${appAgentContextApp(appId, appInstanceId)}.`;
 }
 
 // A saved bundle can outlive the app that deployed it. Only the registry supplies the instance.
@@ -14,10 +24,6 @@ export function camelRunBindingProps(stored: Record<string, unknown>, appInstanc
   if (typeof appInstanceId === "string" && appInstanceId) props.appInstanceId = appInstanceId;
   else delete props.appInstanceId;
   return props;
-}
-
-export function appAgentInstanceMatches(context: Record<string, unknown>, appInstanceId?: string | null): boolean {
-  return !appInstanceId || context[APP_AGENT_INSTANCE_CONTEXT_KEY] === appInstanceId;
 }
 
 const routes = {

@@ -61,13 +61,13 @@ function fixture(appInstanceId?: string | null) {
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
     );
-  const state = (billing: string, instanceContext: Record<string, unknown> = appInstanceId ? { appInstance: appInstanceId } : {}) =>
+  const state = (billing: string, app = appInstanceId ? `${props.appId}@${appInstanceId}` : props.appId) =>
     upstream.mockResolvedValueOnce(
       Response.json({
         key: appAgentKeyPrefix(props.appId, appInstanceId) + "chat",
         id: "agt_real",
         keyScope: billing === "hosted" ? null : "org_org",
-        toolIdentity: { subject: "visitor", context: { ...context, billing, ...instanceContext } },
+        toolIdentity: { subject: "visitor", context: { ...context, app, billing } },
       }),
     );
   return { env, org, upstream, observe, call, state };
@@ -86,14 +86,15 @@ describe("CAMELRUN", () => {
     const { call, upstream } = fixture(appInstanceId);
     const expectedPrefix = appInstanceId ? `capp.demo--acme@${instance}.` : "capp.demo--acme.";
     upstream.mockResolvedValueOnce(Response.json({ key: expectedPrefix + "chat" }));
-    expect((await call("PUT", "/v2/agents/chat", {})).status).toBe(200);
+    const custom = { appInstance: "app-defined" };
+    expect((await call("PUT", "/v2/agents/chat", { toolIdentity: { context: custom } })).status).toBe(200);
     const [url, init] = upstream.mock.calls[0];
     expect(url).toBe(appInstanceId
       ? `https://run.camelai.com/v2/agents/capp.demo--acme%40${instance}.chat`
       : "https://run.camelai.com/v2/agents/capp.demo--acme.chat");
-    expect(JSON.parse(String(init?.body)).toolIdentity.context).toStrictEqual(
-      appInstanceId ? { ...context, appInstance: instance } : context,
-    );
+    expect(JSON.parse(String(init?.body)).toolIdentity.context).toStrictEqual({
+      ...context, ...custom, app: appInstanceId ? `demo--acme@${instance}` : "demo--acme",
+    });
     upstream.mockResolvedValueOnce(Response.json({ agents: [] }));
     expect((await call("GET", "/v2/agents")).status).toBe(200);
     expect(new URL(String(upstream.mock.calls[1][0])).searchParams.get("prefix")).toBe(expectedPrefix);
@@ -205,7 +206,7 @@ describe("CAMELRUN", () => {
     });
   });
   it.each([
-    ...["thread", "app", "appInstance", "org", "key", "workspace", "billing"].map((field) => [
+    ...["thread", "app", "org", "key", "workspace", "billing"].map((field) => [
       { toolIdentity: { context: { [field]: "spoof" } } },
       field,
     ]),
@@ -358,10 +359,8 @@ describe("CAMELRUN", () => {
     expect((await call("POST", "/v2/agents/chat/runs", body)).status).toBe(400);
     expect(upstream.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
-  it.each([
-    [instance, {}], [instance, { appInstance: "another" }],
-  ] as const)("refuses runs and forks for mismatched instance %j and context %j", async (appInstanceId, stored) => {
-    const { call, state, upstream } = fixture(appInstanceId);
+  it.each([props.appId, `${props.appId}@another`])("refuses scoped runs and forks for stored app %j", async (stored) => {
+    const { call, state, upstream } = fixture(instance);
     for (const action of ["runs", "fork"]) {
       state("hosted", stored);
       const response = await call("POST", "/v2/agents/chat/" + action, action === "fork" ? { key: "child" } : { prompt: "hi" });
@@ -384,7 +383,7 @@ describe("CAMELRUN", () => {
     expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toEqual({
       key: childKey,
       atSeq: 3,
-      toolIdentity: { subject: "visitor", context: { ...context, key: "child", billing: "byok", ...(appInstanceId ? { appInstance: instance } : {}) } },
+      toolIdentity: { subject: "visitor", context: { ...context, key: "child", billing: "byok", app: appInstanceId ? `${props.appId}@${instance}` : props.appId } },
     });
     upstream.mockResolvedValueOnce(Response.json({}));
     await call("POST", "/v2/agents/chat/inputs/in_1", { approved: true, wait: true });

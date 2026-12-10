@@ -1,16 +1,15 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { v2RuntimeConfigured } from "../../../src/lib/agent-runtime-shared";
 import {
-  APP_AGENT_INSTANCE_CONTEXT_KEY,
   CAMELRUN_APP_TIMEOUT_MS,
-  appAgentInstanceMatches,
+  appAgentContextApp,
   appAgentKeyPrefix,
   camelRunUnavailableResponse,
   matchCamelRunAppRoute,
   type AppAgentOperation,
 } from "./camelrun-app-routes";
 import { getWorkspaceModelPickerStateForOrg, selectNewThreadModel } from "../../../src/lib/chat-do.server";
-import { appAgentReservedContextKeys } from "./app-agent-tools";
+import { APP_AGENT_RESERVED_CONTEXT_KEYS } from "./app-agent-tools";
 import { checkHostedModelAccess, HostedModelAccessDenied, type AIVirtualBindingProps } from "./ai-virtual-binding";
 import { HostedModelFallbackRequiredError } from "./chat-thread/pi-model-config";
 import { orgKeyScope, v2BedrockRuntimeKeyScope } from "./agent-runtime/key-scopes";
@@ -141,7 +140,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
   validateFields(identity, ["subject", "context"], code);
   const custom = identity.context === undefined ? {} : identity.context;
   if (!isObject(custom)) invalid("toolIdentity.context must be an object.", code);
-  for (const field of appAgentReservedContextKeys(Boolean(scope.props.appInstanceId))) {
+  for (const field of APP_AGENT_RESERVED_CONTEXT_KEYS) {
     if (Object.hasOwn(custom, field)) invalid(`toolIdentity.context.${field} is reserved by camelAI.`, code);
   }
   if (identity.subject !== undefined && (typeof identity.subject !== "string" || !identity.subject.trim())) {
@@ -205,8 +204,7 @@ async function sanitizeUpsert(scope: Scope, key: string, body: Fields) {
         ...custom,
         org: orgId,
         workspace: workspaceId,
-        app: appId,
-        ...(appInstanceId ? { [APP_AGENT_INSTANCE_CONTEXT_KEY]: appInstanceId } : {}),
+        app: appAgentContextApp(appId, appInstanceId),
         key,
         billing: keyScope ? "byok" : "hosted",
       },
@@ -222,8 +220,7 @@ function readAppAgentIdentity(state: unknown, props: CamelRunAppServiceProps, ke
     !isObject(ctx) ||
     ctx.org !== props.orgId ||
     ctx.workspace !== props.workspaceId ||
-    ctx.app !== props.appId ||
-    !appAgentInstanceMatches(ctx, props.appInstanceId) ||
+    ctx.app !== appAgentContextApp(props.appId, props.appInstanceId) ||
     ctx.key !== key ||
     (ctx.billing !== "hosted" && ctx.billing !== "byok")
   ) {

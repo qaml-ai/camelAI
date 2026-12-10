@@ -56,8 +56,8 @@ describe('app agent tool JWT verification', () => {
   });
 
   it('admits a matching instance and forwards only custom context', async () => {
-    const result = await check({ ctx: { ...context, appInstance: 'current' } }, 'current');
-    expect(result.ok && result.identity.context).toEqual({ locale: '日本語', custom: { org: 'nested' } });
+    const result = await check({ ctx: { ...context, app: `${call.appId}@current`, appInstance: 'custom' } }, 'current');
+    expect(result.ok && result.identity.context).toEqual({ locale: '日本語', custom: { org: 'nested' }, appInstance: 'custom' });
   });
 
   it('skips the registration lookup for an old dispatcher', async () => {
@@ -71,10 +71,9 @@ describe('app agent tool JWT verification', () => {
     }
   });
 
-  it.each([
-    ['current', {}], ['current', { appInstance: 'previous' }],
-  ] as const)('refuses instance %j with token context %j', async (appInstanceId, fields) => {
-    expect(await check({ ctx: { ...context, ...fields } }, appInstanceId)).toEqual({ ok: false, reason: 'wrong_app_instance' });
+  it.each([call.appId, `${call.appId}@previous`])('refuses signed app %j even when custom appInstance matches', async app => {
+    const current = 'c8e1137a-15a6-4df3-b869-6acc4fb34d3b';
+    expect(await check({ ctx: { ...context, app, appInstance: current } }, current)).toEqual({ ok: false, reason: 'wrong_app_instance' });
   });
 
   it.each([undefined, null, ''])('preserves custom appInstance context for unscoped instance %j', async appInstanceId => {

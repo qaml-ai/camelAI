@@ -501,6 +501,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
   }
 
+  private clearRegistryMissSince(): void {
+    if (this.ctx.storage.kv.get(META_REGISTRY_MISS_SINCE_KEY) !== undefined) {
+      this.ctx.storage.kv.delete(META_REGISTRY_MISS_SINCE_KEY);
+    }
+  }
+
   private async resolveAppAndBundle<T>(
     identity: SupervisorIdentity,
     run: (app: ResolvedApp) => Promise<T>,
@@ -510,20 +516,20 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
     // An old object's alarm must never run replacement code against its storage.
     if (!accessInfo || appStorageInstanceId(accessInfo) !== identity.appInstanceId) {
-      if (source === 'alarm') {
-        // KV can still have a miss or a predecessor while the live alarm chain needs another wakeup.
+      // A tenant may have scheduled a new alarm during the registry read.
+      if (source === 'alarm' && await this.ctx.storage.getAlarm() === null) {
         const now = Date.now();
         const since = this.ctx.storage.kv.get<number>(META_REGISTRY_MISS_SINCE_KEY);
-        if (since === undefined) this.ctx.storage.kv.put(META_REGISTRY_MISS_SINCE_KEY, now);
         if (now - (since ?? now) < REGISTRY_MISS_GRACE_MS) {
+          if (since === undefined) this.ctx.storage.kv.put(META_REGISTRY_MISS_SINCE_KEY, now);
           await this.ctx.storage.setAlarm(now + REGISTRY_MISS_RECHECK_MS);
+        } else {
+          this.ctx.storage.kv.delete(META_REGISTRY_MISS_SINCE_KEY);
         }
       }
       return onMissing();
     }
-    if (source === 'alarm' && this.ctx.storage.kv.get(META_REGISTRY_MISS_SINCE_KEY) !== undefined) {
-      this.ctx.storage.kv.delete(META_REGISTRY_MISS_SINCE_KEY);
-    }
+    if (source === 'alarm') this.clearRegistryMissSince();
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
     // is what the calling isolate was booted from (or what a request last reported) and
     // is only a fallback for records without one (local runs): a DO
@@ -1121,6 +1127,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
     }
 
+    this.clearRegistryMissSince();
     await this.ctx.storage.setAlarm(targetTime, options);
   }
 
@@ -1133,6 +1140,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (identity && await this.resolvePersistedFacetIdentity(identity) !== identity) {
       throw new Error('Dynamic Worker facet address has moved');
     }
+    this.clearRegistryMissSince();
     await this.ctx.storage.deleteAlarm(options);
   }
 

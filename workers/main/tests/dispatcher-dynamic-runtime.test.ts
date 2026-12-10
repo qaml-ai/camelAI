@@ -675,7 +675,11 @@ describe('Dynamic supervisor routing', () => {
     { owner: undefined, registry: 'second' },
     { owner: undefined, registry: null },
   ])('refuses fetch and RPC and retries alarms for a bounded time when owner=$owner and registry=$registry', async ({ owner, registry }) => {
-    const { supervisor, createSupervisor, facet, setAppAccessInfo, setAlarm, values } = setup();
+    const { supervisor, createSupervisor, facet, setAppAccessInfo, setAlarm, deleteAlarm, values } = setup();
+    const fireAlarm = async () => {
+      await deleteAlarm(); // Native delivery consumes the scheduled alarm.
+      await createSupervisor().alarm();
+    };
     const access = { org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key };
     const current = { ...access, app_instance_id: owner, storage_scope: owner ? 'instance' as const : undefined };
     setAppAccessInfo(current);
@@ -701,30 +705,61 @@ describe('Dynamic supervisor routing', () => {
 
     const start = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
-    await createSupervisor().alarm();
+    await fireAlarm();
     expect(setAlarm).toHaveBeenCalledExactlyOnceWith(start + 60_000);
     expect(values.get(key)).toBe(start);
     expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
 
     clock.mockReturnValue(start + 60_000);
     setAppAccessInfo(current);
-    await createSupervisor().alarm();
+    await fireAlarm();
     expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
     expect(values.has(key)).toBe(false);
 
     setAppAccessInfo(stale);
     const nextMiss = start + 120_000;
     clock.mockReturnValue(nextMiss);
-    await createSupervisor().alarm();
+    await fireAlarm();
     clock.mockReturnValue(nextMiss + 9 * 60_000);
-    await createSupervisor().alarm();
+    await fireAlarm();
     expect(setAlarm).toHaveBeenLastCalledWith(nextMiss + 10 * 60_000);
     expect(values.get(key)).toBe(nextMiss);
     setAlarm.mockClear();
     clock.mockReturnValue(nextMiss + 10 * 60_000);
-    await createSupervisor().alarm();
+    await fireAlarm();
     expect(setAlarm).not.toHaveBeenCalled();
+    expect(values.has(key)).toBe(false);
     expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+
+    const later = nextMiss + 60 * 60_000;
+    await supervisor.setFacetAlarm(later);
+    clock.mockReturnValue(later);
+    await fireAlarm();
+    expect(setAlarm).toHaveBeenLastCalledWith(later + 60_000);
+    expect(values.get(key)).toBe(later);
+    await supervisor.deleteFacetAlarm();
+    expect(values.has(key)).toBe(false);
+  });
+
+  it('keeps the tenant alarm scheduled during a registry read', async () => {
+    const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
+    const key = '__chiridion_meta:registry_miss_since';
+    values.set('__chiridion_meta:identity', identity);
+    values.set(key, Date.now() - 60_000);
+    const readStarted = Promise.withResolvers<void>();
+    const registry = Promise.withResolvers<null>();
+    env.APP_KV = { get: () => { readStarted.resolve(); return registry.promise; } } as unknown as KVNamespace;
+
+    const alarm = supervisor.alarm();
+    await readStarted.promise;
+    const later = Date.now() + 60 * 60_000;
+    await supervisor.setFacetAlarm(later);
+    registry.resolve(null);
+    await alarm;
+
+    expect(setAlarm).toHaveBeenCalledExactlyOnceWith(later, undefined);
+    expect(await supervisor.getFacetAlarm()).toBe(later);
+    expect(values.has(key)).toBe(false);
   });
 
   it.each(['dynamic', 'dynamic_migrating', 'wfp'] as const)(

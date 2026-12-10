@@ -1,13 +1,8 @@
 import { bytesToBase64 } from './base64-codec';
-import { APP_AGENT_INSTANCE_CONTEXT_KEY } from './camelrun-app-routes';
 
 export const APP_AGENT_TOOLS_PATH = '/__camelai/agent-tools';
 export const AGENT_TOOL_IDENTITY_HEADER = 'x-camelai-agent-identity';
-export function appAgentReservedContextKeys(scoped: boolean): string[] {
-  const keys = ['org', 'workspace', 'app', 'key', 'billing', 'thread'];
-  if (scoped) keys.push(APP_AGENT_INSTANCE_CONTEXT_KEY);
-  return keys;
-}
+export const APP_AGENT_RESERVED_CONTEXT_KEYS = ['org', 'workspace', 'app', 'key', 'billing', 'thread'];
 
 export interface AgentToolIdentity {
   agent: string;

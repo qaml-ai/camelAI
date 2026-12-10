@@ -1,6 +1,6 @@
 import { RuntimeTokenError, verifyRuntimeToken } from '@camelai/run/server';
-import { appAgentReservedContextKeys, type AgentToolIdentity } from '../app-agent-tools';
-import { appAgentInstanceMatches } from '../camelrun-app-routes';
+import { APP_AGENT_RESERVED_CONTEXT_KEYS, type AgentToolIdentity } from '../app-agent-tools';
+import { appAgentContextApp, parseAppAgentContextApp } from '../camelrun-app-routes';
 import { base64urlDecode } from '../signed-session';
 import type { Env } from '../types';
 import { v2RuntimeUrl } from './runtime-api';
@@ -95,7 +95,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     }
     const ctx = claims.ctx;
     if (!isObject(ctx)) return { ok: false, reason: 'malformed_token' };
-    if (!appId || ctx.app !== appId) return { ok: false, reason: 'wrong_app' };
+    if (!appId || typeof ctx.app !== 'string' || parseAppAgentContextApp(ctx.app).appId !== appId) return { ok: false, reason: 'wrong_app' };
     if (!orgId || ctx.org !== orgId) return { ok: false, reason: 'wrong_org' };
     // Old dispatchers omit the registration. New ones send null for a legacy app.
     if (appRegistration !== undefined) {
@@ -106,21 +106,20 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
       const row = await org.getWorkerScript(appId.slice(0, -suffix.length));
       if (!row || (row.app_instance_id ?? null) !== appRegistration) return { ok: false, reason: 'stale_registration' };
     }
-    if (!appAgentInstanceMatches(ctx, appInstanceId)) return { ok: false, reason: 'wrong_app_instance' };
+    if (ctx.app !== appAgentContextApp(appId, appInstanceId)) return { ok: false, reason: 'wrong_app_instance' };
     if (typeof ctx.key !== 'string' || !ctx.key || typeof claims.agent !== 'string' || !claims.agent ||
       typeof claims.sub !== 'string') return { ok: false, reason: 'malformed_token' };
     const { act, req, tcid } = claims;
     if ((act !== undefined && typeof act !== 'string') ||
       (req !== undefined && typeof req !== 'string') ||
       (tcid !== undefined && typeof tcid !== 'string')) return { ok: false, reason: 'malformed_token' };
-    const reserved = appAgentReservedContextKeys(Boolean(appInstanceId));
     return {
       ok: true,
       identity: {
         agent: ctx.key,
         subject: claims.sub === claims.agent ? null : claims.sub,
         actor: act ?? null,
-        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !reserved.includes(name))),
+        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !APP_AGENT_RESERVED_CONTEXT_KEYS.includes(name))),
         runId: req ?? null,
         toolCallId: tcid ?? null,
       },

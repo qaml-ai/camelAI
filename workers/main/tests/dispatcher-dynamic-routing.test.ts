@@ -193,13 +193,13 @@ describe('dispatcher app agent tools', () => {
     app.verify.mockImplementation(DynamicServiceBroker.prototype.verifyAppAgentToolCall.bind(broker));
     const jwks = vi.spyOn(globalThis, 'fetch').mockImplementation(runtime.fetch);
     try {
-      for (const appInstance of ['predecessor', 'current']) {
+      for (const signedApp of [appId, `${appId}@predecessor`, `${appId}@current`]) {
         const token = await runtime.token({
-          tenant: env.AGENT_RUNTIME_V2_TENANT, context: { app: appId, org: registry.org_id, key: 'chat', appInstance },
+          tenant: env.AGENT_RUNTIME_V2_TENANT, context: { app: signedApp, org: registry.org_id, key: 'chat', appInstance: 'current' },
         }, toolsUrl);
         const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer ' + token } }));
         expect(app.verify).toHaveBeenLastCalledWith({ url: toolsUrl, token, appId, orgId: registry.org_id, appInstanceId: 'current', appRegistration: 'current' });
-        if (appInstance === 'predecessor') {
+        if (signedApp !== `${appId}@current`) {
           expect(response.status).toBe(401);
           expect(app.recordEvent.mock.calls.at(-1)?.[0].blobs[4]).toBe('wrong_app_instance');
           expect(app.dynamicFetch).not.toHaveBeenCalled();

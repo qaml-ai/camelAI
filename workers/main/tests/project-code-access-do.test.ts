@@ -792,13 +792,27 @@ describe("project code", () => {
         await scheduler.wait(0);
         return target;
       });
+      // Hold the unlink until the edit has had a turn: the gate must keep it out until the link is gone.
+      const rm = store.rm.bind(store);
+      const unlinkStarted = Promise.withResolvers<void>();
+      const allowUnlink = Promise.withResolvers<void>();
+      const rmHook = vi.spyOn(store, "rm").mockImplementationOnce(async (path, options) => {
+        unlinkStarted.resolve();
+        await allowUnlink.promise;
+        return rm(path, options);
+      });
       try {
-        const report = await instance.projectDeleteFilesIfUnchanged([{ path: "/link", sha256: await hash("original") }]);
+        const cleanup = instance.projectDeleteFilesIfUnchanged([{ path: "/link", sha256: await hash("original") }]);
+        await unlinkStarted.promise;
+        await scheduler.wait(0);
+        expect(await store.readFile("/target")).toBe("original");
+        allowUnlink.resolve();
+        const report = await cleanup;
         expect(await edit).toEqual({ success: true });
         expect(report).toEqual({ keptChanged: [], keptDirectories: [] });
         expect(await store.lstat("/link")).toBeNull();
         expect(await store.readFile("/target")).toBe("edited");
-      } finally { hook.mockRestore(); }
+      } finally { hook.mockRestore(); rmHook.mockRestore(); }
     });
   });
 
@@ -921,7 +935,7 @@ describe("project code", () => {
     }
     const publish = vi.fn();
     Object.assign(tools, { deployNotebookProject: publish });
-    for (const invalid of [" ", null, 12]) {
+    for (const invalid of [" ", null, 12, undefined]) {
       await expect(tools.callTool("deploy_project", { project: "reports", project_id: invalid, publish_intent: "user_requested" }))
         .rejects.toThrow("project_id is invalid");
     }

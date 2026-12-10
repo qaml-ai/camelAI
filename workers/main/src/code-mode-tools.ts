@@ -5102,14 +5102,15 @@ class CodeModeToolsExecutor {
   private async resolveProjectForDeploy(args: Record<string, unknown>): Promise<WorkspaceProject> {
     const id = args.project_id;
     const name = typeof args.project === "string" ? args.project.trim() : "";
-    if (id === undefined) {
+    // A present key selects the id path even when its value is undefined or blank.
+    if (!Object.hasOwn(args, "project_id")) {
       if (!name) throw new Error("project or project_id is required");
       return this.resolveDoBackedProjectForAction(args, "deploy_project");
     }
     if (typeof id !== "string" || !id || normalizeGlobalProjectId(id) !== id) throw new Error("project_id is invalid");
     const project = await this.workspaceFs.getProject(id);
     if (!project) throw new Error(`Project not found: ${id}`);
-    if (args.project !== undefined && (!name || (await this.workspaceFs.getProjectByName(name))?.id !== id)) {
+    if (Object.hasOwn(args, "project") && (!name || (await this.workspaceFs.getProjectByName(name))?.id !== id)) {
       throw new Error("project and project_id name different projects");
     }
     return project;

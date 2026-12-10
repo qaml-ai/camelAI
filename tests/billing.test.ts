@@ -2581,6 +2581,21 @@ describe("billing helpers", () => {
     ).rejects.toThrow("Enterprise orgs are billed outside Stripe Checkout");
   });
 
+  it("refuses checkout when the latest org is past due", async () => {
+    const { env, org } = makeBillingOrgEnv({ org: { billing_status: "past_due" }, memberCount: 1 });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    await expect(createSubscriptionCheckoutSession({
+      env: env as never,
+      org: { ...org, billing_status: "inactive" },
+      customerEmail: null,
+      successUrl: "https://camelai.test/chat?checkout=success",
+      cancelUrl: "https://camelai.test/chat?checkout=cancelled",
+      plan: "starter",
+    })).rejects.toThrow("Your last payment didn't go through. Update your payment method in billing settings.");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("sets team included credits with seat count and no trial credits", async () => {
     let checkoutRequestBody: string | null = null;
     vi.stubGlobal(

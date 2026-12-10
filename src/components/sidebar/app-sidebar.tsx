@@ -4,9 +4,9 @@ import { chatGroupHref } from "@/lib/workspace-location";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import { useCallback, useEffect, useState } from "react"
-import { AlertTriangle, Cable, CircleHelp, Clock, LayoutGrid, MessagesSquare, Plus, Sparkles } from "lucide-react"
+import { AlertTriangle, Cable, CircleHelp, Clock, CreditCard, LayoutGrid, MessagesSquare, Plus, Sparkles } from "lucide-react"
 import { Link, useFetcher, useLocation, useNavigate, useRevalidator, useRouteLoaderData } from "react-router"
-import type { BillingPlan, ChatGroupThreadSummary, ChatGroupView } from "@/types"
+import type { BillingStatus, BillingPlan, ChatGroupThreadSummary, ChatGroupView } from "@/types"
 import type { OrgAppQuotaAlertSummary } from "../../../workers/main/src/app-quota-alert-types"
 
 import { OpenAiSignInDialog } from "@/components/billing/openai-sign-in-dialog"
@@ -40,6 +40,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
+  useSidebar,
 } from "@/components/ui/sidebar"
 import type { OnboardingByokProvider } from "@/lib/byok-providers"
 import {
@@ -52,7 +53,7 @@ import {
   saveChatGroupRename,
   type ChatGroupRenameInput,
 } from "@/lib/chat-group-rename.client"
-import { useBillingDialogPresence } from "@/hooks/use-billing-dialog-presence"
+import { useBillingDialogPresence, type PlanUpgradeOptions } from "@/hooks/use-billing-dialog-presence"
 
 type BillingAccessMode =
   | "enterprise"
@@ -63,6 +64,7 @@ type BillingAccessMode =
   | "camel_free"
 
 type AppSidebarProps = React.ComponentProps<typeof Sidebar> & {
+  billingStatus?: BillingStatus | null
   billingAccessMode?: BillingAccessMode | null
   isOrgAdmin?: boolean
   orgId?: string | null
@@ -123,6 +125,7 @@ function CollapsedRailSeparator() {
 }
 
 export function AppSidebar({
+  billingStatus,
   billingAccessMode = null,
   isOrgAdmin = false,
   orgId = null,
@@ -132,8 +135,8 @@ export function AppSidebar({
 }: AppSidebarProps) {
   const [helpOpen, setHelpOpen] = useState(false)
   const [planUpgradeOpen, setPlanUpgradeOpen] = useState(false)
-  const [planUpgradeReason, setPlanUpgradeReason] =
-    useState<PlanUpgradeDialogReason>("default")
+  const [upgrade, setUpgrade] = useState<PlanUpgradeOptions & { reason: PlanUpgradeDialogReason }>({ reason: "default" })
+  const pastDue = billingStatus === "past_due"
   const [topUpOpen, setTopUpOpen] = useState(false)
   const [byokDialogOpen, setByokDialogOpen] = useState(false)
   const [openAiSignInOpen, setOpenAiSignInOpen] = useState(false)
@@ -151,6 +154,7 @@ export function AppSidebar({
   const location = useLocation()
   const { pathname } = location
   const navigate = useNavigate()
+  const { setOpenMobile } = useSidebar()
   const revalidator = useRevalidator()
   const { setSidebarBillingDialogOpen, registerOpenPlanUpgrade } = useBillingDialogPresence()
   const { currentWorkspace } = useAuthData()
@@ -187,13 +191,18 @@ export function AppSidebar({
   }, [setSidebarBillingDialogOpen])
 
   const openPlanUpgrade = useCallback(
-    (reason: PlanUpgradeDialogReason = "default") => {
+    (reason: PlanUpgradeDialogReason = "default", options?: PlanUpgradeOptions) => {
       closeBillingDialogs()
-      setPlanUpgradeReason(reason)
+      if (pastDue) {
+        setOpenMobile(false)
+        void navigate("/settings/organization/billing")
+        return
+      }
+      setUpgrade({ reason, ...options })
       setPlanUpgradeOpen(true)
       setSidebarBillingDialogOpen(true)
     },
-    [closeBillingDialogs, setSidebarBillingDialogOpen],
+    [closeBillingDialogs, setSidebarBillingDialogOpen, pastDue, navigate, setOpenMobile],
   )
 
   useEffect(() => {
@@ -353,7 +362,7 @@ export function AppSidebar({
     navigate(href)
   }
 
-  return (
+  const sidebar = (
     <Sidebar collapsible="icon" {...props}>
       <SidebarHeader className="[--safe-area-padding-left:0.5rem] [--safe-area-padding-right:0.5rem] pl-safe pr-safe">
         <WorkspaceSwitcher />
@@ -502,16 +511,16 @@ export function AppSidebar({
                 </span>
               </SidebarMenuButton>
             </SidebarMenuItem>
-          ) : (billingAccessMode === "camel_free" || billingAccessMode === "credits") &&
+          ) : (pastDue || billingAccessMode === "camel_free" || billingAccessMode === "credits") &&
             isOrgAdmin ? (
             <SidebarMenuItem>
               <SidebarMenuButton
-                tooltip="Upgrade plan"
+                tooltip={pastDue ? "Fix payment" : "Upgrade plan"}
                 onClick={() => openPlanUpgrade("default")}
                 className="bg-primary text-primary-foreground font-medium shadow-xs hover:bg-primary/90 hover:text-primary-foreground active:bg-primary/90 active:text-primary-foreground"
               >
-                <Sparkles />
-                <span>Upgrade plan</span>
+                {pastDue ? <CreditCard /> : <Sparkles />}
+                <span>{pastDue ? "Fix payment" : "Upgrade plan"}</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           ) : null}
@@ -527,13 +536,23 @@ export function AppSidebar({
         </SidebarMenu>
         <NavUser />
       </SidebarFooter>
+      <SidebarRail />
+    </Sidebar>
+  )
+
+  return (
+    <>
+      {sidebar}
       <GetHelpDialog open={helpOpen} onOpenChange={setHelpOpen} />
       <PlanUpgradeDialog
         open={planUpgradeOpen}
         onOpenChange={(open) => {
           if (!open) closeBillingDialogs()
         }}
-        reason={planUpgradeReason}
+        reason={upgrade.reason}
+        returnTo={upgrade.returnTo}
+        returnFocus={upgrade.returnFocus}
+        defaultBillingMode={upgrade.billingMode}
         currentPlan={currentBillingPlan}
         onTopUp={openTopUp}
         onAddKey={openByok}
@@ -591,7 +610,6 @@ export function AppSidebar({
           onSuccess={() => revalidator.revalidate()}
         />
       ) : null}
-      <SidebarRail />
-    </Sidebar>
+    </>
   )
 }

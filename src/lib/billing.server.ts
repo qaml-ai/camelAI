@@ -1144,11 +1144,11 @@ export async function getBillableTeamSeatCountForOrg(
   );
 }
 
-async function getOccupiedSeatCountForOrg(
+export async function getOccupiedSeatCountForOrg(
   env: Pick<StripeBillingEnv, "ORG">,
   orgId: string,
 ): Promise<number> {
-  const orgStub = getOrgStub(env as StripeBillingEnv, orgId);
+  const orgStub = getOrgStub(env, orgId);
   const [memberCount, invitations] = await Promise.all([
     orgStub.getMemberCount(),
     orgStub.getInvitations().catch(() => []),
@@ -1371,6 +1371,9 @@ export async function createSubscriptionCheckoutSession(args: {
   const latestOrg = await getLatestOrgInfo(env, org);
   if (latestOrg.billing_status === "enterprise") {
     throw new Error("Enterprise orgs are billed outside Stripe Checkout");
+  }
+  if (latestOrg.billing_status === "past_due") {
+    throw new Error("Your last payment didn't go through. Update your payment method in billing settings.");
   }
   const plan = normalizeBillingPlan(args.plan, latestOrg.billing_status);
   if (plan === "free" || plan === "payg" || plan === "enterprise") {

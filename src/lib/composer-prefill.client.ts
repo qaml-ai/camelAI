@@ -1,7 +1,6 @@
 /**
- * A one-shot handoff of composer text to this tab's next new-chat page (the
- * "What's new" dialog's "Try /goal"). It belongs to the workspace it was
- * staged in: any other workspace consumes and drops it.
+ * A one-shot handoff of composer text to this tab's next new-chat page.
+ * Any workspace other than the one it was staged in consumes and drops it.
  */
 const COMPOSER_PREFILL_KEY = "camelai:composer-prefill";
 export const COMPOSER_PREFILL_MAX_AGE_MS = 30_000;
@@ -15,13 +14,12 @@ function tabStorage(): Storage | null {
 export function stageComposerPrefill(
   text: string,
   workspaceId: string,
-  storage?: StorageLike | null,
-  now = Date.now(),
+  options: { source?: "code_change"; storage?: StorageLike | null; now?: number } = {},
 ): boolean {
   try {
-    const target = storage === undefined ? tabStorage() : storage;
+    const target = options.storage === undefined ? tabStorage() : options.storage;
     if (!target) return false;
-    target.setItem(COMPOSER_PREFILL_KEY, JSON.stringify({ text, workspaceId, at: now }));
+    target.setItem(COMPOSER_PREFILL_KEY, JSON.stringify({ text, workspaceId, at: options.now ?? Date.now(), source: options.source }));
     return true;
   } catch {
     return false;
@@ -44,7 +42,9 @@ export function consumeComposerPrefill(
     if (raw == null) return null;
     target!.removeItem(COMPOSER_PREFILL_KEY);
     const value = JSON.parse(raw);
-    if (typeof value?.text !== "string" || value.text.length > 2000 ||
+    // Code requests include up to 8,000 diff characters plus the display path and app name.
+    const maxLength = value?.source === "code_change" ? 20_000 : 2000;
+    if (typeof value?.text !== "string" || value.text.length > maxLength ||
         value.workspaceId !== workspaceId ||
         !Number.isFinite(value.at) || now - value.at > COMPOSER_PREFILL_MAX_AGE_MS) {
       return null;

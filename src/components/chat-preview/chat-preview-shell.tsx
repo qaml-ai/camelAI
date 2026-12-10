@@ -285,6 +285,7 @@ export type TabRenderState = {
 interface PreviewPanelShellProps {
   workspaceId: string | null;
   codeRefreshKeys: Record<string, number>;
+  onRequestChange?: ((text: string) => void) | null;
   onRequestDeploy?: ((message: string) => void) | null;
   previewTabs: PreviewTab[];
   activeTabId: string | null;
@@ -317,6 +318,7 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
   workspaceId,
   codeRefreshKeys,
   onRequestDeploy,
+  onRequestChange,
   previewTabs,
   activeTabId,
   previewTarget,
@@ -350,12 +352,13 @@ export const PreviewPanelShell = memo(function PreviewPanelShell({
   let codeView: ReactNode = null;
   if (target && activeTabState.fileViewMode === "source" && !isNotebookPreview && supportsProjectCodeView(target)) {
     const refreshKey = codeRefreshKeys[activeTabId];
+    const codeProps = { refreshKey, onRequestDeploy, onRequestChange, previewTabId: activeTabId };
     if (target.kind === "app" && workspaceId) {
-      codeView = <LazyAppCodeView workspaceId={workspaceId} scriptName={target.scriptName} refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
+      codeView = <LazyAppCodeView workspaceId={workspaceId} scriptName={target.scriptName} {...codeProps} />;
     } else if (target.kind === "file" && target.project) {
       codeView = <LazyProjectCodeView workspaceId={target.workspaceId} projectRef={target.project}
         initialPath={previewCodePath(target.path, activeTabState.previewFileName, target.contentType)}
-        layout="panel" refreshKey={refreshKey} onRequestDeploy={onRequestDeploy} />;
+        layout="panel" {...codeProps} />;
     }
   }
 

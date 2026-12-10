@@ -37,7 +37,10 @@ import { loader as raw } from "@/routes/api/workspaces.$id.projects.$project.cod
 const workspace = { resolveCodeProject: vi.fn(), acquireCodeArchiveLease: vi.fn(), renewCodeArchiveLease: vi.fn(), releaseCodeArchiveLease: vi.fn() };
 const project = { projectWriteCodeFile: vi.fn(), projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadCodeFileStream: vi.fn() };
 const writeDataPoint = vi.fn();
+const getMemberCount = vi.fn();
+const getInvitations = vi.fn();
 const context = { cloudflare: { env: {
+  ORG: { idFromName: (id: string) => id, get: () => ({ getMemberCount, getInvitations }) },
   OBSERVABILITY_EVENTS: { writeDataPoint },
 } } };
 const auth = { userId: "u", workspaceId: "ws", orgId: "org", access: "full", canWrite: true } as const;
@@ -63,6 +66,8 @@ function setPlan(billing_plan: BillingPlan, billing_status: BillingStatus) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  getMemberCount.mockResolvedValue(1);
+  getInvitations.mockResolvedValue([]);
   vi.mocked(requireWorkspaceAccess).mockResolvedValue(auth);
   setPlan("starter", "active");
   vi.mocked(isOrgAdmin).mockResolvedValue(false);
@@ -79,7 +84,7 @@ describe("project code reads", () => {
     project.projectCodeTree.mockResolvedValue(listing);
     const res = await tree(args());
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
-    expect(await res.json()).toEqual({ project: ref, canEdit: canWrite, editAccess: canWrite ? "allowed" : "role", canManageBilling: false, ...listing });
+    expect(await res.json()).toEqual({ project: ref, canEdit: canWrite, editAccess: canWrite ? "allowed" : "role", canManageBilling: false, upgradeBillingMode: "individual", ...listing });
     expect(requireWorkspaceAccess).toHaveBeenCalledWith(expect.any(Request), context, "ws");
   });
 
@@ -104,7 +109,7 @@ describe("project code reads", () => {
 
     const treeResponse = await tree(args());
     expect(treeResponse.status).toBe(200);
-    expect(await treeResponse.json()).toEqual({ project: ref, ...listing, canEdit: false, editAccess, canManageBilling: admin });
+    expect(await treeResponse.json()).toEqual({ project: ref, ...listing, canEdit: false, editAccess, canManageBilling: admin, upgradeBillingMode: "individual" });
     expect(isOrgAdmin).toHaveBeenCalledWith(context.cloudflare.env, auth.userId, auth.orgId);
     const read = await file(args("?path=/x"));
     expect(read.status).toBe(200);
@@ -115,6 +120,46 @@ describe("project code reads", () => {
     const zip = await archive(args());
     expect(zip.status).toBe(200);
     expect(await zip.text()).toBe("zip");
+  });
+
+  it.each([
+    ["free", "inactive", true, true, 1, 0, "plan", "individual"],
+    ["free", "inactive", true, true, 2, 0, "plan", "team"],
+    ["free", "inactive", true, true, 1, 1, "plan", "team"],
+    ["free", "inactive", true, false, 2, 0, "plan", "individual"],
+    ["team", "past_due", true, true, 2, 0, "payment", "individual"],
+    ["team", "past_due", false, false, 2, 0, "role", "individual"],
+    ["team", "active", true, true, 2, 0, "allowed", "individual"],
+  ] as const)("resolves %s/%s write=%s admin=%s with %i members and %i invitations", async (plan, status, canWrite, admin, members, invitations, editAccess, upgradeBillingMode) => {
+    setPlan(plan, status);
+    vi.mocked(requireWorkspaceAccess).mockResolvedValue({ ...auth, canWrite });
+    vi.mocked(isOrgAdmin).mockResolvedValue(admin);
+    getMemberCount.mockResolvedValue(members);
+    getInvitations.mockResolvedValue([{ expires_at: 0 }, ...Array(invitations).fill({ expires_at: Date.now() + 60000 })]);
+    project.projectCodeTree.mockResolvedValue({ entries: [], truncated: false });
+    const res = await tree(args());
+    expect(await res.json()).toMatchObject({ editAccess, canEdit: editAccess === "allowed", upgradeBillingMode });
+    const reads = admin && editAccess === "plan" ? 1 : 0;
+    expect(getMemberCount).toHaveBeenCalledTimes(reads);
+    expect(getInvitations).toHaveBeenCalledTimes(reads);
+  });
+
+  it("serves the Free admin's tree on Individual when occupied seats cannot be read", async () => {
+    setPlan("free", "inactive");
+    vi.mocked(isOrgAdmin).mockResolvedValue(true);
+    const error = new Error("Seat lookup unavailable");
+    getMemberCount.mockRejectedValue(error);
+    const listing = { entries: [entry("/x")], truncated: false };
+    project.projectCodeTree.mockResolvedValue(listing);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await tree(args());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ...listing, editAccess: "plan", upgradeBillingMode: "individual" });
+      expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("returns the storage error message on both read and save", async () => {
@@ -242,13 +287,13 @@ describe("project code saves", () => {
     }
   });
 
-  it("allows editing and saving in an inactive self-host PAYG org", async () => {
-    setPlan("payg", "inactive");
+  it.each(["inactive", "past_due"] as const)("allows editing and saving in a %s self-host PAYG org", async status => {
+    setPlan("payg", status);
     const selfhost = { cloudflare: { env: { ...context.cloudflare.env, CF_ACCOUNT_ID: "selfhost" } } };
     project.projectCodeTree.mockResolvedValue({ entries: [], truncated: false });
     const listing = await tree(args("", undefined, selfhost));
     expect(listing.status).toBe(200);
-    expect(await listing.json()).toMatchObject({ canEdit: true, editAccess: "allowed" });
+    expect(await listing.json()).toMatchObject({ canEdit: true, editAccess: "allowed", upgradeBillingMode: "individual" });
     const response = await save(put(input, {}, selfhost));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(saved);

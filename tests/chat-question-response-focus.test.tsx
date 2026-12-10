@@ -16,6 +16,7 @@ const mockNavigate = vi.fn();
 const mockRevalidate = vi.fn();
 const mockSubmit = vi.fn();
 const mockFetcherLoad = vi.fn();
+let mockBillingStatus = "active";
 
 function createFetcher() {
   return {
@@ -61,7 +62,7 @@ vi.mock("@/hooks/use-auth-data", () => ({
   useAuthData: () => ({
     user: { id: "user-1", name: "Illiana" },
     currentWorkspace: { id: "ws-1", name: "Workspace 1" },
-    currentOrg: { id: "org-1", name: "Org 1" },
+    currentOrg: { id: "org-1", name: "Org 1", billing_status: mockBillingStatus },
     orgs: [{ org_id: "org-1", role: "owner" }],
   }),
 }));
@@ -301,6 +302,7 @@ vi.mock("@/lib/use-runtime-thread", () => ({
 }));
 
 import Chat from "@/components/Chat";
+import { CAMEL_CODE_LLM_MODEL } from "@/lib/llm-provider-config";
 import { loadDraft, writeDraft, writeDeliveryDraft, loadDeliveryDraft } from "@/hooks/use-draft-persistence";
 import { readOnlyMoveNotice } from "@/components/chat/chat-moving-notice";
 
@@ -342,12 +344,37 @@ describe("Chat AskUserQuestion composer focus", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     agentRuntime.reset();
+    mockBillingStatus = "active";
     localStorage.clear();
   });
 
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each(["app quota", "model fallback", "unlock premium"])("redirects the past-due Chat %s upgrade to billing", async source => {
+    mockBillingStatus = "past_due";
+    const user = userEvent.setup();
+    const app = { kind: "app", scriptName: "shop", isPublic: false } as const;
+    render(<Chat isOrgAdmin billingAccessMode="camel_free" workspaceId="ws-1"
+      threadId={source === "unlock premium" ? undefined : "thread-1"} threadModel={CAMEL_CODE_LLM_MODEL}
+      initialPreviewTabs={[app]} initialActiveTabId="app:shop" />, { wrapper: MemoryRouter });
+    if (source === "unlock premium") {
+      await user.click(await screen.findByRole("button", { name: "See premium models" }));
+      await user.click(await screen.findByRole("button", { name: "See plans" }));
+    } else {
+      if (source === "app quota") {
+        act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "chiridion-preview-error", status: 429 } })));
+      } else {
+        act(() => getMainAgent().emitStateUpdate({ modelFallbackNotice: {
+          id: "fallback", fromModel: "premium", toModel: CAMEL_CODE_LLM_MODEL, reason: "hosted_credits_exhausted", createdAt: 1,
+        } }));
+      }
+      await user.click(await screen.findByRole("button", { name: "Upgrade plan" }));
+    }
+    expect(mockNavigate).toHaveBeenCalledWith("/settings/organization/billing");
+    expect(screen.queryByRole("dialog", { name: /Choose your plan|Upgrade to raise your app limits/ })).toBeNull();
   });
 
   it("persists a visibility correction once without activating the app tab", async () => {

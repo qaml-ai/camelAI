@@ -292,6 +292,7 @@ export default function AppLayout() {
             {embedMode ? null : (
               <AppSidebar
                 billingAccessMode={billingAccessMode}
+                billingStatus={authState.currentOrg?.billing_status}
                 isOrgAdmin={isOrgAdmin}
                 orgId={authState.currentOrg?.id ?? null}
                 currentBillingPlan={authState.currentOrg?.billing_plan ?? null}

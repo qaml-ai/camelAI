@@ -113,11 +113,12 @@ export function loadCodeDraft(location: DraftLocation): (CodeDraft & { savedAt: 
 
 export function saveCodeDraft(location: DraftLocation, draft: CodeDraft, scheduledEpoch = epoch) {
   if (checkForMissedDraftClear() || !location.userId || scheduledEpoch !== epoch || typeof window === "undefined" ||
-      new Blob([draft.content]).size > 1024 * 1024) return;
+      new Blob([draft.content]).size > 1024 * 1024) return false;
   try {
     window.sessionStorage.setItem(key(location), JSON.stringify({ ...draft, savedAt: Date.now() }));
+    return true;
   } catch {
-    /* Storage can be full or disabled. */
+    return false;
   }
 }
 

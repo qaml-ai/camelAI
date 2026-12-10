@@ -82,6 +82,30 @@ describe("billing start-subscription route", () => {
     );
   });
 
+  it.each([
+    ["//evil.com", "/chat?checkout=success"],
+    ["https://evil.com/x", "/chat?checkout=success"],
+    ["/\\evil", "/chat?checkout=success"],
+    ["relative", "/chat?checkout=success"],
+    ["/\t/evil.com", "/chat?checkout=success"],
+    ["/\n/evil.com", "/chat?checkout=success"],
+    ["/\t/camelai.test/apps", "/chat?checkout=success"],
+    ["/\n/camelai.test/apps", "/chat?checkout=success"],
+    ["//camelai.test/apps", "/chat?checkout=success"],
+    ["/.//evil.com", "/chat?checkout=success"],
+    ["/a/..//evil.com", "/chat?checkout=success"],
+    ["/a/../apps/demo/code", "/apps/demo/code?checkout=success"],
+    ["/apps/demo/code?file=x&checkout=old#editor", "/apps/demo/code?file=x&checkout=success#editor"],
+  ])("validates and preserves the checkout return path %j", async (returnTo, expected) => {
+    const body = new URLSearchParams({ scopeOrgId: "org_123", plan: "starter", returnTo });
+    const request = new Request("https://camelai.test/api/billing/start-subscription", { method: "POST", body });
+    expect((await action({ request, context: {} } as never)).status).toBe(200);
+    expect(createSubscriptionCheckoutSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      successUrl: "https://camelai.test" + expected,
+      cancelUrl: "https://camelai.test" + expected.replace("checkout=success", "checkout=cancelled"),
+    }));
+  });
+
   it("rejects non-subscription plans", async () => {
     const formData = new FormData();
     formData.set("scopeOrgId", "org_123");
@@ -103,6 +127,16 @@ describe("billing start-subscription route", () => {
       error: "Choose Starter, Pro, or Team to start a subscription.",
     });
     expect(createSubscriptionCheckoutSessionMock).not.toHaveBeenCalled();
+  });
+
+  it("returns the past-due refusal with the checkout error status", async () => {
+    const error = "Your last payment didn't go through. Update your payment method in billing settings.";
+    createSubscriptionCheckoutSessionMock.mockRejectedValueOnce(new Error(error));
+    const body = new URLSearchParams({ scopeOrgId: "org_123", plan: "starter" });
+    const request = new Request("https://camelai.test/api/billing/start-subscription", { method: "POST", body });
+    const response = await action({ request, context: {} } as never);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error });
   });
 
   it("enforces requireOrgAdmin before creating a subscription checkout", async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { data, useFetcher, useParams } from "react-router";
+import { data, useFetcher, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ExternalLink, MessageSquarePlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,9 @@ import { getWorkerScript } from "@/lib/auth-do";
 import { getAppUrlContext } from "@/lib/app-url.server";
 import { getPreferredAppUrl } from "@/lib/app-url";
 import { APP_BUILD_ID } from "@/lib/app-build-id";
+import { loadDraft, writeDraft } from "@/hooks/use-draft-persistence";
+import { mergeDeployRequestIntoDraft } from "@/lib/project-code";
+import { stageComposerPrefill } from "@/lib/composer-prefill.client";
 import { buildAppWorkSystemMessage } from "@/lib/app-chat-context";
 import { buildAppThreadFallbackTitle } from "@/lib/thread-title";
 import { useAuthData } from "@/hooks/use-auth-data";
@@ -79,11 +82,12 @@ export default function AppCodePage(props: Pick<Route.ComponentProps, "loaderDat
 
 function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderData">) {
   const { orgId, scriptName, workspaceId, projectId, appUrl } = loaderData;
-  const { currentWorkspace, workspaces } = useAuthData();
+  const { user, currentWorkspace, workspaces } = useAuthData();
   const { switchWorkspace, isSwitching } = useSwitchWorkspace();
   const { confirmLeave } = useProjectCodeLeaveGuard();
   const fetcher = useFetcher<{ code?: string; error?: string }>();
-  const [pending, setPending] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const [pending, setPending] = useState<{ message: string; prefill: boolean } | null>(null);
   const target = workspaces?.find((workspace) => workspace.id === workspaceId);
 
   useEffect(() => {
@@ -92,8 +96,35 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
     else if (typeof fetcher.data?.error === "string") toast.error(fetcher.data.error);
   }, [fetcher.state, fetcher.data]);
 
-  async function startChat(message: string) {
-    if (fetcher.state !== "idle" || !(await confirmLeave())) return;
+  async function startChat(message: string, prefill: boolean, switchFirst = false) {
+    if (fetcher.state !== "idle") return;
+    let staged = false;
+    function stageRequest() {
+      if (staged) return true;
+      const existing = loadDraft(user?.id, workspaceId, null);
+      staged = existing
+        ? !!writeDraft(user?.id, workspaceId, null, mergeDeployRequestIntoDraft(existing.text, message), existing.attachments)
+        : stageComposerPrefill(message, workspaceId, { source: "code_change" });
+      if (!staged) toast.error("Couldn't open the chat with your request. Try again.");
+      return staged;
+    }
+    const beforeDiscard = prefill ? stageRequest : undefined;
+    if (switchFirst) {
+      if (!(await confirmLeave(beforeDiscard))) return;
+      try {
+        await switchWorkspace(workspaceId);
+      } catch (error) {
+        if (!isWorkspaceSwitchSupersededError(error)) toast.error("Failed to switch workspace");
+        return;
+      }
+    }
+    // Recheck edits made while switching, and stage the request before releasing any draft.
+    if (!(await confirmLeave(beforeDiscard))) return;
+    if (prefill) {
+      if (!stageRequest()) return;
+      void navigate("/chat");
+      return;
+    }
     const context = buildAppWorkSystemMessage({ scriptName, appUrl, projectId });
     void fetcher.submit(
       {
@@ -108,14 +139,14 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
       { method: "post", action: "/chat" },
     );
   }
-  function requestChat(message = "") {
+  function requestChat(message = "", prefill = false) {
     if (fetcher.state !== "idle" || isSwitching) return;
     if (!currentWorkspace) {
       toast.error("No workspace selected");
       return;
     }
-    if (currentWorkspace.id === workspaceId) void startChat(message);
-    else if (target) setPending(message);
+    if (currentWorkspace.id === workspaceId) void startChat(message, prefill);
+    else if (target) setPending({ message, prefill });
     else toast.error("Could not find target workspace");
   }
 
@@ -143,6 +174,7 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
           appName={scriptName}
           layout="page"
           onRequestDeploy={requestChat}
+          onRequestChange={(text) => requestChat(text, true)}
           onRequestChat={() => requestChat()}
         />
       ) : (
@@ -156,19 +188,14 @@ function AppCodePageContent({ loaderData }: Pick<Route.ComponentProps, "loaderDa
           }}
           workspace={target}
           loading={isSwitching}
-          description={pending
+          description={pending.prefill
+            ? "This app belongs to a different workspace. Switch to {workspace} to ask camelCode about it."
+            : pending.message
             ? "This app belongs to a different workspace. Switch to {workspace} to ask camelCode to deploy it."
             : "This app belongs to a different workspace. Switch to {workspace} to start a chat about this app."}
-          onConfirm={async () => {
+          onConfirm={() => {
             setPending(null);
-            if (!(await confirmLeave())) return;
-            try {
-              await switchWorkspace(workspaceId);
-              // The editor can change while the workspace switch is in flight.
-              void startChat(pending);
-            } catch (error) {
-              if (!isWorkspaceSwitchSupersededError(error)) toast.error("Failed to switch workspace");
-            }
+            void startChat(pending.message, pending.prefill, true);
           }}
         />
       )}

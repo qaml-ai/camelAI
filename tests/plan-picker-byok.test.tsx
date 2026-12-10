@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { CODE_EDITING_FEATURE, PLAN_CONTENT } from "@/components/billing/plan-picker-content";
 import { PlanPicker } from "../src/components/billing/plan-picker";
 
 describe("PlanPicker BYOK state", () => {
@@ -18,6 +19,27 @@ describe("PlanPicker BYOK state", () => {
     expect(
       screen.getAllByText("Priority over free traffic on camelCode"),
     ).not.toHaveLength(0);
+  });
+
+  it.each([false, true])("pins the paid feature on all four cards (recommend Starter=%s)", recommendStarter => {
+    const { container } = render(<PlanPicker
+      emphasizedFeature={CODE_EDITING_FEATURE}
+      {...(recommendStarter ? { highlightedPlan: "starter", highlightLabel: "Recommended" } as const : {})}
+      onSelectPlan={vi.fn()}
+    />);
+    const cards = container.querySelectorAll('[data-slot="card"]');
+    expect(cards).toHaveLength(4);
+    for (const card of cards) {
+      const row = card.querySelector("li");
+      expect(row).toHaveTextContent("Edit app code yourself");
+      expect(row).toHaveClass("ring-border", "bg-muted");
+      expect(row?.querySelector("svg")).toHaveClass("text-foreground");
+      expect(Array.from(card.querySelectorAll("li")).filter(li => li.textContent === CODE_EDITING_FEATURE)).toHaveLength(1);
+    }
+    const highlighted = cards[recommendStarter ? 0 : 1];
+    expect(highlighted).toHaveClass("ring-primary");
+    expect(highlighted.previousElementSibling).toHaveTextContent(recommendStarter ? "Recommended" : "Most popular");
+    expect(PLAN_CONTENT.starter.features[PLAN_CONTENT.starter.features.indexOf("30 deployed apps") + 1]).toBe(CODE_EDITING_FEATURE);
   });
 
   it("keeps the current-plan action disabled unless a caller opts in", () => {

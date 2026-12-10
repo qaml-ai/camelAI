@@ -1,3 +1,4 @@
+import { createPatch, OMIT_HEADERS } from "diff";
 import { normalizeWorkspacePath, normalizeWorkspaceRoutePath } from "../../workers/main/src/workspace-path";
 import { parseProjectCodePath } from "../../workers/main/src/project-code-access";
 import { getPreviewType, isBinarySpreadsheet, usesTextPreviewRoute } from "@/components/chat-file-preview/file-type-utils";
@@ -52,11 +53,13 @@ export type CodeTreeNode = Pick<CodeTreeEntry, "path" | "type" | "size"> & {
 };
 
 export type CodeProject = { id: string; name: string; createdAt: string };
+export const projectChangedMessage = "This project was deleted and recreated since you opened it, so your edits can't be saved here.";
 export type AppProjectResponse = { project: CodeProject | null };
 export type CodeApiError = { error?: string; code?: string; currentVersion?: string; limit?: number };
 export type CodeTreeResponse = {
   project: CodeProject;
-  editAccess: "allowed" | "plan" | "role";
+  editAccess: "allowed" | "plan" | "payment" | "role";
+  upgradeBillingMode: "individual" | "team";
   canManageBilling: boolean;
   canEdit: boolean;
   entries: CodeTreeEntry[];
@@ -71,6 +74,7 @@ export type CodeFile = { path: string; modifiedAt: string } & (
 );
 export type CodeTextFile = Extract<CodeFile, { kind: "text" }>;
 export type CodeDraft = { content: string; baseVersion: string };
+export type HeldCodeDraft = CodeDraft & { persisted: boolean };
 
 export function ancestorDirs(path: string): string[] {
   const parts = path.split("/").filter(Boolean);
@@ -222,6 +226,26 @@ export function mergeDeployRequestIntoDraft(current: string, request: string): s
   return current.replace(/\s+$/, "") + "\n\n" + request;
 }
 
+type ChangeRequestTarget = { path: string; appName?: string | null; projectName: string };
+
+function changeRequestTarget({ path, appName, projectName }: ChangeRequestTarget) {
+  return `\`${displayCodePath(path.replace(/^\//, ""))}\` in ${appName || `the ${projectName} project`}`;
+}
+
+export function buildChangeRequestDraft(target: ChangeRequestTarget) {
+  return `Change ${changeRequestTarget(target)}: `;
+}
+
+export function buildApplyEditsDraft({ saved, edited, ...target }: ChangeRequestTarget & { saved: string; edited: string }) {
+  const intro = `Make these changes to ${changeRequestTarget(target)}:`;
+  const diff = createPatch(target.path, saved, edited, "", "", {
+    context: 3,
+    headerOptions: OMIT_HEADERS,
+    maxEditLength: 4000, // Each changed line takes at least two characters in a patch.
+  });
+  return !diff || diff.length > 8000 ? intro : `${intro}\n\n\`\`\`diff\n${diff}\`\`\``;
+}
+
 export function buildDeployRequestMessage({
   appName,
   projectId,
@@ -278,6 +302,7 @@ export type CodeFileState = {
     | { kind: "save_error"; message: string; retryable: boolean };
   comparing: { latest: CodeTextFile } | null;
   restoredDraft: boolean;
+  heldDraft: HeldCodeDraft | null;
   error: string | null;
 };
 
@@ -295,17 +320,18 @@ export const initialCodeFileState: CodeFileState = {
   problem: null,
   comparing: null,
   restoredDraft: false,
+  heldDraft: null,
   error: null,
 };
 
 type CodeFileAction =
-  | { type: "open"; path: string }
+  | { type: "open"; path: string; heldDraft?: HeldCodeDraft | null }
   | { type: "drafts_cleared"; latest: CodeFile | null }
-  | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null }
+  | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null; editAccess?: CodeTreeResponse["editAccess"] }
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
   | ({ type: "save_success" } & Omit<CodeSaveResponse, "path">)
-  | { type: "save_project_changed"; message: string }
+  | { type: "save_project_changed"; message: string; detachedEdits?: string }
   | { type: "save_conflict"; currentVersion: string }
   | { type: "save_error"; message: string; retryable: boolean }
   | { type: "compare_open"; latest: CodeTextFile }
@@ -315,8 +341,10 @@ type CodeFileAction =
       type:
         | "not_found"
         | "discard"
+        | "discard_held"
         | "save_deleted"
         | "save_start"
+        | "save_refused"
         | "compare_close"
         | "saved_label_expired"
         | "updated_label_expired"
@@ -344,25 +372,42 @@ function loaded(file: CodeFile, stored?: CodeDraft | null): CodeFileState {
 
 export function codeFileReducer(state: CodeFileState, action: CodeFileAction): CodeFileState {
   switch (action.type) {
-    case "open":
-      return { ...initialCodeFileState, path: action.path, status: "loading" };
-    case "load_success":
-      return loaded(action.file, action.draft);
+    case "open": {
+      const heldDraft = action.heldDraft === undefined && action.path === state.path
+        ? state.heldDraft : action.heldDraft ?? null;
+      return { ...initialCodeFileState, path: action.path, status: "loading", heldDraft };
+    }
+    case "load_success": {
+      const { file, draft, editAccess } = action;
+      if (state.heldDraft) {
+        return editAccess === "allowed" && file.kind === "text"
+          ? loaded(file, state.heldDraft) : { ...loaded(file), heldDraft: state.heldDraft };
+      }
+      if ((editAccess === "plan" || editAccess === "payment") && file.kind === "text" && draft && file.content !== draft.content) {
+        return { ...loaded(file), heldDraft: { ...draft, persisted: true } };
+      }
+      return loaded(file, draft);
+    }
     case "load_error":
       return { ...state, status: "error", error: action.message };
     case "not_found":
-      return { ...initialCodeFileState, path: state.path, status: "error" };
+      return { ...initialCodeFileState, path: state.path, status: "error", heldDraft: state.heldDraft };
     case "edit":
       return { ...state, draft: action.text, dirty: action.text !== state.baseContent, justSaved: false };
     case "drafts_cleared":
+      if (state.heldDraft) return { ...state, heldDraft: null };
       if (!state.dirty && !state.saving && !state.problem) return state;
       if (state.problem?.kind === "deleted" || state.problem?.kind === "project_changed")
         return { ...initialCodeFileState, path: state.path, status: "error" };
       return state.file ? loaded(action.latest ?? state.file) : state;
     case "discard":
       return state.file ? loaded(state.file) : initialCodeFileState;
+    case "discard_held":
+      return { ...state, heldDraft: null };
     case "save_start":
       return { ...state, saving: true, savingContent: state.draft, justSaved: false };
+    case "save_refused":
+      return { ...state, saving: false, savingContent: undefined, problem: null };
     case "save_success": {
       if (state.file?.kind !== "text") return state;
       const content = state.savingContent ?? state.draft;
@@ -384,8 +429,8 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
         problem: { kind: "conflict", currentVersion: action.currentVersion },
       };
     case "save_deleted":
-    case "save_project_changed":
-      return {
+    case "save_project_changed": {
+      const failed: CodeFileState = {
         ...state,
         saving: false,
         savingContent: undefined,
@@ -394,6 +439,18 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
           ? { kind: "project_changed", message: action.message }
           : { kind: "deleted" },
       };
+      if (action.type !== "save_project_changed" || action.detachedEdits === undefined) return failed;
+      // A copy from a replaced project has no base version in the current project.
+      return {
+        ...failed,
+        status: "ready",
+        draft: action.detachedEdits,
+        baseVersion: null,
+        dirty: true,
+        heldDraft: null,
+        restoredDraft: false,
+      };
+    }
     case "save_error":
       return {
         ...state,
@@ -432,7 +489,7 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
       }
       if (file.kind === "text" && state.file?.kind === "text" && file.version === state.baseVersion)
         return state;
-      return { ...loaded(file), justUpdated: state.file?.kind === "text" && file.kind === "text" };
+      return { ...loaded(file), heldDraft: state.heldDraft, justUpdated: state.file?.kind === "text" && file.kind === "text" };
     }
     case "updated_label_expired":
       return { ...state, justUpdated: false };

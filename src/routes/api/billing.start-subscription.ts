@@ -7,6 +7,7 @@ import {
 } from "@/lib/billing.server";
 import { isBillingPlan } from "@/lib/billing-plans";
 import { getEnv } from "@/lib/cloudflare.server";
+import { safeRedirectPath } from "@/lib/safe-redirect";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 const SUBSCRIPTION_PLANS = new Set(["starter", "pro", "team"]);
@@ -37,8 +38,14 @@ export async function action({ request, context }: Route.ActionArgs) {
     );
   }
 
-  const successUrl = new URL("/chat?checkout=success", request.url).toString();
-  const cancelUrl = new URL("/chat?checkout=cancelled", request.url).toString();
+  const returnTo = formData.get("returnTo");
+  const path = typeof returnTo === "string" && !returnTo.startsWith("//")
+    ? safeRedirectPath(returnTo, "/chat") : "/chat";
+  const target = new URL(path, request.url);
+  target.searchParams.set("checkout", "success");
+  const successUrl = target.href;
+  target.searchParams.set("checkout", "cancelled");
+  const cancelUrl = target.href;
 
   try {
     const seatCount =

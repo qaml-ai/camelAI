@@ -22,6 +22,8 @@ export interface PlanPickerProps {
   defaultBillingMode?: "individual" | "team";
   currentPlan?: BillingPlan | null;
   disabledReason?: string | null;
+  highlightLabel?: string;
+  emphasizedFeature?: string;
   highlightedPlan?: BillingPlan | null;
   heading?: { title: string; subtitle?: string } | null;
   showFooter?: boolean;
@@ -101,6 +103,8 @@ export function PlanPicker({
   currentPlan = null,
   disabledReason = null,
   highlightedPlan,
+  highlightLabel,
+  emphasizedFeature,
   heading = DEFAULT_HEADING,
   showFooter = true,
   byokProviderLabel = null,
@@ -139,6 +143,8 @@ export function PlanPicker({
             key={plan}
             plan={plan}
             state={state}
+            highlightLabel={highlightLabel}
+            emphasizedFeature={emphasizedFeature}
             pending={pendingPlan === plan}
             disabled={disabled}
             byokProviderLabel={byokProviderLabel}

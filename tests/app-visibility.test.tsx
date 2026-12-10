@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { createMemoryRouter, RouterProvider } from 'react-router';
+import { createMemoryRouter, RouterProvider, type ActionFunctionArgs } from 'react-router';
 import { ShareStatusButton } from '@/components/chat-share-status-button';
 import { expect, it, vi } from 'vitest';
 import { APP_PUBLIC_ACCESS_REVOCATION_SETTLE_MS, waitForAppPublicAccessRevocation } from '../workers/main/src/app-public-access';
@@ -16,14 +16,14 @@ it('refreshes the preview on mount and open, and keeps the submitted value throu
   let stored = true;
   const loader = vi.fn(async () => ({ is_public: stored }));
   const save = Promise.withResolvers<void>();
-  const action = vi.fn(async () => {
+  const action = vi.fn(async (_args: ActionFunctionArgs) => {
     await save.promise;
     stored = true;
     return { success: true, isPublic: true };
   });
   function Preview() {
     const [isPublic, setIsPublic] = useState(false);
-    return <ShareStatusButton scriptName="orders" workspaceId="team" isPublic={isPublic} isAdmin onStatusChange={setIsPublic} />;
+    return <ShareStatusButton scriptName="orders" orgId="org" workspaceId="team" isPublic={isPublic} isAdmin onStatusChange={setIsPublic} />;
   }
   const router = createMemoryRouter([
     { path: '/', Component: Preview },
@@ -40,6 +40,10 @@ it('refreshes the preview on mount and open, and keeps the submitted value throu
     expect(loader).toHaveBeenCalledTimes(2);
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Public/ }));
     await waitFor(() => expect(action).toHaveBeenCalledOnce());
+    const form = await action.mock.calls[0][0].request.formData();
+    expect(Object.fromEntries(form)).toEqual({
+      intent: 'setAppPublic', scriptName: 'orders', isPublic: 'true', scopeOrgId: 'org', scopeWorkspaceId: 'team',
+    });
     expect(trigger).toBeDisabled();
     expect(trigger).toHaveTextContent('Making public…');
     expect(trigger.querySelector('.animate-spin')).toBeTruthy();
@@ -70,7 +74,7 @@ it('reloads an external change to public without replaying the earlier private r
     const [isPublic, setIsPublic] = useState(false);
     return <>
       <button onClick={() => { stored = true; setIsPublic(true); }}>Agent update</button>
-      <ShareStatusButton scriptName="orders" workspaceId="team" isPublic={isPublic} isAdmin
+      <ShareStatusButton scriptName="orders" orgId="org" workspaceId="team" isPublic={isPublic} isAdmin
         onStatusChange={value => { notified(value); setIsPublic(value); }} />
     </>;
   }
@@ -96,7 +100,7 @@ it('reloads an external change to public without replaying the earlier private r
 
 it.each([true, false])('uses the workspace edit permission can_change=%s for both radio items', async canChange => {
   const router = createMemoryRouter([
-    { path: '/', Component: () => <ShareStatusButton scriptName="orders" workspaceId="team" isPublic={false} isAdmin={!canChange} /> },
+    { path: '/', Component: () => <ShareStatusButton scriptName="orders" orgId="org" workspaceId="team" isPublic={false} isAdmin={!canChange} /> },
     { path: '/api/workspaces/team/apps/orders/visibility', loader: () => ({ is_public: false, can_change: canChange }) },
   ]);
   const mounted = render(<RouterProvider router={router} />);

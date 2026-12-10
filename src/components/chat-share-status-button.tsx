@@ -23,12 +23,12 @@ import {
   buildSetAppPublicPayload,
 } from "@/lib/app-visibility";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
-import { useAuthData } from "@/hooks/use-auth-data";
 import { cn } from "@/lib/utils";
 
 interface ShareStatusButtonProps {
   threadId?: string;
-  workspaceId?: string;
+  orgId: string;
+  workspaceId: string;
   scriptName: string;
   isPublic: boolean;
   isAdmin: boolean;
@@ -38,6 +38,7 @@ interface ShareStatusButtonProps {
 
 export function ShareStatusButton({
   threadId,
+  orgId,
   workspaceId,
   scriptName,
   isPublic,
@@ -45,15 +46,12 @@ export function ShareStatusButton({
   disabled,
   onStatusChange,
 }: ShareStatusButtonProps) {
-  const { currentOrg, currentWorkspace } = useAuthData();
   const fetcher = useFetcher<{ success?: boolean; isPublic?: boolean; error?: string }>();
   const visibility = useFetcher<{ is_public?: boolean; can_change?: boolean }>();
   const canChange = typeof visibility.data?.can_change === "boolean" ? visibility.data.can_change : isAdmin;
   const load = visibility.load;
   const reloadVisibility = useCallback(() => {
-    if (workspaceId) {
-      void load(`/api/workspaces/${encodeURIComponent(workspaceId)}/apps/${encodeURIComponent(scriptName)}/visibility`);
-    }
+    void load(`/api/workspaces/${encodeURIComponent(workspaceId)}/apps/${encodeURIComponent(scriptName)}/visibility`);
   }, [load, workspaceId, scriptName]);
   useEffect(reloadVisibility, [reloadVisibility]);
 
@@ -98,14 +96,14 @@ export function ShareStatusButton({
 
   // Apply each loader response once, after any submitting fetcher has revalidated it.
   useSettledFetcherResult(isPending ? "loading" : visibility.state, visibility.data, (result) => {
-    if (workspaceId && typeof result.is_public === "boolean" && result.is_public !== isPublic) {
+    if (typeof result.is_public === "boolean" && result.is_public !== isPublic) {
       notifyStatus(result.is_public);
     }
   });
 
   const handleChange = (value: string) => {
     if (!canChange || disabled || isPending) return;
-    if (!scriptName || !currentOrg || !currentWorkspace) return;
+    if (!scriptName) return;
 
     const nextIsPublic = value === "true";
     if (nextIsPublic === optimisticIsPublic) return;
@@ -113,8 +111,8 @@ export function ShareStatusButton({
     pendingValueRef.current = nextIsPublic;
     fetcher.submit(
       buildSetAppPublicPayload({
-        scopeOrgId: currentOrg.id,
-        scopeWorkspaceId: currentWorkspace.id,
+        scopeOrgId: orgId,
+        scopeWorkspaceId: workspaceId,
         scriptName,
         isPublic: nextIsPublic,
         threadId,

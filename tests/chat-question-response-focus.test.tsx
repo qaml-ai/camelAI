@@ -15,6 +15,7 @@ import { MemoryRouter } from "react-router";
 const mockNavigate = vi.fn();
 const mockRevalidate = vi.fn();
 const mockSubmit = vi.fn();
+const mockFetcherLoad = vi.fn();
 
 function createFetcher() {
   return {
@@ -22,6 +23,7 @@ function createFetcher() {
     data: undefined,
     formData: undefined,
     submit: vi.fn(),
+    load: mockFetcherLoad,
   };
 }
 
@@ -190,6 +192,7 @@ vi.mock("@/components/ui/dropdown-menu", () => ({
   DropdownMenuRadioItem: ({ children }: { children: React.ReactNode }) => (
     <>{children}</>
   ),
+  DropdownMenuSeparator: () => <hr />,
   DropdownMenuTrigger: ({ children }: { children: React.ReactNode }) => (
     <>{children}</>
   ),

@@ -4462,20 +4462,21 @@ export default function Chat({
   const isAdmin =
     currentMembership?.role === "owner" || currentMembership?.role === "admin";
   const previewShareButton = useMemo(() => {
-    if (readOnly) return undefined;
+    if (readOnly || !currentOrg?.id || !resolvedWorkspaceId) return undefined;
     if (previewTarget?.kind !== "app") return undefined;
     return (
       <ShareStatusButton
         key={`${resolvedWorkspaceId}:${previewTarget.scriptName}:${threadId}`}
         threadId={threadId}
-        workspaceId={resolvedWorkspaceId ?? undefined}
+        orgId={currentOrg.id}
+        workspaceId={resolvedWorkspaceId}
         scriptName={previewTarget.scriptName}
         isPublic={appIsPublic}
         isAdmin={Boolean(isAdmin)}
         onStatusChange={syncAppVisibility}
       />
     );
-  }, [readOnly, previewTarget, threadId, resolvedWorkspaceId, appIsPublic, isAdmin, syncAppVisibility]);
+  }, [readOnly, previewTarget, threadId, currentOrg?.id, resolvedWorkspaceId, appIsPublic, isAdmin, syncAppVisibility]);
   const previewPanelBody = (
     <PreviewPanelShell
       previewTabs={previewTabs}

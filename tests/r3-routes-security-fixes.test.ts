@@ -105,7 +105,7 @@ function makeFormRequest(url: string, fields: Record<string, string>): Request {
 
 describe("Bug 1: _app.apps cross-workspace authorization", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     const orgStub = {
       listWorkerScripts: listWorkerScriptsMock,
       getLlmProviderConfig: getLlmProviderConfigMock,
@@ -122,7 +122,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
       WORKSPACE: {},
       SESSIONS: {},
       EMAIL_TO_USER: {},
-      APP_KV: {},
+      APP_KV: { get: async () => null },
       TOKEN_SIGNING_SECRET: "secret",
       INTEGRATION_SECRET_KEY: SECRET_KEY,
     });
@@ -164,7 +164,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
   it.each(["viewer", "full"])("reports visibility edit permission for %s workspace access", async access => {
     const route = await import("@/routes/api/workspaces.$id.apps.$scriptName.visibility");
     getSessionMock.mockResolvedValueOnce({ session: { org_id: "org_1", user_id: "user_1" } });
-    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access, workspace: { org_id: "org_1" } });
+    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access, orgAccess: "member", workspace: { id: "ws", org_id: "org_1" } });
     getWorkerScriptMock.mockResolvedValueOnce({ script_name: "orders", workspace_id: "ws", is_public: true });
     const response = await route.loader({
       request: new Request("https://camelai.test/api/workspaces/ws/apps/orders/visibility"),
@@ -438,7 +438,7 @@ describe("Bug 5: custom LLM provider SSRF validation and redirect safety", () =>
 
 describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     const orgStub = {
       getInfo: async () => ({ archived: false }),
       getActiveOrgMember: getActiveOrgMemberMock,

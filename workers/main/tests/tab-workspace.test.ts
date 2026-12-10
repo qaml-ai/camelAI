@@ -11,6 +11,7 @@ import { requireRuntimeThreadAccess } from "../../../src/lib/runtime-threads.ser
 import { createSignedSession, parseSignedSession, ENTERPRISE_OIDC_AUTH_SOURCE } from "../src/signed-session";
 import { requireSession } from "../src/helpers/auth";
 import { action as writeEnvVars } from "../../../src/routes/api/workspaces.$id.apps.$scriptName.env-vars";
+import { loader as readVisibility } from "../../../src/routes/api/workspaces.$id.apps.$scriptName.visibility";
 import { action as writeProvider } from "../../../src/routes/api/orgs.$id.llm-provider";
 import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
 import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-workspace";
@@ -321,12 +322,21 @@ it.each(["workspace", "org"] as const)("switches %s after access to the cookie a
     .toMatchObject({ org_id: orgId, workspace_id: workspaceId });
 });
 
-it("authorizes API writes against the path even after the cookie and outgoing pin were archived", async () => {
+it("authorizes app and provider APIs against the path even after the cookie and outgoing pin were archived", async () => {
   const { bindings, headers, first, second, userId, context } = await setup();
   await bindings.ORG.getByName(first.org.id).archiveOrg(userId);
   const org = bindings.ORG.getByName(second.org.id);
   const ws = second.defaultWorkspaceId;
-  await org.registerWorkerScript("settings-app", ws, userId);
+  const app = await org.registerWorkerScript("settings-app", ws, userId);
+  const visibility = () => readVisibility({
+    request: new Request(`https://camelai.dev/api/workspaces/${ws}/apps/settings-app/visibility`, {
+      headers: { ...headers, ...tabWorkspaceHeaders(first.org.id, first.defaultWorkspaceId) },
+    }),
+    params: { id: ws, scriptName: "settings-app" }, context,
+  } as never);
+  const visible = await visibility();
+  expect(visible.status).toBe(200);
+  expect(await visible.json()).toEqual({ script_name: "settings-app", is_public: app.is_public, can_change: true });
   const path = "/api/workspaces/" + ws + "/apps/settings-app/env-vars";
   const request = (path: string, method: string, body: object) => new Request("https://camelai.dev" + path, {
     method, headers: { ...headers, ...tabWorkspaceHeaders(first.org.id, first.defaultWorkspaceId), "Content-Type": "application/json" },
@@ -340,6 +350,7 @@ it("authorizes API writes against the path even after the cookie and outgoing pi
     params: { id: second.org.id }, context } as never);
   expect((await post()).status).toBe(200);
   await org.archiveOrg(userId);
+  expect((await visibility()).status).toBe(403);
   expect((await put()).status).toBe(403);
   await expect(post()).rejects.toMatchObject({ status: 403 });
 });

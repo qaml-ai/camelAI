@@ -277,7 +277,7 @@ async function preparePdfBlock(
         const asset = await withTimeout(
           block.chartKind === 'plotly'
             ? renderPlotlyPngForPdf(block.spec)
-            : renderVegaLitePngForPdf(block.spec),
+            : renderVegaLitePngForPdf(block.spec, block.title),
           CHART_RENDER_TIMEOUT_MS,
           'Chart render timed out during PDF export.'
         );

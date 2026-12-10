@@ -62,6 +62,12 @@ export function shouldDisplayInline(contentType: string): boolean {
   return INLINE_MIME_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
+/** A raster image: safe to show inline, since it can neither run script nor load anything. */
+export function isRasterImageType(contentType: string): boolean {
+  const normalized = contentType.split(';')[0].trim().toLowerCase();
+  return normalized.startsWith('image/') && normalized !== 'image/svg+xml';
+}
+
 /** Keep untrusted documents in an opaque origin, including XML/SVG variants. */
 export const FILE_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads";
 
@@ -70,6 +76,10 @@ export function untrustedFileHeaders(filename: string, inline: boolean): Record<
   return {
     "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${safeName}"`,
     "Content-Security-Policy": FILE_SANDBOX_CSP,
+    // Private bytes: only camelAI's own pages may embed them (an image, a
+    // script, a stylesheet). A sibling app host is same-site and would
+    // otherwise get the signed-in reader's copy.
+    "Cross-Origin-Resource-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   };

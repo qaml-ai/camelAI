@@ -1,23 +1,10 @@
 'use client';
 
 import { cn } from '@/lib/utils';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { buildChartFrameUrl, chartFrameAttributes, inlineChartMinHeight, postChartRender } from './chart-frame';
+import { buildThemedSpec, getCurrentTheme, type ThemeMode } from './chart-runtime';
 import { PlotlyPlaceholder } from './plotly-placeholder';
-import {
-  buildThemedSpec,
-  ensureVegaLibrariesLoaded,
-  getCurrentTheme,
-  hasArcMark,
-  type ThemeMode,
-  type VegaLiteWindow,
-  type VegaView,
-} from './chart-runtime';
-
-export {
-  VEGA_CDN_URL,
-  VEGA_EMBED_CDN_URL,
-  VEGA_LITE_CDN_URL,
-} from './chart-runtime';
 
 interface VegaLiteChartProps {
   spec: Record<string, unknown>;
@@ -26,163 +13,102 @@ interface VegaLiteChartProps {
 }
 
 export function VegaLiteChart({ spec, title, fillContainer = false }: VegaLiteChartProps) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const viewRef = useRef<VegaView | null>(null);
-  const resizeObserverRef = useRef<ResizeObserver | null>(null);
-  const resizeRafRef = useRef<number | null>(null);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const libraries = useRef<'loading' | 'ready' | 'failed'>('loading');
+  const sequence = useRef(0);
+  const [height, setHeight] = useState<number>();
   const [isLoading, setIsLoading] = useState(true);
+  const [hasBlockedResources, setHasBlockedResources] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() => getCurrentTheme());
-  const isArcChart = hasArcMark(spec);
-  const containerMinHeight = fillContainer ? null : (isArcChart ? 380 : 320);
-
-  const scheduleViewResize = () => {
-    if (resizeRafRef.current !== null) {
-      cancelAnimationFrame(resizeRafRef.current);
-      resizeRafRef.current = null;
-    }
-    resizeRafRef.current = requestAnimationFrame(() => {
-      resizeRafRef.current = null;
-      const view = viewRef.current;
-      if (!view) return;
-      try {
-        view.resize();
-        void view.runAsync?.();
-      } catch {
-        // Ignore transient resize errors while container is relayouting.
-      }
-    });
-  };
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-
     const root = document.documentElement;
-    const syncTheme = () => setTheme(root.classList.contains('dark') ? 'dark' : 'light');
+    const syncTheme = () => setTheme(getCurrentTheme());
     syncTheme();
-
     const observer = new MutationObserver(syncTheme);
     observer.observe(root, { attributes: true, attributeFilter: ['class'] });
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
+  useLayoutEffect(() => {
+    const frame = frameRef.current!;
+    let renderId: number;
 
-    const renderChart = async () => {
+    function showLoading() {
       setError(null);
       setIsLoading(true);
+      setHasBlockedResources(false);
+    }
 
+    function showError(message: string) {
+      setError(message);
+      setIsLoading(false);
+    }
+
+    function renderChart() {
+      renderId = ++sequence.current;
+      showLoading();
       try {
-        await ensureVegaLibrariesLoaded();
-        if (cancelled) return;
-
-        const runtime = window as VegaLiteWindow;
-        const embed = runtime.vegaEmbed;
-        if (typeof embed !== 'function') {
-          throw new Error('Vega-Embed is unavailable.');
-        }
-
-        const container = containerRef.current;
-        if (!container) return;
-
-        container.innerHTML = '';
-        const themedSpec = buildThemedSpec(spec, theme, fillContainer);
-        // Wait one frame so flex/layout sizing resolves before embed reads container width.
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        const result = await embed(container, themedSpec, {
-          actions: false,
-          renderer: 'svg',
-        });
-        viewRef.current = result?.view ?? null;
-
-        // Trigger post-mount resize in case the panel finished layout after embed.
-        requestAnimationFrame(() => {
-          scheduleViewResize();
-        });
-
-        // vega-embed adds wrapper divs; flatten visual chrome so it feels inline/native.
-        for (const element of Array.from(container.querySelectorAll('div'))) {
-          const node = element as HTMLDivElement;
-          node.style.cssText += 'background: transparent; width: 100%; min-width: 0;';
-        }
-        for (const svg of Array.from(container.querySelectorAll('svg'))) {
-          svg.style.cssText += 'background: transparent; display: block; max-width: 100%; height: auto; width: 100%;';
-        }
-
-        if (!cancelled) {
-          setIsLoading(false);
-        }
+        postChartRender(frame, renderId, buildThemedSpec(spec, theme, fillContainer), fillContainer, theme);
       } catch (err) {
-        if (cancelled) return;
-        const message = err instanceof Error ? err.message : 'Failed to render Vega-Lite chart.';
-        setError(message);
-        setIsLoading(false);
+        showError(err instanceof Error ? err.message : 'Failed to render Vega-Lite chart.');
       }
-    };
+    }
 
-    void renderChart();
-
-    return () => {
-      cancelled = true;
-      if (resizeRafRef.current !== null) {
-        cancelAnimationFrame(resizeRafRef.current);
-        resizeRafRef.current = null;
+    function onMessage({ source, data }: MessageEvent) {
+      if (!frame.contentWindow || source !== frame.contentWindow || !data) return;
+      if (data.type === 'ready') {
+        libraries.current = 'ready';
+        renderChart();
+      } else if (data.type === 'escape') {
+        frame.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Escape', code: 'Escape', bubbles: true, cancelable: true,
+        }));
+      } else if (data.type === 'error' && data.renderId === undefined) {
+        libraries.current = 'failed';
+        showError(String(data.message));
+      } else if (data.renderId === renderId && libraries.current === 'ready') {
+        if (data.type === 'blocked') setHasBlockedResources(true);
+        if (data.type === 'error') showError(String(data.message));
+        if (data.type === 'rendered' || data.type === 'size') {
+          if (Number.isFinite(data.height) && data.height > 0) setHeight(data.height);
+          if (data.type === 'rendered') setIsLoading(false);
+        }
       }
-      resizeObserverRef.current?.disconnect();
-      resizeObserverRef.current = null;
-      viewRef.current?.finalize?.();
-      viewRef.current = null;
-    };
-  }, [fillContainer, spec, theme]);
+    }
 
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    if (typeof ResizeObserver === 'undefined') return;
-
-    resizeObserverRef.current?.disconnect();
-    const observer = new ResizeObserver(() => {
-      scheduleViewResize();
-    });
-    observer.observe(root);
-    resizeObserverRef.current = observer;
-
-    return () => {
-      observer.disconnect();
-      if (resizeObserverRef.current === observer) {
-        resizeObserverRef.current = null;
-      }
-    };
+    window.addEventListener('message', onMessage);
+    if (libraries.current === 'ready') {
+      renderChart();
+    } else if (!frame.hasAttribute('src') || libraries.current === 'failed') {
+      libraries.current = 'loading';
+      showLoading();
+      // Install the listener before navigation, including on first hydration.
+      frame.src = buildChartFrameUrl();
+    }
+    return () => window.removeEventListener('message', onMessage);
   }, [fillContainer, spec, theme]);
 
   return (
-    <div
-      ref={rootRef}
-      className={cn(
-        'relative w-full min-w-0',
-        fillContainer && 'mx-auto h-full max-w-[1800px]'
-      )}
-    >
+    <div className={cn('relative w-full min-w-0', fillContainer && 'mx-auto h-full max-w-[1800px]')}>
       {isLoading ? (
         <div className="absolute inset-0">
           <PlotlyPlaceholder />
         </div>
       ) : null}
-      <div
-        ref={containerRef}
-        aria-label={title}
-        style={fillContainer
-          ? { width: '100%', height: '100%' }
-          : { width: '100%', minHeight: containerMinHeight ?? undefined }}
-        className={cn(
-          'w-full min-w-0 overflow-hidden',
-          fillContainer
-            ? isLoading ? 'h-full opacity-0' : 'h-full opacity-100'
-            : isLoading ? 'opacity-0' : 'opacity-100'
-        )}
+      <iframe
+        {...chartFrameAttributes}
+        ref={frameRef}
+        title={title}
+        style={{ height: fillContainer ? '100%' : height ?? inlineChartMinHeight(spec) }}
+        className={cn('block w-full min-w-0 border-0 bg-transparent', isLoading && 'opacity-0')}
       />
+      {hasBlockedResources ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          This chart's linked data or images aren't shown. Previews only load what's saved in the notebook.
+        </p>
+      ) : null}
       {error ? (
         <pre className="overflow-auto rounded border border-red-200 bg-red-50 p-3 font-mono text-xs whitespace-pre-wrap text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
           {error}

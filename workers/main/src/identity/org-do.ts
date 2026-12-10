@@ -1,7 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { readOrgExportManifest, readOrgExportPage, readExportRecord, ORG_EXPORT_SETS, type OrgExportSet } from "../org-export.js";
 import { syncOrgKeyScope, syncV2OrgKeyScopesOnProviderChange, type KeyScopeEnv } from "../agent-runtime/key-scopes";
-import { hasInstalledWorkspaceGuidance } from "../agent-runtime/runtime-prompt";
 import { RuntimeApiError, runtimeApi } from "../agent-runtime/runtime-api";
 import { v2AgentPath, v2Fetch } from "../agent-runtime/runtime-v2";
 import type { ChatEnv } from "../chat-thread/types";
@@ -821,7 +820,7 @@ export type OrgChatThreadAccessResult =
 export type OrgChatWebSocketAccessResult =
   | {
       ok: true;
-      role: OrgRole;
+      role?: OrgRole;
       orgId: string;
       orgSlug: string;
       workspaceId: string;
@@ -1390,7 +1389,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return this.threadGoals.continuationRuns(key);
   }
 
-  confirmThreadGoalCancellation(input: Parameters<OrgThreadGoals["confirmCancellation"]>[0] & { clientMessageId: string }) {
+  cancelThreadGoalContinuation(input: Parameters<OrgThreadGoals["confirmCancellation"]>[0] & { clientMessageId: string }) {
     this.ctx.storage.transactionSync(() => {
       this.threadGoals.confirmCancellation(input);
       this.refundAcceptedCamelCodeDailyMessage({ ...input, nowMs: input.now });
@@ -1418,11 +1417,11 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   beginThreadGoalReply(threadId: string, now: number, senderId: string) {
-    return this.threadGoals.beginReply(threadId, now, senderId, this.goalLimits);
+    return this.threadGoals.beginReply(threadId, now, senderId);
   }
 
-  getThreadGoalToPause(threadId: string, senderId: string | null) {
-    return this.threadGoals.getToPause(threadId, senderId);
+  pauseThreadGoalForOtherSenderRun(input: Parameters<OrgThreadGoals["pauseForOtherSenderRun"]>[0]) {
+    return this.threadGoals.pauseForOtherSenderRun(input);
   }
 
   finishThreadGoalReply(input: Parameters<OrgThreadGoals["finishReply"]>[0]) {
@@ -10125,16 +10124,10 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     );
   }
 
-  beginGuidanceApply(threadId: string, generation: number | null, installsGuidance = generation !== null && generation > 0,
-    contentRevision: string | null | undefined = !installsGuidance && (generation === null || generation === 0) ? null : undefined) {
-    // A first send or prewarm can arrive with an empty row after another caller installed guidance.
-    const hadGuidance = !installsGuidance && hasInstalledWorkspaceGuidance(this.getThreadRuntime(threadId)?.configured?.workspaceGuidance);
-    if (generation === null && hadGuidance) {
-      return { proceed: false } as const;
-    }
-    const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, generation, contentRevision);
+  beginGuidanceApply(threadId: string, revision: number | null) {
+    const begin = workspaceGuidance.beginGuidanceApply(this.ctx.storage.kv, threadId, revision);
     // Invalidate before issuing the write, including if its response is lost.
-    if (begin.proceed && (installsGuidance || hadGuidance)) this.#recordGuidanceRevision(threadId, "stale");
+    if (begin.proceed) this.#recordGuidanceRevision(threadId, "stale");
     return begin;
   }
 

@@ -28,7 +28,6 @@ import {
   startChannelRuntimeTurn,
   type ChannelTurnRequest,
 } from "../src/agent-runtime/channel-turns";
-import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
 import type { ChatEnv } from "../src/chat-thread/types";
 
 const ROW = { threadId: "t1", agentId: "agt_1", model: "m", keyScope: "hosted", configured: null, createdAt: 1, updatedAt: 1 };
@@ -154,16 +153,6 @@ describe("startChannelRuntimeTurn", () => {
     await queueChannelHistoryNote(env, "t1", { channelKind: "discord", sentAt: 0, text: "Report sent" });
     startRuntimeTurnMock.mockResolvedValueOnce({ status: "busy", error: "Agent is busy" });
     expect(await startChannelRuntimeTurn(env, request())).toEqual({ status: "busy", error: "Agent is busy" });
-    await startChannelRuntimeTurn(env, request());
-    expect(startRuntimeTurnMock.mock.calls[1][1].text).toContain("Report sent");
-  });
-
-  it.each(["workspace_guidance_unavailable", "workspace_guidance_changed", "goal_check_unavailable"])("restores queued history after %s", async code => {
-    const { env } = fakeEnv();
-    await queueChannelHistoryNote(env, "t1", { channelKind: "discord", sentAt: 0, text: "Report sent" });
-    const error = new RuntimeApiError("Couldn't apply guidance", 503, code);
-    startRuntimeTurnMock.mockRejectedValueOnce(error);
-    await expect(startChannelRuntimeTurn(env, request())).rejects.toBe(error);
     await startChannelRuntimeTurn(env, request());
     expect(startRuntimeTurnMock.mock.calls[1][1].text).toContain("Report sent");
   });

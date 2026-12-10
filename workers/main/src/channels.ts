@@ -520,7 +520,6 @@ export async function enqueueChannelMessage(
       orgId: messageRequest.orgId,
       channelKind,
       userId: messageRequest.userId ?? null,
-      goalSenderId: request.userId || null,
       userName: messageRequest.userName,
       userEmail: messageRequest.userEmail,
       systemMessage: note ? `${note}\n\n${runtimeSystemMessage}` : runtimeSystemMessage,

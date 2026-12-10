@@ -229,7 +229,7 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
         "run.cancelled": "cancelled", "run.input_required": "input_required",
       };
       const outcome = outcomes[text(event.type)];
-      if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor,
+      if (outcome) await handleGoalRunEvent(env, { orgId, workspaceId, threadId, agentId, userId: actor, channel: thread.source === "channel",
         runId: text(usage?.runId), createdAt: event.createdAt, outcome, code, detail: outcome === "spend_limit" ? failedDetail : undefined });
     }
     return new Response(null, { status: 204 });

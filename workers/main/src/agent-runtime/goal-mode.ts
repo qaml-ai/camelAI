@@ -12,11 +12,11 @@ import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { OrgChatWebSocketAccessResult, ThreadRuntimeRecord } from "../identity/org-do";
 import { GOAL_OWNER_ACCESS_ERROR, GOAL_STALL_MS, goalSupersededBy, type GoalEndOutcome } from "../identity/org/thread-goals";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
-import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry.server";
+import { isMissingRpcMethod } from "../../../../src/lib/missing-rpc-method";
 import { isUserBanned } from "../ban-list";
 import { RuntimeApiError } from "./runtime-api";
-import { isPreSubmitRuntimeError, RuntimeRunRefused } from "./run-gates";
-import { startRuntimeTurn, type RuntimeSubmission, type RuntimeThreadSender, type RuntimeTurnResult, type V2TurnReceipt } from "./thread-runtime";
+import { RuntimeRunRefused } from "./run-gates";
+import { startRuntimeTurn, type RuntimeThreadSender, type RuntimeTurnResult, type V2TurnReceipt } from "./thread-runtime";
 import { v2AgentPath, v2Json, type V2Agent, type V2Run } from "./runtime-v2";
 
 type Scope = Pick<ChatContextState, "threadId" | "workspaceId" | "orgId"> & { userId?: string | null };
@@ -31,6 +31,7 @@ export type GoalRunEvent = Scope & {
   agentId: string;
   runId: string;
   createdAt?: number;
+  channel?: boolean;
   outcome: "started" | "resumed" | "completed" | "failed" | "cancelled" | "input_required" | "spend_limit";
   code?: string;
   detail?: string;
@@ -99,9 +100,20 @@ function definiteRefusal(error: unknown): Refused | null {
   return null;
 }
 
-async function submitGoalTurn(env: ChatEnv, input: Parameters<typeof startRuntimeTurn>[1]) {
-  const result = await startRuntimeTurn(env, { ...input, allowModelFallback: false });
-  return result.status !== "accepted" && result.code === "hosted_access" ? { ...result, error: creditsMessage } : result;
+async function submitGoalTurn(env: ChatEnv, input: Parameters<typeof startRuntimeTurn>[1] & { afterAccepted(turn: V2TurnReceipt): Promise<boolean> }) {
+  const allowModelFallback = input.allowModelFallback ?? false;
+  let receiptFailure: { error: unknown } | undefined;
+  const result = await startRuntimeTurn(env, { ...input, allowModelFallback, afterAccepted: async turn => {
+    try {
+      return await input.afterAccepted(turn);
+    } catch (error) {
+      // Settle the accepted run's allowance before propagating the bookkeeping failure.
+      receiptFailure = { error };
+      return true;
+    }
+  } });
+  if (receiptFailure) throw receiptFailure.error;
+  return !allowModelFallback && result.status !== "accepted" && result.code === "hosted_access" ? { ...result, error: creditsMessage } : result;
 }
 
 export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: string; text: string }): Promise<RuntimeTurnResult> {
@@ -142,7 +154,7 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
       await finish(null);
       return stopped;
     }
-    if (isPreSubmitRuntimeError(error) || definiteRefusal(error)) await finish(null);
+    if (definiteRefusal(error)) await finish(null);
     throw error;
   }
   if (result.status === "accepted" && !retained) return stopped;
@@ -156,49 +168,10 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
   return result;
 }
 
-async function hasAcceptedRun(env: ChatEnv, agentId: string, clientMessageId: string): Promise<boolean> {
-  try {
-    await v2Json(env, `${v2AgentPath(agentId)}/runs/${encodeURIComponent(clientMessageId)}?by=idempotency-key`);
-    return true;
-  } catch (error) {
-    if (error instanceof RuntimeApiError && error.status === 404 && error.code === "run_not_found") return false;
-    throw error;
-  }
-}
-
-export async function pauseGoalForOtherSender(env: ChatEnv, context: Scope, senderId: string | null,
-  { agentId, clientMessageId, initialGoalId }: RuntimeSubmission) {
-  const { threadId, workspaceId, orgId } = context;
-  try {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const candidate = await retryTransientDurableObjectRpc("goal_check.read", () =>
-        orgFor(env, context).getThreadGoalToPause(threadId, senderId), { attempts: 2 });
-      // A lost acknowledgement may predate this goal. Replaying that POST adds no turn.
-      if (!candidate || await hasAcceptedRun(env, agentId, clientMessageId)) return;
-      const paused = await retryTransientDurableObjectRpc("goal_check.pause", () =>
-        orgFor(env, context).setThreadGoalStatus({ threadId, ...candidate, from: ["active", "blocked"],
-          status: "paused", reason: "other_sender", detail: null, now: Date.now() }), { attempts: 2 });
-      if (paused) {
-        record(env, context, paused, "goal_paused", "pause", "other_sender");
-        return;
-      }
-    }
-  } catch {
-    // A failed lookup and repeated changes of owner follow the same initial-row policy.
-  }
-  if (initialGoalId) throw new RuntimeApiError("Couldn't check this goal's owner. Try again in a moment.", 503, "goal_check_unavailable");
-  recordErrorEvent(env, { component: "goal_mode", event: "goal_check_unavailable", operation: "before_submit",
-    threadId, workspaceId, orgId, userId: senderId, requestId: clientMessageId, error: null });
-}
-
 export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: string; text: string }): Promise<RuntimeTurnResult> {
   const org = orgFor(env, input.context);
   const reply = await org.beginThreadGoalReply(input.context.threadId, Date.now(), input.sender.userId);
-  const beforeSubmit = (submission: RuntimeSubmission) => pauseGoalForOtherSender(env, input.context, input.sender.userId, submission);
-  if (!reply || reply.otherSender || reply.refused) {
-    if (reply?.refused) record(env, input.context, reply.goal, "goal_refused", "reply", "goal_limit");
-    return startRuntimeTurn(env, { ...input, beforeSubmit });
-  }
+  if (!reply || reply.goal.startedBy !== input.sender.userId) return startRuntimeTurn(env, input);
   const { goal, previous } = reply;
   const restore = async () => {
     if (previous.status === "blocked") await org.setThreadGoalStatus({
@@ -210,7 +183,7 @@ export async function goalAwareUserTurn(env: ChatEnv, input: Turn & { source: st
   let accepted = false;
   let driveEnd = false;
   try {
-    result = await startRuntimeTurn(env, { ...input, beforeSubmit, invocationText: input.text, text: message(goal, { kind: "reminder" }, input.text),
+    result = await submitGoalTurn(env, { ...input, allowModelFallback: true, invocationText: input.text, text: message(goal, { kind: "reminder" }, input.text),
       afterAccepted: async turn => {
         accepted = true;
         // A continuation already accepted and marked runs first. The runtime queues this message behind it.
@@ -282,7 +255,7 @@ async function cancelSuperseded(env: ChatEnv, scope: Scope, goal: ThreadGoal, tu
   if (run.id !== turn.runId || run.status !== "cancelled") return false;
   const clientMessageId = requestId ?? run.idempotencyKey;
   if (!clientMessageId) throw new Error("Missing goal request ID");
-  await orgFor(env, scope).confirmThreadGoalCancellation({ ...goalKey(goal), runId: turn.runId, kind, clientMessageId, now: Date.now() });
+  await orgFor(env, scope).cancelThreadGoalContinuation({ ...goalKey(goal), runId: turn.runId, kind, clientMessageId, now: Date.now() });
   return true;
 }
 
@@ -295,6 +268,27 @@ export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, rece
   if (!event.runId || !goalModeEnabled(env)) return;
   try {
     const current = await orgFor(env, event).getThreadGoal(event.threadId, event.runId);
+    if (current && event.createdAt !== undefined && event.createdAt < current.createdAt) return;
+    const terminal = endOutcome(event.outcome) || event.outcome === "spend_limit";
+    if ((!current || "replacingTurn" in current) && !receiptGoal && terminal && event.createdAt !== undefined && event.userId) {
+      let previous;
+      try {
+        previous = await orgFor(env, event).pauseThreadGoalForOtherSenderRun({
+          threadId: event.threadId, runId: event.runId, userId: event.userId, channel: event.channel === true,
+          createdAt: event.createdAt, now: Date.now(),
+        });
+      } catch (error) {
+        if (!isMissingRpcMethod(error, "pauseThreadGoalForOtherSenderRun")) throw error;
+        recordObservabilityEvent(env, { component: "goal_mode", event: "goal_pause_skipped", operation: event.outcome,
+          status: "missing_method", requestId: event.runId, threadId: event.threadId, workspaceId: event.workspaceId, orgId: event.orgId });
+        return;
+      }
+      if (previous) {
+        record(env, event, previous, "goal_paused", "pause", "other_sender", event.runId);
+        await cancelPreviousContinuations(env, event, previous, event, "other_sender");
+        return;
+      }
+    }
     if (!current) return;
     if ("replacingTurn" in current) throw new GoalRetryableError("Waiting for goal replacement");
     if (receiptGoal && (current.id !== receiptGoal.id || current.epoch !== receiptGoal.epoch)) return;
@@ -303,7 +297,7 @@ export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, rece
     const result = acceptedReplay ? "accepted_replay" : await driveGoalRunEvent(env, event, current);
     if (result === "busy") return;
     // A duplicate reply may have recorded a pending end while this event was admitting its continuation.
-    if (endOutcome(event.outcome) || event.outcome === "spend_limit") {
+    if (terminal) {
       await orgFor(env, event).finishThreadGoalEnd({ ...goalKey(current), runId: event.runId });
     }
     if (result === "accepted_replay" && !receiptGoal) await drivePendingEnds(env, event, current, event.agentId);
@@ -430,9 +424,10 @@ async function driveGoalRunEvent(env: ChatEnv, event: GoalRunEvent,
       const refusal = definiteRefusal(error);
       if (!refusal) throw new GoalRetryableError("Could not confirm the continuation submission", { cause: error });
       result = refusal;
+    } finally {
+      await Promise.all(pending);
     }
     if (result.status === "accepted") {
-      await Promise.all(pending);
       if (retained) await driveFinishedTurn(env, context, goal, result);
       return;
     }
@@ -474,25 +469,24 @@ export async function pauseThreadGoal(env: ChatEnv, context: Scope, reason: "use
   return paused;
 }
 
-async function cancelPreviousContinuations(env: ChatEnv, context: Scope, previous: ThreadGoal, resume: V2TurnReceipt) {
-  const org = orgFor(env, context);
-  const key = goalKey(previous);
+async function cancelPreviousContinuations(env: ChatEnv, context: Scope, previous: ThreadGoal,
+  turn: Pick<V2TurnReceipt, "agentId" | "runId">, reason: "resume" | "other_sender") {
   const failed = (requestId: string) => recordErrorEvent(env, {
-    component: "goal_mode", event: "goal_resume_cleanup_failed", operation: "resume", status: "failed",
+    component: "goal_mode", event: reason === "resume" ? "goal_resume_cleanup_failed" : "goal_pause_cleanup_failed", operation: reason, status: "failed",
     threadId: context.threadId, workspaceId: context.workspaceId, orgId: context.orgId, requestId, error: null,
   });
   let runs;
   try {
-    runs = await org.getThreadGoalContinuationRuns(key);
+    runs = await orgFor(env, context).getThreadGoalContinuationRuns(goalKey(previous));
   } catch {
-    failed(resume.runId);
+    failed(turn.runId);
     return;
   }
   for (const { runId } of runs) {
     try {
-      const cancelled = await cancelSuperseded(env, context, previous, { agentId: resume.agentId, runId }, "continue");
+      const cancelled = await cancelSuperseded(env, context, previous, { agentId: turn.agentId, runId }, "continue");
       if (!cancelled) continue;
-      record(env, context, previous, "goal_continuation_superseded", "continue", "resume", runId);
+      record(env, context, previous, "goal_continuation_superseded", "continue", reason, runId);
     } catch {
       failed(runId);
     }
@@ -533,7 +527,7 @@ export async function resumeThreadGoal(env: ChatEnv, input: Turn, current?: Thre
         if (marked.stale) {
           return !await cancelSuperseded(env, context, resumed.goal, result, "resume", key.requestId);
         }
-        await cancelPreviousContinuations(env, context, resumed.previous, result);
+        await cancelPreviousContinuations(env, context, resumed.previous, result, "resume");
         record(env, context, resumed.goal, "goal_resumed", "resume", resumed.previous.reason ?? resumed.previous.status);
         retained = true;
         return true;
@@ -555,7 +549,27 @@ export async function resumeThreadGoal(env: ChatEnv, input: Turn, current?: Thre
 }
 
 export async function controlThreadGoal(env: ChatEnv, context: Scope, goalId: string, epoch: number, action: "pause" | "end", userId: string) {
-  const result = await orgFor(env, context).controlThreadGoal({ threadId: context.threadId, goalId, epoch, action, userId, now: Date.now() });
+  const org = orgFor(env, context);
+  const key = { threadId: context.threadId, goalId, epoch };
+  let result;
+  try {
+    result = await org.controlThreadGoal({ ...key, action, userId, now: Date.now() });
+  } catch (error) {
+    if (!isMissingRpcMethod(error, "controlThreadGoal")) throw error;
+    // The route checked the available role. Use the base goal/epoch checks until this OrgDO updates.
+    if (action === "end") {
+      const previous = await org.endThreadGoal(key);
+      if (!previous) return { status: "conflict" as const, goal: await org.getThreadGoal(key.threadId) };
+      result = { status: "changed" as const, previous, goal: null };
+    } else {
+      const previous = await org.getThreadGoal(key.threadId);
+      if (previous?.id !== goalId || previous.epoch !== epoch) return { status: "conflict" as const, goal: previous };
+      const goal = await pauseThreadGoal(env, context, "user", previous);
+      if (!goal) return { status: "conflict" as const, goal: await org.getThreadGoal(key.threadId) };
+      if (goal.epoch === previous.epoch) return { status: "unchanged" as const, goal };
+      return { status: "changed" as const, previous, goal };
+    }
+  }
   if (result.status === "changed") {
     if (action === "end") record(env, context, result.previous, "goal_ended", action, result.previous.status);
     else record(env, context, result.previous, "goal_paused", action, "user");

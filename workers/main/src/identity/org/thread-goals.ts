@@ -32,7 +32,7 @@ type RunRow = {
   epoch: number;
   user_seq: number;
   attempt: number;
-  decision: "continue" | "capped" | "not_active" | "goal_limit" | "access";
+  decision: "continue" | "capped" | "not_active" | "goal_limit" | "access" | "other_sender";
   iteration: number | null;
   continuation_key: string | null;
   turn_status: "pending" | "accepted" | "refused" | "superseded" | null;
@@ -256,8 +256,8 @@ export class OrgThreadGoals {
       threadId, goalId, epoch).toArray();
   }
 
-  confirmCancellation(input: GoalKey & { runId: string; now: number; kind: TurnKind }) {
-    this.recordCancellation(input);
+  confirmCancellation(input: GoalKey & { runId: string; now: number; kind?: TurnKind }) {
+    this.recordCancellation({ ...input, kind: input.kind ?? "continue" });
     this.sql.exec("UPDATE thread_goal_turns SET cancel_confirmed = 1 WHERE goal_id = ? AND run_id = ? AND epoch = ?",
       input.goalId, input.runId, input.epoch);
   }
@@ -324,16 +324,12 @@ export class OrgThreadGoals {
       pendingContinuationKey: turn.turn_status === "pending" ? turn.continuation_key : undefined };
   }
 
-  beginReply(threadId: string, now: number, senderId: string, limits: Limits) {
+  beginReply(threadId: string, now: number, senderId: string) {
     return this.storage.transactionSync(() => {
       const previous = this.get(threadId);
       if (!previous || (previous.status !== "active" && previous.status !== "blocked")) return null;
-      if (previous.startedBy !== senderId) return { otherSender: true as const };
-      if (!this.eligibleOwner(senderId)) return null;
+      if (previous.startedBy !== senderId || !this.eligibleOwner(senderId)) return null;
       if (previous.status === "active") return { goal: previous, previous };
-      if (this.limitError(threadId, senderId, now, limits)) {
-        return { refused: true as const, goal: this.pauseRefused(threadId, GOAL_LIMIT_DETAIL, now) };
-      }
       this.sql.exec(`UPDATE thread_goals SET epoch = epoch + ?,
         status = 'active', reason = NULL, detail = NULL, updated_at = ? WHERE thread_id = ?`,
         previous.reason === "agent" ? 1 : 0, now, threadId);
@@ -341,10 +337,29 @@ export class OrgThreadGoals {
     });
   }
 
-  getToPause(threadId: string, senderId: string | null) {
-    // An unresolved channel sender compares unequal to every (non-null) owner.
-    return this.sql.exec<{ goalId: string; epoch: number }>(`SELECT goal_id AS goalId, epoch FROM thread_goals
-      WHERE thread_id = ? AND started_by IS NOT ? AND status IN ('active', 'blocked')`, threadId, senderId).toArray()[0] ?? null;
+  pauseForOtherSenderRun(input: { threadId: string; runId: string; userId: string; channel: boolean; createdAt: number; now: number }) {
+    const { threadId, runId, userId, channel, createdAt, now } = input;
+    return this.storage.transactionSync(() => {
+      const goal = this.get(threadId);
+      if (!goal || createdAt < goal.createdAt || (goal.status !== "active" && goal.status !== "blocked")) return null;
+      const owner = goal.startedBy === userId;
+      if (owner && !channel) return null;
+      // Channel actors identify the installer. A recorded turn is the only evidence of a goal run there.
+      const recorded = this.sql.exec(`SELECT 1
+        FROM thread_goal_starts s JOIN thread_goal_turns t USING (goal_id)
+        WHERE s.thread_id = ? AND t.run_id = ? AND (? OR (t.goal_id = ? AND t.epoch = ?)) LIMIT 1`,
+        threadId, runId, owner ? 1 : 0, goal.id, goal.epoch).toArray();
+      if (recorded.length) return null;
+      // A run with a decision has already been handled, including a redelivery after Resume.
+      const decision = this.sql.exec(`INSERT INTO thread_goal_runs
+        (goal_id, run_id, epoch, user_seq, attempt, decision, created_at) VALUES (?, ?, ?, ?, 0, 'other_sender', ?)
+        ON CONFLICT(goal_id, run_id) DO NOTHING`,
+        goal.id, runId, goal.epoch, goal.userSeq, now);
+      if (!decision.rowsWritten) return null;
+      this.sql.exec(`UPDATE thread_goals SET status = 'paused', reason = 'other_sender', detail = NULL,
+        epoch = epoch + 1, updated_at = ? WHERE thread_id = ?`, now, threadId);
+      return goal;
+    });
   }
 
   finishReply(input: GoalKey & TurnEnd & { runId: string; now: number }) {

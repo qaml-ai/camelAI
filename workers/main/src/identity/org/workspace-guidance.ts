@@ -209,37 +209,26 @@ export function getWorkspaceAgentGuidance(ctx: Context, workspaceId: string): {
   };
 }
 
-// null identifies the base prompt. Legacy tickets have no contentRevision.
-type ApplyTicket = { contentRevision?: string | null; expires: number; contended: boolean };
-type ApplyState = { highest: number; inFlight: Record<string, ApplyTicket> };
+type ApplyState = { highest: number; inFlight: Record<string, number>; contended: boolean };
 
 function readApplyState(kv: SyncKvStorage, key: string): ApplyState {
-  // Older tickets stored just their expiry and shared one contention flag.
-  const stored = kv.get<{ highest: number; inFlight: Record<string, ApplyTicket | number>; contended?: boolean }>(key);
-  const inFlight: ApplyState["inFlight"] = {};
+  const state = kv.get<ApplyState>(key) ?? { highest: 0, inFlight: {}, contended: false };
   const now = Date.now();
-  for (const [id, value] of Object.entries(stored?.inFlight ?? {})) {
-    const ticket = typeof value === "number" ? { expires: value, contended: !!stored?.contended } : value;
-    if (ticket.expires > now) inFlight[id] = ticket;
+  for (const [ticket, expires] of Object.entries(state.inFlight)) {
+    if (expires <= now) delete state.inFlight[ticket];
   }
-  return { highest: stored?.highest ?? 0, inFlight };
+  if (!Object.keys(state.inFlight).length) state.contended = false;
+  return state;
 }
 
-export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, generation: number | null,
-  contentRevision?: string | null): { proceed: false } | { proceed: true; ticket: string } {
+export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, revision: number | null): { proceed: false } | { proceed: true; ticket: string } {
   const key = "guidance-apply:" + threadId;
   const state = readApplyState(kv, key);
-  if (generation !== null && state.highest > generation) return { proceed: false };
+  if (revision !== null && state.highest > revision) return { proceed: false };
   const ticket = crypto.randomUUID();
-  if (generation !== null) state.highest = generation;
-  const writer: ApplyTicket = { contentRevision, expires: Date.now() + 2 * 60_000, contended: false };
-  for (const other of Object.values(state.inFlight)) {
-    if (contentRevision === undefined || other.contentRevision !== contentRevision) {
-      other.contended = true;
-      writer.contended = true;
-    }
-  }
-  state.inFlight[ticket] = writer;
+  if (revision !== null) state.highest = revision;
+  state.contended = Object.keys(state.inFlight).length > 0;
+  state.inFlight[ticket] = Date.now() + 2 * 60_000;
   kv.put(key, state);
   return { proceed: true, ticket };
 }
@@ -247,12 +236,11 @@ export function beginGuidanceApply(kv: SyncKvStorage, threadId: string, generati
 export function endGuidanceApply(kv: SyncKvStorage, threadId: string, ticket: string): boolean {
   const key = "guidance-apply:" + threadId;
   const state = readApplyState(kv, key);
-  const writer = state.inFlight[ticket];
+  const known = Object.hasOwn(state.inFlight, ticket);
+  const clean = known && !state.contended;
   delete state.inFlight[ticket];
   // An expired writer returning during another apply also makes its order uncertain.
-  if (!writer) {
-    for (const other of Object.values(state.inFlight)) other.contended = true;
-  }
+  state.contended = Object.keys(state.inFlight).length > 0 && (state.contended || !known);
   kv.put(key, state);
-  return !!writer && !writer.contended;
+  return clean;
 }

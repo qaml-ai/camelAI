@@ -21,6 +21,7 @@ import type { WorkspaceDO } from "./workspace";
 import type { ScheduledRunOutcomeStatus, WorkspaceCronDO } from "./workspace-cron";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, normalizeWorkspacePath as normalizeDurableWorkspacePath, type WorkspaceFileStoreLike, type WorkspaceProject, type WorkspaceProjectCloneSummary, projectNameKey } from "./workspace-filesystem-do";
 import { getPreferredAppUrl } from "../../../src/lib/app-url";
+import { isMissingRpcMethod } from "../../../src/lib/missing-rpc-method";
 import { deleteDeployedAppRuntime } from "../../../src/lib/deployed-app-delete.server";
 import { findConnectionMethodEntry, getConnection, invokeConnectionMethod, listConnectionMethods, listConnections, listConnectionTools, testConnectionMethodEntry, verifyConnection } from "./connections-runtime";
 import { createPatch } from "diff";
@@ -4816,7 +4817,15 @@ class CodeModeToolsExecutor {
     const { workspaceId, userId } = this.ctx.props;
     const org = this.orgStub;
     // On v2 this is the run actor. camelRun only accepts confirmation answers from that actor.
-    if (!userId || !await org.canManageWorkspaceGuidance(userId, workspaceId)) {
+    let allowed;
+    try {
+      allowed = userId && await org.canManageWorkspaceGuidance(userId, workspaceId);
+    } catch (error) {
+      if (!isMissingRpcMethod(error, "canManageWorkspaceGuidance")) throw error;
+      const message = "Saving skills is briefly unavailable. Try again in a few minutes.";
+      return { success: false, cancelled: true, retryable: true, unavailable_reason: message, message };
+    }
+    if (!userId || !allowed) {
       const message = "Only admins can save workspace skills. Show the user the draft so an admin can add it in Settings → Workspace → Skills.";
       return { success: false, cancelled: true, unavailable_reason: message, message };
     }

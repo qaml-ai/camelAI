@@ -126,6 +126,17 @@ describe("save_workspace_skill", () => {
     expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
   });
 
+  it.each(["does not implement", "does not implement the method"])("fails closed when OrgDO %s canManageWorkspaceGuidance", async wording => {
+    const { props, org } = await setup();
+    const tools = binding({ ...props, preconfirmed: true, confirmedFingerprint: `create:${await draftHash()}` });
+    const stub = { canManageWorkspaceGuidance: async () => { throw new TypeError(`OrgDO ${wording} "canManageWorkspaceGuidance"`); } };
+    Object.assign(tools, { env: { ...env, ORG: { idFromName: (id: string) => id, get: () => stub } } });
+    const message = "Saving skills is briefly unavailable. Try again in a few minutes.";
+    expect(await tools.describeDestructiveConfirmation(tool, draft)).toBeNull();
+    expect(await tools.callTool(tool, draft)).toEqual({ success: false, cancelled: true, retryable: true, unavailable_reason: message, message });
+    expect(await org.listWorkspaceSkills(props.workspaceId)).toEqual([]);
+  });
+
   async function confirmedCall(role?: "admin" | "member") {
     const { props, org } = await setup();
     const owner = props.userId;

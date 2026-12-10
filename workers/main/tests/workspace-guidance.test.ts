@@ -6,7 +6,6 @@ import {
   type WorkspaceGuidanceResult,
 } from "../../../src/lib/workspace-skills";
 import { loadWorkspaceAgentGuidance, runtimeSystemPromptAppend } from "../src/agent-runtime/run-gates";
-import { hasInstalledWorkspaceGuidance } from "../src/agent-runtime/runtime-prompt";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { CodeModeToolsBinding } from "../src/code-mode-tools";
 import { createOrg, createWorkspace, type TestEnv } from "./test-helpers";
@@ -171,56 +170,6 @@ describe("workspace guidance storage", () => {
     expect(await revision()).toMatch(/^4:/);
     value(await org.deleteWorkspaceSkill(workspace, skill.id, actor));
     expect(await revision()).toBe(first!.replace(/^1:/, "5:"));
-    expect(hasInstalledWorkspaceGuidance(await revision())).toBe(true);
-    // Clearing everything leaves a numbered revision whose prompt is the base prompt.
-    const current = await org.getWorkspaceInstructions(workspace);
-    value(await org.setWorkspaceInstructions(workspace, "", actor, current.updatedAt));
-    const cleared = await revision();
-    expect(cleared).toMatch(/^6:/);
-    expect(hasInstalledWorkspaceGuidance(cleared)).toBe(false);
-  });
-
-  it("lets overlapping base-prompt writers complete cleanly and keeps unguided rows usable", async () => {
-    const { org, workspace, actor } = await setup();
-    const thread = await org.createThread(workspace, "First send and prewarm", actor);
-    await org.setThreadRuntimeAgent(thread.id, { agentId: "agent", model: null, keyScope: null });
-    const first = await org.beginGuidanceApply(thread.id, 0, false, null);
-    const second = await org.beginGuidanceApply(thread.id, null, false, null);
-    if (!first.proceed || !second.proceed) throw new Error("Expected two base-prompt writers");
-    expect((await org.getThreadRuntime(thread.id))?.configured?.workspaceGuidance).toBeUndefined();
-    expect(await org.endGuidanceApply(thread.id, first.ticket)).toEqual({ clean: true });
-    expect(await org.endGuidanceApply(thread.id, second.ticket)).toEqual({ clean: true });
-    const fallback = await org.beginGuidanceApply(thread.id, null);
-    expect(fallback.proceed).toBe(true);
-    expect((await org.getThreadRuntime(thread.id))?.configured?.workspaceGuidance).toBeUndefined();
-  });
-
-  it.each([true, false])("compares hashes for overlapping writers of the same generation (same hash: %s)", async same => {
-    const { org, workspace, actor } = await setup();
-    const { id } = await org.createThread(workspace, "Skill shadowing", actor);
-    const first = await org.beginGuidanceApply(id, 1, true, "1:before");
-    const second = await org.beginGuidanceApply(id, 1, true, same ? "1:before" : "1:after");
-    if (!first.proceed || !second.proceed) throw new Error("Expected both writers to begin");
-    expect(await org.endGuidanceApply(id, second.ticket)).toEqual({ clean: same });
-    expect(await org.endGuidanceApply(id, first.ticket)).toEqual({ clean: same });
-  });
-
-  it.each(["expiry", "generation"])("treats a live legacy %s ticket as an unknown revision", async shape => {
-    const { org, workspace, actor } = await setup();
-    const { id } = await org.createThread(workspace, "Upgrade during apply", actor);
-    await runInDurableObject(org, (_instance, state) => {
-      const expires = Date.now() + 60_000;
-      state.storage.kv.put("guidance-apply:" + id, { highest: 0, inFlight: {
-        old: shape === "expiry" ? expires : { revision: 0, expires, contended: false },
-      }, contended: false });
-    });
-    const writer = await org.beginGuidanceApply(id, 0, false, null);
-    if (!writer.proceed) throw new Error("Expected an overlapping writer");
-    expect(await org.endGuidanceApply(id, "old")).toEqual({ clean: false });
-    const sameRevision = await org.beginGuidanceApply(id, 0, false, null);
-    if (!sameRevision.proceed) throw new Error("Expected a base-prompt writer");
-    expect(await org.endGuidanceApply(id, sameRevision.ticket)).toEqual({ clean: true });
-    expect(await org.endGuidanceApply(id, writer.ticket)).toEqual({ clean: false });
   });
 
   it("expires abandoned applies after two minutes and treats a late completion as stale", async () => {
@@ -230,9 +179,9 @@ describe("workspace guidance storage", () => {
     if (!first.proceed) throw new Error("Expected a first ticket");
     await runInDurableObject(org, (_instance, state) => {
       const key = "guidance-apply:" + thread.id;
-      const apply = state.storage.kv.get<{ inFlight: Record<string, { expires: number }> }>(key)!;
-      expect(apply.inFlight[first.ticket].expires - Date.now()).toBeGreaterThan(119_000);
-      apply.inFlight[first.ticket].expires = Date.now() - 1;
+      const apply = state.storage.kv.get<{ inFlight: Record<string, number> }>(key)!;
+      expect(apply.inFlight[first.ticket] - Date.now()).toBeGreaterThan(119_000);
+      apply.inFlight[first.ticket] = Date.now() - 1;
       state.storage.kv.put(key, apply);
     });
     const second = await org.beginGuidanceApply(thread.id, 2);

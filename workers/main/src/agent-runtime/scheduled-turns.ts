@@ -6,9 +6,7 @@
  * report_automation_outcome is kept on the run in WorkspaceCronDO.
  */
 import type { ChatContextState, ChatEnv } from "../chat-thread/types.js";
-import { goalModeEnabled, RUNTIME_TOOL_PREFIX } from "../../../../src/lib/agent-runtime-shared.js";
-import { pauseGoalForOtherSender } from "./goal-mode.js";
-import { isPreSubmitRuntimeError } from "./run-gates.js";
+import { RUNTIME_TOOL_PREFIX } from "../../../../src/lib/agent-runtime-shared.js";
 import { runtimeApi } from "./runtime-api.js";
 import { v2AgentPath, v2Json, type V2Agent, type V2Run } from "./runtime-v2.js";
 import { directRuntimeRow, moveThreadForSend, type UnmovableReason } from "./thread-migration.js";
@@ -85,38 +83,29 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     userName: "Scheduler",
     userEmail: null,
   };
+  let row = await directRuntimeRow(env, request.orgId, request.threadId, { adopt: true });
+  if (!row) {
+    const moved = await moveThreadForSend(env, context);
+    if (!moved.row && moved.outcome.state === "readonly") return { status: "unmovable", reason: moved.outcome.reason };
+    row = moved.row;
+  }
+  if (!row) return null;
+  if (row.agentId && await agentRunning(env, row.agentId, row.runtimeVersion)) {
+    return { status: "busy", error: "Thread is busy with another run" };
+  }
   const pending: Promise<unknown>[] = [];
-  const input: Omit<Parameters<typeof startRuntimeTurn>[1], "row"> = {
+  const result = await startRuntimeTurn(env, {
     context,
+    row,
     sender: { userId: request.userId, userName: "Scheduler", userEmail: null },
     invocationText: request.invocationText ?? request.message,
     text: `<camelai system message>${RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION}</camelai system message>\n\n${request.message}`,
     clientMessageId: request.runId,
-    beforeSubmit: goalModeEnabled(env) ? submission => pauseGoalForOtherSender(env, context, request.userId, submission) : undefined,
     source: "scheduled prompt",
     // Only timed runs have cron frequency/count bounds; run-now counts.
     skipCamelCodeAllowance: request.trigger === "schedule",
     waitUntil: (promise) => { pending.push(promise); },
-  };
-  const backoff = [1000, 3000];
-  for (let attempt = 0; ; attempt++) {
-    let row = await directRuntimeRow(env, request.orgId, request.threadId, { adopt: true });
-    if (!row) {
-      const moved = await moveThreadForSend(env, context);
-      if (!moved.row && moved.outcome.state === "readonly") return { status: "unmovable", reason: moved.outcome.reason };
-      row = moved.row;
-    }
-    if (!row) return null;
-    if (row.agentId && await agentRunning(env, row.agentId, row.runtimeVersion)) {
-      return { status: "busy", error: "Thread is busy with another run" };
-    }
-    try {
-      const result = await startRuntimeTurn(env, { ...input, row });
-      await Promise.allSettled(pending);
-      return result.status === "accepted" ? { status: "accepted" } : { status: result.status, error: result.error };
-    } catch (error) {
-      if (!isPreSubmitRuntimeError(error) || attempt >= backoff.length) throw error;
-      await new Promise(resolve => setTimeout(resolve, backoff[attempt]));
-    }
-  }
+  });
+  await Promise.allSettled(pending);
+  return result.status === "accepted" ? { status: "accepted" } : { status: result.status, error: result.error };
 }

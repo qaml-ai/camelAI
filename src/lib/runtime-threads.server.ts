@@ -32,7 +32,7 @@ import { goalModeEnabled, requireSameOriginJson, runtimeReadProxyBase, startErro
 import { v2HistoryPage } from "../../workers/main/src/agent-runtime/v2-thread-read";
 
 export interface RuntimeThreadAccess {
-  role: OrgRole;
+  role?: OrgRole;
   env: ChatEnv;
   context: ChatContextState;
   sender: RuntimeThreadSender;

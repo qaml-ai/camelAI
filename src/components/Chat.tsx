@@ -1171,8 +1171,6 @@ function ChatBody({
   const lastAppliedErrorIdRef = useRef<string | null>(null);
   const pendingMessagesRef = useRef(pendingMessages);
   const acceptedPendingMessageIdsRef = useRef<Set<string>>(new Set());
-  const pendingAtTurnEndRef = useRef(new Set<string>());
-  const wasTurnBusyRef = useRef(false);
   const billingRefreshSequenceRef = useRef(0);
   const pendingThreadContextRef = useRef({
     workspaceId: resolvedWorkspaceId,
@@ -2271,10 +2269,10 @@ function ChatBody({
     [syncNormalDraftAfterSubmitted],
   );
 
-  const clearPendingDeliveryDraft = useCallback((settledId?: string) => {
+  const clearPendingDeliveryDraft = useCallback(() => {
     const pendingDraft =
       pendingDeliveryDraftRef.current ?? getStoredPendingDeliveryDraft();
-    if (!pendingDraft || (settledId !== undefined && settledId !== pendingDraft.clientMessageId)) {
+    if (!pendingDraft) {
       return;
     }
 
@@ -2282,13 +2280,15 @@ function ChatBody({
       // If multiple sends are in flight (sentDuringStreaming), only clear the
       // draft backup once the last turn completes — otherwise an earlier result
       // would delete the backup that a later, still-in-flight turn needs.
-      pendingDraftCountRef.current = settledId !== undefined ? 0 : Math.max(0, pendingDraftCountRef.current - 1);
+      pendingDraftCountRef.current = Math.max(
+        0,
+        pendingDraftCountRef.current - 1,
+      );
       if (pendingDraftCountRef.current > 0) {
         return;
       }
     }
 
-    if (pendingMessagesRef.current.some(message => (message.clientMessageId ?? message.id) === pendingDraft.clientMessageId)) return;
     pendingDeliveryDraftRef.current = null;
     syncNormalDraftAfterSubmitted(pendingDraft);
     removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
@@ -2390,30 +2390,6 @@ function ChatBody({
       }),
     [isPendingMessageAccepted],
   );
-
-  const settlePendingMessages = useCallback((remaining: Message[], runActive: boolean) => {
-    setPendingMessages(remaining);
-    setLoading(runActive || remaining.length > 0);
-    if (!runActive && remaining.length === 0) dispatchLocalThreadStatus(pendingThreadContextRef.current.threadId, "idle");
-  }, [setPendingMessages]);
-
-  const settleTurnEnd = useCallback((failed: boolean) => {
-    const remaining = getUnacceptedPendingUserMessages().filter(message => {
-      const id = message.clientMessageId ?? message.id;
-      if (!piChat.messages.some(echo => echo.role === "user" && (echo.clientMessageId ?? echo.id) === id)) return true;
-      markPendingDeliveryDraftAccepted(id);
-      return false;
-    });
-    pendingAtTurnEndRef.current = new Set(remaining.map(message => message.clientMessageId ?? message.id));
-    acceptedPendingMessageIdsRef.current.clear();
-    settlePendingMessages(remaining, false);
-    if (failed) {
-      if (remaining.length === 0) restorePendingDeliveryDraft();
-    } else {
-      clearPendingDeliveryDraft();
-    }
-  }, [clearPendingDeliveryDraft, getUnacceptedPendingUserMessages, markPendingDeliveryDraftAccepted,
-    piChat.messages, restorePendingDeliveryDraft, settlePendingMessages]);
 
   const failPendingMessageDelivery = useCallback(
     (message: unknown, options?: { preserveReady?: boolean }): boolean => {
@@ -2799,11 +2775,6 @@ function ChatBody({
           if (result.status === "accepted") {
             if (parseGoalCommand(content)) setAcceptedGoalThread(activeThreadId);
             markPendingDeliveryDraftAccepted(clientMessageId);
-            if (pendingAtTurnEndRef.current.delete(clientMessageId)) {
-              settlePendingMessages(getUnacceptedPendingUserMessages(), wasTurnBusyRef.current);
-              acceptedPendingMessageIdsRef.current.delete(clientMessageId);
-              clearPendingDeliveryDraft(clientMessageId);
-            }
             return;
           }
 
@@ -2841,8 +2812,7 @@ function ChatBody({
           }
         });
     },
-    [clearPendingDeliveryDraft, failPendingMessageDelivery, getUnacceptedPendingUserMessages,
-      markPendingDeliveryDraftAccepted, refreshCamelCodeAllowance, settlePendingMessages],
+    [failPendingMessageDelivery, markPendingDeliveryDraftAccepted, refreshCamelCodeAllowance],
   );
 
   // Version-skew check (src/lib/version-skew.ts): a stale bundle that just
@@ -2971,12 +2941,18 @@ function ChatBody({
       const shouldRefreshBillingAfterError =
         billingSource === "hosted" || isChatBillingOrCreditError(errorPayload);
       showChatError(errorPayload, errorContext);
-      settleTurnEnd(true);
+      // The stream ends on error; the hook's isStreaming clears itself. Just
+      // release the composer and pending queue here.
+      setLoading(false);
+      acceptedPendingMessageIdsRef.current.clear();
+      setPendingMessages([]);
+      if (id) dispatchLocalThreadStatus(id, "idle");
       if (id && shouldRefreshBillingAfterError) {
         refreshBillingCreditStatusAfterTurn(
           `${id}:billing-error:${Date.now()}`,
         );
       }
+      restorePendingDeliveryDraft();
       isAutoCompactingRef.current = false;
       compactingPriorMessageIdRef.current = null;
       setCompactingPriorMessageId(null);
@@ -2986,8 +2962,9 @@ function ChatBody({
     [
       threadId,
       showChatError,
-      settleTurnEnd,
+      setPendingMessages,
       refreshBillingCreditStatusAfterTurn,
+      restorePendingDeliveryDraft,
       clearManualCompactionQueue,
     ],
   );
@@ -3192,6 +3169,7 @@ function ChatBody({
     isStreaming ||
     piChat.status === "submitted" ||
     piChat.status === "streaming";
+  const wasTurnBusyRef = useRef(false);
   useEffect(() => {
     const wasBusy = wasTurnBusyRef.current;
     wasTurnBusyRef.current = isTurnBusy;
@@ -3201,8 +3179,11 @@ function ChatBody({
     }
     if (!wasBusy) return;
     const id = pendingThreadContextRef.current.threadId;
-    settleTurnEnd(false);
+    acceptedPendingMessageIdsRef.current.clear();
+    setPendingMessages([]);
+    if (id) dispatchLocalThreadStatus(id, "idle");
     completeActiveManualCompaction();
+    clearPendingDeliveryDraft();
     if (id) {
       billingRefreshSequenceRef.current += 1;
       refreshCamelCodeAllowance();
@@ -3210,12 +3191,15 @@ function ChatBody({
         `${id}:turn:${billingRefreshSequenceRef.current}`,
       );
     }
+    if (getUnacceptedPendingUserMessages().length === 0) setLoading(false);
   }, [
     isTurnBusy,
-    settleTurnEnd,
+    setPendingMessages,
     completeActiveManualCompaction,
+    clearPendingDeliveryDraft,
     refreshBillingCreditStatusAfterTurn,
     refreshCamelCodeAllowance,
+    getUnacceptedPendingUserMessages,
   ]);
 
   useEffect(() => {

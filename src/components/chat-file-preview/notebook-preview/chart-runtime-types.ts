@@ -23,26 +23,6 @@ export interface PlotlyWindow extends Window {
   Plotly?: PlotlyApi;
 }
 
-export interface VegaLiteWindow extends Window {
-  vega?: unknown;
-  vegaLite?: unknown;
-  vegaEmbed?: (
-    element: HTMLElement,
-    spec: Record<string, unknown>,
-    options?: Record<string, unknown>
-  ) => Promise<VegaEmbedResult>;
-}
-
-export interface VegaView {
-  resize: () => VegaView | void;
-  runAsync?: () => Promise<unknown>;
-  finalize?: () => void;
-}
-
-export interface VegaEmbedResult {
-  view?: VegaView;
-}
-
 export interface PdfImageAsset {
   src: string;
   width: number;

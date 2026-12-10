@@ -81,14 +81,14 @@ function safeParseBanRecord(raw: string | null): BanRecord | null {
 }
 
 export async function getUserBanById(
-  kv: KVNamespace,
+  kv: Pick<KVNamespace, "get">,
   userId: string,
 ): Promise<BanRecord | null> {
   return safeParseBanRecord(await kv.get(getUserBanIdKey(userId)));
 }
 
 export async function getUserBanByEmail(
-  kv: KVNamespace,
+  kv: Pick<KVNamespace, "get">,
   email: string | null | undefined,
 ): Promise<BanRecord | null> {
   const normalized = normalizeBanEmail(email);
@@ -97,14 +97,14 @@ export async function getUserBanByEmail(
 }
 
 export async function getOrgBanById(
-  kv: KVNamespace,
+  kv: Pick<KVNamespace, "get">,
   orgId: string,
 ): Promise<BanRecord | null> {
   return safeParseBanRecord(await kv.get(getOrgBanIdKey(orgId)));
 }
 
 export async function getOrgBanBySlug(
-  kv: KVNamespace,
+  kv: Pick<KVNamespace, "get">,
   slug: string | null | undefined,
 ): Promise<BanRecord | null> {
   const normalized = normalizeBanSlug(slug);
@@ -113,7 +113,7 @@ export async function getOrgBanBySlug(
 }
 
 export async function isUserBanned(
-  kv: KVNamespace,
+  kv: Pick<KVNamespace, "get">,
   identifiers: {
     userId?: string | null;
     email?: string | null;
@@ -128,7 +128,7 @@ export async function isUserBanned(
 }
 
 export async function isOrgBanned(
-  kv: KVNamespace,
+  kv: Pick<KVNamespace, "get">,
   identifiers: {
     orgId?: string | null;
     slug?: string | null;

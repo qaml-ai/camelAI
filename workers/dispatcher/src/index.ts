@@ -26,15 +26,20 @@ import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
 import type { UserAppCostControlsEnv } from '../../main/src/user-app-cost-controls-policy';
 
 import {
-  getDispatcherSession,
   createDispatcherSession,
+  getDispatcherSession,
   validateAndConsumeAuthToken,
-  validateWorkerSessionForOrg,
   sanitizeWorkerAuthReturnPath,
   saveWorkerAuthReturnPath,
+  peekWorkerAuthReturnPath,
+  saveWorkerAuthBrowserBinding,
+  matchesWorkerAuthBrowserBinding,
+  getWorkerAuthBrowserNonce,
+  deriveDispatcherSessionId,
+  LEGACY_DISPATCHER_SESSION_COOKIE,
+  WORKER_AUTH_NONCE_COOKIE,
   consumeWorkerAuthReturnPath,
   isWorkerAuthCallbackOriginValid,
-  destroyDispatcherSession,
   createAuthState,
   DISPATCHER_SESSION_COOKIE,
 } from '../../main/src/worker-auth';
@@ -44,11 +49,18 @@ import {
   isSelfhostPublishingMode,
   type WorkerAccessInfo,
 } from './access-control';
-import { resolveAppPublicAccess, withAppAccessTimeout } from './public-access';
-import { makeRevocablePublicResponse } from './revocable-response';
+import { resolveCustomDomainRoute, customDomainFailureResponse } from './custom-domain-route';
+import { resolveAppPublicAccess, resolveRegistryScriptName, withAppAccessTimeout } from './public-access';
+import { checkMemberAdmission, checkPreviewAdmission } from './private-access';
+import { isSameOriginCredentialedRequest } from './app-request-origin';
+import {
+  makeRevocablePublicResponse, makeRevocableResponse,
+  APP_PRIVATE_ACCESS_RECHECK_MS, APP_PRIVATE_LIVE_CONNECTION_MAX_MS, APP_PRIVATE_ACCESS_RECHECK_TIMEOUT_MS,
+} from './revocable-response';
 import { APP_PUBLIC_ACCESS_CONFIRMATION_TTL_MS, APP_SESSION_VALIDATION_TIMEOUT_MS } from '../../main/src/app-public-access';
 import {
   errorResponse,
+  error403Page,
   error404Page,
   error500Page,
   error503Page,
@@ -58,16 +70,22 @@ import { getSessionCookieName } from '../../main/src/cookies';
 import { APP_PREVIEW_COOKIE, verifyAppPreviewToken } from '../../main/src/app-preview-token';
 import type { OrgDO, UserDO } from '../../main/src/auth';
 import type { WorkerLogsDO } from '../../main/src/worker-logs-do';
+import { appStorageInstanceId } from '../../main/src/dynamic-worker-registry';
 import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker';
 import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
 import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
 import { recordObservabilityEvent } from '../../main/src/observability';
+import { kvBindingProps } from '../../main/src/kv-virtual-namespace';
+import { camelRunBindingProps } from '../../main/src/camelrun-app-routes';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
   type SelfhostWorkerRecord,
 } from '../../main/src/selfhost-worker-registry';
 import {
+  PLATFORM_DISPATCH_HEADERS,
+  PLATFORM_DISPATCH_WORKSPACE_HEADER,
+  PLATFORM_DISPATCH_INSTANCE_HEADER,
   PLATFORM_DISPATCH_SCRIPT_HEADER,
   PLATFORM_DISPATCH_SCRIPT_NAME_HEADER,
 } from '../../main/src/workspace-app-fetcher.js';
@@ -104,6 +122,7 @@ export {
 } from './dynamic/service-proxies';
 
 interface Env extends UserAppCostControlsEnv {
+  CUSTOM_DOMAIN_REGISTRY_MODE?: string;
   /** Tier quotas are enforced only by an explicit production/runtime opt-in. */
   APP_TIER_QUOTA_MODE?: string;
   APP_TIER_QUOTA_ENFORCE_LIMITS?: string;
@@ -136,7 +155,9 @@ interface Env extends UserAppCostControlsEnv {
   /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;
-  // Set to "true" to skip all auth checks (local development only)
+  // Set to "true" to skip all auth checks: only in a local `wrangler dev` .dev.vars or an
+  // isolated smoke config. No committed dispatcher config may set it, since every one
+  // binds a shared registry (tests/dispatcher-skip-auth-config.test.ts).
   SKIP_AUTH?: string;
   MAIN_APP_URL?: string;
   CF_ACCOUNT_ID?: string;
@@ -329,7 +350,7 @@ function addVirtualServiceBinding(
   }
   if (entrypoint === 'KVVirtualNamespace') {
     if (!exports.KVVirtualNamespace) throw new Error('KVVirtualNamespace is not exported');
-    result[binding.name] = exports.KVVirtualNamespace({ props });
+    result[binding.name] = exports.KVVirtualNamespace({ props: kvBindingProps(props) });
     return;
   }
   if (entrypoint === 'AssetsVirtualBinding') {
@@ -354,7 +375,7 @@ function addVirtualServiceBinding(
   }
   if (binding.name === 'CAMELRUN' && entrypoint === 'CamelRunAppService') {
     if (!exports.DynamicCamelRunService) throw new Error('DynamicCamelRunService is not exported');
-    result[binding.name] = exports.DynamicCamelRunService({ props });
+    result[binding.name] = exports.DynamicCamelRunService({ props: camelRunBindingProps(props) });
     return;
   }
   if (entrypoint === 'CamelAiService') {
@@ -676,6 +697,29 @@ async function fetchSelfhostStaticAsset(
   return response.status === 404 ? null : response;
 }
 
+const SELFHOST_EXPECTED_WORKSPACE_HEADER = 'x-camelai-selfhost-expected-workspace';
+const SELFHOST_EXPECTED_INSTANCE_HEADER = 'x-camelai-selfhost-expected-instance';
+
+/** The workspace and app instance the dispatcher authorized a request for. */
+export interface AuthorizedAppInstance {
+  workspaceId: string;
+  appInstanceId: string | null;
+}
+
+/**
+ * Whether the self-host record the runner loaded by name is not the app the
+ * dispatcher authorized: the name may have been taken by another workspace
+ * between the dispatcher's check and this load. Records written before they
+ * carried an instance are matched by workspace.
+ */
+export function selfhostRecordMismatch(record: SelfhostWorkerRecord, headers: Headers): boolean {
+  const workspace = headers.get(SELFHOST_EXPECTED_WORKSPACE_HEADER);
+  if (workspace !== null && record.workspaceId !== workspace) return true;
+  const instance = headers.get(SELFHOST_EXPECTED_INSTANCE_HEADER);
+  const recordInstance = (record as { appInstanceId?: string | null }).appInstanceId;
+  return instance !== null && recordInstance !== undefined && (recordInstance ?? '') !== instance;
+}
+
 async function loadSelfhostRecord(env: Env, appId: string): Promise<SelfhostWorkerRecord | null> {
   const stored = await env.APP_KV.get(selfhostWorkerKey(appId));
   if (!stored) return null;
@@ -818,6 +862,12 @@ export class SelfhostAppRunner extends DurableObject<Env> {
         headers: { 'x-camelai-selfhost-runner-error': 'worker_not_found' },
       });
     }
+    if (selfhostRecordMismatch(record, request.headers)) {
+      return new Response('This app was replaced', {
+        status: 409,
+        headers: { 'x-camelai-selfhost-runner-error': 'worker_replaced', 'Cache-Control': 'no-store' },
+      });
+    }
 
     const assetResponse = await fetchSelfhostStaticAsset(this.ctx.exports, request, url, record);
     if (assetResponse) return assetResponse;
@@ -825,6 +875,8 @@ export class SelfhostAppRunner extends DurableObject<Env> {
     const worker = loadSelfhostWorker(this.ctx.exports, this.env, record);
     const headers = new Headers(request.headers);
     headers.delete('x-camelai-selfhost-app-id');
+    headers.delete(SELFHOST_EXPECTED_WORKSPACE_HEADER);
+    headers.delete(SELFHOST_EXPECTED_INSTANCE_HEADER);
     return worker.getEntrypoint().fetch(new Request(request, { headers }));
   }
 
@@ -957,13 +1009,15 @@ function appendCurrentPort(url: URL, hostname: string): string {
   return url.port ? `${hostname}:${url.port}` : hostname;
 }
 
+/** The app origin a request reached, as sign-in callbacks and session checks both compute it. */
+function requestAppOrigin(url: URL, hostname: string): string {
+  return `${url.protocol}//${appendCurrentPort(url, hostname)}`;
+}
+
 function preparePlatformDispatchRequest(request: Request): Request {
   const url = new URL(request.url);
   const headers = new Headers(request.headers);
-  for (const name of [
-    PLATFORM_DISPATCH_SCRIPT_HEADER,
-    PLATFORM_DISPATCH_SCRIPT_NAME_HEADER,
-  ]) {
+  for (const name of PLATFORM_DISPATCH_HEADERS) {
     headers.delete(name);
   }
   const host = url.port ? `${url.hostname}:${url.port}` : url.hostname;
@@ -1128,37 +1182,12 @@ export function createSessionCookie(
   ].join('; ');
 }
 
+function sessionCookieMaxAge(expiresAt: number | null): number {
+  return expiresAt === null ? SESSION_MAX_AGE : Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
+}
+
 // Auth callback route
 const AUTH_CALLBACK_PATH = '/__chiridion_auth/callback';
-
-/**
- * Resolve an exact custom domain hostname to a worker route.
- */
-async function resolveCustomDomainRoute(
-  env: Env,
-  hostname: string
-): Promise<{ scriptName: string; orgSlug: string; dispatchScriptName: string } | null> {
-  const kvData = await env.APP_KV.get(`custom_domain_host:${hostname}`);
-  if (!kvData) return null;
-
-  try {
-    const data = JSON.parse(kvData) as {
-      org_slug: string;
-      script_name: string;
-      dispatch_script_name?: string;
-    };
-    const dispatchScriptName = data.dispatch_script_name ?? `${data.script_name}--${data.org_slug}`;
-    console.log(`[dispatcher] Custom domain route: ${hostname} -> ${dispatchScriptName}`);
-    return {
-      scriptName: data.script_name,
-      orgSlug: data.org_slug,
-      dispatchScriptName,
-    };
-  } catch (e) {
-    console.error(`[dispatcher] Error parsing custom domain host data for ${hostname}:`, e);
-  }
-  return null;
-}
 
 async function fetchPlatformWorkspaceApp(
   request: Request,
@@ -1173,13 +1202,33 @@ async function fetchPlatformWorkspaceApp(
   const forwardedRequest = preparePlatformDispatchRequest(request);
 
   if (dispatchScriptName && scriptName) {
-    return dispatchToWorker(
-      forwardedRequest,
-      env,
-      ctx,
-      dispatchScriptName,
-      scriptName,
-    );
+    const workspace = request.headers.get(PLATFORM_DISPATCH_WORKSPACE_HEADER);
+    const instance = request.headers.get(PLATFORM_DISPATCH_INSTANCE_HEADER);
+    let accessInfo: WorkerAccessInfo | null = null;
+    if (workspace !== null || instance !== null) {
+      try {
+        accessInfo = await getWorkerAccessInfo(env.APP_KV, dispatchScriptName);
+        const row = accessInfo && resolveRegistryScriptName(dispatchScriptName, accessInfo) === scriptName
+          ? await env.ORG.get(env.ORG.idFromName(accessInfo.org_id)).getWorkerScript(scriptName)
+          : null;
+        if (!accessInfo || !row || workspace !== row.workspace_id || instance !== (row.app_instance_id ?? '')
+          || instance !== (accessInfo.app_instance_id ?? '')) {
+          return Response.json({ error: 'This app was replaced or removed. Look it up again.' }, {
+            status: 409, headers: { 'Cache-Control': 'no-store' },
+          });
+        }
+      } catch (error) {
+        console.error('[dispatcher] Workspace app binding check failed:', error);
+        return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+      }
+    } else {
+      // Remove this compatibility path once unbound fetches from older main Workers reach zero.
+      recordObservabilityEvent(env, { event: 'platform_app_fetch_unbound', component: 'dispatcher', sampleIndex: dispatchScriptName });
+    }
+    const authorized = accessInfo && workspace !== null
+      ? { workspaceId: workspace, appInstanceId: instance || null }
+      : undefined;
+    return dispatchToWorker(forwardedRequest, env, ctx, dispatchScriptName, scriptName, accessInfo ?? undefined, authorized);
   }
 
   const route = parseWorkerRoute(hostname, env);
@@ -1193,14 +1242,20 @@ async function fetchPlatformWorkspaceApp(
     );
   }
 
-  const customDomainRoute = await resolveCustomDomainRoute(env, hostname);
-  if (customDomainRoute) {
+  const customDomainRoute = await resolveCustomDomainRoute(env, hostname, ctx);
+  if (customDomainRoute.kind === 'refused' || customDomainRoute.kind === 'unavailable') return customDomainFailureResponse(customDomainRoute);
+  if (customDomainRoute.kind === 'route') {
+    // Self-host runners resolve the app themselves, without a `script:` record.
+    if (customDomainRoute.accessInfo === null && !isSelfhostPublishingMode(env)) {
+      return Response.json({ error: 'Not found' }, { status: 404 });
+    }
     return dispatchToWorker(
       forwardedRequest,
       env,
       ctx,
       customDomainRoute.dispatchScriptName,
       customDomainRoute.scriptName,
+      customDomainRoute.accessInfo ?? undefined,
     );
   }
 
@@ -1251,13 +1306,14 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
 
     // Not a known *.camelai.app or *.apps.camelai.dev hostname — try custom domain zone lookup
     // Look up exact custom hostname in KV
-    const customDomainRoute = await resolveCustomDomainRoute(env, hostname);
-    if (customDomainRoute) {
-      const { scriptName, orgSlug, dispatchScriptName } = customDomainRoute;
+    const customDomainRoute = await resolveCustomDomainRoute(env, hostname, ctx);
+    if (customDomainRoute.kind === 'refused' || customDomainRoute.kind === 'unavailable') return customDomainFailureResponse(customDomainRoute);
+    if (customDomainRoute.kind === 'route') {
+      const { scriptName, orgSlug, dispatchScriptName, accessInfo } = customDomainRoute;
       if (url.pathname === AUTH_CALLBACK_PATH) {
         return handleAuthCallback(request, env, scriptName, orgSlug, dispatchScriptName);
       }
-      return handleWorkerRequest(request, env, ctx, scriptName, dispatchScriptName);
+      return handleWorkerRequest(request, env, ctx, scriptName, dispatchScriptName, { accessInfo });
     }
 
     // Default response for apex domain or unknown hostname
@@ -1300,9 +1356,32 @@ export async function handleAuthCallback(
     return new Response('Missing token or state parameter', { status: 400 });
   }
 
+  const appOrigin = requestAppOrigin(url, hostname);
+  function callbackRedirect(path: string | null): Response {
+    const target = new URL(sanitizeWorkerAuthReturnPath(path, AUTH_CALLBACK_PATH) ?? '/', appOrigin);
+    return new Response(null, { status: 302, headers: {
+      Location: target.origin === new URL(appOrigin).origin ? target.href : new URL('/', appOrigin).href,
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    } });
+  }
+  const nonce = getCookieValue(request.headers.get('Cookie'), WORKER_AUTH_NONCE_COOKIE);
+  if (!nonce || !await matchesWorkerAuthBrowserBinding(env.APP_KV, state, nonce)) {
+    return callbackRedirect(await peekWorkerAuthReturnPath(env.APP_KV, state));
+  }
+
   // Validate and consume the one-time token
+  const sessionId = await deriveDispatcherSessionId(token, nonce);
   const tokenData = await validateAndConsumeAuthToken(env.APP_KV, token);
   if (!tokenData) {
+    // This browser already redeemed the grant (a retried or concurrent
+    // callback): the session derived from grant and nonce exists.
+    const redeemed = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid: false });
+    if (redeemed?.app_origin === appOrigin && redeemed.org_id) {
+      const response = callbackRedirect(await peekWorkerAuthReturnPath(env.APP_KV, state));
+      response.headers.append('Set-Cookie', createSessionCookie(sessionId, sessionCookieMaxAge(redeemed.expires_at)));
+      return response;
+    }
     return new Response('Invalid or expired token', { status: 400 });
   }
 
@@ -1319,40 +1398,36 @@ export async function handleAuthCallback(
     return new Response('Callback origin mismatch', { status: 400 });
   }
 
-  // Create dispatcher session
-  const { sessionId } = await createDispatcherSession(env.SESSIONS, {
-    user_id: tokenData.user_id,
-    org_id: tokenData.org_id,
-    auth_source: tokenData.auth_source,
-    user_email: tokenData.user_email,
-    expires_at: tokenData.expires_at,
-    sso_connection_id: tokenData.sso_connection_id,
-    sso_config_version: tokenData.sso_config_version,
-  });
-  const cookieMaxAge = tokenData.expires_at === null
-    ? SESSION_MAX_AGE
-    : Math.max(1, Math.ceil((tokenData.expires_at - Date.now()) / 1000));
+  // Create the dispatcher session for this app origin. Its id derives from the
+  // grant and this browser's nonce, so a grant yields one session however
+  // often this browser redeems it.
+  try {
+    await createDispatcherSession(env.SESSIONS, {
+      user_id: tokenData.user_id,
+      org_id: tokenData.org_id,
+      app_origin: appOrigin,
+      created_at: tokenData.created_at,
+      auth_source: tokenData.auth_source,
+      user_email: tokenData.user_email,
+      expires_at: tokenData.expires_at,
+      sso_connection_id: tokenData.sso_connection_id,
+      sso_config_version: tokenData.sso_config_version,
+    }, { sessionId });
+  } catch (error) {
+    // KV takes one write per key per second: a concurrent redemption of this
+    // grant in this browser may have written the same session already.
+    const existing = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid: false });
+    if (!existing || existing.user_id !== tokenData.user_id || existing.app_origin !== appOrigin) throw error;
+  }
+  const cookieMaxAge = sessionCookieMaxAge(tokenData.expires_at);
 
   // Return to the page that started sign-in (same-origin path+query only),
-  // falling back to the app root.
-  const returnPath = sanitizeWorkerAuthReturnPath(
-    await consumeWorkerAuthReturnPath(env.APP_KV, state),
-    AUTH_CALLBACK_PATH,
-  ) ?? '/';
-  const appOrigin = `${url.protocol}//${appendCurrentPort(url, hostname)}`;
-  const redirectUrl = new URL(returnPath, appOrigin);
-  if (redirectUrl.origin !== new URL(appOrigin).origin) {
-    redirectUrl.href = new URL('/', appOrigin).href;
-  }
-
-  // Redirect with session cookie
-  return new Response(null, {
-    status: 302,
-    headers: {
-      'Location': redirectUrl.toString(),
-      'Set-Cookie': createSessionCookie(sessionId, cookieMaxAge),
-    },
-  });
+  // falling back to the app root. The browser binding stays until it expires,
+  // so a retried callback from this browser gets the session it created.
+  const response = callbackRedirect(await consumeWorkerAuthReturnPath(env.APP_KV, state));
+  response.headers.append('Set-Cookie', createSessionCookie(sessionId, cookieMaxAge));
+  response.headers.append('Set-Cookie', `${LEGACY_DISPATCHER_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
+  return response;
 }
 
 /**
@@ -1364,21 +1439,22 @@ export async function handleWorkerRequest(
   ctx: ExecutionContext,
   scriptName: string,
   dispatchScriptName: string,
+  verified?: { accessInfo: WorkerAccessInfo | null },
 ): Promise<Response> {
   const url = new URL(request.url);
   const hostname = getRequestHostname(request, url);
 
   // Skip all auth checks in local development mode
-  if (env.SKIP_AUTH === 'true') {
+  if (env.SKIP_AUTH === 'true' && verified?.accessInfo !== null) {
     console.log(`[dispatcher] SKIP_AUTH enabled, dispatching directly to: ${dispatchScriptName}`);
-    return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName);
+    return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, verified?.accessInfo);
   }
 
   const cookieHeader = request.headers.get('Cookie');
 
   let accessInfo: WorkerAccessInfo | null = null;
   try {
-    accessInfo = await getWorkerAccessInfo(env.APP_KV, dispatchScriptName);
+    accessInfo = verified ? verified.accessInfo : await getWorkerAccessInfo(env.APP_KV, dispatchScriptName);
   } catch (e) {
     console.error(`[dispatcher] Error getting worker access info: ${e}`);
     return errorResponse(error503Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
@@ -1400,48 +1476,128 @@ export async function handleWorkerRequest(
     return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
   }
 
-  // Private worker - an agent's browser testing this app carries a
-  // short-lived preview token minted by the main worker for exactly this app
-  // (see app-preview-token.ts). It admits only this app, only until it
-  // expires, and is stripped before the request reaches the app.
+  // Private admission is checked against OrgDO's row for the exact registry
+  // key and the app instance this record executes.
+  const registryScriptName = resolveRegistryScriptName(dispatchScriptName, accessInfo);
+  const app = {
+    origin: requestAppOrigin(url, hostname),
+    orgId: accessInfo.org_id,
+    scriptName: registryScriptName,
+    expectedInstanceId: accessInfo.app_instance_id ?? null,
+  };
   const previewToken = getCookieValue(cookieHeader, APP_PREVIEW_COOKIE);
-  if (previewToken) {
-    const claims = await verifyAppPreviewToken(env.TOKEN_SIGNING_SECRET, previewToken, {
-      app: dispatchScriptName,
-      org: accessInfo.org_id,
-    });
-    if (claims) {
-      return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
-    }
-  }
-
-  // Private worker - check session
+  const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
+  // Sibling apps share a site, so SameSite cookies reach this host from their
+  // pages too: a cookie admits an unsafe request or a WebSocket only from this
+  // origin. Refused credentials are not used at all; a public app still
+  // serves the request anonymously.
+  const crossOriginRefused = (previewToken !== null || dispatcherSessionId !== null) && !isSameOriginCredentialedRequest(request);
   // Only a navigation (a page, an iframe, a top-level form post) can follow the
   // sign-in redirect. fetch/XHR/EventSource get a 401 instead, with no KV writes:
   // N open tabs polling after a session expiry would otherwise mint N sign-in
   // states per poll and still fail as an opaque cross-origin redirect. Older
   // browsers omit Sec-Fetch-Mode, including on form posts that accept HTML.
   const canRedirectToAuth = isAppNavigation(request);
-  const dispatcherSessionId = getCookieValue(cookieHeader, DISPATCHER_SESSION_COOKIE);
-
   let sessionCheckFailed = false;
-  if (dispatcherSessionId) {
-    const orgId = accessInfo.org_id;
-    const validate = async () => {
-      const session = await getDispatcherSession(env.SESSIONS, dispatcherSessionId, {
-        deleteInvalid: canRedirectToAuth,
-      });
-      if (!session || session.org_id !== orgId) return false;
-      if (await validateWorkerSessionForOrg(env, session, orgId)) return true;
-      if (canRedirectToAuth) await destroyDispatcherSession(env.SESSIONS, dispatcherSessionId);
+  let memberDenial: string | null = null;
+
+  function record(operation: 'member' | 'preview' | 'lease', status: string) {
+    recordObservabilityEvent(env, {
+      event: 'app_private_access_check', component: 'dispatcher', operation, status,
+      orgId: app.orgId, sampleIndex: dispatchScriptName,
+    });
+  }
+
+  // A privately admitted response that can outlive its check (WebSocket,
+  // stream, partial download) holds a lease on the credential and app instance
+  // that admitted it: rechecked every 30 s, revoked when it stops admitting.
+  async function dispatchPrivate(
+    authorized: AuthorizedAppInstance, stillAuthorized: () => Promise<boolean>, expiresAt = Infinity,
+  ) {
+    const recheck = async () => {
+      try {
+        if (await withAppAccessTimeout(stillAuthorized(), APP_PRIVATE_ACCESS_RECHECK_TIMEOUT_MS)) return true;
+      } catch { /* A failed or timed-out recheck revokes this lease. */ }
+      record('lease', 'revoked');
       return false;
     };
+    let confirmedAt = Date.now();
+    const response = await dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo!, authorized);
+    // An app can take longer than a lease, or than the credential lives, to
+    // return its headers: confirm again before releasing them.
+    if (Date.now() - confirmedAt >= APP_PRIVATE_ACCESS_RECHECK_MS || Date.now() >= expiresAt) {
+      const checkedAt = Date.now();
+      if (!(await recheck())) {
+        if (response.webSocket) {
+          response.webSocket.accept();
+          response.webSocket.close(1008, 'Access to this app ended');
+        } else if (response.body) {
+          ctx?.waitUntil?.(response.body.cancel().catch(() => {}));
+        }
+        return Response.json({ error: 'No access to this app' }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+      }
+      confirmedAt = checkedAt;
+    }
+    return makeRevocableResponse(response, recheck, {
+      method: request.method,
+      confirmedAt,
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : undefined,
+      recheckMs: APP_PRIVATE_ACCESS_RECHECK_MS,
+      maxLifetimeMs: APP_PRIVATE_LIVE_CONNECTION_MAX_MS,
+      revokedReason: 'Access to this app ended',
+    });
+  }
+
+  // An agent's browser testing this app carries a short-lived preview token
+  // minted by the main worker for exactly this app, workspace and instance
+  // (see app-preview-token.ts). It is stripped before the request reaches the app.
+  if (previewToken && !crossOriginRefused) {
     try {
-      if (await withAppAccessTimeout(validate(), APP_SESSION_VALIDATION_TIMEOUT_MS)) {
-        return dispatchToWorker(request, env, ctx, dispatchScriptName, scriptName, accessInfo);
+      const claims = await verifyAppPreviewToken(env.TOKEN_SIGNING_SECRET, previewToken, {
+        app: dispatchScriptName, org: app.orgId,
+      });
+      if (claims) {
+        const check = () => checkPreviewAdmission(env, app, claims);
+        const result = await withAppAccessTimeout(check(), APP_SESSION_VALIDATION_TIMEOUT_MS);
+        if (result === 'allowed' && claims.exp > Date.now()) {
+          return dispatchPrivate(
+            { workspaceId: claims.ws, appInstanceId: app.expectedInstanceId },
+            async () => claims.exp > Date.now() && await check() === 'allowed',
+            claims.exp,
+          );
+        }
+        if (result !== 'allowed') record('preview', result);
       }
     } catch (error) {
-      console.error(`[dispatcher] Failed to revalidate private-app session: ${error}`);
+      console.error('[dispatcher] Failed to validate app preview:', error);
+      record('preview', 'unavailable');
+      sessionCheckFailed = true;
+    }
+  }
+
+  // A signed-in person: validateWorkerSessionForApp (session, bans, org
+  // membership, then access to the app's workspace). A valid session without
+  // access gets a 403, never the sign-in redirect it would just loop through.
+  if (dispatcherSessionId && !crossOriginRefused) {
+    const check = (deleteInvalid: boolean) => checkMemberAdmission(env, app, dispatcherSessionId, deleteInvalid);
+    try {
+      const result = await withAppAccessTimeout(check(canRedirectToAuth), APP_SESSION_VALIDATION_TIMEOUT_MS);
+      if (result.allowed) {
+        const authorized = { workspaceId: result.workspaceId, appInstanceId: result.appInstanceId };
+        // A session with an absolute expiry (SSO) ends its responses then, not at the next recheck.
+        return dispatchPrivate(authorized, async () => (await check(false)).allowed, result.expiresAt ?? Infinity);
+      }
+      if (result.reason === 'instance_changed') {
+        record('member', result.reason);
+        sessionCheckFailed = true;
+      } else if (result.reason !== 'invalid_session') {
+        // Recorded only if it ends in a 403: a public app still serves this
+        // person anonymously, under the public lease.
+        memberDenial = result.reason;
+      }
+    } catch (error) {
+      console.error('[dispatcher] Failed to revalidate private-app session:', error);
+      record('member', 'unavailable');
       sessionCheckFailed = true;
     }
   }
@@ -1472,6 +1628,19 @@ export async function handleWorkerRequest(
     return response;
   }
 
+  if (crossOriginRefused) {
+    return Response.json({ error: 'Invalid request origin' }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (memberDenial) {
+    record('member', memberDenial);
+    if (!canRedirectToAuth) {
+      return Response.json({ error: 'No access to this app' }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const response = errorResponse(error403Page(getMainAppUrl(hostname, env.MAIN_APP_URL)));
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  }
+
   if (!canRedirectToAuth) {
     return Response.json({ error: 'Sign in required' }, {
       status: 401,
@@ -1483,7 +1652,7 @@ export async function handleWorkerRequest(
   // dispatcher session for this app host. App hosts never see the main
   // session cookie (it is a host-only __Host- cookie on the main origin), on
   // *.apps.camelai.dev as on *.camelai.app and custom domains.
-  return redirectToAuth(env, url, hostname, scriptName, accessInfo.org_id);
+  return redirectToAuth(env, url, hostname, scriptName, app.orgId, registryScriptName, cookieHeader);
 }
 
 function quarantinedAppResponse(
@@ -1500,8 +1669,10 @@ function quarantinedAppResponse(
 }
 
 async function authenticateAgentToolRequest(
-  env: Env, request: Request, headers: Headers, appId: string, orgId: string,
+  env: Env, request: Request, headers: Headers, appId: string, resolvedAccess: WorkerAccessInfo,
 ): Promise<Response | null> {
+  const orgId = resolvedAccess.org_id;
+  const appInstanceId = appStorageInstanceId(resolvedAccess);
   const startedAt = Date.now();
   const token = /^Bearer +([^\s,]+)$/i.exec(headers.get('Authorization') ?? '')?.[1];
   let result: AppAgentToolVerification | { ok: false; reason: 'missing_token' | 'broker_unavailable' };
@@ -1514,7 +1685,8 @@ async function authenticateAgentToolRequest(
       // The broker constructs this DTO from JSON. The Workers RPC types cannot
       // infer serializability for AgentToolIdentity.context's unknown values.
       result = materializeRpcResult<AppAgentToolVerification>(await awaitRpc(env.MAIN_APP_BROKER.verifyAppAgentToolCall({
-        token, url: request.url, appId, orgId,
+        token, url: request.url, appId, orgId, appRegistration: resolvedAccess.app_instance_id ?? null,
+        ...(appInstanceId ? { appInstanceId } : {}),
       })));
     } catch {
       result = { ok: false, reason: 'broker_unavailable' };
@@ -1552,6 +1724,7 @@ async function dispatchToWorker(
   dispatchScriptName: string,
   userFacingScriptName: string,
   accessInfo?: WorkerAccessInfo,
+  authorized?: AuthorizedAppInstance,
 ): Promise<Response> {
   const url = new URL(request.url);
   const hostname = getRequestHostname(request, url);
@@ -1579,7 +1752,9 @@ async function dispatchToWorker(
     stripPlatformAuthMaterial(headers, hostname);
     if (url.pathname === APP_AGENT_TOOLS_PATH) {
       if (!resolvedAccess) return errorResponse(error404Page(pageHomeUrl, userFacingScriptName));
-      const refusal = await authenticateAgentToolRequest(env, request, headers, dispatchScriptName, resolvedAccess.org_id);
+      const refusal = await authenticateAgentToolRequest(
+        env, request, headers, dispatchScriptName, resolvedAccess,
+      );
       if (refusal) return refusal;
     }
 
@@ -1588,6 +1763,13 @@ async function dispatchToWorker(
         throw new Error('Self-host app runner is not configured');
       }
       headers.set('x-camelai-selfhost-app-id', dispatchScriptName);
+      // The runner reloads the record by name: it must still be the app admitted here.
+      headers.delete(SELFHOST_EXPECTED_WORKSPACE_HEADER);
+      headers.delete(SELFHOST_EXPECTED_INSTANCE_HEADER);
+      if (authorized) {
+        headers.set(SELFHOST_EXPECTED_WORKSPACE_HEADER, authorized.workspaceId);
+        headers.set(SELFHOST_EXPECTED_INSTANCE_HEADER, authorized.appInstanceId ?? '');
+      }
       const runner = env.SELFHOST_APP_RUNNER.get(
         env.SELFHOST_APP_RUNNER.idFromName(dispatchScriptName),
       );
@@ -1629,11 +1811,6 @@ async function dispatchToWorker(
   }
 }
 
-function isPlatformSessionCookieName(name: string): boolean {
-  const unprefixed = name.replace(/^__(Host|Secure)-/i, '');
-  return unprefixed.toLowerCase().startsWith('chiridion_session_');
-}
-
 /**
  * Cookie names a deployed app may never set: anything in the platform's
  * `chiridion_` namespace (sessions, dispatcher sessions, OAuth state, preview
@@ -1649,16 +1826,16 @@ export function isReservedAppCookieName(name: string): boolean {
   return false;
 }
 
-function setCookieDomain(setCookie: string): string | null {
+function hasDisallowedCookieDomain(setCookie: string, hostname: string): boolean {
   for (const attribute of setCookie.split(';').slice(1)) {
     const separator = attribute.indexOf('=');
     const key = (separator >= 0 ? attribute.slice(0, separator) : attribute).trim().toLowerCase();
     if (key === 'domain') {
       const value = separator >= 0 ? attribute.slice(separator + 1).trim() : '';
-      return value.replace(/^\./, '').toLowerCase();
+      if (!value || value.replace(/^\./, '').toLowerCase() !== hostname) return true;
     }
   }
-  return null;
+  return false;
 }
 
 /**
@@ -1682,13 +1859,7 @@ export function isAppSetCookieAllowed(setCookie: string, options: AppCookiePolic
   if (separator <= 0) return false;
   const name = setCookie.slice(0, separator);
   if (isReservedAppCookieName(name)) return false;
-  if (options.platformHost) {
-    const domain = setCookieDomain(setCookie);
-    // Domain equal to the app's own host is equivalent to host-only for
-    // the platform (no sibling or parent receives it); anything else, i.e. a
-    // parent such as .apps.camelai.dev / .camelai.dev, is refused.
-    if (domain !== null && domain !== options.hostname.toLowerCase().replace(/\.$/, '')) return false;
-  }
+  if (options.platformHost && hasDisallowedCookieDomain(setCookie, options.hostname.toLowerCase().replace(/\.$/, ''))) return false;
   return true;
 }
 
@@ -1762,6 +1933,8 @@ export function applyAppResponseCachePolicy(response: Response): Response {
 
 const PLATFORM_AUTH_COOKIE_NAMES = new Set([
   DISPATCHER_SESSION_COOKIE,
+  LEGACY_DISPATCHER_SESSION_COOKIE,
+  WORKER_AUTH_NONCE_COOKIE,
   APP_PREVIEW_COOKIE,
   'chiridion_oauth_state',
   '__Host-chiridion_oauth_state',
@@ -1771,6 +1944,12 @@ const PLATFORM_AUTH_COOKIE_NAMES = new Set([
 ]);
 
 export function stripPlatformAuthMaterial(headers: Headers, hostname: string): void {
+  const referer = headers.get('Referer');
+  if (referer) {
+    try {
+      if (new URL(referer, 'https://app.invalid').pathname === AUTH_CALLBACK_PATH) headers.delete('Referer');
+    } catch { /* A malformed Referer has no callback path. */ }
+  }
   const reservedCookieNames = new Set(PLATFORM_AUTH_COOKIE_NAMES);
   reservedCookieNames.add(getSessionCookieName(hostname));
   const cookies = headers.get('Cookie')
@@ -1779,7 +1958,11 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
     .filter((cookie) => {
       const separator = cookie.indexOf('=');
       const name = separator >= 0 ? cookie.slice(0, separator).trim() : cookie;
-      return !reservedCookieNames.has(name) && !isPlatformSessionCookieName(name);
+      // The whole chiridion_ namespace (with or without a __Host-/__Secure-
+      // prefix) is the platform's, as isReservedAppCookieName already says for
+      // app Set-Cookie: a cookie a newer dispatcher sets, such as
+      // __Host-chiridion_run_session, never reaches app code on this one either.
+      return !reservedCookieNames.has(name) && !isReservedAppCookieName(name);
     });
   if (cookies?.length) headers.set('Cookie', cookies.join('; '));
   else headers.delete('Cookie');
@@ -1833,7 +2016,9 @@ async function redirectToAuth(
   url: URL,
   hostname: string,
   scriptName: string,
-  requiredOrgId: string
+  requiredOrgId: string,
+  registryScriptName: string | null,
+  cookieHeader: string | null,
 ): Promise<Response> {
   // Create auth state with return URL
   const returnUrl = `${url.protocol}//${appendCurrentPort(url, hostname)}`; // Just the origin, callback will add the path
@@ -1841,8 +2026,11 @@ async function redirectToAuth(
     return_url: returnUrl,
     script_name: scriptName,
     required_org_id: requiredOrgId,
+    app_script_name: registryScriptName ?? undefined,
   });
   const returnPath = sanitizeWorkerAuthReturnPath(`${url.pathname}${url.search}`, AUTH_CALLBACK_PATH);
+  const nonce = getWorkerAuthBrowserNonce(getCookieValue(cookieHeader, WORKER_AUTH_NONCE_COOKIE));
+  await saveWorkerAuthBrowserBinding(env.APP_KV, state, nonce);
   if (returnPath && returnPath !== '/') {
     await saveWorkerAuthReturnPath(env.APP_KV, state, returnPath);
   }
@@ -1856,7 +2044,9 @@ async function redirectToAuth(
     status: 302,
     headers: {
       'Location': authUrl.toString(),
+      'Set-Cookie': `${WORKER_AUTH_NONCE_COOKIE}=${nonce}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=900`,
       'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
     },
   });
 }

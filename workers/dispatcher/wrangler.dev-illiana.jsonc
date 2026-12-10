@@ -11,6 +11,8 @@
 	"compatibility_date": "2024-12-01",
 	"compatibility_flags": ["nodejs_compat"],
 	"vars": {
+		// Serve custom domains not yet in the CustomDomainHostDO registry; set "enforce" once the registry backfill has run.
+		"CUSTOM_DOMAIN_REGISTRY_MODE": "legacy",
 		"APP_TIER_QUOTA_MODE": "observe",
 		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",

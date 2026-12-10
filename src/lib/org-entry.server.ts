@@ -22,6 +22,22 @@ export async function isOrgMember(env: OrgEnv, userId: string, orgId: string) {
   return Boolean(await getActiveOrgMember(env, userId, orgId));
 }
 
+/**
+ * Private-app admission requires current membership in an active org that is not banned.
+ * The ban record is read directly: session invalidation at ban time is best-effort.
+ */
+export async function isAdmittedOrgMember(env: EntryEnv, userId: string, orgId: string): Promise<boolean> {
+  if (!orgId) return false;
+  // The dispatcher deploys before the main Worker, so it cannot rely on the newer getActiveOrgMember RPC.
+  const org = env.ORG.get(env.ORG.idFromName(orgId));
+  const [active, member, ban] = await Promise.all([
+    isActiveOrg(env, orgId),
+    retryTransientDurableObjectRead("OrgDO.isMember", () => org.isMember(userId)),
+    isOrgBanned(env.APP_KV, { orgId }),
+  ]);
+  return active && member && !ban;
+}
+
 /** Admission to an org, including the checks that precede an invitation creating membership. */
 async function checkOrgEntry(
   request: Request, env: EntryEnv, session: EntrySession, orgId: string, orgAvailable: boolean | Promise<boolean>,

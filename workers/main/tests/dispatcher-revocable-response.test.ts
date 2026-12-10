@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { makeRevocablePublicResponse } from '../../dispatcher/src/revocable-response';
+import { APP_DOWNLOAD_RECHECK_MS, makeRevocablePublicResponse, makeRevocableResponse } from '../../dispatcher/src/revocable-response';
 
 const recheckMs = 10;
 const sseHeaders = { 'Content-Type': 'Text/Event-Stream; charset=utf-8' };
@@ -45,24 +45,134 @@ describe('revocable public responses', () => {
     await ended;
   });
 
-  it('passes a gzip download through byte-for-byte', async () => {
+  it('relays a gzip download byte-for-byte under the lease, leaving its length to the runtime', async () => {
     const compressed = await new Response(new Blob(['a'.repeat(4096)]).stream().pipeThrough(new CompressionStream('gzip'))).bytes();
     const response = new Response(compressed, {
-      headers: { 'Content-Encoding': 'gzip', 'Content-Length': String(compressed.byteLength) },
+      headers: {
+        'Content-Encoding': 'gzip', 'Content-Length': String(compressed.byteLength), ETag: '"v1"',
+        'Content-Digest': 'sha-256=:abc=:', 'Repr-Digest': 'sha-256=:def=:',
+      },
       encodeBody: 'manual',
     });
-    const result = makeRevocablePublicResponse(response, async () => false);
-    expect(result).toBe(response);
+    const result = makeRevocablePublicResponse(response, async () => true);
+    expect(result).not.toBe(response);
+    expect(result.headers.get('Content-Encoding')).toBe('gzip');
+    // The runtime encodes what it is given, so the encoded length is its to set,
+    // digests of the encoded bytes go, and the ETag is weak so no resume splices encodings.
+    expect(result.headers.get('Content-Length')).toBeNull();
+    expect(result.headers.has('Content-Digest')).toBe(false);
+    expect(result.headers.get('Repr-Digest')).toBe('sha-256=:def=:');
+    expect(result.headers.get('ETag')).toBe('W/"v1"');
     expect(await result.bytes()).toEqual(compressed);
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('keeps a strong ETag and digests on a body it relays unencoded', async () => {
+    const response = new Response('plain', { headers: { 'Content-Length': '5', ETag: '"v1"', 'Content-Digest': 'sha-256=:x=:' } });
+    const result = makeRevocablePublicResponse(response, async () => true);
+    expect(result.headers.get('ETag')).toBe('"v1"');
+    expect(result.headers.get('Content-Digest')).toBe('sha-256=:x=:');
+    expect(await result.text()).toBe('plain');
+  });
+
   it.each([
-    ['GET', 206], ['HEAD', 200], ['GET', 304],
+    ['GET', 204], ['HEAD', 200], ['GET', 304],
   ] as const)('passes through %s status %i untouched', (method, status) => {
-    const response = new Response(status === 304 ? null : 'bytes', { status, headers: sseHeaders });
+    const response = new Response(status === 204 || status === 304 ? null : 'bytes', { status, headers: sseHeaders });
     expect(makeRevocablePublicResponse(response, async () => false, { method })).toBe(response);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([200, 206])('keeps a %i body\'s declared length and its bytes, and truncates it on revocation', async status => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const cancel = vi.fn();
+    const headers = new Headers({ 'Content-Length': '8' });
+    if (status === 206) headers.set('Content-Range', 'bytes 0-7/64');
+    const response = new Response(new ReadableStream({ start(c) { source = c; }, cancel }), { status, headers });
+    const check = vi.fn(async () => true);
+    const wrapped = makeRevocablePublicResponse(response, check, { recheckMs });
+    expect(wrapped.status).toBe(status);
+    expect(wrapped.headers.get('Content-Length')).toBe('8');
+    expect(wrapped.headers.get('Content-Range')).toBe(status === 206 ? 'bytes 0-7/64' : null);
+    const reader = wrapped.body!.getReader();
+    source.enqueue(new Uint8Array([1, 2, 3, 4]));
+    expect((await reader.read()).value).toEqual(new Uint8Array([1, 2, 3, 4]));
+    // The app declared eight bytes but keeps producing them slowly; access ends meanwhile.
+    check.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS);
+    await expect(reader.read()).rejects.toThrow(revoked);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('delivers a complete declared-length body unchanged and stops its timers', async () => {
+    const bytes = new Uint8Array(64 * 1024).map((_, i) => i % 251);
+    const response = new Response(bytes, { headers: { 'Content-Length': String(bytes.byteLength) } });
+    const wrapped = makeRevocablePublicResponse(response, async () => true, { recheckMs });
+    expect(new Uint8Array(await wrapped.arrayBuffer())).toEqual(bytes);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['application/octet-stream', 'text/event-stream'])('passes a compressed %s range through untouched', async contentType => {
+    // Relaying reads (decodes) a body, and a slice of a gzip stream is not decodable on its own.
+    const gzipSlice = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x99, 0x42, 0x07, 0x13]);
+    const response = new Response(gzipSlice, { status: 206, encodeBody: 'manual', headers: {
+      'Content-Encoding': 'gzip', 'Content-Length': '8', 'Content-Range': 'bytes 100-107/900', 'Content-Type': contentType,
+    } });
+    expect(makeRevocablePublicResponse(response, async () => false, { recheckMs })).toBe(response);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a long media range open for hours while access holds, rechecking once a minute', async () => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream({ start(c) { source = c; } }), {
+      status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 0-1/2', 'Content-Type': 'video/mp4' },
+    });
+    const check = vi.fn(async () => true);
+    const reader = makeRevocablePublicResponse(response, check, { recheckMs, maxLifetimeMs: 1 }).body!.getReader();
+    source.enqueue(new Uint8Array([7]));
+    expect((await reader.read()).value).toEqual(new Uint8Array([7]));
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+    // 180 checks in three hours: a few KV or Cache API operations each, well inside one invocation's budget.
+    expect(check).toHaveBeenCalledTimes(180);
+    source.enqueue(new Uint8Array([8]));
+    source.close();
+    expect((await reader.read()).value).toEqual(new Uint8Array([8]));
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it.each([
+    [200, null], [200, 'invalid'], [206, null],
+  ] as const)('aborts a stream of unknown length on revocation, with no lifetime cap (status=%s, length=%s)', async (status, length) => {
+    const cancel = vi.fn();
+    const headers = new Headers();
+    if (length) headers.set('Content-Length', length);
+    const response = new Response(new ReadableStream({ cancel }), { status, headers });
+    const check = vi.fn(async () => true);
+    const wrapped = makeRevocablePublicResponse(response, check, { recheckMs, maxLifetimeMs: 2 });
+    expect(wrapped.headers.get('Content-Length')).toBeNull();
+    const ended = expect(wrapped.body!.getReader().read()).rejects.toThrow();
+    // A download cannot reconnect, so it rechecks at the slower download cadence.
+    await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS - 1);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
+    check.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(APP_DOWNLOAD_RECHECK_MS);
+    await ended;
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('aborts a download when its credential expires, even while rechecks pass', async () => {
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({ cancel }));
+    const wrapped = makeRevocableResponse(response, async () => true, {
+      recheckMs, maxLifetimeMs: 60_000, revokedReason: 'Access to this app ended', expiresAt: Date.now() + 1_000,
+    });
+    const ended = expect(wrapped.body!.getReader().read()).rejects.toThrow('Access to this app ended');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await ended;
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it('ends SSE normally and cancels its source at the lifetime cap', async () => {

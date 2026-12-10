@@ -1,6 +1,6 @@
 'use client';
 
-import type { PlotlyWindow, VegaLiteWindow } from './chart-runtime-types';
+import type { PlotlyWindow } from './chart-runtime-types';
 
 export const PLOTLY_CDN_URL = 'https://cdn.plot.ly/plotly-2.35.2.min.js';
 export const VEGA_CDN_URL = 'https://cdn.jsdelivr.net/npm/vega@6';
@@ -8,7 +8,6 @@ export const VEGA_LITE_CDN_URL = 'https://cdn.jsdelivr.net/npm/vega-lite@6';
 export const VEGA_EMBED_CDN_URL = 'https://cdn.jsdelivr.net/npm/vega-embed@7';
 
 let plotlyLoadPromise: Promise<void> | null = null;
-let vegaLibrariesLoadPromise: Promise<void> | null = null;
 
 function getTaggedScript(src: string): HTMLScriptElement | null {
   const scripts = Array.from(document.querySelectorAll('script'));
@@ -97,26 +96,4 @@ export async function ensurePlotlyLoaded(): Promise<void> {
   }
 
   await plotlyLoadPromise;
-}
-
-export async function ensureVegaLibrariesLoaded(): Promise<void> {
-  if (typeof window === 'undefined') return;
-
-  const runtime = window as VegaLiteWindow;
-  if (runtime.vega && runtime.vegaLite && runtime.vegaEmbed) return;
-
-  if (!vegaLibrariesLoadPromise) {
-    vegaLibrariesLoadPromise = Promise.all([
-      loadScript(VEGA_CDN_URL, () => Boolean((window as VegaLiteWindow).vega)),
-      loadScript(VEGA_LITE_CDN_URL, () => Boolean((window as VegaLiteWindow).vegaLite)),
-      loadScript(VEGA_EMBED_CDN_URL, () => Boolean((window as VegaLiteWindow).vegaEmbed)),
-    ])
-      .then(() => undefined)
-      .catch((error) => {
-        vegaLibrariesLoadPromise = null;
-        throw error;
-      });
-  }
-
-  await vegaLibrariesLoadPromise;
 }

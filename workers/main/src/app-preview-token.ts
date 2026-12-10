@@ -9,7 +9,7 @@
  *
  *   - never in a URL (no logs, history or Referer leaks);
  *   - bound to one app (its dispatch script name, which includes the org slug)
- *     and to the owning org id;
+ *     and to the owning org, workspace and app instance;
  *   - valid for at most APP_PREVIEW_TOKEN_MAX_TTL_MS, re-minted on every
  *     browser call, so a session that stops being driven loses access fast;
  *   - HMAC-signed with a key domain-separated from session tokens, so it can
@@ -35,8 +35,10 @@ export interface AppPreviewTokenClaims {
   app: string;
   /** Org that owns the app. */
   org: string;
-  /** Workspace the minting call was scoped to (audit only; the app pins it). */
+  /** Workspace the minting call was scoped to. */
   ws: string;
+  /** Legacy tokens lack this claim. Legacy app rows use the empty string. */
+  inst?: string;
   /** Issued at, ms since epoch. */
   iat: number;
   /** Expires at, ms since epoch. */
@@ -82,11 +84,11 @@ function requireSecret(secret: string | undefined): string {
 
 export async function mintAppPreviewToken(
   secret: string | undefined,
-  claims: { app: string; org: string; ws: string },
+  claims: { app: string; org: string; ws: string; inst: string },
   options: { now?: number; ttlMs?: number } = {},
 ): Promise<{ token: string; expiresAt: number }> {
   const key = await hmacKey(requireSecret(secret));
-  if (!claims.app || !claims.org || !claims.ws) {
+  if (!claims.app || !claims.org || !claims.ws || typeof claims.inst !== 'string') {
     throw new Error('App preview tokens need an app, org and workspace');
   }
   const now = options.now ?? Date.now();
@@ -98,6 +100,7 @@ export async function mintAppPreviewToken(
     app: claims.app,
     org: claims.org,
     ws: claims.ws,
+    inst: claims.inst,
     iat: now,
     exp: now + ttlMs,
   };
@@ -149,6 +152,7 @@ export async function verifyAppPreviewToken(
     typeof claims?.app !== 'string'
     || typeof claims.org !== 'string'
     || typeof claims.ws !== 'string'
+    || (claims.inst !== undefined && typeof claims.inst !== 'string')
     || typeof claims.iat !== 'number'
     || typeof claims.exp !== 'number'
   ) {

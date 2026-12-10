@@ -1,5 +1,7 @@
 import type { WorkerScript } from '@/types';
+import type { OrgDO } from '../../workers/main/src/identity/org-do';
 import {
+  deleteCustomHostname,
   findCustomHostnameByHostname,
   getCustomHostnameStatus,
 } from '../../workers/main/src/cf-api-proxy';
@@ -11,11 +13,34 @@ interface CustomDomainRefreshEnv {
   CF_API_TOKEN?: string;
 }
 
+export async function cleanupDetachedCustomDomain(
+  env: Pick<CustomDomainRefreshEnv, 'CF_ZONE_ID' | 'CF_API_TOKEN'>,
+  org: Pick<OrgDO, 'releaseUnassignedCustomDomainClaim'>,
+  scriptName: string,
+  detached: { hostname: string; cf_hostname_id: string | null; nonce: string } | null,
+  newProviderId?: string,
+) {
+  if (!detached) return;
+  const id = detached.cf_hostname_id;
+  if (id?.trim() && id !== newProviderId) {
+    const zoneId = env.CF_ZONE_ID?.trim();
+    const apiToken = env.CF_API_TOKEN?.trim();
+    if (zoneId && apiToken) {
+      await deleteCustomHostname(zoneId, apiToken, id).catch(error => console.error('Custom hostname deletion failed', error));
+    } else {
+      console.error('Custom hostname deletion failed: Cloudflare API is not configured');
+    }
+  }
+  await org.releaseUnassignedCustomDomainClaim(scriptName, detached.hostname, detached.nonce)
+    .catch(error => console.error('Failed to release unassigned custom domain', error));
+}
+
 interface OrgCustomDomainRpc {
   updateWorkerScriptCustomDomain(
     scriptName: string,
     input: {
       hostname: string;
+      expected_hostname: string;
       cf_hostname_id: string;
       status: string;
       ssl_status: string;
@@ -67,6 +92,7 @@ export async function refreshWorkerScriptCustomDomainState(
     return (
       await orgStub.updateWorkerScriptCustomDomain(script.script_name, {
         hostname: expectedHostname,
+        expected_hostname: expectedHostname,
         cf_hostname_id: record.id,
         status: record.status,
         ssl_status: record.ssl.status,

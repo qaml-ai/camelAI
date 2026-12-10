@@ -78,7 +78,7 @@ export async function loader({ request, context, params }: LoaderFunctionArgs) {
   const headers = new Headers({
     "Content-Type": contentType,
     "Cache-Control": "private, no-store",
-    ...untrustedFileHeaders(filename, inline),
+    ...untrustedFileHeaders(filename, inline, contentType),
   });
   for (const name of ["Content-Length", "Content-Range", "Accept-Ranges", "ETag"]) {
     const value = upstream.headers.get(name);

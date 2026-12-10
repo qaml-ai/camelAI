@@ -50,6 +50,7 @@ import {
 
 // Re-export for consumers that import from this module
 export type { OrgRole, BillingStatus } from "../../../../src/types";
+export type { WorkerScriptCustomDomainUpdateInput } from "./org-do";
 
 const USER_ONBOARDING_KEY = "onboarding";
 const ANNOUNCEMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -185,16 +186,6 @@ export interface WorkerScriptPreviewUpdateResult {
   script: WorkerScript | null;
   updated: boolean;
   stale: boolean;
-}
-
-export interface WorkerScriptCustomDomainUpdateInput {
-  hostname: string | null;
-  cf_hostname_id?: string | null;
-  status?: string | null;
-  ssl_status?: string | null;
-  error?: string | null;
-  updated_at?: number;
-  deploy_ts?: number;
 }
 
 export interface WorkerScriptAccess {

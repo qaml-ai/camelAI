@@ -62,7 +62,7 @@ import { handleStripeWebhook } from './routes/billing.js';
 import { handleWorkerAuth } from './routes/worker-auth.js';
 import { text } from './helpers/response.js';
 import { withLegacySessionCookieUpgrade } from './cookies.js';
-import { rejectCrossOriginMutation } from './browser-request-security.js';
+import { guardFraming, rejectCrossOriginMutation } from './browser-request-security.js';
 
 // Re-exports for wrangler
 export {
@@ -73,6 +73,7 @@ export { ChatThreadDO } from './chat-thread-do.js';
 export { CodeModeToolsBinding } from './code-mode-tools.js';
 export { UserDO, OrgDO } from './auth.js';
 export { EmailHandleDO } from './email-handle-registry.js';
+export { CustomDomainHostDO } from './custom-domain-registry.js';
 export { SignupDO } from './signup-do.js';
 export {
   SlackTeamRegistryDO,
@@ -278,7 +279,9 @@ const reactRouterHandler = createRequestHandler(
 // =============================================================================
 
 export default {
-  fetch: guardPinnedRedirects(async (req: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
+  // Every response, React Router documents and error pages included, refuses
+  // framing by other origins unless it sandboxes itself (see guardFraming).
+  fetch: guardFraming(guardPinnedRedirects(async (req: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
     const url = new URL(req.url);
     // Keep credential-bearing endpoints out of application request instrumentation.
     if (url.pathname === SCAN_LOGIN_PATH) return handleScanLoginDoor(req, env);
@@ -380,7 +383,7 @@ export default {
       });
       throw error;
     }
-  }),
+  })),
 
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     await (await loadEmailIngressModule()).handleWorkspaceEmailIngress(message, env);

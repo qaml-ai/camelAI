@@ -1,16 +1,100 @@
 import { describe, expect, it, vi } from "vitest";
+import { createExecutionContext, env as bindings, waitOnExecutionContext } from "cloudflare:test";
 
 import {
   createSessionCookie,
   handleWorkerRequest,
   stripPlatformAuthMaterial,
 } from "../../dispatcher/src/index";
+import {
+  createDispatcherSession,
+  DISPATCHER_SESSION_COOKIE,
+  getDispatcherSession,
+  PRIVATE_APP_PROXY_IDENTITY_REPROOF_MS,
+  validateWorkerSessionForOrg,
+} from "../src/worker-auth";
+import type { AuthSource } from "../src/signed-session";
+import { createOrg, createUser, type TestEnv } from "./test-helpers";
+
+const testEnv = bindings as unknown as TestEnv;
+
+async function privateAppWithMemberSession(authSource: AuthSource | null) {
+  const email = `${crypto.randomUUID()}@example.test`;
+  const { userId } = await createUser(testEnv, email, "password", "Member");
+  const { org, defaultWorkspaceId } = await createOrg(testEnv, "Private app org", userId);
+  const orgStub = testEnv.ORG.getByName(org.id);
+  const app = "private-app";
+  const dispatchName = `${app}--${org.slug}`;
+  await orgStub.registerWorkerScript(app, defaultWorkspaceId, userId);
+  await orgStub.setWorkerScriptPublic(app, false, userId);
+  const { session, sessionId } = await createDispatcherSession(testEnv.SESSIONS, {
+    user_id: userId, org_id: org.id, auth_source: authSource, user_email: email,
+    app_origin: `https://${dispatchName}.apps.example.test`,
+    created_at: Date.now(),
+    expires_at: null, sso_connection_id: null, sso_config_version: null,
+  });
+  const appFetch = vi.fn(async () => new Response("app"));
+  const env = {
+    ORG: testEnv.ORG, USER: testEnv.USER, APP_KV: testEnv.APP_KV, SESSIONS: testEnv.SESSIONS,
+    CF_ACCOUNT_ID: "selfhost",
+    TOKEN_SIGNING_SECRET: "test-selfhost-secret",
+    MAIN_APP_URL: "https://camel.example.test",
+    SELFHOST_APP_RUNNER: { idFromName: (id: string) => id, get: () => ({ fetch: appFetch }) },
+  };
+  async function request(accept: string) {
+    const ctx = createExecutionContext();
+    const req = new Request(`https://${dispatchName}.apps.example.test/`, {
+      headers: { Accept: accept, Cookie: `${DISPATCHER_SESSION_COOKIE}=${sessionId}` },
+    });
+    const response = await handleWorkerRequest(req, env as never, ctx, app, dispatchName);
+    await waitOnExecutionContext(ctx);
+    return response;
+  }
+  return { orgStub, session, sessionId, request, appFetch };
+}
 
 describe("self-host dispatcher authentication", () => {
+  it("revokes an existing member session when the app org is archived", async () => {
+    const { orgStub, session, sessionId, request, appFetch } = await privateAppWithMemberSession(null);
+    expect(await validateWorkerSessionForOrg(testEnv, session, session.org_id)).toBe(true);
+    expect(await (await request("text/html")).text()).toBe("app");
+
+    await orgStub.archiveOrg(session.user_id);
+    expect(await orgStub.isMember(session.user_id)).toBe(true);
+    expect(await validateWorkerSessionForOrg(testEnv, session, session.org_id)).toBe(false);
+    expect((await request("application/json")).status).toBe(401);
+    expect(await getDispatcherSession(testEnv.SESSIONS, sessionId)).toEqual(session);
+    const navigation = await request("text/html");
+    expect(navigation.status).toBe(302);
+    expect(new URL(navigation.headers.get("Location")!).pathname).toBe("/auth/worker");
+    expect(await getDispatcherSession(testEnv.SESSIONS, sessionId)).toBeNull();
+    expect(appFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["cloudflare_access", "pomerium"] as const)("requires a new %s proof at one hour despite continued membership", async source => {
+    const { orgStub, session, request, appFetch } = await privateAppWithMemberSession(source);
+    expect(await (await request("text/html")).text()).toBe("app");
+    const deadline = session.created_at + PRIVATE_APP_PROXY_IDENTITY_REPROOF_MS;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(deadline - 1);
+    try {
+      expect(await (await request("application/json")).text()).toBe("app");
+      clock.mockReturnValue(deadline);
+      expect(await orgStub.isMember(session.user_id)).toBe(true);
+      expect((await request("application/json")).status).toBe(401);
+      clock.mockReturnValue(deadline + 1);
+      const navigation = await request("text/html");
+      expect(navigation.status).toBe(302);
+      expect(new URL(navigation.headers.get("Location")!).pathname).toBe("/auth/worker");
+      expect(appFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("uses host-only dispatcher cookies for multi-label enterprise domains", () => {
     const cookie = createSessionCookie("session-1");
 
-    expect(cookie).toContain("chiridion_run_session=session-1");
+    expect(cookie).toMatch(/^__Host-chiridion_run_session=session-1;/);
     expect(cookie).not.toContain("Domain=");
   });
 

@@ -44,10 +44,10 @@ describe("OrgDO schema v59 (workspace instructions and skills)", () => {
       const workerScriptColumns = sql.exec<{ name: string }>("PRAGMA table_info(worker_scripts)").toArray().map((row) => row.name);
       expect(workerScriptColumns).toContain("app_instance_id");
       expect(sql.exec("SELECT 1 FROM workspaces WHERE id = ?", workspaceId).toArray()).toHaveLength(1);
-      expect(state.storage.kv.get("schemaVersion")).toBe(59);
+      expect(state.storage.kv.get("schemaVersion")).toBe(60);
     });
 
-    // Re-entering at v59 runs nothing again and keeps the data.
+    // Re-entering at the current version runs nothing again and keeps the data.
     await evictDurableObject(orgStub);
     expect((await orgStub.listWorkspaceSkills(workspaceId)).map((skill) => skill.name)).toEqual(["weekly-report"]);
   });

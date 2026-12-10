@@ -15,18 +15,26 @@
  */
 
 import type { RouteContext } from '../types.js';
-import { redirect, text } from '../helpers/response.js';
+import { isAdmittedOrgMember } from '../../../../src/lib/org-entry.server.js';
+import { checkAppViewerAccess } from '../app-viewer-access.js';
+import { getWorkerAccessInfo } from '../../../dispatcher/src/access-control.js';
+import { resolveRegistryScriptName } from '../../../dispatcher/src/public-access.js';
+import { isUserBanned } from '../ban-list.js';
+import { text } from '../helpers/response.js';
 import { getSignedSessionFromRequest } from '../cookies.js';
 import {
   getAuthState,
   validateAndConsumeAuthState,
   createWorkerAuthToken,
+  type WorkerAuthState,
 } from '../worker-auth.js';
 import { validateSessionIdentityMapsToOrg } from '../helpers/proxy-auth-providers.js';
 import { ENTERPRISE_OIDC_AUTH_SOURCE } from '../signed-session.js';
 import type { OrgDO, UserDO } from '../auth.js';
 import {
   errorResponse,
+  error403Page,
+  error404Page,
   workerAuthExpiredPage,
   workerAuthWrongOrgPage,
 } from '../../../dispatcher/src/error-pages.js';
@@ -39,10 +47,18 @@ function getOrgStub(env: RouteContext['env'], orgId: string) {
   return namespace.get(namespace.idFromName(orgId));
 }
 
+/** Every handoff redirect: never cached, and no Referer for the next hop. */
+function handoffRedirect(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
+  });
+}
+
 function loginRedirect(url: URL): Response {
   const loginUrl = new URL('/login', url.origin);
   loginUrl.searchParams.set('redirect', `${url.pathname}${url.search}`);
-  return redirect(loginUrl.toString());
+  return handoffRedirect(loginUrl.toString());
 }
 
 function authErrorResponse(
@@ -53,6 +69,30 @@ function authErrorResponse(
   const response = errorResponse(page(homeUrl));
   response.headers.set('Cache-Control', 'no-store');
   return response;
+}
+
+/**
+ * The OrgDO app a handoff state is for. A dispatcher older than
+ * `app_script_name` stored its hostname parse, which cuts an app host like
+ * `sales--q4--acme-85b` at the first "--" (`sales`). That host's whole first
+ * label is its registry key, so resolve the name through the registry record
+ * instead, exactly as the dispatcher's own admission does. A custom domain's
+ * name already came from its registry mapping. Null when nothing resolves.
+ */
+async function resolveHandoffAppName(env: RouteContext['env'], state: WorkerAuthState): Promise<string | null> {
+  if (state.app_script_name) return state.app_script_name;
+  let hostname: string;
+  try {
+    hostname = new URL(state.return_url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const label = hostname.split('.')[0] ?? '';
+  if (!label.includes('--') || !label.startsWith(`${state.script_name}--`)) return state.script_name;
+  if (await env.APP_KV.get(`custom_domain_host:${hostname}`)) return state.script_name;
+  const record = await getWorkerAccessInfo(env.APP_KV, label);
+  if (!record || record.org_id !== state.required_org_id) return null;
+  return resolveRegistryScriptName(label, record);
 }
 
 export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise<Response> {
@@ -76,20 +116,22 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return authErrorResponse(env, workerAuthExpiredPage);
   }
 
-  // Check if this session was invalidated (e.g. by logout).
+  // Check if this session was invalidated (e.g. by logout), and read the
+  // user's ban record directly: ban-time session invalidation is best-effort.
   const userNs = env.USER as DurableObjectNamespace<UserDO>;
-  const invalidatedAt = await userNs
-    .get(userNs.idFromName(session.user_id))
-    .getSessionInvalidatedAt();
+  const [invalidatedAt, userBan] = await Promise.all([
+    userNs.get(userNs.idFromName(session.user_id)).getSessionInvalidatedAt(),
+    isUserBanned(env.APP_KV, { userId: session.user_id, email: session.user_email }),
+  ]);
   if (invalidatedAt && session.created_at < invalidatedAt) {
     return loginRedirect(url);
   }
+  if (userBan) {
+    return handoffRedirect(new URL('/banned', url.origin).toString());
+  }
 
-  // Re-validate the live proxy identity against the org we're about to mint a
-  // token for (the private worker's org), NOT the cookie's current org_id. The
-  // isMember() check below only proves persisted membership, which can outlive a
-  // revoked proxy group; without targeting required_org_id a user whose cookie
-  // still maps to some other org could ride stale membership into this one.
+  // Persisted membership can outlive a revoked proxy group. Check the live
+  // identity against the app's org even when the cookie selects another org.
   const proxyValidation = await validateSessionIdentityMapsToOrg(
     req,
     env,
@@ -106,9 +148,9 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
   if (proxyValidation !== 'valid') {
     let switchOrg: { name: string; slug: string; returnPath: string } | undefined;
     if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {
-      const orgStub = getOrgStub(env, stateData.required_org_id);
       try {
-        if (await orgStub.isMember(session.user_id)) {
+        if (await isAdmittedOrgMember(env, session.user_id, stateData.required_org_id)) {
+          const orgStub = getOrgStub(env, stateData.required_org_id);
           const [org, config] = await Promise.all([orgStub.getInfo(), orgStub.getSsoConfig()]);
           if (org?.slug && org.billing_status === 'enterprise' && config?.enabled) {
             switchOrg = { name: org.name, slug: org.slug, returnPath: `${url.pathname}${url.search}` };
@@ -126,12 +168,28 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     }));
   }
 
-  // Check if user is a member of the required org
-  const orgStub = getOrgStub(env, stateData.required_org_id);
-  const isMember = await orgStub.isMember(session.user_id);
+  try {
+    if (!(await isAdmittedOrgMember(env, session.user_id, stateData.required_org_id))) {
+      return text('Forbidden - not a member of this organization', 403);
+    }
+  } catch (error) {
+    console.error('Could not check private-app organization membership', error);
+    return text('Organization check is temporarily unavailable', 503);
+  }
 
-  if (!isMember) {
-    return text('Forbidden - not a member of this organization', 403);
+  // On top of org admission, the app's own policy: a private app admits only
+  // people with access to its workspace. The dispatcher applies the same one.
+  try {
+    const scriptName = await resolveHandoffAppName(env, stateData);
+    const access = scriptName === null
+      ? { allowed: false, reason: 'app_not_found' } as const
+      : await checkAppViewerAccess(env, { orgId: stateData.required_org_id, scriptName, userId: session.user_id });
+    if (!access.allowed) {
+      return authErrorResponse(env, access.reason === 'no_workspace_access' ? error403Page : error404Page);
+    }
+  } catch (error) {
+    console.error('App access check failed:', error);
+    return text('App access check is temporarily unavailable', 503);
   }
 
   const consumedStateData = await validateAndConsumeAuthState(env.APP_KV, state);
@@ -139,6 +197,7 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     !consumedStateData ||
     consumedStateData.required_org_id !== stateData.required_org_id ||
     consumedStateData.script_name !== stateData.script_name ||
+    consumedStateData.app_script_name !== stateData.app_script_name ||
     consumedStateData.return_url !== stateData.return_url
   ) {
     return authErrorResponse(env, workerAuthExpiredPage);
@@ -163,5 +222,5 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
   callbackUrl.searchParams.set('token', token);
   callbackUrl.searchParams.set('state', state);
 
-  return redirect(callbackUrl.toString());
+  return handoffRedirect(callbackUrl.toString());
 }

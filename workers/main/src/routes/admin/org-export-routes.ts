@@ -3,6 +3,7 @@ import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { openApi } from 'hono-zod-openapi';
 import { z } from 'zod';
+import { appStorageInstanceId } from '../../dynamic-worker-registry.js';
 import type { Env } from '../../types.js';
 import type { ChatEnv } from '../../chat-thread/types.js';
 import type { OrgDO } from '../../identity/org-do.js';
@@ -13,6 +14,7 @@ import type { WorkspaceCronDO } from '../../workspace-cron.js';
 import { RuntimeApiError, runtimeUrl } from '../../agent-runtime/runtime-api.js';
 import { v2HistoryPage } from '../../agent-runtime/v2-thread-read.js';
 import { normalizeGlobalProjectId } from '../../project-vm-protocol.js';
+import { appKvPrefix } from '../../kv-virtual-namespace.js';
 import { allowedExportR2Key, exportCursor, readExportCursor, ORG_EXPORT_SETS, safeExportKey, type ExportRow, type OrgExportSet } from '../../org-export.js';
 
 type HonoEnv = { Bindings: Env; Variables: { exportManifest: ExportRow } };
@@ -251,7 +253,7 @@ orgExportRoutes.get(`${base}/r2/object`, openApi({ summary: 'Stream one scoped R
 orgExportRoutes.get(`${base}/workspaces/:workspaceId/apps/:scriptName/kv`, openApi({ summary: 'App virtual KV values, base64 encoded (one value per page to bound memory)', request: { query: z.object({ cursor: z.string().max(8192).optional() }) }, responses: responseSchema }), async c => {
   const row = await app(c), q = c.req.valid('query');
   const slug = segment(String((c.get('exportManifest').org as ExportRow).slug));
-  const prefix = `selfhost:user-kv/${row.workspace_id}/${row.script_name}--${slug}/`;
+  const prefix = appKvPrefix(String(row.workspace_id), `${row.script_name}--${slug}`, appStorageInstanceId(row));
   const after = cursor(`kv:${prefix}`, q.cursor);
   const page = await c.env.APP_KV.list({ prefix, limit: 1, ...(after ? { cursor: after } : {}) });
   const next = page.list_complete ? null : exportCursor(`kv:${prefix}`, page.cursor);

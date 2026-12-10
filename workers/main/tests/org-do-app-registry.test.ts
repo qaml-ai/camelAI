@@ -1,6 +1,6 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { DynamicWorkerRegistryFields } from "../src/dynamic-worker-registry";
+import { appStorageInstanceId, type DynamicWorkerRegistryFields } from "../src/dynamic-worker-registry";
 import type { OrgDO } from "../src/identity/org-do";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
@@ -45,10 +45,13 @@ describe("OrgDO app registry writes", () => {
     const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
     const original = await orgStub.getWorkerScript(scriptName);
     expect(original?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    await expect(orgStub.readOrgExportOwnership("app", scriptName)).resolves.toMatchObject({
+      app_instance_id: original!.app_instance_id, storage_scope: "instance",
+    });
     const register = () => orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
     await expect(register()).resolves.toMatchObject({ app_instance_id: original!.app_instance_id });
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
-    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ app_instance_id: original!.app_instance_id });
+    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ storage_scope: "instance", app_instance_id: original!.app_instance_id });
     const previousRecord = await testEnv.APP_KV.get(key);
     await orgStub.deleteWorkerScript(scriptName, userId);
     const replacement = await register();
@@ -58,7 +61,53 @@ describe("OrgDO app registry writes", () => {
     await orgStub.setWorkerScriptPublic(scriptName, true, userId);
     expect(await testEnv.APP_KV.get(key, "json")).not.toHaveProperty("bundle_r2_key");
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
-    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ app_instance_id: replacement.app_instance_id });
+    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ storage_scope: "instance", app_instance_id: replacement.app_instance_id });
+  });
+
+  it("keeps v59 UUID registrations name-scoped after migration, redeploy and registry repair", async () => {
+    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    const id = (await orgStub.getWorkerScript(scriptName))!.app_instance_id;
+    await runInDurableObject(orgStub, (_, state) => {
+      state.storage.sql.exec("ALTER TABLE worker_scripts DROP COLUMN storage_scope");
+      state.storage.kv.put("schemaVersion", 59);
+    });
+    await evictDurableObject(orgStub);
+    await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    await runInDurableObject(orgStub, (_, state) => {
+      expect(state.storage.kv.get("schemaVersion")).toBe(60);
+      expect(state.storage.sql.exec("SELECT app_instance_id, storage_scope FROM worker_scripts WHERE script_name = ?", scriptName).one())
+        .toEqual({ app_instance_id: id, storage_scope: null });
+    });
+    await testEnv.APP_KV.put(key, JSON.stringify({ app_instance_id: id, storage_scope: "instance", ...deployBundle }));
+    await orgStub.setWorkerScriptPublic(scriptName, false, userId);
+    const record = await testEnv.APP_KV.get(key, "json");
+    expect(record).toMatchObject({ app_instance_id: id });
+    expect(record).not.toHaveProperty("storage_scope");
+    expect(record).not.toHaveProperty("bundle_r2_key");
+  });
+
+  it("registers self-host apps with a UUID and name-scoped storage", async () => {
+    const { orgStub, org, defaultWorkspaceId, userId } = await registerApp();
+    await runInDurableObject(orgStub, async (instance, state) => {
+      const target = instance as unknown as { env: TestEnv & { CF_ACCOUNT_ID?: string } };
+      const original = target.env;
+      target.env = { ...original, CF_ACCOUNT_ID: "selfhost" };
+      try {
+        await instance.registerWorkerScript("selfhost-app", defaultWorkspaceId, userId);
+        expect(state.storage.sql.exec("SELECT storage_scope FROM worker_scripts WHERE script_name = 'selfhost-app'").one().storage_scope).toBeNull();
+        await instance.writeAppRegistryAfterDeploy("selfhost-app", { dynamicBundle: deployBundle });
+      } finally {
+        target.env = original;
+      }
+    });
+    const record = await testEnv.APP_KV.get(`script:selfhost-app--${org.slug}`, "json");
+    expect(record).toMatchObject({ app_instance_id: expect.any(String) });
+    expect(record).not.toHaveProperty("storage_scope");
+  });
+
+  it("refuses incomplete and unknown storage scopes", () => {
+    expect(() => appStorageInstanceId({ storage_scope: "instance" })).toThrow("requires an app instance ID");
+    expect(() => appStorageInstanceId({ storage_scope: "other", app_instance_id: "id" })).toThrow("Unknown app storage scope");
   });
 
   it("returns the registered UUID through the worker_scripts fallback query", async () => {
@@ -75,19 +124,24 @@ describe("OrgDO app registry writes", () => {
   });
 
   it("deletes only the app instance the caller authorized", async () => {
-    const { orgStub, userId, defaultWorkspaceId, key } = await registerApp();
+    const { orgStub, org, userId, defaultWorkspaceId, key } = await registerApp();
+    const assetsKey = `selfhost:assets:visibility-app--${org.slug}`;
     const original = await orgStub.getWorkerScript(scriptName);
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    await testEnv.APP_KV.put(assetsKey, "original manifest");
     await expect(orgStub.deleteWorkerScript(scriptName, userId, original!.app_instance_id)).resolves.toBe(true);
     await expect(orgStub.getWorkerScript(scriptName)).resolves.toBeNull();
+    await expect(testEnv.APP_KV.get(assetsKey)).resolves.toBeNull();
 
     // A replacement takes the name; a delayed delete of the original must not remove it.
     const replacement = await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
+    await testEnv.APP_KV.put(assetsKey, "replacement manifest");
     const registry = await testEnv.APP_KV.get(key);
     await expect(orgStub.deleteWorkerScript(scriptName, userId, original!.app_instance_id)).resolves.toBe(false);
     await expect(orgStub.getWorkerScript(scriptName)).resolves.toMatchObject({ app_instance_id: replacement.app_instance_id });
     expect(await testEnv.APP_KV.get(key)).toBe(registry);
+    await expect(testEnv.APP_KV.get(assetsKey)).resolves.toBe("replacement manifest");
 
     // Without an expected instance (operator tools), deletion behaves as before.
     await expect(orgStub.deleteWorkerScript(scriptName, userId)).resolves.toBe(true);
@@ -98,12 +152,13 @@ describe("OrgDO app registry writes", () => {
     await runInDurableObject(orgStub, (_, state) => {
       // An OrgDO at v57 (before this migration) has no app_instance_id column.
       state.storage.sql.exec("ALTER TABLE worker_scripts DROP COLUMN app_instance_id");
+      state.storage.sql.exec("ALTER TABLE worker_scripts DROP COLUMN storage_scope");
       state.storage.kv.put("schemaVersion", 57);
     });
     await evictDurableObject(orgStub);
     const legacy = await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
     await runInDurableObject(orgStub, (_, state) => {
-      expect(state.storage.kv.get("schemaVersion")).toBe(59);
+      expect(state.storage.kv.get("schemaVersion")).toBe(60);
       expect(state.storage.sql.exec("SELECT app_instance_id FROM worker_scripts WHERE script_name = ?", scriptName).one())
         .toEqual({ app_instance_id: null });
     });
@@ -113,6 +168,7 @@ describe("OrgDO app registry writes", () => {
     const record = await testEnv.APP_KV.get(key, "json");
     expect(record).toMatchObject({ is_public: false });
     expect(record).not.toHaveProperty("app_instance_id");
+    expect(record).not.toHaveProperty("storage_scope");
   });
 
   it.each([true, false])("keeps SQL public during the pending KV put for is_public=%s", async (isPublic) => {
@@ -230,6 +286,7 @@ describe("OrgDO app registry writes", () => {
   it("keeps new deploy fields across eviction and a stale KV read during a toggle", async () => {
     const { orgStub, org, userId, key } = await registerApp();
     const oldRecord = {
+      storage_scope: "instance",
       app_instance_id: (await orgStub.getWorkerScript(scriptName))!.app_instance_id,
       org_id: org.id,
       org_slug: org.slug,

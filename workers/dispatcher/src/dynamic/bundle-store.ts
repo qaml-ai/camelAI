@@ -7,6 +7,7 @@ import { Buffer } from 'node:buffer';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import {
+  APP_ENV_INSTANCE_MISMATCH,
   type AppQuotaTier,
   type DynamicWorkerBundleRecord,
   type DynamicWorkerModule,
@@ -14,6 +15,8 @@ import {
 import { recordErrorEvent, recordObservabilityEvent, type ObservabilityEnv } from '../../../main/src/observability';
 import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
+import { kvBindingProps } from '../../../main/src/kv-virtual-namespace';
+import { camelRunBindingProps } from '../../../main/src/camelrun-app-routes';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import { retryDynamicR2Read } from './r2-read';
@@ -163,7 +166,10 @@ function isRedactedSecretBinding(binding: Record<string, unknown>): boolean {
 export async function loadMigratedSecretsOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'bindings'>,
+  appInstanceId: string | null = null,
 ): Promise<ManagedAppEnvVar[]> {
+  // WfP imports predate registration UUIDs.
+  if (appInstanceId !== null) return [];
   // Fast zero-cost path: 99.5% of bundles have no redacted WfP secret_text bindings.
   const hasRedactedSecret = (record.bindings ?? []).some(isRedactedSecretBinding);
   if (!hasRedactedSecret) return [];
@@ -349,9 +355,10 @@ export async function loadManagedEnvOverlay(
   scriptName: string,
   envVersion = 0,
   dispatchScriptName = scriptName,
+  appInstanceId: string | null = null,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   if (!env.ORG) return { vars: [], envHash: '0' };
-  const cacheKey = `${orgId}:${scriptName}:${envVersion}`;
+  const cacheKey = `${orgId}:${scriptName}:${envVersion}${appInstanceId ? `@${appInstanceId}` : ''}`;
   const now = Date.now();
   const cached = envVarCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
@@ -360,7 +367,7 @@ export async function loadManagedEnvOverlay(
 
   const read = async () => {
     const stub = env.ORG!.get(env.ORG!.idFromName(orgId)) as unknown as {
-      getAppEnvVarsForDeploy?: (name: string, capability: string) => Promise<ManagedAppEnvVar[]>;
+      getAppEnvVarsForDeploy?: (name: string, capability: string, expectedInstanceId: string | null) => Promise<ManagedAppEnvVar[]>;
     };
     if (typeof stub.getAppEnvVarsForDeploy !== 'function') {
       return { vars: [] as ManagedAppEnvVar[], envHash: '0' };
@@ -368,6 +375,7 @@ export async function loadManagedEnvOverlay(
     const vars = await stub.getAppEnvVarsForDeploy(
       scriptName,
       await mintDoRpcCapability(env, 'OrgDO.getAppEnvVarsForDeploy'),
+      appInstanceId,
     );
     const envHash = await computeEnvHash(vars);
     setMetadataCacheEntry(envVarCache, cacheKey, { expiresAt: now + ENV_CACHE_TTL_MS, vars, envHash });
@@ -376,18 +384,18 @@ export async function loadManagedEnvOverlay(
   try {
     return await read();
   } catch (firstError) {
-    if (cached) {
-      return recoverOverlayRead(env, { operation: 'managed_env', dispatchScriptName, orgId }, firstError, {
-        vars: cached.vars,
-        envHash: cached.envHash,
-      });
+    const context = { operation: 'managed_env', dispatchScriptName, orgId } as const;
+    const instanceChanged = firstError instanceof Error && firstError.message === APP_ENV_INSTANCE_MISMATCH;
+    if (instanceChanged || cached) {
+      const stale = cached && !instanceChanged ? { vars: cached.vars, envHash: cached.envHash } : undefined;
+      return recoverOverlayRead(env, context, firstError, stale);
     }
     await new Promise((resolve) => setTimeout(resolve, MANAGED_ENV_COLD_RETRY_DELAY_MS));
     try {
       return await read();
     } catch (error) {
       return recoverOverlayRead<{ vars: ManagedAppEnvVar[]; envHash: string }>(
-        env, { operation: 'managed_env', dispatchScriptName, orgId }, error, undefined,
+        env, context, error, undefined,
       );
     }
   }
@@ -397,6 +405,7 @@ async function loadLegacyIntegrationEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'bindings'>,
   managedVars: ManagedAppEnvVar[],
+  appInstanceId: string | null,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const missingKeys = new Set<string>();
   for (const binding of record.bindings ?? []) {
@@ -422,7 +431,7 @@ async function loadLegacyIntegrationEnvOverlay(
   }
 
   const sortedKeys = [...missingKeys].sort();
-  const cacheKey = JSON.stringify([dispatchScriptName, orgId, workspaceId, sortedKeys]);
+  const cacheKey = JSON.stringify([dispatchScriptName, orgId, workspaceId, appInstanceId, sortedKeys]);
   const now = Date.now();
   const cached = legacyIntegrationEnvCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached;
@@ -452,12 +461,13 @@ export async function loadDynamicEnvOverlay(
   env: BundleStoreEnv,
   record: Pick<DynamicWorkerBundleRecord, 'dispatchScriptName' | 'orgId' | 'workspaceId' | 'scriptName' | 'bindings'>,
   envVersion = 0,
+  appInstanceId: string | null = null,
 ): Promise<{ vars: ManagedAppEnvVar[]; envHash: string }> {
   const [managed, migratedSecrets] = await Promise.all([
-    loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName),
-    loadMigratedSecretsOverlay(env, record),
+    loadManagedEnvOverlay(env, record.orgId, record.scriptName, envVersion, record.dispatchScriptName, appInstanceId),
+    loadMigratedSecretsOverlay(env, record, appInstanceId),
   ]);
-  const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars);
+  const legacy = await loadLegacyIntegrationEnvOverlay(env, record, managed.vars, appInstanceId);
 
   if (migratedSecrets.length === 0 && legacy.vars.length === 0) return managed;
 
@@ -626,6 +636,7 @@ function buildVirtualBindingsEnv(
   record: DynamicWorkerBundleRecord,
   exports: DynamicRuntimeExports,
   preferBroker: boolean,
+  appInstanceId?: string,
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   const allowedR2Buckets = extractAllowedR2Buckets(record.bindings);
@@ -641,13 +652,14 @@ function buildVirtualBindingsEnv(
       const entrypoint = typeof binding.entrypoint === 'string' ? binding.entrypoint : '';
       const factory = resolveServiceFactory(entrypoint, exports, preferBroker);
       if (factory) {
-        const effectiveProps = APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)
-          ? {
-              ...props,
-              ...(appId ? { appId } : {}),
-              allowedR2Buckets,
-            }
-          : props;
+        let effectiveProps = props;
+        if (entrypoint === 'KVVirtualNamespace') {
+          effectiveProps = kvBindingProps(props, appInstanceId);
+        } else if (entrypoint === 'CamelRunAppService') {
+          effectiveProps = camelRunBindingProps(props, appInstanceId);
+        } else if (APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)) {
+          effectiveProps = { ...props, ...(appId ? { appId } : {}), allowedR2Buckets };
+        }
         result[binding.name] = factory({ props: effectiveProps });
       }
       continue;
@@ -662,11 +674,11 @@ function buildVirtualBindingsEnv(
       });
     } else if (binding.type === 'kv_namespace' && exports.KVVirtualNamespace) {
       result[binding.name] = exports.KVVirtualNamespace({
-        props: {
+        props: kvBindingProps({
           workspaceId: record.workspaceId,
           appId: record.appId,
           namespaceId: typeof binding.namespace_id === 'string' ? binding.namespace_id : binding.name,
-        },
+        }, appInstanceId),
       });
     } else if (binding.type === 'assets' && exports.AssetsVirtualBinding) {
       result[binding.name] = exports.AssetsVirtualBinding({
@@ -694,6 +706,7 @@ interface DynamicWorkerOptions {
   cpuMs?: number;
   quotaLimits?: ShardQuotaLimits | null;
   observedQuotaLimits?: ShardQuotaLimits | null;
+  appInstanceId?: string;
   supervisorKey?: string;
   dailyRowsRead?: number;
   dailyRowsWritten?: number;
@@ -720,6 +733,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
     cpuMs,
     quotaLimits,
     observedQuotaLimits,
+    appInstanceId,
     supervisorKey,
     dailyRowsRead = 0,
     dailyRowsWritten = 0,
@@ -734,9 +748,10 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
   const quotaIdentity = observedQuotaLimits || quotaLimits
     ? JSON.stringify([observedQuotaLimits ?? null, quotaLimits ?? null])
     : 'unlimited';
+  const httpAppId = appInstanceId ? `${dispatchScriptName}@${appInstanceId}` : dispatchScriptName;
   const isolateIdBase = supervisorKey
     ? `do:${supervisorKey}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`
-    : `http:${dispatchScriptName}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
+    : `http:${httpAppId}:${bundleSha}:${envHash}:${quotaTier}:${quotaIdentity}:${enableLogsTail ? 't1' : 't0'}`;
   // Worker Loader caches code and limits together. Only explicit overrides change
   // the ID; unlisted apps must retain the existing warm isolate identity.
   const isolateId = cpuMs === undefined ? isolateIdBase : `${isolateIdBase}:cpu${cpuMs}`;
@@ -752,7 +767,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
 
     const dynamicEnv: Record<string, unknown> = {
       ...buildPlainAndBlobEnv(record, managedOverlay),
-      ...buildVirtualBindingsEnv(record, exports, preferBroker),
+      ...buildVirtualBindingsEnv(record, exports, preferBroker, appInstanceId),
       __CHIRIDION_APP_ID: record.dispatchScriptName,
       __CHIRIDION_DO_BINDINGS: record.doBindings,
       __CHIRIDION_QUOTA_TIER: quotaTier,
@@ -762,6 +777,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       dynamicEnv.__CHIRIDION_DO_ROUTER = exports.TenantDoRouter({
         props: {
           dispatchScriptName: record.dispatchScriptName,
+          ...(appInstanceId ? { appInstanceId } : {}),
           orgId: record.orgId,
           quotaTier,
           bundleR2Key: `dynamic-bundles/${encodeURIComponent(record.dispatchScriptName)}/${record.bundleSha}.json`,
@@ -796,6 +812,7 @@ export function loadDynamicUserWorker(opts: LoadDynamicWorkerOptions): WorkerStu
       dynamicEnv.__CHIRIDION_CODEMODE_PROXY = exports.CodemodeLoaderProxy({
         props: {
           dispatchScriptName: record.dispatchScriptName,
+          ...(appInstanceId ? { appInstanceId } : {}),
           orgId: record.orgId,
         },
       });

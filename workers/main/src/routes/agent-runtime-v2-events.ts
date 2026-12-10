@@ -9,6 +9,7 @@ import { runtimeThreadMetadata } from "../agent-runtime/thread-metadata.js";
 import { recordObservabilityEvent } from "../observability.js";
 import { recordRuntimeToolUsage, recordRuntimeUsage, type AppUsageSource, type ToolUsagePayer } from "../agent-runtime/usage.js";
 import { verifyV2Webhook } from "../agent-runtime/webhooks.js";
+import { parseAppAgentContextApp } from "../camelrun-app-routes.js";
 import { recordWorkspaceThreadStreaming } from "../thread-status.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import type { RouteContext } from "../types.js";
@@ -59,7 +60,7 @@ interface RuntimeEvent {
 async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
   if (event.type !== "usage.recorded" && event.type !== "usage.tool_recorded") return new Response(null, { status: 204 });
   const data = event.data;
-  const appId = text(data?.context?.app);
+  const { appId } = parseAppAgentContextApp(text(data?.context?.app));
   const orgId = text(data?.context?.org);
   const workspaceId = text(data?.context?.workspace);
   const billing = data?.context?.billing;

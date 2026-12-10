@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+// Load the model catalog during suite setup so the first upsert measures the request itself.
+import "@earendil-works/pi-ai/compat";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import { CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
@@ -6,14 +8,16 @@ import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-fundi
 import { DynamicCamelRunService } from "../../dispatcher/src/dynamic/service-proxies";
 import { invokeBrokeredVirtualService, type DynamicServiceBroker } from "../src/dynamic-service-broker";
 import { createCamelRunAppService } from "../src/camelrun-app-service";
+import { appAgentKeyPrefix } from "../src/camelrun-app-routes";
 import type { Env } from "../src/types";
 
 const props = { orgId: "org", workspaceId: "ws", appId: "demo--acme" };
 const context = { org: "org", workspace: "ws", app: props.appId, key: "chat", billing: "hosted" };
 const prefix = "capp.demo--acme.";
 const base = "https://run.camelai.com/v2/agents/";
+const instance = "c8e1137a-15a6-4df3-b869-6acc4fb34d3b";
 const picker = { use_platform_defaults: true, models: [], default_model: null };
-function fixture() {
+function fixture(appInstanceId?: string | null) {
   const org = {
     getInfo: vi.fn(async () => ({
       billing_status: "active",
@@ -48,7 +52,7 @@ function fixture() {
   const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
     throw new Error("Unexpected upstream call");
   });
-  const service = createCamelRunAppService({ env, props });
+  const service = createCamelRunAppService({ env, props: appInstanceId === undefined ? props : { ...props, appInstanceId } });
   const call = (method: string, path: string, body?: unknown, headers?: HeadersInit) =>
     service.fetch(
       new Request("https://placeholder.invalid" + path, {
@@ -57,13 +61,13 @@ function fixture() {
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
     );
-  const state = (billing: string) =>
+  const state = (billing: string, app = appInstanceId ? `${props.appId}@${appInstanceId}` : props.appId) =>
     upstream.mockResolvedValueOnce(
       Response.json({
-        key: prefix + "chat",
+        key: appAgentKeyPrefix(props.appId, appInstanceId) + "chat",
         id: "agt_real",
         keyScope: billing === "hosted" ? null : "org_org",
-        toolIdentity: { subject: "visitor", context: { ...context, billing } },
+        toolIdentity: { subject: "visitor", context: { ...context, app, billing } },
       }),
     );
   return { env, org, upstream, observe, call, state };
@@ -71,6 +75,31 @@ function fixture() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("CAMELRUN", () => {
+  it.each([
+    ["", undefined], ["demo.foo", undefined], ["demo@other", undefined],
+    ["demo", "a.b"], ["demo", "a@b"], ["demo", "a/b"], ["demo", "a\n"],
+  ] as const)("refuses invalid scopes (%j, %j)", (appId, appInstanceId) => {
+    expect(() => appAgentKeyPrefix(appId, appInstanceId)).toThrow("Missing app scope");
+  });
+
+  it.each([undefined, null, "", instance])("scopes upserts and lists for instance %j", async appInstanceId => {
+    const { call, upstream } = fixture(appInstanceId);
+    const expectedPrefix = appInstanceId ? `capp.demo--acme@${instance}.` : "capp.demo--acme.";
+    upstream.mockResolvedValueOnce(Response.json({ key: expectedPrefix + "chat" }));
+    const custom = { appInstance: "app-defined" };
+    expect((await call("PUT", "/v2/agents/chat", { toolIdentity: { context: custom } })).status).toBe(200);
+    const [url, init] = upstream.mock.calls[0];
+    expect(url).toBe(appInstanceId
+      ? `https://run.camelai.com/v2/agents/capp.demo--acme%40${instance}.chat`
+      : "https://run.camelai.com/v2/agents/capp.demo--acme.chat");
+    expect(JSON.parse(String(init?.body)).toolIdentity.context).toStrictEqual({
+      ...context, ...custom, app: appInstanceId ? `demo--acme@${instance}` : "demo--acme",
+    });
+    upstream.mockResolvedValueOnce(Response.json({ agents: [] }));
+    expect((await call("GET", "/v2/agents")).status).toBe(200);
+    expect(new URL(String(upstream.mock.calls[1][0])).searchParams.get("prefix")).toBe(expectedPrefix);
+  });
+
   it.each(["agt_existing", "capp.someone-else.agent", "chat%20with%20spaces"])(
     "always namespaces %s and replaces app credentials",
     async (segment) => {
@@ -202,7 +231,7 @@ describe("CAMELRUN", () => {
     [{ builtins: ["bash"] }, "bash"],
     [{ model: "made-up-model" }, "made-up-model"],
   ])("rejects invalid upsert %j", async (body, reason) => {
-    const { call, upstream } = fixture();
+    const { call, upstream } = fixture(instance);
     const response = await call("PUT", "/v2/agents/chat", body);
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({
@@ -330,20 +359,31 @@ describe("CAMELRUN", () => {
     expect((await call("POST", "/v2/agents/chat/runs", body)).status).toBe(400);
     expect(upstream.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
-  it("forks with the new key throughout and answers inputs without waiting", async () => {
-    const { call, state, upstream } = fixture();
+  it.each([props.appId, `${props.appId}@another`])("refuses scoped runs and forks for stored app %j", async (stored) => {
+    const { call, state, upstream } = fixture(instance);
+    for (const action of ["runs", "fork"]) {
+      state("hosted", stored);
+      const response = await call("POST", "/v2/agents/chat/" + action, action === "fork" ? { key: "child" } : { prompt: "hi" });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error: { code: "agent_scope_mismatch" } });
+    }
+    expect(upstream.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "GET"]);
+  });
+  it.each([undefined, instance])("forks with the new key throughout for instance %j and answers inputs without waiting", async appInstanceId => {
+    const { call, state, upstream } = fixture(appInstanceId);
+    const childKey = (appInstanceId ? `capp.demo--acme@${instance}.` : prefix) + "child";
     state("byok");
     upstream.mockResolvedValueOnce(
-      Response.json({ key: prefix + "child", id: "agt_child", agentToken: "secret" }),
+      Response.json({ key: childKey, id: "agt_child", agentToken: "secret" }),
     );
     expect(await (await call("POST", "/v2/agents/chat/fork", { key: "child", atSeq: 3 })).json()).toEqual({
       key: "child",
       id: "child",
     });
     expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toEqual({
-      key: prefix + "child",
+      key: childKey,
       atSeq: 3,
-      toolIdentity: { subject: "visitor", context: { ...context, key: "child", billing: "byok" } },
+      toolIdentity: { subject: "visitor", context: { ...context, key: "child", billing: "byok", app: appInstanceId ? `${props.appId}@${instance}` : props.appId } },
     });
     upstream.mockResolvedValueOnce(Response.json({}));
     await call("POST", "/v2/agents/chat/inputs/in_1", { approved: true, wait: true });

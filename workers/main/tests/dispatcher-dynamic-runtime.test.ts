@@ -1,3 +1,5 @@
+import { env as workerEnv, runInDurableObject } from 'cloudflare:test';
+import { exports as workerExports } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkerAccessInfo } from '../../dispatcher/src/access-control';
@@ -8,6 +10,10 @@ import { currentUtcDayBucket, nextUtcDayStartMs, quotaExceededMessage, QUOTA_LIM
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
 import { dynamicBundleObjectKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { handleAdminApi } from '../src/routes/admin/index';
+import type { Env } from '../src/types';
+import { KVVirtualNamespace } from '../src/kv-virtual-namespace';
+import { createOrg, createUser, type TestEnv } from './test-helpers';
 
 const appId = 'dynamic-test--acme';
 const className = 'Store';
@@ -38,8 +44,9 @@ const bundle: DynamicWorkerBundleRecord = {
 };
 
 function setup(
-  kvMode?: AppRuntimeMode,
-  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota, storage, quotaMode, quotaEnforceLimits }: {
+  kvMode: AppRuntimeMode = 'dynamic',
+  { record = bundle, storeId = objectId, broker, getAppEnvVarsForDeploy, appQuota, storage, quotaMode, quotaEnforceLimits }: {
+    storeId?: string;
     quotaMode?: string;
     quotaEnforceLimits?: string;
     storage?: DurableObjectStorage;
@@ -57,10 +64,8 @@ function setup(
     return body === undefined ? null : { text: async () => body };
   });
   const values = new Map<string, unknown>();
-  let accessInfo: WorkerAccessInfo | null = kvMode
-    ? { org_id: bundle.orgId, is_public: true, runtime_mode: kvMode }
-    : null;
-  const setAppAccessInfo = (next: WorkerAccessInfo) => { accessInfo = next; };
+  let accessInfo: WorkerAccessInfo | null = { org_id: record.orgId, is_public: true, runtime_mode: kvMode };
+  const setAppAccessInfo = (next: WorkerAccessInfo | null) => { accessInfo = next; };
   const appKv = {
     get: async (key: string) => key === `script:${fixtureAppId}` && accessInfo ? JSON.stringify(accessInfo) : null,
     put: vi.fn(),
@@ -147,9 +152,9 @@ function setup(
         const { env } = await code;
         const router = (env as { __CHIRIDION_DO_ROUTER: TenantDoRouter }).__CHIRIDION_DO_ROUTER;
         if (new URL(request.url).pathname === '/rpc') {
-          return Response.json(await router.rpcObject(fixtureAppId, className, objectId, 'read', []));
+          return Response.json(await router.rpcObject(fixtureAppId, record.doBindings.STORE, storeId, 'read', []));
         }
-        return router.fetchObject(fixtureAppId, className, objectId, request);
+        return router.fetchObject(fixtureAppId, record.doBindings.STORE, storeId, request);
       } }),
     };
   };
@@ -194,6 +199,185 @@ function setup(
     workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled, env, ctx,
   };
 }
+
+it.each(['instance', 'unmarked'])('isolates a replacement from its %s predecessor’s ItemStore and HTTP isolate', async scope => {
+  const bindings = workerEnv as unknown as TestEnv;
+  const { userId } = await createUser(bindings, `item-store-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
+  const { org, defaultWorkspaceId } = await createOrg(bindings, 'Item Store Org', userId);
+  const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+  const scriptName = 'items';
+  const dispatchScriptName = `${scriptName}--${org.slug}`;
+  const record = {
+    ...bundle, appId: dispatchScriptName, dispatchScriptName, scriptName, orgId: org.id, orgSlug: org.slug,
+    workspaceId: defaultWorkspaceId, doBindings: { STORE: 'ItemStore' }, doClasses: ['ItemStore'],
+  };
+  const { env, loaderGet } = setup(undefined, { record, storeId: 'name:default' });
+  const records = new Map<string, string[]>();
+  const namespace = {
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (request: Request) => {
+        const items = records.get(name) ?? [];
+        if (request.method === 'POST') items.push(await request.text());
+        records.set(name, items);
+        return Response.json(items);
+      },
+    }),
+  };
+  const deploy = async (isPublic: boolean) => {
+    await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    await orgStub.setWorkerScriptPublic(scriptName, isPublic, userId);
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: {
+      runtime_mode: 'dynamic', bundle_r2_key: dynamicBundleObjectKey(dispatchScriptName, bundleSha),
+      bundle_sha: bundleSha, do_classes: record.doClasses, has_assets: false,
+    } });
+    const access = await bindings.APP_KV.get<WorkerAccessInfo>(`script:${dispatchScriptName}`, 'json');
+    expect(access?.is_public).toBe(isPublic);
+    expect(access?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    return access!;
+  };
+  const serve = async (accessInfo: WorkerAccessInfo, init?: RequestInit) => {
+    const response = await dispatchDynamicWorkerEdge({
+      request: new Request('https://items.example/', init), env, ctx: {} as ExecutionContext, dispatchScriptName, accessInfo,
+      exports: {
+        TenantDoRouter: ({ props }) => Object.create(TenantDoRouter.prototype, {
+          ctx: { value: { props, waitUntil() {} } },
+          env: { value: { APP_KV: bindings.APP_KV, TENANT_DO_SUPERVISOR: namespace } },
+        }),
+      },
+    });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  let original = await deploy(false);
+  const legacyKey = `${dispatchScriptName}:ItemStore:name:default`;
+  if (scope === 'unmarked') {
+    await runInDurableObject(orgStub, (_, state) => {
+      state.storage.sql.exec('UPDATE worker_scripts SET storage_scope = NULL WHERE script_name = ?', scriptName);
+    });
+    original = await deploy(false);
+    expect(original).not.toHaveProperty('storage_scope');
+    records.set(legacyKey, ['private record']);
+  } else {
+    expect(await serve(original, { method: 'POST', body: 'private record' })).toEqual(['private record']);
+  }
+  expect(await serve(original)).toEqual(['private record']);
+  await orgStub.deleteWorkerScript(scriptName, userId);
+  const replacement = await deploy(true);
+  expect(replacement.app_instance_id).not.toBe(original.app_instance_id);
+  expect(await serve(replacement)).toEqual([]);
+  expect([...records]).toEqual([
+    [scope === 'unmarked' ? legacyKey : `${dispatchScriptName}@${original.app_instance_id}:ItemStore:name:default`, ['private record']],
+    [`${dispatchScriptName}@${replacement.app_instance_id}:ItemStore:name:default`, []],
+  ]);
+  const [readId, replacementId] = loaderGet.mock.calls.slice(-2).map(([id]) => id);
+  expect(loaderGet.mock.calls[0][0]).toBe(readId);
+  expect(replacementId).not.toBe(readId);
+  const originalName = scope === 'unmarked' ? dispatchScriptName : `${dispatchScriptName}@${original.app_instance_id}`;
+  expect(readId).toContain(`http:${originalName}:${bundleSha}:`);
+  expect(replacementId).toContain(`http:${dispatchScriptName}@${replacement.app_instance_id}:${bundleSha}:`);
+});
+
+const kvExports = workerExports as unknown as {
+  KVVirtualNamespace(options: { props: Record<string, unknown> }): Service<KVVirtualNamespace>;
+};
+
+it.each(['instance', 'unmarked', 'legacy'])('serves and exports the same %s KV data and isolates a replacement', async scope => {
+  const bindings = workerEnv as unknown as TestEnv;
+  const { userId } = await createUser(bindings, `kv-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
+  const { org, defaultWorkspaceId } = await createOrg(bindings, 'KV Org', userId);
+  const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+  const scriptName = 'cache';
+  const dispatchScriptName = `${scriptName}--${org.slug}`;
+  const key = dynamicBundleObjectKey(dispatchScriptName, bundleSha);
+  const props = { workspaceId: defaultWorkspaceId, appId: dispatchScriptName, namespaceId: 'cache' };
+  const code = `export default {
+    async fetch(request, env) {
+      if (request.method === 'POST') await env.KV.put('k', await request.text());
+      return Response.json({ value: await env.KV.get('k'), keys: (await env.KV.list()).keys.map(key => key.name) });
+    }
+  };`;
+  const record: DynamicWorkerBundleRecord = {
+    ...bundle, appId: dispatchScriptName, dispatchScriptName, scriptName, orgId: org.id, orgSlug: org.slug,
+    workspaceId: defaultWorkspaceId, doClasses: [], doBindings: {},
+    modules: { 'index.js': { name: 'index.js', type: 'js', content: code } },
+    bindings: [{ type: 'service', name: 'KV', entrypoint: 'KVVirtualNamespace', props }],
+  };
+  const env = {
+    APP_KV: bindings.APP_KV, R2_BUCKET: workerEnv.R2_BUCKET, USER_APP_LOADER: workerEnv.CODE_MODE_LOADER,
+    ORG: bindings.ORG, DO_RPC_CAPABILITY_KEY: bindings.DO_RPC_CAPABILITY_KEY,
+  };
+  await env.R2_BUCKET.put(key, JSON.stringify(record));
+  const deploy = async (isPublic: boolean, storage = 'instance') => {
+    await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    if (storage !== 'instance') {
+      await runInDurableObject(orgStub, (_, state) => {
+        state.storage.sql.exec('UPDATE worker_scripts SET storage_scope = NULL WHERE script_name = ?', scriptName);
+        if (storage === 'legacy') state.storage.sql.exec('UPDATE worker_scripts SET app_instance_id = NULL WHERE script_name = ?', scriptName);
+      });
+    }
+    await orgStub.setWorkerScriptPublic(scriptName, isPublic, userId);
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: {
+      runtime_mode: 'dynamic', bundle_r2_key: key, bundle_sha: bundleSha, do_classes: [], has_assets: false,
+    } });
+    const access = await bindings.APP_KV.get<WorkerAccessInfo>(`script:${dispatchScriptName}`, 'json');
+    expect(access?.is_public).toBe(isPublic);
+    if (storage === 'legacy') expect(access).not.toHaveProperty('app_instance_id');
+    else expect(access?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    return access!;
+  };
+  const serve = async (accessInfo: WorkerAccessInfo, init?: RequestInit) => {
+    const response = await dispatchDynamicWorkerEdge({
+      request: new Request('https://cache.example/', init), env, ctx: {} as ExecutionContext,
+      dispatchScriptName, accessInfo, exports: { KVVirtualNamespace: opts => kvExports.KVVirtualNamespace(opts) },
+    });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const original = await deploy(false, scope);
+  const suffix = scope === 'instance' ? `@${original.app_instance_id}` : '';
+  const storageKey = `selfhost:user-kv/${defaultWorkspaceId}/${dispatchScriptName}${suffix}/cache/k`;
+  await bindings.APP_KV.put(storageKey, 'before rollout');
+  expect(await serve(original)).toEqual({ value: 'before rollout', keys: ['k'] });
+  expect(await serve(original, { method: 'POST', body: 'private' })).toEqual({ value: 'private', keys: ['k'] });
+  const url = new URL(`https://local/api/admin/org-export/${org.id}/workspaces/${defaultWorkspaceId}/apps/${scriptName}/kv`);
+  const response = await handleAdminApi({
+    url, req: new Request(url, { headers: { Authorization: 'Bearer test-key' } }),
+    env: { ...workerEnv, ADMIN_API_KEY: 'test-key' } as unknown as Env, ctx: {} as ExecutionContext, match: [''],
+  });
+  expect(await response?.json()).toMatchObject({ items: [{ key: 'cache/k', value_base64: btoa('private') }] });
+  await orgStub.deleteWorkerScript(scriptName, userId);
+  const replacement = await deploy(true);
+  expect(replacement.app_instance_id).not.toBe(original.app_instance_id);
+  expect(await serve(replacement)).toEqual({ value: null, keys: [] });
+  expect(await bindings.APP_KV.get(storageKey)).toBe('private');
+});
+
+it('keeps legacy and instance KV prefixes disjoint and returns relative key names', async () => {
+  const props = { workspaceId: 'ws-1', appId: 'app--acme', namespaceId: 'cache' };
+  const legacy = kvExports.KVVirtualNamespace({ props });
+  const instance = kvExports.KVVirtualNamespace({ props: { ...props, appInstanceId: 'c8e1137a-15a6-4df3-b869-6acc4fb34d3b' } });
+  await legacy.put('k', 'legacy');
+  expect(await workerEnv.APP_KV.get('selfhost:user-kv/ws-1/app--acme/cache/k')).toBe('legacy');
+  expect((await legacy.list()).keys.map(key => key.name)).toEqual(['k']);
+  for (const appInstanceId of [null, '']) {
+    expect(await kvExports.KVVirtualNamespace({ props: { ...props, appInstanceId } }).get('k')).toBe('legacy');
+  }
+  expect((await instance.list()).keys).toEqual([]);
+  await instance.put('k', 'instance');
+  expect(await workerEnv.APP_KV.get('selfhost:user-kv/ws-1/app--acme@c8e1137a-15a6-4df3-b869-6acc4fb34d3b/cache/k')).toBe('instance');
+  await legacy.delete('k');
+  expect((await legacy.list()).keys).toEqual([]);
+  expect((await instance.list({ prefix: 'k' })).keys.map(key => key.name)).toEqual(['k']);
+  expect((await instance.list({ prefix: 'other' })).keys).toEqual([]);
+});
+
+it('rejects invalid KV app instances', async () => {
+  const props = { workspaceId: 'ws-1', appId: 'app--acme', namespaceId: 'cache', appInstanceId: 'a/b' };
+  const kv = new KVVirtualNamespace({ props } as ExecutionContext<typeof props>, { APP_KV: workerEnv.APP_KV });
+  await expect(kv.put('k', 'value')).rejects.toThrow('Invalid KV app instance ID');
+  await expect(kv.list()).rejects.toThrow('Invalid KV app instance ID');
+});
 
 it('isolates cached edge assets by app instance for identical bundle SHAs', async () => {
   const dispatchScriptName = 'asset-test--' + crypto.randomUUID();
@@ -453,6 +637,171 @@ describe('Dynamic supervisor routing', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    { registered: undefined, appInstanceId: undefined },
+    // A legacy record that spells the missing instance as null is still legacy.
+    { registered: null, appInstanceId: undefined },
+    { registered: 'unmarked', appInstanceId: undefined },
+    { registered: 'first', appInstanceId: 'first' },
+  ])('routes fetch, RPC and alarms with the trusted instance $registered', async ({ registered, appInstanceId }) => {
+    clearBundleStoreCachesForTest();
+    const getAppEnvVarsForDeploy = vi.fn(async () => []);
+    const { makeRouter, facet, supervisor, tenantDoRouter, setAppAccessInfo, ctx } = setup(undefined, { getAppEnvVarsForDeploy });
+    const rpcCall = vi.spyOn(supervisor, 'rpcCall');
+    Object.assign(ctx, { exports: { TenantDoRouter: tenantDoRouter } });
+    setAppAccessInfo({
+      org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key,
+      app_instance_id: registered as string | undefined,
+      storage_scope: appInstanceId ? 'instance' : undefined,
+    });
+    const router = makeRouter({ dispatchScriptName: appId, orgId: bundle.orgId, appInstanceId });
+    const request = new Request('https://dynamic-test.example/', { headers: { 'x-chiridion-app-instance': 'caller-value' } });
+    expect((await router.fetchObject(appId, className, objectId, request)).status).toBe(200);
+    expect(facet.fetch.mock.calls[0]![0].headers.has('x-chiridion-app-instance')).toBe(false);
+    await expect(router.rpcObject(appId, className, objectId, 'read', [])).resolves.toBe('rpc');
+    expect(rpcCall.mock.calls[0]![0].appInstanceId).toBe(appInstanceId);
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+    expect(tenantDoRouter).toHaveBeenCalledOnce();
+    expect(tenantDoRouter.mock.calls[0]![0].props.appInstanceId).toBe(appInstanceId);
+    expect(getAppEnvVarsForDeploy).toHaveBeenCalledExactlyOnceWith(bundle.scriptName, expect.any(String), registered ?? null);
+  });
+
+  it.each([
+    { owner: 'first', registry: 'second' },
+    { owner: 'second', registry: 'first' },
+    { owner: 'first', registry: null },
+    { owner: 'first', registry: undefined },
+    { owner: undefined, registry: 'second' },
+    { owner: undefined, registry: null },
+  ])('refuses fetch and RPC and retries alarms for a bounded time when owner=$owner and registry=$registry', async ({ owner, registry }) => {
+    const { supervisor, createSupervisor, facet, setAppAccessInfo, setAlarm, deleteAlarm, values } = setup();
+    const fireAlarm = async () => {
+      await deleteAlarm(); // Native delivery consumes the scheduled alarm.
+      await createSupervisor().alarm();
+    };
+    const access = { org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key };
+    const current = { ...access, app_instance_id: owner, storage_scope: owner ? 'instance' as const : undefined };
+    setAppAccessInfo(current);
+    const headers = new Headers({
+      'x-chiridion-app-id': appId, 'x-chiridion-do-class': className, 'x-chiridion-do-id': objectId,
+      'x-chiridion-bundle-key': bundleR2Key,
+    });
+    if (owner) headers.set('x-chiridion-app-instance', owner);
+    const fetch = () => supervisor.fetch(new Request('https://dynamic-test.example/', { headers }));
+    expect((await fetch()).status).toBe(200);
+    const supervisorKey = `dynamic-test--acme${owner ? '@' + owner : ''}:Store:primary`;
+    expect(values.get('__chiridion_meta:identity')).toMatchObject({ supervisorKey });
+
+    const stale = registry === null ? null : { ...access, app_instance_id: registry, storage_scope: registry ? 'instance' as const : undefined };
+    setAppAccessInfo(stale);
+    expect((await fetch()).status).toBe(404);
+    await expect(supervisor.rpcCall({ ...identity, supervisorKey, appInstanceId: owner }, 'read', [])).rejects.toThrow('Worker bundle not found');
+    expect(facet.fetch).toHaveBeenCalledOnce();
+    expect(facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    expect(setAlarm).not.toHaveBeenCalled();
+    const key = '__chiridion_meta:registry_miss_since';
+    expect(values.has(key)).toBe(false);
+
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    await fireAlarm();
+    expect(setAlarm).toHaveBeenCalledExactlyOnceWith(start + 60_000);
+    expect(values.get(key)).toBe(start);
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+
+    clock.mockReturnValue(start + 60_000);
+    setAppAccessInfo(current);
+    await fireAlarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+    expect(values.has(key)).toBe(false);
+
+    setAppAccessInfo(stale);
+    const nextMiss = start + 120_000;
+    clock.mockReturnValue(nextMiss);
+    await fireAlarm();
+    clock.mockReturnValue(nextMiss + 9 * 60_000);
+    await fireAlarm();
+    expect(setAlarm).toHaveBeenLastCalledWith(nextMiss + 10 * 60_000);
+    expect(values.get(key)).toBe(nextMiss);
+    setAlarm.mockClear();
+    clock.mockReturnValue(nextMiss + 10 * 60_000);
+    await fireAlarm();
+    expect(setAlarm).not.toHaveBeenCalled();
+    expect(values.has(key)).toBe(false);
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+
+    const later = nextMiss + 60 * 60_000;
+    await supervisor.setFacetAlarm(later);
+    clock.mockReturnValue(later);
+    await fireAlarm();
+    expect(setAlarm).toHaveBeenLastCalledWith(later + 60_000);
+    expect(values.get(key)).toBe(later);
+    await supervisor.deleteFacetAlarm();
+    expect(values.has(key)).toBe(false);
+  });
+
+  it('keeps the tenant alarm scheduled during a registry read', async () => {
+    const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
+    const key = '__chiridion_meta:registry_miss_since';
+    values.set('__chiridion_meta:identity', identity);
+    values.set(key, Date.now() - 60_000);
+    const readStarted = Promise.withResolvers<void>();
+    const registry = Promise.withResolvers<null>();
+    env.APP_KV = { get: () => { readStarted.resolve(); return registry.promise; } } as unknown as KVNamespace;
+
+    const alarm = supervisor.alarm();
+    await readStarted.promise;
+    const later = Date.now() + 60 * 60_000;
+    await supervisor.setFacetAlarm(later);
+    registry.resolve(null);
+    await alarm;
+
+    expect(setAlarm).toHaveBeenCalledExactlyOnceWith(later, undefined);
+    expect(await supervisor.getFacetAlarm()).toBe(later);
+    expect(values.has(key)).toBe(false);
+  });
+
+  it('still retries when a tenant alarm set fails during a registry read', async () => {
+    const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
+    values.set('__chiridion_meta:identity', identity);
+    const readStarted = Promise.withResolvers<void>();
+    const registry = Promise.withResolvers<null>();
+    env.APP_KV = { get: () => { readStarted.resolve(); return registry.promise; } } as unknown as KVNamespace;
+    setAlarm.mockImplementationOnce(() => { throw new Error('setAlarm() cannot be called with an alarm time <= 0'); });
+
+    const start = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(start);
+    const alarm = supervisor.alarm();
+    await readStarted.promise;
+    await expect(supervisor.setFacetAlarm(0)).rejects.toThrow('alarm time');
+    registry.resolve(null);
+    await alarm;
+
+    expect(setAlarm).toHaveBeenLastCalledWith(start + 60_000);
+    expect(values.get('__chiridion_meta:registry_miss_since')).toBe(start);
+  });
+
+  it('does not revive an alarm the tenant deleted during a registry read', async () => {
+    const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
+    const key = '__chiridion_meta:registry_miss_since';
+    values.set('__chiridion_meta:identity', identity);
+    values.set(key, Date.now() - 60_000);
+    const readStarted = Promise.withResolvers<void>();
+    const registry = Promise.withResolvers<null>();
+    env.APP_KV = { get: () => { readStarted.resolve(); return registry.promise; } } as unknown as KVNamespace;
+
+    const alarm = supervisor.alarm();
+    await readStarted.promise;
+    await supervisor.deleteFacetAlarm();
+    registry.resolve(null);
+    await alarm;
+
+    expect(setAlarm).not.toHaveBeenCalled();
+    expect(await supervisor.getFacetAlarm()).toBeNull();
+    expect(values.has(key)).toBe(false);
+  });
+
   it.each(['dynamic', 'dynamic_migrating', 'wfp'] as const)(
     'serves HTTP, RPC and alarms from the registered dynamic bundle regardless of runtime_mode=%s',
     async (mode) => {
@@ -675,7 +1024,7 @@ describe('TenantObjectSupervisorDO warm facets', () => {
   });
 
   it('returns the missing-bundle response if a restart cannot find the artifact', async () => {
-    const { supervisor, bundleBodies, loaderGet, setAppAccessInfo } = setup(undefined, { record: largeBundle() });
+    const { supervisor, bundleBodies, loaderGet, setAppAccessInfo, setAlarm } = setup(undefined, { record: largeBundle() });
     setAppAccessInfo({ ...dynamicAccess, bundle_r2_key: bundleR2Key, bundle_sha: bundleSha });
     expect((await supervisor.fetch(request())).status).toBe(200);
     await supervisor.abortFacet('operator restart');
@@ -686,6 +1035,7 @@ describe('TenantObjectSupervisorDO warm facets', () => {
     expect(await response.text()).toBe('Worker bundle not found');
     await expect(supervisor.rpcCall(identity, 'read', [])).rejects.toThrow(`Worker bundle not found: ${appId}`);
     await expect(supervisor.alarm()).resolves.toBeUndefined();
+    expect(setAlarm).not.toHaveBeenCalled();
     expect(loaderGet).toHaveBeenCalledTimes(1);
   });
 
@@ -777,7 +1127,7 @@ describe('Dynamic Workers per-app CPU policy', () => {
     env.USER_APP_CPU_MS_OVERRIDES = 'other-test--acme=0';
 
     // Freeze the WfP-free key format before explicit CPU overrides were added.
-    const httpKey = `http:${appId}:${bundleSha}:0:exempt:unlimited:t0`;
+    const httpKey = 'http:dynamic-test--acme:abcdef0123456789:0:exempt:unlimited:t0';
     const doKey = `do:${appId}:${className}:${objectId}:${bundleSha}:0:exempt:unlimited:t0`;
     const facetKey = `${bundleR2Key}:${bundleSha}:0:unlimited:0`;
 

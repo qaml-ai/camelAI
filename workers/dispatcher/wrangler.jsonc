@@ -1,6 +1,7 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	// Local dev dispatcher. Deployed environments use wrangler.<env>.jsonc.
+	// Local dev dispatcher, for `wrangler dev` only; never deploy it (it names real app
+	// hostnames and staging's APP_KV). Deployed environments use wrangler.<env>.jsonc.
 	"name": "chiridion-dispatcher-local",
 	"main": "src/index.ts",
 	"alias": {
@@ -18,13 +19,15 @@
 		{ "pattern": "*.apps.local.camelai.dev/*", "zone_name": "camelai.dev" },
 		{ "pattern": "*.local.camelai.app/*", "zone_name": "camelai.app" }
 	],
-	// Local dev defaults - skip auth and use local namespace
+	// No SKIP_AUTH here: the local main Worker reaches this dispatcher through the
+	// trusted fetchWorkspaceApp RPC, which never consults it. To skip sign-in for direct
+	// app-host requests under `wrangler dev`, put SKIP_AUTH=true in
+	// workers/dispatcher/.dev.vars (gitignored, never deployed).
 	"vars": {
 		"APP_TIER_QUOTA_MODE": "observe",
 		"APP_TIER_QUOTA_ENFORCE_LIMITS": "",
 		"AI_VIRTUAL_MODEL": "dynamic/auto",
-		"MAIN_APP_URL": "https://local.camelai.dev",
-		"SKIP_AUTH": "true"
+		"MAIN_APP_URL": "https://local.camelai.dev"
 	},
 	// Read-only imported name lookup; user requests always run as Dynamic Workers.
 	"dispatch_namespaces": [

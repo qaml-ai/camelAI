@@ -1,3 +1,4 @@
+import { env as workerEnv } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkerAccessInfo } from '../../dispatcher/src/access-control';
@@ -8,6 +9,7 @@ import { currentUtcDayBucket, nextUtcDayStartMs, quotaExceededMessage, QUOTA_LIM
 import { META_QUOTA_KEY, TenantObjectSupervisorDO, type SupervisorEnv } from '../../dispatcher/src/dynamic/supervisor-do';
 import type { DynamicServiceBroker } from '../src/dynamic-service-broker';
 import { dynamicBundleObjectKey, type AppRuntimeMode, type DynamicWorkerBundleRecord } from '../src/dynamic-worker-registry';
+import { createOrg, createUser, type TestEnv } from './test-helpers';
 
 const appId = 'dynamic-test--acme';
 const className = 'Store';
@@ -39,7 +41,8 @@ const bundle: DynamicWorkerBundleRecord = {
 
 function setup(
   kvMode?: AppRuntimeMode,
-  { record = bundle, broker, getAppEnvVarsForDeploy, appQuota, storage, quotaMode, quotaEnforceLimits }: {
+  { record = bundle, storeId = objectId, broker, getAppEnvVarsForDeploy, appQuota, storage, quotaMode, quotaEnforceLimits }: {
+    storeId?: string;
     quotaMode?: string;
     quotaEnforceLimits?: string;
     storage?: DurableObjectStorage;
@@ -60,7 +63,7 @@ function setup(
   let accessInfo: WorkerAccessInfo | null = kvMode
     ? { org_id: bundle.orgId, is_public: true, runtime_mode: kvMode }
     : null;
-  const setAppAccessInfo = (next: WorkerAccessInfo) => { accessInfo = next; };
+  const setAppAccessInfo = (next: WorkerAccessInfo | null) => { accessInfo = next; };
   const appKv = {
     get: async (key: string) => key === `script:${fixtureAppId}` && accessInfo ? JSON.stringify(accessInfo) : null,
     put: vi.fn(),
@@ -147,9 +150,9 @@ function setup(
         const { env } = await code;
         const router = (env as { __CHIRIDION_DO_ROUTER: TenantDoRouter }).__CHIRIDION_DO_ROUTER;
         if (new URL(request.url).pathname === '/rpc') {
-          return Response.json(await router.rpcObject(fixtureAppId, className, objectId, 'read', []));
+          return Response.json(await router.rpcObject(fixtureAppId, record.doBindings.STORE, storeId, 'read', []));
         }
-        return router.fetchObject(fixtureAppId, className, objectId, request);
+        return router.fetchObject(fixtureAppId, record.doBindings.STORE, storeId, request);
       } }),
     };
   };
@@ -194,6 +197,73 @@ function setup(
     workerCodes, abortFacet, startFacet, bundleBodies, r2Get, loaderGet, setAppAccessInfo, backgroundTasks, settled, env, ctx,
   };
 }
+
+it('gives a replacement app fresh ItemStore storage and a fresh HTTP isolate for the same bundle', async () => {
+  const bindings = workerEnv as unknown as TestEnv;
+  const { userId } = await createUser(bindings, `item-store-${crypto.randomUUID()}@example.test`, 'password123', 'Owner');
+  const { org, defaultWorkspaceId } = await createOrg(bindings, 'Item Store Org', userId);
+  const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
+  const scriptName = 'items';
+  const dispatchScriptName = `${scriptName}--${org.slug}`;
+  const record = {
+    ...bundle, appId: dispatchScriptName, dispatchScriptName, scriptName, orgId: org.id, orgSlug: org.slug,
+    workspaceId: defaultWorkspaceId, doBindings: { STORE: 'ItemStore' }, doClasses: ['ItemStore'],
+  };
+  const { env, loaderGet } = setup(undefined, { record, storeId: 'name:default' });
+  const records = new Map<string, string[]>();
+  const namespace = {
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (request: Request) => {
+        const items = records.get(name) ?? [];
+        if (request.method === 'POST') items.push(await request.text());
+        records.set(name, items);
+        return Response.json(items);
+      },
+    }),
+  };
+  const deploy = async (isPublic: boolean) => {
+    await orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
+    await orgStub.setWorkerScriptPublic(scriptName, isPublic, userId);
+    await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: {
+      runtime_mode: 'dynamic', bundle_r2_key: dynamicBundleObjectKey(dispatchScriptName, bundleSha),
+      bundle_sha: bundleSha, do_classes: record.doClasses, has_assets: false,
+    } });
+    const access = await bindings.APP_KV.get<WorkerAccessInfo>(`script:${dispatchScriptName}`, 'json');
+    expect(access?.is_public).toBe(isPublic);
+    expect(access?.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
+    return access!;
+  };
+  const serve = async (accessInfo: WorkerAccessInfo, init?: RequestInit) => {
+    const response = await dispatchDynamicWorkerEdge({
+      request: new Request('https://items.example/', init), env, ctx: {} as ExecutionContext, dispatchScriptName, accessInfo,
+      exports: {
+        TenantDoRouter: ({ props }) => Object.create(TenantDoRouter.prototype, {
+          ctx: { value: { props, waitUntil() {} } },
+          env: { value: { APP_KV: bindings.APP_KV, TENANT_DO_SUPERVISOR: namespace } },
+        }),
+      },
+    });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const original = await deploy(false);
+  expect(await serve(original, { method: 'POST', body: 'private record' })).toEqual(['private record']);
+  expect(await serve(original)).toEqual(['private record']);
+  await orgStub.deleteWorkerScript(scriptName, userId);
+  const replacement = await deploy(true);
+  expect(replacement.app_instance_id).not.toBe(original.app_instance_id);
+  expect(await serve(replacement)).toEqual([]);
+  expect([...records]).toEqual([
+    [`${dispatchScriptName}@${original.app_instance_id}:ItemStore:name:default`, ['private record']],
+    [`${dispatchScriptName}@${replacement.app_instance_id}:ItemStore:name:default`, []],
+  ]);
+  const [writeId, readId, replacementId] = loaderGet.mock.calls.map(([id]) => id);
+  expect(readId).toBe(writeId);
+  expect(replacementId).not.toBe(readId);
+  expect(readId).toContain(`http:${dispatchScriptName}@${original.app_instance_id}:${bundleSha}:`);
+  expect(replacementId).toContain(`http:${dispatchScriptName}@${replacement.app_instance_id}:${bundleSha}:`);
+});
 
 it('isolates cached edge assets by app instance for identical bundle SHAs', async () => {
   const dispatchScriptName = 'asset-test--' + crypto.randomUUID();
@@ -451,6 +521,60 @@ describe('TenantDoRouter result lifetime', () => {
 describe('Dynamic supervisor routing', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    { registered: undefined, appInstanceId: undefined },
+    // A legacy record that spells the missing instance as null is still legacy.
+    { registered: null, appInstanceId: undefined },
+    { registered: 'first', appInstanceId: 'first' },
+  ])('routes fetch, RPC and alarms with the trusted instance $registered', async ({ registered, appInstanceId }) => {
+    const { makeRouter, facet, supervisor, tenantDoRouter, setAppAccessInfo, ctx } = setup();
+    const rpcCall = vi.spyOn(supervisor, 'rpcCall');
+    Object.assign(ctx, { exports: { TenantDoRouter: tenantDoRouter } });
+    setAppAccessInfo({
+      org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key,
+      app_instance_id: registered as string | undefined,
+    });
+    const router = makeRouter({ dispatchScriptName: appId, orgId: bundle.orgId, appInstanceId });
+    const request = new Request('https://dynamic-test.example/', { headers: { 'x-chiridion-app-instance': 'caller-value' } });
+    expect((await router.fetchObject(appId, className, objectId, request)).status).toBe(200);
+    expect(facet.fetch.mock.calls[0]![0].headers.has('x-chiridion-app-instance')).toBe(false);
+    await expect(router.rpcObject(appId, className, objectId, 'read', [])).resolves.toBe('rpc');
+    expect(rpcCall.mock.calls[0]![0].appInstanceId).toBe(appInstanceId);
+    await supervisor.alarm();
+    expect(facet.__chiridionRunAlarm).toHaveBeenCalledOnce();
+    expect(tenantDoRouter).toHaveBeenCalledOnce();
+    expect(tenantDoRouter.mock.calls[0]![0].props.appInstanceId).toBe(appInstanceId);
+  });
+
+  it.each([
+    { owner: 'first', registry: 'second' },
+    { owner: 'first', registry: null },
+    { owner: 'first', registry: undefined },
+    { owner: undefined, registry: 'second' },
+  ])('refuses fetch, RPC and alarm when owner=$owner and registry=$registry', async ({ owner, registry }) => {
+    const { supervisor, createSupervisor, facet, setAppAccessInfo, setAlarm, values } = setup();
+    const access = { org_id: bundle.orgId, is_public: false, bundle_r2_key: bundleR2Key };
+    setAppAccessInfo({ ...access, app_instance_id: owner });
+    const headers = new Headers({
+      'x-chiridion-app-id': appId, 'x-chiridion-do-class': className, 'x-chiridion-do-id': objectId,
+      'x-chiridion-bundle-key': bundleR2Key,
+    });
+    if (owner) headers.set('x-chiridion-app-instance', owner);
+    const fetch = () => supervisor.fetch(new Request('https://dynamic-test.example/', { headers }));
+    expect((await fetch()).status).toBe(200);
+    const supervisorKey = owner ? 'dynamic-test--acme@first:Store:primary' : 'dynamic-test--acme:Store:primary';
+    expect(values.get('__chiridion_meta:identity')).toMatchObject({ supervisorKey });
+
+    setAppAccessInfo(registry === null ? null : { ...access, app_instance_id: registry });
+    expect((await fetch()).status).toBe(404);
+    await expect(supervisor.rpcCall({ ...identity, supervisorKey, appInstanceId: owner }, 'read', [])).rejects.toThrow('Worker bundle not found');
+    await createSupervisor().alarm();
+    expect(facet.fetch).toHaveBeenCalledOnce();
+    expect(facet.__chiridionCallMethod).not.toHaveBeenCalled();
+    expect(facet.__chiridionRunAlarm).not.toHaveBeenCalled();
+    expect(setAlarm).not.toHaveBeenCalled();
   });
 
   it.each(['dynamic', 'dynamic_migrating', 'wfp'] as const)(
@@ -777,7 +901,7 @@ describe('Dynamic Workers per-app CPU policy', () => {
     env.USER_APP_CPU_MS_OVERRIDES = 'other-test--acme=0';
 
     // Freeze the WfP-free key format before explicit CPU overrides were added.
-    const httpKey = `http:${appId}:${bundleSha}:0:exempt:unlimited:t0`;
+    const httpKey = 'http:dynamic-test--acme:abcdef0123456789:0:exempt:unlimited:t0';
     const doKey = `do:${appId}:${className}:${objectId}:${bundleSha}:0:exempt:unlimited:t0`;
     const facetKey = `${bundleR2Key}:${bundleSha}:0:unlimited:0`;
 

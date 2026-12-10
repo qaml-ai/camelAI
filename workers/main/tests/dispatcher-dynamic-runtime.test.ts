@@ -762,6 +762,26 @@ describe('Dynamic supervisor routing', () => {
     expect(values.has(key)).toBe(false);
   });
 
+  it('does not revive an alarm the tenant deleted during a registry read', async () => {
+    const { supervisor, env, values, setAlarm } = setup(undefined, { quotaMode: 'observe' });
+    const key = '__chiridion_meta:registry_miss_since';
+    values.set('__chiridion_meta:identity', identity);
+    values.set(key, Date.now() - 60_000);
+    const readStarted = Promise.withResolvers<void>();
+    const registry = Promise.withResolvers<null>();
+    env.APP_KV = { get: () => { readStarted.resolve(); return registry.promise; } } as unknown as KVNamespace;
+
+    const alarm = supervisor.alarm();
+    await readStarted.promise;
+    await supervisor.deleteFacetAlarm();
+    registry.resolve(null);
+    await alarm;
+
+    expect(setAlarm).not.toHaveBeenCalled();
+    expect(await supervisor.getFacetAlarm()).toBeNull();
+    expect(values.has(key)).toBe(false);
+  });
+
   it.each(['dynamic', 'dynamic_migrating', 'wfp'] as const)(
     'serves HTTP, RPC and alarms from the registered dynamic bundle regardless of runtime_mode=%s',
     async (mode) => {

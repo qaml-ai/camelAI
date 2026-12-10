@@ -194,6 +194,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private bundleReads?: Map<string, BundleRead>;
   private bundleLoads?: Map<string, Promise<DynamicWorkerBundleRecord | null>>;
   private activeFacetConfig: { key: string; missingBundle?: WorkerBundleNotFoundError } | null = null;
+  /** Bumped whenever the tenant sets or deletes its alarm; a registry-miss retry only stands in for an unchanged one. */
+  private tenantAlarmRevision = 0;
 
   readPersistedFacetRoute(): PersistedFacetRoute | null {
     const route = this.ctx.storage.kv.get<PersistedFacetRoute>(PERSISTED_HEX_ROUTE_KEY)
@@ -513,11 +515,12 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     onMissing: () => T,
     source?: 'alarm',
   ): Promise<T> {
+    const alarmRevision = this.tenantAlarmRevision;
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
     // An old object's alarm must never run replacement code against its storage.
     if (!accessInfo || appStorageInstanceId(accessInfo) !== identity.appInstanceId) {
-      // A tenant may have scheduled a new alarm during the registry read.
-      if (source === 'alarm' && await this.ctx.storage.getAlarm() === null) {
+      // The tenant may have set or deleted its alarm during the registry read.
+      if (source === 'alarm' && alarmRevision === this.tenantAlarmRevision && await this.ctx.storage.getAlarm() === null) {
         const now = Date.now();
         const since = this.ctx.storage.kv.get<number>(META_REGISTRY_MISS_SINCE_KEY);
         if (now - (since ?? now) < REGISTRY_MISS_GRACE_MS) {
@@ -1127,6 +1130,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       }
     }
 
+    this.tenantAlarmRevision += 1;
     this.clearRegistryMissSince();
     await this.ctx.storage.setAlarm(targetTime, options);
   }
@@ -1140,6 +1144,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (identity && await this.resolvePersistedFacetIdentity(identity) !== identity) {
       throw new Error('Dynamic Worker facet address has moved');
     }
+    this.tenantAlarmRevision += 1;
     this.clearRegistryMissSince();
     await this.ctx.storage.deleteAlarm(options);
   }

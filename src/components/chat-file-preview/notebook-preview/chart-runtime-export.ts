@@ -1,13 +1,16 @@
 'use client';
 
-import { ensurePlotlyLoaded, ensureVegaLibrariesLoaded } from './chart-runtime-loader';
+import { ensurePlotlyLoaded } from './chart-runtime-loader';
+import {
+  buildChartFrameUrl,
+  chartFrameAttributes,
+  CHART_FRAME_TIMEOUT_MS,
+  postChartRender,
+  requestChartSvg,
+  type ChartSvg,
+} from './chart-frame';
 import { buildThemedPlotlyFigure, buildThemedSpec } from './chart-runtime-theme';
-import type {
-  PdfImageAsset,
-  PlotlyWindow,
-  VegaLiteWindow,
-  VegaView,
-} from './chart-runtime-types';
+import type { PdfImageAsset, PlotlyWindow } from './chart-runtime-types';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
@@ -115,6 +118,10 @@ export function cloneSvgForExport(svg: SVGSVGElement): SVGSVGElement {
 export async function svgToPngBlob(svg: SVGSVGElement, scale = 2): Promise<Blob | null> {
   const { width, height } = getSvgExportDimensions(svg);
   const svgString = new XMLSerializer().serializeToString(cloneSvgForExport(svg));
+  return svgStringToPngBlob(svgString, width, height, scale);
+}
+
+export async function svgStringToPngBlob(svgString: string, width: number, height: number, scale = 2): Promise<Blob | null> {
   const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
   const svgUrl = URL.createObjectURL(svgBlob);
 
@@ -218,39 +225,65 @@ export async function renderPlotlyPngForPdf(
   }
 }
 
+async function getPdfChartSvg(spec: Record<string, unknown>, title: string) {
+  const frame = document.createElement('iframe');
+  for (const [name, value] of Object.entries(chartFrameAttributes)) frame.setAttribute(name, value);
+  frame.title = title;
+  frame.src = buildChartFrameUrl();
+  Object.assign(frame.style, {
+    position: 'fixed', left: '-20000px', top: '0', width: `${OFFSCREEN_EXPORT_WIDTH}px`,
+    height: `${DEFAULT_EXPORT_HEIGHT}px`, opacity: '0', pointerEvents: 'none', border: '0', background: 'transparent',
+  });
+
+  const renderId = 1;
+  // Linked data or images the frame refused, during the render or while serializing the SVG.
+  let linkedResourcesMissing = false;
+  let requested = false;
+  const { promise, resolve, reject } = Promise.withResolvers<ChartSvg & { linkedResourcesMissing: boolean }>();
+  function onMessage({ source, data }: MessageEvent) {
+    if (!frame.contentWindow || source !== frame.contentWindow || !data) return;
+    if (data.type === 'ready') {
+      try {
+        postChartRender(frame, renderId, spec, false, 'light');
+      } catch (error) {
+        reject(error);
+      }
+    } else if (data.type === 'blocked' && data.renderId === renderId) {
+      linkedResourcesMissing = true;
+    } else if (data.type === 'rendered' && data.renderId === renderId && !requested) {
+      requested = true;
+      void requestChartSvg(frame).then((chart) => resolve({ ...chart, linkedResourcesMissing: linkedResourcesMissing || chart.blocked }), reject);
+    } else if (data.type === 'error' && (data.renderId === undefined || data.renderId === renderId)) {
+      reject(new Error(String(data.message)));
+    }
+  }
+  const timeout = setTimeout(() => reject(new Error('Chart render timed out during PDF export.')), CHART_FRAME_TIMEOUT_MS);
+  window.addEventListener('message', onMessage);
+  try {
+    document.body.appendChild(frame);
+    return await promise;
+  } finally {
+    clearTimeout(timeout);
+    window.removeEventListener('message', onMessage);
+    frame.remove();
+  }
+}
+
+export interface VegaPdfImageAsset extends PdfImageAsset {
+  /** The chart linked data or images the frame refused, so the image may be incomplete. */
+  linkedResourcesMissing: boolean;
+}
+
 export async function renderVegaLitePngForPdf(
-  spec: Record<string, unknown>
-): Promise<PdfImageAsset> {
+  spec: Record<string, unknown>,
+  title = 'Chart',
+): Promise<VegaPdfImageAsset> {
   if (typeof document === 'undefined') {
     throw new Error('Vega-Lite PDF export requires a browser environment.');
   }
 
-  await ensureVegaLibrariesLoaded();
-  const embed = (window as VegaLiteWindow).vegaEmbed;
-  if (typeof embed !== 'function') throw new Error('Vega-Embed is unavailable.');
-
-  const { root, container } = createOffscreenRenderRoot();
-  let view: VegaView | null = null;
-
-  try {
-    await nextAnimationFrame();
-    const result = await embed(container, buildThemedSpec(spec, 'light', false), {
-      actions: false,
-      renderer: 'svg',
-    });
-    view = result?.view ?? null;
-    await view?.runAsync?.();
-    await nextAnimationFrame();
-
-    const svg = getChartSvg(container);
-    if (!svg) throw new Error('Vega-Lite export could not find an SVG node.');
-
-    const { width, height } = getSvgExportDimensions(svg);
-    const blob = await svgToPngBlob(svg, OFFSCREEN_EXPORT_SCALE);
-    if (!blob) throw new Error('Vega-Lite PNG export failed.');
-    return { src: await blobToDataUrl(blob), width, height };
-  } finally {
-    view?.finalize?.();
-    root.remove();
-  }
+  const { svg, width, height, linkedResourcesMissing } = await getPdfChartSvg(buildThemedSpec(spec, 'light', false), title);
+  const blob = await svgStringToPngBlob(svg, width, height, OFFSCREEN_EXPORT_SCALE);
+  if (!blob) throw new Error('Vega-Lite PNG export failed.');
+  return { src: await blobToDataUrl(blob), width, height, linkedResourcesMissing };
 }

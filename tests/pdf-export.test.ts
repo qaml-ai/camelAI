@@ -79,6 +79,34 @@ describe('pdf export', () => {
     ]);
   });
 
+  it('notes a Vega chart whose linked data or images were not loaded', async () => {
+    renderVegaLitePngForPdf
+      .mockResolvedValueOnce({ src: 'data:image/png;base64,partial', width: 1200, height: 800, linkedResourcesMissing: true })
+      .mockResolvedValueOnce({ src: 'data:image/png;base64,full', width: 1200, height: 800, linkedResourcesMissing: false });
+
+    const { prepareNotebookPdfBlocks } = await import(
+      '@/components/chat-file-preview/notebook-preview/pdf-export.client'
+    );
+    const chart = (id: string) => ({ id, kind: 'chart' as const, chartKind: 'vegalite' as const, spec: { mark: 'bar' }, title: id });
+    const blocks = await prepareNotebookPdfBlocks([chart('partial'), chart('full')]);
+
+    expect(blocks).toEqual([
+      {
+        id: 'partial',
+        kind: 'figure',
+        title: 'partial',
+        asset: { src: 'data:image/png;base64,partial', width: 1200, height: 800 },
+        note: "This chart's linked data or images aren't shown. Exports only include what's saved in the notebook.",
+      },
+      {
+        id: 'full',
+        kind: 'figure',
+        title: 'full',
+        asset: { src: 'data:image/png;base64,full', width: 1200, height: 800 },
+      },
+    ]);
+  });
+
   it('exports a notebook PDF with a .pdf filename', async () => {
     const { exportNotebookReportAsPdf } = await import(
       '@/components/chat-file-preview/notebook-preview/pdf-export.client'

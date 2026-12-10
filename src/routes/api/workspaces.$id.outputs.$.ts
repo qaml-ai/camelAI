@@ -144,7 +144,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const headers: Record<string, string> = {
       'Content-Type': contentType,
       'Cache-Control': 'private, max-age=3600',
-      ...untrustedFileHeaders(filename, displayInline),
+      ...untrustedFileHeaders(filename, displayInline, contentType),
     };
 
     // Only set Content-Length when R2 reports a non-zero size.

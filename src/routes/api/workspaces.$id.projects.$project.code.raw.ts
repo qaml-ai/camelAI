@@ -1,5 +1,5 @@
 import { getEnv } from "@/lib/cloudflare.server";
-import { getMimeType, shouldDisplayInline, untrustedFileHeaders } from "@/lib/file-content-headers";
+import { getMimeType, isRasterImageType, untrustedFileHeaders } from "@/lib/file-content-headers";
 import type { Route } from "./+types/workspaces.$id.projects.$project.code.raw";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient } from "../../../workers/main/src/workspace-filesystem-do";
 import { requireWorkspaceAccess } from "./workspaces.utils";
@@ -30,11 +30,13 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     }
     const filename = path.split("/").filter(Boolean).pop() || "file";
     const contentType = getMimeType(filename);
-    const inline = url.searchParams.get("download") !== "1" && shouldDisplayInline(contentType);
+    // The Code view only previews raster images; every other type (HTML, SVG,
+    // text, scripts) downloads rather than opening as a page on this origin.
+    const inline = url.searchParams.get("download") !== "1" && isRasterImageType(contentType);
     const headers: Record<string, string> = {
       "Content-Type": contentType,
       "Cache-Control": cacheControl,
-      ...untrustedFileHeaders(filename, inline),
+      ...untrustedFileHeaders(filename, inline, contentType),
     };
     if (typeof result.size === "number") headers["Content-Length"] = String(result.size);
     return new Response(result.stream, { headers });

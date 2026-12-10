@@ -26,3 +26,35 @@ export function rejectCrossOriginMutation(request: Request): Response | null {
   // suppresses the Referer header. Browsers supply Origin on same-origin POSTs.
   return request.headers.has("Cookie") ? forbidden() : null;
 }
+
+/** The product's own pages may be framed only by the product itself. */
+export const FRAME_ANCESTORS_SELF = "frame-ancestors 'self'";
+
+// A policy that sandboxes the document (an untrusted file in an opaque origin)
+// or names its own frame ancestors is that response's own framing decision.
+const OWN_FRAMING_POLICY = /(?:^|[;,])\s*(?:sandbox|frame-ancestors)(?=[\s;,]|$)/i;
+
+/**
+ * Keeps main-worker pages out of other sites' frames. Deployed apps on a
+ * sibling host are same-site, so a framed product page would carry the
+ * signed-in session and its controls could be clicked under a disguise.
+ * Responses that sandbox themselves keep their own policy: the product's file
+ * previews frame them, and frames nested inside those previews have an opaque
+ * origin that `'self'` would refuse.
+ */
+export function withFrameAncestorsPolicy(response: Response): Response {
+  // A WebSocket upgrade cannot be rebuilt (and is never framed).
+  if (response.status === 101) return response;
+  if (OWN_FRAMING_POLICY.test(response.headers.get("Content-Security-Policy") ?? "")) return response;
+  const guarded = new Response(response.body, response);
+  guarded.headers.append("Content-Security-Policy", FRAME_ANCESTORS_SELF);
+  if (!guarded.headers.has("X-Frame-Options")) guarded.headers.set("X-Frame-Options", "SAMEORIGIN");
+  return guarded;
+}
+
+export function guardFraming<Env, Context>(
+  handle: (request: Request, env: Env, context: Context) => Promise<Response>,
+) {
+  return async (request: Request, env: Env, context: Context) =>
+    withFrameAncestorsPolicy(await handle(request, env, context));
+}

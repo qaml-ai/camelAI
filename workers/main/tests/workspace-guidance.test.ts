@@ -6,6 +6,7 @@ import {
   type WorkspaceGuidanceResult,
 } from "../../../src/lib/workspace-skills";
 import { loadWorkspaceAgentGuidance, runtimeSystemPromptAppend } from "../src/agent-runtime/run-gates";
+import { hasInstalledWorkspaceGuidance } from "../src/agent-runtime/runtime-prompt";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { CodeModeToolsBinding } from "../src/code-mode-tools";
 import { createOrg, createWorkspace, type TestEnv } from "./test-helpers";
@@ -170,6 +171,13 @@ describe("workspace guidance storage", () => {
     expect(await revision()).toMatch(/^4:/);
     value(await org.deleteWorkspaceSkill(workspace, skill.id, actor));
     expect(await revision()).toBe(first!.replace(/^1:/, "5:"));
+    expect(hasInstalledWorkspaceGuidance(await revision())).toBe(true);
+    // Clearing everything leaves a numbered revision whose prompt is the base prompt.
+    const current = await org.getWorkspaceInstructions(workspace);
+    value(await org.setWorkspaceInstructions(workspace, "", actor, current.updatedAt));
+    const cleared = await revision();
+    expect(cleared).toMatch(/^6:/);
+    expect(hasInstalledWorkspaceGuidance(cleared)).toBe(false);
   });
 
   it("lets overlapping base-prompt writers complete cleanly and keeps unguided rows usable", async () => {

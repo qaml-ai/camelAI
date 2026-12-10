@@ -32,7 +32,7 @@ const bundle: DynamicWorkerBundleRecord = {
   hasCodemodeLoader: false,
 };
 
-function setup(access: object = registry, options: { dynamic?: boolean; skipAuth?: boolean } = {}) {
+function setup(access: { is_public: boolean; [field: string]: unknown } = registry, options: { dynamic?: boolean; skipAuth?: boolean } = {}) {
   const legacyFetch = vi.fn(async (_request: Request) => new Response('legacy'));
   const getLegacyWorker = vi.fn((_name: string) => ({ fetch: legacyFetch }));
   const dynamicFetch = vi.fn(async (_request: Request) => new Response('dynamic'));
@@ -50,6 +50,8 @@ function setup(access: object = registry, options: { dynamic?: boolean; skipAuth
     { waitUntil: vi.fn(), exports: { AssetsVirtualBinding: getAssets } } as unknown as ExecutionContext,
     {
       APP_KV: { get: getRegistry, put: vi.fn(async () => undefined) },
+      TOKEN_SIGNING_SECRET: 'test-dispatch-secret',
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: access.is_public }) }) },
       DISPATCHER: { get: getLegacyWorker },
       R2_BUCKET: { get: getR2, put: putR2 },
       USER_APP_LOADER: options.dynamic === false ? undefined : { get: getDynamicWorker },

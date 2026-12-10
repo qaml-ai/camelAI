@@ -537,6 +537,7 @@ export interface CreateApiTokenInput {
 export type AppPreviewStatus = "pending" | "ready" | "failed";
 
 export interface WorkerScript {
+  app_instance_id?: string | null;
   script_name: string;
   workspace_id: string;
   created_by: string;

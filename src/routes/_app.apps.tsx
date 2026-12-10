@@ -24,6 +24,7 @@ import {
   type DynamicAppUsageSummary,
 } from '../../workers/main/src/dynamic-usage-analytics';
 import { orgBillingToQuotaTier } from '../../workers/main/src/dynamic-worker-registry';
+import { waitForAppPublicAccessRevocation } from '../../workers/main/src/app-public-access';
 
 function resolveAppUsageDataset(env: CloudflareEnv): string | null {
   const ns = env.CF_DISPATCH_NAMESPACE?.trim().toLowerCase();
@@ -142,13 +143,20 @@ export async function action({ request, context }: Route.ActionArgs) {
         return Response.json({ error: 'Forbidden' }, { status: 403 });
       }
 
-      await setWorkerScriptPublic(
+      const updated = await setWorkerScriptPublic(
         authEnv,
         authContext.currentOrg.id,
         scriptName,
         isPublic,
         authContext.user.id
       );
+
+      if (!updated) {
+        return Response.json(
+          { error: 'App not found or you do not have permission to update it' },
+          { status: 404 },
+        );
+      }
 
       if (threadId && authContext.currentWorkspace?.id) {
         try {
@@ -159,14 +167,15 @@ export async function action({ request, context }: Route.ActionArgs) {
             { orgId: authContext.currentOrg.id },
           );
           if (thread) {
-            await chatDO.setThreadPreviewAppVisibility(context, authContext.currentOrg.id, threadId, scriptName, isPublic);
+            await chatDO.setThreadPreviewAppVisibility(context, authContext.currentOrg.id, threadId, scriptName, updated.is_public);
           }
         } catch (err) {
           console.error('Failed to update preview visibility:', err);
         }
       }
 
-      return { success: true };
+      if (!updated.is_public) await waitForAppPublicAccessRevocation();
+      return { success: true, isPublic: updated.is_public };
     } catch (err) {
       return { error: err instanceof Error ? err.message : 'Failed to update app' };
     }
@@ -215,13 +224,18 @@ export async function action({ request, context }: Route.ActionArgs) {
         orgSlug: authContext.currentOrg.slug,
       });
 
-      // Finally, delete from database and KV index
-      await deleteWorkerScript(
+      // Finally, delete from database and KV index: only the app instance
+      // that was checked above, never a replacement registered meanwhile.
+      const deleted = await deleteWorkerScript(
         authEnv,
         authContext.currentOrg.id,
         scriptName,
-        authContext.user.id
+        authContext.user.id,
+        script.app_instance_id ?? null,
       );
+      if (!deleted) {
+        return { error: 'This app changed while it was being deleted. Refresh and try again.' };
+      }
 
       return { success: true };
     } catch (err) {

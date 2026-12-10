@@ -54,7 +54,15 @@ describe('worker script KV index writes', () => {
 
     await expect(deleteWorkerScript(env, 'org-1', 'my-app', 'user-1')).resolves.toBe(true);
 
-    expect(orgStub.deleteWorkerScript).toHaveBeenCalledWith('my-app', 'user-1');
+    expect(orgStub.deleteWorkerScript).toHaveBeenCalledWith('my-app', 'user-1', undefined);
     expect(appKv.delete).not.toHaveBeenCalled();
+  });
+
+  it('passes the authorized app instance so a replacement is never deleted', async () => {
+    const { env, orgStub } = buildAuthEnv();
+
+    await deleteWorkerScript(env, 'org-1', 'my-app', 'user-1', 'instance-1');
+
+    expect(orgStub.deleteWorkerScript).toHaveBeenCalledWith('my-app', 'user-1', 'instance-1');
   });
 });

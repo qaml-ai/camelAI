@@ -1,0 +1,200 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { makeRevocablePublicResponse } from '../../dispatcher/src/revocable-response';
+
+const recheckMs = 10;
+const sseHeaders = { 'Content-Type': 'Text/Event-Stream; charset=utf-8' };
+const revoked = 'App is no longer public';
+
+describe('revocable public responses', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] }));
+  afterEach(() => vi.useRealTimers());
+
+  it('wraps SSE and aborts its source on revocation', async () => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const canceled = vi.fn();
+    const response = new Response(new ReadableStream({
+      start(controller) { source = controller; },
+      cancel: canceled,
+    }), { headers: sseHeaders });
+    const check = vi.fn(async () => false);
+    const wrapped = makeRevocablePublicResponse(response, check, { recheckMs });
+    expect(wrapped).not.toBe(response);
+    const reader = wrapped.body!.getReader();
+    source.enqueue(new Uint8Array([1]));
+    expect((await reader.read()).value).toEqual(new Uint8Array([1]));
+    const ended = expect(reader.read()).rejects.toThrow(revoked);
+    await vi.advanceTimersByTimeAsync(recheckMs);
+    expect(check).toHaveBeenCalledOnce();
+    await ended;
+    expect(canceled).toHaveBeenCalledOnce();
+    expect(() => source.enqueue(new Uint8Array([2]))).toThrow();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('holds new bytes while a recheck is pending', async () => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream({ start(c) { source = c; } }), { headers: sseHeaders });
+    const decision = Promise.withResolvers<boolean>();
+    const reader = makeRevocablePublicResponse(response, () => decision.promise, { recheckMs }).body!.getReader();
+    await vi.advanceTimersByTimeAsync(recheckMs);
+    source.enqueue(new Uint8Array([42]));
+    const read = reader.read();
+    const ended = expect(read).rejects.toThrow(revoked);
+    await vi.advanceTimersByTimeAsync(0);
+    decision.resolve(false);
+    await ended;
+  });
+
+  it('passes a gzip download through byte-for-byte', async () => {
+    const compressed = await new Response(new Blob(['a'.repeat(4096)]).stream().pipeThrough(new CompressionStream('gzip'))).bytes();
+    const response = new Response(compressed, {
+      headers: { 'Content-Encoding': 'gzip', 'Content-Length': String(compressed.byteLength) },
+      encodeBody: 'manual',
+    });
+    const result = makeRevocablePublicResponse(response, async () => false);
+    expect(result).toBe(response);
+    expect(await result.bytes()).toEqual(compressed);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['GET', 206], ['HEAD', 200], ['GET', 304],
+  ] as const)('passes through %s status %i untouched', (method, status) => {
+    const response = new Response(status === 304 ? null : 'bytes', { status, headers: sseHeaders });
+    expect(makeRevocablePublicResponse(response, async () => false, { method })).toBe(response);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ends SSE normally and cancels its source at the lifetime cap', async () => {
+    const cancel = vi.fn();
+    const source = new ReadableStream({ cancel });
+    const decision = Promise.withResolvers<boolean>();
+    const response = makeRevocablePublicResponse(new Response(source, { headers: { ...sseHeaders, 'Content-Length': '1000' } }),
+      () => decision.promise, { recheckMs, maxLifetimeMs: 25, now: () => 0 });
+    expect(response.headers.has('Content-Length')).toBe(false);
+    const read = response.body!.getReader().read();
+    await vi.advanceTimersByTimeAsync(25);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect((await read).done).toBe(true);
+    decision.resolve(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cancels the idle SSE source and clears timers when the reader disconnects', async () => {
+    const cancel = vi.fn();
+    const source = new ReadableStream({ cancel });
+    const wrapped = makeRevocablePublicResponse(new Response(source, { headers: sseHeaders }), async () => true);
+    await wrapped.body!.cancel('disconnected');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears both timers when SSE finishes normally', async () => {
+    const response = makeRevocablePublicResponse(new Response('data: done\n\n', { headers: sseHeaders }), async () => true);
+    expect(await response.text()).toBe('data: done\n\n');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  function sockets(stillPublic: () => Promise<boolean>, now = Date.now, maxLifetimeMs = 1000) {
+    const { 0: upstream, 1: app } = new WebSocketPair();
+    app.accept();
+    const response = makeRevocablePublicResponse(new Response(null, {
+      status: 101, webSocket: upstream, headers: { 'X-App': 'upgraded' },
+    }), stillPublic, { recheckMs, maxLifetimeMs, now });
+    expect(response.headers.get('X-App')).toBe('upgraded');
+    const client = response.webSocket!;
+    expect(client).not.toBe(upstream);
+    client.accept();
+    const closed = Promise.all([client, app].map(socket => new Promise<CloseEvent>(resolve => {
+      socket.addEventListener('close', resolve, { once: true });
+    })));
+    return { app, client, closed };
+  }
+
+  it('relays messages in order while public and drops queued client messages on revocation', async () => {
+    let clock = 0;
+    const decision = Promise.withResolvers<boolean>();
+    const check = vi.fn(async () => true);
+    const { app, client, closed } = sockets(check, () => clock);
+    const received: string[] = [];
+    app.addEventListener('message', event => { received.push(event.data as string); app.send(event.data); });
+    const echoed = new Promise<void>(resolve => client.addEventListener('message', event => {
+      if (event.data === 'second') resolve();
+    }));
+    clock += recheckMs;
+    client.send('first');
+    client.send('second');
+    await echoed;
+    expect(received).toEqual(['first', 'second']);
+    expect(check).toHaveBeenCalledOnce();
+
+    clock += recheckMs;
+    check.mockReturnValueOnce(decision.promise);
+    client.send('third');
+    client.send('fourth');
+    await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(2), { interval: 1 });
+    decision.resolve(false);
+    for (const event of await closed) {
+      expect(event.code).toBe(1008);
+      expect(event.reason).toBe(revoked);
+    }
+    expect(received).toEqual(['first', 'second']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([false, true])('closes an idle socket when its recheck fails (throws=%s)', async throws => {
+    const { closed } = sockets(async () => {
+      if (throws) throw new Error('unavailable');
+      return false;
+    });
+    await vi.advanceTimersByTimeAsync(recheckMs);
+    for (const event of await closed) {
+      expect(event.code).toBe(1008);
+      expect(event.reason).toBe(revoked);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('wraps WebSockets and closes both sides with 1012 at the lifetime cap', async () => {
+    const { closed } = sockets(async () => true, () => 0, 25);
+    await vi.advanceTimersByTimeAsync(25);
+    for (const event of await closed) {
+      expect(event.code).toBe(1012);
+      expect(event.reason).toBe('Reconnect to continue');
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('forwards the last message before the client close after a pending public check', async () => {
+    const decision = Promise.withResolvers<boolean>();
+    const check = vi.fn(() => decision.promise);
+    const { client, app } = sockets(check);
+    await vi.advanceTimersByTimeAsync(recheckMs);
+    expect(check).toHaveBeenCalledOnce();
+    const events: Array<string | number> = [];
+    app.addEventListener('message', event => { events.push(String(event.data)); });
+    const closed = new Promise<void>(resolve => app.addEventListener('close', event => {
+      events.push(event.code);
+      resolve();
+    }));
+    client.send('last');
+    client.close(1000, 'finished');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual([]);
+    decision.resolve(true);
+    await closed;
+    expect(events).toEqual(['last', 1000]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['client', 'app'] as const)('propagates a normal close from the %s', async side => {
+    const pair = sockets(async () => true);
+    pair[side].close(1000, 'finished');
+    const peer = side === 'client' ? pair.app : pair.client;
+    const event = await new Promise<CloseEvent>(resolve => peer.addEventListener('close', resolve, { once: true }));
+    expect(event.code).toBe(1000);
+    expect(event.reason).toBe('finished');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

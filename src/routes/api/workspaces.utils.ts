@@ -69,6 +69,7 @@ export interface WorkspaceAuth {
 }
 
 export interface WorkspaceAccessAuth {
+  canWrite: boolean;
   userId: string;
   orgId: string;
   workspaceId: string;
@@ -134,7 +135,7 @@ export async function requireWorkspaceAccess(
       if (!options.requireWrite && (request.method === "GET" || request.method === "HEAD") &&
           !requestTabWorkspace(request) &&
           await canSelectTabWorkspace(request, env, sessionContext.session, workspace.org_id, workspaceId)) {
-        return { userId: sessionContext.session.user_id, orgId: workspace.org_id, workspaceId, access };
+        return { canWrite: access === 'full', userId: sessionContext.session.user_id, orgId: workspace.org_id, workspaceId, access };
       }
       throw Response.json({ error: 'Workspace not found' }, { status: 404 });
     }
@@ -147,6 +148,7 @@ export async function requireWorkspaceAccess(
       orgId: workspace.org_id,
       workspaceId,
       access: 'full',
+      canWrite: false,
     };
   }
 
@@ -163,6 +165,7 @@ export async function requireWorkspaceAccess(
       orgId: workspace.org_id,
       workspaceId,
       access: 'full',
+      canWrite: false,
     };
   }
   if (options.requireWrite && access !== 'full') {
@@ -173,6 +176,7 @@ export async function requireWorkspaceAccess(
     userId: sessionContext.session.user_id,
     orgId: workspace.org_id,
     workspaceId,
+    canWrite: access === 'full',
     access,
   };
 }

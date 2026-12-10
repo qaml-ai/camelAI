@@ -1291,14 +1291,15 @@ describe("OrgDO billing grant idempotency", () => {
     });
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
-    await orgStub.registerWorkerScript("dynamic-app", "ws-quota-sync", ownerId, false);
-    await orgStub.registerWorkerScript("exempt-app", "ws-quota-sync", ownerId, false);
+    const dynamicApp = await orgStub.registerWorkerScript("dynamic-app", "ws-quota-sync", ownerId);
+    const exemptApp = await orgStub.registerWorkerScript("exempt-app", "ws-quota-sync", ownerId);
 
     const dynamicKey = `script:dynamic-app--${org.slug}`;
     const exemptKey = `script:exempt-app--${org.slug}`;
     await testEnv.APP_KV.put(
       dynamicKey,
       JSON.stringify({
+        app_instance_id: dynamicApp.app_instance_id,
         org_id: org.id,
         org_slug: org.slug,
         is_public: false,
@@ -1311,6 +1312,7 @@ describe("OrgDO billing grant idempotency", () => {
     await testEnv.APP_KV.put(
       exemptKey,
       JSON.stringify({
+        app_instance_id: exemptApp.app_instance_id,
         org_id: org.id,
         org_slug: org.slug,
         is_public: false,

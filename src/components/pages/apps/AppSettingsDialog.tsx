@@ -19,12 +19,17 @@ import { Badge } from '@/components/ui/badge';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Progress } from '@/components/ui/progress';
-import { AlertCircle, AlertTriangle, Database, ExternalLink, Sparkles, Trash2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Database, ExternalLink, Loader2, Sparkles, Trash2 } from 'lucide-react';
 import { AppSecretsSection } from './AppSecretsSection';
 import { type AppUrlInput, getPreferredAppUrl } from '@/lib/app-url';
 import { getContrastTextColor } from '@/lib/avatar';
 import { ScopeFields } from "@/components/settings/scope-fields";
-import { APP_VISIBILITY_PROPAGATION_NOTE, buildSetAppPublicPayload } from '@/lib/app-visibility';
+import {
+  APP_VISIBILITY_SWITCH_NOTE,
+  appVisibilitySavedMessage,
+  buildSetAppPublicPayload,
+} from '@/lib/app-visibility';
+import { toast } from 'sonner';
 
 const TIER_LIMIT_DISPLAY: Record<string, { label: string; dbCapBytes: number; writesCap: number }> = {
   free: { label: 'Free', dbCapBytes: 500 * 1024 * 1024, writesCap: 100_000 },
@@ -113,7 +118,7 @@ export function AppSettingsDialog({
   onSuccess,
   onUpgrade,
 }: AppSettingsDialogProps) {
-  const fetcher = useFetcher<{ success?: boolean; error?: string }>();
+  const fetcher = useFetcher<{ success?: boolean; isPublic?: boolean; error?: string }>();
   const [dialogState, setDialogState] = useState(() => getInitialDialogState(app));
   const { isPublic, error, confirmDeleteOpen, pendingAction } = dialogState;
   const submitting = fetcher.state !== 'idle' && pendingAction === 'save';
@@ -138,6 +143,9 @@ export function AppSettingsDialog({
   useLayoutEffect(() => {
     if (fetcher.state === 'idle' && fetcher.data && pendingAction) {
       if (fetcher.data.success) {
+        if (pendingAction === 'save' && typeof fetcher.data.isPublic === 'boolean') {
+          toast.success(appVisibilitySavedMessage(app.script_name, fetcher.data.isPublic));
+        }
         onSuccess();
         handleClose();
       } else if (fetcher.data.error) {
@@ -158,6 +166,8 @@ export function AppSettingsDialog({
   };
 
   const handleDialogOpenChange = (nextOpen: boolean) => {
+    // A visibility save keeps running if the dialog closes; stay open until it answers.
+    if (!nextOpen && submitting) return;
     if (!nextOpen) {
       handleClose();
     }
@@ -348,7 +358,7 @@ export function AppSettingsDialog({
                         {!isAdmin ? ' Only admins can change visibility.' : ''}
                       </p>
                       <p id="public-access-note" className="text-sm text-muted-foreground">
-                        {APP_VISIBILITY_PROPAGATION_NOTE}
+                        {APP_VISIBILITY_SWITCH_NOTE}
                       </p>
                     </div>
                     <Switch
@@ -412,7 +422,12 @@ export function AppSettingsDialog({
                 Cancel
               </Button>
               <Button type="submit" disabled={!isAdmin || submitting}>
-                {submitting ? 'Saving...' : 'Save Changes'}
+                {submitting ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Saving…
+                  </>
+                ) : 'Save Changes'}
               </Button>
             </DialogFooter>
           </form>

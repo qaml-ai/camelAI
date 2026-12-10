@@ -217,7 +217,8 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
     );
     const { org, defaultWorkspaceId } = await createOrg(bindings, "Dynamic Registry Org", userId);
     const orgStub = bindings.ORG.get(bindings.ORG.idFromName(org.id));
-    await orgStub.registerWorkerScript("tracker", defaultWorkspaceId, userId);
+    const registered = await orgStub.registerWorkerScript("tracker", defaultWorkspaceId, userId);
+    expect(registered.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);
     const dispatchScriptName = `tracker--${org.slug}`;
     const r2 = new Map<string, string | Uint8Array>();
     const fetcher = vi.fn();
@@ -284,6 +285,8 @@ describe("deployWorkerModulesDirect -> Dynamic Workers publishing & rollback", (
 
     const registry = JSON.parse((await bindings.APP_KV.get(`script:${dispatchScriptName}`))!);
     expect(registry).toMatchObject({
+      // OrgDO stamps the registered app instance into every registry record.
+      app_instance_id: registered.app_instance_id,
       org_id: org.id,
       org_slug: org.slug,
       is_public: true,
@@ -350,7 +353,7 @@ describe("dispatcher edge routing for runtime_mode=dynamic", () => {
     });
     const assetFetch = vi.fn(async (req: Request) =>
       new URL(req.url).pathname === "/assets/app.js"
-        ? new Response("console.log('asset')", { status: 200 })
+        ? new Response("console.log('asset')", { headers: { "Cache-Control": "public, max-age=31536000, immutable" } })
         : new Response("Not Found", { status: 404 }),
     );
     const writeDataPoint = vi.fn();
@@ -359,6 +362,8 @@ describe("dispatcher edge routing for runtime_mode=dynamic", () => {
       MAIN_APP_URL: "https://camelai.dev",
       DISPATCHER: { get: () => ({ fetch: wfpFetch }) },
       USER_APP_LOADER: { get: loaderGet },
+      TOKEN_SIGNING_SECRET: "test-dynamic-worker-secret",
+      ORG: { idFromName: (id: string) => id, get: () => ({ getWorkerScript: async () => ({ is_public: true }) }) },
       APP_USAGE_AE: { writeDataPoint },
       APP_KV: {
         get: vi.fn(async (key: string) =>
@@ -403,6 +408,7 @@ describe("dispatcher edge routing for runtime_mode=dynamic", () => {
       "demo--acme85",
     );
     expect(assetResp.status).toBe(200);
+    expect(assetResp.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
     await expect(assetResp.text()).resolves.toBe("console.log('asset')");
     expect(loaderGet).not.toHaveBeenCalled();
     expect(wfpFetch).not.toHaveBeenCalled();

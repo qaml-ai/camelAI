@@ -1,5 +1,6 @@
 import { RuntimeTokenError, verifyRuntimeToken } from '@camelai/run/server';
-import type { AgentToolIdentity } from '../app-agent-tools';
+import { APP_AGENT_RESERVED_CONTEXT_KEYS, type AgentToolIdentity } from '../app-agent-tools';
+import { appAgentInstanceMatches } from '../camelrun-app-routes';
 import { base64urlDecode } from '../signed-session';
 import type { Env } from '../types';
 import { v2RuntimeUrl } from './runtime-api';
@@ -8,15 +9,15 @@ export interface AppAgentToolCall {
   token: string;
   url: string;
   appId: string;
+  appInstanceId?: string | null;
   orgId: string;
 }
 
 export type AppAgentToolVerification =
   | { ok: true; identity: AgentToolIdentity }
-  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' };
+  | { ok: false; reason: 'not_configured' | 'malformed_token' | 'jwks_unavailable' | 'invalid_token' | 'wrong_app' | 'wrong_org' | 'wrong_app_instance' };
 
 const CLOCK_SKEW_SECONDS = 60;
-const RESERVED_CONTEXT_KEYS = ['org', 'workspace', 'app', 'key', 'billing', 'thread'];
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,7 +54,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     return response;
   };
 
-  return async (env: VerifierEnv, { token, url, appId, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
+  return async (env: VerifierEnv, { token, url, appId, appInstanceId, orgId }: AppAgentToolCall): Promise<AppAgentToolVerification> => {
     const tenant = env.AGENT_RUNTIME_V2_TENANT?.trim();
     if (!tenant) return { ok: false, reason: 'not_configured' };
     const parts = token.split('.');
@@ -95,6 +96,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     if (!isObject(ctx)) return { ok: false, reason: 'malformed_token' };
     if (!appId || ctx.app !== appId) return { ok: false, reason: 'wrong_app' };
     if (!orgId || ctx.org !== orgId) return { ok: false, reason: 'wrong_org' };
+    if (!appAgentInstanceMatches(ctx, appInstanceId)) return { ok: false, reason: 'wrong_app_instance' };
     if (typeof ctx.key !== 'string' || !ctx.key || typeof claims.agent !== 'string' || !claims.agent ||
       typeof claims.sub !== 'string') return { ok: false, reason: 'malformed_token' };
     const { act, req, tcid } = claims;
@@ -107,7 +109,7 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
         agent: ctx.key,
         subject: claims.sub === claims.agent ? null : claims.sub,
         actor: act ?? null,
-        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !RESERVED_CONTEXT_KEYS.includes(name))),
+        context: Object.fromEntries(Object.entries(ctx).filter(([name]) => !APP_AGENT_RESERVED_CONTEXT_KEYS.includes(name))),
         runId: req ?? null,
         toolCallId: tcid ?? null,
       },

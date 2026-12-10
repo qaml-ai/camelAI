@@ -1,5 +1,6 @@
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SelfhostAppRunner } from "../../dispatcher/src/index";
 
 import {
   clearBundleStoreCachesForTest,
@@ -78,6 +79,42 @@ function makeBundleObject(padding: string) {
   const body = JSON.stringify(record);
   return { content, text: async () => body };
 }
+
+describe("dispatcher CAMELRUN binding props", () => {
+  const props = { orgId: ORG, workspaceId: WORKSPACE, appId: SCRIPT };
+  const record = makeRecord([{
+    type: "service", name: "CAMELRUN", entrypoint: "CamelRunAppService",
+    props: { ...props, appInstanceId: "from-bundle" },
+  }]);
+  const loader = {
+    get(_id: string, makeCode: () => WorkerLoaderWorkerCode) {
+      makeCode();
+      return { getEntrypoint: () => ({ fetch: () => new Response() }) };
+    },
+  } as unknown as WorkerLoader;
+
+  it.each(["from-registry", undefined])("uses only the hosted registry instance %j", appInstanceId => {
+    const factory = vi.fn();
+    loadDynamicUserWorker({
+      loader, record, managedOverlay: [], envHash: "0", quotaTier: "free", appInstanceId,
+      exports: { DynamicCamelRunService: factory }, preferBroker: true,
+    });
+    expect(factory.mock.calls).toStrictEqual([[{ props: appInstanceId ? { ...props, appInstanceId } : props }]]);
+  });
+
+  it("strips the stored instance in the self-host runner", async () => {
+    const factory = vi.fn();
+    const runner: SelfhostAppRunner = Object.create(SelfhostAppRunner.prototype, {
+      ctx: { value: { exports: { DynamicCamelRunService: factory } } },
+      env: { value: {
+        APP_KV: { get: async () => JSON.stringify({ ...record, schemaVersion: 1, version: record.bundleSha }) },
+        SELFHOST_WORKER_LOADER: loader,
+      } },
+    });
+    await runner.fetch(new Request("https://app.test/", { headers: { "x-camelai-selfhost-app-id": SCRIPT } }));
+    expect(factory.mock.calls).toStrictEqual([[{ props }]]);
+  });
+});
 
 describe("dispatcher bundle cache bounds", () => {
   beforeEach(clearBundleStoreCachesForTest);

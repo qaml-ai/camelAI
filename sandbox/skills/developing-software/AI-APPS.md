@@ -76,7 +76,7 @@ const run = await agent.submit(text, { actor: user.id, idempotencyKey: clientMes
 - **`actor`**: who sent this message. It reaches tools signed, so they know which user is asking.
 - **`toolIdentity`**: who the agent works for (`subject`) and app facts the tools need (`context`). Tools read them
   from the verified identity, never from model-filled arguments. Do not set the reserved context keys `org`,
-  `workspace`, `app`, `key`, `billing` or `thread`.
+  `workspace`, `app`, `appInstance`, `key`, `billing` or `thread`.
 - **Model**: leave `model` out; the workspace's default model is used. Pass a model id only when the user asks for a
   specific model.
 - **Spend**: each run stops at its `spendLimitUsd` (default $1, at most $25). Pass a higher limit on `submit` only

@@ -33,7 +33,7 @@ import {
 export type { BrokerInvokeOptions, BrokeredFailure } from './rpc-result.js';
 import { executeVirtualAiRun, type AIVirtualBindingProps } from './ai-virtual-binding.js';
 import { CAMELRUN_APP_TIMEOUT_MS } from './camelrun-app-routes.js';
-import { createCamelRunAppService } from './camelrun-app-service.js';
+import { createCamelRunAppService, type CamelRunAppServiceProps } from './camelrun-app-service.js';
 import { createCamelAiService } from './camelai-service.js';
 import { createConnectionsService } from './connections-service.js';
 import { createDataProxyService } from './data-proxy-service.js';
@@ -150,7 +150,7 @@ function tenantScope(props: AIVirtualBindingProps): {
   return { orgId: pick('orgId'), workspaceId: pick('workspaceId'), userId: pick('userId') };
 }
 
-type BrokerProps = AIVirtualBindingProps & AnalysisServiceProps;
+type BrokerProps = CamelRunAppServiceProps & AnalysisServiceProps;
 type BrokerScope = VirtualServiceScope<Env, BrokerProps>;
 type InProcessDispatch = (
   scope: BrokerScope,

@@ -171,6 +171,33 @@ describe('dispatcher app agent tools', () => {
     }
   });
 
+  it('checks signed tool tokens against the instance in the registry', async () => {
+    const app = setup({ ...registry, app_instance_id: 'current' });
+    const env = { AGENT_RUNTIME_V2_TENANT: 'tenant' };
+    const broker = { env } as unknown as DynamicServiceBroker;
+    app.verify.mockImplementation(DynamicServiceBroker.prototype.verifyAppAgentToolCall.bind(broker));
+    const jwks = vi.spyOn(globalThis, 'fetch').mockImplementation(runtime.fetch);
+    try {
+      for (const appInstance of ['predecessor', 'current']) {
+        const token = await runtime.token({
+          tenant: env.AGENT_RUNTIME_V2_TENANT, context: { app: appId, org: registry.org_id, key: 'chat', appInstance },
+        }, toolsUrl);
+        const response = await app.dispatcher.fetch(new Request(toolsUrl, { headers: { Authorization: 'Bearer ' + token } }));
+        expect(app.verify).toHaveBeenLastCalledWith({ url: toolsUrl, token, appId, orgId: registry.org_id, appInstanceId: 'current' });
+        if (appInstance === 'predecessor') {
+          expect(response.status).toBe(401);
+          expect(app.recordEvent.mock.calls.at(-1)?.[0].blobs[4]).toBe('wrong_app_instance');
+          expect(app.dynamicFetch).not.toHaveBeenCalled();
+        } else {
+          expect(await response.text()).toBe('dynamic');
+          expect(app.dynamicFetch).toHaveBeenCalledOnce();
+        }
+      }
+    } finally {
+      jwks.mockRestore();
+    }
+  });
+
   it.each(['not_configured', 'jwks_unavailable'] as const)('returns a JSON-RPC 503 for %s', async reason => {
     const app = setup();
     app.verify.mockResolvedValueOnce({ ok: false, reason });

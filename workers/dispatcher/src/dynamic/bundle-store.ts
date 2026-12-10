@@ -15,6 +15,7 @@ import { recordErrorEvent, recordObservabilityEvent, type ObservabilityEnv } fro
 import { PlatformEdgeCache } from '../../../main/src/platform-edge-cache';
 import { sanitizeAllowedR2Buckets } from '../../../main/src/r2-virtual-bucket';
 import { kvBindingProps } from '../../../main/src/kv-virtual-namespace';
+import { camelRunBindingProps } from '../../../main/src/camelrun-app-routes';
 import type { TenantDoRouterProps } from './entrypoints';
 import type { ShardQuotaLimits } from './quota-policy';
 import { retryDynamicR2Read } from './r2-read';
@@ -651,6 +652,8 @@ function buildVirtualBindingsEnv(
         let effectiveProps = props;
         if (entrypoint === 'KVVirtualNamespace') {
           effectiveProps = kvBindingProps(props, appInstanceId);
+        } else if (entrypoint === 'CamelRunAppService') {
+          effectiveProps = camelRunBindingProps(props, appInstanceId);
         } else if (APP_ANALYSIS_ENTRYPOINTS.has(entrypoint)) {
           effectiveProps = { ...props, ...(appId ? { appId } : {}), allowedR2Buckets };
         }

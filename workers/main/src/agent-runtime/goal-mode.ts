@@ -271,9 +271,9 @@ export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, rece
     if (current && event.createdAt !== undefined && event.createdAt < current.createdAt) return;
     const terminal = endOutcome(event.outcome) || event.outcome === "spend_limit";
     if ((!current || "replacingTurn" in current) && !receiptGoal && terminal && event.createdAt !== undefined && event.userId) {
-      let previous;
+      let decision;
       try {
-        previous = await orgFor(env, event).pauseThreadGoalForOtherSenderRun({
+        decision = await orgFor(env, event).pauseThreadGoalForOtherSenderRun({
           threadId: event.threadId, runId: event.runId, userId: event.userId, channel: event.channel === true,
           createdAt: event.createdAt, now: Date.now(),
         });
@@ -283,9 +283,10 @@ export async function handleGoalRunEvent(env: ChatEnv, event: GoalRunEvent, rece
           status: "missing_method", requestId: event.runId, threadId: event.threadId, workspaceId: event.workspaceId, orgId: event.orgId });
         return;
       }
-      if (previous) {
-        record(env, event, previous, "goal_paused", "pause", "other_sender", event.runId);
-        await cancelPreviousContinuations(env, event, previous, event, "other_sender");
+      if (decision && "retry" in decision) throw new GoalRetryableError("Waiting for the goal run's receipt");
+      if (decision) {
+        record(env, event, decision.paused, "goal_paused", "pause", "other_sender", event.runId);
+        await cancelPreviousContinuations(env, event, decision.paused, event, "other_sender");
         return;
       }
     }

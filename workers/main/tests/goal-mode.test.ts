@@ -478,8 +478,9 @@ describe("web goal turns and tools", () => {
     s.runtime.responseStatus = 202;
     expect((await startThreadGoal(s.runEnv, input)).status).toBe("accepted");
     const renewed = (await s.goal())!;
-    expect(renewed.createdAt).toBeGreaterThanOrEqual(original!.createdAt);
-    expect(renewed).toEqual({ ...original, createdAt: renewed.createdAt, updatedAt: renewed.createdAt });
+    // A retry renews the cap slot (updatedAt) and keeps the creation time.
+    expect(renewed.updatedAt).toBeGreaterThanOrEqual(original!.updatedAt);
+    expect(renewed).toEqual({ ...original, updatedAt: renewed.updatedAt });
     await s.flush();
     await s.ban();
     expect((await startThreadGoal(s.runEnv, { ...input, clientMessageId: "refused" })).status).toBe("error");
@@ -854,7 +855,16 @@ describe("goal ownership and concurrency", () => {
     s.state.lastRun.id = "current";
     await s.deliver(s.event("completed", { runId: "current" }));
     expect(await s.goal()).toMatchObject({ epoch, status: "active", iterations: 1 });
-    await s.deliver(s.event("completed", { runId: "channel_message" }));
+    // An unrecorded owner-actor run may be a goal run whose receipt is still on its way: redeliver first.
+    const channelMessage = s.event("completed", { runId: "channel_message" });
+    await expect(s.deliver(channelMessage)).rejects.toThrow("Waiting for the goal run's receipt");
+    expect(await s.goal()).toMatchObject({ epoch, status: "active" });
+    const later = vi.spyOn(Date, "now").mockReturnValue(channelMessage.createdAt + 61_000);
+    try {
+      await s.deliver(channelMessage);
+    } finally {
+      later.mockRestore();
+    }
     expect(await s.goal()).toMatchObject({ epoch: epoch + 1, status: "paused", reason: "other_sender" });
   });
 
@@ -1006,7 +1016,7 @@ describe("goal ownership and concurrency", () => {
     await s.org.endThreadGoal({ threadId: other.threadId, goalId: finished.id, epoch: finished.epoch });
     expect(await s.org.startThreadGoal({ ...start, now })).toMatchObject({ created: false, goal: { id: goal!.id } });
     expect(await s.org.startThreadGoal({ ...other, startMessageId: "next", now })).toMatchObject({ code: "goal_limit" });
-    expect(await s.goal()).toMatchObject({ createdAt: now, updatedAt: now });
+    expect(await s.goal()).toMatchObject({ createdAt: now - 11 * 60_000, updatedAt: now });
   });
 
   it.each(["user", "org"])("enforces the %s cap on start, resume and continuation claims", async cap => {

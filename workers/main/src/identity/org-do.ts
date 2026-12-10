@@ -2872,12 +2872,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       this.sql.exec("CREATE INDEX IF NOT EXISTS idx_workspace_skills_workspace ON workspace_skills(workspace_id, name)");
     }
 
-    if (version < 60) {
-      // V60: Only a confirmed runtime cancellation can refund an accepted goal turn.
-      this.ensureColumn("thread_goal_turns", "cancel_confirmed", "INTEGER NOT NULL DEFAULT 0");
-    }
-
-    const CURRENT_SCHEMA_VERSION = 60;
+    const CURRENT_SCHEMA_VERSION = 59;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);

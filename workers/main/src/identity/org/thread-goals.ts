@@ -26,6 +26,8 @@ const GOAL_LIMIT_DETAIL = "Too many goals were running at once. Resume this one 
 export const GOAL_OWNER_ACCESS_ERROR = "The person who set this goal no longer has access to this chat.";
 export const GOAL_REPLACEMENT_TIMEOUT_MS = 120_000;
 export const GOAL_STALL_MS = 180_000;
+/** How long an unrecorded owner-actor run in a channel thread waits for a goal receipt before it counts as another sender's. */
+export const GOAL_RECEIPT_GRACE_MS = 60_000;
 type RunRow = {
   goal_id: string;
   run_id: string;
@@ -100,7 +102,7 @@ export class OrgThreadGoals {
       COUNT(*) FILTER (WHERE g.started_by = ?) AS user FROM thread_goals g
       JOIN threads t ON t.id = g.thread_id JOIN workspaces w ON w.id = t.workspace_id
       WHERE g.thread_id != ? AND g.status = 'active' AND w.archived = 0 AND g.updated_at >= ?
-        AND (g.created_at >= ? OR EXISTS (SELECT 1 FROM thread_goal_turns
+        AND (g.updated_at >= ? OR EXISTS (SELECT 1 FROM thread_goal_turns
           WHERE goal_id = g.goal_id AND cancelled_at IS NULL))`, owner, threadId, now - 86_400_000, now - 10 * 60_000).one();
     if (counts.user >= limits.user) return `You already have ${limits.user} goals running. Pause or finish one, then try again.`;
     if (counts.org >= limits.org) return `This organization already has ${limits.org} goals running. Pause or finish one, then try again.`;
@@ -131,7 +133,7 @@ export class OrgThreadGoals {
       // Expiration may have restored the preceding goal during this retry.
       if (used && previous?.goal_id !== used.goal_id) return { goal: null, created: false };
       if (previous?.start_message_id === startMessageId && previous.started_by === startedBy) {
-        this.sql.exec("UPDATE thread_goals SET created_at = ?, updated_at = ? WHERE thread_id = ?", now, now, threadId);
+        this.sql.exec("UPDATE thread_goals SET updated_at = ? WHERE thread_id = ?", now, threadId);
         return { goal: this.get(threadId)!, created: false };
       }
       if (previous?.replaced_goal_json != null || previous?.start_message_id === startMessageId ||
@@ -223,7 +225,7 @@ export class OrgThreadGoals {
     this.sql.exec(`INSERT INTO thread_goal_turns (goal_id, run_id, epoch, kind, created_at)
       SELECT goal_id, ?, ?, ?, ? FROM thread_goals WHERE thread_id = ? AND goal_id = ?
       ON CONFLICT(goal_id, run_id) DO UPDATE SET epoch = excluded.epoch, kind = excluded.kind,
-        created_at = excluded.created_at, cancelled_at = NULL, cancel_confirmed = 0, end_outcome = NULL, end_pending = 0
+        created_at = excluded.created_at, cancelled_at = NULL, end_outcome = NULL, end_pending = 0
       WHERE excluded.epoch > epoch`,
       input.runId, input.epoch, input.kind, input.now, input.threadId, input.goalId);
     // A duplicate POST can be the first receipt to report a terminal outcome.
@@ -258,13 +260,14 @@ export class OrgThreadGoals {
 
   confirmCancellation(input: GoalKey & { runId: string; now: number; kind?: TurnKind }) {
     this.recordCancellation({ ...input, kind: input.kind ?? "continue" });
-    this.sql.exec("UPDATE thread_goal_turns SET cancel_confirmed = 1 WHERE goal_id = ? AND run_id = ? AND epoch = ?",
+    // A cancelled turn has no other end outcome to keep: the marker needs no schema change.
+    this.sql.exec("UPDATE thread_goal_turns SET end_outcome = 'cancel_confirmed' WHERE goal_id = ? AND run_id = ? AND epoch = ? AND cancelled_at IS NOT NULL",
       input.goalId, input.runId, input.epoch);
   }
 
   cancellationConfirmed(threadId: string, runId: string) {
     return this.sql.exec(`SELECT 1 FROM thread_goal_turns t JOIN thread_goal_starts s USING (goal_id)
-      WHERE s.thread_id = ? AND t.run_id = ? AND t.cancel_confirmed = 1 LIMIT 1`, threadId, runId).toArray().length > 0;
+      WHERE s.thread_id = ? AND t.run_id = ? AND t.end_outcome = 'cancel_confirmed' LIMIT 1`, threadId, runId).toArray().length > 0;
   }
 
   pendingEnds({ threadId, goalId, epoch }: GoalKey) {
@@ -344,12 +347,14 @@ export class OrgThreadGoals {
       if (!goal || createdAt < goal.createdAt || (goal.status !== "active" && goal.status !== "blocked")) return null;
       const owner = goal.startedBy === userId;
       if (owner && !channel) return null;
-      // Channel actors identify the installer. A recorded turn is the only evidence of a goal run there.
+      // A goal run (any goal, epoch or owner of this thread) is never another sender's.
       const recorded = this.sql.exec(`SELECT 1
         FROM thread_goal_starts s JOIN thread_goal_turns t USING (goal_id)
-        WHERE s.thread_id = ? AND t.run_id = ? AND (? OR (t.goal_id = ? AND t.epoch = ?)) LIMIT 1`,
-        threadId, runId, owner ? 1 : 0, goal.id, goal.epoch).toArray();
+        WHERE s.thread_id = ? AND t.run_id = ? LIMIT 1`, threadId, runId).toArray();
       if (recorded.length) return null;
+      // Channel actors identify the installer. An owner-actor run there may be a goal run whose
+      // receipt has not landed yet: ask for a redelivery before treating it as another sender's.
+      if (owner && now - createdAt < GOAL_RECEIPT_GRACE_MS) return { retry: true as const };
       // A run with a decision has already been handled, including a redelivery after Resume.
       const decision = this.sql.exec(`INSERT INTO thread_goal_runs
         (goal_id, run_id, epoch, user_seq, attempt, decision, created_at) VALUES (?, ?, ?, ?, 0, 'other_sender', ?)
@@ -358,7 +363,7 @@ export class OrgThreadGoals {
       if (!decision.rowsWritten) return null;
       this.sql.exec(`UPDATE thread_goals SET status = 'paused', reason = 'other_sender', detail = NULL,
         epoch = epoch + 1, updated_at = ? WHERE thread_id = ?`, now, threadId);
-      return goal;
+      return { paused: goal };
     });
   }
 

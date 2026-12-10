@@ -1,5 +1,6 @@
 'use client';
 
+import { getTabWorkspace } from '@/lib/tab-workspace.client';
 import { useState, useEffect, useCallback } from 'react';
 import {
   getIntegrationDefinition,
@@ -148,7 +149,12 @@ export function ConnectionSetupPrompt({
       return;
     }
     // Build OAuth URL with MCP context for callback completion
-    const params = new URLSearchParams();
+    const pin = getTabWorkspace();
+    if (!pin?.workspaceId) {
+      setError("Reload the page to select a workspace before connecting.");
+      return;
+    }
+    const params = new URLSearchParams({ workspaceId: pin.workspaceId });
     params.set('redirect', window.location.pathname);
     if (data.requestId) {
       const match = window.location.pathname.match(/^\/chat\/([^/?#]+)/);

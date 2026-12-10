@@ -1,5 +1,5 @@
 import type { AppLoadContext } from "react-router";
-import { requireAuthContext } from "@/lib/auth.server";
+import { requireUserContext } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { sendUserVerificationEmail } from "@/lib/email-verification.server";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
@@ -19,7 +19,7 @@ export async function action({
     return Response.json({ error: "Method not allowed" }, { status: 405 });
   }
 
-  const authContext = await requireAuthContext(request, context);
+  const { user } = await requireUserContext(request, context, { cookieOnly: true });
   const env = getEnv(context);
   if (isSelfhostRuntime(env)) {
     return Response.json(
@@ -27,7 +27,7 @@ export async function action({
       { status: 503 },
     );
   }
-  const userStub = env.USER.get(env.USER.idFromName(authContext.user.id));
+  const userStub = env.USER.get(env.USER.idFromName(user.id));
   const verificationStatus = await userStub.getEmailVerificationStatus();
 
   if (!verificationStatus.required || verificationStatus.verified) {
@@ -40,8 +40,8 @@ export async function action({
   const delivery = await sendUserVerificationEmail({
     env,
     requestUrl: new URL(request.url),
-    userId: authContext.user.id,
-    email: authContext.user.email,
+    userId: user.id,
+    email: user.email,
   });
 
   if (delivery.status === "sent") {

@@ -124,11 +124,10 @@ export default function InvitationPage() {
   useEffect(() => {
     if (status !== 'success') return;
     const timeout = setTimeout(() => {
-      // Hard redirect to force full page reload and auth context refresh
-      window.location.href = '/onboarding?team=1';
+      navigate('/onboarding?team=1');
     }, 1000);
     return () => clearTimeout(timeout);
-  }, [status]);
+  }, [status, navigate]);
 
   const handleAccept = async () => {
     if (!orgId || !invitationId) return;

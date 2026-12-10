@@ -5,7 +5,7 @@ import {
   useOutletContext,
 } from "react-router";
 import type { Route } from "./+types/_onboarding.welcome";
-import { getAuthEnv, requireSession } from "@/lib/auth.server";
+import { getAuthEnv, requireAuthContext } from "@/lib/auth.server";
 import { getOrgOnboardingWelcomeContext } from "@/lib/auth-do";
 import { getEnv } from "@/lib/cloudflare.server";
 import { OnboardingLayout } from "@/components/onboarding/onboarding-layout";
@@ -25,18 +25,16 @@ interface WelcomeLoaderData {
 }
 
 export async function loader({ request, context }: Route.LoaderArgs) {
-  const sessionContext = await requireSession(request, context);
+  const auth = await requireAuthContext(request, context);
   const url = new URL(request.url);
   const teamMode = url.searchParams.get("team") === "1";
-  const orgId = sessionContext.session.org_id;
-  const workspaceId = sessionContext.session.workspace_id;
 
   if (teamMode) {
     const env = getEnv(context);
     const welcomeContext = await getOrgOnboardingWelcomeContext(
       getAuthEnv(env),
-      orgId,
-      workspaceId ?? null,
+      auth.currentOrg.id,
+      auth.currentWorkspace?.id ?? null,
     );
 
     return {

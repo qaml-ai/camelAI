@@ -1,7 +1,9 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useEffect, useRef, useState } from "react";
 import {
   redirect,
   useFetcher,
+  useNavigate,
   useLoaderData,
   useSearchParams,
 } from "react-router";
@@ -204,12 +206,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+  if (stale) return stale;
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
   if (isSelfhostRuntime(env)) {
     return { error: "Billing is disabled in self-host mode." };
   }
-  const formData = await request.formData();
   const intent = String(formData.get("intent") || "");
   const orgStub = env.ORG.get(env.ORG.idFromName(authContext.currentOrg.id));
   const billingOrg =
@@ -238,7 +242,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         customerEmail: authContext.user.email,
         returnUrl: billingUrl.toString(),
       });
-      throw redirect(url);
+      return { billingPortalUrl: url };
     }
     case "changePlan": {
       const rawPlan = String(formData.get("plan") || "").trim();
@@ -654,6 +658,7 @@ export default function BillingPage() {
   if (view === "manage") {
     return (
       <ManagePlanView
+        orgId={org.id}
         currentPlan={plan}
         currentPaidPlanAction={
           stripeConfigured &&
@@ -746,6 +751,7 @@ export default function BillingPage() {
       ) : null}
 
       <CancelPlanDialog
+        orgId={org.id}
         open={cancelOpen}
         onOpenChange={setCancelOpen}
         planLabel={planLimits.label}
@@ -756,18 +762,21 @@ export default function BillingPage() {
 }
 
 function ManagePlanView({
+  orgId,
   currentPlan,
   currentPaidPlanAction,
   stripeConfigured,
   byokProviderLabel,
   onBack,
 }: {
+  orgId: string;
   currentPlan: BillingPlan;
   currentPaidPlanAction?: "manage";
   stripeConfigured: boolean;
   byokProviderLabel: string | null;
   onBack: () => void;
 }) {
+  const navigate = useNavigate();
   const fetcher = useFetcher<{
     checkoutUrl?: string;
     billingPortalUrl?: string;
@@ -788,51 +797,41 @@ function ManagePlanView({
     }
     if (cta.kind === "byok") {
       fetcher.submit(
-        { intent: "changePlan", plan: "free" },
+        { scopeOrgId: orgId, intent: "changePlan", plan: "free" },
         { method: "post" },
       );
       return;
     }
     if (cta.kind === "manage") {
       fetcher.submit(
-        { intent: "manageBilling", plan: currentPlan },
+        { scopeOrgId: orgId, intent: "manageBilling", plan: currentPlan },
         { method: "post" },
       );
       return;
     }
     if (cta.kind === "payg") {
       fetcher.submit(
-        { intent: "changePlan", plan: cta.plan },
+        { scopeOrgId: orgId, intent: "changePlan", plan: cta.plan },
         { method: "post" },
       );
       return;
     }
     fetcher.submit(
-      { intent: "changePlan", plan: cta.plan },
+      { scopeOrgId: orgId, intent: "changePlan", plan: cta.plan },
       { method: "post" },
     );
   }
 
   useEffect(() => {
     if (fetcher.state !== "idle") return;
-    const nextUrl =
-      fetcher.data?.checkoutUrl ??
-      fetcher.data?.billingPortalUrl ??
-      fetcher.data?.redirectTo;
-    if (nextUrl) {
-      window.location.assign(nextUrl);
-      return;
+    const externalUrl = fetcher.data?.checkoutUrl ?? fetcher.data?.billingPortalUrl;
+    if (externalUrl) {
+      window.location.assign(externalUrl);
+    } else if (fetcher.data?.redirectTo || fetcher.data?.planChanged || fetcher.data?.success) {
+      onBack();
+      void navigate(fetcher.data.redirectTo ?? "/settings/organization/billing");
     }
-    if (fetcher.data?.planChanged) {
-      window.location.assign(
-        fetcher.data.redirectTo ?? "/settings/organization/billing",
-      );
-      return;
-    }
-    if (fetcher.data?.success) {
-      window.location.assign("/settings/organization/billing");
-    }
-  }, [fetcher.data, fetcher.state]);
+  }, [fetcher.data, fetcher.state, navigate, onBack]);
 
   return (
     <div className="space-y-6">

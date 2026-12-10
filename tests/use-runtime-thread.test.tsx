@@ -37,7 +37,8 @@ vi.mock("@camelai/run/watch", () => ({
 }));
 
 const toastError = vi.fn();
-vi.mock("sonner", () => ({ toast: { error: (...args: unknown[]) => toastError(...args) } }));
+const toastInfo = vi.fn();
+vi.mock("sonner", () => ({ toast: { error: (...args: unknown[]) => toastError(...args), info: (...args: unknown[]) => toastInfo(...args) } }));
 const { missedReply, watchLifecycle } = vi.hoisted(() => ({ missedReply: vi.fn(), watchLifecycle: vi.fn() }));
 vi.mock("@/lib/chat-sse-telemetry", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -45,7 +46,9 @@ vi.mock("@/lib/chat-sse-telemetry", async (importOriginal) => ({
   trackRuntimeWatchLifecycle: watchLifecycle,
 }));
 
-import { MAX_OLDER_PAGES_PER_LOAD, olderPageHasPrompt, useRuntimeThread, type RuntimeThreadSeed } from "@/lib/use-runtime-thread";
+import { abortedLocalSendId, hasNewThreadActivity, isAlreadyAnswered, MAX_OLDER_PAGES_PER_LOAD, needsFreshWatch, olderPageHasPrompt, useRuntimeThread, type RuntimeThreadSeed, WATCH_HIDDEN_GRACE_MS } from "@/lib/use-runtime-thread";
+import { runtimeWatchProtocol } from "@/lib/chat-sse-telemetry";
+import { useThreadPreview } from "@/components/chat-preview/use-thread-preview";
 import { V2_BROWSER_SESSION } from "@/lib/agent-runtime-shared";
 
 const fetchCalls: Array<{ url: string; method: string; body: any }> = [];
@@ -60,6 +63,7 @@ beforeEach(() => {
   responses = {};
   statuses = {};
   toastError.mockReset();
+  toastInfo.mockReset();
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => setTimeout(() => callback(0), 0) as unknown as number);
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
@@ -88,16 +92,138 @@ const seed: RuntimeThreadSeed = {
     next: null,
   },
   previewTabs: [],
+  previewVersion: 0,
   activeTabId: null,
 };
 
 function mount(initialSeed: RuntimeThreadSeed | null = seed) {
-  const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn() } };
+  const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn(), onSendAborted: vi.fn() } };
   const hook = renderHook(() => useRuntimeThread({ threadId: "t1", workspaceId: "w1", seed: initialSeed, enabled: true, callbacks }));
   return { ...hook, callbacks };
 }
 
+function mountPreview(initialSeed: RuntimeThreadSeed | null = seed) {
+  const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn(), onPreviewOpen: vi.fn() } };
+  const previewSeed = { previewVersion: initialSeed?.previewVersion ?? 0, preview: {
+    tabs: initialSeed?.previewTabs ?? [], activeTabId: initialSeed?.activeTabId ?? null,
+  } };
+  const hook = renderHook(() => {
+    const runtime = useRuntimeThread({ threadId: "t1", workspaceId: "w1", seed: initialSeed, enabled: true, callbacks });
+    const preview = useThreadPreview({ threadId: "t1", workspaceId: "w1", seed: previewSeed, enabled: true, running: runtime.chat.isStreaming });
+    callbacks.current.onPreviewOpen.mockImplementation(target => preview.applyLocal({ op: "open", target, activate: true }));
+    return { ...runtime, preview: preview.session };
+  });
+  return { ...hook, callbacks };
+}
+
 describe("useRuntimeThread", () => {
+  const empty = { ...seed, agentId: null, token: null, page: null };
+  const idle = { isRunning: false, activityAt: 0 };
+  const tokenPath = "/api/threads/t1/token";
+  const minted = { token: "discovered", agentId: "agt_1", expiresAt: seed.expiresAt, url: seed.url };
+
+  it("discovers an agent on a new status signal, visibility or focus, and reuses the discovered token", async () => {
+    const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn() } };
+    statuses[tokenPath] = 404;
+    const page = renderHook(({ activity }) => useRuntimeThread({
+      threadId: "t1", workspaceId: "w1", seed: empty, activity, enabled: true, callbacks,
+    }), { initialProps: { activity: idle } });
+    expect(fetchCalls).toHaveLength(0);
+    await act(async () => page.rerender({ activity: { ...idle, isRunning: true } }));
+    await act(async () => page.rerender({ activity: { ...idle, isRunning: true } }));
+    expect(fetchCalls).toHaveLength(1);
+    await act(async () => page.rerender({ activity: { ...idle, activityAt: 10 } }));
+    expect(fetchCalls).toHaveLength(2);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(fetchCalls).toHaveLength(3);
+    expect(watchers).toHaveLength(0);
+    expect(toastError).not.toHaveBeenCalled();
+    responses[tokenPath] = minted;
+    statuses[tokenPath] = 200;
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await waitFor(() => expect(watchers).toHaveLength(1));
+    expect(watchers[0].options.token).toBe("discovered");
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(fetchCalls).toHaveLength(4);
+  });
+
+  it("uses an agent from a revalidated seed after seeding an empty thread", () => {
+    const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn() } };
+    const page = renderHook(({ seed }) => useRuntimeThread({
+      threadId: "t1", workspaceId: "w1", seed, enabled: true, callbacks,
+    }), { initialProps: { seed: empty as RuntimeThreadSeed } });
+    page.rerender({ seed });
+    expect(watchers).toHaveLength(1);
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it("ignores unchanged activity and short hides, restarting at the SDK grace boundary", () => {
+    expect(hasNewThreadActivity(undefined, idle)).toBe(false);
+    expect(hasNewThreadActivity(idle, { ...idle, isRunning: true })).toBe(true);
+    expect(hasNewThreadActivity(idle, { ...idle, activityAt: 1 })).toBe(true);
+    expect(hasNewThreadActivity({ ...idle, activityAt: 2 }, { ...idle, activityAt: 1 })).toBe(false);
+    expect(needsFreshWatch(null, 60_000)).toBe(false);
+    expect(needsFreshWatch(1, WATCH_HIDDEN_GRACE_MS)).toBe(false);
+    expect(needsFreshWatch(1, WATCH_HIDDEN_GRACE_MS + 1)).toBe(true);
+  });
+
+  it("returns only this tab's unechoed, aborted sends, even with multiple outcomes in one frame", async () => {
+    const { callbacks, result } = mount();
+    responses["/api/threads/t1/messages"] = { status: "accepted", agentId: seed.agentId };
+    for (const id of ["echoed", "queued-1", "queued-2"]) {
+      await act(async () => { await result.current.client.call("sendMessage", ["line one\nline two", id]); });
+    }
+    act(() => {
+      watchers[0].emit({
+        indexes: [2], messages: [{ role: "user", content: "line one\nline two", requestId: "echoed" }],
+        lastOutcome: { id: "echoed", stopped: "aborted" },
+      });
+      for (const id of ["peer", "queued-1", "queued-2"]) watchers[0].emit({ lastOutcome: { id, stopped: "aborted" } });
+    });
+    await waitFor(() => expect(callbacks.current.onSendAborted.mock.calls).toEqual([
+      ["queued-1", "line one\nline two"], ["queued-2", "line one\nline two"],
+    ]));
+    await act(async () => {
+      watchers[0].emit({ lastOutcome: { id: "queued-1", stopped: "aborted" } });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(callbacks.current.onSendAborted).toHaveBeenCalledTimes(2);
+    expect(abortedLocalSendId({ id: "id", stopped: "turn_limit" }, [{ clientMessageId: "id" }])).toBeNull();
+  });
+
+  it("dismisses an already-answered input even when the SDK still lists it", async () => {
+    const { result, callbacks } = mount();
+    const input = { id: "q", kind: "question", detail: { questions: [{ question: "Q?", options: [{ label: "A" }] }] } };
+    act(() => watchers[0].emit({ pendingInputs: [input] }));
+    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
+      pendingQuestion: expect.objectContaining({ questionId: "q" }),
+    })));
+    statuses["/api/threads/t1/inputs/q"] = 409;
+    responses["/api/threads/t1/inputs/q"] = { error: "raw conflict", code: "input_already_resolved" };
+    await act(async () => { await result.current.client.call("answerQuestion", ["q", { "Q?": "A" }]); });
+    act(() => watchers[0].emit({ pendingInputs: [input] }));
+    expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ pendingQuestion: null }));
+    expect(toastInfo).toHaveBeenCalledWith("This question was already answered in another tab.");
+    expect(toastError).not.toHaveBeenCalled();
+    expect(isAlreadyAnswered(409, null)).toBe(true);
+    expect(isAlreadyAnswered(409, "agent_deleting")).toBe(false);
+    expect(isAlreadyAnswered(410, "input_expired")).toBe(false);
+    expect(isAlreadyAnswered(403, null)).toBe(false);
+  });
+
+  it("reports the watch URL's protocol and falls back to navigation timing", () => {
+    const resource = vi.fn().mockReturnValue([{ nextHopProtocol: "http/1.1" }]);
+    vi.stubGlobal("performance", { getEntriesByName: resource, getEntriesByType: () => [{ nextHopProtocol: "h2" }] });
+    expect(runtimeWatchProtocol("/proxy/", "agent a", "sse")).toBe("http/1.1");
+    expect(resource).toHaveBeenCalledWith(new URL("/proxy/v1/agents/agent%20a/events?snapshot=1", location.href).href, "resource");
+    resource.mockReturnValue([]);
+    expect(runtimeWatchProtocol("/proxy", "a", "sse")).toBe("h2");
+    vi.stubGlobal("performance", {});
+    expect(runtimeWatchProtocol("/proxy", "a", "sse")).toBeNull();
+  });
   it.each(["turn_limit", "agent_loop_limit"])("does not show a %s completion as an error", async (stopped) => {
     const { callbacks, result } = mount();
     await waitFor(() => expect(watchers).toHaveLength(1));
@@ -538,7 +664,7 @@ describe("useRuntimeThread", () => {
   });
 
   it("opens the preview a set_preview result names while the page watches", async () => {
-    const { callbacks } = mount();
+    const { result } = mountPreview();
     await waitFor(() => expect(watchers).toHaveLength(1));
     const base = seed.page!.entries.map((entry) => entry.message);
     act(() => watchers[0].emit({ messages: base, indexes: [0, 1] }));
@@ -547,14 +673,14 @@ describe("useRuntimeThread", () => {
       messages: [...base, { role: "toolResult", toolCallId: "c1", toolName: "camel__set_preview", content: [], details: { success: true, target }, isError: false, timestamp: 9 }],
       indexes: [0, 1, 2],
     }));
-    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
-      previewTabs: [target],
-      previewActiveTabId: expect.any(String),
-    })));
+    await waitFor(() => expect(result.current.preview).toMatchObject({
+      tabs: [target],
+      activeTabId: expect.any(String),
+    }));
   });
 
   it("opens what a notebook run or a deploy previewed, as the DO path did", async () => {
-    const { callbacks } = mount();
+    const { result } = mountPreview();
     await waitFor(() => expect(watchers).toHaveLength(1));
     const base = seed.page!.entries.map((entry) => entry.message);
     act(() => watchers[0].emit({ messages: base, indexes: [0, 1] }));
@@ -564,23 +690,23 @@ describe("useRuntimeThread", () => {
         details: { ok: true, preview: { success: true, target: notebook }, message: "Executed and previewed analysis.ipynb" } }],
       indexes: [0, 1, 2],
     }));
-    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ previewTabs: [notebook] })));
+    await waitFor(() => expect(result.current.preview).toMatchObject({ tabs: [notebook] }));
     const app = { kind: "app", scriptName: "shop", isPublic: false };
     act(() => watchers[0].emit({
       messages: [...watchers[0].state.messages, { role: "toolResult", toolCallId: "d1", toolName: "camel__deploy_project", content: [], isError: false, timestamp: 10,
         details: { success: true, url: "https://shop.test", preview: { success: true, target: app } } }],
       indexes: [0, 1, 2, 3],
     }));
-    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
-      previewTabs: [notebook, app],
-      previewActiveTabId: "app:shop",
-    })));
+    await waitFor(() => expect(result.current.preview).toMatchObject({
+      tabs: [notebook, app],
+      activeTabId: "app:shop",
+    }));
   });
 
   it("picks up previews set from inside js_exec when the run ends, from the thread's saved preview", async () => {
     const app = { kind: "app", scriptName: "dash", isPublic: true };
     responses["/api/threads/t1/preview"] = { preview: { tabs: [app], activeTabId: "app:dash" }, previewVersion: 3 };
-    const { callbacks } = mount();
+    const { result } = mountPreview();
     await waitFor(() => expect(watchers).toHaveLength(1));
     const base = seed.page!.entries.map((entry) => entry.message);
     act(() => watchers[0].emit({ messages: base, indexes: [0, 1], running: true }));
@@ -591,16 +717,16 @@ describe("useRuntimeThread", () => {
       indexes: [0, 1, 2],
       running: false,
     }));
-    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
-      previewTabs: [app],
-      previewActiveTabId: "app:dash",
-    })));
+    await waitFor(() => expect(result.current.preview).toMatchObject({
+      tabs: [app],
+      activeTabId: "app:dash",
+    }));
     expect(fetchCalls.some((call) => call.url.startsWith("/api/threads/t1/preview") && call.method === "GET")).toBe(true);
   });
 
   it("opens a preview target reported by a completed nested call inside codemode immediately", async () => {
     const file = { kind: "file", source: "project", workspaceId: "w1", project: "shop", path: "app/routes/home.tsx" };
-    const { callbacks } = mount();
+    const { result } = mountPreview();
     await waitFor(() => expect(watchers).toHaveLength(1));
     const base = seed.page!.entries.map((entry) => entry.message);
     act(() => watchers[0].emit({
@@ -642,15 +768,15 @@ describe("useRuntimeThread", () => {
       ],
       indexes: [0, 1, 2],
     }));
-    await waitFor(() => expect(callbacks.current.onStateUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
-      previewTabs: [file],
-      previewActiveTabId: "file:w1:project:shop:app/routes/home.tsx",
-    })));
+    await waitFor(() => expect(result.current.preview).toMatchObject({
+      tabs: [file],
+      activeTabId: "file:w1:project:shop:app/routes/home.tsx",
+    }));
   });
 
   it("does not reopen previews from an older page of history (Load earlier messages)", async () => {
     const pdf = { kind: "file", source: "workspace", workspaceId: "w1", path: "report.pdf" };
-    const { callbacks } = mount({ ...seed, page: { entries: seed.page!.entries.map((entry) => ({ ...entry, index: entry.index + 10 })), next: 10 } });
+    const { callbacks, result } = mountPreview({ ...seed, page: { entries: seed.page!.entries.map((entry) => ({ ...entry, index: entry.index + 10 })), next: 10 } });
     await waitFor(() => expect(watchers).toHaveLength(1));
     const base = seed.page!.entries.map((entry) => entry.message);
     act(() => watchers[0].emit({ messages: base, indexes: [10, 11], hasOlder: true }));
@@ -662,7 +788,8 @@ describe("useRuntimeThread", () => {
     };
     act(() => watchers[0].emit({ messages: [{ role: "user", content: [{ type: "text", text: "old" }], timestamp: 0 }, older, ...base], indexes: [3, 4, 10, 11], hasOlder: false }));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    for (const [state] of callbacks.current.onStateUpdate.mock.calls) expect(state.previewTabs ?? []).not.toContainEqual(pdf);
+    expect(callbacks.current.onPreviewOpen).not.toHaveBeenCalled();
+    expect(result.current.preview.tabs).not.toContainEqual(pdf);
   });
 
   describe("a run whose end the watcher missed", () => {
@@ -690,7 +817,7 @@ describe("useRuntimeThread", () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
         responses["/api/threads/t1/token"] = { token: "abt_reopen", expiresAt: Date.now() + 900_000, url: "https://agents.test", agentId: "agt_1" };
-        mount();
+        const { result } = mount();
         await waitFor(() => expect(watchers).toHaveLength(1));
         const base = seed.page!.entries.map((entry) => entry.message);
         act(() => watchers[0].emit({ messages: base, indexes: [0, 1], running: true }));
@@ -699,10 +826,14 @@ describe("useRuntimeThread", () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
         expect(missedReply).not.toHaveBeenCalled();
         expect(watchers).toHaveLength(1);
-        // Shown again with the watcher still down: it is watched again after the stall.
-        act(() => setVisibility("visible"));
-        await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
-        await waitFor(() => expect(watchers.length).toBeGreaterThan(1));
+        await act(async () => setVisibility("visible"));
+        expect(watchers).toHaveLength(2);
+        expect(watchers[0].closed).toBe(true);
+        expect(watchers[1].options.token).toBe("abt_reopen");
+        act(() => watchers[1].emit({ connected: false, loaded: false }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+        expect(result.current.reconnecting).toBe(false);
+        expect(result.current.chat.messages.map(message => message.id)).toEqual(["rt:0", "rt:1"]);
       } finally {
         vi.useRealTimers();
       }

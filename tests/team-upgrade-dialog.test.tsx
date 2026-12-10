@@ -7,6 +7,7 @@ const { toastErrorMock } = vi.hoisted(() => ({
   toastErrorMock: vi.fn(),
 }))
 
+const navigateMock = vi.fn()
 const fetcherSubmitMock = vi.fn()
 const fetcherStateRef: { state: "idle" | "submitting"; data: unknown } = {
   state: "idle",
@@ -14,6 +15,7 @@ const fetcherStateRef: { state: "idle" | "submitting"; data: unknown } = {
 }
 
 vi.mock("react-router", () => ({
+  useNavigate: () => navigateMock,
   useFetcher: () => ({
     state: fetcherStateRef.state,
     data: fetcherStateRef.data,
@@ -49,6 +51,7 @@ function resetFetcher() {
   fetcherStateRef.state = "idle"
   fetcherStateRef.data = undefined
   fetcherSubmitMock.mockClear()
+  navigateMock.mockClear()
   toastErrorMock.mockClear()
 }
 
@@ -70,6 +73,7 @@ describe("TeamUpgradeDialog", () => {
     (currentPlan, expected) => {
       render(
         <TeamUpgradeDialog
+          orgId="org_1"
           open
           onOpenChange={vi.fn()}
           currentPlan={currentPlan}
@@ -84,6 +88,7 @@ describe("TeamUpgradeDialog", () => {
   it("submits to the billing changePlan action by default", () => {
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         currentPlan="pro"
@@ -94,7 +99,7 @@ describe("TeamUpgradeDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: /subscribe/i }))
 
     expect(fetcherSubmitMock).toHaveBeenCalledWith(
-      { intent: "changePlan", plan: "team" },
+      { scopeOrgId: "org_1", intent: "changePlan", plan: "team" },
       { method: "post", action: "/settings/organization/billing" },
     )
   })
@@ -102,6 +107,7 @@ describe("TeamUpgradeDialog", () => {
   it("disables the CTA and the Compare plans button and renders helper text when Stripe is unconfigured", () => {
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         currentPlan="pro"
@@ -134,6 +140,7 @@ describe("TeamUpgradeDialog", () => {
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="free"
@@ -152,18 +159,13 @@ describe("TeamUpgradeDialog", () => {
 
   it("redirects back to /settings/organization/team when the fetcher returns planChanged", () => {
     const onOpenChange = vi.fn()
-    const assignMock = vi.fn()
-    const originalLocation = window.location
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: { ...originalLocation, assign: assignMock },
-    })
 
     fetcherStateRef.state = "idle"
     fetcherStateRef.data = { planChanged: true }
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"
@@ -172,28 +174,19 @@ describe("TeamUpgradeDialog", () => {
     )
 
     expect(onOpenChange).toHaveBeenCalledWith(false)
-    expect(assignMock).toHaveBeenCalledWith("/settings/organization/team")
+    expect(navigateMock).toHaveBeenCalledWith("/settings/organization/team")
 
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: originalLocation,
-    })
   })
 
   it("redirects back to /settings/organization/team when the update succeeds", () => {
     const onOpenChange = vi.fn()
-    const assignMock = vi.fn()
-    const originalLocation = window.location
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: { ...originalLocation, assign: assignMock },
-    })
 
     fetcherStateRef.state = "idle"
     fetcherStateRef.data = { success: true }
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"
@@ -202,12 +195,8 @@ describe("TeamUpgradeDialog", () => {
     )
 
     expect(onOpenChange).toHaveBeenCalledWith(false)
-    expect(assignMock).toHaveBeenCalledWith("/settings/organization/team")
+    expect(navigateMock).toHaveBeenCalledWith("/settings/organization/team")
 
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: originalLocation,
-    })
   })
 
   it("toasts the error message when the fetcher returns an error", () => {
@@ -216,6 +205,7 @@ describe("TeamUpgradeDialog", () => {
 
     render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={vi.fn()}
         currentPlan="pro"
@@ -240,6 +230,7 @@ describe("TeamUpgradeDialog", () => {
 
     const { rerender } = render(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"
@@ -254,6 +245,7 @@ describe("TeamUpgradeDialog", () => {
     fetcherStateRef.data = { checkoutUrl: "https://checkout.stripe.com/abc" }
     rerender(
       <TeamUpgradeDialog
+        orgId="org_1"
         open
         onOpenChange={onOpenChange}
         currentPlan="pro"

@@ -1,5 +1,6 @@
 "use client";
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import {
   lazy,
   Suspense,
@@ -213,7 +214,7 @@ export function ChatTabBar({
       onSelectTab(threadId);
       return;
     }
-    navigate(`/chat/${threadId}`, { preventScrollReset: true });
+    navigate(chatGroupHref(threadId, groupId, new URLSearchParams(window.location.search).get("workspaceId")), { preventScrollReset: true });
   };
 
   const submitThreadRename = (threadId: string) => {

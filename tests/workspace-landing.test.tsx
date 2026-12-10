@@ -1,0 +1,38 @@
+import { render, waitFor } from "@testing-library/react";
+import { createBrowserRouter, RouterProvider } from "react-router";
+import { afterEach, expect, it } from "vitest";
+import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
+import { getTabWorkspace, setTabWorkspace } from "@/lib/tab-workspace.client";
+import { workspaceLandingDestination } from "@/lib/workspace-location";
+
+const loaderData = { workspaceId: "workspace-A" };
+function Landing() {
+  useTabWorkspaceFromLoader(loaderData, "org", loaderData.workspaceId);
+  return null;
+}
+afterEach(() => {
+  setTabWorkspace(null);
+  window.history.replaceState(null, "", "/");
+});
+
+it("consumes an OAuth landing after installing its pin and preserves history state, hash and the other parameters", async () => {
+  window.history.replaceState({ usr: { fromDiscord: true }, idx: 7, key: "landing" }, "", "/connections?workspaceId=workspace-A&provider=discord#connected");
+  const router = createBrowserRouter([{ path: "/connections", Component: Landing }]);
+  render(<RouterProvider router={router} />);
+  await waitFor(() => expect(window.location.search).toBe("?provider=discord"));
+  expect(getTabWorkspace()).toEqual({ orgId: "org", workspaceId: "workspace-A" });
+  expect(router.state.location).toMatchObject({ hash: "#connected", state: { fromDiscord: true } });
+  expect(window.history.state.idx).toBe(7);
+  router.dispose();
+});
+
+it("retains chat location on hydration and clears the old target when switching", () => {
+  const chat = new URL("https://camelai.test/chat/t?group=g&workspaceId=A");
+  expect(workspaceLandingDestination(chat)).toBeNull();
+  expect(workspaceLandingDestination(chat, true)).toBe("/chat");
+  const models = new URL("https://camelai.test/settings/organization/models?scope=ws&workspaceId=B");
+  expect(workspaceLandingDestination(models)).toBe("/settings/organization/models?scope=ws&modelWorkspaceId=B");
+  models.searchParams.set("modelWorkspaceId", "editing");
+  expect(workspaceLandingDestination(models)).toBe("/settings/organization/models?scope=ws&modelWorkspaceId=editing");
+  expect(workspaceLandingDestination(models, true)).toBe("/settings/organization/models");
+});

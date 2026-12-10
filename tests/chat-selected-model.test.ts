@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { modelFromThreadBroadcast, useThreadModelChannel } from "@/hooks/use-thread-model-channel";
 import {
   isModelVisibleForChatRuntime,
   resolveAgentFallbackOptimisticModel,
@@ -14,6 +16,40 @@ const visibleCatalog = [
 ] as ModelCatalogEntry[];
 
 describe("new-chat selected model", () => {
+  it("accepts model broadcasts only for this thread and a recognized model", () => {
+    const message = { type: "model", threadId: "here", model: "sonnet" };
+    expect(modelFromThreadBroadcast(message, "here")).toBe("sonnet");
+    for (const other of [null, { ...message, type: "preview" }, { ...message, model: "?" }, { ...message, threadId: "elsewhere" }]) {
+      expect(modelFromThreadBroadcast(other, "here")).toBeNull();
+    }
+  });
+
+  it("receives a peer's model without sending it back and closes the scoped channel on navigation", () => {
+    const channels: Channel[] = [];
+    class Channel {
+      onmessage?: (event: { data: unknown }) => void;
+      close = vi.fn();
+      postMessage = vi.fn();
+      constructor(readonly name: string) { channels.push(this); }
+    }
+    vi.stubGlobal("BroadcastChannel", Channel);
+    try {
+      const receive = vi.fn();
+      const page = renderHook((threadId: string) => useThreadModelChannel("ws", threadId, receive), { initialProps: "t1" });
+      act(() => page.result.current("sonnet"));
+      expect(channels[0].postMessage).toHaveBeenCalledWith({ type: "model", threadId: "t1", model: "sonnet" });
+      act(() => channels[0].onmessage!({ data: { type: "model", threadId: "t1", model: "gemini-3.8-flash" } }));
+      expect(receive).toHaveBeenCalledWith("gemini-3.8-flash");
+      expect(channels[0].postMessage).toHaveBeenCalledTimes(1);
+      page.rerender("t2");
+      expect(channels.map(channel => channel.name)).toEqual(["camelai:model:ws:t1", "camelai:model:ws:t2"]);
+      expect(channels[0].close).toHaveBeenCalledOnce();
+      page.unmount();
+      expect(channels[1].close).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("never exposes camelCode in the self-host chat runtime", () => {
     expect(
       isModelVisibleForChatRuntime("deepseek-v4-auto", "selfhost"),

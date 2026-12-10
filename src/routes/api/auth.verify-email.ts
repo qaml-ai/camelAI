@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { AppLoadContext } from "react-router";
 import { getEnv } from "@/lib/cloudflare.server";
 import { createSessionCookieHeader } from "@/lib/cookies.server";
@@ -91,6 +92,7 @@ export async function loader({
   return redirectWithParams(request, "/onboarding", {
     emailVerified: "1",
   }, {
+    ...tabWorkspaceHeaders(orgId, workspaceId),
     "Set-Cookie": createSessionCookieHeader(signedToken, request),
   });
 }

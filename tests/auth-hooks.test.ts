@@ -123,6 +123,21 @@ describe('useSwitchWorkspace', () => {
     expect(mockRevalidate).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves the previous chat before its authoritative URL can revalidate', async () => {
+    const { useSwitchWorkspace } = await import('@/hooks/use-auth-actions');
+    mockFetch.mockResolvedValue(Response.json({ success: true }));
+    window.history.replaceState(null, "", "/chat/old?group=g&workspaceId=old");
+    try {
+      const { result } = renderHook(() => useSwitchWorkspace());
+      await act(() => result.current.switchWorkspace('new-workspace'));
+      expect(mockNavigate).toHaveBeenCalledWith('/chat', expect.objectContaining({ replace: true }));
+      expect(mockRevalidate).toHaveBeenCalledOnce();
+      expect(mockNavigate.mock.invocationCallOrder[0]).toBeLessThan(mockRevalidate.mock.invocationCallOrder[0]);
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
   it('should return a Promise that resolves on success', async () => {
     const { useSwitchWorkspace } = await import('@/hooks/use-auth-actions');
     mockFetch.mockResolvedValue({
@@ -599,5 +614,24 @@ describe('useSwitchOrg', () => {
     expect(firstResolved).toBe(false);
     expect(isOrgSwitchSupersededError(firstRejectedError)).toBe(true);
     expect(mockRevalidate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe.each(["workspace", "org"])("explicit %s switch on a landing", kind => {
+  it("replaces the URL before the old workspace can be selected on refresh", async () => {
+    vi.clearAllMocks();
+    vi.stubGlobal("fetch", mockFetch);
+    mockFetch.mockResolvedValue(Response.json({ success: true }));
+    window.history.replaceState({ usr: { draft: 1 } }, "", "/connections?workspaceId=A&filter=all#settings");
+    const { useSwitchWorkspace, useSwitchOrg } = await import("@/hooks/use-auth-actions");
+    const { result } = renderHook(() => ({ ...useSwitchWorkspace(), ...useSwitchOrg() }));
+    try {
+      await act(() => kind === "org" ? result.current.switchOrg("org-B") : result.current.switchWorkspace("B"));
+      expect(mockNavigate).toHaveBeenCalledWith("/connections?filter=all#settings", {
+        replace: true, preventScrollReset: true, state: { draft: 1 },
+      });
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
   });
 });

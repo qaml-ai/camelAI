@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { safeRedirectPath } from '../src/lib/safe-redirect';
+import { describe, expect, it, vi } from 'vitest';
+import { requiresDocumentNavigation, safeRedirectPath } from '../src/lib/safe-redirect';
+import { loader as authLayoutLoader } from '../src/routes/_auth';
 import { sanitizeOAuthRedirectPath } from '../workers/main/src/routes/oauth-helpers';
+
+vi.mock('../src/lib/auth.server', () => ({
+  getSession: async () => ({}),
+  getAuthContext: async () => ({}),
+}));
 
 describe('safe redirects', () => {
   it.each(['//evil.test', '/\\evil.test', '/\t/evil.test', '/\n/evil.test', 'https://evil.test', '/a/..//evil.test'])('rejects browser-normalized external path %j', (path) => {
@@ -12,5 +18,35 @@ describe('safe redirects', () => {
     expect(safeRedirectPath(path)).toBe(path);
     expect(safeRedirectPath('/chat?url=https://example.com')).toBe('/chat?url=https://example.com');
     expect(safeRedirectPath(null)).toBe('/');
+  });
+});
+
+describe('auth redirect navigation', () => {
+  it.each(['/auth/worker?state=one', '/api/admin/oauth/authorize?client_id=one', '/auth', '/api#section'])(
+    'uses a document request for %j', (path) => {
+      expect(requiresDocumentNavigation(path)).toBe(true);
+    },
+  );
+
+  it.each(['/', '/banned', '/sso/acme', '/chat?next=/auth/worker', '/settings#api', '/api-guide'])(
+    'uses React Router for %j', (path) => {
+      expect(requiresDocumentNavigation(path)).toBe(false);
+    },
+  );
+
+  it.each([
+    ['/auth/worker?state=one', 'true'],
+    ['/chat', null],
+  ])('sends the expected reload header when the auth layout redirects to %j', async (target, reload) => {
+    const url = new URL('https://camelai.dev/login');
+    url.searchParams.set('redirect', target);
+    const response = await authLayoutLoader({ request: new Request(url) } as Parameters<typeof authLayoutLoader>[0])
+      .catch((error: unknown) => error);
+
+    expect(response).toBeInstanceOf(Response);
+    if (!(response instanceof Response)) return;
+    expect(response.status).toBe(302);
+    expect(response.headers.get('Location')).toBe(target);
+    expect(response.headers.get('X-Remix-Reload-Document')).toBe(reload);
   });
 });

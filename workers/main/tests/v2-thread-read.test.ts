@@ -91,6 +91,18 @@ describe("v2 browser long polls", () => {
   const wire = (value: ReturnType<typeof event>) =>
     `id: ${value.seq}\nevent: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`;
 
+  it.each(["run_cancelled", "run_failed"])("projects a %s cancellation under the sender's client id", async type => {
+    const error = { code: "cancelled", message: "Run stopped before Pi accepted the prompt" };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async url => String(url).includes("/runs/")
+      ? Response.json({ id: "run_abc", idempotencyKey: "client-123", error })
+      : Response.json({ events: [event(11, type)], nextAfter: 11 }));
+    const result = await readV2Thread(env, agentId, "viewer", "events", poll(10, "0"));
+    expect(await result.json()).toMatchObject({ events: [
+      { data: { type: "snapshot" } },
+      { data: { type: "response", id: "client-123", outcome: { stopped: "aborted" } } },
+    ] });
+  });
+
   function fixture(records: ReturnType<typeof event>[] = [], onSubscribe?: () => void, readCancellation?: Error) {
     let current!: { push: (text: string) => void; cancelled: ReturnType<typeof vi.fn> };
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {

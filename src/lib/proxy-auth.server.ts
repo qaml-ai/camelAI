@@ -19,7 +19,6 @@ import {
 } from "./auth-do";
 import { isOrgBanned, isUserBanned } from "../../workers/main/src/ban-list";
 import {
-  ENTERPRISE_OIDC_AUTH_SOURCE,
   type SignedSessionData,
 } from "../../workers/main/src/signed-session";
 import {
@@ -29,15 +28,12 @@ import {
   humanizeOrgName,
   normalizeEmail,
   resolveOrgCandidates,
-  validateProxyIdentityMapsToOrg,
   verifyProxyJwt,
   type ProxyAuthConfig,
   type ProxyAuthEnv,
   type ProxyAuthProvider,
-  type ProxyAuthValidationEnv,
   type ProxyOrgCandidate,
 } from "../../workers/main/src/helpers/proxy-auth-core";
-import { providerForAuthSource } from "../../workers/main/src/helpers/proxy-auth-providers";
 
 export interface ProxyAuthSessionResult {
   session: SessionData;
@@ -154,54 +150,7 @@ export async function tryProxySilentLogin(
   };
 }
 
-/**
- * Guard for routes that mint or re-sign a session cookie for `orgId`. A
- * proxy-backed cookie is only accepted for orgs the live identity maps to, so
- * switching into an unmapped org would mint a cookie that every subsequent
- * request rejects. Returns an error Response to send back, or null when the
- * switch is allowed (including for non-proxy sessions).
- */
-export async function requireProxyMappedOrg(
-  request: Request,
-  env: unknown,
-  session: {
-    auth_source?: string | null;
-    user_email?: string | null;
-    org_id?: string | null;
-  },
-  orgId: string,
-): Promise<Response | null> {
-  if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {
-    return session.org_id === orgId
-      ? null
-      : Response.json(
-          { error: "This SSO session is restricted to its organization" },
-          { status: 403 },
-        );
-  }
-  const provider = providerForAuthSource(session.auth_source);
-  if (!provider) return null;
-  const validation = await validateProxyIdentityMapsToOrg(
-    request,
-    env as ProxyAuthValidationEnv,
-    provider,
-    session.user_email,
-    orgId,
-  );
-  if (validation === "unavailable") {
-    return Response.json(
-      { error: "Identity proxy validation is temporarily unavailable" },
-      { status: 503 },
-    );
-  }
-  if (validation !== "valid") {
-    return Response.json(
-      { error: "Your login does not include this organization" },
-      { status: 403 },
-    );
-  }
-  return null;
-}
+export { requireProxyMappedOrg } from "../../workers/main/src/helpers/proxy-auth-providers";
 
 async function findOrCreateProxyUser(
   authEnv: AuthEnv,
@@ -244,7 +193,6 @@ async function ensureProxyOrgs(
     let org: Organization | null = orgId
       ? await authEnv.ORG.get(authEnv.ORG.idFromName(orgId)).getInfo()
       : null;
-    let workspaceId: string | null = null;
 
     if (!org) {
       if (candidate.role !== "admin" && !candidate.initializesOrg) {
@@ -264,7 +212,6 @@ async function ensureProxyOrgs(
       );
       org = created.org;
       orgId = org.id;
-      workspaceId = created.defaultWorkspaceId;
     }
     const orgBan = await isOrgBanned(authEnv.APP_KV, { orgId: org.id });
     if (orgBan) {
@@ -282,25 +229,6 @@ async function ensureProxyOrgs(
       if (updatedOrg) org = updatedOrg;
     }
     const userStub = authEnv.USER.get(authEnv.USER.idFromName(userId));
-    if (!workspaceId) {
-      const [workspaces, userOrgs] = await Promise.all([
-        orgStub.getWorkspaces(),
-        userStub.getOrgs(),
-      ]);
-      const activeWorkspaces = workspaces.filter(
-        (workspace) => !workspace.archived,
-      );
-      // Prefer the user's recorded last workspace so repeated silent logins do
-      // not reset them to the org default.
-      const lastWorkspaceId = userOrgs.find(
-        (entry) => entry.org_id === org.id,
-      )?.last_workspace_id;
-      workspaceId =
-        activeWorkspaces.find((workspace) => workspace.id === lastWorkspaceId)
-          ?.id ??
-        activeWorkspaces[0]?.id ??
-        null;
-    }
     const existingMember = await orgStub.getMember(userId);
     if (!existingMember) {
       await orgStub.addMember(userId, candidate.role, provider.membershipSource);
@@ -314,6 +242,13 @@ async function ensureProxyOrgs(
         provider.membershipSource,
       );
     }
+    const [workspaces, userOrgs] = await Promise.all([
+      orgStub.listUserWorkspaces(userId),
+      userStub.getOrgs(),
+    ]);
+    const remembered = userOrgs.find((entry) => entry.org_id === org.id)?.last_workspace_id;
+    const workspace = workspaces.find((entry) => entry.id === remembered) ?? workspaces[0];
+    const workspaceId = workspace?.id ?? null;
     if (!(await userStub.hasOrg(org.id))) {
       await userStub.addOrg(org.id, candidate.role, workspaceId);
     } else if (existingMember?.role !== "owner") {

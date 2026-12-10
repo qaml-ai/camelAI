@@ -34,7 +34,7 @@ function buildEnv(options: {
     },
     SESSIONS: {} as KVNamespace,
     EMAIL_TO_USER: {} as KVNamespace,
-    APP_KV: {} as KVNamespace,
+    APP_KV: { get: async () => null },
   } as unknown as AuthEnv;
 
   return { env, orgStub, userStub };
@@ -103,14 +103,13 @@ describe("auth-do invitations", () => {
       invitation: { id: "inv-1", email: "invitee@example.com", role: "member" },
     });
 
-    const accepted = await acceptInvitation(
+    await expect(acceptInvitation(
+      new Request("https://camelai.test"),
       env,
+      { user_id: "user-2", org_id: "another-org" },
       archivedOrg.id,
       "inv-1",
-      "user-2",
-    );
-
-    expect(accepted).toBe(false);
+    )).rejects.toMatchObject({ status: 403 });
     expect(orgStub.acceptInvitation).not.toHaveBeenCalled();
   });
 });

@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router";
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CamelCodeAllowanceIndicator } from "@/components/camel-code-allowance-indicator";
@@ -25,7 +26,7 @@ describe("camelCode daily allowance UI", () => {
     const presentation = getChatApiErrorPresentation({
       status: "error", code: "camel_code_daily_limit", error: "limit reached", details: allowance,
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(screen.getByText(
       "You've used today's 25 free camelCode messages. They reset at midnight UTC (in 3h).",
     )).toBeInTheDocument();
@@ -61,7 +62,7 @@ describe("camelCode daily allowance UI", () => {
         recovery: { kind: "buy_credits", canManageBilling: true, hasByok: false },
       },
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(screen.getByRole("link", { name: "Buy credits" })).toHaveAttribute(
       "href", "/settings/organization/usage?action=topup",
     );
@@ -79,7 +80,7 @@ describe("camelCode daily allowance UI", () => {
       code: "camel_code_daily_limit",
       details: { ...snapshot, recovery: { kind: "payment_required", canManageBilling: true, hasByok: false } },
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(screen.getByRole("link", { name: "Update payment method" })).toHaveAttribute(
       "href", "/settings/organization/billing",
     );
@@ -96,7 +97,7 @@ describe("camelCode daily allowance UI", () => {
         recovery: { kind, canManageBilling: true, hasByok: false },
       },
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(screen.getByRole("link", { name: "Buy credits" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Upgrade" })).not.toBeInTheDocument();
     expect(presentation.message).not.toMatch(/upgrade/i);
@@ -107,7 +108,7 @@ describe("camelCode daily allowance UI", () => {
     const presentation = getChatApiErrorPresentation({ code: "camel_code_daily_limit", details: allowance }, {
       isOrgAdmin: false,
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(presentation.message).toContain("Ask an org admin to upgrade.");
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
@@ -117,7 +118,7 @@ describe("camelCode daily allowance UI", () => {
       code: "camel_code_daily_limit",
       details: { ...allowance, recovery: { kind: "free", canManageBilling: true, hasByok: true } },
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(presentation.message).toContain("Switch this thread to your own-key model to keep going.");
     expect(screen.queryByRole("link", { name: "Use your own model key" })).not.toBeInTheDocument();
   });
@@ -127,7 +128,7 @@ describe("camelCode daily allowance UI", () => {
       code: "camel_code_daily_limit",
       details: { ...allowance, plan: "pro", recovery: undefined },
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(presentation.message).not.toContain("on your credits");
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
@@ -137,7 +138,7 @@ describe("camelCode daily allowance UI", () => {
       code: "camel_code_daily_limit",
       details: { ...allowance, recovery: { kind: "switch_model", canManageBilling: "yes", hasByok: false } },
     });
-    render(<ChatApiErrorNotice presentation={presentation} />);
+    render(<ChatApiErrorNotice presentation={presentation} />, { wrapper: MemoryRouter });
     expect(presentation.message).toContain("Ask an org admin to upgrade.");
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });

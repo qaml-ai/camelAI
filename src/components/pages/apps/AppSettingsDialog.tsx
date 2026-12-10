@@ -23,6 +23,7 @@ import { AlertCircle, AlertTriangle, Database, ExternalLink, Loader2, Sparkles, 
 import { AppSecretsSection } from './AppSecretsSection';
 import { type AppUrlInput, getPreferredAppUrl } from '@/lib/app-url';
 import { getContrastTextColor } from '@/lib/avatar';
+import { ScopeFields } from "@/components/settings/scope-fields";
 import {
   APP_VISIBILITY_SWITCH_NOTE,
   appVisibilitySavedMessage,
@@ -48,6 +49,8 @@ interface AppSettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   app: WorkerScriptWithCreator;
+  orgId: string;
+  scopeWorkspaceId: string;
   orgSlug: string;
   orgQuotaTier?: string;
   isAdmin: boolean;
@@ -105,6 +108,8 @@ export function AppSettingsDialog({
   open,
   onOpenChange,
   app,
+  orgId,
+  scopeWorkspaceId,
   orgSlug,
   orgQuotaTier = 'free',
   isAdmin,
@@ -181,6 +186,8 @@ export function AppSettingsDialog({
     setDialogState((prev) => ({ ...prev, pendingAction: 'save' }));
     fetcher.submit(
       buildSetAppPublicPayload({
+        scopeOrgId: orgId,
+        scopeWorkspaceId,
         scriptName: app.script_name,
         isPublic,
       }),
@@ -192,6 +199,8 @@ export function AppSettingsDialog({
     setDialogState((prev) => ({ ...prev, error: null, pendingAction: 'delete' }));
     fetcher.submit(
       {
+        scopeOrgId: orgId,
+        scopeWorkspaceId,
         intent: 'deleteApp',
         scriptName: app.script_name,
       },
@@ -211,6 +220,7 @@ export function AppSettingsDialog({
           </DialogHeader>
 
           <form onSubmit={handleSave}>
+            <ScopeFields orgId={orgId} workspaceId={scopeWorkspaceId} />
             <div className="grid gap-5 py-2">
               {error && (
                 <Alert variant="destructive">

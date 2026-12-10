@@ -7,6 +7,10 @@ const DRAFT_PREFIX = 'draft:';
 const DELIVERY_DRAFT_PREFIX = 'delivery-draft:';
 const MAX_DRAFTS = 50;
 
+export function isComposerVisiblyEmpty(text: string, attachments: readonly Attachment[]): boolean {
+  return text.trim().length === 0 && attachments.length === 0;
+}
+
 export interface SerializedAttachment {
   id: string;
   name: string;
@@ -115,7 +119,12 @@ function parseSerializedAttachment(value: unknown): SerializedAttachment | null 
 }
 
 function parseDraft(raw: string): DraftData | null {
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
   if (!parsed || typeof parsed !== 'object') {
     return null;
   }
@@ -271,6 +280,37 @@ export function removeDraft(workspaceId: string | null | undefined, threadId: st
   storage.removeItem(draftKey(workspaceId, threadId));
 }
 
+type DraftContent = { text: string; attachments: Attachment[] };
+
+export function draftsMatch(left: DraftContent, right: DraftContent): boolean {
+  // Compare the same ordered fields we persist, excluding browser-only preview URLs.
+  return left.text === right.text &&
+    JSON.stringify(serializeAttachments(left.attachments)) === JSON.stringify(serializeAttachments(right.attachments));
+}
+
+/** An acknowledgement can arrive after another tab edited the shared draft. */
+export function replaceSubmittedDraft(
+  workspaceId: string | null | undefined, threadId: string | null,
+  submitted: DraftContent, text: string, attachments: Attachment[],
+) {
+  const stored = loadDraft(workspaceId, threadId);
+  if (stored && draftsMatch(stored, submitted)) {
+    writeDraft(workspaceId, threadId, text, attachments);
+  }
+}
+
+// Browser sends populate this set. Ownership survives a chat component remount
+// in this tab, and is never copied to another tab through storage.
+const sentDeliveryIds = new Set<string>();
+export function rememberDeliverySend(clientMessageId: string) {
+  sentDeliveryIds.add(clientMessageId);
+}
+
+export function loadOwnDeliveryDraft(workspaceId: string, threadId: string | null) {
+  const draft = loadDeliveryDraft(workspaceId, threadId);
+  return draft && sentDeliveryIds.has(draft.clientMessageId) ? draft : null;
+}
+
 export function loadDeliveryDraft(
   workspaceId: string | null | undefined,
   threadId: string | null
@@ -360,10 +400,11 @@ export function markDeliveryDraftAccepted(
 
 export function removeDeliveryDraft(
   workspaceId: string | null | undefined,
-  threadId: string | null
+  threadId: string | null,
+  clientMessageId: string,
 ) {
   const storage = getStorage();
-  if (!storage || !workspaceId) {
+  if (!storage || !workspaceId || loadDeliveryDraft(workspaceId, threadId)?.clientMessageId !== clientMessageId) {
     return;
   }
 
@@ -372,72 +413,56 @@ export function removeDeliveryDraft(
 
 export function useDraftPersistence(workspaceId: string | undefined, threadId: string | null) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latestRef = useRef<{ text: string; attachments: Attachment[] } | null>(null);
+  const pendingSave = useRef<(() => void) | null>(null);
+  const lastSaved = useRef<{ key: string; draft: DraftData } | null>(null);
+
+  const cancelSave = useCallback(() => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = null;
+    pendingSave.current = null;
+  }, []);
+
+  const flushSave = useCallback(() => {
+    const pending = pendingSave.current;
+    cancelSave();
+    pending?.();
+  }, [cancelSave]);
 
   const saveDraft = useCallback((text: string, attachments: Attachment[]) => {
     if (!workspaceId) {
       return;
     }
 
-    latestRef.current = { text, attachments };
-
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-    }
-
-    timerRef.current = setTimeout(() => {
-      writeDraft(workspaceId, threadId, text, attachments);
-      timerRef.current = null;
-    }, 500);
-  }, [threadId, workspaceId]);
-
-  const flushDraft = useCallback((text: string, attachments: Attachment[]) => {
-    if (!workspaceId) {
-      return null;
-    }
-
-    latestRef.current = { text, attachments };
-
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-
-    return writeDraft(workspaceId, threadId, text, attachments);
-  }, [threadId, workspaceId]);
-
-  const clearDraft = useCallback(() => {
-    if (!workspaceId) {
-      return;
-    }
-
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-
-    latestRef.current = null;
-    removeDraft(workspaceId, threadId);
-  }, [threadId, workspaceId]);
-
-  useEffect(() => {
-    return () => {
-      if (!workspaceId || !latestRef.current) {
-        return;
-      }
-
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-        writeDraft(
-          workspaceId,
-          threadId,
-          latestRef.current.text,
-          latestRef.current.attachments
-        );
-      }
+    cancelSave();
+    const storage = getStorage();
+    const key = draftKey(workspaceId, threadId);
+    const before = storage?.getItem(key);
+    // A restored draft can be edited again before its first debounce fires.
+    const restored = before ? parseDraft(before) : null;
+    if (restored && draftsMatch(restored, { text, attachments })) lastSaved.current = { key, draft: restored };
+    pendingSave.current = () => {
+      // Another tab can save between the keystroke and this debounce (or unmount).
+      if (storage?.getItem(key) !== before) return;
+      const saved = writeDraft(workspaceId, threadId, text, attachments);
+      if (saved) lastSaved.current = { key, draft: saved };
+      else if (!storage?.getItem(key)) lastSaved.current = null;
     };
-  }, [threadId, workspaceId]);
+    timerRef.current = setTimeout(flushSave, 500);
+  }, [threadId, workspaceId, cancelSave, flushSave]);
 
-  return { saveDraft, flushDraft, clearDraft };
+  const clearDraft = useCallback((submitted: DraftContent) => {
+    cancelSave();
+    if (!workspaceId) return;
+    const key = draftKey(workspaceId, threadId);
+    const stored = loadDraft(workspaceId, threadId);
+    if (stored && (draftsMatch(stored, submitted) ||
+        (lastSaved.current?.key === key && draftsMatch(stored, lastSaved.current.draft)))) {
+      removeDraft(workspaceId, threadId);
+    }
+    lastSaved.current = null;
+  }, [cancelSave, threadId, workspaceId]);
+
+  useEffect(() => flushSave, [threadId, workspaceId, flushSave]);
+
+  return { saveDraft, flushSave, cancelSave, clearDraft };
 }

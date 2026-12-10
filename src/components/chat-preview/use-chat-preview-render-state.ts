@@ -121,7 +121,7 @@ export function useChatPreviewRenderState({
         vanityHost: "",
         iframeKey: 0,
         isLoading: false,
-        filePreviewUrl: `${rawPreviewUrl}?v=${fileKey}`,
+        filePreviewUrl: `${rawPreviewUrl}${rawPreviewUrl.includes("?") ? "&" : "?"}v=${fileKey}`,
         filePreviewOpenUrl: rawPreviewUrl,
         fileTextPreviewUrl: textPreviewUrls.initialUrl,
         fileFullTextPreviewUrl: textPreviewUrls.fullUrl,

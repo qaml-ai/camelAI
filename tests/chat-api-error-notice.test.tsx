@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ChatApiErrorNotice } from "@/components/chat-api-error-notice";
@@ -15,7 +16,7 @@ describe("ChatApiErrorNotice", () => {
             "/settings/organization/ai-provider#openai-subscription",
           actionLabel: "Reconnect OpenAI",
         }}
-      />,
+      />, { wrapper: MemoryRouter },
     );
 
     expect(

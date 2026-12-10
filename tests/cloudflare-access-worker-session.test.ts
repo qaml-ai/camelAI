@@ -125,7 +125,7 @@ describe("Worker Cloudflare Access session validation", () => {
         }),
         accessSession,
       ),
-    ).resolves.toBe("invalid");
+    ).resolves.toBe("unmapped");
   });
 
   it("rejects an Access-backed cookie when the email is outside the required domain", async () => {
@@ -250,7 +250,7 @@ describe("Worker Cloudflare Access session validation", () => {
         ),
         { ...accessSession, org_id: "org-default" },
       ),
-    ).resolves.toBe("invalid");
+    ).resolves.toBe("unmapped");
   });
 
   describe("JWKS cache", () => {

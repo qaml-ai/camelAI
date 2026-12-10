@@ -1,5 +1,7 @@
 "use client";
 
+import { withScratchWorkspace } from "@/components/chat-file-preview/file-preview-urls";
+import { useChatPreviewContext } from "@/components/chat-preview/preview-context";
 import type { ReactNode } from 'react';
 import type { ToolResultBlock, ToolUseBlock } from '@/types';
 import { ReadDetails } from './details/read-details';
@@ -61,6 +63,7 @@ function normalizeToolDetailsName(name?: string): string | undefined {
 }
 
 export function ToolCallDetails({ tool, result, results, skillSheet, status }: ToolCallDetailsProps) {
+  const workspaceId = useChatPreviewContext()?.workspaceId;
   const name = normalizeToolDetailsName(tool?.name);
 
   let content: ReactNode;
@@ -136,7 +139,7 @@ export function ToolCallDetails({ tool, result, results, skillSheet, status }: T
       {content}
       {typeof fullResult?.href === 'string' ? (
         <a
-          href={fullResult.href}
+          href={withScratchWorkspace(fullResult.href, workspaceId)}
           target="_blank"
           rel="noreferrer"
           className="mt-1 inline-block underline underline-offset-2 hover:text-foreground"

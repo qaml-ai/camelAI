@@ -121,7 +121,7 @@ describe("Worker Pomerium session validation", () => {
         pomeriumEnv({ [`pomerium:org:${ISSUER}:group:boston`]: "org-boston" }),
         pomeriumSession,
       ),
-    ).resolves.toBe("invalid");
+    ).resolves.toBe("unmapped");
   });
 
   it("rejects a Pomerium cookie when the email is outside the required domain", async () => {
@@ -258,6 +258,18 @@ describe("Worker Pomerium identity validation against a target org", () => {
     ).resolves.toBe("valid");
   });
 
+  it("reports a change of identity before checking the target org mapping", async () => {
+    const { token, publicJwk } = await createPomeriumJwt(jwtClaims({ email: "bob@example.com" }));
+    stubJwksFetch(publicJwk);
+    const env = pomeriumEnv({});
+    const request = new Request("https://app.example.com/auth/worker", {
+      headers: { "X-Pomerium-Jwt-Assertion": token },
+    });
+    await expect(validateSessionIdentityMapsToOrg(request, env, pomeriumSession, "org-austin"))
+      .resolves.toBe("identity_changed");
+    expect(env.APP_KV.get).not.toHaveBeenCalled();
+  });
+
   it("accepts when the live groups still map to the requested target org", async () => {
     const { token, publicJwk } = await createPomeriumJwt(
       jwtClaims({ groups: ["camelai-office-austin"] }),
@@ -294,7 +306,7 @@ describe("Worker Pomerium identity validation against a target org", () => {
         pomeriumSession,
         "org-boston",
       ),
-    ).resolves.toBe("invalid");
+    ).resolves.toBe("unmapped");
   });
 });
 

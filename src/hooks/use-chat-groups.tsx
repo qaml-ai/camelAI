@@ -1,5 +1,6 @@
 "use client";
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import {
   use,
   useCallback,
@@ -27,6 +28,12 @@ import { maxThreadStatus } from "@/lib/thread-status";
 import { isPlaceholderThreadTitle } from "@/lib/thread-title";
 import { writePinnedGroupCountHint } from "@/lib/pinned-groups-cookie";
 import { markThreadViewed } from "@/lib/mark-thread-viewed.client";
+import {
+  isWorkspaceStatusRevalidationReady,
+  shouldKeepWorkspaceStatusStreamOpen,
+  statusStreamRetryDelay,
+  WORKSPACE_STATUS_HIDDEN_GRACE_MS,
+} from "@/lib/workspace-status-visibility";
 import {
   ChatGroupsContext,
 } from "@/hooks/chat-groups-context";
@@ -172,22 +179,7 @@ export interface WorkspaceStatusStreamHandle {
   close: () => void;
 }
 
-// Matches partysocket's former reconnect profile: first retry immediate, then
-// 3s * 1.3^n capped at 10s, retried forever. Anything tighter than the 3s floor
-// hammers the DO, anything slower visibly regresses spinner/unread latency.
-const STATUS_STREAM_MIN_RETRY_MS = 3000;
-const STATUS_STREAM_MAX_RETRY_MS = 10000;
-const STATUS_STREAM_RETRY_GROW_FACTOR = 1.3;
 const STATUS_STREAM_MIN_UPTIME_MS = 5000;
-
-function statusStreamRetryDelay(attempt: number): number {
-  if (attempt <= 0) return 0;
-  return Math.min(
-    STATUS_STREAM_MIN_RETRY_MS *
-      STATUS_STREAM_RETRY_GROW_FACTOR ** (attempt - 1),
-    STATUS_STREAM_MAX_RETRY_MS,
-  );
-}
 
 function parseStatusStreamEvent(frame: string): string | null {
   const data: string[] = [];
@@ -211,7 +203,7 @@ export function openWorkspaceStatusStream({
 
   const scheduleReconnect = () => {
     if (closed) return;
-    const delay = statusStreamRetryDelay(attempt);
+    const delay = statusStreamRetryDelay(attempt, Math.random);
     attempt += 1;
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
@@ -251,6 +243,7 @@ export function openWorkspaceStatusStream({
         credentials: "same-origin",
         signal: abortController.signal,
       });
+      if (closed) return;
       if (!response.ok || !response.body) {
         onAttachFailure?.(response.status);
         if (isTerminalChatSseHttpStatus(response.status)) {
@@ -267,6 +260,7 @@ export function openWorkspaceStatusStream({
       let buffer = "";
       for (;;) {
         const { done, value } = await reader.read();
+        if (closed) return;
         if (done) break;
         buffer += value.replace(/\r\n/g, "\n");
         let boundary = buffer.indexOf("\n\n");
@@ -320,10 +314,7 @@ export function getGroupLandingHref(group: ChatGroupView): string {
   const activeThreadStillOpen =
     group.last_active_thread_id &&
     group.open_threads.some((thread) => thread.id === group.last_active_thread_id);
-  if (activeThreadStillOpen) return `/chat/${group.last_active_thread_id}`;
-  const firstOpen = group.open_threads[0]?.id;
-  if (firstOpen) return `/chat/${firstOpen}`;
-  return `/chat?group=${encodeURIComponent(group.id)}`;
+  return chatGroupHref(activeThreadStillOpen ? group.last_active_thread_id : group.open_threads[0]?.id, group.id, group.workspace_id);
 }
 
 export function reconcileLocalThreadStatusesWithSnapshot<T extends ThreadStatusOverlay>(
@@ -407,16 +398,22 @@ export function shouldMarkActiveUnreadThreadViewed(
   status: ThreadStatus,
   threadId: string,
   activeThreadId: string | null,
+  visibility: DocumentVisibilityState,
 ): boolean {
-  return status === "unread" && threadId === activeThreadId;
+  return (
+    visibility === "visible" && status === "unread" && threadId === activeThreadId
+  );
 }
 
 export function shouldMarkActiveIdleThreadViewed(
   status: ThreadStatus,
   threadId: string,
   activeThreadId: string | null,
+  visibility: DocumentVisibilityState,
 ): boolean {
-  return status === "idle" && threadId === activeThreadId;
+  return (
+    visibility === "visible" && status === "idle" && threadId === activeThreadId
+  );
 }
 
 export function getThreadIdsRequiringSnapshotRevalidation(
@@ -616,7 +613,8 @@ export function getCloseGroupRedirect(
 ): string | null {
   if (closingGroupId !== activeGroupId) return null;
   const nextGroup = groups.find((group) => group.id !== closingGroupId);
-  return nextGroup ? getGroupLandingHref(nextGroup) : "/chat";
+  if (nextGroup) return getGroupLandingHref(nextGroup);
+  return chatGroupHref(null, null, groups.find(group => group.id === closingGroupId)?.workspace_id);
 }
 
 function getThreadSummariesInGroups(
@@ -1150,8 +1148,12 @@ export function ChatGroupsProvider({
   );
   const previousWorkspaceIdRef = useRef(currentWorkspaceId);
   const matches = useMatches();
+  const activeChatGroup = getActiveChatGroupFromMatches(matches);
   const activeThreadId = getActiveThreadIdFromMatches(matches);
   const activeThreadIdRef = useLatestRef(activeThreadId);
+  const [isPageVisible, setIsPageVisible] = useState(true);
+  const missedStatusUpdatesRef = useRef(false);
+  const deferredLocalViewRef = useRef<string | null>(null);
   const [liveThreadStatuses, setLiveThreadStatuses] = useState<
     Map<string, LiveThreadMetadata>
   >(
@@ -1185,6 +1187,11 @@ export function ChatGroupsProvider({
     () => mergeLiveAndLocalThreadStatuses(liveThreadStatuses, localThreadStatuses),
     [liveThreadStatuses, localThreadStatuses],
   );
+  const threadStatusSourcesRef = useLatestRef({
+    activeChatGroup,
+    resolvedChatGroups,
+    resolvedThreadStatuses,
+  });
   const runningThreadIds = useMemo(
     () =>
       new Set(
@@ -1196,7 +1203,7 @@ export function ChatGroupsProvider({
   );
 
   useEffect(() => {
-    if (!activeThreadId) return;
+    if (!activeThreadId || document.visibilityState !== "visible") return;
     setLiveThreadStatuses((current) => {
       const currentMetadata = current.get(activeThreadId);
       if (currentMetadata?.status !== "unread") return current;
@@ -1429,7 +1436,7 @@ export function ChatGroupsProvider({
 
   const markThreadIdle = useCallback((threadId: string) => {
     const normalizedThreadId = threadId.trim();
-    if (!normalizedThreadId) return;
+    if (!normalizedThreadId || document.visibilityState !== "visible") return;
     setLocalThreadStatuses((current) => {
       const currentStatus =
         current.get(normalizedThreadId) ??
@@ -1449,6 +1456,42 @@ export function ChatGroupsProvider({
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      const visible = document.visibilityState === "visible";
+      setIsPageVisible(visible);
+      if (!visible) return;
+
+      const missedStatusUpdates = missedStatusUpdatesRef.current;
+      const deferredLocalView = deferredLocalViewRef.current;
+      missedStatusUpdatesRef.current = false;
+      deferredLocalViewRef.current = null;
+      const threadId = activeThreadIdRef.current;
+      if (!threadId || !markViewedEnabled) return;
+
+      const sources = threadStatusSourcesRef.current;
+      const loaderGroups = sources.resolvedChatGroups ?? [];
+      const groups = sources.activeChatGroup
+        ? [sources.activeChatGroup, ...loaderGroups]
+        : loaderGroups;
+      const status = sources.resolvedThreadStatuses.get(threadId)?.status ??
+        groups.flatMap((group) => [...group.open_threads, ...group.closed_threads])
+          .find((thread) => thread.id === threadId)?.status;
+      // The stream snapshot only includes running threads. The active thread
+      // may have completed while the stream was paused.
+      if (status === "unread" || deferredLocalView === threadId || missedStatusUpdates) {
+        void markThreadViewed(threadId);
+        if (status === "unread") markThreadIdle(threadId);
+      }
+    };
+    setIsPageVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      deferredLocalViewRef.current = null;
+    };
+  }, [currentWorkspaceId, markThreadIdle, markViewedEnabled]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1554,17 +1597,26 @@ export function ChatGroupsProvider({
           : payload.runningStartedAt === null
             ? null
             : undefined;
-      if (
-        markViewedEnabled &&
-        shouldMarkActiveIdleThreadViewed(status, threadId, activeThreadIdRef.current)
-      ) {
-        void markThreadViewed(threadId);
+      const visibility = document.visibilityState;
+      if (markViewedEnabled) {
+        if (
+          shouldMarkActiveIdleThreadViewed(status, threadId, activeThreadIdRef.current, visibility)
+        ) {
+          void markThreadViewed(threadId);
+        } else if (visibility !== "visible" && threadId === activeThreadIdRef.current) {
+          deferredLocalViewRef.current = status === "idle" ? threadId : null;
+        }
       }
 
       setLocalThreadStatuses((current) => {
         const existing = current.get(threadId);
+        // A local completion can follow the server's unread frame.
+        const nextStatus =
+          visibility !== "visible" && status === "idle" && existing?.status === "unread"
+            ? "unread"
+            : status;
         if (
-          existing?.status === status &&
+          existing?.status === nextStatus &&
           (latestUserMessage === undefined ||
             existing.latestUserMessage === latestUserMessage) &&
           (firstUserMessage === undefined ||
@@ -1584,7 +1636,7 @@ export function ChatGroupsProvider({
         next.set(
           threadId,
           mergeThreadMetadata(existing, {
-            status,
+            status: nextStatus,
             statusChangedAt: Date.now(),
             ...(firstUserMessage === undefined ? {} : { firstUserMessage }),
             ...(latestUserMessage === undefined ? {} : { latestUserMessage }),
@@ -1620,28 +1672,37 @@ export function ChatGroupsProvider({
 
     const streamUrl = `/api/workspaces/${encodeURIComponent(workspaceId)}/status/stream`;
     let revalidateTimer: number | null = null;
+    let revalidationPending = false;
+    let statusesAtPause: Set<LiveThreadMetadata> | null = null;
     const metadataRefreshTimers = new Map<string, number>();
+    const deferredSummaryRefreshes = new Set<string>();
     let closedByEffect = false;
 
+    const schedulePendingStatusRevalidation = () => {
+      if (
+        revalidateTimer !== null ||
+        !isWorkspaceStatusRevalidationReady(document.visibilityState, revalidationPending)
+      ) {
+        return;
+      }
+      revalidateTimer = window.setTimeout(() => {
+        revalidateTimer = null;
+        if (isWorkspaceStatusRevalidationReady(document.visibilityState, revalidationPending)) {
+          revalidationPending = false;
+          void revalidateRef.current();
+        }
+      }, 750);
+    };
+    const scheduleStatusSnapshotRevalidate = () => {
+      revalidationPending = true;
+      schedulePendingStatusRevalidation();
+    };
     const scheduleStatusRevalidate = (
       threadId: string,
       options: { includeActive?: boolean } = {},
     ) => {
-      if (!statusRevalidateEnabled) return;
-      if (!options.includeActive && threadId === activeThreadIdRef.current) return;
-      if (revalidateTimer !== null) return;
-      revalidateTimer = window.setTimeout(() => {
-        revalidateTimer = null;
-        revalidateRef.current();
-      }, 750);
-    };
-    const scheduleStatusSnapshotRevalidate = () => {
-      if (!statusRevalidateEnabled) return;
-      if (revalidateTimer !== null) return;
-      revalidateTimer = window.setTimeout(() => {
-        revalidateTimer = null;
-        revalidateRef.current();
-      }, 750);
+      if (!statusRevalidateEnabled || (!options.includeActive && threadId === activeThreadIdRef.current)) return;
+      scheduleStatusSnapshotRevalidate();
     };
     const refreshThreadSummary = async (threadId: string) => {
       try {
@@ -1659,15 +1720,19 @@ export function ChatGroupsProvider({
     const scheduleThreadSummaryRefresh = (threadId: string) => {
       if (threadId === activeThreadIdRef.current) return;
       if (metadataRefreshTimers.has(threadId)) return;
+      if (document.visibilityState !== "visible") {
+        deferredSummaryRefreshes.add(threadId);
+        return;
+      }
       const timer = window.setTimeout(() => {
         metadataRefreshTimers.delete(threadId);
-        void refreshThreadSummary(threadId);
+        if (document.visibilityState === "visible") {
+          void refreshThreadSummary(threadId);
+        } else {
+          deferredSummaryRefreshes.add(threadId);
+        }
       }, 750);
       metadataRefreshTimers.set(threadId, timer);
-    };
-    const markActiveThreadViewed = (threadId: string) => {
-      if (!markViewedEnabled) return;
-      void markThreadViewed(threadId);
     };
 
     const handleStatusMessage = (data: string) => {
@@ -1757,6 +1822,13 @@ export function ChatGroupsProvider({
             (thread) => thread.threadId,
           );
           const nextRunningThreadIdSet = new Set(nextRunningThreadIds);
+          const prePause = statusesAtPause;
+          statusesAtPause = null;
+          // Old idle/unread overrides can hide a completion in the refreshed loader.
+          // Keep updates made since the pause and let running rows reconcile below.
+          const afterPause = (statuses: Map<string, LiveThreadMetadata>) => prePause
+            ? new Map([...statuses].filter(([id, status]) => nextRunningThreadIdSet.has(id) || !prePause.has(status)))
+            : statuses;
           const snapshotReceivedAt = Date.now();
           const nextRunningStartedAts = new Map(
             nextRunningThreads.map((thread) => [
@@ -1772,7 +1844,7 @@ export function ChatGroupsProvider({
               activeThreadIdRef.current,
             );
           setLiveThreadStatuses((current) => {
-            const next = new Map(current);
+            const next = new Map(afterPause(current));
             for (const [threadId, metadata] of next) {
               if (metadata.status === "running") next.delete(threadId);
             }
@@ -1798,7 +1870,7 @@ export function ChatGroupsProvider({
           });
           setLocalThreadStatuses((current) =>
             reconcileLocalThreadStatusesWithSnapshot(
-              current,
+              afterPause(current),
               nextRunningThreadIdSet,
               nextRunningStartedAts,
             ),
@@ -1808,7 +1880,7 @@ export function ChatGroupsProvider({
             for (const threadId of staleRunningThreadIds) {
               scheduleThreadSummaryRefresh(threadId);
             }
-          } else if (hasPendingCompletionSummariesRef.current) {
+          } else if (statusRevalidateEnabled && hasPendingCompletionSummariesRef.current) {
             scheduleStatusSnapshotRevalidate();
           }
         }
@@ -1825,9 +1897,10 @@ export function ChatGroupsProvider({
             payloadStatus,
             threadId,
             activeThreadIdRef.current,
+            document.visibilityState,
           );
-          if (isActiveUnread) {
-            markActiveThreadViewed(threadId);
+          if (isActiveUnread && markViewedEnabled) {
+            void markThreadViewed(threadId);
           }
           const status = isActiveUnread ? "idle" : payloadStatus;
           const completedAt =
@@ -1969,28 +2042,68 @@ export function ChatGroupsProvider({
       }
     };
 
-    // Same-origin session cookies ride the fetch; the reader loop owns
-    // reconnect/backoff and close() aborts it without a further attempt. Every
-    // (re)attach re-receives the snapshot, which is the only resync mechanism.
-    const stream = workspaceStatusStream.open({
-      url: streamUrl,
-      onMessage: handleStatusMessage,
-      // A status stream that cannot attach is the app-shell signal that this
-      // tab may be running a bundle whose transport the server retired; the
-      // check is throttled internally, so a backoff loop cannot spam it.
-      onAttachFailure: () => {
-        runVersionSkewCheckRef.current("status_stream_error");
-      },
-    });
+    let stream: WorkspaceStatusStreamHandle | null = null;
+    let hiddenAt: number | null = null;
+    let pauseTimer: number | null = null;
+    const syncStreamVisibility = () => {
+      if (pauseTimer !== null) window.clearTimeout(pauseTimer);
+      pauseTimer = null;
+      const visibility = document.visibilityState;
+      const now = Date.now();
+      hiddenAt = visibility === "visible" ? null : hiddenAt ?? now;
+      const hiddenForMs = hiddenAt === null ? 0 : now - hiddenAt;
+      if (!shouldKeepWorkspaceStatusStreamOpen(visibility, hiddenForMs)) {
+        if (stream) {
+          missedStatusUpdatesRef.current = true;
+          statusesAtPause = new Set([...liveThreadStatusesRef.current.values(), ...localThreadStatusesRef.current.values()]);
+          stream.close();
+          stream = null;
+          // A reconnect snapshot omits threads that both start and finish while hidden.
+          // Queue a loader refresh now; the visibility handler runs it once on return.
+          scheduleStatusSnapshotRevalidate();
+        }
+        return;
+      }
+
+      // Each attach sends a snapshot. Closing cancels the reader and its retry timer.
+      stream ??= workspaceStatusStream.open({
+        url: streamUrl,
+        onMessage: handleStatusMessage,
+        onAttachFailure: () => {
+          if (document.visibilityState === "visible") {
+            runVersionSkewCheckRef.current("status_stream_error");
+          }
+        },
+      });
+      if (hiddenAt !== null) {
+        pauseTimer = window.setTimeout(
+          syncStreamVisibility,
+          WORKSPACE_STATUS_HIDDEN_GRACE_MS - hiddenForMs,
+        );
+      }
+    };
+    const onVisibilityChange = () => {
+      syncStreamVisibility();
+      if (document.visibilityState !== "visible") return;
+      schedulePendingStatusRevalidation();
+      for (const threadId of deferredSummaryRefreshes) {
+        scheduleThreadSummaryRefresh(threadId);
+      }
+      deferredSummaryRefreshes.clear();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    syncStreamVisibility();
 
     return () => {
       closedByEffect = true;
-      if (revalidateTimer) window.clearTimeout(revalidateTimer);
+      missedStatusUpdatesRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (pauseTimer !== null) window.clearTimeout(pauseTimer);
+      if (revalidateTimer !== null) window.clearTimeout(revalidateTimer);
       for (const timer of metadataRefreshTimers.values()) {
         window.clearTimeout(timer);
       }
-      metadataRefreshTimers.clear();
-      stream.close();
+      stream?.close();
     };
   }, [
     currentWorkspace?.id,
@@ -2001,7 +2114,7 @@ export function ChatGroupsProvider({
 
   const groupsBeforePendingExpiry = useMemo(() => {
     const loaderGroups = resolvedChatGroups ?? [];
-    const activeGroup = getActiveChatGroupFromMatches(matches);
+    const activeGroup = activeChatGroup;
     const activeGroupWasMissing =
       activeGroup !== null &&
       !loaderGroups.some((group) => group.id === activeGroup.id);
@@ -2018,7 +2131,7 @@ export function ChatGroupsProvider({
       pinnedPatchedSource,
       runningThreadIds,
       hasStatusSnapshot,
-      activeThreadId,
+      isPageVisible ? activeThreadId : null,
       resolvedThreadStatuses,
       localThreadSummaryPatches,
     );
@@ -2033,12 +2146,13 @@ export function ChatGroupsProvider({
       optimisticUserMessageRecencyPatches,
     );
   }, [
+    activeChatGroup,
     activeThreadId,
     hasStatusSnapshot,
+    isPageVisible,
     localGroupAvatarPatches,
     localGroupPinnedPatches,
     localThreadSummaryPatches,
-    matches,
     optimisticUserMessageRecencyPatches,
     resolvedChatGroups,
     resolvedThreadStatuses,

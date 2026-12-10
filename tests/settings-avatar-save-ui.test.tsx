@@ -13,6 +13,8 @@ type FetcherState = {
 };
 
 type ActionDataState = {
+  error?: string;
+  code?: string;
   success?: boolean;
 };
 
@@ -190,6 +192,8 @@ describe("settings avatar modal saves", () => {
 
     expect(fetcherSubmitMock).toHaveBeenCalledWith(
       {
+        scopeOrgId: workspace.org_id,
+        scopeWorkspaceId: workspace.id,
         intent: "updateAvatar",
         avatarColor: "#4F9B81",
         avatarContent: "WX",
@@ -256,4 +260,21 @@ describe("settings avatar modal saves", () => {
     expect(toastSuccessMock).toHaveBeenCalledTimes(1);
     expect(revalidateMock).toHaveBeenCalledTimes(1);
   });
+});
+
+it("posts the rendered General scope and keeps the edited fields after a stale response", () => {
+  resetActionData();
+  const ui = <WorkspaceGeneralForm workspace={workspace} canEdit />;
+  const view = render(ui);
+  const name = screen.getByRole("textbox", { name: "Workspace name" });
+  fireEvent.change(name, { target: { value: "Draft rename" } });
+  const sent = new FormData(view.container.querySelector("form")!);
+  expect(Object.fromEntries(sent)).toMatchObject({
+    scopeOrgId: workspace.org_id, scopeWorkspaceId: workspace.id, name: "Draft rename",
+  });
+  const error = "Not saved. This page is out of date. Reload it and try again.";
+  resetActionData({ code: "stale_scope", error });
+  view.rerender(<WorkspaceGeneralForm workspace={workspace} canEdit />);
+  expect(screen.getByRole("alert")).toHaveTextContent(error);
+  expect(name).toHaveValue("Draft rename");
 });

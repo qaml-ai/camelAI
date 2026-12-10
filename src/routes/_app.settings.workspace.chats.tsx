@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useState } from 'react';
 import { useLoaderData, useSearchParams, useFetcher, Link } from 'react-router';
 import type { Route } from './+types/_app.settings.workspace.chats';
@@ -55,8 +56,10 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
-  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id });
+  if (stale) return stale;
+  await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const intent = formData.get('intent');
 
   if (intent === 'deleteThread') {
@@ -97,9 +100,10 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const filter = url.searchParams.get('filter') || 'this-workspace';
   const workspaceId = authContext.currentWorkspace?.id;
+  const scope = { scopeOrgId: authContext.currentOrg.id, scopeWorkspaceId: workspaceId ?? '' };
 
   if (!workspaceId) {
-    return { chats: [] as ChatRow[], total: 0, hasWorkspace: false, filter };
+    return { scope, chats: [] as ChatRow[], total: 0, hasWorkspace: false, filter };
   }
 
   const workspaces = authContext.workspaces ?? [];
@@ -146,11 +150,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     };
   });
 
-  return { chats, total: page.total, hasWorkspace: true, filter };
+  return { scope, chats, total: page.total, hasWorkspace: true, filter };
 }
 
 export default function WorkspaceChatsPage() {
-  const { chats, total, hasWorkspace } = useLoaderData<typeof loader>();
+  const { scope, chats, total, hasWorkspace } = useLoaderData<typeof loader>();
   const [searchParams, setSearchParams] = useSearchParams();
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const [deleteTarget, setDeleteTarget] = useState<ChatRow | null>(null);
@@ -172,6 +176,7 @@ export default function WorkspaceChatsPage() {
   const handleDelete = (chat: ChatRow) => {
     fetcher.submit(
       {
+        ...scope,
         intent: 'deleteThread',
         threadId: chat.id,
         workspaceId: chat.workspace_id,
@@ -188,6 +193,7 @@ export default function WorkspaceChatsPage() {
         description="View and manage chat threads across workspaces."
       />
       <Separator />
+      {fetcher.data?.error && <p role="alert" className="text-sm text-destructive">{fetcher.data.error}</p>}
 
       <div className="flex items-center gap-2">
         <Tabs value={currentFilter} onValueChange={handleFilterChange}>

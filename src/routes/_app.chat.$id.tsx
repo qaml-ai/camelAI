@@ -1,3 +1,4 @@
+import { chatGroupHref } from "@/lib/workspace-location";
 import { waitUntil } from "@/lib/wait-until";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -7,6 +8,7 @@ import {
   useNavigate,
   useRevalidator,
 } from "react-router";
+import type { ChatGroupView } from "@/types";
 import type { Route } from "./+types/_app.chat.$id";
 import {
   requireAuthContext,
@@ -14,10 +16,6 @@ import {
   requireSessionWorkspaceAccess,
   getAuthEnv,
 } from "@/lib/auth.server";
-import {
-  createSessionCookieHeader,
-  getRemainingSessionCookieMaxAge,
-} from "@/lib/cookies.server";
 import type { MentionableProject } from "@/lib/mentions";
 import { resolveDisplayChatData } from "@/lib/chat-thread-display";
 import { markThreadViewed } from "@/lib/mark-thread-viewed.client";
@@ -46,9 +44,6 @@ import { getEffectiveLlmProviderConfig } from "@/lib/selfhost-ai-provider";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import { modelCatalogEntriesForIds } from "@/lib/model-catalog";
 import { getOrg } from "@/lib/auth-do";
-import { switchSessionOrg, switchSessionWorkspace } from "@/lib/auth-do";
-import { validateSessionIdentityMapsToOrg } from "../../workers/main/src/helpers/proxy-auth-providers";
-import type { ProxyAuthValidationEnv } from "../../workers/main/src/helpers/proxy-auth-core";
 import { getChatDebugFlags } from "@/lib/chat-debug-flags";
 import { shouldRevalidateActiveChatRoute } from "@/lib/chat-route-revalidation";
 import { resolveMessageAuthorDisplayName } from "@/lib/message-author";
@@ -86,7 +81,6 @@ import type {
   Message,
   PreviewTarget,
   User,
-  WorkspaceWithAccess,
 } from "@/types";
 import {
   createRequestObservabilityContext,
@@ -489,25 +483,6 @@ async function buildChatData(
   return { ...EMPTY_CHAT_DATA, move: options.move ?? { state: "moving" } };
 }
 
-async function findAccessibleGroupWorkspace(
-  context: Route.LoaderArgs["context"],
-  userId: string,
-  groupId: string,
-  workspaces: WorkspaceWithAccess[],
-): Promise<WorkspaceWithAccess | null> {
-  const env = getEnv(context);
-  const authEnv = getAuthEnv(env);
-  const userStub = authEnv.USER.get(authEnv.USER.idFromName(userId));
-  const group = await userStub.getChatGroup(groupId);
-  if (!group) return null;
-  return (
-    workspaces.find(
-      (workspace) =>
-        workspace.id === group.workspace_id && workspace.org_id === group.org_id,
-    ) ?? null
-  );
-}
-
 /** How long opening a thread still on ChatThreadDO waits for its move before the page shows it moving. */
 const OPEN_MOVE_WAIT_MS = 3_000;
 
@@ -624,65 +599,6 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   const orgId = authContext.currentOrg.id;
   const actingUserId =
     authContext.user?.id ?? authContext.session?.user_id ?? null;
-  const requestedGroupId = url.searchParams.get("group")?.trim() || null;
-
-  if (requestedGroupId && actingUserId) {
-    const groupWorkspace = await findAccessibleGroupWorkspace(
-      context,
-      actingUserId,
-      requestedGroupId,
-      authContext.allWorkspaces,
-    ).catch((error) => {
-      console.error("Failed to resolve chat group workspace:", error);
-      return null;
-    });
-    if (groupWorkspace && groupWorkspace.id !== workspaceId) {
-      let canSwitch = true;
-      if (groupWorkspace.org_id !== authContext.session.org_id) {
-        // Proxy-backed and enterprise OIDC sessions can be restricted to a
-        // subset of the user's orgs. Never mint a cross-org cookie unless the
-        // identity validator explicitly accepts the target.
-        const proxyValidation = await validateSessionIdentityMapsToOrg(
-          request,
-          env as unknown as ProxyAuthValidationEnv,
-          authContext.session,
-          groupWorkspace.org_id,
-        );
-        if (proxyValidation !== "valid") {
-          canSwitch = false;
-          console.warn(
-            "[proxy-auth] skipped chat group org switch for unmapped org",
-            { orgId: groupWorkspace.org_id, validation: proxyValidation },
-          );
-        }
-      }
-      if (canSwitch) {
-        const signedToken =
-          groupWorkspace.org_id !== authContext.session.org_id
-            ? await switchSessionOrg(
-                authEnv,
-                authContext.session,
-                groupWorkspace.org_id,
-                groupWorkspace.id,
-              )
-            : await switchSessionWorkspace(
-                authEnv,
-                authContext.session,
-                groupWorkspace.id,
-              );
-        throw redirect(`${url.pathname}${url.search}`, {
-          headers: {
-            "Set-Cookie": createSessionCookieHeader(
-              signedToken,
-              request,
-              getRemainingSessionCookieMaxAge(authContext.session),
-            ),
-          },
-        });
-      }
-    }
-  }
-
   const selfhostRuntime = isSelfhostRuntime(env);
   // Do not convert a failed hosted billing read to null: null bypasses the
   // credit pause and would expose models the Worker may reject.
@@ -690,6 +606,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     ? Promise.resolve(null)
     : getOrgBillingOverview(env, authContext.currentOrg);
   const threadPromise = chatDO.getThread(context, params.id, workspaceId, {
+    request,
     orgId: authContext.currentOrg.id,
   });
   // Where the thread is, decided before anything connects: on the runtime,
@@ -1175,15 +1092,7 @@ export default function ChatPage() {
     if (snapshot) {
       setClientActiveThreadId(targetThreadId);
     }
-    const params = new URLSearchParams();
-    const groupId = liveActiveChatGroup?.id ?? resolvedActiveGroupId;
-    if (groupId) {
-      params.set("group", groupId);
-    }
-    navigate(
-      `/chat/${targetThreadId}${params.toString() ? `?${params.toString()}` : ""}`,
-      { preventScrollReset: true },
-    );
+    navigate(chatGroupHref(targetThreadId, liveActiveChatGroup?.id ?? resolvedActiveGroupId, workspaceId), { preventScrollReset: true });
   };
 
   const closeTab = async (targetThreadId: string) => {
@@ -1195,11 +1104,7 @@ export default function ChatPage() {
     );
     const remaining = openTabs.filter((tab) => tab.threadId !== targetThreadId);
     if (targetThreadId === displayThreadId) {
-      navigate(
-        remaining[0]
-          ? `/chat/${remaining[0].threadId}`
-          : `/chat?group=${encodeURIComponent(groupId)}`,
-      );
+      navigate(chatGroupHref(remaining[0]?.threadId, groupId, workspaceId));
       return;
     }
     revalidator.revalidate();
@@ -1213,7 +1118,7 @@ export default function ChatPage() {
       { method: "POST" },
     );
     revalidator.revalidate();
-    navigate(`/chat/${targetThreadId}`);
+    navigate(chatGroupHref(targetThreadId, groupId, workspaceId));
   };
 
   const renameTab = async (targetThreadId: string, name: string) => {
@@ -1306,7 +1211,8 @@ export default function ChatPage() {
     });
     if (response.ok) {
       revalidator.revalidate();
-      navigate(`/chat/${targetThreadId}`);
+      const { group } = await response.json<{ group: ChatGroupView }>();
+      navigate(chatGroupHref(targetThreadId, group.id, group.workspace_id));
     }
   };
 
@@ -1345,7 +1251,7 @@ export default function ChatPage() {
             onRenameTab={renameTab}
             onReorderTabs={reorderTabs}
             onNewTab={() =>
-              navigate(`/chat?group=${encodeURIComponent(liveActiveChatGroup.id)}`)
+              navigate(chatGroupHref(null, liveActiveChatGroup.id, workspaceId))
             }
             onReopenClosedTab={reopenTab}
             onRenameGroup={renameGroup}

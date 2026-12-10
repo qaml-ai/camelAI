@@ -28,7 +28,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { useAuthData } from "@/hooks/use-auth-data"
 import {
   isOrgSwitchSupersededError,
   useSwitchOrg,
@@ -52,6 +51,7 @@ interface OrgMembershipSummary {
 }
 
 interface OrgMembershipsListProps {
+  currentOrgId: string
   orgs: OrgMembershipSummary[]
 }
 
@@ -65,8 +65,8 @@ function billingPlanBadgeVariant(
 
 export function OrgMembershipsList({
   orgs,
+  currentOrgId,
 }: OrgMembershipsListProps) {
-  const { currentOrg } = useAuthData()
   const timeZone = useHydratedTimeZone()
   const { switchOrg } = useSwitchOrg()
   const fetcher = useFetcher<{ success?: boolean; error?: string }>()
@@ -103,7 +103,7 @@ export function OrgMembershipsList({
   const handleLeaveOrg = (orgId: string) => {
     pendingLeaveRef.current = orgId
     fetcher.submit(
-      { intent: "leaveOrg", orgId },
+      { scopeOrgId: currentOrgId, intent: "leaveOrg", orgId },
       { method: "POST" }
     )
   }
@@ -133,7 +133,7 @@ export function OrgMembershipsList({
             {orgs.map((org) => (
               <TableRow
                 key={org.org_id}
-                className={org.org_id === currentOrg?.id ? "bg-muted/50" : ""}
+                className={org.org_id === currentOrgId ? "bg-muted/50" : ""}
               >
                 <TableCell className="font-medium">{org.org_name}</TableCell>
                 <TableCell>

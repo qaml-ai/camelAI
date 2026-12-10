@@ -1,5 +1,6 @@
 "use client";
 
+import { chatGroupHref } from "@/lib/workspace-location";
 import { useSettledFetcherResult } from "@/hooks/use-settled-fetcher-result";
 
 import {
@@ -43,6 +44,7 @@ import {
   type BillingCreditStatusResourceData,
 } from "@/hooks/use-billing-credit-status";
 import { useOptionalChatGroups } from "@/hooks/use-chat-groups";
+import { useThreadModelChannel } from "@/hooks/use-thread-model-channel";
 import { useChatCompaction } from "@/hooks/use-chat-compaction";
 import { useThreadGoal } from "@/hooks/use-thread-goal";
 import { GoalBar } from "@/components/goal-bar";
@@ -116,16 +118,14 @@ import {
   DEFAULT_NOTEBOOK_PREVIEW_STATE,
   MobileViewSwitcher,
   PreviewPanelShell,
-  normalizePreviewSessionState,
 } from "@/components/chat-preview/chat-preview-shell";
 import { useConnectionSetupResponse } from "@/components/chat-preview/use-connection-setup-response";
 import { mergeDeployRequestIntoDraft } from "@/lib/project-code";
 import { ProjectCodeLeaveGuardProvider, useProjectCodeLeaveGuard } from "@/components/project-code/lazy";
 import { useChatPreviewRenderState } from "@/components/chat-preview/use-chat-preview-render-state";
-import {
-  arePreviewSessionsExactlyEqual,
-  arePreviewSessionsSemanticallyEqual,
-} from "@/components/chat-preview/preview-session-compare";
+import { changedPreviewTargets } from "@/components/chat-preview/preview-session-compare";
+import { useThreadPreview } from "@/components/chat-preview/use-thread-preview";
+import { normalizePreviewTabs } from "../../workers/main/src/chat-thread/preview-state";
 import {
   getPreviewTabId,
   shouldAutoRefreshFilePreview,
@@ -239,12 +239,14 @@ import {
   type BillingCreditStatus,
 } from "@/lib/chat-credit-status";
 import {
-  loadDeliveryDraft,
+  draftsMatch,
+  isComposerVisiblyEmpty,
+  loadOwnDeliveryDraft,
   loadDraft,
   markDeliveryDraftAccepted,
   removeDeliveryDraft,
-  removeDraft,
-  serializeAttachments,
+  rememberDeliverySend,
+  replaceSubmittedDraft,
   useDraftPersistence,
   writeDeliveryDraft,
   writeDraft,
@@ -317,29 +319,21 @@ function sameJson(left: unknown, right: unknown): boolean {
 function getThreadRunningState(
   groups: readonly ChatGroupView[] | undefined,
   threadId: string | null,
-): { isRunning: boolean; startedAt: number | null } {
-  if (!threadId) return { isRunning: false, startedAt: null };
-
+  listedAsRunning: boolean,
+) {
   for (const group of groups ?? []) {
-    for (const thread of group.open_threads) {
-      if (thread.id === threadId) {
-        return {
-          isRunning: thread.status === "running",
-          startedAt: thread.running_started_at,
-        };
-      }
-    }
-    for (const thread of group.closed_threads) {
-      if (thread.id === threadId) {
-        return {
-          isRunning: thread.status === "running",
-          startedAt: thread.running_started_at,
-        };
-      }
-    }
+    const thread = group.open_threads.find(item => item.id === threadId)
+      ?? group.closed_threads.find(item => item.id === threadId);
+    if (thread) return {
+      isRunning: thread.status === "running",
+      startedAt: thread.running_started_at,
+      lastActiveAt: thread.last_active_at,
+      activityAt: Math.max(thread.latest_user_message_at ?? 0, thread.last_user_message_at ?? 0, thread.last_assistant_completed_at ?? 0,
+        thread.running_activity_at ?? 0, thread.running_started_at ?? 0),
+    };
   }
 
-  return { isRunning: false, startedAt: null };
+  return { isRunning: listedAsRunning, startedAt: null, activityAt: 0 };
 }
 
 interface ChatBaseProps {
@@ -589,53 +583,6 @@ function dispatchLocalThreadSummaryUpdate(
   );
 }
 
-function isComposerVisiblyEmpty(
-  text: string,
-  attachments: Attachment[],
-): boolean {
-  return text.trim().length === 0 && attachments.length === 0;
-}
-
-function areDraftAttachmentsEqual(
-  left: Attachment[],
-  right: Attachment[],
-): boolean {
-  const leftSerialized = serializeAttachments(left);
-  const rightSerialized = serializeAttachments(right);
-
-  if (leftSerialized.length !== rightSerialized.length) {
-    return false;
-  }
-
-  return leftSerialized.every((attachment, index) => {
-    const other = rightSerialized[index];
-    return (
-      attachment.id === other.id &&
-      attachment.name === other.name &&
-      attachment.path === other.path &&
-      attachment.size === other.size &&
-      attachment.contentType === other.contentType &&
-      attachment.originalName === other.originalName &&
-      attachment.kind === other.kind &&
-      attachment.sourceThreadId === other.sourceThreadId &&
-      attachment.sourceTitle === other.sourceTitle &&
-      attachment.snippet === other.snippet
-    );
-  });
-}
-
-function isSubmittedDraftStillVisible(
-  currentText: string,
-  currentAttachments: Attachment[],
-  submittedText: string,
-  submittedAttachments: Attachment[],
-): boolean {
-  return (
-    currentText === submittedText &&
-    areDraftAttachmentsEqual(currentAttachments, submittedAttachments)
-  );
-}
-
 interface PendingDeliveryDraft {
   workspaceId: string;
   threadId: string | null;
@@ -735,7 +682,8 @@ function ChatBody({
   onSnapshotChange,
   backend = "runtime",
   goalModeEnabled = false,
-  runtimeSeed = null,
+  // No default: `undefined` (no seed at all) means "use the display props" below.
+  runtimeSeed,
   initialSend = null,
   welcomeData,
 }: ChatProps) {
@@ -800,15 +748,23 @@ function ChatBody({
     navigation.state !== "idle" &&
     navigation.formData?.get("intent") === "createThreadAndStart";
   const { parsedInitialMessages } = useInitialChatTranscript({ initialMessages });
-  const initialPreviewSession = useMemo(
-    () =>
-      normalizePreviewSessionState(
-        initialPreviewTabs,
-        initialActiveTabId,
-        null,
-      ),
-    [initialPreviewTabs, initialActiveTabId],
-  );
+  // The warm loader and thread-switch cache may also contain an optimistic bubble.
+  const [abortedInitialIds, setAbortedInitialIds] = useState<ReadonlySet<string>>(() => new Set());
+  const initialTranscript = useMemo(() => abortedInitialIds.size
+    ? parsedInitialMessages.filter(message => !abortedInitialIds.has(message.clientMessageId ?? message.id))
+    : parsedInitialMessages, [parsedInitialMessages, abortedInitialIds]);
+  const previewWorkspaceId = workspaceId ?? resolvedWorkspaceId ?? "";
+  const previewSeed = useMemo(() => {
+    // On an instant thread switch the route withholds the runtime seed until
+    // the new thread loads. Its display props may still be the previous thread's.
+    const useDisplayProps = runtimeSeed === undefined || readOnly;
+    const tabs = runtimeSeed?.previewTabs ?? (useDisplayProps ? initialPreviewTabs : undefined);
+    const active = runtimeSeed ? runtimeSeed.activeTabId : useDisplayProps ? initialActiveTabId : null;
+    return {
+      preview: normalizePreviewTabs(tabs, active, previewWorkspaceId, threadId),
+      previewVersion: runtimeSeed ? runtimeSeed.previewVersion ?? -1 : 0,
+    };
+  }, [runtimeSeed, readOnly, initialPreviewTabs, initialActiveTabId, previewWorkspaceId, threadId]);
 
   // ai-chat owns the durable render history now. `messages` here holds only
   // optimistic pending user bubbles (the just-sent message before its persisted
@@ -856,12 +812,18 @@ function ChatBody({
 
   const agentEnabled =
     !readOnly && backend === "runtime" && Boolean(threadId && resolvedWorkspaceId);
+  const activeThreadRunningState = useMemo(
+    () => getThreadRunningState(chatGroupsContext?.groups, threadId ?? null, !!threadId && !!chatGroupsContext?.runningThreadIds?.has(threadId)),
+    [chatGroupsContext?.groups, chatGroupsContext?.runningThreadIds, threadId],
+  );
   // The runtime connection's lifecycle callbacks reference many callbacks
   // defined later in the component; stable wrappers read them from a ref so
   // the connection can mount here.
   const agentCallbacksRef = useRef<{
     onOpen: () => void;
     onStateUpdate: (state: ChatAgentState) => void;
+    onPreviewOpen?: (target: PreviewTarget) => void;
+    onSendAborted?: (clientMessageId: string, text: string) => void;
   }>({
     onOpen: () => {},
     onStateUpdate: () => {},
@@ -873,6 +835,7 @@ function ChatBody({
     workspaceId: resolvedWorkspaceId,
     seed: runtimeSeed,
     enabled: agentEnabled,
+    activity: activeThreadRunningState,
     callbacks: agentCallbacksRef as unknown as {
       current: RuntimeThreadCallbacks;
     },
@@ -1181,7 +1144,7 @@ function ChatBody({
   } = useChatTranscriptProjection({
     liveMessages: piChat.messages,
     optimisticMessages: messages,
-    parsedInitialMessages,
+    parsedInitialMessages: initialTranscript,
     readOnly,
   });
   // Turn duration/completion badges keyed by the assistant message id, plus the
@@ -1221,7 +1184,6 @@ function ChatBody({
   };
 
   const prevInitialTodosRef = useRef(initialTodos);
-  const hasSyncedInitialPreviewRef = useRef(false);
   const previousPreviewThreadIdRef = useRef(threadId);
 
   const setPendingMessages = useCallback(
@@ -1278,10 +1240,6 @@ function ChatBody({
   // The streaming assistant message is the transcript tail while the hook
   // reports an active stream (see usePiChatStream.streamingMessageId).
   const activeAssistantMessageId = piChat.streamingMessageId;
-  const activeThreadRunningState = useMemo(
-    () => getThreadRunningState(chatGroupsContext?.groups, threadId ?? null),
-    [chatGroupsContext?.groups, threadId],
-  );
   // assistantTurnActive / showGlobalAssistantIndicator are defined below after
   // the transcript tail and durable/live running state are available.
   const runningStartedAt = activeThreadRunningState.isRunning
@@ -1527,6 +1485,7 @@ function ChatBody({
   attachmentsRef.current = attachments;
   const prevErrorRef = useRef<ChatApiErrorPresentation | null>(null);
   const skipNextEmptyDraftSaveRef = useRef(false);
+  const returnedSendTextRef = useRef<string | null>(null);
   const pendingDeliveryDraftRef = useRef<PendingDeliveryDraft | null>(null);
   const pendingNewThreadSubmissionRef = useRef<{
     text: string;
@@ -1540,7 +1499,7 @@ function ChatBody({
   } | null>(null);
   const pendingDraftCountRef = useRef(0);
   const restoredDraftKeyRef = useRef<string | null>(null);
-  const { saveDraft, flushDraft, clearDraft } = useDraftPersistence(
+  const { saveDraft, flushSave, cancelSave, clearDraft } = useDraftPersistence(
     resolvedWorkspaceId,
     threadId ?? null,
   );
@@ -1635,16 +1594,23 @@ function ChatBody({
 
   // The tabs the chat opened with: a restored PDF waits for a click (see
   // TabRenderState.deferFileLoad).
-  const restoredPreviewTabIds = useMemo(
-    () => new Set(initialPreviewSession.tabs.map((tab) => tab.id)),
-    [initialPreviewSession.tabs],
-  );
-  const [previewTabs, setPreviewTabs] = useState<PreviewTab[]>(
-    () => initialPreviewSession.tabs,
-  );
-  const [activeTabId, setActiveTabId] = useState<string | null>(
-    () => initialPreviewSession.activeTabId,
-  );
+  const {
+    session: previewSession,
+    restored: restoredPreviewTabIds,
+    appRefresh,
+    edit: editPreview,
+    applyLocal: applyLocalPreview,
+  } = useThreadPreview({
+    threadId: threadId ?? "",
+    workspaceId: previewWorkspaceId,
+    enabled: agentEnabled,
+    seed: previewSeed,
+    running: piChat.isStreaming,
+  });
+  const previewTabs = useMemo(() => previewSession.tabs.map(target => ({
+    id: getPreviewTabId(target), target,
+  })), [previewSession.tabs]);
+  const activeTabId = previewSession.activeTabId;
   const previewTabsRef = useRef<PreviewTab[]>(previewTabs);
   const activeTabIdRef = useRef<string | null>(activeTabId);
   previewTabsRef.current = previewTabs;
@@ -1692,7 +1658,6 @@ function ChatBody({
     ? Boolean(tabNotebookPdfExporting[activeTabId])
     : false;
   const [mobileView, setMobileView] = useState<"chat" | "preview">("chat");
-  const previewVersionRef = useRef<number>(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messageColumnRef = useRef<HTMLDivElement>(null);
@@ -1790,49 +1755,9 @@ function ChatBody({
     iframeRetryCountsRef.current = {};
   }, []);
 
-  const setLocalPreviewSessionState = useCallback(
-    (nextTabs: PreviewTab[], nextActiveTabId: string | null) => {
-      previewTabsRef.current = nextTabs;
-      setPreviewTabs(nextTabs);
-      activeTabIdRef.current = nextActiveTabId;
-      setActiveTabId(nextActiveTabId);
-    },
-    [],
-  );
-
   useLayoutEffect(() => {
-    const nextTabs = threadId ? initialPreviewSession.tabs : [];
-    const nextActiveTabId = threadId ? initialPreviewSession.activeTabId : null;
-    const didThreadChange = previousPreviewThreadIdRef.current !== threadId;
+    if (previousPreviewThreadIdRef.current === threadId) return;
     previousPreviewThreadIdRef.current = threadId;
-
-    if (
-      !didThreadChange &&
-      arePreviewSessionsSemanticallyEqual(
-        previewTabsRef.current,
-        activeTabIdRef.current,
-        nextTabs,
-        nextActiveTabId,
-      )
-    ) {
-      if (
-        !arePreviewSessionsExactlyEqual(
-          previewTabsRef.current,
-          activeTabIdRef.current,
-          nextTabs,
-          nextActiveTabId,
-        )
-      ) {
-        setLocalPreviewSessionState(nextTabs, nextActiveTabId);
-      }
-      return;
-    }
-
-    previewTabsRef.current = nextTabs;
-    setPreviewTabs(nextTabs);
-    activeTabIdRef.current = nextActiveTabId;
-    setActiveTabId(nextActiveTabId);
-
     setTabIframeKeys({});
     setTabFilePreviewKeys({});
     setTabCodeRefreshKeys({});
@@ -1841,16 +1766,9 @@ function ChatBody({
     setTabNotebookStates({});
     setTabNotebookPdfExporting({});
     setTabAppLoading({});
-    previewVersionRef.current = 0;
     clearAllIframeRefreshTimeouts();
     setMobileView("chat");
-  }, [
-    threadId,
-    initialPreviewSession.tabs,
-    initialPreviewSession.activeTabId,
-    clearAllIframeRefreshTimeouts,
-    setLocalPreviewSessionState,
-  ]);
+  }, [threadId, clearAllIframeRefreshTimeouts]);
 
   // Retry iframe on transient errors (404/500/503) during deploy.
   // Dispatcher error pages postMessage({ type: 'chiridion-preview-error', status }) to parent.
@@ -1949,27 +1867,6 @@ function ChatBody({
     attachmentPreviewUrlsRef.current.delete(url);
     URL.revokeObjectURL(url);
   }, []);
-
-  const appIsPublic =
-    previewTarget?.kind === "app" ? previewTarget.isPublic : false;
-  const setAppIsPublic = useCallback(
-    (isPublic: boolean) => {
-      if (!activeTabId) return;
-      setPreviewTabs((prev) =>
-        prev.map((tab) => {
-          if (tab.id !== activeTabId || tab.target.kind !== "app") return tab;
-          return {
-            ...tab,
-            target: {
-              ...tab.target,
-              isPublic,
-            },
-          };
-        }),
-      );
-    },
-    [activeTabId],
-  );
 
   useEffect(() => {
     if (!currentTodos.length || isStreaming) return;
@@ -2255,11 +2152,7 @@ function ChatBody({
         return;
       }
 
-      if (draftThreadId === (threadId ?? null)) {
-        flushDraft(text, nextAttachments);
-      } else {
-        writeDraft(resolvedWorkspaceId, draftThreadId, text, nextAttachments);
-      }
+      flushSave();
 
       pendingDraftCountRef.current++;
       pendingDeliveryDraftRef.current = {
@@ -2279,7 +2172,7 @@ function ChatBody({
       );
       skipNextEmptyDraftSaveRef.current = true;
     },
-    [flushDraft, resolvedWorkspaceId, threadId],
+    [flushSave, resolvedWorkspaceId],
   );
 
   const getStoredPendingDeliveryDraft = useCallback(() => {
@@ -2290,7 +2183,7 @@ function ChatBody({
       return null;
     }
 
-    const storedDraft = loadDeliveryDraft(workspaceId, deliveryThreadId);
+    const storedDraft = loadOwnDeliveryDraft(workspaceId, deliveryThreadId);
     return storedDraft
       ? pendingDeliveryDraftFromStored(
           workspaceId,
@@ -2304,11 +2197,9 @@ function ChatBody({
     (pendingDraft: PendingDeliveryDraft) => {
       const currentInput = inputRef.current;
       const currentAttachments = attachmentsRef.current;
-      const submittedDraftStillVisible = isSubmittedDraftStillVisible(
-        currentInput,
-        currentAttachments,
-        pendingDraft.text,
-        pendingDraft.attachments,
+      const submittedDraftStillVisible = draftsMatch(
+        { text: currentInput, attachments: currentAttachments },
+        pendingDraft,
       );
 
       // Cloudflare OS-style submit semantics: leave the submitted content in
@@ -2316,6 +2207,8 @@ function ChatBody({
       // exact snapshot that was sent; if the user edited the composer while the
       // RPC was in flight, their newer draft wins and must remain untouched.
       if (submittedDraftStillVisible) {
+        cancelSave();
+        skipNextEmptyDraftSaveRef.current = true;
         inputRef.current = "";
         attachmentsRef.current = [];
         setInput("");
@@ -2323,23 +2216,17 @@ function ChatBody({
           revokeAttachmentPreviewUrl(attachment.previewUrl);
         }
         setAttachments([]);
-        removeDraft(pendingDraft.workspaceId, pendingDraft.threadId);
-        return;
       }
 
-      if (isComposerVisiblyEmpty(currentInput, currentAttachments)) {
-        removeDraft(pendingDraft.workspaceId, pendingDraft.threadId);
-        return;
-      }
-
-      writeDraft(
+      replaceSubmittedDraft(
         pendingDraft.workspaceId,
         pendingDraft.threadId,
-        currentInput,
-        currentAttachments,
+        pendingDraft,
+        inputRef.current,
+        attachmentsRef.current,
       );
     },
-    [revokeAttachmentPreviewUrl],
+    [cancelSave, revokeAttachmentPreviewUrl],
   );
 
   const markPendingDeliveryDraftAccepted = useCallback(
@@ -2350,14 +2237,7 @@ function ChatBody({
       if (pendingDraft?.clientMessageId === clientMessageId) {
         const acceptedAt = Date.now();
         pendingDeliveryDraftRef.current = { ...pendingDraft, acceptedAt };
-        writeDeliveryDraft(
-          pendingDraft.workspaceId,
-          pendingDraft.threadId,
-          clientMessageId,
-          pendingDraft.text,
-          pendingDraft.attachments,
-          acceptedAt,
-        );
+        markDeliveryDraftAccepted(pendingDraft.workspaceId, pendingDraft.threadId, clientMessageId);
         syncNormalDraftAfterSubmitted(pendingDraft);
         return;
       }
@@ -2411,7 +2291,7 @@ function ChatBody({
 
     pendingDeliveryDraftRef.current = null;
     syncNormalDraftAfterSubmitted(pendingDraft);
-    removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId);
+    removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
   }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted]);
 
   const restorePendingDeliveryDraft = useCallback(() => {
@@ -2429,20 +2309,18 @@ function ChatBody({
     // duplicate send. Just retire its delivery backup.
     if (pendingDraft.acceptedAt) {
       syncNormalDraftAfterSubmitted(pendingDraft);
-      removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId);
+      removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
       return;
     }
 
     if (
       !isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current) &&
-      !isSubmittedDraftStillVisible(
-        inputRef.current,
-        attachmentsRef.current,
-        pendingDraft.text,
-        pendingDraft.attachments,
+      !draftsMatch(
+        { text: inputRef.current, attachments: attachmentsRef.current },
+        pendingDraft,
       )
     ) {
-      removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId);
+      removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
       return;
     }
 
@@ -2456,7 +2334,7 @@ function ChatBody({
       pendingDraft.text,
       pendingDraft.attachments,
     );
-    removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId);
+    removeDeliveryDraft(pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
   }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted]);
 
   const normalizeChatError = useCallback(
@@ -2573,8 +2451,16 @@ function ChatBody({
       }
     }
 
+    // Returning a cancelled prompt is a programmatic edit. A peer may already
+    // have filled the shared draft while this tab's composer was empty.
+    const returnedText = returnedSendTextRef.current;
+    returnedSendTextRef.current = null;
+    if (returnedText !== null && input === returnedText) {
+      const stored = loadDraft(resolvedWorkspaceId, threadId);
+      if (stored && stored.text !== returnedText) return;
+    }
     saveDraft(input, attachments);
-  }, [attachments, input, readOnly, saveDraft, threadId]);
+  }, [attachments, input, readOnly, resolvedWorkspaceId, saveDraft, threadId]);
 
   useEffect(() => {
     if (threadId || readOnly) {
@@ -2646,42 +2532,6 @@ function ChatBody({
     [activeTabId, activeCodeView, confirmLeave],
   );
 
-  const syncPreviewTabsStateBestEffort = useCallback(
-    (nextTabs: PreviewTab[], nextActiveTabId: string | null) => {
-      if (!threadId) return;
-      const agent = chatAgentRef.current;
-      if (!agent || agent.readyState !== CLIENT_OPEN) return;
-
-      void agent
-        .call("setPreviewTabsState", [
-          nextTabs.map((tab) => tab.target),
-          nextActiveTabId,
-        ])
-        .catch(() => {});
-    },
-    [threadId],
-  );
-
-  useEffect(() => {
-    if (!threadId || hasSyncedInitialPreviewRef.current) return;
-    if (previewTabsRef.current.length > 0) {
-      hasSyncedInitialPreviewRef.current = true;
-      return;
-    }
-    if (initialPreviewSession.tabs.length === 0) return;
-
-    setLocalPreviewSessionState(
-      initialPreviewSession.tabs,
-      initialPreviewSession.activeTabId,
-    );
-    hasSyncedInitialPreviewRef.current = true;
-  }, [
-    threadId,
-    initialPreviewSession.tabs,
-    initialPreviewSession.activeTabId,
-    setLocalPreviewSessionState,
-  ]);
-
   const cleanupClosedTabState = useCallback(
     (tabId: string) => {
       setTabIframeKeys((prev) => {
@@ -2738,68 +2588,20 @@ function ChatBody({
     [clearIframeTimersForTab],
   );
 
-  const openTabForTarget = useCallback(
-    (target: PreviewTarget, options?: { sync?: boolean }) => {
-      const id = getPreviewTabId(target);
-      const prevTabs = previewTabsRef.current;
-      const existing = prevTabs.find((tab) => tab.id === id);
-      const nextTabs = existing
-        ? prevTabs.map((tab) => (tab.id === id ? { ...tab, target } : tab))
-        : [...prevTabs, { id, target }];
-      setLocalPreviewSessionState(nextTabs, id);
-      if (options?.sync) {
-        syncPreviewTabsStateBestEffort(nextTabs, id);
-      }
-    },
-    [setLocalPreviewSessionState, syncPreviewTabsStateBestEffort],
-  );
-
   const selectTab = useCallback(
     async (tabId: string) => {
       if (tabId === activeTabIdRef.current) return;
       if (activeCodeView && !await confirmLeave()) return;
-      const nextActiveTab = previewTabsRef.current.find(
-        (tab) => tab.id === tabId,
-      );
-      if (!nextActiveTab) return;
-      setLocalPreviewSessionState(previewTabsRef.current, tabId);
-      syncPreviewTabsStateBestEffort(previewTabsRef.current, tabId);
+      editPreview({ op: "select", tabId });
     },
-    [activeCodeView, confirmLeave, setLocalPreviewSessionState, syncPreviewTabsStateBestEffort],
+    [activeCodeView, confirmLeave, editPreview],
   );
-
   const closeTab = useCallback(
     async (tabId: string) => {
       if (tabId === activeTabIdRef.current && activeCodeView && !await confirmLeave()) return;
-      const prevTabs = previewTabsRef.current;
-      const closingTabIndex = prevTabs.findIndex((tab) => tab.id === tabId);
-      if (closingTabIndex === -1) return;
-
-      const nextTabs = prevTabs.filter((tab) => tab.id !== tabId);
-      let nextActiveTabId = activeTabIdRef.current;
-
-      if (tabId === activeTabIdRef.current) {
-        if (!nextTabs.length) {
-          nextActiveTabId = null;
-          setMobileView("chat");
-        } else {
-          const nextIndex = Math.min(closingTabIndex, nextTabs.length - 1);
-          const nextActiveTab = nextTabs[nextIndex];
-          nextActiveTabId = nextActiveTab.id;
-        }
-      }
-
-      setLocalPreviewSessionState(nextTabs, nextActiveTabId);
-      syncPreviewTabsStateBestEffort(nextTabs, nextActiveTabId);
-      cleanupClosedTabState(tabId);
+      editPreview({ op: "close", tabId });
     },
-    [
-      setLocalPreviewSessionState,
-      syncPreviewTabsStateBestEffort,
-      cleanupClosedTabState,
-      activeCodeView,
-      confirmLeave,
-    ],
+    [activeCodeView, confirmLeave, editPreview],
   );
 
   const handleTabNotebookStateChange = useCallback(
@@ -2864,25 +2666,14 @@ function ChatBody({
     }
   }, [activeTabId, previewTarget, tabNotebookPdfExporting, tabNotebookStates]);
 
-  const applyAgentPreviewState = useCallback(
-    (state: ChatAgentState) => {
-      const newVersion =
-        typeof state.previewVersion === "number" ? state.previewVersion : 0;
-      previewVersionRef.current = newVersion;
-
-      const nextSession = normalizePreviewSessionState(
-        state.previewTabs,
-        state.previewActiveTabId,
-        null,
-      );
-      setLocalPreviewSessionState(nextSession.tabs, nextSession.activeTabId);
-
-      if (!nextSession.target || !nextSession.activeTabId) return;
-      if (nextSession.target.kind === "runtime_artifact") return;
-
-      const nextActiveId = nextSession.activeTabId;
-      if (state.previewRefreshTabId !== nextActiveId) return;
-      if (nextSession.target.kind === "app") {
+  const refreshPreviewTarget = useCallback(
+    (target: PreviewTarget) => {
+      const nextActiveId = getPreviewTabId(target);
+      if (target.kind === "app") {
+        if (activeTabIdRef.current !== nextActiveId) {
+          bumpIframeKey(nextActiveId);
+          return;
+        }
         const existingTimeout = iframeRefreshTimeoutsRef.current[nextActiveId];
         if (existingTimeout) clearTimeout(existingTimeout);
         setTabAppLoading((prev) => ({ ...prev, [nextActiveId]: true }));
@@ -2900,16 +2691,46 @@ function ChatBody({
           setTabAppLoading((prev) => ({ ...prev, [nextActiveId]: false }));
           bumpIframeKey(nextActiveId);
         }, 1500);
-      } else if (nextSession.target.kind === "file") {
+      } else if (target.kind === "file") {
         const fileViewMode =
           tabFileViewModesRef.current[nextActiveId] ?? "preview";
-        if (shouldAutoRefreshFilePreview(nextSession.target, fileViewMode)) {
+        if (shouldAutoRefreshFilePreview(target, fileViewMode)) {
           bumpFilePreviewKey(nextActiveId);
         }
       }
     },
-    [bumpFilePreviewKey, bumpIframeKey, setLocalPreviewSessionState],
+    [bumpFilePreviewKey, bumpIframeKey],
   );
+
+  const previousPreview = useRef({ tabs: previewSession.tabs, appRefresh });
+  useLayoutEffect(() => {
+    const { tabs: before, appRefresh: previousRefresh } = previousPreview.current;
+    previousPreview.current = { tabs: previewSession.tabs, appRefresh };
+    const redeployed = appRefresh !== previousRefresh ? appRefresh?.tabId : undefined;
+    if (before === previewSession.tabs && !redeployed) return;
+    const remaining = new Set(previewSession.tabs.map(getPreviewTabId));
+    for (const tab of before) {
+      const id = getPreviewTabId(tab);
+      if (!remaining.has(id)) cleanupClosedTabState(id);
+    }
+    if (!remaining.size) setMobileView("chat");
+    if (redeployed && remaining.has(redeployed)) bumpIframeKey(redeployed);
+    for (const target of changedPreviewTargets(before, previewSession.tabs)) {
+      if (getPreviewTabId(target) !== redeployed) refreshPreviewTarget(target);
+    }
+  }, [previewSession.tabs, appRefresh, bumpIframeKey, cleanupClosedTabState, refreshPreviewTarget]);
+
+  const openAgentPreview = useCallback((target: PreviewTarget) => {
+    const id = getPreviewTabId(target);
+    const previous = previewTabsRef.current.find(tab => tab.id === id);
+    // A streamed deploy also refreshes an identical active target. Changed
+    // targets are already handled when the new list renders.
+    if (previous && activeTabIdRef.current === id && !changedPreviewTargets([previous.target], [target]).length) {
+      refreshPreviewTarget(target);
+    }
+    applyLocalPreview({ op: "open", target, activate: true });
+  }, [applyLocalPreview, refreshPreviewTarget]);
+
 
   const [acceptedGoalThread, setAcceptedGoalThread] = useState<string | null>(null);
   const sendPendingMessageToAgent = useCallback(
@@ -2929,6 +2750,10 @@ function ChatBody({
         threadId: activeThreadId,
         getReadyState: () => chatAgentRef.current?.readyState ?? null,
       });
+      rememberDeliverySend(clientMessageId);
+      // Stop can settle this send on the watch stream before its POST returns.
+      const stillPending = () => activeThreadId === pendingThreadContextRef.current.threadId &&
+        pendingMessagesRef.current.some(item => (item.clientMessageId ?? item.id) === clientMessageId);
       void agent
         .call<SendMessageResult>(
           "sendMessage",
@@ -2944,7 +2769,7 @@ function ChatBody({
           } else {
             sendTracker.rejected(result.status ?? "error");
           }
-          if (activeThreadId !== pendingThreadContextRef.current.threadId) {
+          if (!stillPending()) {
             return;
           }
           if (result.status === "accepted") {
@@ -2963,7 +2788,7 @@ function ChatBody({
         })
         .catch((error) => {
           sendTracker.failed(error);
-          if (activeThreadId !== pendingThreadContextRef.current.threadId) {
+          if (!stillPending()) {
             return;
           }
           // A rejected AgentClient call is a transport failure, not a server
@@ -3191,7 +3016,6 @@ function ChatBody({
             : (fallbackNotice ?? null),
         );
       }
-      applyAgentPreviewState(state);
       if (Array.isArray(state.currentTodos)) {
         setCurrentTodos(state.currentTodos as TodoItem[]);
       }
@@ -3286,7 +3110,6 @@ function ChatBody({
       );
     },
     [
-      applyAgentPreviewState,
       billingAccessMode,
       setConnectionSetupPrompt,
       handleTerminalError,
@@ -3299,6 +3122,43 @@ function ChatBody({
   agentCallbacksRef.current = {
     onOpen: handleAgentOpen,
     onStateUpdate: handleAgentStateUpdate,
+    onPreviewOpen: openAgentPreview,
+    onSendAborted: (id, text) => {
+      const keep = (message: Message) => (message.clientMessageId ?? message.id) !== id;
+      if (parsedInitialMessages.some(message => !keep(message))) setAbortedInitialIds(previous => new Set(previous).add(id));
+      setMessages(previous => previous.filter(keep));
+      setPendingMessages(previous => previous.filter(keep));
+      setLoading(isStreamingRef.current || pendingMessagesRef.current.length > 0);
+      acceptedPendingMessageIdsRef.current.delete(id);
+      if (pendingDeliveryDraftRef.current?.clientMessageId === id) {
+        pendingDeliveryDraftRef.current = null;
+        pendingDraftCountRef.current = 0;
+      } else {
+        pendingDraftCountRef.current = Math.max(0, pendingDraftCountRef.current - 1);
+      }
+      removeDeliveryDraft(resolvedWorkspaceId, threadId ?? null, id);
+      const notice = "Your queued message didn't run because the chat was stopped.";
+      if (isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current)) {
+        returnedSendTextRef.current = text;
+        inputRef.current = text;
+        setInput(text);
+        toast.info(`${notice} It's back in the message box.`);
+      } else {
+        toast.info(notice, {
+          action: {
+            label: "Copy",
+            onClick: async () => {
+              try {
+                await navigator.clipboard.writeText(text);
+                toast.success("Copied");
+              } catch {
+                toast.error("Could not copy the message.");
+              }
+            },
+          },
+        });
+      }
+    },
   };
 
   // Turn lifecycle: the ai-chat stream owns streaming state, so the "turn just
@@ -3651,7 +3511,7 @@ function ChatBody({
         }
         toast.success("Forked chat");
         revalidator.revalidate();
-        navigate(`/chat/${data.thread.id}`, { preventScrollReset: true });
+        navigate(chatGroupHref(data.thread.id, data.groupId ?? chatGroupId, resolvedWorkspaceId), { preventScrollReset: true });
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to fork chat";
@@ -3938,13 +3798,17 @@ function ChatBody({
     [resolvedWorkspaceId, handleFilesSelected],
   );
 
-  useEffect(() => {
-    if (
-      updateThreadModelFetcher.state !== "idle" ||
-      !updateThreadModelFetcher.data
-    )
-      return;
-    if (updateThreadModelFetcher.data.error) {
+  const broadcastModel = useThreadModelChannel(resolvedWorkspaceId, agentEnabled ? threadId : undefined, model => {
+    if (!threadId || !isModelVisibleForChatRuntime(model, billingAccessMode)) return;
+    // Keep the saved selection over stale loader props. An in-flight local
+    // write still needs its own marker to reconcile the acknowledgement.
+    if (updateThreadModelFetcher.state === "idle") optimisticThreadModelRef.current = { threadId, model };
+    selectedThreadModelRef.current = model;
+    setSelectedThreadModel(model);
+  });
+
+  useSettledFetcherResult(updateThreadModelFetcher.state, updateThreadModelFetcher.data, result => {
+    if (result.error) {
       optimisticThreadModelRef.current = null;
       setSelectedThreadModel(
         resolveSelectedThreadModel({
@@ -3957,15 +3821,15 @@ function ChatBody({
           hasEffectivePickerDefault,
         }),
       );
-      toast.error(updateThreadModelFetcher.data.error);
+      toast.error(result.error);
       return;
     }
-    if (updateThreadModelFetcher.data.thread?.model) {
-      const nextModel = updateThreadModelFetcher.data.thread.model;
+    if (result.thread?.model && result.thread.id === threadId) {
+      const nextModel = result.thread.model;
       if (!isModelVisibleForChatRuntime(nextModel, billingAccessMode)) {
         return;
       }
-      const updatedAt = updateThreadModelFetcher.data.thread.updated_at;
+      const updatedAt = result.thread.updated_at;
       if (
         shouldIgnoreStaleThreadModelResult({
           threadId,
@@ -3991,6 +3855,7 @@ function ChatBody({
       const nextSelectionKey = nextModel;
       optimisticThreadModelRef.current = null;
       setSelectedThreadModel(nextModel);
+      broadcastModel(nextModel);
       dispatchLocalThreadSummaryUpdate(threadId, {
         model: nextModel,
         updatedAt,
@@ -4005,16 +3870,7 @@ function ChatBody({
         void agent.call("refreshModel").catch(() => {});
       }
     }
-  }, [
-    llmProvider,
-    billingAccessMode,
-    threadId,
-    ready,
-    threadModel,
-    updateThreadModelFetcher.state,
-    updateThreadModelFetcher.data,
-    allowedThreadModels,
-  ]);
+  });
 
   const handleThreadModelChange = useCallback(
     (nextModel: LlmModel) => {
@@ -4297,7 +4153,7 @@ function ChatBody({
       attachments: currentAttachments,
     };
     handledNewChatActionErrorRef.current = null;
-    clearDraft();
+    clearDraft(pendingNewThreadSubmissionRef.current);
     welcomeInputRef.current = "";
     attachmentsRef.current = [];
     setWelcomeInput("");
@@ -4397,71 +4253,20 @@ function ChatBody({
     [pendingAppSecretsPrompt],
   );
 
-  const resetPreviewTabsState = useCallback(() => {
-    setLocalPreviewSessionState([], null);
-    setTabIframeKeys({});
-    setTabFilePreviewKeys({});
-    setTabCodeRefreshKeys({});
-    setTabNotebookViewModes({});
-    setTabFileViewModes({});
-    setTabAppLoading({});
-    clearAllIframeRefreshTimeouts();
-  }, [setLocalPreviewSessionState, clearAllIframeRefreshTimeouts]);
-
-  const setPreviewTargetForThread = useCallback(
-    (target: PreviewTarget | null) => {
-      if (!threadId) return;
-
-      if (readOnly) {
-        if (target === null) {
-          resetPreviewTabsState();
-          setMobileView("chat");
-          return;
-        }
-        openTabForTarget(target, { sync: false });
-        return;
-      }
-
-      const agent = chatAgentRef.current;
-      if (!agent || agent.readyState !== CLIENT_OPEN) {
-        if (target === null) {
-          resetPreviewTabsState();
-          setMobileView("chat");
-          return;
-        }
-        toast.error("Preview is unavailable while reconnecting.");
-        return;
-      }
-
-      if (target === null) {
-        resetPreviewTabsState();
-        syncPreviewTabsStateBestEffort([], null);
-        setMobileView("chat");
-        return;
-      }
-
-      openTabForTarget(target, { sync: true });
-    },
-    [
-      threadId,
-      readOnly,
-      resetPreviewTabsState,
-      openTabForTarget,
-      syncPreviewTabsStateBestEffort,
-    ],
-  );
-
-  const openPreviewTarget = useCallback(
-    (target: PreviewTarget) => {
-      setPreviewTargetForThread(target);
-      setMobileView("preview");
-    },
-    [setPreviewTargetForThread],
-  );
+  const openPreviewTarget = useCallback((target: PreviewTarget) => {
+    if (!threadId) return;
+    if (!readOnly && !agentEnabled) {
+      toast.error("Preview is unavailable while reconnecting.");
+      return;
+    }
+    editPreview({ op: "open", target, activate: true });
+    setMobileView("preview");
+  }, [threadId, readOnly, agentEnabled, editPreview]);
 
   const clearPreviewTarget = useCallback(() => {
-    setPreviewTargetForThread(null);
-  }, [setPreviewTargetForThread]);
+    editPreview({ op: "clear" });
+    setMobileView("chat");
+  }, [editPreview]);
 
   const resolveAppVisibility = useCallback(
     async (scriptName: string): Promise<boolean | null> => {
@@ -4716,20 +4521,26 @@ function ChatBody({
   const isAdmin =
     currentMembership?.role === "owner" || currentMembership?.role === "admin";
   const previewShareButton = useMemo(() => {
-    if (readOnly) return undefined;
+    if (readOnly || !currentOrg?.id || !resolvedWorkspaceId) return undefined;
     if (previewTarget?.kind !== "app") return undefined;
+    // Omit threadId from the /apps save so editPreview owns the shared change
+    // and broadcasts it when the preview PATCH succeeds.
     return (
       <ShareStatusButton
         key={`${resolvedWorkspaceId}:${previewTarget.scriptName}:${threadId}`}
-        threadId={threadId}
-        workspaceId={resolvedWorkspaceId ?? undefined}
+        orgId={currentOrg.id}
+        workspaceId={resolvedWorkspaceId}
         scriptName={previewTarget.scriptName}
-        isPublic={appIsPublic}
+        isPublic={previewTarget.isPublic}
         isAdmin={Boolean(isAdmin)}
-        onStatusChange={setAppIsPublic}
+        onStatusChange={(isPublic) => {
+          if (previewTarget.isPublic !== isPublic) {
+            editPreview({ op: "open", target: { ...previewTarget, isPublic }, activate: false });
+          }
+        }}
       />
     );
-  }, [readOnly, previewTarget, threadId, resolvedWorkspaceId, appIsPublic, isAdmin, setAppIsPublic]);
+  }, [readOnly, previewTarget, threadId, currentOrg?.id, resolvedWorkspaceId, isAdmin, editPreview]);
   const previewPanelBody = (
     <PreviewPanelShell
       workspaceId={resolvedWorkspaceId ?? null}

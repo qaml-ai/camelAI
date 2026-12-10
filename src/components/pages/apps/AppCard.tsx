@@ -1,5 +1,6 @@
 'use client';
 
+import { appThumbnailUrl } from "@/lib/app-thumbnail";
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import type { AppCreator, WorkerScriptWithCreator, WorkspaceWithAccess } from '@/types';
@@ -117,10 +118,7 @@ export function AppCard({
   const sourceLabel = app.config_path
     ? app.config_path.split('/').pop() ?? 'wrangler.jsonc'
     : null;
-  const previewVersion = app.preview_updated_at ?? app.updated_at;
-  const previewUrl = app.preview_status === 'ready' && app.preview_key
-    ? `/api/apps/${encodeURIComponent(app.script_name)}/preview?v=${previewVersion}`
-    : null;
+  const previewUrl = appThumbnailUrl(app);
   const showPreview = Boolean(previewUrl) && !previewFailed;
   const previewLoading = showPreview && !previewLoaded;
   const workspaceBadge = showWorkspaceBadge && workspace ? (

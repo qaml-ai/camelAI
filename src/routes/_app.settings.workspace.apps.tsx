@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useState } from 'react';
 import { useLoaderData, useSearchParams, useFetcher } from 'react-router';
 import type { Route } from './+types/_app.settings.workspace.apps';
@@ -69,10 +70,12 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id });
+  if (stale) return stale;
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
   const authEnv = getAuthEnvFromCloudflare(env);
-  const formData = await request.formData();
   const intent = formData.get('intent');
 
   if (intent === 'deleteApp') {
@@ -126,11 +129,13 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const filter = url.searchParams.get('filter') || 'this-workspace';
   const workspaceId = authContext.currentWorkspace?.id;
+  const scope = { scopeOrgId: authContext.currentOrg.id, scopeWorkspaceId: workspaceId ?? '' };
 
   const orgSlug = authContext.currentOrg.slug;
 
   if (!workspaceId) {
     return {
+      scope,
       apps: [] as AppRow[],
       hasWorkspace: false,
       filter,
@@ -181,6 +186,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   });
 
   return {
+    scope,
     apps,
     hasWorkspace: true,
     filter,
@@ -192,6 +198,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
 export default function WorkspaceAppsPage() {
   const {
+    scope,
     apps,
     hasWorkspace,
     orgSlug,
@@ -220,6 +227,7 @@ export default function WorkspaceAppsPage() {
   const handleDelete = (app: AppRow) => {
     fetcher.submit(
       {
+        ...scope,
         intent: 'deleteApp',
         scriptName: app.script_name,
       },
@@ -235,6 +243,7 @@ export default function WorkspaceAppsPage() {
         description="View and manage deployed apps across workspaces."
       />
       <Separator />
+      {fetcher.data?.error && <p role="alert" className="text-sm text-destructive">{fetcher.data.error}</p>}
 
       <Tabs value={currentFilter} onValueChange={handleFilterChange}>
         <TabsList variant="line">

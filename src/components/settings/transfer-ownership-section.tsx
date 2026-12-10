@@ -32,11 +32,12 @@ interface TransferCandidate {
 }
 
 interface TransferOwnershipSectionProps {
+  orgId: string;
   candidates: TransferCandidate[]
   orgName: string
 }
 
-export function TransferOwnershipSection({ candidates, orgName }: TransferOwnershipSectionProps) {
+export function TransferOwnershipSection({ orgId, candidates, orgName }: TransferOwnershipSectionProps) {
   const fetcher = useFetcher<{ success?: boolean; transferred?: boolean; error?: string }>()
   const [selectedId, setSelectedId] = useState<string>("")
   const [confirmName, setConfirmName] = useState("")
@@ -46,6 +47,9 @@ export function TransferOwnershipSection({ candidates, orgName }: TransferOwners
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data) {
       if (fetcher.data.transferred) {
+        setOpen(false)
+        setSelectedId("")
+        setConfirmName("")
         toast.success("Ownership transferred")
       } else if (fetcher.data.error) {
         toast.error(fetcher.data.error)
@@ -57,12 +61,9 @@ export function TransferOwnershipSection({ candidates, orgName }: TransferOwners
 
   const handleTransfer = () => {
     fetcher.submit(
-      { intent: "transferOwnership", newOwnerId: selectedId },
+      { scopeOrgId: orgId, intent: "transferOwnership", newOwnerId: selectedId },
       { method: "POST" }
     )
-    setOpen(false)
-    setSelectedId("")
-    setConfirmName("")
   }
 
   return (
@@ -117,7 +118,7 @@ export function TransferOwnershipSection({ candidates, orgName }: TransferOwners
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleTransfer}
+              onClick={(event) => { event.preventDefault(); handleTransfer() }}
               disabled={!canSubmit}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >

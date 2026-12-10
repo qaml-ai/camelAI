@@ -45,6 +45,7 @@ function makeIntentRequest(
   fields: Record<string, string> = {},
 ) {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_123");
   formData.set("intent", intent);
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
@@ -299,7 +300,7 @@ describe("billing settings plan changes", () => {
         request: makeIntentRequest("manageBilling"),
         context: {},
       } as never),
-    ).rejects.toMatchObject({ status: 302 });
+    ).resolves.toEqual({ billingPortalUrl: expect.stringContaining("https://") });
     expect(createBillingPortalSessionMock).toHaveBeenCalledWith(
       expect.objectContaining({ env, org, customerEmail: "owner@example.com" }),
     );

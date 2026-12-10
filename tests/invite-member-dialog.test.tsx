@@ -9,6 +9,7 @@ const fetcherMock = vi.hoisted(() => ({
 }))
 
 vi.mock("react-router", () => ({
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
   useFetcher: () => ({
     state: fetcherMock.state,
     data: fetcherMock.data,
@@ -43,6 +44,7 @@ describe("InviteMemberDialog", () => {
     const user = userEvent.setup()
     render(
       <InviteMemberDialog
+        orgId="org_1"
         open={true}
         onOpenChange={vi.fn()}
         teamInviteBillingContext={{
@@ -61,7 +63,7 @@ describe("InviteMemberDialog", () => {
     expect(screen.getByText(/You have 3 paid seats/)).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "Buy 1 seat in Stripe" }))
     expect(fetcherMock.submit).toHaveBeenCalledWith(
-      { intent: "buyTeamCapacity", requestedInviteCount: "1" },
+      { scopeOrgId: "org_1", intent: "buyTeamCapacity", requestedInviteCount: "1" },
       { method: "post" },
     )
     expect(
@@ -72,7 +74,7 @@ describe("InviteMemberDialog", () => {
   })
 
   it("hides the Team seat billing notice by default", () => {
-    render(<InviteMemberDialog open={true} onOpenChange={vi.fn()} />)
+    render(<InviteMemberDialog orgId="org_1" open={true} onOpenChange={vi.fn()} />)
 
     expect(
       screen.queryByText("Buy 1 more seat first"),
@@ -83,6 +85,7 @@ describe("InviteMemberDialog", () => {
     const user = userEvent.setup()
     render(
       <InviteMemberDialog
+        orgId="org_1"
         open={true}
         onOpenChange={vi.fn()}
         teamInviteBillingContext={{
@@ -108,6 +111,7 @@ describe("InviteMemberDialog", () => {
     const user = userEvent.setup()
     render(
       <InviteMemberDialog
+        orgId="org_1"
         open={true}
         onOpenChange={vi.fn()}
         teamInviteBillingContext={{
@@ -129,7 +133,7 @@ describe("InviteMemberDialog", () => {
   })
 
   it("renders pasted valid emails as chips and rejects invalid tokens", async () => {
-    render(<InviteMemberDialog open={true} onOpenChange={vi.fn()} />)
+    render(<InviteMemberDialog orgId="org_1" open={true} onOpenChange={vi.fn()} />)
 
     const input = screen.getByPlaceholderText("Type or paste emails...")
     fireEvent.paste(input, {
@@ -145,7 +149,7 @@ describe("InviteMemberDialog", () => {
 
   it("submits duplicate valid emails once", async () => {
     const user = userEvent.setup()
-    render(<InviteMemberDialog open={true} onOpenChange={vi.fn()} />)
+    render(<InviteMemberDialog orgId="org_1" open={true} onOpenChange={vi.fn()} />)
 
     await user.type(
       screen.getByPlaceholderText("Type or paste emails..."),
@@ -170,7 +174,7 @@ describe("InviteMemberDialog", () => {
         syncable: true,
       },
     }
-    const view = render(<InviteMemberDialog {...dialogProps} />)
+    const view = render(<InviteMemberDialog orgId="org_1" {...dialogProps} />)
 
     await user.type(
       screen.getByPlaceholderText("Type or paste emails..."),
@@ -189,7 +193,7 @@ describe("InviteMemberDialog", () => {
         addedMonthlyAmountCents: 10000,
       },
     }
-    view.rerender(<InviteMemberDialog {...dialogProps} />)
+    view.rerender(<InviteMemberDialog orgId="org_1" {...dialogProps} />)
 
     expect(await screen.findByText("Buy 2 more seats first")).toBeInTheDocument()
     expect(
@@ -211,7 +215,7 @@ describe("InviteMemberDialog", () => {
       ],
     }
 
-    render(<InviteMemberDialog open={true} onOpenChange={onOpenChange} />)
+    render(<InviteMemberDialog orgId="org_1" open={true} onOpenChange={onOpenChange} />)
 
     expect(toast.warning).toHaveBeenCalledWith(
       "Created 2 invitations, but 2 emails could not be delivered. You can copy invite links from the team table.",
@@ -235,7 +239,7 @@ describe("InviteMemberDialog", () => {
       failed: [],
     }
 
-    render(<InviteMemberDialog open={true} onOpenChange={onOpenChange} />)
+    render(<InviteMemberDialog orgId="org_1" open={true} onOpenChange={onOpenChange} />)
 
     expect(toast.success).toHaveBeenCalledWith("Sent 2 invites")
     expect(onOpenChange).toHaveBeenCalledWith(false)
@@ -253,7 +257,7 @@ describe("InviteMemberDialog", () => {
       failed: [],
     }
 
-    render(<InviteMemberDialog open={true} onOpenChange={vi.fn()} />)
+    render(<InviteMemberDialog orgId="org_1" open={true} onOpenChange={vi.fn()} />)
 
     expect(toast.success).toHaveBeenCalledWith("Sent 1 invite - 3 skipped", {
       description:

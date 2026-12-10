@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/_app.settings.organizations";
 import { requireAuthContext, getAuthEnv } from "@/lib/auth.server";
@@ -39,6 +40,8 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   if (intent === "leaveOrg") {
+    const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id });
+    if (stale) return stale;
     const orgId = formData.get("orgId") as string;
     if (!orgId) {
       return { error: "Organization ID is required" };
@@ -98,7 +101,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 }
 
 export default function OrganizationsPage() {
-  const { orgs } = useLoaderData<typeof loader>();
+  const { orgs, currentOrgId } = useLoaderData<typeof loader>();
 
   return (
     <div className="space-y-6">
@@ -107,7 +110,7 @@ export default function OrganizationsPage() {
         description="Switch between or manage your organizations."
       />
       <Separator />
-      <OrgMembershipsList orgs={orgs} />
+      <OrgMembershipsList orgs={orgs} currentOrgId={currentOrgId} />
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { readRequestThread } from "./tab-workspace.server";
 import { mintDoRpcCapability } from "./do-rpc-capability";
 import type { AppLoadContext } from "react-router";
 import { getEnv, type CloudflareEnv } from "./cloudflare.server";
@@ -849,7 +850,7 @@ export async function getThread(
   context: AppLoadContext,
   id: string,
   workspaceId: string,
-  options: KnownOrgOptions = {},
+  options: KnownOrgOptions & { request?: Request } = {},
 ): Promise<Thread | null> {
   const env = getEnv(context);
   let orgId = options.orgId;
@@ -858,10 +859,7 @@ export async function getThread(
     if (!wsInfo) return null;
     orgId = wsInfo.org_id;
   }
-  const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
-  const thread = await retryTransientDurableObjectRead("OrgDO.getThread", () =>
-    orgStub.getThread(id),
-  );
+  const thread = await readRequestThread(options.request, env, orgId, id);
   if (!thread) return null;
   // Verify the thread belongs to this workspace
   if (thread.workspace_id !== workspaceId) return null;

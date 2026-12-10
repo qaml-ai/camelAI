@@ -49,7 +49,7 @@ export function OpenAiSignInFlow({
   const [intent, setIntent] = useState<SignInIntent>(null);
   const [device, setDevice] = useState<DeviceState | null>(null);
   const [copied, setCopied] = useState(false);
-  const action = `/api/orgs/${orgId}/llm-provider`;
+  const action = "/settings/organization/ai-provider";
   const isSubmitting = fetcher.state !== "idle";
 
   useEffect(() => {
@@ -100,6 +100,7 @@ export function OpenAiSignInFlow({
     const timeout = window.setTimeout(() => {
       fetcher.submit(
         {
+          scopeOrgId: orgId,
           intent: "pollOpenAiSubscription",
           pending_token: device.pendingToken,
         },
@@ -107,7 +108,7 @@ export function OpenAiSignInFlow({
       );
     }, device.intervalSeconds * 1000);
     return () => window.clearTimeout(timeout);
-  }, [action, device, fetcher, fetcher.state, intent]);
+  }, [action, device, fetcher, fetcher.state, intent, orgId]);
 
   useEffect(() => {
     if (!copied) return;
@@ -119,7 +120,7 @@ export function OpenAiSignInFlow({
     setDevice(null);
     setIntent("start");
     fetcher.submit(
-      { intent: "startOpenAiSubscription" },
+      { scopeOrgId: orgId, intent: "startOpenAiSubscription" },
       { method: "POST", action, encType: "application/json" },
     );
   };

@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "../../../../src/lib/tab-workspace";
 import { createPkceVerifier, createPkceChallenge } from "../remote-mcp-oauth.js";
 import { safeRedirectPath } from "../../../../src/lib/safe-redirect";
 /**
@@ -224,6 +225,7 @@ export async function handleOAuthCallback({
 
     // Set session cookie and clear OAuth state cookie
     const headers = new Headers({
+      ...tabWorkspaceHeaders(orgId, workspaceId),
       Location: sanitizeRedirectPath(stateData.redirect_url),
     });
     headers.append("Set-Cookie", createSessionCookie(signedToken, req));

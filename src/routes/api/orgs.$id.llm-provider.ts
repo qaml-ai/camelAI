@@ -1,6 +1,6 @@
 import { mintDoRpcCapability } from '../../lib/do-rpc-capability';
 import type { Route } from './+types/orgs.$id.llm-provider';
-import { requireOrgAdmin, getAuthEnv } from '@/lib/auth.server';
+import { requirePathOrgSession, getAuthEnv } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
 import { encryptCredentials, decryptCredentials } from '@/lib/integration-crypto';
 import {
@@ -48,7 +48,7 @@ const VALID_AWS_REGIONS = [
 
 export async function loader({ request, context, params }: Route.LoaderArgs) {
   const orgId = params.id;
-  await requireOrgAdmin(request, context, orgId);
+  await requirePathOrgSession(request, context, orgId, "admin");
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const selfhostAiProvider = getSelfhostAiProviderStatus(env);
@@ -76,13 +76,13 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   return Response.json({ config: publicConfig });
 }
 
-export async function action({ request, context, params }: Route.ActionArgs) {
+export async function action({ request, context, params }: Pick<Route.ActionArgs, "request" | "context" | "params">) {
   if (request.method !== 'POST') {
     return Response.json({ error: 'Method not allowed' }, { status: 405 });
   }
 
   const orgId = params.id;
-  const authContext = await requireOrgAdmin(request, context, orgId);
+  const session = await requirePathOrgSession(request, context, orgId, "admin");
   const env = getEnv(context);
   const authEnv = getAuthEnv(env);
   const selfhostAiProvider = getSelfhostAiProviderStatus(env);
@@ -240,7 +240,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
       if (apiKey) {
         const encrypted = await encryptCredentials({ api_key: apiKey }, env);
-        await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id);
+        await orgStub.setLlmProviderConfig(provider, encrypted, config, session.user_id);
         notifyByokChanged();
         return Response.json({ success: true, key_hint: keyHint(apiKey) });
       }
@@ -253,7 +253,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         provider,
         existing.credentials_encrypted,
         config,
-        authContext.user.id
+        session.user_id
       );
       notifyByokChanged();
       return Response.json({ success: true });
@@ -278,7 +278,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           { bearer_token: bearerToken },
           env
         );
-        await orgStub.setLlmProviderConfig(provider, encrypted, config, authContext.user.id);
+        await orgStub.setLlmProviderConfig(provider, encrypted, config, session.user_id);
         notifyByokChanged();
         return Response.json({ success: true, key_hint: keyHint(bearerToken) });
       }
@@ -292,7 +292,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         provider,
         existing.credentials_encrypted,
         config,
-        authContext.user.id
+        session.user_id
       );
       notifyByokChanged();
       return Response.json({ success: true });
@@ -356,7 +356,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
           custom_auth_type: customAuthType as 'bearer' | 'x-api-key',
           custom_api: customApi as 'openai-completions' | 'openai-responses' | 'anthropic-messages',
         }),
-        authContext.user.id
+        session.user_id
       );
       notifyByokChanged();
       return Response.json({ success: true, key_hint: keyHint(apiKey) });
@@ -385,7 +385,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         provider,
         encrypted,
         stringifyStoredLlmProviderConfig({}),
-        authContext.user.id
+        session.user_id
       );
       notifyByokChanged();
       return Response.json({ success: true, key_hint: keyHint(apiKey) });

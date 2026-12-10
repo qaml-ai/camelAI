@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { useState } from 'react';
 import { useLoaderData, useSearchParams, useFetcher } from 'react-router';
 import type { Route } from './+types/_app.settings.workspace.connections';
@@ -71,9 +72,11 @@ export function meta() {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const authContext = await requireAuthContext(request, context);
+  const formData = await request.formData();
+  const stale = staleScopeResponse(formData, { orgId: authContext.currentOrg.id, workspaceId: authContext.currentWorkspace?.id });
+  if (stale) return stale;
   await requireOrgAdmin(request, context, authContext.currentOrg.id);
   const env = getEnv(context);
-  const formData = await request.formData();
   const intent = formData.get('intent');
 
   if (intent === 'deleteIntegration') {
@@ -116,9 +119,10 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const url = new URL(request.url);
   const filter = url.searchParams.get('filter') || 'this-workspace';
   const workspaceId = authContext.currentWorkspace?.id;
+  const scope = { scopeOrgId: authContext.currentOrg.id, scopeWorkspaceId: workspaceId ?? '' };
 
   if (!workspaceId) {
-    return { connections: [] as ConnectionRow[], hasWorkspace: false, filter };
+    return { scope, connections: [] as ConnectionRow[], hasWorkspace: false, filter };
   }
 
   const workspaces = authContext.workspaces ?? [];
@@ -158,11 +162,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     };
   });
 
-  return { connections, hasWorkspace: true, filter };
+  return { scope, connections, hasWorkspace: true, filter };
 }
 
 export default function WorkspaceConnectionsPage() {
-  const { connections, hasWorkspace } = useLoaderData<typeof loader>();
+  const { scope, connections, hasWorkspace } = useLoaderData<typeof loader>();
   const [searchParams, setSearchParams] = useSearchParams();
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
   const [deleteTarget, setDeleteTarget] = useState<ConnectionRow | null>(null);
@@ -184,6 +188,7 @@ export default function WorkspaceConnectionsPage() {
   const handleDelete = (connection: ConnectionRow) => {
     fetcher.submit(
       {
+        ...scope,
         intent: 'deleteIntegration',
         integrationId: connection.id,
         workspaceId: connection.workspace_id,
@@ -200,6 +205,7 @@ export default function WorkspaceConnectionsPage() {
         description="View and manage connections across workspaces."
       />
       <Separator />
+      {fetcher.data?.error && <p role="alert" className="text-sm text-destructive">{fetcher.data.error}</p>}
 
       <Tabs value={currentFilter} onValueChange={handleFilterChange}>
         <TabsList variant="line">

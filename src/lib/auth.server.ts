@@ -1,7 +1,15 @@
+import {
+  canSelectTabWorkspace,
+  readRequestWorkspaceAccess,
+  requestTabWorkspace,
+  resolveTabWorkspace,
+  tabWorkspaceUnavailable,
+} from "./tab-workspace.server";
 import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
 import { redirect, type AppLoadContext } from "react-router";
 import { getEnv } from "./cloudflare.server";
-import { getSignedSessionFromRequest } from "./cookies.server";
+import { getActiveOrgMember, isOrgMember, orgEntryDenial } from "./org-entry.server";
+import { createSessionCookieHeader, getRemainingSessionCookieMaxAge, getSignedSessionFromRequest } from "./cookies.server";
 import { redirectIfBannedSession } from "./ban.server";
 import {
   createSignedSession,
@@ -11,7 +19,6 @@ import type { OrgAuthContextBootstrap } from "../../workers/main/src/auth";
 import type {
   Organization,
   OrgMembership,
-  Workspace,
   WorkspaceAccessLevel,
   WorkspaceWithAccess,
 } from "@/types";
@@ -19,6 +26,7 @@ import type { User } from "@/types";
 import type { OnboardingPreferences } from "@/types";
 import { type AuthEnv, type SessionData, getAuthEnv } from "./auth-helpers";
 import {
+  listUserWorkspaces,
   listUserWorkspacesAcrossOrgs,
   listOrgWorkspaces,
   getWorkspace,
@@ -51,6 +59,7 @@ const LOCAL_AUTH_NAME = "Local Dev";
 // Request-scoped cache for auth context to avoid duplicate DO RPC calls
 // when multiple loaders call requireAuthContext() in the same request
 const authContextCache = new WeakMap<Request, Promise<AuthContext | null>>();
+const orgSessionCache = new WeakMap<Request, Promise<SessionContext | null>>();
 const checkedSessionCache = new WeakMap<Request, Promise<SessionContext | null>>();
 const uncheckedSessionCache = new WeakMap<
   Request,
@@ -66,6 +75,7 @@ export interface SessionContext {
   sessionId: string;
   session: Session;
   createdSessionCookie?: string;
+  tabWorkspaceApplied?: boolean;
 }
 
 export interface UserContext extends SessionContext {
@@ -87,7 +97,7 @@ export interface AuthContext extends UserContext {
   emailVerification: { required: boolean; verified: boolean };
   /** Current org LLM provider config (bundled from OrgDO bootstrap) */
   currentOrgLlmProviderConfig: LlmProviderConfigRecord | null;
-  /** When set, the session cookie should be re-signed with this token (e.g. workspace fallback) */
+  /** A newly authenticated proxy session may need its initial cookie. */
   resignedSessionCookie?: string;
 }
 
@@ -142,7 +152,28 @@ async function tryCreateProxyAuthSessionContext(
 export async function getSession(
   request: Request,
   context: AppLoadContext,
+  options?: { cookieOnly: true } | { orgAccess: "resource" },
 ): Promise<SessionContext | null> {
+  if (options && "cookieOnly" in options) {
+    return readDefaultSession(request, context, { checkInvalidation: true });
+  }
+  // Resource guards authenticate the same cookie and resolve the same tab. Their
+  // own OrgDO read must authorize the effective org before serving the resource.
+  if (options?.orgAccess === "resource") return getResolvedSession(request, context);
+  const cached = orgSessionCache.get(request);
+  if (cached) return cached;
+  const promise = getResolvedSession(request, context).then(async resolved => {
+    if (resolved && !resolved.tabWorkspaceApplied &&
+        !await isOrgMember(getEnv(context), resolved.session.user_id, resolved.session.org_id)) {
+      return recoverUnavailableCookieOrg(request, context, resolved.session);
+    }
+    return resolved;
+  });
+  orgSessionCache.set(request, promise);
+  return promise;
+}
+
+function getResolvedSession(request: Request, context: AppLoadContext) {
   const cached = checkedSessionCache.get(request);
   if (cached !== undefined) return cached;
 
@@ -175,16 +206,52 @@ async function getSessionUncached(
   context: AppLoadContext,
   options: { checkInvalidation: boolean },
 ): Promise<SessionContext | null> {
-  const env = getEnv(context);
-  const localBypassSession = await getLocalAuthBypassSession(request, context);
-  if (localBypassSession) {
-    return localBypassSession;
-  }
+  const cookie = await readDefaultSession(request, context, options);
+  if (!cookie) return null;
+  const session = await resolveTabWorkspace(request, getEnv(context), cookie.session);
+  return session === cookie.session ? cookie : { ...cookie, session, tabWorkspaceApplied: true };
+}
 
-  const signedSession = await getSignedSessionFromRequest(
-    request,
-    env.TOKEN_SIGNING_SECRET,
-  );
+/** Recover a document only after the original cookie passes logout, ban and SSO checks. */
+async function recoverUnavailableCookieOrg(
+  request: Request, context: AppLoadContext, session: Session, knownMemberships?: { org_id: string }[],
+): Promise<null> {
+  const url = new URL(request.url);
+  if (!["GET", "HEAD"].includes(request.method) || url.pathname.startsWith("/api/")) {
+    throw Response.json({ error: "Organization unavailable" }, { status: 403 });
+  }
+  const env = getEnv(context);
+  const user = env.USER.get(env.USER.idFromName(session.user_id));
+  const memberships = knownMemberships ?? await retryTransientDurableObjectRead("UserDO.getOrgs", () => user.getOrgs());
+  for (const { org_id: orgId } of memberships) {
+    if (orgId === session.org_id) continue;
+    const denial = await orgEntryDenial(request, env, session, orgId);
+    if (denial?.status === 503) throw denial;
+    if (denial) continue;
+    const workspaces = await listUserWorkspaces(getAuthEnv(env), session.user_id, orgId);
+    const token = await createSignedSession(env.TOKEN_SIGNING_SECRET, {
+      ...session, org_id: orgId, workspace_id: workspaces[0]?.id ?? null,
+    });
+    throw redirect(url.href, {
+      headers: { "Set-Cookie": createSessionCookieHeader(token, request, getRemainingSessionCookieMaxAge(session)) },
+    });
+  }
+  // With no usable membership, protected layouts redirect to sign-in and the public login layout can render.
+  return null;
+}
+
+async function readDefaultSession(
+  request: Request,
+  context: AppLoadContext,
+  options: { checkInvalidation: boolean },
+): Promise<SessionContext | null> {
+  const env = getEnv(context);
+  const signedSession = await getSignedSessionFromRequest(request, env.TOKEN_SIGNING_SECRET);
+  // An explicit switch signs a real cookie for the local dev user, too.
+  if (signedSession?.user_id !== LOCAL_AUTH_USER_ID) {
+    const bypass = await getLocalAuthBypassSession(request, context);
+    if (bypass) return bypass;
+  }
   if (!signedSession) {
     return tryCreateProxyAuthSessionContext(request, context, env);
   }
@@ -218,13 +285,19 @@ async function getSessionUncached(
   // The ban check (KV) and the logout-invalidation check (UserDO) are
   // independent reads: run them together, then apply them in the same order
   // (a ban redirects even when the session was also invalidated).
+  const pin = requestTabWorkspace(request);
+  // Full auth normally checks invalidation in its bundled bootstrap. A different
+  // pin must be resolved only after the original session is validated.
+  const url = new URL(request.url);
+  const linkSelection = /^\/chat\/[^/]+/.test(url.pathname) || url.searchParams.has("workspaceId");
+  const differentPin = pin && (pin.orgId !== signedSession.org_id || pin.workspaceId !== signedSession.workspace_id);
   const [banCheck, invalidationCheck] = await Promise.allSettled([
     redirectIfBannedSession(request, context, {
       userId: signedSession.user_id,
       userEmail: signedSession.user_email,
       orgId: signedSession.org_id,
     }),
-    options.checkInvalidation
+    options.checkInvalidation || differentPin || linkSelection
       ? (() => {
           // Check if this session was created before a logout invalidation.
           const authEnv = getAuthEnv(env);
@@ -414,7 +487,6 @@ async function getLocalAuthBypassSession(
       "full",
       LOCAL_AUTH_USER_ID,
     );
-    await userStub.setOrgLastWorkspace(LOCAL_AUTH_ORG_ID, workspaceId);
   }
 
   const onboarding = await userStub.getOnboarding();
@@ -456,48 +528,22 @@ async function getOrgAuthContextBootstrap(
   );
 }
 
-async function getWorkspaceAccessBootstrap(
-  orgStub: ReturnType<AuthEnv["ORG"]["get"]>,
-  workspaceId: string,
-  userId: string,
-): Promise<{
-  workspaceInfo: Workspace | null;
-  access: WorkspaceAccessLevel;
-}> {
-  const result = await retryTransientDurableObjectRead(
-    "OrgDO.getWorkspaceAccessContext",
-    () =>
-      (
-        orgStub as unknown as {
-          getWorkspaceAccessContext(
-            workspaceId: string,
-            userId: string,
-          ): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }>;
-        }
-      ).getWorkspaceAccessContext(workspaceId, userId),
-  );
-  return {
-    workspaceInfo: result.workspace,
-    access: result.access,
-  };
-}
-
 /**
  * Require authentication - redirects to login if not authenticated
  */
 export async function requireSession(
   request: Request,
   context: AppLoadContext,
+  options?: { cookieOnly: true } | { orgAccess: "resource" },
 ): Promise<SessionContext> {
-  const sessionContext = await getSession(request, context);
-
-  if (!sessionContext) {
-    const url = new URL(request.url);
-    const redirectTo = encodeURIComponent(url.pathname + url.search);
-    throw redirect(`/login?redirect=${redirectTo}`);
-  }
-
+  const sessionContext = await getSession(request, context, options);
+  if (!sessionContext) throw loginRedirect(request);
   return sessionContext;
+}
+
+function loginRedirect(request: Request) {
+  const url = new URL(request.url);
+  return redirect(`/login?redirect=${encodeURIComponent(url.pathname + url.search)}`);
 }
 
 /**
@@ -515,15 +561,6 @@ export async function requireSessionWorkspaceAccess(
 ): Promise<SessionWorkspaceAccessContext> {
   const startedAt = Date.now();
   const env = getEnv(context);
-  const authEnv = getAuthEnv(env);
-  const readWorkspaceAccess = (orgId: string, workspaceId: string, userId: string) => {
-    const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
-    return Promise.all([
-      getWorkspaceAccessBootstrap(orgStub, workspaceId, userId),
-      orgStub.isMember(userId),
-    ]);
-  };
-
   // The workspace reads only need the ids the signed cookie names, so they
   // start alongside the session's own checks (ban, logout invalidation, SSO)
   // instead of after them. Nothing is decided from them until the session is
@@ -531,14 +568,14 @@ export async function requireSessionWorkspaceAccess(
   // same org, workspace and user; otherwise they are read again.
   const peeked = await getSignedSessionFromRequest(request, env.TOKEN_SIGNING_SECRET).catch(() => null);
   const peekedWorkspaceId = workspaceIdOverride ?? peeked?.workspace_id;
-  const speculative =
-    peeked?.org_id && peeked.user_id && peekedWorkspaceId
-      ? readWorkspaceAccess(peeked.org_id, peekedWorkspaceId, peeked.user_id)
-      : null;
-  // Settled below when used; never an unhandled rejection when not.
-  speculative?.catch(() => {});
+  const pin = requestTabWorkspace(request);
+  if (peeked && peekedWorkspaceId && (!pin || (pin.orgId === peeked.org_id && pin.workspaceId === peeked.workspace_id))) {
+    // The validated path below reuses the request-scoped promise if all ids
+    // match. Only speculate for the cookie default, never an unvalidated pin.
+    void readRequestWorkspaceAccess(request, env, peeked.org_id, peekedWorkspaceId, peeked.user_id).catch(() => {});
+  }
 
-  const sessionContext = await requireSession(request, context);
+  const sessionContext = await requireSession(request, context, { orgAccess: "resource" });
   if (options.timings) options.timings.session = Date.now() - startedAt;
   const { session } = sessionContext;
   const orgId = session.org_id;
@@ -549,31 +586,17 @@ export async function requireSessionWorkspaceAccess(
     throw Response.json({ error: "No organization selected" }, { status: 400 });
   }
   if (!workspaceId) {
+    // No workspace RPC will run, so apply the standalone org-entry check.
+    await requireSession(request, context);
     throw Response.json({ error: "No workspace selected" }, { status: 400 });
   }
 
-  const [workspaceAccess, isMember] = await (
-    speculative &&
-    peeked?.org_id === orgId &&
-    peekedWorkspaceId === workspaceId &&
-    peeked?.user_id === userId
-      ? speculative
-      : readWorkspaceAccess(orgId, workspaceId, userId)
-  );
+  const { orgAccess, access } = await readRequestWorkspaceAccess(request, env, orgId, workspaceId, userId);
   if (options.timings) options.timings.access = Date.now() - startedAt;
-  const { workspaceInfo, access } = workspaceAccess;
-
-  if (
-    !workspaceInfo ||
-    workspaceInfo.archived ||
-    workspaceInfo.org_id !== orgId
-  ) {
-    throw Response.json({ error: "Workspace not found" }, { status: 404 });
+  if (orgAccess !== "member" && !sessionContext.tabWorkspaceApplied) {
+    await recoverUnavailableCookieOrg(request, context, session);
+    throw loginRedirect(request);
   }
-  if (!isMember) {
-    throw Response.json({ error: "Workspace not found" }, { status: 404 });
-  }
-
   if (access === "none") {
     throw Response.json({ error: "Workspace not found" }, { status: 404 });
   }
@@ -590,14 +613,32 @@ export async function requireSessionWorkspaceAccess(
   };
 }
 
+/** Authorize the organization named in an API path, even if the browser default has changed. */
+export async function requirePathOrgSession(request: Request, context: AppLoadContext, orgId: string, role?: "admin") {
+  const cookie = await getSession(request, context, { cookieOnly: true });
+  if (!cookie) throw Response.json({ error: "Unauthorized" }, { status: 401 });
+  const env = getEnv(context);
+  const member = orgId ? getActiveOrgMember(env, cookie.session.user_id, orgId) : Promise.resolve(null);
+  const denial = await orgEntryDenial(request, env, cookie.session, orgId, member.then(Boolean));
+  if (denial) throw denial;
+  if (role === "admin") {
+    const memberRole = (await member)?.role;
+    if (memberRole !== "admin" && memberRole !== "owner") {
+      throw Response.json({ error: "Only organization admins can manage these settings" }, { status: 403 });
+    }
+  }
+  return cookie.session;
+}
+
 /**
  * Get user context (session + user profile)
  */
 export async function getUserContext(
   request: Request,
   context: AppLoadContext,
+  options?: { cookieOnly: true },
 ): Promise<UserContext | null> {
-  const sessionContext = await getSession(request, context);
+  const sessionContext = await getSession(request, context, options);
   if (!sessionContext) return null;
 
   const env = getEnv(context);
@@ -623,8 +664,9 @@ export async function getUserContext(
 export async function requireUserContext(
   request: Request,
   context: AppLoadContext,
+  options?: { cookieOnly: true },
 ): Promise<UserContext> {
-  const userContext = await getUserContext(request, context);
+  const userContext = await getUserContext(request, context, options);
 
   if (!userContext) {
     const url = new URL(request.url);
@@ -662,10 +704,13 @@ export async function getAuthContext(
 async function getAuthContextUncached(
   request: Request,
   context: AppLoadContext,
+  useCookieFallback = false,
 ): Promise<AuthContext | null> {
   // getAuthBootstrap() below includes sessionInvalidatedAt, so this path
   // avoids an extra UserDO.getSessionInvalidatedAt() RPC per full auth load.
-  const sessionContext = await getUncheckedSession(request, context);
+  const sessionContext = useCookieFallback
+    ? await readDefaultSession(request, context, { checkInvalidation: true })
+    : await getUncheckedSession(request, context);
   if (!sessionContext) {
     console.warn("[auth] getAuthContext returning null: no session");
     return null;
@@ -704,14 +749,6 @@ async function getAuthContextUncached(
     });
     return null;
   }
-  if (!orgInfo) {
-    console.warn("[auth] getAuthContext returning null: orgInfo is null", {
-      user_id: sessionContext.session.user_id,
-      org_id: sessionContext.session.org_id,
-    });
-    return null;
-  }
-
   // Check if this session was created before a logout invalidation
   if (
     authBootstrap.sessionInvalidatedAt &&
@@ -723,6 +760,13 @@ async function getAuthContextUncached(
       invalidated_at: authBootstrap.sessionInvalidatedAt,
     });
     return null;
+  }
+  if (!orgInfo || orgInfo.archived || !currentOrgMember) {
+    if (sessionContext.tabWorkspaceApplied && !useCookieFallback) {
+      if (request.method !== "GET" && request.method !== "HEAD") throw tabWorkspaceUnavailable();
+      return getAuthContextUncached(request, context, true);
+    }
+    return recoverUnavailableCookieOrg(request, context, sessionContext.session, authBootstrap.orgs);
   }
   const currentOrg: Organization = orgInfo;
   const onboarding = authBootstrap.onboarding;
@@ -823,7 +867,7 @@ async function getAuthContextUncached(
   if (sessionWorkspaceId && !sessionWorkspaceStillValid) {
     try {
       const sessionWorkspace = await getWorkspace(authEnv, sessionWorkspaceId);
-      if (sessionWorkspace?.org_id === currentOrg.id) {
+      if (sessionWorkspace?.org_id === currentOrg.id && !sessionWorkspace.archived) {
         const accessLevel = await retryTransientDurableObjectRead(
           "OrgDO.getWorkspaceAccess",
           () =>
@@ -868,30 +912,20 @@ async function getAuthContextUncached(
 
   const currentWorkspace = sessionWorkspaceStillValid
     ? workspaces.find((ws) => ws.id === sessionWorkspaceId)!
-    : (workspaces[0] ?? null);
+    : (sessionContext.tabWorkspaceApplied && !sessionWorkspaceId && !["GET", "HEAD"].includes(request.method)
+        ? null : workspaces[0] ?? null);
 
-  // Re-sign session cookie if workspace changed (stale session or fallback)
+  // A fallback belongs to this render. Only an explicit switch saves a new default.
   const newWorkspaceId = currentWorkspace?.id ?? null;
-  let resignedSessionCookie: string | undefined =
-    sessionContext.createdSessionCookie;
-  if (newWorkspaceId !== sessionWorkspaceId) {
-    resignedSessionCookie = await createSignedSession(
-      env.TOKEN_SIGNING_SECRET,
-      {
-        user_id: sessionContext.session.user_id,
-        org_id: sessionContext.session.org_id,
-        workspace_id: newWorkspaceId,
-        created_at: sessionContext.session.created_at,
-        expires_at: sessionContext.session.expires_at,
-        sso_connection_id: sessionContext.session.sso_connection_id,
-        sso_config_version: sessionContext.session.sso_config_version,
-        user_name: sessionContext.session.user_name,
-        user_email: sessionContext.session.user_email,
-        auth_source: sessionContext.session.auth_source ?? null,
-      },
-    );
+  const tabSelection = useCookieFallback || sessionContext.tabWorkspaceApplied || requestTabWorkspace(request);
+  if (newWorkspaceId !== sessionWorkspaceId && tabSelection && sessionWorkspaceId) {
+    if (request.method !== "GET" && request.method !== "HEAD") throw tabWorkspaceUnavailable();
+    if (sessionContext.tabWorkspaceApplied) {
+      // Access changed between the pin check and the bootstrap. Restart the
+      // read from the browser default without reapplying the link or pin.
+      return getAuthContextUncached(request, context, true);
+    }
   }
-
   return {
     ...userContext,
     currentOrg,
@@ -903,7 +937,7 @@ async function getAuthContextUncached(
     orgWorkspaceCount,
     emailVerification: authBootstrap.emailVerification,
     currentOrgLlmProviderConfig,
-    resignedSessionCookie,
+    resignedSessionCookie: sessionContext.createdSessionCookie,
   };
 }
 
@@ -1029,6 +1063,10 @@ export async function requireWorkspaceAccess(
   }
 
   const env = getEnv(context);
+  if (workspace.org_id !== authContext.session.org_id &&
+      !await canSelectTabWorkspace(request, env, authContext.session, workspace.org_id, workspaceId)) {
+    throw redirect("/");
+  }
   const orgStub = env.ORG.get(env.ORG.idFromName(workspace.org_id));
   const accessLevel = await retryTransientDurableObjectRead(
     "OrgDO.getWorkspaceAccess",

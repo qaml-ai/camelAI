@@ -27,7 +27,7 @@ async function freshThread(channel?: "discord" | "telegram", conversation = "con
     channel ? CAMEL_CODE_LLM_MODEL : undefined, channel ? {
       source: "channel", channelKind: channel, channelConnectionId: "connection-1", channelConversationId: conversation,
     } : undefined);
-  return { orgStub, orgId: org.id, threadId: thread.id, userId };
+  return { orgStub, orgId: org.id, threadId: thread.id, userId, workspaceId: defaultWorkspaceId };
 }
 
 describe('OrgDO thread_runtime', () => {
@@ -242,15 +242,15 @@ describe('OrgDO thread_ui_state', () => {
 
 describe('OrgDO runtime thread previews', () => {
   it('opens set_preview targets as tabs, replacing a tab with the same id, and tracks app visibility', async () => {
-    const { orgStub, threadId } = await freshThread();
+    const { orgStub, threadId, workspaceId } = await freshThread();
     const app = { kind: 'app', scriptName: 'shop', isPublic: false } as const;
-    const file = { kind: 'file', source: 'workspace', workspaceId: 'ws', path: '/a.md' } as const;
+    const file = { kind: 'file', source: 'workspace', workspaceId, path: '/a.md' } as const;
     await orgStub.upsertThreadPreviewTarget(threadId, app);
     await orgStub.upsertThreadPreviewTarget(threadId, file);
-    let state = await orgStub.upsertThreadPreviewTarget(threadId, { ...app, isPublic: true });
+    const state = await orgStub.upsertThreadPreviewTarget(threadId, { ...app, isPublic: true });
     expect(state?.preview).toEqual({ tabs: [{ ...app, isPublic: true }, file], activeTabId: 'app:shop' });
-    state = await orgStub.setThreadPreviewAppVisibility(threadId, 'shop', false);
-    expect(state?.preview).toMatchObject({ tabs: [app, file], activeTabId: 'app:shop' });
+    const updated = await orgStub.setThreadPreviewAppVisibility(threadId, 'shop', false);
+    expect(updated?.preview).toMatchObject({ tabs: [app, file], activeTabId: 'app:shop' });
     expect(await orgStub.setThreadPreviewAppVisibility(threadId, 'shop', false)).toBeNull();
   });
 });

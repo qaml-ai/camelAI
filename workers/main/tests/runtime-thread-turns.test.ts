@@ -464,12 +464,13 @@ describe("runtime thread reads and writes", () => {
     const setup = await runtimeThread();
     let calls = fakeRuntime({
       "POST /v1/agents/agt_1/inputs/in_1": () => Response.json({ input: { id: "in_1" }, request: null }, { status: 202 }),
-      "POST /v1/agents/agt_1/inputs/in_2": () => Response.json({ error: "The input had already settled" }, { status: 409 }),
+      "POST /v1/agents/agt_1/inputs/in_2": () => Response.json({ error: "The input had already settled", code: "input_already_resolved" }, { status: 409 }),
     });
     expect(await answerRuntimeInput(runtimeEnv, "agt_1", "in_1", { action: "accept", content: { answers: { Q: "A" } } }, setup.sender))
       .toMatchObject({ status: 200 });
     expect(calls[0].body).toEqual({ action: "accept", content: { answers: { Q: "A" } }, from: { id: setup.sender.userId, name: "Runtime Sender" } });
-    expect(await answerRuntimeInput(runtimeEnv, "agt_1", "in_2", { action: "decline" }, setup.sender)).toMatchObject({ status: 409 });
+    expect(await answerRuntimeInput(runtimeEnv, "agt_1", "in_2", { action: "decline" }, setup.sender))
+      .toMatchObject({ status: 409, body: { code: "input_already_resolved" } });
 
     calls = fakeRuntime();
     await abortRuntimeThread(runtimeEnv, "agt_1");

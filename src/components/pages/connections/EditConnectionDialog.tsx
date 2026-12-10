@@ -1,5 +1,6 @@
 'use client';
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useState, useLayoutEffect } from 'react';
 import { useFetcher } from 'react-router';
 import type { Integration } from '@/types';
@@ -35,6 +36,8 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertCircle, ExternalLink, Key } from 'lucide-react';
 
 interface EditConnectionDialogProps {
+  orgId: string;
+  workspaceId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   connection: Integration;
@@ -81,6 +84,8 @@ const applyDefaults = (
 };
 
 export function EditConnectionDialog({
+  orgId,
+  workspaceId,
   open,
   onOpenChange,
   connection,
@@ -152,6 +157,7 @@ export function EditConnectionDialog({
 
     fetcher.submit(
       {
+        scopeOrgId: orgId, scopeWorkspaceId: workspaceId,
         intent: 'updateIntegration',
         integrationId: connection.id,
         name: name.trim(),
@@ -204,6 +210,7 @@ export function EditConnectionDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit}>
+          <ScopeFields orgId={orgId} workspaceId={workspaceId} />
           <div className="max-h-[60vh] overflow-y-auto pr-4">
             <div className="grid gap-4 py-2">
             {error && (
@@ -419,6 +426,7 @@ export function EditConnectionDialog({
                 type="button"
                 onClick={() => {
                   window.location.href = `/api/integrations/remote_mcp/oauth?${new URLSearchParams({
+                    workspaceId,
                     integration_id: connection.id,
                     redirect: '/connections',
                   }).toString()}`;

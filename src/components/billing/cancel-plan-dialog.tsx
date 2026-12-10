@@ -14,6 +14,7 @@ import {
 import { formatDate } from "@/lib/hydration-safe-datetime";
 
 interface CancelPlanDialogProps {
+  orgId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   planLabel: string;
@@ -21,6 +22,7 @@ interface CancelPlanDialogProps {
 }
 
 export function CancelPlanDialog({
+  orgId,
   open,
   onOpenChange,
   planLabel,
@@ -92,7 +94,7 @@ export function CancelPlanDialog({
             onClick={(event) => {
               event.preventDefault();
               fetcher.submit(
-                { intent: "cancelSubscription" },
+                { scopeOrgId: orgId, intent: "cancelSubscription" },
                 { method: "post" },
               );
             }}

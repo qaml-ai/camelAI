@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import {
   ChatTabBar,
@@ -43,6 +43,8 @@ import {
   type WorkspaceStatusStreamOptions,
 } from "@/hooks/use-chat-groups";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { CHAT_DEBUG_STORAGE_KEY } from "@/lib/chat-debug-flags";
+import * as versionSkew from "@/lib/version-skew";
 import type { ChatGroup, ChatGroupThreadSummary, ChatGroupView } from "@/types";
 
 const moveGroups: ChatGroup[] = [
@@ -201,6 +203,7 @@ function ChatGroupsProviderProbe({ threadId = "thread_1" }: { threadId?: string 
       <div data-testid="thread-title">
         {thread?.title ?? ""}
       </div>
+      <div data-testid="thread-status">{thread?.status}</div>
       <div data-testid="group-name">
         {group?.name ?? ""}
       </div>
@@ -249,10 +252,12 @@ class MockStatusStream {
   readonly url: string;
   closed = false;
   private readonly onMessage: (data: string) => void;
+  private readonly onAttachFailure: WorkspaceStatusStreamOptions["onAttachFailure"];
 
   constructor(options: WorkspaceStatusStreamOptions) {
     this.url = options.url;
     this.onMessage = options.onMessage;
+    this.onAttachFailure = options.onAttachFailure;
     MockStatusStream.instances.push(this);
   }
 
@@ -263,6 +268,10 @@ class MockStatusStream {
   emit(payload: unknown) {
     if (this.closed) return;
     this.onMessage(JSON.stringify(payload));
+  }
+
+  fail(status: number) {
+    if (!this.closed) this.onAttachFailure?.(status);
   }
 }
 
@@ -1613,7 +1622,7 @@ describe("chat group sidebar sections", () => {
 describe("getCloseGroupRedirect", () => {
   it("navigates away before closing the active group so the thread route cannot recreate it", () => {
     expect(getCloseGroupRedirect([groupView], "group_1", "group_1")).toBe(
-      "/chat",
+      "/chat?workspaceId=workspace_1",
     );
   });
 
@@ -1636,7 +1645,7 @@ describe("getCloseGroupRedirect", () => {
 
     expect(
       getCloseGroupRedirect([groupView, nextGroup], "group_1", "group_1"),
-    ).toBe("/chat/thread_2");
+    ).toBe("/chat/thread_2?group=group_2&workspaceId=workspace_1");
     expect(
       getCloseGroupRedirect([groupView, nextGroup], "group_1", "group_2"),
     ).toBeNull();
@@ -1654,7 +1663,7 @@ describe("getGroupLandingHref", () => {
         closed_threads: groupView.open_threads,
         member_count: 1,
       }),
-    ).toBe("/chat?group=group_1");
+    ).toBe("/chat?group=group_1&workspaceId=workspace_1");
   });
 });
 
@@ -2788,7 +2797,196 @@ describe("ChatGroupsProvider summary patches", () => {
   });
 });
 
+describe("ChatGroupsProvider visibility", () => {
+  let visibility: DocumentVisibilityState;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    visibility = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+    vi.spyOn(versionSkew, "checkForVersionSkew").mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    window.localStorage.removeItem(CHAT_DEBUG_STORAGE_KEY);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function setVisibility(next: DocumentVisibilityState) {
+    act(() => {
+      visibility = next;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  }
+
+  async function renderWorkspace(activeThreadId?: string) {
+    const loader = vi.fn(() => ({
+      ...authLoaderState([multiChatGroupView]),
+      threadId: activeThreadId,
+    }));
+    const router = createMemoryRouter(
+      [
+        {
+          id: "routes/_app",
+          path: "/",
+          loader,
+          element: (
+            <ChatGroupsProvider>
+              <ChatGroupsProviderProbe threadId={activeThreadId ?? "thread_2"} />
+            </ChatGroupsProvider>
+          ),
+        },
+      ],
+      { initialEntries: ["/"] },
+    );
+    const view = render(<RouterProvider router={router} />);
+    await act(async () => {});
+    return { ...view, loader };
+  }
+
+  it("keeps brief hides connected, then pauses and immediately resumes without a stream error", async () => {
+    await renderWorkspace();
+    const [stream] = MockStatusStream.instances;
+    const skewTriggers = () =>
+      vi.mocked(versionSkew.checkForVersionSkew).mock.calls.map(([options]) => options.trigger);
+
+    setVisibility("hidden");
+    stream.fail(503);
+    expect(skewTriggers()).toEqual([]);
+    act(() => vi.advanceTimersByTime(29_999));
+    expect(stream.closed).toBe(false);
+    setVisibility("visible");
+    act(() => vi.advanceTimersByTime(1));
+    expect(MockStatusStream.instances).toEqual([stream]);
+    expect(stream.closed).toBe(false);
+
+    setVisibility("hidden");
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(stream.closed).toBe(true);
+    expect(MockStatusStream.instances).toHaveLength(1);
+    expect(skewTriggers()).toEqual(["visibility"]);
+
+    setVisibility("visible");
+    expect(MockStatusStream.instances).toHaveLength(2);
+    MockStatusStream.instances[1].fail(503);
+    expect(skewTriggers()).toEqual(["visibility", "visibility", "status_stream_error"]);
+  });
+
+  it("updates background status in memory and revalidates once after becoming visible", async () => {
+    window.localStorage.setItem(CHAT_DEBUG_STORAGE_KEY, "statusRevalidate=true");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { loader } = await renderWorkspace();
+    const [stream] = MockStatusStream.instances;
+
+    act(() => {
+      stream.emit({ type: "thread_status", threadId: "thread_2", status: "running" });
+    });
+    setVisibility("hidden");
+    await act(async () => {
+      stream.emit({ type: "thread_status", threadId: "thread_2", status: "unread" });
+      stream.emit({ type: "thread_status", threadId: "thread_1", status: "running" });
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(screen.getByTestId("thread-status")).toHaveTextContent("unread");
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    setVisibility("visible");
+    await act(async () => vi.advanceTimersByTimeAsync(749));
+    expect(loader).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/threads/thread_2");
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("loads a missed completion once after reopening a paused stream with an empty snapshot", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 404 })));
+    const { loader } = await renderWorkspace();
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(loader).toHaveBeenCalledTimes(1);
+    act(() => MockStatusStream.instances[0].emit({ type: "thread_status", threadId: "thread_2", status: "idle" }));
+    setVisibility("hidden");
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(MockStatusStream.instances[0].closed).toBe(true);
+    loader.mockReturnValue({
+      ...authLoaderState([{
+        ...multiChatGroupView,
+        open_threads: multiChatGroupView.open_threads.map(thread =>
+          thread.id === "thread_2" ? { ...thread, status: "unread", is_unread: true } : thread),
+      }]),
+      threadId: undefined,
+    });
+    setVisibility("visible");
+    await act(async () => {
+      MockStatusStream.instances[1].emit({ type: "thread_status_snapshot", runningThreadIds: [] });
+      await vi.advanceTimersByTimeAsync(750);
+    });
+    expect(screen.getByTestId("thread-status")).toHaveTextContent("unread");
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a hidden active completion unread until the thread can be seen", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await renderWorkspace("thread_1");
+    setVisibility("hidden");
+    await act(async () => {
+      MockStatusStream.instances[0].emit({
+        type: "thread_status",
+        threadId: "thread_1",
+        status: "unread",
+      });
+      window.dispatchEvent(new CustomEvent("camelai:thread-status", {
+        detail: { threadId: "thread_1", status: "idle" },
+      }));
+    });
+    expect(screen.getByTestId("thread-status")).toHaveTextContent("unread");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    setVisibility("visible");
+    await act(async () => {});
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/threads/thread_1/mark-viewed",
+      { method: "POST" },
+    );
+    expect(screen.getByTestId("thread-status")).toHaveTextContent("idle");
+  });
+
+  it("marks the visible active thread viewed after a pause that could have missed its completion", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await renderWorkspace("thread_1");
+
+    setVisibility("hidden");
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(fetchMock).not.toHaveBeenCalled();
+    setVisibility("visible");
+    await act(async () => {});
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/threads/thread_1/mark-viewed",
+      { method: "POST" },
+    );
+  });
+});
+
 describe("workspace status stream transport", () => {
+  beforeEach(() => {
+    vi.spyOn(Math, "random").mockReturnValue(0.025);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   function sseResponse(body: string) {
     return new Response(body, {
       status: 200,
@@ -2869,6 +3067,75 @@ describe("workspace status stream transport", () => {
     } finally {
       stream.close();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("resets the backoff after a healthy stream and still jitters the next retry", async () => {
+    vi.useFakeTimers();
+    let endHealthyStream: () => void = () => {};
+    const healthyBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        endHealthyStream = () => controller.close();
+      },
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("Overloaded", { status: 503 }))
+      .mockResolvedValueOnce(new Response("Overloaded", { status: 503 }))
+      .mockResolvedValueOnce(new Response(healthyBody))
+      .mockResolvedValue(new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const stream = realStatusStreamOpen({
+      url: "/api/workspaces/workspace_1/status/stream",
+      onMessage: () => {},
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(25);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(5_000);
+      endHealthyStream();
+      await vi.advanceTimersByTimeAsync(24);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      stream.close();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts an in-progress attach without reporting an error", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(
+      (_url: string, { signal }: { signal: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const onAttachFailure = vi.fn();
+    const stream = realStatusStreamOpen({
+      url: "/api/workspaces/workspace_1/status/stream",
+      onMessage: () => {},
+      onAttachFailure,
+    });
+
+    try {
+      stream.close();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(onAttachFailure).not.toHaveBeenCalled();
+    } finally {
+      stream.close();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
     }
   });
 
@@ -3028,25 +3295,31 @@ describe("applyLiveRunningStatuses", () => {
 
   it("identifies active unread completion frames as viewed work", () => {
     expect(
-      shouldMarkActiveUnreadThreadViewed("unread", "thread_1", "thread_1"),
+      shouldMarkActiveUnreadThreadViewed("unread", "thread_1", "thread_1", "visible"),
     ).toBe(true);
     expect(
-      shouldMarkActiveUnreadThreadViewed("unread", "thread_1", "thread_2"),
+      shouldMarkActiveUnreadThreadViewed("unread", "thread_1", "thread_2", "visible"),
     ).toBe(false);
     expect(
-      shouldMarkActiveUnreadThreadViewed("idle", "thread_1", "thread_1"),
+      shouldMarkActiveUnreadThreadViewed("idle", "thread_1", "thread_1", "visible"),
+    ).toBe(false);
+    expect(
+      shouldMarkActiveUnreadThreadViewed("unread", "thread_1", "thread_1", "hidden"),
     ).toBe(false);
   });
 
   it("identifies active local idle completions as viewed work", () => {
     expect(
-      shouldMarkActiveIdleThreadViewed("idle", "thread_1", "thread_1"),
+      shouldMarkActiveIdleThreadViewed("idle", "thread_1", "thread_1", "visible"),
     ).toBe(true);
     expect(
-      shouldMarkActiveIdleThreadViewed("idle", "thread_1", "thread_2"),
+      shouldMarkActiveIdleThreadViewed("idle", "thread_1", "thread_2", "visible"),
     ).toBe(false);
     expect(
-      shouldMarkActiveIdleThreadViewed("running", "thread_1", "thread_1"),
+      shouldMarkActiveIdleThreadViewed("running", "thread_1", "thread_1", "visible"),
+    ).toBe(false);
+    expect(
+      shouldMarkActiveIdleThreadViewed("idle", "thread_1", "thread_1", "hidden"),
     ).toBe(false);
   });
 

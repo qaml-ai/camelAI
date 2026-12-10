@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef } from "react"
-import { Link, useFetcher } from "react-router"
+import { Link, useFetcher, useNavigate } from "react-router"
 import { toast } from "sonner"
 
 import { PlanPickerCard } from "@/components/billing/plan-picker-card"
@@ -26,6 +26,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { BILLING_PLAN_LIMITS } from "@/lib/billing-plans"
 
 export interface TeamUpgradeDialogProps {
+  orgId: string;
   open: boolean
   onOpenChange: (open: boolean) => void
   /** User's current plan — used to render the explainer line ("Your Pro plan includes 1 seat..."). */
@@ -35,11 +36,13 @@ export interface TeamUpgradeDialogProps {
 }
 
 export function TeamUpgradeDialog({
+  orgId,
   open,
   onOpenChange,
   currentPlan,
   stripeConfigured,
 }: TeamUpgradeDialogProps) {
+  const navigate = useNavigate()
   const isMobile = useIsMobile()
   const fetcher = useFetcher<{
     checkoutUrl?: string
@@ -68,13 +71,13 @@ export function TeamUpgradeDialog({
     }
     if (fetcher.data.planChanged || fetcher.data.success) {
       onOpenChange(false)
-      window.location.assign("/settings/organization/team")
+      void navigate("/settings/organization/team")
       return
     }
     if (fetcher.data.error) {
       toast.error(fetcher.data.error)
     }
-  }, [fetcher.data, fetcher.state, onOpenChange])
+  }, [fetcher.data, fetcher.state, onOpenChange, navigate])
 
   const handleClose = (next: boolean) => {
     if (!next && fetcher.state !== "idle") {
@@ -90,7 +93,7 @@ export function TeamUpgradeDialog({
   const handleUpgrade = () => {
     if (disabled) return
     fetcher.submit(
-      { intent: "changePlan", plan: "team" },
+      { scopeOrgId: orgId, intent: "changePlan", plan: "team" },
       { method: "post", action: "/settings/organization/billing" },
     )
   }

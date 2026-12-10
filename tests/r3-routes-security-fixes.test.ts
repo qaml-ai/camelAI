@@ -6,7 +6,7 @@ const requireAuthContextMock = vi.fn();
 const requireOrgAdminMock = vi.fn();
 const getSessionMock = vi.fn();
 const getEnvMock = vi.fn();
-const isOrgMemberMock = vi.fn();
+const getActiveOrgMemberMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
 const getWorkspaceAccessContextMock = vi.fn();
 const getWorkspaceAccessMock = vi.fn();
@@ -22,6 +22,7 @@ const notifyByokChangedMock = vi.fn();
 vi.mock("@/lib/auth.server", () => ({
   requireAuthContext: requireAuthContextMock,
   requireOrgAdmin: requireOrgAdminMock,
+  requirePathOrgSession: async (...args: unknown[]) => ({ user_id: (await requireOrgAdminMock(...args)).user.id }),
   getSession: getSessionMock,
   getAuthEnv: (env: unknown) => env,
 }));
@@ -31,7 +32,6 @@ vi.mock("@/lib/cloudflare.server", () => ({
 }));
 
 vi.mock("@/lib/auth-do", () => ({
-  isOrgMember: isOrgMemberMock,
   getWorkspaceAccessContext: getWorkspaceAccessContextMock,
   getWorkerScript: getWorkerScriptMock,
   setWorkerScriptPublic: setWorkerScriptPublicMock,
@@ -95,6 +95,8 @@ const SECRET_KEY = "a".repeat(64);
 
 function makeFormRequest(url: string, fields: Record<string, string>): Request {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_1");
+  formData.set("scopeWorkspaceId", "ws_full");
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
   }
@@ -103,7 +105,7 @@ function makeFormRequest(url: string, fields: Record<string, string>): Request {
 
 describe("Bug 1: _app.apps cross-workspace authorization", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     const orgStub = {
       listWorkerScripts: listWorkerScriptsMock,
       getLlmProviderConfig: getLlmProviderConfigMock,
@@ -120,7 +122,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
       WORKSPACE: {},
       SESSIONS: {},
       EMAIL_TO_USER: {},
-      APP_KV: {},
+      APP_KV: { get: async () => null },
       TOKEN_SIGNING_SECRET: "secret",
       INTEGRATION_SECRET_KEY: SECRET_KEY,
     });
@@ -162,7 +164,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
   it.each(["viewer", "full"])("reports visibility edit permission for %s workspace access", async access => {
     const route = await import("@/routes/api/workspaces.$id.apps.$scriptName.visibility");
     getSessionMock.mockResolvedValueOnce({ session: { org_id: "org_1", user_id: "user_1" } });
-    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access, workspace: { org_id: "org_1" } });
+    getWorkspaceAccessContextMock.mockResolvedValueOnce({ access, orgAccess: "member", workspace: { id: "ws", org_id: "org_1" } });
     getWorkerScriptMock.mockResolvedValueOnce({ script_name: "orders", workspace_id: "ws", is_public: true });
     const response = await route.loader({
       request: new Request("https://camelai.test/api/workspaces/ws/apps/orders/visibility"),
@@ -436,8 +438,10 @@ describe("Bug 5: custom LLM provider SSRF validation and redirect safety", () =>
 
 describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     const orgStub = {
+      getInfo: async () => ({ archived: false }),
+      getActiveOrgMember: getActiveOrgMemberMock,
       getWorkerScript: getWorkerScriptMock,
       getWorkspaceAccess: getWorkspaceAccessMock,
     };
@@ -451,14 +455,26 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       WORKSPACE: {},
       SESSIONS: {},
       EMAIL_TO_USER: {},
-      APP_KV: {},
+      APP_KV: { get: async () => null },
       TOKEN_SIGNING_SECRET: "secret",
       R2_BUCKET: { get: r2GetMock },
     });
     getSessionMock.mockResolvedValue({
       session: { user_id: "user_1", org_id: "org_1" },
     });
-    isOrgMemberMock.mockResolvedValue(true);
+    getActiveOrgMemberMock.mockResolvedValue({ role: "member" });
+  });
+
+  it("reads the explicitly named org and refuses it before script lookup if unavailable", async () => {
+    const env = getEnvMock();
+    const args = { request: new Request("https://camelai.test/api/apps/app/preview?orgId=other"), context: {}, params: { scriptName: "app" } } as never;
+    getWorkerScriptMock.mockResolvedValue(null);
+    expect((await appPreviewRoute.loader(args)).status).toBe(404);
+    expect(env.ORG.idFromName).toHaveBeenLastCalledWith("other");
+    expect(getWorkerScriptMock).toHaveBeenCalledOnce();
+    getActiveOrgMemberMock.mockResolvedValueOnce(null);
+    expect((await appPreviewRoute.loader(args)).status).toBe(403);
+    expect(getWorkerScriptMock).toHaveBeenCalledOnce();
   });
 
   it("returns 404 for a private app preview when caller has no access to its workspace", async () => {

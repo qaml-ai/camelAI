@@ -49,6 +49,8 @@ const { applyCreditsCheckoutCompleted } = await import("@/lib/billing.server");
 
 function makeFormRequest(url: string, fields: Record<string, string>): Request {
   const formData = new FormData();
+  formData.set("scopeOrgId", "org_attacker");
+  if (url.endsWith("/workspace/connections")) formData.set("scopeWorkspaceId", "ws_attacker");
   for (const [key, value] of Object.entries(fields)) {
     formData.set(key, value);
   }

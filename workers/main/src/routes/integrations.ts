@@ -48,7 +48,8 @@ import {
   registerRemoteMcpOAuthClient,
   RemoteMcpOAuthError,
 } from "../remote-mcp-oauth.js";
-import { getAppIndexReadDatabase } from "../app-index-db.js";
+import { readRequestWorkspaceAccess } from "../../../../src/lib/tab-workspace.server";
+import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
 import type { OrgDO } from "../auth.js";
 import type { WorkspaceIntegrationRecord } from "../workspace.js";
 
@@ -79,22 +80,6 @@ const ALLOWED_SLACK_FILE_HOSTS = new Set([
 ]);
 const TELEGRAM_EVENT_DEDUPE_TTL_SECONDS = 10 * 60;
 const TELEGRAM_FILE_MAX_BYTES = 25 * 1024 * 1024;
-const WORKSPACE_ORG_INDEX_PREFIX = "workspace_org:";
-
-async function getWorkspaceOrgId(
-  env: RouteContext["env"],
-  workspaceId: string,
-): Promise<string | null> {
-  const indexed = await env.APP_KV.get(`${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`);
-  if (indexed) return indexed;
-  const appIndex = getAppIndexReadDatabase(env);
-  const orgId = appIndex ? await appIndex.getWorkspaceOrgId(workspaceId) : null;
-  if (orgId) {
-    await env.APP_KV.put(`${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`, orgId);
-  }
-  return orgId;
-}
-
 async function getWorkspaceOrgStub(
   env: RouteContext["env"],
   workspaceId: string,
@@ -406,6 +391,13 @@ export function integrationOAuthCallbackUrl(url: URL, integrationType: string): 
   ).toString();
 }
 
+function redirectToIntegrationOAuthSuccess(url: URL, stateData: IntegrationOAuthState, success: string): Response {
+  const redirectUrl = new URL(sanitizeRedirectPath(stateData.redirect_url), url.origin);
+  redirectUrl.searchParams.set("success", success);
+  redirectUrl.searchParams.set("workspaceId", stateData.workspace_id);
+  return redirect(redirectUrl.toString());
+}
+
 function reauthIntegrationId(stateData: IntegrationOAuthState): string | null {
   const value = stateData.extra_config?.reauth_integration_id;
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -424,26 +416,18 @@ export async function verifyWorkspaceManageConnectionsAccess(
   env: RouteContext["env"],
   workspaceId: string,
   userId: string,
+  request?: Request,
 ): Promise<{ ok: true; orgId: string } | { ok: false; error: string }> {
   const owner = await getWorkspaceOrgStub(env, workspaceId);
-  if (!owner) {
-    return { ok: false, error: "workspace_not_found" };
-  }
-  const wsInfo = await owner.orgStub.getWorkspaceRecord(workspaceId);
-  if (!wsInfo || wsInfo.archived) {
-    return { ok: false, error: "workspace_not_found" };
-  }
+  if (!owner) return { ok: false, error: "workspace_not_found" };
+
+  // Starts share the session's workspace check. Callbacks revalidate after the
+  // provider exchange, which may have taken place after a revocation.
+  const { workspace, orgAccess, access } = await readRequestWorkspaceAccess(request, env, owner.orgId, workspaceId, userId);
+  if (!workspace) return { ok: false, error: "workspace_not_found" };
+  if (orgAccess !== "member" || access !== "full") return { ok: false, error: "access_denied" };
 
   const orgStub = owner.orgStub;
-  if (!(await orgStub.isMember(userId))) {
-    return { ok: false, error: "access_denied" };
-  }
-
-  const workspaceAccess = await orgStub.getWorkspaceAccess(workspaceId, userId);
-  if (workspaceAccess !== "full") {
-    return { ok: false, error: "access_denied" };
-  }
-
   if (!(await orgStub.isAdmin(userId))) {
     return { ok: false, error: "admin_required" };
   }
@@ -460,9 +444,10 @@ export async function handleRemoteMcpOAuthStart({
   env,
   url,
 }: RouteContext): Promise<Response> {
-  const auth = await requireSession(req, env);
-  if ("error" in auth)
-    return redirect(`${url.origin}/login?error=unauthorized`);
+  const auth = await requireSession(req, env, { explicitWorkspaceId: url.searchParams.get("workspaceId") });
+  if ("error" in auth) {
+    return auth.error.status === 401 ? redirect(`${url.origin}/login?error=unauthorized`) : auth.error;
+  }
 
   const { session } = auth;
   if (!session.workspace_id)
@@ -473,7 +458,7 @@ export async function handleRemoteMcpOAuthStart({
     return redirect(`${url.origin}/connections?error=oauth_invalid`);
   }
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -563,6 +548,7 @@ export async function handleRemoteMcpOAuthCallback({
     state,
     { req, env },
   );
+  if (stateData instanceof Response) return stateData;
   if (!stateData || stateData.integration_type !== "remote_mcp") {
     return redirect(`${url.origin}/connections?error=oauth_state_invalid`);
   }
@@ -645,10 +631,7 @@ export async function handleRemoteMcpOAuthCallback({
       );
     }
 
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "remote_mcp_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "remote_mcp_connected");
   } catch (err) {
     console.error("[remote-mcp-oauth] OAuth callback failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_token_failed`);
@@ -665,15 +648,16 @@ export async function handleSlackOAuthStart({
     return text("Slack OAuth is not configured", 500);
   }
 
-  const auth = await requireSession(req, env);
-  if ("error" in auth)
-    return redirect(`${url.origin}/login?error=unauthorized`);
+  const auth = await requireSession(req, env, { explicitWorkspaceId: url.searchParams.get("workspaceId") });
+  if ("error" in auth) {
+    return auth.error.status === 401 ? redirect(`${url.origin}/login?error=unauthorized`) : auth.error;
+  }
 
   const { session } = auth;
   if (!session.workspace_id)
     return redirect(`${url.origin}/connections?error=no_workspace`);
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -802,6 +786,7 @@ export async function handleSlackOAuthCallback({
     state,
     { req, env },
   );
+  if (stateData instanceof Response) return stateData;
   if (!stateData || stateData.integration_type !== "slack") {
     return redirect(`${url.origin}/connections?error=oauth_state_invalid`);
   }
@@ -1015,11 +1000,7 @@ export async function handleSlackOAuthCallback({
       );
     }
 
-    // Sanitize redirect URL again as defense-in-depth
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "slack_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "slack_connected");
   } catch (err) {
     console.error("[slack-oauth] OAuth callback failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_failed`);
@@ -2196,15 +2177,16 @@ export async function handleNotionOAuthStart({
     return text("Notion OAuth is not configured", 500);
   }
 
-  const auth = await requireSession(req, env);
-  if ("error" in auth)
-    return redirect(`${url.origin}/login?error=unauthorized`);
+  const auth = await requireSession(req, env, { explicitWorkspaceId: url.searchParams.get("workspaceId") });
+  if ("error" in auth) {
+    return auth.error.status === 401 ? redirect(`${url.origin}/login?error=unauthorized`) : auth.error;
+  }
 
   const { session } = auth;
   if (!session.workspace_id)
     return redirect(`${url.origin}/connections?error=no_workspace`);
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -2256,6 +2238,7 @@ export async function handleNotionOAuthCallback({
     state,
     { req, env },
   );
+  if (stateData instanceof Response) return stateData;
   if (!stateData || stateData.integration_type !== "notion") {
     return redirect(`${url.origin}/connections?error=oauth_state_invalid`);
   }
@@ -2402,10 +2385,7 @@ export async function handleNotionOAuthCallback({
       );
     }
 
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "notion_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "notion_connected");
   } catch (err) {
     console.error("[notion-oauth] OAuth flow failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_failed`);
@@ -2435,11 +2415,13 @@ export async function handleGoogleAnalyticsOAuthStart({
   if (!definition?.oauthConfig || !oauth) {
     return text('Google Analytics OAuth is not configured', 500);
   }
-  const auth = await requireSession(req, env);
-  if ('error' in auth) return redirect(`${url.origin}/login?error=unauthorized`);
+  const auth = await requireSession(req, env, { explicitWorkspaceId: url.searchParams.get("workspaceId") });
+  if ("error" in auth) {
+    return auth.error.status === 401 ? redirect(`${url.origin}/login?error=unauthorized`) : auth.error;
+  }
   const { session } = auth;
   if (!session.workspace_id) return redirect(`${url.origin}/connections?error=no_workspace`);
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) return redirect(`${url.origin}/connections?error=${access.error}`);
 
   const redirectTo = sanitizeRedirectPath(url.searchParams.get('redirect') || '/connections');
@@ -2492,6 +2474,7 @@ export async function handleGoogleAnalyticsOAuthCallback({
   if (url.searchParams.get('error')) return redirect(`${url.origin}/connections?error=oauth_denied`);
   if (!code || !state) return redirect(`${url.origin}/connections?error=oauth_invalid`);
   const stateData = await validateAndConsumeIntegrationOAuthState(env.SESSIONS, state, { req, env });
+  if (stateData instanceof Response) return stateData;
   if (!stateData || stateData.integration_type !== 'google_analytics') {
     return redirect(`${url.origin}/connections?error=oauth_state_invalid`);
   }
@@ -2611,9 +2594,7 @@ export async function handleGoogleAnalyticsOAuthCallback({
     if (hasConnectionSetupPromptContext(stateData)) {
       await completeConnectionSetupPrompt(env, stateData, integrationId, 'google_analytics', name);
     }
-    const redirectUrl = new URL(sanitizeRedirectPath(stateData.redirect_url), url.origin);
-    redirectUrl.searchParams.set('success', 'google_analytics_connected');
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, 'google_analytics_connected');
   } catch (error) {
     console.error('[google-analytics-oauth] OAuth flow failed', error);
     return redirect(`${url.origin}/connections?error=oauth_failed`);
@@ -2634,15 +2615,16 @@ export async function handleSalesforceOAuthStart({
     return text("Salesforce OAuth is not configured", 500);
   }
 
-  const auth = await requireSession(req, env);
-  if ("error" in auth)
-    return redirect(`${url.origin}/login?error=unauthorized`);
+  const auth = await requireSession(req, env, { explicitWorkspaceId: url.searchParams.get("workspaceId") });
+  if ("error" in auth) {
+    return auth.error.status === 401 ? redirect(`${url.origin}/login?error=unauthorized`) : auth.error;
+  }
 
   const { session } = auth;
   if (!session.workspace_id)
     return redirect(`${url.origin}/connections?error=no_workspace`);
 
-  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id);
+  const access = await verifyWorkspaceManageConnectionsAccess(env, session.workspace_id, session.user_id, req);
   if (!access.ok) {
     return redirect(`${url.origin}/connections?error=${access.error}`);
   }
@@ -2694,6 +2676,7 @@ export async function handleSalesforceOAuthCallback({
     state,
     { req, env },
   );
+  if (stateData instanceof Response) return stateData;
   if (!stateData || stateData.integration_type !== "salesforce") {
     return redirect(`${url.origin}/connections?error=oauth_state_invalid`);
   }
@@ -2826,10 +2809,7 @@ export async function handleSalesforceOAuthCallback({
       );
     }
 
-    const safePath = sanitizeRedirectPath(stateData.redirect_url);
-    const redirectUrl = new URL(safePath, url.origin);
-    redirectUrl.searchParams.set("success", "salesforce_connected");
-    return redirect(redirectUrl.toString());
+    return redirectToIntegrationOAuthSuccess(url, stateData, "salesforce_connected");
   } catch (err) {
     console.error("[salesforce-oauth] OAuth flow failed:", err);
     return redirect(`${url.origin}/connections?error=oauth_failed`);

@@ -304,6 +304,7 @@ export async function handleAutocompleteSessionRequest(
     sessionContext = await resolveSession(request, context);
   } catch (thrown) {
     if (thrown instanceof Response) {
+      if (thrown.status === 409) return thrown;
       // Ban redirects or proxy-auth errors must return JSON API errors, never 302 redirects.
       const deleteCookie = thrown.headers.get("Set-Cookie");
       const extraHeaders = deleteCookie ? { "Set-Cookie": deleteCookie } : undefined;

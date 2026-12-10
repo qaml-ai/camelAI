@@ -1,28 +1,10 @@
 import type { Route } from './+types/apps.$scriptName.preview';
-import { getEnv, type CloudflareEnv } from '@/lib/cloudflare.server';
-import { type AuthEnv } from '@/lib/auth-helpers';
+import { getEnv } from '@/lib/cloudflare.server';
 import { getSession } from '@/lib/auth.server';
-import { isOrgMember } from '@/lib/auth-do';
+import { orgEntryDenial } from '@/lib/org-entry.server';
 
 // Screenshots are app content behind a session. Only browsers may cache them briefly.
 const PREVIEW_CACHE_CONTROL = 'private, max-age=300';
-
-interface R2Env extends AuthEnv {
-  R2_BUCKET: R2Bucket;
-}
-
-function getR2Env(env: CloudflareEnv): R2Env {
-  return {
-    USER: env.USER as AuthEnv['USER'],
-    ORG: env.ORG as AuthEnv['ORG'],
-    WORKSPACE: env.WORKSPACE as AuthEnv['WORKSPACE'],
-    SESSIONS: env.SESSIONS,
-    EMAIL_TO_USER: env.EMAIL_TO_USER,
-    APP_KV: env.APP_KV,
-    TOKEN_SIGNING_SECRET: env.TOKEN_SIGNING_SECRET,
-    R2_BUCKET: env.R2_BUCKET,
-  };
-}
 
 export async function loader({ request, context, params }: Route.LoaderArgs) {
   try {
@@ -32,20 +14,18 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       return Response.json({ error: 'App not found' }, { status: 404 });
     }
 
-    const rawEnv = getEnv(context);
-    const env = getR2Env(rawEnv);
-    const sessionContext = await getSession(request, context);
+    const env = getEnv(context);
+    const requestedOrgId = new URL(request.url).searchParams.get('orgId');
+    const sessionContext = await getSession(request, context, requestedOrgId ? { cookieOnly: true } : { orgAccess: "resource" });
     if (!sessionContext) {
       return Response.json({ error: 'Unauthorized' }, { status: 401 });
     }
     const session = sessionContext.session;
 
-    const isMember = await isOrgMember(env, session.user_id, session.org_id);
-    if (!isMember) {
-      return Response.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
-    const orgStub = env.ORG.get(env.ORG.idFromName(session.org_id));
+    const orgId = requestedOrgId ?? session.org_id;
+    const denial = await orgEntryDenial(request, env, session, orgId);
+    if (denial) return denial;
+    const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
     const script = await orgStub.getWorkerScript(normalized);
     if (!script || script.preview_status !== 'ready' || !script.preview_key) {
       return Response.json({ error: 'Preview not available' }, { status: 404 });

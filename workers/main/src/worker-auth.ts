@@ -7,7 +7,7 @@
  * - Dispatcher sessions: Sessions for authenticated access to workers
  *
  * All stored in existing KV namespaces with prefixes:
- * - Auth state: wauth_state:{uuid} in APP_KV KV (60s TTL)
+ * - Auth state and return path: wauth_state:{uuid} and wauth_return:{uuid} in APP_KV KV (15m TTL)
  * - One-time token: wauth_token:{token} in APP_KV KV (60s TTL)
  * - Dispatcher session: worker_session:{uuid} in SESSIONS KV (30d TTL)
  */
@@ -27,7 +27,7 @@ const AUTH_RETURN_PATH_PREFIX = 'wauth_return:';
 const MAX_RETURN_PATH_LENGTH = 2048;
 
 // TTLs (KV requires minimum 60 seconds)
-const AUTH_STATE_TTL_SECONDS = 60;
+const AUTH_STATE_TTL_SECONDS = 15 * 60;
 const AUTH_TOKEN_TTL_SECONDS = 60;
 const DISPATCHER_SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -332,7 +332,8 @@ export async function createDispatcherSession(
  */
 export async function getDispatcherSession(
   kv: KVNamespace,
-  sessionId: string
+  sessionId: string,
+  { deleteInvalid = true }: { deleteInvalid?: boolean } = {},
 ): Promise<DispatcherSession | null> {
   const key = `${DISPATCHER_SESSION_PREFIX}${sessionId}`;
   const session = await kv.get<DispatcherSession>(key, 'json');
@@ -341,7 +342,7 @@ export async function getDispatcherSession(
     session.security_version !== 1 ||
     (session.expires_at !== null && session.expires_at <= Date.now())
   ) {
-    if (session) await kv.delete(key);
+    if (session && deleteInvalid) await kv.delete(key);
     return null;
   }
   return session;

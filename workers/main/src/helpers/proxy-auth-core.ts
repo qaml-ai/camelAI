@@ -154,7 +154,7 @@ export interface ProxyAuthProvider {
  */
 export class ProxyAuthUnavailableError extends Error {}
 
-export type ProxySessionValidation = "valid" | "invalid" | "unavailable";
+export type ProxySessionValidation = "valid" | "invalid" | "identity_changed" | "unmapped" | "unavailable";
 
 export function emailMatchesRequiredDomain(
   email: string,
@@ -191,10 +191,11 @@ export async function validateProxyIdentityMapsToOrg(
 
   const assertionEmail = normalizeEmail(payload.email);
   const sessionEmail = normalizeEmail(expectedEmail);
-  if (!assertionEmail || !sessionEmail || assertionEmail !== sessionEmail) {
+  if (!assertionEmail || !sessionEmail) {
     return "invalid";
   }
   if (!emailMatchesRequiredDomain(assertionEmail, config)) return "invalid";
+  if (assertionEmail !== sessionEmail) return "identity_changed";
 
   // Fast path: candidates derived from the JWT alone (operator-configured
   // jwt.* claim paths) can prove the mapping without resolving the full
@@ -234,7 +235,7 @@ export async function validateProxyIdentityMapsToOrg(
   // a just-completed first login may not be visible here yet. The lock DO that
   // created the org holds the authoritative record.
   if (await lockMappingMatches(env, config, candidates, orgId)) return "valid";
-  return identityUnavailable ? "unavailable" : "invalid";
+  return identityUnavailable ? "unavailable" : "unmapped";
 }
 
 /**

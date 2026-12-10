@@ -17,6 +17,10 @@ import {
 } from "../../../../src/lib/do-rpc-retry.server";
 import { validateOrgSsoSession } from "../org-sso.js";
 
+import { isOrgMember } from "../../../../src/lib/org-entry.server";
+import { readRequestWorkspaceAccess, resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
+import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
+
 export type AuthResult = { session: SessionData } | { error: Response };
 
 // Per-RPC budget for the chat WS auth chain. Client connectionTimeout is 20s;
@@ -69,17 +73,42 @@ const LOCAL_AUTH_NAME = "Local Dev";
 export async function requireSession(
   req: Request,
   env: Env,
-  options: { failOpenOnInvalidationCheckError?: boolean } = {},
+  options: { failOpenOnInvalidationCheckError?: boolean; explicitWorkspaceId?: string | null; cookieOnly?: boolean } = {},
 ): Promise<AuthResult> {
-  const localBypassSession = await getLocalAuthBypassSession(req, env);
-  if (localBypassSession) {
-    return { session: localBypassSession };
+  const auth = await readDefaultSession(req, env, options);
+  if ("error" in auth || options.cookieOnly) return auth;
+  try {
+    const workspaceId = options.explicitWorkspaceId;
+    const target = workspaceId != null ? {
+      workspaceId,
+      orgId: workspaceId ? await getWorkspaceOrgId(env, workspaceId) : null,
+    } : undefined;
+    const session = await resolveTabWorkspace(req, env, auth.session, target);
+    if (session === auth.session) {
+      // OAuth starts authorize this workspace again for connection management.
+      // Share that request-scoped read even when the URL names no explicit target.
+      const available = "explicitWorkspaceId" in options && session.workspace_id
+        ? (await readRequestWorkspaceAccess(req, env, session.org_id, session.workspace_id, session.user_id)).orgAccess === "member"
+        : await isOrgMember(env, session.user_id, session.org_id);
+      if (!available) return { error: text("Organization unavailable", 403) };
+    }
+    return { session };
+  } catch (error) {
+    if (error instanceof Response) return { error };
+    throw error;
   }
+}
 
-  const signedSession = await getSignedSessionFromRequest(
-    req,
-    env.TOKEN_SIGNING_SECRET,
-  );
+async function readDefaultSession(
+  req: Request,
+  env: Env,
+  options: { failOpenOnInvalidationCheckError?: boolean },
+): Promise<AuthResult> {
+  const signedSession = await getSignedSessionFromRequest(req, env.TOKEN_SIGNING_SECRET);
+  if (signedSession?.user_id !== LOCAL_AUTH_USER_ID) {
+    const bypass = await getLocalAuthBypassSession(req, env);
+    if (bypass) return { session: bypass };
+  }
   if (!signedSession) return { error: text("Unauthorized", 401) };
   if (!(await validateOrgSsoSession(env, signedSession))) {
     return { error: text("Unauthorized", 401) };
@@ -242,7 +271,6 @@ async function getLocalAuthBypassSession(
       "full",
       LOCAL_AUTH_USER_ID,
     );
-    await userStub.setOrgLastWorkspace(LOCAL_AUTH_ORG_ID, workspaceId);
   }
 
   if (orgInfo.billing_status !== "enterprise") {

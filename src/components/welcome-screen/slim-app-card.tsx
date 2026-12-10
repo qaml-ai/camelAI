@@ -1,5 +1,6 @@
 'use client';
 
+import { appThumbnailUrl } from "@/lib/app-thumbnail";
 import { useLayoutEffect, useState } from 'react';
 import { ArrowRight, Image } from 'lucide-react';
 import type { WorkerScriptWithCreator } from '@/types';
@@ -28,10 +29,7 @@ function getRelativeTime(timestamp: number, referenceTime: number): string {
 }
 
 export function SlimAppCard({ app, renderedAt, onStartChat }: SlimAppCardProps) {
-  const previewVersion = app.preview_updated_at ?? app.updated_at;
-  const previewUrl = app.preview_status === 'ready' && app.preview_key
-    ? `/api/apps/${encodeURIComponent(app.script_name)}/preview?v=${previewVersion}`
-    : null;
+  const previewUrl = appThumbnailUrl(app);
   const [previewFailed, setPreviewFailed] = useState(false);
 
   useLayoutEffect(() => {

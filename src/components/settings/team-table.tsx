@@ -175,7 +175,7 @@ export function TeamTable({
   const handleCancelInvite = (invitationId: string) => {
     lastActionRef.current = "cancelInvite"
     fetcher.submit(
-      { intent: "deleteInvitation", invitationId },
+      { scopeOrgId: orgId, intent: "deleteInvitation", invitationId },
       { method: "POST" }
     )
   }
@@ -196,7 +196,7 @@ export function TeamTable({
   const handleRoleChange = (userId: string, role: OrgRole) => {
     lastActionRef.current = "roleChange"
     fetcher.submit(
-      { intent: "updateOrgMemberRole", userId, role },
+      { scopeOrgId: orgId, intent: "updateOrgMemberRole", userId, role },
       { method: "POST" }
     )
   }
@@ -204,7 +204,7 @@ export function TeamTable({
   const handleRemoveMember = (userId: string) => {
     lastActionRef.current = "removeMember"
     fetcher.submit(
-      { intent: "removeOrgMember", userId },
+      { scopeOrgId: orgId, intent: "removeOrgMember", userId },
       { method: "POST" }
     )
   }
@@ -212,7 +212,7 @@ export function TeamTable({
   const handleTransferOwnership = (newOwnerId: string) => {
     lastActionRef.current = "transferOwnership"
     fetcher.submit(
-      { intent: "transferOrgOwnership", newOwnerId },
+      { scopeOrgId: orgId, intent: "transferOrgOwnership", newOwnerId },
       { method: "POST" }
     )
   }
@@ -220,7 +220,7 @@ export function TeamTable({
   const handleLeaveOrg = () => {
     lastActionRef.current = "leaveOrg"
     fetcher.submit(
-      { intent: "removeOrgMember", userId: currentUserId },
+      { scopeOrgId: orgId, intent: "removeOrgMember", userId: currentUserId },
       { method: "POST" }
     )
   }
@@ -231,7 +231,7 @@ export function TeamTable({
     access: WorkspaceAccessLevel
   ) => {
     fetcher.submit(
-      { intent: "updateWorkspaceAccess", userId, workspaceId, access },
+      { scopeOrgId: orgId, intent: "updateWorkspaceAccess", userId, workspaceId, access },
       { method: "POST" }
     )
   }
@@ -242,7 +242,7 @@ export function TeamTable({
     access: WorkspaceAccessLevel
   ) => {
     fetcher.submit(
-      { intent: "updateInvitationWorkspaceAccess", invitationId, workspaceId, access },
+      { scopeOrgId: orgId, intent: "updateInvitationWorkspaceAccess", invitationId, workspaceId, access },
       { method: "POST" }
     )
   }
@@ -696,6 +696,7 @@ export function TeamTable({
       </div>
 
       <InviteMemberDialog
+        orgId={orgId}
         open={inviteOpen}
         onOpenChange={setInviteOpen}
         teamInviteBillingContext={teamInviteBillingContext}
@@ -703,6 +704,7 @@ export function TeamTable({
         knownInvitedEmails={invitations.map((invitation) => invitation.email.toLowerCase())}
       />
       <TeamUpgradeDialog
+        orgId={orgId}
         open={upgradeOpen}
         onOpenChange={setUpgradeOpen}
         currentPlan={upgradeCurrentPlan}

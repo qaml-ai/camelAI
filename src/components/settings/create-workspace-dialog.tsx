@@ -1,5 +1,6 @@
 "use client"
 
+import { ScopeFields } from "@/components/settings/scope-fields";
 import { useEffect } from "react"
 import { useFetcher } from "react-router"
 import { useForm, getFormProps, getInputProps, getTextareaProps, type SubmissionResult } from "@conform-to/react"
@@ -30,11 +31,13 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { createWorkspaceFormSchema } from "@/lib/schemas"
 
 interface CreateWorkspaceDialogProps {
+  orgId: string;
   open: boolean
   onOpenChange: (open: boolean) => void
 }
 
 export function CreateWorkspaceDialog({
+  orgId,
   open,
   onOpenChange,
 }: CreateWorkspaceDialogProps) {
@@ -69,6 +72,7 @@ export function CreateWorkspaceDialog({
 
   const formContent = (
     <fetcher.Form method="post" {...getFormProps(form)} className="space-y-4">
+      <ScopeFields orgId={orgId} />
       <input type="hidden" name="intent" value="createWorkspace" />
 
       <div className="space-y-2">

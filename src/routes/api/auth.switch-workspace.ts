@@ -1,3 +1,4 @@
+import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from "./+types/auth.switch-workspace";
 import { getEnv, type CloudflareEnv } from "@/lib/cloudflare.server";
 import {
@@ -8,12 +9,12 @@ import { type AuthEnv } from "@/lib/auth-helpers";
 import { getSession } from "@/lib/auth.server";
 import {
   getWorkspace,
-  getWorkspaceAccess,
   switchSessionOrg,
   switchSessionWorkspace,
 } from "@/lib/auth-do";
 import { getBanForSessionIdentifiers } from "@/lib/ban.server";
-import { requireAccessMappedOrg } from "@/lib/cloudflare-access-auth.server";
+import { orgEntryDenial } from "@/lib/org-entry.server";
+import { readRequestWorkspaceAccess } from "@/lib/tab-workspace.server";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 function getAuthEnv(env: CloudflareEnv): AuthEnv {
@@ -30,6 +31,8 @@ function getAuthEnv(env: CloudflareEnv): AuthEnv {
 
 export const loader = actionOnlyLoader('POST');
 
+export { tabWorkspaceActionHeaders as headers } from "@/lib/tab-workspace";
+
 export async function action({ request, context }: Route.ActionArgs) {
   if (request.method !== "POST") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
@@ -39,7 +42,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     const env = getEnv(context);
     const authEnv = getAuthEnv(env);
 
-    const sessionContext = await getSession(request, context);
+    const sessionContext = await getSession(request, context, { cookieOnly: true });
     if (!sessionContext) {
       return Response.json({ error: "Not authenticated" }, { status: 401 });
     }
@@ -67,33 +70,17 @@ export async function action({ request, context }: Route.ActionArgs) {
       );
     }
 
-    // Verify workspace access
-    const accessLevel = await getWorkspaceAccess(
-      authEnv,
-      workspaceId,
-      session.user_id,
-    );
-    if (accessLevel === "none") {
-      return Response.json(
-        { error: "No access to this workspace" },
-        { status: 403 },
-      );
-    }
-
     // Get workspace to check its org
     const workspace = await getWorkspace(authEnv, workspaceId);
     if (!workspace) {
       return Response.json({ error: "Workspace not found" }, { status: 404 });
     }
 
-    const nextOrgBan = await getBanForSessionIdentifiers(context, {
-      orgId: workspace.org_id,
-    });
-    if (nextOrgBan) {
-      return Response.json(
-        { error: "This organization has been blocked.", redirect: "/banned" },
-        { status: 403 },
-      );
+    const { orgAccess, access } = await readRequestWorkspaceAccess(request, env, workspace.org_id, workspaceId, session.user_id);
+    const denial = await orgEntryDenial(request, env, session, workspace.org_id, orgAccess === "member");
+    if (denial) return denial;
+    if (workspace.archived || access === "none") {
+      return Response.json({ error: "No access to this workspace" }, { status: 403 });
     }
 
     const currentSessionData = {
@@ -113,13 +100,6 @@ export async function action({ request, context }: Route.ActionArgs) {
     let signedToken: string;
     // If workspace is in a different org, switch org as well
     if (workspace.org_id !== session.org_id) {
-      const accessDenied = await requireAccessMappedOrg(
-        request,
-        env,
-        session,
-        workspace.org_id,
-      );
-      if (accessDenied) return accessDenied;
       signedToken = await switchSessionOrg(
         authEnv,
         currentSessionData,
@@ -138,6 +118,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       { success: true, workspaceId, orgId: workspace.org_id },
       {
         headers: {
+          ...tabWorkspaceHeaders(workspace.org_id, workspaceId),
           "Set-Cookie": createSessionCookieHeader(
             signedToken,
             request,

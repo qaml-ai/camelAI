@@ -1,3 +1,7 @@
+import { getActiveOrgMember, orgEntryBeforeMembershipDenial } from "./org-entry.server";
+import { getWorkspaceOrgId } from "./workspace-org.server";
+import type { OrgWorkspaceAccessContext } from "../../workers/main/src/identity/org-do";
+import { readRequestWorkspaceAccess } from "./tab-workspace.server";
 import { mintDoRpcCapability } from "./do-rpc-capability";
 import type {
   User,
@@ -61,40 +65,6 @@ interface ListUserWorkspacesAcrossOrgsOptions {
     string,
     Promise<Workspace[]> | Workspace[]
   >;
-}
-
-const WORKSPACE_ORG_INDEX_PREFIX = "workspace_org:";
-
-async function getWorkspaceOrgId(
-  env: AuthEnv,
-  workspaceId: string,
-): Promise<string | null> {
-  const indexed = await env.APP_KV.get(`${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`);
-  if (indexed) return indexed;
-  const appIndex = getAppIndexReadDatabase(env);
-  const orgId = appIndex ? await appIndex.getWorkspaceOrgId(workspaceId) : null;
-  if (orgId) {
-    await env.APP_KV.put(`${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`, orgId);
-    return orgId;
-  }
-  const workspaceStub = env.WORKSPACE.get(env.WORKSPACE.idFromName(workspaceId));
-  const workspace = await retryTransientDurableObjectRead(
-    "WorkspaceDO.getInfo",
-    () =>
-      (
-        workspaceStub as unknown as {
-          getInfo(): Promise<Workspace | null>;
-        }
-      ).getInfo(),
-  );
-  if (workspace?.org_id) {
-    await env.APP_KV.put(
-      `${WORKSPACE_ORG_INDEX_PREFIX}${workspaceId}`,
-      workspace.org_id,
-    );
-    return workspace.org_id;
-  }
-  return null;
 }
 
 async function getWorkspaceRecord(
@@ -888,26 +858,14 @@ export async function getOrgMembersWithWorkspaceAccess(
   });
 }
 
-export async function isOrgMember(
-  env: AuthEnv,
-  userId: string,
-  orgId: string,
-): Promise<boolean> {
-  const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const info = await stub.getInfo();
-  if (!info || info.archived) return false;
-  return stub.isMember(userId);
-}
+export { isOrgMember } from "./org-entry.server";
 
 export async function isOrgAdmin(
   env: AuthEnv,
   userId: string,
   orgId: string,
 ): Promise<boolean> {
-  const stub = env.ORG.get(env.ORG.idFromName(orgId));
-  const info = await stub.getInfo();
-  if (!info || info.archived) return false;
-  const member = await stub.getMember(userId);
+  const member = await getActiveOrgMember(env, userId, orgId);
   return member?.role === "owner" || member?.role === "admin";
 }
 
@@ -1226,21 +1184,12 @@ export async function getWorkspaceAccessContext(
   env: AuthEnv,
   workspaceId: string,
   userId: string,
-): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }> {
-  const info = await getWorkspace(env, workspaceId);
-  if (!info || info.archived) return { workspace: null, access: "none" };
+  request?: Request,
+): Promise<OrgWorkspaceAccessContext> {
+  const orgId = await getWorkspaceOrgId(env, workspaceId);
+  if (!orgId) return { workspace: null, access: "none", orgAccess: "unavailable" };
 
-  const orgStub = env.ORG.get(env.ORG.idFromName(info.org_id));
-  return retryTransientDurableObjectRead("OrgDO.getWorkspaceAccessContext", () =>
-    (
-      orgStub as unknown as {
-        getWorkspaceAccessContext(
-          workspaceId: string,
-          userId: string,
-        ): Promise<{ workspace: Workspace | null; access: WorkspaceAccessLevel }>;
-      }
-    ).getWorkspaceAccessContext(workspaceId, userId),
-  );
+  return readRequestWorkspaceAccess(request, env, orgId, workspaceId, userId);
 }
 
 export interface SetWorkspaceAccessOptions {
@@ -1682,18 +1631,19 @@ export async function getInvitation(
 }
 
 export async function acceptInvitation(
+  request: Request,
   env: AuthEnv,
+  session: Pick<SessionData, "user_id" | "org_id" | "user_email" | "auth_source">,
   orgId: string,
   invitationId: string,
-  userId: string,
-): Promise<boolean> {
+): Promise<{ workspaceId: string | null } | null> {
+  const userId = session.user_id;
   if (userId.startsWith(SCAN_LOGIN_USER_ID_PREFIX) &&
       await env.USER.get(env.USER.idFromName(userId)).getScanLoginAccount()) {
-    return false;
+    return null;
   }
-  // Validate invitation exists and org is not archived
-  const validatedInvitation = await getInvitation(env, orgId, invitationId);
-  if (!validatedInvitation) return false;
+  const denial = await orgEntryBeforeMembershipDenial(request, env, session, orgId);
+  if (denial) throw denial;
 
   const orgStub = env.ORG.get(env.ORG.idFromName(orgId));
   const existingMember = await orgStub.getMember(userId);
@@ -1701,14 +1651,12 @@ export async function acceptInvitation(
     invitationId,
     userId,
   );
-  if (!acceptedInvitation) return false;
-
-  const workspaces = await listOrgWorkspaces(env, orgId);
-  const lastWorkspaceId = workspaces[0]?.id ?? null;
+  if (!acceptedInvitation) return null;
 
   // Apply workspace access from invitation for new members; do not overwrite
   // an existing member's (or owner's) workspace permissions on re-acceptance.
   if (!existingMember) {
+    const workspaces = await listOrgWorkspaces(env, orgId);
     const presetAccess = acceptedInvitation.workspace_access;
     await Promise.all(
       workspaces.map(async (ws) => {
@@ -1729,19 +1677,16 @@ export async function acceptInvitation(
     );
   }
 
+  const accessible = await listUserWorkspaces(env, userId, orgId);
+  const workspaceId = accessible[0]?.id ?? null;
   const userStub = env.USER.get(env.USER.idFromName(userId));
-  if (existingMember) {
-    if (await userStub.hasOrg(orgId)) {
-      await userStub.updateOrgRole(orgId, acceptedInvitation.role);
-    } else {
-      await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
-    }
+  if (existingMember && await userStub.hasOrg(orgId)) {
+    await userStub.updateOrgRole(orgId, acceptedInvitation.role);
   } else {
-    await userStub.addOrg(orgId, acceptedInvitation.role, lastWorkspaceId);
+    await userStub.addOrg(orgId, acceptedInvitation.role, workspaceId);
   }
   await userStub.setOrphaned(false);
-
-  return true;
+  return { workspaceId };
 }
 
 export async function getOrgInvitations(

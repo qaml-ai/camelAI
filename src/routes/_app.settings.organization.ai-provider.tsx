@@ -1,3 +1,4 @@
+import { staleScopeResponse } from "@/lib/settings-scope";
 import { mintDoRpcCapability } from "../lib/do-rpc-capability";
 import { useEffect, useState } from "react";
 import { useFetcher, useLoaderData } from "react-router";
@@ -24,6 +25,15 @@ import {
 import { buildPublicLlmProviderConfig } from "@/lib/llm-provider-config";
 import { getSelfhostAiProviderStatus } from "@/lib/selfhost-ai-provider";
 import type { LlmProviderConfigPublic } from "@/types";
+
+export async function action({ request, context }: Route.ActionArgs) {
+  const { currentOrg } = await requireAuthContext(request, context);
+  const body = await request.clone().json().catch(() => null);
+  const stale = staleScopeResponse(body, { orgId: currentOrg.id });
+  if (stale) return stale;
+  const { action: updateProvider } = await import("./api/orgs.$id.llm-provider");
+  return updateProvider({ request, context, params: { id: currentOrg.id } });
+}
 
 type FetcherIntent = "setProvider" | "deleteProvider" | "testProvider" | null;
 type RemoveTrigger = "remove-key" | "switch-to-hosted";
@@ -171,6 +181,12 @@ export default function AiProviderPage() {
       return;
     }
 
+    if (lastIntent && lastIntent !== "setProvider" && fetcherData.error) {
+      toast.error(fetcherData.error);
+      setLastIntent(null);
+      return;
+    }
+
     if (lastIntent === "testProvider" && fetcherData.message) {
       if (fetcherData.success) {
         toast.success(fetcherData.message);
@@ -214,6 +230,7 @@ export default function AiProviderPage() {
     if (selectedProvider === "bedrock") {
       fetcher.submit(
         {
+          scopeOrgId: orgId,
           intent: "setProvider",
           provider: "bedrock",
           ...(apiKey.trim() ? { bearer_token: apiKey.trim() } : {}),
@@ -221,7 +238,7 @@ export default function AiProviderPage() {
         },
         {
           method: "POST",
-          action: `/api/orgs/${orgId}/llm-provider`,
+          action: "/settings/organization/ai-provider",
           encType: "application/json",
         },
       );
@@ -231,6 +248,7 @@ export default function AiProviderPage() {
     if (selectedProvider === "custom") {
       fetcher.submit(
         {
+          scopeOrgId: orgId,
           intent: "setProvider",
           provider: "custom",
           api_key: apiKey.trim(),
@@ -242,7 +260,7 @@ export default function AiProviderPage() {
         },
         {
           method: "POST",
-          action: `/api/orgs/${orgId}/llm-provider`,
+          action: "/settings/organization/ai-provider",
           encType: "application/json",
         },
       );
@@ -251,13 +269,14 @@ export default function AiProviderPage() {
 
     fetcher.submit(
       {
+        scopeOrgId: orgId,
         intent: "setProvider",
         provider: selectedProvider,
         api_key: apiKey.trim(),
       },
       {
         method: "POST",
-        action: `/api/orgs/${orgId}/llm-provider`,
+        action: "/settings/organization/ai-provider",
         encType: "application/json",
       },
     );
@@ -266,10 +285,10 @@ export default function AiProviderPage() {
   function handleTest() {
     setLastIntent("testProvider");
     fetcher.submit(
-      { intent: "testProvider" },
+      { scopeOrgId: orgId, intent: "testProvider" },
       {
         method: "POST",
-        action: `/api/orgs/${orgId}/llm-provider`,
+        action: "/settings/organization/ai-provider",
         encType: "application/json",
       },
     );
@@ -277,12 +296,11 @@ export default function AiProviderPage() {
 
   function handleConfirmRemove() {
     setLastIntent("deleteProvider");
-    setApiKey("");
     fetcher.submit(
-      { intent: "deleteProvider" },
+      { scopeOrgId: orgId, intent: "deleteProvider" },
       {
         method: "POST",
-        action: `/api/orgs/${orgId}/llm-provider`,
+        action: "/settings/organization/ai-provider",
         encType: "application/json",
       },
     );
@@ -449,6 +467,7 @@ export default function AiProviderPage() {
           <section className="space-y-3">
             <h2 className="text-base font-semibold">Replace key</h2>
             <ByokKeyForm
+              orgId={orgId}
               className="max-w-2xl"
               selectedProvider={selectedProvider}
               onProviderChange={setSelectedProvider}
@@ -481,6 +500,7 @@ export default function AiProviderPage() {
         </>
       ) : (
         <ByokKeyForm
+          orgId={orgId}
           className="max-w-2xl"
           selectedProvider={selectedProvider}
           onProviderChange={setSelectedProvider}

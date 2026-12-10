@@ -4,8 +4,8 @@ import { getSession } from '@/lib/auth.server';
 import { orgEntryDenial } from '@/lib/org-entry.server';
 import { checkAppViewerAccess } from '../../../workers/main/src/app-viewer-access';
 
-// Screenshots are app content behind a session. Only browsers may cache them briefly.
-const PREVIEW_CACHE_CONTROL = 'private, max-age=300';
+// Re-check current organization admission before reusing a cached screenshot.
+const PREVIEW_CACHE_CONTROL = 'private, no-cache';
 
 export async function loader({ request, context, params }: Route.LoaderArgs) {
   try {

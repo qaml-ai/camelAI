@@ -19,6 +19,7 @@ import {
 } from "@/lib/org-sso-browser.server";
 import {
   buildOrgSsoPublicConfig,
+  matchesOrgSsoSession,
   normalizeSsoEmailDomains,
   normalizeSsoIssuer,
   type OidcClientAuthMethod,
@@ -100,6 +101,12 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   try {
     const existing = await orgStub.getSsoConfig();
     if (request.method === "DELETE") {
+      if (existing?.require_sso === true) {
+        return Response.json(
+          { error: "Turn off Require SSO before disabling the connection" },
+          { status: 409 },
+        );
+      }
       const disabled = await orgStub.disableSsoConfig(session.user_id);
       return Response.json({
         success: true,
@@ -117,7 +124,46 @@ export async function action({ request, context, params }: Route.ActionArgs) {
     }
 
     const intent = body.intent;
+    if (intent === "set_requirement") {
+      if (typeof body.require_sso !== "boolean") {
+        return Response.json({ error: "Require SSO must be a boolean" }, { status: 400 });
+      }
+      if (!existing?.enabled || !existing.connection_tested_at) {
+        return Response.json(
+          { error: "Apply a successfully tested SSO configuration first" },
+          { status: 409 },
+        );
+      }
+      if (!matchesOrgSsoSession(session, org.id, existing)) {
+        return Response.json(
+          { error: "Sign in through this organization's SSO before changing Require SSO" },
+          { status: 403 },
+        );
+      }
+      const updated = await orgStub.setSsoRequirement(
+        body.require_sso,
+        session.user_id,
+        existing.connection_id,
+        existing.config_version,
+      );
+      if (!updated) {
+        return Response.json(
+          { error: "SSO configuration or organization access changed. Reload and try again." },
+          { status: 409 },
+        );
+      }
+      return Response.json({
+        success: true,
+        config: buildOrgSsoPublicConfig(updated, env.WORKER_BASE_URL, org.slug),
+      });
+    }
     if (intent === "enable") {
+      if (existing?.require_sso === true) {
+        return Response.json(
+          { error: "Turn off Require SSO before applying a new connection configuration" },
+          { status: 409 },
+        );
+      }
       const testId = typeof body.test_id === "string" ? body.test_id : "";
       const tested = testId
         ? await orgStub.getSsoConnectionTest(testId, session.user_id)
@@ -144,7 +190,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
         testId,
         session.user_id,
       );
-      if (!consumed) {
+      if (!consumed?.completed_at || !consumed.checks.token_exchange_succeeded) {
         return Response.json(
           { error: "This connection test has expired or was already used" },
           { status: 409 },
@@ -153,6 +199,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
       const enabled = {
         ...consumed.config,
         enabled: true,
+        connection_tested_at: consumed.completed_at,
         updated_at: Date.now(),
         updated_by: session.user_id,
       };

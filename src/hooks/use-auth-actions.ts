@@ -7,6 +7,7 @@ import { workspaceLandingDestination } from "@/lib/workspace-location";
 import { resetAllAutocompleteSessions } from '@/hooks/use-chat-autocomplete';
 import { announceAccountChange } from '@/lib/account-sync.client';
 import { setTabUser, setTabWorkspace } from '@/lib/tab-workspace.client';
+import { navigateToRequiredOrgSso } from '@/lib/org-sso-navigation';
 
 type AuthActionResponse = {
   success?: boolean;
@@ -43,7 +44,7 @@ async function postJsonAction(
   if (!response.ok || data.error) {
     throw Object.assign(
       new Error(data.error ?? `Request failed with status ${response.status}`),
-      { code: data.code },
+      { code: data.code, redirect: data.redirect },
     );
   }
 
@@ -176,10 +177,12 @@ export function useSwitchWorkspace() {
         });
         const contentType = response.headers.get('content-type') ?? '';
         const data = contentType.includes('application/json')
-          ? ((await response.json()) as { error?: string })
+          ? ((await response.json()) as AuthActionResponse)
           : {};
 
         if (!response.ok || data.error) {
+          if (!controller.signal.aborted && requestIdRef.current === requestId &&
+              navigateToRequiredOrgSso(data)) throw new WorkspaceSwitchSupersededError();
           throw new Error(data.error ?? 'Failed to switch workspace');
         }
 
@@ -256,6 +259,12 @@ export function useSwitchOrg() {
         if (caught instanceof OrgSwitchSupersededError) {
           throw caught;
         }
+        if (caught instanceof Error && 'code' in caught && typeof caught.code === 'string' &&
+            !controller.signal.aborted && requestIdRef.current === requestId &&
+            navigateToRequiredOrgSso({
+              code: caught.code,
+              redirect: 'redirect' in caught && typeof caught.redirect === 'string' ? caught.redirect : undefined,
+            })) throw new OrgSwitchSupersededError();
 
         const nextError =
           caught instanceof Error

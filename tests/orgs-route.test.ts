@@ -4,6 +4,7 @@ const requireAuthContextMock = vi.fn();
 const getEnvMock = vi.fn();
 const getAuthEnvMock = vi.fn();
 const getUserOrgsMock = vi.fn();
+const getSsoConfigMock = vi.fn();
 
 vi.mock("@/lib/auth.server", () => ({
   requireAuthContext: requireAuthContextMock,
@@ -26,7 +27,11 @@ const { loader } = await import("@/routes/api/orgs");
 describe("GET /api/orgs (lazy switcher org list)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    getEnvMock.mockReturnValue({ env: true });
+    getSsoConfigMock.mockResolvedValue(null);
+    getEnvMock.mockReturnValue({ ORG: { idFromName: String, get: () => ({
+      getInfo: async () => ({ slug: "side-project" }),
+      getSsoConfig: getSsoConfigMock,
+    }) } });
     getAuthEnvMock.mockReturnValue({ auth: true });
     requireAuthContextMock.mockResolvedValue({
       user: { id: "user_1" },
@@ -71,6 +76,21 @@ describe("GET /api/orgs (lazy switcher org list)", () => {
     } as never);
 
     expect(result).toEqual({ orgs: [orgs[0]] });
+  });
+
+  it("returns the SSO sign-in link without exposing the locked org's workspace selection", async () => {
+    getUserOrgsMock.mockResolvedValue([
+      { org_id: "org_1", org_name: "Primary", role: "owner", last_workspace_id: "primary-workspace" },
+      { org_id: "org_2", org_name: "Side Project", role: "member", last_workspace_id: "private-workspace" },
+    ]);
+    getSsoConfigMock.mockResolvedValueOnce({ require_sso: true });
+
+    await expect(loader({
+      request: new Request("https://camelai.test/api/orgs"), context: {}, params: {},
+    } as never)).resolves.toMatchObject({ orgs: [
+      { org_id: "org_1", last_workspace_id: "primary-workspace" },
+      { org_id: "org_2", last_workspace_id: null, sso_login_url: "/sso/side-project?redirect=%2F" },
+    ] });
   });
 
   it.each(["cloudflare_access", "pomerium"] as const)(

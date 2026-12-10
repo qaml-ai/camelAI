@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ENTERPRISE_OIDC_AUTH_SOURCE } from "../workers/main/src/signed-session";
 
 const requireAuthContextMock = vi.fn();
 const requireOrgAdminMock = vi.fn();
@@ -81,5 +82,37 @@ describe("organization SSO settings authorization", () => {
 
     expect(orgStub.getSsoConfig).not.toHaveBeenCalled();
     expect(orgStub.getSsoConnectionTest).not.toHaveBeenCalled();
+  });
+
+  it("allows changing Require SSO only from a current SSO session on a tested connection", async () => {
+    const config = {
+      enabled: true,
+      connection_tested_at: Date.now(),
+      connection_id: "connection-1",
+      email_domains: ["example.com"],
+      config_version: 2,
+    };
+    const session = {
+      auth_source: ENTERPRISE_OIDC_AUTH_SOURCE,
+      org_id: "org-1",
+      user_email: "admin@example.com",
+      expires_at: Date.now() + 60_000,
+      sso_connection_id: "connection-1",
+      sso_config_version: 2,
+    };
+    const read = () => loader({
+      request: new Request("https://camelai.test/settings/organization/sso"),
+      context: {}, params: {},
+    } as never);
+
+    orgStub.getSsoConfig.mockResolvedValue(config);
+    requireOrgAdminMock.mockResolvedValue({ ...authContext, session: { org_id: "org-1" } });
+    expect(await read()).toMatchObject({ canChangeRequirement: false });
+
+    requireOrgAdminMock.mockResolvedValue({ ...authContext, session });
+    expect(await read()).toMatchObject({ canChangeRequirement: true });
+
+    orgStub.getSsoConfig.mockResolvedValue({ ...config, connection_tested_at: undefined });
+    expect(await read()).toMatchObject({ canChangeRequirement: false });
   });
 });

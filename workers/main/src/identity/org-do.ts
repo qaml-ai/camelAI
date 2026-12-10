@@ -3596,11 +3596,10 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   setSsoConfig(config: OrgSsoConfig, actorId: string): OrgSsoConfig {
-    this.sql.exec(
-      "INSERT OR REPLACE INTO org_info (key, value) VALUES (?, ?)",
-      ORG_SSO_CONFIG_KEY,
-      JSON.stringify(config),
-    );
+    if (config.require_sso === true || this.getSsoConfig()?.require_sso === true) {
+      throw new Error("Turn off Require SSO before changing the connection");
+    }
+    this.writeSsoConfig(config);
     this.log("sso_config_updated", actorId, undefined, {
       connection_id: config.connection_id,
       issuer: config.issuer,
@@ -3610,6 +3609,67 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       enabled: config.enabled,
     });
     return config;
+  }
+
+  private writeSsoConfig(config: OrgSsoConfig): void {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO org_info (key, value) VALUES (?, ?)",
+      ORG_SSO_CONFIG_KEY,
+      JSON.stringify(config),
+    );
+  }
+
+  async setSsoRequirement(
+    required: boolean,
+    actorId: string,
+    connectionId: string,
+    configVersion: number,
+  ): Promise<OrgSsoConfig | null> {
+    const member = await this.getMember(actorId);
+    const org = this.getInfoSync();
+    const current = this.getSsoConfig();
+    if (
+      !org || org.archived || org.billing_status !== "enterprise" ||
+      (member?.role !== "owner" && member?.role !== "admin") ||
+      !current?.enabled || !current.connection_tested_at ||
+      current.connection_id !== connectionId ||
+      current.config_version !== configVersion
+    ) {
+      return null;
+    }
+    return this.writeSsoRequirement(current, required, actorId, "settings");
+  }
+
+  clearSsoRequirementForRecovery(actorId: string): void {
+    const current = this.getSsoConfig();
+    if (current?.require_sso === true) {
+      this.writeSsoRequirement(current, false, actorId, "recovery");
+    }
+  }
+
+  private writeSsoRequirement(
+    current: OrgSsoConfig,
+    required: boolean,
+    actorId: string,
+    source: "settings" | "recovery",
+  ): OrgSsoConfig {
+    if ((current.require_sso === true) === required) return current;
+    const next = {
+      ...current,
+      require_sso: required,
+      updated_at: Date.now(),
+      updated_by: actorId,
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.writeSsoConfig(next);
+      this.log("sso_requirement_updated", actorId, undefined, {
+        required,
+        source,
+        connection_id: current.connection_id,
+        config_version: current.config_version,
+      });
+    });
+    return next;
   }
 
   disableSsoConfig(actorId: string): OrgSsoConfig | null {

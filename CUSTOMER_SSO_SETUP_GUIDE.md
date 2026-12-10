@@ -146,9 +146,48 @@ After the test passes:
 3. Share that URL with users or add it to your internal application launcher.
 4. Test the URL in a private browser window with a non-administrator user.
 
-Do not disable the customer's existing sign-in method or announce a company-wide
-cutover until at least one administrator and one regular user have completed this
-end-to-end test.
+Verify that at least one administrator and one regular member can use the
+organization sign-in URL before requiring SSO. Have members whose provider
+requires explicit account linking complete that step while ordinary sign-in
+still works for the organization.
+
+## Part 6: Require SSO (optional)
+
+**Require SSO** is off by default. To enable it, use the organization sign-in
+URL to sign in as an owner or admin. Open **Settings → Organization → Single
+sign-on**, choose **Require SSO → Turn on**, and confirm. If the connection
+was set up before camelAI recorded successful tests, run **Test connection**
+and apply the tested configuration first.
+
+Members need a current session from this organization's configured provider
+to open the organization, its workspaces, or its private apps. A member who
+signed in another way can use the organization sign-in URL to continue.
+Sign-in for other organizations still follows each organization's policy.
+Existing scoped machine credentials continue to use their own authorization.
+Previously issued direct runtime read tokens remain usable until their existing
+expiry, up to 15 minutes after issuance. Browser and app content already
+delivered can remain available in the browser cache.
+
+Any owner or admin with a valid session from the organization's SSO provider
+can turn off the requirement from the same page. The connection remains enabled.
+Turn off the requirement before replacing or disabling the connection. After a
+configuration change, verify sign-in again before turning it back on.
+
+If the provider is unavailable and no administrator can reach the settings,
+contact camelAI support for recovery.
+
+### Operator recovery and rollback
+
+After confirming the target organization and the approved recovery request,
+an operator can use the internal admin API bearer key to send
+`POST /api/admin/orgs/:id/sso/clear-requirement`. This turns off the requirement
+for that organization and records an organization audit event. It preserves
+the OIDC connection and its session configuration version.
+
+Keep Require SSO off while updating the main Worker and dispatcher. Verify that
+both enforce the policy in the intended environment before enabling it. Turn off
+the requirement for every organization using it before rolling back either
+Worker to a version that predates enforcement.
 
 ## What happens on a user's first SSO sign-in
 
@@ -193,14 +232,17 @@ is eight hours.
 
 ### Disable the connection
 
-In **Settings → Organization → Single sign-on**, select **Disable SSO**.
+In **Settings → Organization → Single sign-on**, first turn off **Require SSO**
+if enabled, then select **Disable SSO**.
 Disabling SSO immediately invalidates sessions issued through that connection.
 It does not delete the organization or its users.
 
 ### Rotate the client secret
 
-Update the client secret in the identity provider, enter the new secret in
-camelAI, run **Test connection**, and apply the tested configuration.
+Create the replacement client secret in the identity provider and enter the new
+secret in camelAI. Run **Test connection**, turn off **Require SSO** if enabled,
+and apply the tested configuration. Verify sign-in with the new configuration
+before re-enabling the requirement and retiring the previous secret.
 
 If you change the issuer, client ID, or token authentication method, camelAI
 requires the client secret to be entered again. This prevents an existing

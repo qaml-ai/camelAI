@@ -49,7 +49,8 @@ vi.mock("../workers/main/src/helpers/proxy-auth-providers.js", () => ({
   requireProxyMappedOrg: targetMappingMock,
 }));
 
-vi.mock("../workers/main/src/org-sso", () => ({
+vi.mock("../workers/main/src/org-sso", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../workers/main/src/org-sso")>(),
   validateOrgSsoSession: vi.fn(async () => true),
 }));
 
@@ -99,6 +100,7 @@ describe("Bug 7a: requireOrgAdmin proxy-org mapping and non-current-org stale-ro
 
     const makeOrgStub = (orgId: string) => ({
       getInfo: async () => ({ id: orgId }),
+      getSsoConfig: async () => null,
       getActiveOrgMember: async () => ({ role: "member" }),
       getWorkspaceAccessContext: async (id: string) => ({
         orgAccess: "member", workspace: { id, org_id: orgId, archived: false }, access: "full",
@@ -219,6 +221,7 @@ describe("Bug 7b: status-stream cross-org proxy identity mapping check", () => {
     };
     const orgStub = {
       getInfo: vi.fn(async () => ({ id: orgId, archived: false })),
+      getSsoConfig: async () => null,
       getActiveOrgMember: vi.fn(async () => ({ role: "member" })),
       getWorkspaceAccessContext: vi.fn(async () => ({
         orgAccess: "member", workspace: { id: "ws_2", org_id: orgId, archived: false }, access: "full",

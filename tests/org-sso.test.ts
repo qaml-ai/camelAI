@@ -79,6 +79,8 @@ describe("organization OIDC SSO", () => {
     }, "https://app.camelai.dev", "acme");
     expect(publicConfig).toMatchObject({
       has_client_secret: true,
+      connection_tested: false,
+      require_sso: false,
       login_url: "https://app.camelai.dev/sso/acme",
       callback_url: "https://app.camelai.dev/api/auth/enterprise-oidc/callback",
     });

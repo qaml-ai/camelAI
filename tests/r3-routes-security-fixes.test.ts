@@ -7,6 +7,7 @@ const requireOrgAdminMock = vi.fn();
 const getSessionMock = vi.fn();
 const getEnvMock = vi.fn();
 const getActiveOrgMemberMock = vi.fn();
+const getSsoConfigMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
 const getWorkspaceAccessContextMock = vi.fn();
 const r2GetMock = vi.fn();
@@ -443,8 +444,9 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     const orgStub = {
-      getInfo: async () => ({ archived: false }),
+      getInfo: async () => ({ archived: false, slug: "team" }),
       getActiveOrgMember: getActiveOrgMemberMock,
+      getSsoConfig: getSsoConfigMock,
       getWorkerScript: getWorkerScriptMock,
       getWorkspaceAccessContext: getWorkspaceAccessContextMock,
     };
@@ -466,6 +468,23 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       session: { user_id: "user_1", org_id: "org_1" },
     });
     getActiveOrgMemberMock.mockResolvedValue({ role: "member" });
+    getSsoConfigMock.mockResolvedValue(null);
+  });
+
+  it("refuses to revalidate a private screenshot for an ordinary session when the named org requires SSO", async () => {
+    getSsoConfigMock.mockResolvedValue({ enabled: true, require_sso: true });
+    const response = await appPreviewRoute.loader({
+      request: new Request("https://camelai.test/api/apps/private-app/preview?orgId=other", {
+        headers: { "If-None-Match": '"old-preview"' },
+      }),
+      context: {},
+      params: { scriptName: "private-app" },
+    } as never);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "org_sso_required" });
+    expect(getWorkerScriptMock).not.toHaveBeenCalled();
+    expect(r2GetMock).not.toHaveBeenCalled();
   });
 
   it("reads the explicitly named org and refuses it before script lookup if unavailable", async () => {
@@ -540,7 +559,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       params: { scriptName: "private-app" },
     } as never);
     expect(privateRes.status).toBe(status);
-    expect(privateRes.headers.get("Cache-Control")).toBe("private, max-age=300");
+    expect(privateRes.headers.get("Cache-Control")).toBe("private, no-cache");
     expect(privateRes.headers.get("ETag")).toBe('"etag-1"');
     expect(getWorkspaceAccessContextMock).toHaveBeenCalledWith("ws_allowed", "user_1");
   });
@@ -566,7 +585,7 @@ describe("Bug 6: apps.$scriptName.preview workspace access check", () => {
       params: { scriptName: "public-app" },
     } as never);
     expect(publicRes.status).toBe(200);
-    expect(publicRes.headers.get("Cache-Control")).toBe("private, max-age=300");
+    expect(publicRes.headers.get("Cache-Control")).toBe("private, no-cache");
     expect(getWorkspaceAccessContextMock).not.toHaveBeenCalled();
   });
 });

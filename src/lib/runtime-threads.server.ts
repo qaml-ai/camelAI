@@ -8,7 +8,7 @@ import type { AppLoadContext } from "react-router";
 import type { OrgRole } from "@/types";
 import { requestTabWorkspace, resolveTabWorkspace } from "./tab-workspace.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
-import { isOrgMember } from "./org-entry.server";
+import { isOrgMember, orgSsoRequirementDenial } from "./org-entry.server";
 import { requireSession } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
@@ -30,12 +30,14 @@ import type { ChatThreadReadOnlyHistory } from "../../workers/main/src/chat-thre
 import { normalizePreviewTabs } from "../../workers/main/src/chat-thread/preview-state";
 import { goalModeEnabled, requireSameOriginJson, runtimeReadProxyBase, startErrorStillCurrent } from "@/lib/agent-runtime-shared";
 import { v2HistoryPage } from "../../workers/main/src/agent-runtime/v2-thread-read";
+import { ENTERPRISE_OIDC_AUTH_SOURCE } from "../../workers/main/src/signed-session";
 
 export interface RuntimeThreadAccess {
   role?: OrgRole;
   env: ChatEnv;
   context: ChatContextState;
   sender: RuntimeThreadSender;
+  ssoSessionExpiresAt?: number;
   /** Null for a thread still on ChatThreadDO (not moved to the runtime yet). */
   row: ThreadRuntimeRecord | null;
 }
@@ -92,6 +94,8 @@ export async function requireRuntimeThreadAccess(
     if (access.reason === "forbidden") throw json("Forbidden", 403);
     throw json(access.reason === "thread_not_found" ? "Thread not found" : "Workspace not found", 404);
   }
+  const denial = await orgSsoRequirementDenial(request, env, cookie, access.orgId);
+  if (denial) throw denial;
   return {
     env: env as unknown as ChatEnv,
     role: access.role,
@@ -108,6 +112,7 @@ export async function requireRuntimeThreadAccess(
       userName: session.user_name ?? null,
       userEmail: session.user_email ?? null,
     },
+    ssoSessionExpiresAt: cookie.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE ? cookie.expires_at ?? undefined : undefined,
     row: access.runtime ?? null,
   };
 }

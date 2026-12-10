@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { LogoIcon } from '@/components/ui/logo';
+import { navigateToRequiredOrgSso } from '@/lib/org-sso-navigation';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { OrgRole, User } from '@/types';
 import { Loader2 } from 'lucide-react';
@@ -25,6 +26,7 @@ export function meta() {
 
 interface InvitationData {
   alreadyMember?: boolean;
+  ssoLoginUrl?: string;
   email: string;
   role: OrgRole;
   org: {
@@ -162,8 +164,9 @@ export default function InvitationPage() {
       }
       if (response.status === 403) {
         const data = (await response.json().catch(() => null)) as
-          | { code?: string }
+          | { code?: string; redirect?: string }
           | null;
+        if (navigateToRequiredOrgSso(data)) return;
         if (data?.code === 'email_unverified') {
           setNeedsVerification(true);
           setStatus('ready');
@@ -303,7 +306,11 @@ export default function InvitationPage() {
                 </div>
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
-                {user && needsVerification && !invitation.alreadyMember ? (
+                {invitation.ssoLoginUrl ? (
+                  <Button asChild className="w-full" size="lg">
+                    <a href={invitation.ssoLoginUrl}>Continue with SSO</a>
+                  </Button>
+                ) : user && needsVerification && !invitation.alreadyMember ? (
                   <>
                     <p className="text-center text-sm text-muted-foreground">
                       Verify your email to accept. We sent a link to{' '}

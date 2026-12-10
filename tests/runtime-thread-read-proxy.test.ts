@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runtimeReadProxyBase } from "@/lib/agent-runtime-shared";
+import { runtimeReadProxyBase, V2_BROWSER_SESSION } from "@/lib/agent-runtime-shared";
 
 const requireRuntimeThreadMock = vi.fn();
 const getEnvMock = vi.fn();
 vi.mock("@/lib/cloudflare.server", () => ({ getEnv: getEnvMock }));
 const mintRuntimeBrowserTokenMock = vi.fn();
+const readV2ThreadMock = vi.fn();
 vi.mock("@/lib/runtime-threads.server", () => ({
   requestWorkspaceId: (request: Request) => new URL(request.url).searchParams.get("workspaceId"),
   requireRuntimeThread: requireRuntimeThreadMock,
@@ -15,6 +16,9 @@ vi.mock("../workers/main/src/agent-runtime/thread-runtime", () => ({
 }));
 vi.mock("../workers/main/src/agent-runtime/runtime-thread-telemetry", () => ({
   recordRuntimeTokenMintFailure: vi.fn(),
+}));
+vi.mock("../workers/main/src/agent-runtime/v2-thread-read", () => ({
+  readV2Thread: readV2ThreadMock,
 }));
 
 const { loader } = await import("@/routes/api/threads.$id.runtime");
@@ -45,6 +49,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -75,6 +80,29 @@ describe("POST /api/threads/:id/token", () => {
 });
 
 describe("GET /api/threads/:id/runtime/:workspaceId/v1/agents/:agentId/:read", () => {
+  it("closes an open v2 event stream when the browser session no longer authorizes the thread", async () => {
+    vi.useFakeTimers();
+    requireRuntimeThreadMock.mockResolvedValueOnce({
+      env: {}, sender: { userId: "u1" }, row: { agentId: "agt_1", runtimeVersion: "v2" },
+    }).mockRejectedValueOnce(Response.json({ code: "org_sso_required" }, { status: 403 }));
+    const cancel = vi.fn();
+    readV2ThreadMock.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("data: {}\n\n")); },
+      cancel,
+    }), { headers: { "Content-Type": "text/event-stream" } }));
+
+    const response = await read("ws_1/v1/agents/agt_1/events", { authorization: `Bearer ${V2_BROWSER_SESSION}` });
+    const reader = response.body!.getReader();
+    await expect(reader.read()).resolves.toMatchObject({ done: false });
+    const revoked = expect(reader.read()).rejects.toThrow("Thread stream authorization ended");
+    await vi.advanceTimersByTimeAsync(30_000);
+    await revoked;
+    expect(requireRuntimeThreadMock).toHaveBeenCalledTimes(2);
+    const [first, second] = requireRuntimeThreadMock.mock.calls.map(([request]) => request);
+    expect(second).not.toBe(first);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("passes the thread's own agent's read to the private runtime with the browser token, streaming", async () => {
     fetchMock.mockResolvedValue(new Response("event: frame\ndata: {}\n\n", {
       headers: { "Content-Type": "text/event-stream", "Set-Cookie": "runtime=1" },

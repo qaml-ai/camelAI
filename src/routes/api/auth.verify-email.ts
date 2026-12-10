@@ -11,6 +11,7 @@ import {
 import { getBanForEmail } from "@/lib/ban.server";
 import { validateEmailVerificationToken } from "@/lib/email-verification-token";
 import { invitationVerificationPath } from "@/lib/email-verification.server";
+import { selectOrdinaryLoginOrg } from "../../../workers/main/src/org-sso";
 
 function redirectWithParams(
   request: Request,
@@ -81,14 +82,14 @@ export async function loader({
   }
 
   const authEnv = getAuthEnv(env);
-  const orgs = await getUserOrgs(authEnv, payload.user_id);
-  if (orgs.length === 0) {
+  const [firstOrg, ...otherOrgs] = await getUserOrgs(authEnv, payload.user_id);
+  if (!firstOrg) {
     return redirectWithParams(request, "/login", {
       error: "email_verification_signin_failed",
     });
   }
 
-  const orgId = orgs[0].org_id;
+  const { org_id: orgId } = await selectOrdinaryLoginOrg(authEnv, [firstOrg, ...otherOrgs]);
   const workspaces = await listUserWorkspaces(authEnv, payload.user_id, orgId);
   const workspaceId = workspaces[0]?.id ?? null;
   const { signedToken } = await createSession(

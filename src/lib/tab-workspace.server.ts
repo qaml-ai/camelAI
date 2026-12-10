@@ -4,7 +4,7 @@ import type { AuthEnv, OrgThread, SessionData } from "./auth-helpers";
 import { isLegacyModelWorkspaceSelection } from "./workspace-location";
 import { TAB_ORG_HEADER, TAB_USER_HEADER, TAB_WORKSPACE_HEADER } from "./tab-workspace";
 import { retryTransientDurableObjectRead } from "./do-rpc-retry.server";
-import { orgEntryDenial } from "./org-entry.server";
+import { orgEntryDenial, orgSsoNavigationDenial } from "./org-entry.server";
 
 export function requestTabWorkspace(request: Request) {
   const orgId = request.headers.get(TAB_ORG_HEADER);
@@ -42,6 +42,9 @@ async function canEnterPinnedOrg(
   if (denial?.status === 503) throw denial;
   if (denial?.headers.get("Location") === "/banned" && ["GET", "HEAD"].includes(request.method)) {
     throw new Response(null, { status: 302, headers: { Location: "/banned" } });
+  }
+  if (denial?.headers.get("Location")?.startsWith("/sso/")) {
+    throw orgSsoNavigationDenial(request, denial);
   }
   return !denial;
 }

@@ -30,6 +30,7 @@ const url = "https://camelai.dev/settings/workspace/general";
 function orgEnv(orgId: string, options: { archived?: boolean; access?: string; member?: boolean; banned?: boolean } = {}) {
   const org = {
     getInfo: async () => ({ archived: false }),
+    getSsoConfig: async () => null,
     getActiveOrgMember: vi.fn(async () => options.member === false ? null : { role: "member" }),
     getWorkspaceAccessContext: vi.fn(async (id: string) => ({
       orgAccess: options.member === false ? "nonmember" : "member",
@@ -174,7 +175,10 @@ it("authorizes a runtime request with a matching cookie pin in the thread RPC", 
   const thread = await org.createThread(workspaceId, "Pinned thread", userId);
   const validate = vi.fn((user: string, workspace: string, id: string) => org.validateChatWebSocketAccess(user, workspace, id));
   const context = { cloudflare: { env: { ...bindings, ORG: {
-    idFromName: String, get: () => ({ validateChatWebSocketAccess: validate }),
+    idFromName: String, get: () => ({
+      validateChatWebSocketAccess: validate,
+      getSsoConfig: () => org.getSsoConfig(),
+    }),
   } } } };
   const request = () => new Request("https://camelai.dev/api/threads/" + thread.id + "/stop", {
     method: "POST", headers: { ...headers, ...tabWorkspaceHeaders(first.org.id, workspaceId), "Content-Type": "application/json" },
@@ -187,6 +191,48 @@ it("authorizes a runtime request with a matching cookie pin in the thread RPC", 
   await org.archiveOrg(userId);
   await expect(requireRuntimeThreadAccess(request(), { cloudflare: { env: bindings } } as never, thread.id))
     .rejects.toMatchObject({ status: 409 });
+});
+
+it("requires the matching OIDC session on the runtime thread's cookie-pin path", async () => {
+  const { bindings, context, headers, email, first, userId } = await setup();
+  const { id: orgId } = first.org;
+  const org = bindings.ORG.getByName(orgId);
+  const workspaceId = first.defaultWorkspaceId;
+  const thread = await org.createThread(workspaceId, "Pinned thread", userId);
+  await org.updateBillingState({ billing_status: "enterprise" });
+  const timestamp = Date.now();
+  const config = await org.setSsoConfig({
+    enabled: true,
+    connection_id: crypto.randomUUID(),
+    protocol: "oidc",
+    issuer: "https://idp.example.com",
+    client_id: "synthetic-client",
+    client_secret_encrypted: "synthetic-ciphertext",
+    client_auth_method: "client_secret_post",
+    email_claim: "email",
+    email_domains: ["example.com"],
+    config_version: 1,
+    session_ttl_seconds: 28_800,
+    connection_tested_at: timestamp,
+    updated_at: timestamp,
+    updated_by: userId,
+  }, userId);
+  await org.setSsoRequirement(true, userId, config.connection_id, config.config_version);
+  const request = (token: string) => new Request(`https://camelai.dev/api/threads/${thread.id}/stop`, {
+    method: "POST",
+    headers: { "X-Chiridion-Session-Id": token, ...tabWorkspaceHeaders(orgId, workspaceId), "Content-Type": "application/json" },
+  });
+
+  await expect(requireRuntimeThreadAccess(request(headers["X-Chiridion-Session-Id"]), context as never, thread.id))
+    .rejects.toMatchObject({ status: 403 });
+  const expiresAt = timestamp + 60_000;
+  const ssoToken = await createSignedSession(bindings.TOKEN_SIGNING_SECRET, {
+    user_id: userId, org_id: orgId, workspace_id: workspaceId, created_at: timestamp,
+    user_email: email, auth_source: ENTERPRISE_OIDC_AUTH_SOURCE, expires_at: expiresAt,
+    sso_connection_id: config.connection_id, sso_config_version: config.config_version,
+  });
+  await expect(requireRuntimeThreadAccess(request(ssoToken), context as never, thread.id))
+    .resolves.toMatchObject({ context: { orgId, workspaceId, threadId: thread.id }, ssoSessionExpiresAt: expiresAt });
 });
 
 it("renames the workspace rendered in tab A after tab B changes the shared cookie", async () => {

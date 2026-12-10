@@ -21,6 +21,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
   const input = { scriptName, dispatchScriptName, accessInfo };
   const getWorkerScript = vi.fn(async (_name: string): Promise<{ is_public: boolean; workspace_id?: string; app_instance_id?: string | null } | null> => sqlPublic === null ? null : { is_public: sqlPublic, workspace_id: 'workspace-1' });
   const isMember = vi.fn(async () => true);
+  const getSsoConfig = vi.fn<() => Promise<{ enabled: boolean; require_sso: boolean } | null>>(async () => null);
   const getWorkspaceAccessContext = vi.fn(async () => ({ access: 'full' }));
   const appFetch = vi.fn(async (_req: Request) => new Response('app', {
     headers: { 'Cache-Control': 'public, max-age=31536000, immutable' },
@@ -32,7 +33,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
     TOKEN_SIGNING_SECRET: '  test-public-access-signing-secret  ',
     ORG: { idFromName: vi.fn((name: string) => name), get: () => ({
       confirmCustomDomainRoute: async () => ({ status: 'owned', org_slug: slug }),
-      getWorkerScript, getInfo: async () => ({ archived: false }), isMember, getWorkspaceAccessContext,
+      getWorkerScript, getInfo: async () => ({ archived: false }), isMember, getWorkspaceAccessContext, getSsoConfig,
     }) },
     USER: { idFromName: (id: string) => id, get: () => ({ getSessionInvalidatedAt: async () => null }) },
     SESSIONS: { get: vi.fn(async () => ({
@@ -61,7 +62,7 @@ function fixture(kvPublic: boolean, sqlPublic: boolean | null, scriptName = 'app
     const url = await edge.url('visibility', JSON.stringify([accessInfo.org_id, dispatchScriptName]));
     return { edge, url };
   }
-  return { input, visibilityCache, env, getWorkerScript, appFetch, request, recordEvent, isMember, getWorkspaceAccessContext };
+  return { input, visibilityCache, env, getWorkerScript, appFetch, request, recordEvent, isMember, getWorkspaceAccessContext, getSsoConfig };
 }
 
 describe('dispatcher public visibility', () => {
@@ -497,6 +498,8 @@ describe('dispatcher public visibility', () => {
     try {
       let cookie = DISPATCHER_SESSION_COOKIE + '=member';
       if (admission === 'preview') {
+        // The workspace-scoped agent credential has its own admission and expiry.
+        app.getSsoConfig.mockResolvedValue({ enabled: true, require_sso: true });
         const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {
           app: app.input.dispatchScriptName, org: app.input.accessInfo.org_id, ws: 'workspace-1', inst: '',
         }, { ttlMs: 1_000 });
@@ -513,6 +516,32 @@ describe('dispatcher public visibility', () => {
       expect(await closed).toMatchObject(admission === 'preview'
         ? { code: 1012, reason: 'Reconnect to continue' } : { code: 1008, reason: 'Access to this app ended' });
       if (admission === 'member') expect(app.env.SESSIONS.get).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ends an ordinary private-app WebSocket when its organization starts requiring SSO', async () => {
+    const app = fixture(false, false);
+    const pair = new WebSocketPair();
+    pair[1].accept();
+    app.appFetch.mockResolvedValue(new Response(null, { status: 101, webSocket: pair[0] }));
+    vi.useFakeTimers();
+    try {
+      const response = await app.request('/', {
+        Cookie: DISPATCHER_SESSION_COOKIE + '=member',
+        Upgrade: 'websocket', Origin: 'https://' + app.input.dispatchScriptName + '.camelai.app',
+      });
+      expect(response.status).toBe(101);
+      response.webSocket!.accept();
+      const closed = new Promise<CloseEvent>(resolve => response.webSocket!.addEventListener('close', resolve));
+      app.getSsoConfig.mockResolvedValue({ enabled: true, require_sso: true });
+      await vi.advanceTimersByTimeAsync(APP_PRIVATE_ACCESS_RECHECK_MS);
+      expect(await closed).toMatchObject({ code: 1008, reason: 'Access to this app ended' });
+      const cookie = DISPATCHER_SESSION_COOKIE + '=member';
+      expect((await app.request('/', { Cookie: cookie, Accept: 'application/json' })).status).toBe(401);
+      const navigation = await app.request('/', { Cookie: cookie, Accept: 'text/html' });
+      expect(navigation.status).toBe(302);
+      expect(new URL(navigation.headers.get('Location')!).pathname).toBe('/auth/worker');
+      expect(app.appFetch).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });
 

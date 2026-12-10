@@ -8,6 +8,7 @@ const getSessionMock = vi.fn();
 const getEnvMock = vi.fn();
 const getWorkspaceAccessContextMock = vi.fn();
 const getProfileMock = vi.fn();
+const getSsoConfigMock = vi.fn();
 const userIdFromNameMock = vi.fn((id: string) => id);
 const userGetMock = vi.fn(() => ({ getProfile: getProfileMock }));
 
@@ -28,6 +29,7 @@ const { requireWorkspaceAccess } = await import('@/routes/api/workspaces.utils')
 describe('requireWorkspaceAccess superuser override', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getSsoConfigMock.mockResolvedValue(null);
 
     getSessionMock.mockResolvedValue({
       session: {
@@ -40,6 +42,10 @@ describe('requireWorkspaceAccess superuser override', () => {
         idFromName: userIdFromNameMock,
         get: userGetMock,
       },
+      ORG: { idFromName: (id: string) => id, get: () => ({
+        getInfo: async () => ({ slug: 'organization' }),
+        getSsoConfig: getSsoConfigMock,
+      }) },
     });
   });
 
@@ -195,11 +201,28 @@ describe('requireWorkspaceAccess superuser override', () => {
     ).rejects.toMatchObject({ status: 403 });
   });
 
+  it('requires organization SSO for a superuser reading a private workspace in another org', async () => {
+    getWorkspaceAccessContextMock.mockResolvedValue({
+      orgAccess: 'nonmember',
+      workspace: { id: 'ws_foreign', org_id: 'org_foreign' },
+      access: 'none',
+    });
+    getProfileMock.mockResolvedValue({ is_superuser: true, email_verified_at: Date.now() });
+    getSsoConfigMock.mockResolvedValue({ require_sso: true });
+
+    await expect(requireWorkspaceAccess(
+      new Request('https://camelai.dev/api/workspaces/ws_foreign/fs/content/app/index.html'),
+      {} as never,
+      'ws_foreign',
+    )).rejects.toMatchObject({ status: 403 });
+  });
+
   it('rejects cross-org access for a non-member even when the file URL supplies the workspace', async () => {
     getEnvMock.mockReturnValue({
       USER: { idFromName: userIdFromNameMock, get: userGetMock },
       ORG: { idFromName: (id: string) => id, get: () => ({
         getInfo: async () => ({ archived: false }),
+        getSsoConfig: getSsoConfigMock,
         getWorkspaceAccessContext: getWorkspaceAccessContextMock,
       }) },
       APP_KV: { get: async () => null },

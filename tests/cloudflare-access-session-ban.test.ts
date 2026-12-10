@@ -44,7 +44,11 @@ describe("Cloudflare Access session ban checks", () => {
     vi.resetAllMocks();
     cloudflareMocks.getEnv.mockReturnValue({
       TOKEN_SIGNING_SECRET: "secret",
-      ORG: { idFromName: (id: string) => id, get: () => ({ getInfo: async () => ({ archived: false }), getActiveOrgMember: async () => ({ role: "member" }) }) },
+      ORG: { idFromName: (id: string) => id, get: () => ({
+        getInfo: async () => ({ archived: false }),
+        getSsoConfig: async () => null,
+        getActiveOrgMember: async () => ({ role: "member" }),
+      }) },
     });
     authHelpersMocks.getAuthEnv.mockReturnValue({});
     cookiesMocks.getSignedSessionFromRequest.mockResolvedValue(null);

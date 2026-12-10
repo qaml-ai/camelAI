@@ -16,6 +16,17 @@ import {
  * we clear the stale cookie so the user can re-login.
  */
 export async function loader({ request, context }: Route.LoaderArgs) {
+  try {
+    return await loadAuthLayout({ request, context });
+  } catch (error) {
+    if (error instanceof Response && error.headers.get("Location")?.startsWith("/sso/")) {
+      return { redirectTo: safeRedirectPath(new URL(request.url).searchParams.get("redirect")) };
+    }
+    throw error;
+  }
+}
+
+async function loadAuthLayout({ request, context }: Pick<Route.LoaderArgs, "request" | "context">) {
   const url = new URL(request.url);
   const redirectTo = safeRedirectPath(url.searchParams.get('redirect'));
   if (url.pathname === '/login' && url.searchParams.get('emailVerified') === '1') {

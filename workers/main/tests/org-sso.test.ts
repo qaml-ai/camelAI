@@ -8,6 +8,12 @@ import {
 } from "./test-helpers";
 import type { OrgSsoConfig } from "../src/org-sso";
 import { canCreateEnterpriseSsoUser } from "../src/identity/user-do";
+import { createSignedSession, ENTERPRISE_OIDC_AUTH_SOURCE } from "../src/signed-session";
+import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
+import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-workspace";
+import { action as updateSso } from "../../../src/routes/api/orgs.$id.sso";
+import { handleAdminApi } from "../src/routes/admin";
+import type { Env, RouteContext } from "../src/types";
 
 const testEnv = env as unknown as TestEnv;
 
@@ -47,6 +53,84 @@ function config(actor: string): OrgSsoConfig {
 }
 
 describe("OrgDO enterprise SSO state", () => {
+  it("enforces Require SSO on both organization and workspace switch endpoints", async () => {
+    const { org, orgStub, userId, defaultWorkspaceId: workspaceId } = await freshOrg();
+    const other = await createOrg(testEnv, "Other Org", userId);
+    const bindings = env as unknown as Env;
+    const origin = "https://app.example.test";
+    const context = { cloudflare: { env: { ...bindings, WORKER_BASE_URL: origin } } };
+    const now = Date.now();
+    await orgStub.updateBillingState({ billing_status: "enterprise" });
+    const provider = await orgStub.setSsoConfig({ ...config(userId), connection_tested_at: now }, userId);
+    const ordinary = {
+      user_id: userId, org_id: org.id, workspace_id: workspaceId,
+      created_at: now, user_email: "test@example.com",
+    };
+    const ordinaryToken = await createSignedSession(bindings.TOKEN_SIGNING_SECRET, ordinary);
+    const ssoToken = await createSignedSession(bindings.TOKEN_SIGNING_SECRET, {
+      ...ordinary, auth_source: ENTERPRISE_OIDC_AUTH_SOURCE, expires_at: now + 60_000,
+      sso_connection_id: provider.connection_id, sso_config_version: provider.config_version,
+    });
+    const requireSso = (token: string, required: boolean) => updateSso({
+      request: new Request(`${origin}/api/orgs/${org.id}/sso`, {
+        method: "POST",
+        headers: {
+          Cookie: `__Host-chiridion_session_v3=${token}`,
+          "Content-Type": "application/json",
+          Origin: origin,
+        },
+        body: JSON.stringify({ intent: "set_requirement", require_sso: required }),
+      }),
+      context,
+      params: { id: org.id },
+    } as never);
+    expect((await requireSso(ordinaryToken, true)).status).toBe(403);
+    expect((await requireSso(ssoToken, true)).status).toBe(200);
+
+    for (const [action, path, target, unrelated] of [
+      [switchOrg, "/api/auth/switch-org", { orgId: org.id }, { orgId: other.org.id }],
+      [switchWorkspace, "/api/auth/switch-workspace", { workspaceId }, { workspaceId: other.defaultWorkspaceId }],
+    ] as const) {
+      const switchWith = (token: string, body: typeof target) => action({
+        request: new Request(`${origin}${path}`, {
+          method: "POST",
+          headers: { Cookie: `__Host-chiridion_session_v3=${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        context,
+      } as never);
+      const denied = await switchWith(ordinaryToken, target);
+      expect(denied.status).toBe(403);
+      expect(denied.headers.get("Set-Cookie")).toBeNull();
+      await expect(denied.json()).resolves.toMatchObject({ code: "org_sso_required" });
+      expect((await switchWith(ordinaryToken, unrelated)).status).toBe(200);
+      expect((await switchWith(ssoToken, target)).status).toBe(200);
+    }
+    expect((await requireSso(ssoToken, false)).status).toBe(200);
+    expect(await orgStub.getSsoConfig()).toMatchObject({
+      enabled: true, require_sso: false, config_version: provider.config_version,
+    });
+
+    expect((await requireSso(ssoToken, true)).status).toBe(200);
+    const recoveryPath = `${origin}/api/admin/orgs/${org.id}/sso/clear-requirement`;
+    const operatorKey = "synthetic-operator-key";
+    const recover = (bearer: string) => {
+      const req = new Request(recoveryPath, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}` },
+      });
+      return handleAdminApi({
+        req, env: { ...bindings, ADMIN_API_KEY: operatorKey },
+      } as RouteContext);
+    };
+    expect((await recover("unrecognized-key"))?.status).toBe(401);
+    expect((await orgStub.getSsoConfig())?.require_sso).toBe(true);
+    expect((await recover(operatorKey))?.status).toBe(200);
+    expect(await orgStub.getSsoConfig()).toMatchObject({
+      enabled: true, require_sso: false, config_version: provider.config_version,
+    });
+  });
+
   it("creates enterprise SSO users as verified non-superusers", async () => {
     const userId = crypto.randomUUID();
     const user = await testEnv.USER.get(

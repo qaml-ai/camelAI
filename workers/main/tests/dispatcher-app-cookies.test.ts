@@ -35,6 +35,7 @@ function dispatcherEnv(appFetch: ReturnType<typeof vi.fn>, isPublic: boolean) {
     ORG: { idFromName: (id: string) => id, get: () => ({
       getWorkerScript: async () => ({ is_public: isPublic }),
       getInfo: async () => ({ archived: false }),
+      getSsoConfig: async () => null,
       isMember: async () => true,
     }) },
     APP_KV: {

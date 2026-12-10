@@ -45,10 +45,11 @@ const { action, loader } = await import("@/routes/_app.settings.organizations");
 describe("organizations settings loader", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    getEnvMock.mockReturnValue({ env: true });
+    getEnvMock.mockReturnValue({ ORG: { idFromName: String, get: () => ({ getSsoConfig: async () => null }) } });
     getAuthEnvMock.mockReturnValue({ auth: true });
     requireAuthContextMock.mockResolvedValue({
       user: { id: "user_1" },
+      session: { org_id: "org_1" },
       currentOrg: { id: "org_1" },
       orgs: [
         {
@@ -132,6 +133,7 @@ describe("organizations settings loader", () => {
     // names from the per-org summary it already fetches.
     requireAuthContextMock.mockResolvedValue({
       user: { id: "user_1" },
+      session: { org_id: "org_1" },
       currentOrg: { id: "org_1" },
       orgs: [
         { org_id: "org_1", org_name: "Primary", role: "owner", joined_at: 10 },

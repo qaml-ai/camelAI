@@ -2,7 +2,7 @@ import { tabWorkspaceHeaders } from "@/lib/tab-workspace";
 import type { Route } from './+types/invitations.$orgId.$invitationId';
 import { getEnv } from '@/lib/cloudflare.server';
 import { getAuthEnv, type SessionData, type AuthEnv } from '@/lib/auth-helpers';
-import { getActiveOrgMember, orgEntryBeforeMembershipDenial } from '@/lib/org-entry.server';
+import { getActiveOrgMember, orgEntryBeforeMembershipDenial, orgSsoRequirementDenial } from '@/lib/org-entry.server';
 import { getSession } from '@/lib/auth.server';
 import { createSessionCookieHeader } from '@/lib/cookies.server';
 import {
@@ -48,6 +48,8 @@ export async function loader({ params, context, request }: Route.LoaderArgs) {
       return Response.json({ error: 'Invitation not found' }, { status: 404 });
     }
 
+    const sso = await orgSsoRequirementDenial(request, env, null, orgId, '/onboarding?team=1');
+    const ssoLoginUrl = sso?.headers.get('Location');
     return Response.json({
       email: invitation.email,
       role: invitation.role,
@@ -55,7 +57,8 @@ export async function loader({ params, context, request }: Route.LoaderArgs) {
         id: invitation.org.id,
         name: invitation.org.name,
       },
-    });
+      ...(ssoLoginUrl ? { ssoLoginUrl } : {}),
+    }, sso ? { headers: { 'Cache-Control': 'private, no-store' } } : undefined);
   } catch (error) {
     if (error instanceof Response) return error;
     console.error('Load invitation error:', error);

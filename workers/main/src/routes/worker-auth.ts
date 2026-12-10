@@ -22,6 +22,7 @@ import { resolveRegistryScriptName } from '../../../dispatcher/src/public-access
 import { isUserBanned } from '../ban-list.js';
 import { text } from '../helpers/response.js';
 import { getSignedSessionFromRequest } from '../cookies.js';
+import { checkOrgSsoRequirement } from '../org-sso.js';
 import {
   getAuthState,
   validateAndConsumeAuthState,
@@ -59,6 +60,12 @@ function loginRedirect(url: URL): Response {
   const loginUrl = new URL('/login', url.origin);
   loginUrl.searchParams.set('redirect', `${url.pathname}${url.search}`);
   return handoffRedirect(loginUrl.toString());
+}
+
+function ssoHandoffRedirect(url: URL, slug: string, state: string): Response {
+  const ssoUrl = new URL(`/sso/${encodeURIComponent(slug)}`, url.origin);
+  ssoUrl.searchParams.set('redirect', `/auth/worker?${new URLSearchParams({ state })}`);
+  return handoffRedirect(ssoUrl.toString());
 }
 
 function authErrorResponse(
@@ -102,33 +109,48 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return authErrorResponse(env, workerAuthExpiredPage);
   }
 
-  // Check if user is authenticated via signed session cookie
+  // Keep the state until a verified identity can finish the same handoff.
   const session = await getSignedSessionFromRequest(req, env.TOKEN_SIGNING_SECRET);
-
-  if (!session) {
-    return loginRedirect(url);
-  }
-
-  // Peek without consuming so enterprise SSO can return to this exact
-  // continuation. Consume only after identity and membership checks pass.
   const stateData = await getAuthState(env.APP_KV, state);
   if (!stateData) {
-    return authErrorResponse(env, workerAuthExpiredPage);
+    return session ? authErrorResponse(env, workerAuthExpiredPage) : loginRedirect(url);
   }
 
   // Check if this session was invalidated (e.g. by logout), and read the
   // user's ban record directly: ban-time session invalidation is best-effort.
-  const userNs = env.USER as DurableObjectNamespace<UserDO>;
-  const [invalidatedAt, userBan] = await Promise.all([
-    userNs.get(userNs.idFromName(session.user_id)).getSessionInvalidatedAt(),
-    isUserBanned(env.APP_KV, { userId: session.user_id, email: session.user_email }),
-  ]);
-  if (invalidatedAt && session.created_at < invalidatedAt) {
-    return loginRedirect(url);
+  if (session) {
+    const userNs = env.USER as DurableObjectNamespace<UserDO>;
+    const [invalidatedAt, userBan] = await Promise.all([
+      userNs.get(userNs.idFromName(session.user_id)).getSessionInvalidatedAt(),
+      isUserBanned(env.APP_KV, { userId: session.user_id, email: session.user_email }),
+    ]);
+    if (invalidatedAt && session.created_at < invalidatedAt) {
+      return loginRedirect(url);
+    }
+    if (userBan) {
+      return handoffRedirect(new URL('/banned', url.origin).toString());
+    }
   }
-  if (userBan) {
-    return handoffRedirect(new URL('/banned', url.origin).toString());
+
+  // A direct enterprise session still goes through the existing same-org and
+  // current provider checks below. Ordinary sessions must authenticate with
+  // the app's SSO provider before they can mint any dispatcher grant.
+  if (session?.auth_source !== ENTERPRISE_OIDC_AUTH_SOURCE) {
+    try {
+      if (await checkOrgSsoRequirement(env, session, stateData.required_org_id) === 'sso_required') {
+        const org = await getOrgStub(env, stateData.required_org_id).getInfo();
+        if (!org?.slug || org.archived || org.billing_status !== 'enterprise') {
+          return authErrorResponse(env, error403Page);
+        }
+        return ssoHandoffRedirect(url, org.slug, state);
+      }
+    } catch (error) {
+      console.error('Could not check private-app SSO requirement', error);
+      return text('Organization check is temporarily unavailable', 503);
+    }
   }
+
+  if (!session) return loginRedirect(url);
 
   // Persisted membership can outlive a revoked proxy group. Check the live
   // identity against the app's org even when the cookie selects another org.
@@ -153,6 +175,9 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
           const orgStub = getOrgStub(env, stateData.required_org_id);
           const [org, config] = await Promise.all([orgStub.getInfo(), orgStub.getSsoConfig()]);
           if (org?.slug && org.billing_status === 'enterprise' && config?.enabled) {
+            if (session.org_id === stateData.required_org_id && config.require_sso === true) {
+              return ssoHandoffRedirect(url, org.slug, state);
+            }
             switchOrg = { name: org.name, slug: org.slug, returnPath: `${url.pathname}${url.search}` };
           }
         }

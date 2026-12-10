@@ -41,6 +41,7 @@ import type { WorkspaceIntegrationDefinitionRecord } from "@/lib/integration-def
 import type { LlmProviderConfigRecord } from "./llm-provider-config";
 import { getAppIndexDatabase, getAppIndexReadDatabase } from "../../workers/main/src/app-index-db";
 import { SCAN_LOGIN_USER_ID_PREFIX } from "../../workers/main/src/scan-login-account";
+import { checkOrgSsoRequirement, type OrgSsoSession } from "../../workers/main/src/org-sso";
 import {
   d1ReadMode,
   diffById,
@@ -66,6 +67,7 @@ interface ListUserWorkspacesAcrossOrgsOptions {
     string,
     Promise<Workspace[]> | Workspace[]
   >;
+  session?: OrgSsoSession;
 }
 
 async function getWorkspaceRecord(
@@ -1018,6 +1020,10 @@ export async function listUserWorkspacesAcrossOrgs(
                 : { ...workspace, access_level: "full" as const },
             );
           }
+          if (options?.session &&
+              await checkOrgSsoRequirement(env, options.session, membership.org_id) === "sso_required") {
+            return [];
+          }
           return listOrgWorkspacesForMember(env, userId, membership.org_id);
         })
       : memberships.map((membership) =>
@@ -1651,7 +1657,7 @@ export async function getInvitation(
 export async function acceptInvitation(
   request: Request,
   env: AuthEnv,
-  session: Pick<SessionData, "user_id" | "org_id" | "user_email" | "auth_source">,
+  session: SessionData,
   orgId: string,
   invitationId: string,
 ): Promise<{ workspaceId: string | null } | null> {

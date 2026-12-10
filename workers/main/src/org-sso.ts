@@ -9,6 +9,8 @@ export type OidcEmailClaim = "email" | "preferred_username";
 
 export interface OrgSsoConfig {
   enabled: boolean;
+  require_sso?: boolean;
+  connection_tested_at?: number;
   connection_id: string;
   protocol: "oidc";
   issuer: string;
@@ -26,6 +28,8 @@ export interface OrgSsoConfig {
 
 export interface OrgSsoPublicConfig {
   enabled: boolean;
+  require_sso: boolean;
+  connection_tested: boolean;
   connection_id: string;
   protocol: "oidc";
   issuer: string;
@@ -167,6 +171,8 @@ export function buildOrgSsoPublicConfig(
   const origin = new URL(appOrigin).origin;
   return {
     enabled: config.enabled,
+    require_sso: config.require_sso === true,
+    connection_tested: Boolean(config.connection_tested_at),
     connection_id: config.connection_id,
     protocol: "oidc",
     issuer: config.issuer,
@@ -184,31 +190,72 @@ export function buildOrgSsoPublicConfig(
   };
 }
 
+export interface OrgSsoSession {
+  auth_source?: string | null;
+  user_id?: string | null;
+  org_id?: string | null;
+  user_email?: string | null;
+  expires_at?: number | null;
+  sso_connection_id?: string | null;
+  sso_config_version?: number | null;
+}
+
+export function matchesOrgSsoSession(
+  session: OrgSsoSession | null,
+  orgId: string,
+  config: OrgSsoConfig,
+): boolean {
+  return Boolean(
+    config.enabled &&
+      session?.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE &&
+      session.org_id === orgId &&
+      session.sso_connection_id &&
+      session.sso_connection_id === config.connection_id &&
+      session.sso_config_version &&
+      session.sso_config_version === config.config_version &&
+      typeof session.expires_at === "number" &&
+      Number.isFinite(session.expires_at) &&
+      session.expires_at > Date.now() &&
+      session.user_email &&
+      isEmailAllowedForOrgSso(session.user_email, config.email_domains),
+  );
+}
+
+/** Check a browser credential against the target org's current policy.
+ * Callers must authenticate the credential and separately authorize membership and resource access.
+ */
+export async function checkOrgSsoRequirement(
+  env: { ORG: DurableObjectNamespace<OrgDO> },
+  session: OrgSsoSession | null,
+  orgId: string,
+): Promise<"allowed" | "sso_required"> {
+  if (!orgId) return "allowed";
+  const config = await env.ORG.get(env.ORG.idFromName(orgId)).getSsoConfig();
+  return config?.require_sso === true && !matchesOrgSsoSession(session, orgId, config)
+    ? "sso_required"
+    : "allowed";
+}
+
+/** Prefer a membership usable with the ordinary credential that was just issued. */
+export async function selectOrdinaryLoginOrg<T extends { org_id: string }>(
+  env: { ORG: DurableObjectNamespace<OrgDO> },
+  memberships: readonly [T, ...T[]],
+): Promise<T> {
+  if (memberships.length === 1) return memberships[0];
+  for (const membership of memberships) {
+    if (await checkOrgSsoRequirement(env, null, membership.org_id) === "allowed") return membership;
+  }
+  // A user who only belongs to SSO organizations receives the SSO prompt on entry.
+  return memberships[0];
+}
+
 /** Revalidate revocable local constraints without contacting the IdP on every request. */
 export async function validateOrgSsoSession(
   env: { ORG: DurableObjectNamespace<OrgDO> },
-  session: {
-    auth_source?: string | null;
-    user_id?: string | null;
-    org_id?: string | null;
-    user_email?: string | null;
-    expires_at?: number | null;
-    sso_connection_id?: string | null;
-    sso_config_version?: number | null;
-  },
+  session: OrgSsoSession,
 ): Promise<boolean> {
   if (session.auth_source !== ENTERPRISE_OIDC_AUTH_SOURCE) return true;
-  if (
-    !session.org_id ||
-    !session.user_email ||
-    !session.sso_connection_id ||
-    !session.sso_config_version ||
-    typeof session.expires_at !== "number" ||
-    !Number.isFinite(session.expires_at) ||
-    session.expires_at <= Date.now()
-  ) {
-    return false;
-  }
+  if (!session.org_id || !session.expires_at || session.expires_at <= Date.now()) return false;
   const orgStub = env.ORG.get(env.ORG.idFromName(session.org_id));
   const [org, config, member] = await Promise.all([
     orgStub.getInfo(),
@@ -217,10 +264,8 @@ export async function validateOrgSsoSession(
   ]);
   return Boolean(
     org?.billing_status === "enterprise" &&
-      config?.enabled &&
-      config.connection_id === session.sso_connection_id &&
-      config.config_version === session.sso_config_version &&
+      config &&
       member &&
-      isEmailAllowedForOrgSso(session.user_email, config.email_domains),
+      matchesOrgSsoSession(session, session.org_id, config),
   );
 }

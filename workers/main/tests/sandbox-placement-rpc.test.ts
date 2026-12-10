@@ -13,8 +13,8 @@ const testEnv = env as unknown as { PROJECT_BUILD_SANDBOX: DurableObjectNamespac
 
 describe("followSandboxGeneration over real DO RPC", () => {
   it("calls methods on a real stub, follows a relocation, and is not a thenable", async () => {
-    const orgId = `rpc-${crypto.randomUUID()}`;
-    const sandbox = getProjectBuildSandbox(testEnv, orgId) as unknown as ProjectBuildContainer;
+    const workspaceId = `rpc-${crypto.randomUUID()}-g3`;
+    const sandbox = getProjectBuildSandbox(testEnv, workspaceId) as unknown as ProjectBuildContainer;
     expect(await Promise.resolve(sandbox)).toBe(sandbox);
 
     // Generation 0 is current: the call runs there.
@@ -24,7 +24,7 @@ describe("followSandboxGeneration over real DO RPC", () => {
     expect(result).toEqual({ generation: 1, rotated: true, limited: false });
 
     // Generation 0 now refuses, over real RPC, with the error the proxy follows.
-    const base = projectBuildSandboxKey(orgId);
+    const base = projectBuildSandboxKey(workspaceId);
     const old = testEnv.PROJECT_BUILD_SANDBOX.getByName(base);
     const refused = await old.noteBuildSessionActivity(1_000).then(
       () => null,
@@ -33,7 +33,7 @@ describe("followSandboxGeneration over real DO RPC", () => {
     expect(String(refused)).toContain("SandboxRelocatedError: the sandbox moved to generation 1");
 
     // A fresh routed stub lands on generation 1.
-    await (getProjectBuildSandbox(testEnv, orgId) as unknown as ProjectBuildContainer).noteBuildSessionActivity(1_000);
+    await (getProjectBuildSandbox(testEnv, workspaceId) as unknown as ProjectBuildContainer).noteBuildSessionActivity(1_000);
     const current = testEnv.PROJECT_BUILD_SANDBOX.getByName(sandboxGenerationName(base, 1));
     await expect(current.noteBuildSessionActivity(1_000)).resolves.toBeUndefined();
   });

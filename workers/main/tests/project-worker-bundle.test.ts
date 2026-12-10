@@ -3,9 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 import { collectWorkerBundleFromSandbox, findUnexportedDurableObjectClasses, type ProjectBuildSandboxLike } from "../src/project-worker-bundle";
 import type { ProjectWorkerBundle } from "../src/project-worker-bundle";
 
-function fakeBundleSandbox(files: Map<string, string>): ProjectBuildSandboxLike {
+function fakeBundleSandbox(files: Map<string, string>, links = new Map<string, string>()): ProjectBuildSandboxLike {
   return {
-    exec: vi.fn(async () => ({ success: true, exitCode: 0 })),
+    exec: vi.fn(async () => ({ success: true, exitCode: 0, stdout: "", stderr: "", timedOut: false })),
+    realPath: vi.fn(async path => {
+      for (const [link, target] of links) {
+        if (path === link || path.startsWith(link + "/")) path = target + path.slice(link.length);
+      }
+      return files.has(path) || [...files.keys(), ...links.keys()].some(file => file.startsWith(path + "/")) ? path : null;
+    }),
     mkdir: vi.fn(async () => undefined),
     writeFile: vi.fn(async () => undefined),
     readFile: vi.fn(async (path: string) => {
@@ -81,6 +87,44 @@ describe("collectWorkerBundleFromSandbox", () => {
     expect(new TextDecoder().decode(await cssAsset.read())).toBe("body{}");
     expect(readFileBytesPaths(sandbox)).toContain("/workspace/demo/build/client/assets/app.css");
     expect(readFilePaths(sandbox)).not.toContain("/workspace/demo/build/client/assets/app.css");
+  });
+
+  it.each([
+    ["../../..", "", "Build assets directory"],
+    ["../client", "/workspace/demo/build/client", "Build assets directory"],
+    ["../client", "/workspace/demo/build", "Build output directory"],
+    ["../client", "/workspace/demo/build/server/wrangler.json", "Build manifest"],
+  ])("refuses output outside the project (%s, %s)", async (directory, link, label) => {
+    const files = new Map([
+      ["/workspace/demo/build/server/wrangler.json", JSON.stringify({ main: "index.js", assets: { directory } })],
+      ["/workspace/demo/build/server/index.js", "export default {}"],
+      ["/workspace/demo-other/server/index.js", "other"],
+    ]);
+    const sandbox = fakeBundleSandbox(files, link ? new Map([[link, "/workspace/demo-other"]]) : undefined);
+    await expect(collectWorkerBundleFromSandbox(sandbox, "/workspace/demo")).rejects.toThrow(label + " must be inside the project:");
+    expect(readFileBytesPaths(sandbox).every(path => path.startsWith("/workspace/demo/"))).toBe(true);
+  });
+
+  it("refuses a workdir that is itself a symlink", async () => {
+    const other = "/workspace/demo-other";
+    const sandbox = fakeBundleSandbox(new Map([
+      [other + "/build/server/wrangler.json", JSON.stringify({ main: "index.js" })],
+      [other + "/build/server/index.js", "other"],
+    ]), new Map([["/workspace/demo", other]]));
+    await expect(collectWorkerBundleFromSandbox(sandbox, "/workspace/demo")).rejects.toThrow();
+    expect(readFileBytesPaths(sandbox)).toEqual([]);
+  });
+
+  it("resolves assets relative to the lexical server path and reads in-project links", async () => {
+    const root = "/workspace/demo";
+    const sandbox = fakeBundleSandbox(new Map([
+      [root + "/out/wrangler.json", JSON.stringify({ main: "index.js", assets: "../client" })],
+      [root + "/out/index.js", "worker"],
+      [root + "/static/.well-known/info", "info"],
+    ]), new Map([[root + "/build/server", root + "/out"], [root + "/build/client", root + "/static"]]));
+    const bundle = await collectWorkerBundleFromSandbox(sandbox, root);
+    expect(bundle.assets.map(file => file.path)).toEqual([".well-known/info"]);
+    expect(new TextDecoder().decode(await bundle.assets[0].read())).toBe("info");
   });
 
   it("converts wrangler durable object config into upload bindings", async () => {

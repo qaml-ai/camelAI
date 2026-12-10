@@ -25,6 +25,7 @@ vi.mock("../src/direct-dispatch-deploy", async (importOriginal) => ({
 
 import { __testing, type CodeModeToolsProps } from "../src/code-mode-tools";
 import { deployWorkerModulesDirect } from "../src/direct-dispatch-deploy";
+import { runProjectBuild, type ProjectBuildResult } from "../src/project-build-service";
 import { ProjectFilesystemClient } from "../src/workspace-filesystem-do";
 
 const { CodeModeToolsExecutor } = __testing;
@@ -42,7 +43,7 @@ function binding(props: Partial<CodeModeToolsProps> = {}, overrides: Record<stri
 afterEach(() => vi.restoreAllMocks());
 
 describe("threadless code-mode tools", () => {
-  it("returns a successful deploy without looking up or recording a preview", async () => {
+  function deployFixture() {
     const snapshot = vi.spyOn(ProjectFilesystemClient.prototype, "createSourceSnapshot")
       .mockResolvedValue({ id: "snapshot-1", fileCount: 1, totalBytes: 20 } as never);
     const getWorkerScript = vi.fn();
@@ -59,7 +60,21 @@ describe("threadless code-mode tools", () => {
       appUrlForScriptName: vi.fn(async () => "https://demo.camelai.app"),
       localDeployReachabilityWarnings: () => [],
     });
+    return { instance, snapshot, getWorkerScript, upsertThreadPreviewTarget };
+  }
 
+  it("addresses distinct workspace containers within one org", () => {
+    const getByName = vi.fn(() => ({}));
+    for (const workspaceId of ["One", "Two"]) {
+      const instance = binding({ workspaceId }, { env: { PROJECT_BUILD_SANDBOX: { getByName } } });
+      instance["projectBuildSandbox"]();
+    }
+    expect(getByName.mock.calls).toEqual([["ws-One"], ["ws-Two"]]);
+    expect(() => binding({ workspaceId: "" })["projectBuildSandbox"]()).toThrow("Project builds require workspace scope");
+  });
+
+  it("returns a successful deploy without looking up or recording a preview", async () => {
+    const { instance, snapshot, getWorkerScript, upsertThreadPreviewTarget } = deployFixture();
     await expect(instance.callTool("deploy_project", { project: "demo" })).resolves.toMatchObject({
       success: true, project: "demo", url: "https://demo.camelai.app",
       preview: { skipped: "no_thread" }, message: "Deployed at https://demo.camelai.app",
@@ -68,6 +83,18 @@ describe("threadless code-mode tools", () => {
     expect(deployWorkerModulesDirect).toHaveBeenCalled();
     expect(getWorkerScript).not.toHaveBeenCalled();
     expect(upsertThreadPreviewTarget).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("warns about a lockfile conflict on success (dry_run=%s)", async dryRun => {
+    const { instance } = deployFixture();
+    vi.mocked(runProjectBuild).mockResolvedValueOnce({
+      success: true, workdir: "/build", lockfilePersisted: false, lockfileConflict: true,
+    } as ProjectBuildResult);
+    await expect(instance.callTool("deploy_project", { project: "demo", dry_run: dryRun })).resolves.toMatchObject({
+      success: true,
+      warnings: ["bun.lock changed during the build and was not overwritten."],
+      ...(dryRun && { dryRun: true, lockfileConflict: true }),
+    });
   });
 
   it("returns a successful notebook run without reading or recording a preview", async () => {

@@ -3,12 +3,17 @@ import { mapWithConcurrency } from "../../../src/lib/map-with-concurrency";
 import { base64ToBytes } from "./base64-codec.js";
 import { sha256Hex } from "./sha256.js";
 import type {
+  ProjectFilesystemClient,
   WorkspaceFileStoreLike,
   WorkspaceListEntry,
 } from "./workspace-filesystem-do.js";
 import type { ProjectBuildSandboxLike } from "./project-worker-bundle.js";
 
+export type ProjectBuildFileStore = WorkspaceFileStoreLike & Pick<ProjectFilesystemClient, "writeFileIfUnchanged">;
+
 export const PROJECT_BUILD_ROOT = "/workspace";
+/** Files a build or dependency install writes back to the project. */
+const WRITEBACK_PATHS = new Set(["package.json", "bun.lock"]);
 /**
  * Bound for the source materialize exec (archive check, stale-file removal,
  * extract). It had none, so a hung command held the build until the tool's
@@ -99,9 +104,9 @@ export async function collectProjectSourceFiles(
     const previous = previousFiles?.get(relativePath);
     const metadataMatches = previous?.modifiedAt != null &&
       previous.size === entry.size && previous.modifiedAt === entry.modifiedAt;
-    // Always re-read executable source for admission checks. Large unchanged
-    // data/assets can safely reuse the prior content hash and avoid an R2 read.
-    return !metadataMatches || shouldReadBuildSourceForValidation(relativePath);
+    // Validation and writeback need fresh bytes. Same-size edits within one
+    // second can match the previous manifest's metadata.
+    return !metadataMatches || WRITEBACK_PATHS.has(relativePath) || shouldReadBuildSourceForValidation(relativePath);
   });
 
   const readStartedAt = Date.now();
@@ -138,6 +143,9 @@ export async function collectProjectSourceFiles(
     };
   }).sort((a, b) => a.path.localeCompare(b.path));
   const changedFiles = hashedFiles.filter((file) => {
+    // The command can rewrite these in the workdir; always resend them so
+    // it starts from the bytes their writeback hashes describe.
+    if (WRITEBACK_PATHS.has(file.path)) return true;
     const previous = previousFiles?.get(file.path);
     return !previous || previous.size !== file.bytes.byteLength || previous.sha256 !== file.sha256;
   }).map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 }));

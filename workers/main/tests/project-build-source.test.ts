@@ -184,8 +184,31 @@ describe("project build source owner", () => {
     expect(files.readFile).toHaveBeenCalledWith("/package.json");
     expect(files.readFile).toHaveBeenCalledWith("/src/index.ts");
     expect(files.readFile).not.toHaveBeenCalledWith("/public/data.json");
-    expect(collected.changedFiles.map((file) => file.path)).toEqual(["src/index.ts"]);
+    // package.json is resent every time: the command may have rewritten it in the workdir.
+    expect(collected.changedFiles.map((file) => file.path)).toEqual(["package.json", "src/index.ts"]);
     expect(collected.totalBytes).toBe(baseline.totalBytes);
+  });
+
+  it("re-reads and resends writeback files even when the warm manifest matches", async () => {
+    const contents = {
+      "/package.json": { content: JSON.stringify({ scripts: { build: "vite build" } }) },
+      "/bun.lock": { content: "lock-v1" },
+      "/src/index.ts": { content: "export const value = 1;" },
+    };
+    const baseline = await collectProjectSourceFiles(fakeFiles(contents));
+    // Same size and modified time as the manifest, different bytes: a
+    // same-length edit within the store's one-second timestamp.
+    const files = fakeFiles({ ...contents, "/bun.lock": { content: "lock-v2" } });
+    const sandbox = {
+      readFile: vi.fn(async () => ({ content: JSON.stringify({ schemaVersion: 2, files: baseline.entries }) })),
+    } as unknown as ProjectBuildSandboxLike;
+
+    const collected = await collectProjectSourceFiles(files, { sandbox, workdir: "/workspace/demo" });
+
+    expect(files.readFile).toHaveBeenCalledWith("/bun.lock");
+    const lock = collected.entries.find((entry) => entry.path === "bun.lock")!;
+    expect(lock.sha256).not.toBe(baseline.entries.find((entry) => entry.path === "bun.lock")!.sha256);
+    expect(collected.changedFiles.map((file) => file.path).sort()).toEqual(["bun.lock", "package.json"]);
   });
 
   it("owns package and Durable Object SQLite source admission", () => {

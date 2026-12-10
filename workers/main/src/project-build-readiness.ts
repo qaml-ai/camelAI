@@ -1,4 +1,4 @@
-// Boot-aware readiness gate for the per-org build container
+// Boot-aware readiness gate for the per-workspace build container
 // (ProjectBuildContainer).
 //
 // The build container stops after its idle window, and starting it again takes

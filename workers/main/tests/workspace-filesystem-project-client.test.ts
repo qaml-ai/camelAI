@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
+import { sha256Hex } from "../src/sha256";
 
 import {
   __testing,
   ProjectFilesystemClient,
+  type WorkspaceFilesystemEnv,
   WorkspaceFilesystemClient,
 } from "../src/workspace-filesystem-do";
 
@@ -87,6 +89,92 @@ describe("ProjectFilesystemClient", () => {
   it("uses a distinct R2 prefix for project source blobs", () => {
     expect(__testing.fileStoreR2Prefix("workspace", "do-123")).toBe("workspace-fs/do-123");
     expect(__testing.fileStoreR2Prefix("project", "do-123")).toBe("project-fs/do-123");
+  });
+
+  it("waits for an exclusive project mutation (restore, recursive delete) before comparing", async () => {
+    const bindings = env as unknown as WorkspaceFilesystemEnv;
+    const id = crypto.randomUUID();
+    const client = new ProjectFilesystemClient(bindings, id);
+    await client.writeFile("/bun.lock", "base");
+    await runInDurableObject(bindings.WORKSPACE_FS.getByName(id), async instance => {
+      let writeback: Promise<unknown> | undefined;
+      await instance["mutationGates"].project.run("exclusive", async () => {
+        writeback = instance.projectWriteFileIfUnchanged("/bun.lock", "build", await sha256Hex("base"));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        // A restore holding the gate replaces the file the build read.
+        await instance["projectWorkspace"].writeFile("/bun.lock", "restored");
+      });
+      expect(await writeback).toMatchObject({ success: false, code: "ECONFLICT" });
+    });
+    expect(await client.readFile("/bun.lock")).toMatchObject({ content: "restored" });
+  });
+
+  it("compares current bytes before creating or updating a file", async () => {
+    const client = new ProjectFilesystemClient(env as never, crypto.randomUUID());
+    const base = await sha256Hex("base");
+    const conflict = { success: false, code: "ECONFLICT" };
+    expect(await client.writeFileIfUnchanged("/file", "base", base)).toMatchObject(conflict);
+    expect(await client.writeFileIfUnchanged("/file", "base", null)).toEqual({ success: true, written: true });
+    expect(await client.writeFileIfUnchanged("/file", "new", null)).toMatchObject(conflict);
+    expect(await client.writeFileIfUnchanged("/file", "new", base)).toEqual({ success: true, written: true });
+    expect(await client.writeFileIfUnchanged("/file", "new", base)).toEqual({ success: true, written: false });
+    expect(await client.writeFileIfUnchanged("/file", "stale", base)).toMatchObject(conflict);
+    expect(await client.readFile("/file")).toMatchObject({ content: "new" });
+  });
+
+  it("writes through a package.json link and preserves a concurrent edit to its target", async () => {
+    const bindings = env as unknown as WorkspaceFilesystemEnv;
+    const id = crypto.randomUUID();
+    const client = new ProjectFilesystemClient(bindings, id);
+    const stub = bindings.WORKSPACE_FS.getByName(id);
+    await client.writeFile("/config/package.json", "{}");
+    await runInDurableObject(stub, async instance => {
+      await instance["projectWorkspace"].symlink("config/package.json", "/package.json");
+      await instance["projectWorkspace"].symlink("package.json", "/config/alias.json");
+    });
+    const base = await sha256Hex("{}");
+    const updated = '{"name":"updated"}';
+    expect(await client.writeFileIfUnchanged("/package.json", updated, base)).toEqual({ success: true, written: true });
+    expect(await client.readFile("/config/package.json")).toMatchObject({ content: updated });
+    await runInDurableObject(stub, async instance => {
+      expect(await instance["projectWorkspace"].readlink("/package.json")).toBe("config/package.json");
+    });
+    await client.writeFile("/config/package.json", '{"name":"edited"}');
+    expect(await client.writeFileIfUnchanged("/package.json", "{}", await sha256Hex(updated)))
+      .toMatchObject({ success: false, code: "ECONFLICT" });
+    expect(await client.readFile("/config/package.json")).toMatchObject({ content: '{"name":"edited"}' });
+    expect(await client.writeFileIfUnchanged("/config/alias.json", updated, await sha256Hex('{"name":"edited"}')))
+      .toEqual({ success: true, written: true });
+    expect(await client.readFile("/config/package.json")).toMatchObject({ content: updated });
+  });
+
+  it("resolves link targets with the store's paths, not the /workspace alias", async () => {
+    const bindings = env as unknown as WorkspaceFilesystemEnv;
+    const id = crypto.randomUUID();
+    const client = new ProjectFilesystemClient(bindings, id);
+    const stub = bindings.WORKSPACE_FS.getByName(id);
+    await runInDurableObject(stub, async instance => {
+      await instance["projectWorkspace"].writeFile("/workspace/package.json", "{}");
+      await instance["projectWorkspace"].symlink("workspace/package.json", "/package.json");
+    });
+    expect(await client.writeFileIfUnchanged("/package.json", '{"name":"updated"}', await sha256Hex("{}")))
+      .toEqual({ success: true, written: true });
+    await runInDurableObject(stub, async instance => {
+      const bytes = await instance["projectWorkspace"].readFileBytes("/workspace/package.json");
+      expect(new TextDecoder().decode(bytes!)).toBe('{"name":"updated"}');
+      expect(await instance["projectWorkspace"].readlink("/package.json")).toBe("workspace/package.json");
+    });
+  });
+
+  it("returns a conflict for a symlink loop", async () => {
+    const bindings = env as unknown as WorkspaceFilesystemEnv;
+    const id = crypto.randomUUID();
+    const client = new ProjectFilesystemClient(bindings, id);
+    await runInDurableObject(bindings.WORKSPACE_FS.getByName(id), async instance => {
+      await instance["projectWorkspace"].symlink("b", "/a");
+      await instance["projectWorkspace"].symlink("a", "/b");
+    });
+    expect(await client.writeFileIfUnchanged("/a", "new", null)).toMatchObject({ success: false, code: "ECONFLICT" });
   });
 
   it("serializes concurrent edits in the owning file Durable Object", async () => {

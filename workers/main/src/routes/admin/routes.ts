@@ -693,8 +693,6 @@ routes.post(
 
 const ProjectBuildVerifyBodySchema = z.object({
   project: z.string().min(1),
-  /** Org owning the workspace; keys the per-org build sandbox container. */
-  org_id: z.string().min(1),
   timeout_ms: z.number().int().positive().max(600_000).optional(),
 });
 
@@ -734,7 +732,7 @@ routes.post(
       return c.json({ error: "PROJECT_BUILD_SANDBOX container binding is not configured" }, 400);
     }
 
-    const sandbox = getProjectBuildSandbox(c.env, body.org_id);
+    const sandbox = getProjectBuildSandbox(c.env, workspaceId);
 
     // Gated exactly like deploy_project: this route drives the same container,
     // and an ungated admin repro on a stopped container reports a

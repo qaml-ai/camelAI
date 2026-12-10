@@ -38,7 +38,7 @@ const encoder = new TextEncoder();
 
 interface FakeRun {
   exitCode?: number;
-  stdout?: string;
+  stdout?: string | ArrayBuffer;
   stderr?: string;
   /** Pretend the command took this long (drives the elapsed-time check). */
   delayMs?: number;
@@ -66,7 +66,7 @@ function fakeProcess(run: FakeRun, pid: number): ExecProcess {
     exitCode,
     output: async () => ({
       exitCode: await exitCode,
-      stdout: encoder.encode(run.stdout ?? "").buffer as ArrayBuffer,
+      stdout: run.stdout instanceof ArrayBuffer ? run.stdout : encoder.encode(run.stdout ?? "").buffer as ArrayBuffer,
       stderr: encoder.encode(run.stderr ?? "").buffer as ArrayBuffer,
     }),
     kill: vi.fn(),
@@ -127,7 +127,7 @@ function fakeState(container: unknown, stored: Record<string, unknown> = {}) {
     storage,
     ctx: {
       container,
-      id: { name: "org-acme", toString: () => "id" },
+      id: { name: "ws-Acme", toString: () => "id" },
       storage: {
         get: vi.fn(async (key: string) => storage.get(key)),
         put: vi.fn(async (key: string, value: unknown) => {
@@ -430,6 +430,32 @@ describe("ProjectBuildContainer files", () => {
     expect(files.mkdir).toHaveBeenCalledWith("/workspace/a/b", { recursive: true });
   });
 
+  it("uses realpath -e and requires an absolute result", async () => {
+    const { container, execCalls } = fakeContainer({ handler: argv => ({ stdout: argv[3] + "\n" }) });
+    const { sandbox } = createSandbox({ container });
+    expect(await sandbox.realPath("/workspace/test")).toBe("/workspace/test");
+    expect(execCalls[0].argv).toEqual(["realpath", "-e", "--", "/workspace/test"]);
+    expect(await sandbox.realPath("/workspace/test \t\n")).toBe("/workspace/test \t\n");
+    await expect(sandbox.realPath("relative")).rejects.toThrow("non-absolute path");
+  });
+
+  it("distinguishes a missing real path from an unexpected error", async () => {
+    const { container } = fakeContainer({ handler: argv => ({
+      exitCode: argv[3] === "/missing" ? 1 : 7, stderr: "No such file or directory",
+    }) });
+    const { sandbox } = createSandbox({ container });
+    expect(await sandbox.realPath("/missing")).toBeNull();
+    await expect(sandbox.realPath("/error")).rejects.toThrow("exit 7");
+  });
+
+  it.each(["realPath", "listFiles"] as const)("rejects a malformed UTF-8 file name from %s", async method => {
+    const prefix = encoder.encode(method === "realPath" ? "/workspace/" : "f\t1\t");
+    const stdout = Uint8Array.of(...prefix, 0xff, method === "realPath" ? 10 : 0).buffer;
+    const { container } = fakeContainer({ handler: () => ({ stdout }) });
+    const { sandbox } = createSandbox({ container });
+    await expect(sandbox[method]("/workspace")).rejects.toThrow("Build output has a file name that is not valid UTF-8");
+  });
+
   it("lists files with one find, recursive or not", async () => {
     const listing = [
       "d\t4096\tassets",
@@ -482,7 +508,7 @@ describe("ProjectBuildContainer files", () => {
       "/workspace/demo/build/client/index.html": "<html></html>",
     });
     const { container } = fakeContainer({
-      handler: (argv) => argv[1] === "/workspace/demo/build/server"
+      handler: (argv) => argv[0] === "realpath" ? { stdout: argv[3] } : argv[1] === "/workspace/demo/build/server"
         ? { stdout: `f\t${manifest.length}\twrangler.json\0f\t18\tindex.js\0` }
         : { stdout: "f\t13\tindex.html\0" },
     });
@@ -497,13 +523,24 @@ describe("ProjectBuildContainer files", () => {
 });
 
 describe("getProjectBuildSandbox", () => {
-  it("addresses the org's container by its sandbox key", async () => {
+  it.each([
+    ["ws-Acme_2-g1", "Acme_2"],
+    ["ws.002000e1007200650061002d00670033-g2", " área-g3"],
+    ["ws.d800", "\uD800"],
+    ["ws.fffd", "�"],
+  ])("decodes the workspace scope from %s", (name, expected) => {
+    const { sandbox, state } = createSandbox();
+    state.ctx.id.name = name;
+    expect(sandbox["workspaceId"]).toBe(expected);
+  });
+
+  it("addresses the workspace's container by its sandbox key", async () => {
     const namespace = {
       getByName: vi.fn((name: string) => ({ exec: async () => ({ name }) })),
     };
-    const stub = getProjectBuildSandbox({ PROJECT_BUILD_SANDBOX: namespace } as unknown as Env, "Org_123");
-    expect(namespace.getByName).toHaveBeenCalledWith("org-org-123");
-    expect(await stub.exec("true")).toEqual({ name: "org-org-123" });
+    const stub = getProjectBuildSandbox({ PROJECT_BUILD_SANDBOX: namespace } as unknown as Env, "Workspace_123");
+    expect(namespace.getByName).toHaveBeenCalledWith("ws-Workspace_123");
+    expect(await stub.exec("true")).toEqual({ name: "ws-Workspace_123" });
   });
 
   it("fails clearly when the binding is missing", () => {

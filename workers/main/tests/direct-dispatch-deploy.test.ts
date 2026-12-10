@@ -210,6 +210,12 @@ describe("deployWorkerModulesDirect", () => {
     },
     modules: [{ name: "index.js", contentType: "application/javascript+module", content: "export class Guestbook {}; export default {};" }],
   };
+  const expected = {
+    orgId: identity.orgId,
+    orgSlug: identity.orgSlug,
+    workspaceId: identity.workspaceId,
+    scriptName: request.scriptName,
+  };
 
   it("publishes a Dynamic Worker bundle and scoped bindings without a Cloudflare API call", async () => {
     const { environment, fetcher, r2 } = dynamicEnv();
@@ -416,7 +422,7 @@ describe("deployWorkerModulesDirect", () => {
     }, { assertDeployAllowed });
     const result = await rollbackWorkerDeployFromArtifactCache(environment, {
       artifactCacheKey: original.sideEffects.artifactCacheKey!, hostname: request.hostname,
-      expected: { orgId: identity.orgId, workspaceId: identity.workspaceId, scriptName: request.scriptName }, threadId: "rollback-thread",
+      expected, threadId: "rollback-thread",
     }, { assertDeployAllowed, fetcher: fetcher as typeof fetch });
     expect(result).toMatchObject({ success: true, result: { source: "dynamic" }, sideEffects: { artifactCacheKey: original.sideEffects.artifactCacheKey, threadId: "rollback-thread" } });
     expect(result.sideEffects.dynamicBundle!.bundle_r2_key).toBe(original.sideEffects.dynamicBundle!.bundle_r2_key);
@@ -426,12 +432,57 @@ describe("deployWorkerModulesDirect", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it.each(["orgId", "workspaceId", "scriptName"] as const)("refuses rollback for mismatched %s", async (field) => {
-    const { environment, fetcher } = dynamicEnv();
+  it.each([
+    "user-data/workspace-1/bucket/artifact.json",
+    "deploy-artifacts/org-1/workspace-10/project-1/guestbook--acme/v1.json",
+  ])("refuses rollback from %s before reading or writing storage", async (artifactCacheKey) => {
+    const { environment, r2 } = dynamicEnv();
     const original = await deployWorkerModulesDirect(environment, request, { assertDeployAllowed });
+    r2.set(artifactCacheKey, r2.get(original.sideEffects.artifactCacheKey!)!);
+    vi.clearAllMocks();
+
+    await expect(rollbackWorkerDeployFromArtifactCache(environment, {
+      artifactCacheKey, hostname: request.hostname, expected,
+    }, { assertDeployAllowed })).rejects.toThrow("Deploy artifact cache belongs to a different workspace");
+    expect(environment.R2_BUCKET.get).not.toHaveBeenCalled();
+    expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
+    expect(environment.APP_KV.put).not.toHaveBeenCalled();
+  });
+
+  it("reads assets and publishes the rollback under the authorized dispatch name", async () => {
+    const { environment, r2, kv } = dynamicEnv();
+    const original = await deployWorkerModulesDirect(environment, {
+      ...request, identity: { ...identity, orgSlug: "previous" },
+      metadata: { ...request.metadata, assets: { binding: "ASSETS" } }, assets: [lazyAsset("index.html", "original")],
+    }, { assertDeployAllowed });
+    const manifest = JSON.parse(kv.get(selfhostAssetsKey(original.dispatchScriptName))!);
+    const hash = manifest.manifest["index.html"].hash;
+    const oldBlob = selfhostAssetObjectKey(original.dispatchScriptName, hash);
+    const authorizedBlob = selfhostAssetObjectKey("guestbook--acme", hash);
+    const rollback = () => rollbackWorkerDeployFromArtifactCache(environment, {
+      artifactCacheKey: original.sideEffects.artifactCacheKey!, hostname: request.hostname, expected,
+    }, { assertDeployAllowed });
+
+    await expect(rollback()).rejects.toThrow("Deploy artifact asset blob not found: index.html");
+    expect(environment.R2_BUCKET.get).toHaveBeenCalledWith(authorizedBlob);
+
+    r2.set(authorizedBlob, r2.get(oldBlob)!);
+    const result = await rollback();
+    expect(result).toMatchObject({ success: true, dispatchScriptName: "guestbook--acme" });
+    expect(environment.R2_BUCKET.get).not.toHaveBeenCalledWith(expect.stringContaining(`selfhost-assets/${original.dispatchScriptName}/`));
+  });
+
+  it.each(["orgId", "workspaceId", "scriptName"] as const)("refuses rollback for mismatched record %s", async (field) => {
+    const { environment, fetcher, r2 } = dynamicEnv();
+    const original = await deployWorkerModulesDirect(environment, request, { assertDeployAllowed });
+    const artifactCacheKey = original.sideEffects.artifactCacheKey!;
+    const record = JSON.parse(new TextDecoder().decode(r2.get(artifactCacheKey)!));
+    if (field === "scriptName") record.scriptName = "different";
+    else record.identity[field] = "different";
+    r2.set(artifactCacheKey, new TextEncoder().encode(JSON.stringify(record)));
     vi.mocked(environment.R2_BUCKET.put).mockClear();
     await expect(rollbackWorkerDeployFromArtifactCache(environment, {
-      artifactCacheKey: original.sideEffects.artifactCacheKey!, hostname: request.hostname, expected: { [field]: "different" },
+      artifactCacheKey, hostname: request.hostname, expected,
     }, { assertDeployAllowed, fetcher: fetcher as typeof fetch })).rejects.toThrow("different");
     expect(environment.R2_BUCKET.put).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();

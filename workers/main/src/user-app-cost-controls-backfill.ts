@@ -85,6 +85,11 @@ export async function backfillUserAppCostControls(
   });
   if (decision.action === "skip") return skipped(decision.reason);
   const state = guardState!;
+  const scriptPrefix = `${state.script_name}--`;
+  if (!dispatchScriptName.startsWith(scriptPrefix) || dispatchScriptName.length === scriptPrefix.length) {
+    throw new Error(`Dispatch name '${dispatchScriptName}' does not match guard state for '${state.script_name}'`);
+  }
+  const orgSlug = dispatchScriptName.slice(scriptPrefix.length);
   const artifactCacheKey = state.artifact_cache_key!;
 
   let hostname = "camelai.dev";
@@ -96,7 +101,7 @@ export async function backfillUserAppCostControls(
     deploy = await rollbackWorkerDeployFromArtifactCache(env, {
       artifactCacheKey,
       hostname,
-      expected: { orgId: state.org_id, workspaceId: state.workspace_id, scriptName: state.script_name },
+      expected: { orgId: state.org_id, orgSlug, workspaceId: state.workspace_id, scriptName: state.script_name },
     }, {
       assertDeployAllowed: options.assertDeployAllowed,
       fetcher,

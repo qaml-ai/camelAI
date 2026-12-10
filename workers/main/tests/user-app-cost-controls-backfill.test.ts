@@ -111,6 +111,17 @@ describe.sequential("backfillUserAppCostControls", () => {
     expect(await db.prepare("SELECT 1 FROM app_usage_guard_leases WHERE name = ?").bind(`app-operation:${appId}`).first()).toBeNull();
   });
 
+  it("refuses a dispatch name that does not match the guard state's script name", async () => {
+    await seedGuardState();
+    await db.prepare("UPDATE app_usage_guard_state SET script_name = 'other' WHERE app_id = ?").bind(appId).run();
+    const environment = backfillEnv();
+    const fetcher = cloudflareApi({ settings: { bindings: [doBinding] } });
+    await expect(backfillUserAppCostControls(environment, dispatchScriptName, {
+      assertDeployAllowed, fetcher: fetcher as unknown as typeof fetch,
+    })).rejects.toThrow("does not match guard state");
+    expect(environment.R2_BUCKET.get).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["already-applied", { settings: { limits: { cpu_ms: 15_000 }, bindings: [doBinding] }, entrypoint: "__camelai_entry.js" }],
     ["quarantined", { settings: { bindings: [doBinding, { type: "plain_text", name: "CAMELAI_USAGE_GUARD_QUARANTINE", text: "v1" }] } }],

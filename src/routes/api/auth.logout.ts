@@ -6,6 +6,8 @@ import type { ProxyAuthEnv } from '../../../workers/main/src/helpers/proxy-auth-
 import type { UserDO } from '../../../workers/main/src/auth';
 import { ENTERPRISE_OIDC_AUTH_SOURCE } from '../../../workers/main/src/signed-session';
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
+import { TAB_USER_HEADER } from '@/lib/tab-workspace';
+import { tabUserChanged } from '@/lib/tab-workspace.server';
 
 export const loader = actionOnlyLoader('POST');
 
@@ -18,6 +20,10 @@ export async function action({ request, context }: Route.ActionArgs) {
   try {
     const env = getEnv(context);
     const session = await getSignedSessionFromRequest(request, env.TOKEN_SIGNING_SECRET);
+    const renderedUser = request.headers.get(TAB_USER_HEADER);
+    if (session && renderedUser && renderedUser !== session.user_id) {
+      return tabUserChanged();
+    }
     // Reverse-proxy sessions (Cloudflare Access, Pomerium) must also be signed
     // out at the proxy, otherwise it silently re-logs the user back in.
     const proxyProvider = providerForAuthSource(session?.auth_source);

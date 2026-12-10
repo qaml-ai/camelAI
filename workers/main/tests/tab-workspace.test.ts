@@ -136,11 +136,11 @@ it("checks the rendered account on writes in both auth stacks, including cookie-
   await expect(requireAuthContext(request("PATCH", "previous-user"), context as never)).rejects.toMatchObject({ status: 409 });
 });
 
-it("allows signup, password login and logout with a stale rendered account", async () => {
+it("allows signup and password login with a stale rendered account", async () => {
   const { bindings, headers } = await setup();
   const context = { cloudflare: { env: { ...bindings, NEXTJS_ENV: "development" } } };
   const credentials = { email: `stale-pin-${crypto.randomUUID()}@example.com`, password: "test-password" };
-  for (const [name, action] of [["signup", signup], ["login", login], ["logout", logout]] as const) {
+  for (const [name, action] of [["signup", signup], ["login", login]] as const) {
     const request = new Request(`https://camelai.dev/api/auth/${name}`, {
       method: "POST", headers: { ...headers, [TAB_USER_HEADER]: "previous-user", "Content-Type": "application/json" },
       body: JSON.stringify(credentials),
@@ -150,6 +150,21 @@ it("allows signup, password login and logout with a stale rendered account", asy
     expect(await response.json()).toMatchObject({ success: true });
     expect(response.headers.get("Set-Cookie")).toBeTruthy();
   }
+});
+
+it("preserves the signed session when logout comes from a different rendered account", async () => {
+  const { bindings, context, headers, userId } = await setup();
+  const request = new Request("https://camelai.dev/api/auth/logout", {
+    method: "POST", headers: {
+      Cookie: `__Host-chiridion_session_v3=${headers["X-Chiridion-Session-Id"]}`,
+      [TAB_USER_HEADER]: "previous-user",
+    },
+  });
+  const response = await logout({ request, context } as never);
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ code: "tab_user_changed" });
+  expect(response.headers.has("Set-Cookie")).toBe(false);
+  expect(await bindings.USER.getByName(userId).getSessionInvalidatedAt()).toBeNull();
 });
 
 it("authorizes a runtime request with a matching cookie pin in the thread RPC", async () => {

@@ -5479,7 +5479,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return true;
   }
 
-  async acceptInvitation(
+  async acceptInvitationAtomic(
     invitationId: string,
     userId: string,
     normalizedEmail: string,

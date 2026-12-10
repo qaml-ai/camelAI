@@ -69,6 +69,24 @@ describe('useLogout', () => {
     expect(result.current.error).toBeUndefined();
   });
 
+  it('reloads a stale account tab without reporting a logout error', async () => {
+    const { useLogout } = await import('@/hooks/use-auth-actions');
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+    try {
+      mockFetch.mockResolvedValue(Response.json({ code: 'tab_user_changed' }, { status: 409 }));
+      const { result } = renderHook(useLogout);
+      await act(() => result.current.logout());
+
+      expect(reload).toHaveBeenCalledOnce();
+      expect(result.current.error).toBeUndefined();
+      expect(mockNavigate).not.toHaveBeenCalled();
+      expect(announceAccountChange).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('should report isLoggingOut while the request is pending', async () => {
     const { useLogout } = await import('@/hooks/use-auth-actions');
     let resolveLogout!: (value: unknown) => void;

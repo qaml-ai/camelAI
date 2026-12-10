@@ -17,7 +17,7 @@ describe("PUT /api/threads/:id/preview", () => {
     request: new Request("https://camelai.test/api/threads/t1/preview", { method: "PUT", body }),
     context: {}, params: { id: "t1" },
   } as never);
-  it.each(["{", "null", "[]", "42", "{}", '{"tabs":{}}'])("rejects %s before replacing the saved preview", async body => {
+  it.each(["{", "null", "[]", "42", "{}", '{"tabs":{}}', '{"tabs":[null]}'])("rejects %s before replacing the saved preview", async body => {
     const response = await put(body);
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: "Invalid preview state" });
@@ -26,6 +26,11 @@ describe("PUT /api/threads/:id/preview", () => {
   it("accepts an explicit empty tab list", async () => {
     expect((await put('{"tabs":[]}')).status).toBe(200);
     expect(setThreadUiState).toHaveBeenCalledWith("t1", expect.objectContaining({ tabs: [] }));
+  });
+  it("keeps valid tabs when the list also contains a malformed entry", async () => {
+    const tab = { kind: "app", scriptName: "shop", isPublic: false };
+    expect((await put(JSON.stringify({ tabs: [null, tab] }))).status).toBe(200);
+    expect(setThreadUiState).toHaveBeenCalledWith("t1", { tabs: [tab], activeTabId: "app:shop" });
   });
 });
 

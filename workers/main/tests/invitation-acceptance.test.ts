@@ -27,7 +27,7 @@ describe("invitation acceptance", () => {
       );
     });
 
-    expect(await org.acceptInvitation(invite.id, userId, email)).toMatchObject({ addedMember: true, role: "admin" });
+    expect(await org.acceptInvitationAtomic(invite.id, userId, email)).toMatchObject({ addedMember: true, role: "admin" });
     expect(await org.getWorkspaceAccess(restricted, userId)).toBe("none");
     expect(await org.getWorkspaceAccess(allowed, userId)).toBe("full");
     expect(await org.getInvitation(invite.id)).toBeNull();
@@ -39,7 +39,7 @@ describe("invitation acceptance", () => {
     await org.addMember(userId, "member", owner);
     await org.setWorkspaceAccess(allowed, userId, "none", owner);
 
-    expect(await org.acceptInvitation(invite.id, userId, email)).toMatchObject({ addedMember: false, role: "admin" });
+    expect(await org.acceptInvitationAtomic(invite.id, userId, email)).toMatchObject({ addedMember: false, role: "admin" });
     expect(await org.getMember(userId)).toMatchObject({ role: "admin" });
     expect(await org.getWorkspaceAccess(restricted, userId)).toBe("full");
     expect(await org.getWorkspaceAccess(allowed, userId)).toBe("none");
@@ -48,7 +48,7 @@ describe("invitation acceptance", () => {
   it("refuses a different email inside OrgDO and leaves the invitation available", async () => {
     const { org, invite } = await invitationFixture();
     const userId = crypto.randomUUID();
-    expect(await org.acceptInvitation(invite.id, userId, "different@example.com")).toBeNull();
+    expect(await org.acceptInvitationAtomic(invite.id, userId, "different@example.com")).toBeNull();
     expect(await org.getMember(userId)).toBeNull();
     expect(await org.getInvitation(invite.id)).toMatchObject({ id: invite.id });
   });

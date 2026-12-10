@@ -1,4 +1,5 @@
 import { mintDoRpcCapability } from "../../../../src/lib/do-rpc-capability";
+import type { LlmModel } from "../../../../src/types";
 import { env } from "cloudflare:test";
 import { describe, it } from "vitest";
 
@@ -30,6 +31,7 @@ import { runRuntimeEval } from "./runtime-eval";
 // create_integration is a direct tool and requires the workspace admin's confirmation.
 
 type IntegrationEvalEnv = TestEnv & EvalModelEnv & EvalSignalEnv & {
+  EVAL_MODEL?: LlmModel;
   RUN_AGENT_EVALS?: string;
 };
 
@@ -77,6 +79,9 @@ describe("integration create agent eval", () => {
         userEmail: `integration-eval-${suffix}@example.com`,
         messageSource: "eval",
         timeoutMs: SESSION_TIMEOUT_MS,
+        answerInput: ({ message }) => message?.startsWith("Add the connection")
+          ? { action: "accept", content: {} }
+          : { action: "decline" },
         message: [
           "Add a remote MCP server integration to this workspace directly — do NOT prompt me to set it up interactively.",
           `Use integration type "${INTEGRATION_TYPE}", name it exactly "${INTEGRATION_NAME}",`,

@@ -701,9 +701,14 @@ export async function action({ request, context }: Route.ActionArgs) {
   const formData = await formDataPromise;
   const intent = formData.get("intent");
   const creatingThread = intent === "createThread" || intent === "createThreadAndStart";
-  if (creatingThread || formData.has("scopeOrgId") || formData.has("scopeWorkspaceId")) {
+  if (formData.has("scopeOrgId") || formData.has("scopeWorkspaceId")) {
     const stale = staleScopeResponse(formData, { orgId, workspaceId });
     if (stale) return Response.json(stale.data, stale.init ?? undefined);
+  } else if (creatingThread) {
+    return Response.json({
+      error: "Not sent. This page is out of date. Copy your message, then reload and try again.",
+      code: "stale_scope",
+    }, { status: 409 });
   }
   recordChatCreateThreadStage(
     env,

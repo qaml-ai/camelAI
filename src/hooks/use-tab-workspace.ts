@@ -3,6 +3,14 @@ import { workspaceLandingDestination } from "@/lib/workspace-location";
 import { useEffect, useRef } from "react";
 import { setTabUser, setTabWorkspace } from "@/lib/tab-workspace.client";
 
+export function useTabUserFromLoader(data: object, userId: string | null | undefined) {
+  const lastData = useRef<object | null>(null);
+  if (typeof window !== "undefined" && lastData.current !== data) {
+    lastData.current = data;
+    setTabUser(userId ?? null);
+  }
+}
+
 export function useTabWorkspaceFromLoader(
   data: object,
   orgId: string | null | undefined,

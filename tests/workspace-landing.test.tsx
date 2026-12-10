@@ -1,9 +1,10 @@
 import { render, waitFor } from "@testing-library/react";
-import { createBrowserRouter, RouterProvider } from "react-router";
+import { createBrowserRouter, createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it } from "vitest";
 import { useTabWorkspaceFromLoader } from "@/hooks/use-tab-workspace";
 import { getTabUser, getTabWorkspace, setTabUser, setTabWorkspace } from "@/lib/tab-workspace.client";
 import { workspaceLandingDestination } from "@/lib/workspace-location";
+import InviteLayout from "@/routes/_invite";
 
 const loaderData = { workspaceId: "workspace-A" };
 function Landing() {
@@ -37,4 +38,17 @@ it("retains chat location on hydration and clears the old target when switching"
   models.searchParams.set("modelWorkspaceId", "editing");
   expect(workspaceLandingDestination(models)).toBe("/settings/organization/models?scope=ws&modelWorkspaceId=editing");
   expect(workspaceLandingDestination(models, true)).toBe("/settings/organization/models");
+});
+
+it.each(["invitee", null])("pins only the invitation layout's rendered user (%s) before rendering its child", userId => {
+  setTabUser("previous-user");
+  setTabWorkspace("org-A", "workspace-A");
+  const router = createMemoryRouter([{
+    id: "invite", Component: InviteLayout,
+    children: [{ index: true, Component: () => <span>{getTabUser() ?? "signed out"}</span> }],
+  }], { hydrationData: { loaderData: { invite: { user: userId && { id: userId } } } } });
+  const view = render(<RouterProvider router={router} />);
+  expect(view.getByText(userId ?? "signed out")).toBeInTheDocument();
+  expect(getTabWorkspace()).toEqual({ orgId: "org-A", workspaceId: "workspace-A" });
+  router.dispose();
 });

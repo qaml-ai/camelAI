@@ -99,17 +99,31 @@ describe("SignupDO", () => {
     expect(await stub.completePasswordSignup({ ...input, password: "wrong" })).toEqual({ status: "exists" });
   });
 
-  it("recognizes a legacy completion by its email mapping", async () => {
-    const { input, stub, first, org } = await completedSignup("legacy");
+  it.each(["admin", "removed"])("repairs a legacy signup according to its current membership (%s)", async role => {
+    const { input, stub, first, org, user } = await completedSignup("legacy");
     await runInDurableObject(stub, (_instance, state) => {
       const record = state.storage.kv.get<Record<string, unknown>>("password_signup")!;
       delete record.completedAt;
       state.storage.kv.put("password_signup", record);
     });
     await org.setWorkspaceAccess(first.workspaceId, first.userId, "none", first.userId);
+    const successor = crypto.randomUUID();
+    await org.updateBillingState({ billing_plan: "enterprise", billing_status: "enterprise" });
+    await org.addMember(successor, "admin", first.userId);
+    await org.transferOwnership(first.userId, successor);
+    if (role === "removed") await org.removeMember(first.userId, successor);
+    await user.removeOrg(first.orgId);
 
+    expect(await stub.completePasswordSignup({ ...input, password: "wrong" })).toEqual({ status: "exists" });
+    expect(await user.hasOrg(first.orgId)).toBe(false);
     expect(await stub.completePasswordSignup(input)).toMatchObject({ status: "completed" });
+    expect(await user.getOrgs()).toEqual(role === "removed" ? [] : [
+      expect.objectContaining({ org_id: first.orgId, role: "admin", last_workspace_id: null }),
+    ]);
+    expect((await org.getMember(first.userId))?.role ?? null).toBe(role === "removed" ? null : "admin");
     expect(await org.getWorkspaceAccess(first.workspaceId, first.userId)).toBe("none");
+    const state = await runInDurableObject(stub, (_instance, state) => state.storage.kv.get("password_signup"));
+    expect(state).toMatchObject({ completedAt: expect.any(Number) });
   });
 
   it("finishes interrupted provisioning before marking the attempt complete", async () => {

@@ -11,7 +11,7 @@ function buildEnv(options: {
   const orgStub = {
     getInvitation: vi.fn(async () => options.invitation),
     getInfo: vi.fn(async () => options.orgInfo),
-    acceptInvitation: vi.fn(async () => options.acceptResult ?? true),
+    acceptInvitationAtomic: vi.fn(async () => options.acceptResult ?? true),
   };
 
   const userStub = {
@@ -110,6 +110,6 @@ describe("auth-do invitations", () => {
       archivedOrg.id,
       "inv-1",
     )).rejects.toMatchObject({ status: 403 });
-    expect(orgStub.acceptInvitation).not.toHaveBeenCalled();
+    expect(orgStub.acceptInvitationAtomic).not.toHaveBeenCalled();
   });
 });

@@ -12,6 +12,22 @@ export function announceAccountChange() {
   accountChannel()?.postMessage({ type: "account-changed" });
 }
 
+export function useAnnounceRenderedAccount(userId: string | undefined) {
+  useEffect(() => {
+    if (typeof window === "undefined" || !userId) return;
+    let previous: string | null;
+    try {
+      const key = "camelai:last-account";
+      previous = window.localStorage.getItem(key);
+      if (previous === userId) return;
+      window.localStorage.setItem(key, userId);
+    } catch {
+      return;
+    }
+    if (previous !== null) announceAccountChange();
+  }, [userId]);
+}
+
 export function useReloadOnAccountChange() {
   useEffect(() => {
     const channel = accountChannel();

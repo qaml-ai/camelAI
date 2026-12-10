@@ -94,6 +94,11 @@ export class SignupDO extends DurableObject<SignupEnv> {
       const user = await userStub.getProfile();
       if (!user) throw new Error("signup_profile_missing");
       if (state.completedAt == null) {
+        const orgStub = this.env.ORG.get(this.env.ORG.idFromName(state.orgId));
+        const member = await orgStub.getMember(state.userId);
+        if (member && !await userStub.hasOrg(state.orgId)) {
+          await userStub.ensureOrg(state.orgId, member.role, null);
+        }
         this.ctx.storage.kv.put(SIGNUP_STATE_KEY, { ...state, completedAt: Date.now() });
       }
       return { status: "completed", userId: state.userId, user };

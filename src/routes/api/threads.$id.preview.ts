@@ -39,6 +39,9 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
     return Response.json({ error: "Invalid preview state" }, { status: 400 });
   }
   const preview = normalizePreviewTabs(body.tabs, body.activeTabId, threadContext.workspaceId, threadContext.threadId);
+  if (body.tabs.length > 0 && preview.tabs.length === 0) {
+    return Response.json({ error: "Invalid preview state" }, { status: 400 });
+  }
   const saved = await org.setThreadUiState(threadContext.threadId, preview);
   return Response.json({ previewVersion: saved?.previewVersion ?? null });
 }

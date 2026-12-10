@@ -22,6 +22,17 @@ describe('safe redirects', () => {
 });
 
 describe('auth redirect navigation', () => {
+  it('renders the verified-email login page for an authenticated user and keeps the invitation destination', async () => {
+    const target = '/invitations/org/invite';
+    const url = new URL('https://camelai.dev/login?emailVerified=1');
+    url.searchParams.set('redirect', target);
+    await expect(authLayoutLoader({ request: new Request(url) } as Parameters<typeof authLayoutLoader>[0]))
+      .resolves.toEqual({ redirectTo: target });
+    url.pathname = '/signup';
+    await expect(authLayoutLoader({ request: new Request(url) } as Parameters<typeof authLayoutLoader>[0]))
+      .rejects.toMatchObject({ status: 302 });
+  });
+
   it.each(['/auth/worker?state=one', '/api/admin/oauth/authorize?client_id=one', '/auth', '/api#section'])(
     'uses a document request for %j', (path) => {
       expect(requiresDocumentNavigation(path)).toBe(true);

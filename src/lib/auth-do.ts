@@ -1654,7 +1654,7 @@ export async function acceptInvitation(
   if (profile?.email_verified_at == null || !invitation) return null;
   const email = profile.email.trim().toLowerCase();
   if (email !== invitation.email.toLowerCase()) return null;
-  const acceptedInvitation = await orgStub.acceptInvitation(
+  const acceptedInvitation = await orgStub.acceptInvitationAtomic(
     invitationId,
     userId,
     email,

@@ -1601,7 +1601,8 @@ export async function handleWorkerRequest(
       const result = await withAppAccessTimeout(check(canRedirectToAuth), APP_SESSION_VALIDATION_TIMEOUT_MS);
       if (result.allowed) {
         const authorized = { workspaceId: result.workspaceId, appInstanceId: result.appInstanceId };
-        return dispatchPrivate(authorized, async () => (await check(false)).allowed);
+        // A session with an absolute expiry (SSO) ends its responses then, not at the next recheck.
+        return dispatchPrivate(authorized, async () => (await check(false)).allowed, result.expiresAt ?? Infinity);
       }
       if (result.reason === 'instance_changed') {
         record('member', result.reason);

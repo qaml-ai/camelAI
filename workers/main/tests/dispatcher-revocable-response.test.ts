@@ -48,16 +48,31 @@ describe('revocable public responses', () => {
   it('relays a gzip download byte-for-byte under the lease, leaving its length to the runtime', async () => {
     const compressed = await new Response(new Blob(['a'.repeat(4096)]).stream().pipeThrough(new CompressionStream('gzip'))).bytes();
     const response = new Response(compressed, {
-      headers: { 'Content-Encoding': 'gzip', 'Content-Length': String(compressed.byteLength) },
+      headers: {
+        'Content-Encoding': 'gzip', 'Content-Length': String(compressed.byteLength), ETag: '"v1"',
+        'Content-Digest': 'sha-256=:abc=:', 'Repr-Digest': 'sha-256=:def=:',
+      },
       encodeBody: 'manual',
     });
     const result = makeRevocablePublicResponse(response, async () => true);
     expect(result).not.toBe(response);
     expect(result.headers.get('Content-Encoding')).toBe('gzip');
-    // The runtime encodes what it is given, so the encoded length is its to set.
+    // The runtime encodes what it is given, so the encoded length is its to set,
+    // digests of the encoded bytes go, and the ETag is weak so no resume splices encodings.
     expect(result.headers.get('Content-Length')).toBeNull();
+    expect(result.headers.has('Content-Digest')).toBe(false);
+    expect(result.headers.get('Repr-Digest')).toBe('sha-256=:def=:');
+    expect(result.headers.get('ETag')).toBe('W/"v1"');
     expect(await result.bytes()).toEqual(compressed);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a strong ETag and digests on a body it relays unencoded', async () => {
+    const response = new Response('plain', { headers: { 'Content-Length': '5', ETag: '"v1"', 'Content-Digest': 'sha-256=:x=:' } });
+    const result = makeRevocablePublicResponse(response, async () => true);
+    expect(result.headers.get('ETag')).toBe('"v1"');
+    expect(result.headers.get('Content-Digest')).toBe('sha-256=:x=:');
+    expect(await result.text()).toBe('plain');
   });
 
   it.each([
@@ -97,11 +112,11 @@ describe('revocable public responses', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('passes a compressed range through untouched', async () => {
+  it.each(['application/octet-stream', 'text/event-stream'])('passes a compressed %s range through untouched', async contentType => {
     // Relaying reads (decodes) a body, and a slice of a gzip stream is not decodable on its own.
     const gzipSlice = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x99, 0x42, 0x07, 0x13]);
     const response = new Response(gzipSlice, { status: 206, encodeBody: 'manual', headers: {
-      'Content-Encoding': 'gzip', 'Content-Length': '8', 'Content-Range': 'bytes 100-107/900',
+      'Content-Encoding': 'gzip', 'Content-Length': '8', 'Content-Range': 'bytes 100-107/900', 'Content-Type': contentType,
     } });
     expect(makeRevocablePublicResponse(response, async () => false, { recheckMs })).toBe(response);
     expect(vi.getTimerCount()).toBe(0);

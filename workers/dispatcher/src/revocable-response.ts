@@ -55,7 +55,7 @@ export function makeRevocableResponse(
   const encoded = encoding !== undefined && encoding !== '' && encoding !== 'identity';
   // Reading a body back decodes it, and a range of an encoded representation is
   // not decodable on its own: a compressed partial response passes untouched.
-  if (!upstream && !eventStream && status === 206 && encoded) return response;
+  if (!upstream && status === 206 && encoded) return response;
 
   let lastConfirmed = confirmedAt ?? now();
   let pending: Promise<void> | undefined;
@@ -162,5 +162,13 @@ export function makeRevocableResponse(
   // A reconnect can end an event stream before an upstream's declared length.
   const streamHeaders = new Headers(headers);
   if (!keepLength) streamHeaders.delete('Content-Length');
+  if (encoded) {
+    // The runtime re-encodes what it relays, so the encoded bytes can differ
+    // from the app's: drop digests of those bytes and weaken a strong ETag (as
+    // a recompressing CDN does), so no client resumes a range against them.
+    for (const name of ['Content-Digest', 'Digest', 'Content-MD5']) streamHeaders.delete(name);
+    const etag = streamHeaders.get('ETag');
+    if (etag && !/^W\//i.test(etag)) streamHeaders.set('ETag', `W/${etag}`);
+  }
   return new Response(stream.readable, { status, statusText, headers: streamHeaders });
 }

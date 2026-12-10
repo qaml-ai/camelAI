@@ -22,10 +22,13 @@ export interface AppBinding {
   expectedInstanceId: string | null;
 }
 
-/** Admission of a dispatcher session cookie: validateWorkerSessionForApp for the session it names. */
+/**
+ * Admission of a dispatcher session cookie: validateWorkerSessionForApp for
+ * the session it names, plus that session's absolute expiry (SSO sessions).
+ */
 export async function checkMemberAdmission(
   env: PrivateAccessEnv, app: AppBinding, sessionId: string, deleteInvalid: boolean,
-): Promise<WorkerSessionAppAccess> {
+): Promise<WorkerSessionAppAccess & { expiresAt?: number | null }> {
   const session = await getDispatcherSession(env.SESSIONS, sessionId, { deleteInvalid });
   if (!session || session.org_id !== app.orgId || session.app_origin !== app.origin) {
     return { allowed: false, reason: 'invalid_session' };
@@ -34,7 +37,7 @@ export async function checkMemberAdmission(
   if (!access.allowed && access.reason === 'invalid_session' && deleteInvalid) {
     await destroyDispatcherSession(env.SESSIONS, sessionId);
   }
-  return access;
+  return access.allowed ? { ...access, expiresAt: session.expires_at } : access;
 }
 
 /**

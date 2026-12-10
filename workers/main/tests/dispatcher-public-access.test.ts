@@ -662,6 +662,25 @@ describe('dispatcher public visibility', () => {
     expect(app.appFetch).not.toHaveBeenCalled();
   });
 
+  it('ends a member download when the session itself expires, before the next recheck', async () => {
+    const app = fixture(false, false);
+    const cancel = vi.fn();
+    app.env.SESSIONS.get.mockResolvedValue({
+      org_id: 'org-1', user_id: 'member', security_version: 1, created_at: Date.now(), expires_at: Date.now() + 1_000,
+      app_origin: 'https://' + app.input.dispatchScriptName + '.camelai.app',
+    } as never);
+    app.appFetch.mockResolvedValue(new Response(new ReadableStream({ cancel }), { headers: { 'Content-Length': '10' } }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      const response = await app.request('/', { Cookie: DISPATCHER_SESSION_COOKIE + '=member', Accept: 'application/json' });
+      expect(response.headers.get('Content-Length')).toBe('10');
+      const ended = expect(response.body!.getReader().read()).rejects.toThrow('Access to this app ended');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await ended;
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('withholds a preview response whose token expired while the app answered', async () => {
     const app = fixture(false, false);
     const { token } = await mintAppPreviewToken(app.env.TOKEN_SIGNING_SECRET, {

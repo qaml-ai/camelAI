@@ -6,6 +6,7 @@ vi.mock("../workers/main/src/workspace-filesystem-do", () => ({
   WorkspaceFilesystemClient: class {
     resolveCodeProject = workspace.resolveCodeProject;
     acquireCodeArchiveLease = workspace.acquireCodeArchiveLease;
+    renewCodeArchiveLease = workspace.renewCodeArchiveLease;
     releaseCodeArchiveLease = workspace.releaseCodeArchiveLease;
   },
   ProjectFilesystemClient: class {
@@ -32,7 +33,7 @@ import { loader as archive } from "@/routes/api/workspaces.$id.projects.$project
 import { loader as app } from "@/routes/api/workspaces.$id.apps.$scriptName.project";
 import { loader as raw } from "@/routes/api/workspaces.$id.projects.$project.code.raw";
 
-const workspace = { resolveCodeProject: vi.fn(), acquireCodeArchiveLease: vi.fn(), releaseCodeArchiveLease: vi.fn() };
+const workspace = { resolveCodeProject: vi.fn(), acquireCodeArchiveLease: vi.fn(), renewCodeArchiveLease: vi.fn(), releaseCodeArchiveLease: vi.fn() };
 const project = { projectWriteCodeFile: vi.fn(), projectCodeTree: vi.fn(), projectReadCodeFile: vi.fn(), projectCodeArchive: vi.fn(), projectReadCodeFileStream: vi.fn() };
 const writeDataPoint = vi.fn();
 const context = { cloudflare: { env: {
@@ -331,6 +332,47 @@ describe("project code saves", () => {
 });
 
 describe("project ZIP and deployed app lookup", () => {
+  it("serves HEAD with GET's headers after resolving access and the project, without starting an export", async () => {
+    const head = await archive(args("?by=id", { method: "HEAD" }));
+    expect(requireWorkspaceAccess).toHaveBeenCalledOnce();
+    expect(workspace.resolveCodeProject).toHaveBeenCalledExactlyOnceWith(params.project, { byId: true });
+    expect(head.status).toBe(200);
+    expect(head.body).toBeNull();
+    expect(workspace.acquireCodeArchiveLease).not.toHaveBeenCalled();
+    expect(project.projectCodeArchive).not.toHaveBeenCalled();
+    expect(writeDataPoint).not.toHaveBeenCalled();
+    project.projectCodeArchive.mockResolvedValue({ ok: true, stream: new Response("zip").body, fileCount: 1, totalBytes: 3 });
+    const get = await archive(args("?by=id"));
+    expect([...head.headers]).toEqual([...get.headers]);
+    await get.body!.cancel();
+  });
+
+  it("keeps the lease alive during twelve minutes of reads and renews at most once per minute", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      let expiresAt = Date.now() + 600_000;
+      workspace.renewCodeArchiveLease.mockImplementation(async (id: string) => {
+        expect(id).toBe("lease");
+        expiresAt = Date.now() + 600_000;
+      });
+      const stream = new ReadableStream({ pull(controller) { controller.enqueue(Uint8Array.of(1)); } });
+      project.projectCodeArchive.mockResolvedValue({ ok: true, stream, fileCount: 1, totalBytes: 24 });
+      const reader = (await archive(args())).body!.getReader();
+      for (let i = 0; i < 24; i++) {
+        vi.advanceTimersByTime(30_000);
+        expect(Date.now()).toBeLessThan(expiresAt);
+        expect((await reader.read()).done).toBe(false);
+        expect(workspace.renewCodeArchiveLease).toHaveBeenCalledTimes(Math.floor((i + 1) / 2));
+      }
+      expect(workspace.releaseCodeArchiveLease).not.toHaveBeenCalled();
+      expect(waitUntil).toHaveBeenCalledTimes(12);
+      await reader.cancel();
+      expect(workspace.releaseCodeArchiveLease).toHaveBeenCalledExactlyOnceWith("lease");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refuses a capped export before the walk", async () => {
     workspace.acquireCodeArchiveLease.mockResolvedValue({ ok: false });
     const res = await archive(args());

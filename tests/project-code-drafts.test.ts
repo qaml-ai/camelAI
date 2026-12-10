@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearAllCodeDrafts, clearCodeDraft, codeDraftEpoch, loadCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
+import { clearAllCodeDrafts, clearCodeDraft, codeDraftEpoch, loadCodeDraft, onCodeDraftsCleared, saveCodeDraft } from "@/lib/project-code-drafts";
 
 const location = { userId: "user", workspaceId: "w", projectId: "p", createdAt: "2026-10-01", path: "/src/App.tsx" };
 const draft = { content: "edit", baseVersion: "v1" };
+const marker = "camelai:code-drafts:cleared-at";
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   window.sessionStorage.clear();
+  window.localStorage.removeItem(marker);
 });
 
 describe("code drafts", () => {
@@ -35,10 +37,43 @@ describe("code drafts", () => {
     const before = codeDraftEpoch();
     saveCodeDraft(location, draft);
     clearAllCodeDrafts();
+    expect(Number(localStorage.getItem(marker))).toBeGreaterThan(0);
     saveCodeDraft(location, draft, before);
     expect(sessionStorage.length).toBe(0);
     saveCodeDraft(location, draft);
     expect(loadCodeDraft(location)).toMatchObject(draft);
+  });
+  it.each(["load", "flush", "storage event"])("drops stored and pending drafts on the first %s after a missed broadcast", action => {
+    clearAllCodeDrafts();
+    saveCodeDraft(location, draft);
+    const before = codeDraftEpoch();
+    const cleared = vi.fn();
+    const unsubscribe = onCodeDraftsCleared(cleared);
+    try {
+      const value = String(Number(localStorage.getItem(marker)) + 1);
+      localStorage.setItem(marker, value); // Another tab logged out while this one was suspended.
+      if (action === "load") expect(loadCodeDraft(location)).toBeNull();
+      if (action === "flush") saveCodeDraft(location, draft, before);
+      if (action === "storage event") window.dispatchEvent(new StorageEvent("storage", { key: marker, newValue: value }));
+      expect(cleared).toHaveBeenCalledOnce();
+      expect(codeDraftEpoch()).toBe(before + 1);
+      saveCodeDraft(location, draft, before);
+      expect(sessionStorage.length).toBe(0);
+      saveCodeDraft(location, draft);
+      expect(loadCodeDraft(location)).toMatchObject(draft);
+    } finally {
+      unsubscribe();
+    }
+  });
+  it("discards pre-logout session storage on a fresh document after visiting another origin", async () => {
+    clearAllCodeDrafts();
+    saveCodeDraft(location, draft);
+    localStorage.setItem(marker, String(Number(localStorage.getItem(marker)) + 1));
+    vi.stubGlobal("BroadcastChannel", undefined);
+    vi.resetModules();
+    const reloaded = await import("@/lib/project-code-drafts");
+    expect(reloaded.loadCodeDraft(location)).toBeNull();
+    expect(sessionStorage.length).toBe(0);
   });
   it("isolates drafts across project recreation with the same id and path", () => {
     saveCodeDraft(location, draft);

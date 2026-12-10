@@ -686,6 +686,16 @@ describe("project code", () => {
     }
   });
 
+  it("preserves R2 objects when moving their directory into its own parent", async () => {
+    const { id } = fixture();
+    const key = `org/${id}/user-outputs/reports/nested/file.txt`;
+    await env.R2_BUCKET.put(key, "keep");
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { orgId: "org", workspaceId: id } } as never);
+    await expect(tools.callTool("move", { source: { location: "r2", path: "outputs/reports/" },
+      destination: { location: "r2", path: "outputs" }, deleteSource: true })).rejects.toThrow(/equal or descendant/);
+    expect(await (await env.R2_BUCKET.get(key))?.text()).toBe("keep");
+  });
+
   it("keeps an edited source and a newly created file when moving a directory", async () => {
     const { workspace, id } = fixture();
     const record = await workspace.createProject({ name: "demo", description: "Move test" });
@@ -756,6 +766,28 @@ describe("project code", () => {
     });
   });
 
+  it("extends an existing lease from renewal time and never recreates a released lease", async () => {
+    const { stub, workspace } = fixture();
+    const lease = await workspace.acquireCodeArchiveLease({ projectId: "a", userId: "one" });
+    if (!lease.ok) throw new Error("Expected a lease");
+    await runInDurableObject(stub, async (_, state) => {
+      state.storage.sql.exec("UPDATE code_archive_leases SET expires_at_ms = ? WHERE id = ?", Date.now() + 1_000, lease.leaseId);
+    });
+    const now = Date.now();
+    await workspace.renewCodeArchiveLease(lease.leaseId);
+    await runInDurableObject(stub, async (_, state) => {
+      const { expires_at_ms } = state.storage.sql.exec<{ expires_at_ms: number }>(
+        "SELECT expires_at_ms FROM code_archive_leases WHERE id = ?", lease.leaseId).one();
+      expect(expires_at_ms).toBeGreaterThanOrEqual(now + 600_000);
+      expect(expires_at_ms).toBeLessThanOrEqual(Date.now() + 600_000);
+    });
+    await workspace.releaseCodeArchiveLease(lease.leaseId);
+    await workspace.renewCodeArchiveLease(lease.leaseId);
+    await runInDurableObject(stub, async (_, state) => {
+      expect(state.storage.sql.exec("SELECT id FROM code_archive_leases").toArray()).toEqual([]);
+    });
+  });
+
   it("resolves registry ids before names, includes clones, and leaves unprovisioned records untouched", async () => {
     const { stub, workspace } = fixture();
     const createdAt = "2026-11-01T00:00:00.000Z";
@@ -774,6 +806,8 @@ describe("project code", () => {
     expect(await byId("proj-a")).toEqual({ id: "proj-a", name: "My App", createdAt });
     expect(await byName("MY App")).toEqual(await byId("proj-a"));
     expect(await byName("PROJ-C")).toEqual(await byId("proj-c"));
+    expect(await byName(" 資料 ")).toEqual(await byId("proj-c"));
+    expect(await byName("映像")).toBeNull();
     expect(await byName("Copy")).toEqual(await byId("proj-b"));
     expect(await byName("absent")).toBeNull();
     for (const ref of ["PROJ-A", "my app"]) expect(await workspace.findProject(ref)).toEqual({ id: "proj-a", name: "My App", createdAt });

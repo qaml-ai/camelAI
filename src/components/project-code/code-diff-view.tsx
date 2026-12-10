@@ -5,6 +5,8 @@ import { cn } from "@/lib/utils";
 const MAX_LINES = 20_000;
 const MAX_ROWS = 5_000;
 const MAX_WORD_PAIRS = 2_000;
+const WORD_DIFF_BUDGET_MS = 150;
+const MAX_WORD_SEGMENTS = 20_000;
 
 function tooManyLines(text: string) {
   let lines = 1;
@@ -34,17 +36,27 @@ function lineRuns(latest: string, mine: string) {
     return { ...change, lines };
   });
   let wordPairs = 0;
+  let segmentsLeft = MAX_WORD_SEGMENTS;
+  const deadline = performance.now() + WORD_DIFF_BUDGET_MS;
   for (const [i, removed] of runs.entries()) {
     const added = runs[i + 1];
     if (!removed.removed || !added?.added || removed.lines.length !== added.lines.length) continue;
-    for (let n = 0; n < removed.lines.length && wordPairs < MAX_WORD_PAIRS; n++) {
+    for (let n = 0; n < removed.lines.length; n++) {
+      if (wordPairs === MAX_WORD_PAIRS || !segmentsLeft) return runs;
       const line = removed.lines[n];
       const next = added.lines[n];
       if (line.text.length > 1_000 || next.text.length > 1_000) continue;
+      const timeout = deadline - performance.now();
+      if (timeout <= 0) return runs;
       wordPairs++;
-      const words = diffWordsWithSpace(line.text, next.text);
-      line.segments = words.filter((word) => !word.added);
-      next.segments = words.filter((word) => !word.removed);
+      const words = diffWordsWithSpace(line.text, next.text, { timeout });
+      if (!words) return runs;
+      const left = words.filter((word) => !word.added);
+      const right = words.filter((word) => !word.removed);
+      segmentsLeft -= left.length + right.length;
+      if (segmentsLeft < 0) return runs;
+      line.segments = left;
+      next.segments = right;
     }
   }
   return runs;

@@ -7,6 +7,7 @@ import { type AuthEnv } from '@/lib/auth-helpers';
 import { getWorkspaceAccessContext } from '@/lib/auth-do';
 import type { WorkspaceAccessLevel } from '../../../workers/main/src/workspace';
 import { ENTERPRISE_OIDC_AUTH_SOURCE } from '../../../workers/main/src/signed-session';
+import { normalizeWorkspaceRoutePath as normalizeWorkspacePath } from '../../../workers/main/src/workspace-path';
 import type {
   WorkspaceFilesystemClient,
   WorkspaceListResponse as DoWorkspaceListResponse,
@@ -220,28 +221,7 @@ export function hasNormalizableWhitespace(input: string): boolean {
   return NORMALIZABLE_WHITESPACE.test(input);
 }
 
-/**
- * Normalize a workspace path, preventing directory traversal attacks.
- */
-export function normalizeWorkspacePath(input?: string | null): string {
-  if (!input) return '/';
-  let raw = input.trim();
-  if (!raw.startsWith('/')) raw = `/${raw}`;
-
-  const segments: string[] = [];
-  for (const part of raw.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (segments.length === 0) {
-        throw new Error('Path escapes workspace root');
-      }
-      segments.pop();
-      continue;
-    }
-    segments.push(part);
-  }
-  return `/${segments.join('/')}`;
-}
+export { normalizeWorkspacePath };
 
 /**
  * Convert a workspace-relative path to an absolute container path.

@@ -59,7 +59,7 @@ import {
 } from "@/lib/project-code";
 import { useOptionalAuthData } from "@/hooks/use-auth-data";
 import {
-  clearCodeDraft, clearLocalCodeDrafts, codeDraftEpoch, loadCodeDraft,
+  checkForMissedDraftClear, clearCodeDraft, clearLocalCodeDrafts, codeDraftEpoch, loadCodeDraft,
   onCodeDraftsCleared, purgeCodeDraftsExcept, saveCodeDraft,
 } from "@/lib/project-code-drafts";
 import { cn } from "@/lib/utils";
@@ -445,6 +445,7 @@ function ProjectCodeSession({
   };
 
   async function save(reviewedFile?: CodeTextFile): Promise<boolean> {
+    if (checkForMissedDraftClear()) return false;
     const open = current.current;
     const version = reviewedFile?.version ?? open.baseVersion;
     if (

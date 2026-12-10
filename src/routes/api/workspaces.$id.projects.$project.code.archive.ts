@@ -7,7 +7,7 @@ import { recordObservabilityEvent } from "../../../workers/main/src/observabilit
 import { requireWorkspaceAccess } from "./workspaces.utils";
 import { cacheControl, codeJson, codeRouteError, freshAuthRequest, requireCodeProject } from "./workspace-project-code.server";
 
-function leasedStream(stream: ReadableStream<Uint8Array>, release: () => void) {
+function leasedStream(stream: ReadableStream<Uint8Array>, renew: () => void, release: () => void) {
   const reader = stream.getReader();
   // The source may error between downstream reads. Cancellation also settles reader.closed.
   void reader.closed.then(release, release);
@@ -16,6 +16,7 @@ function leasedStream(stream: ReadableStream<Uint8Array>, release: () => void) {
       try {
         const { done, value } = await reader.read();
         if (!done) {
+          renew();
           controller.enqueue(value);
           return;
         }
@@ -39,6 +40,10 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const env = getEnv(context);
     const workspace = new WorkspaceFilesystemClient(env, params.id);
     const project = await requireCodeProject(workspace, params.project, request);
+    const slug = projectNameKey(project.name);
+    const headers = { "Content-Type": "application/zip", "Cache-Control": cacheControl, ...untrustedFileHeaders(slug + ".zip", false) };
+    if (request.method === "HEAD") return new Response(null, { headers });
+
     const lease = await workspace.acquireCodeArchiveLease({ projectId: project.id, userId: auth.userId });
     if (!lease.ok) {
       return new Response("Too many downloads of this project are running. Try again in a minute.", {
@@ -46,13 +51,19 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       });
     }
     let released = false;
+    let lastRenewed = Date.now();
+    const renew = () => {
+      const now = Date.now();
+      if (released || now - lastRenewed < 60_000) return;
+      lastRenewed = now;
+      waitUntil(workspace.renewCodeArchiveLease(lease.leaseId).catch(error => console.error("Failed to renew project archive lease", error)));
+    };
     release = () => {
       if (released) return;
       released = true;
       waitUntil(workspace.releaseCodeArchiveLease(lease.leaseId).catch(error => console.error("Failed to release project archive lease", error)));
     };
     const fs = new ProjectFilesystemClient(env, project.id);
-    const slug = projectNameKey(project.name);
     const archive = await fs.codeArchive({ rootName: slug });
     if (!archive.ok) {
       release();
@@ -67,10 +78,8 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 
     recordObservabilityEvent(env, { event: "project_code_archive_exported", component: "project_code",
       workspaceId: auth.workspaceId, orgId: auth.orgId, userId: auth.userId, count: archive.fileCount, size: archive.totalBytes });
-    stream = leasedStream(stream, release);
-    return new Response(stream, { headers: {
-      "Content-Type": "application/zip", "Cache-Control": cacheControl, ...untrustedFileHeaders(slug + ".zip", false),
-    } });
+    stream = leasedStream(stream, renew, release);
+    return new Response(stream, { headers });
   } catch (error) {
     release?.();
     if (stream) await stream.cancel().catch(reason => console.error("Failed to cancel project archive", reason));

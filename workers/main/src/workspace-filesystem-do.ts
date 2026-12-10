@@ -30,6 +30,7 @@ import {
 } from "./text-edit";
 
 const DEFAULT_INLINE_THRESHOLD = 1_500_000;
+const CODE_ARCHIVE_LEASE_MS = 10 * 60_000;
 
 class FileBackingKeyOutsideExportScope extends Error {}
 
@@ -1469,6 +1470,8 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       const key = projectNameKey(ref);
       const matches = projects.filter(candidate => projectNameKey(candidate.name) === key);
       if (matches.length > 1 || (matches.length === 1 && project && matches[0].id !== project.id)) return "ambiguous" as const;
+      // With no slug characters the key is the shared fallback "project".
+      if (!id && matches[0]?.name !== ref.trim()) return null;
       project = matches[0] ?? project;
     }
     return project ? { id: project.id, name: project.name, createdAt: project.createdAt } : null;
@@ -1487,8 +1490,12 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     ).one();
     if (counts.project >= 3 || counts.user >= 2) return { ok: false } as const;
     const leaseId = crypto.randomUUID();
-    sql.exec("INSERT INTO code_archive_leases VALUES (?, ?, ?, ?)", leaseId, projectId, userId, now + 10 * 60_000);
+    sql.exec("INSERT INTO code_archive_leases VALUES (?, ?, ?, ?)", leaseId, projectId, userId, now + CODE_ARCHIVE_LEASE_MS);
     return { ok: true, leaseId } as const;
+  }
+
+  renewCodeArchiveLease(leaseId: string) {
+    this.ctx.storage.sql.exec("UPDATE code_archive_leases SET expires_at_ms = ? WHERE id = ?", Date.now() + CODE_ARCHIVE_LEASE_MS, leaseId);
   }
 
   releaseCodeArchiveLease(leaseId: string) {
@@ -1921,6 +1928,10 @@ export class WorkspaceFilesystemClient implements WorkspaceFilesystemLike {
 
   acquireCodeArchiveLease(input: { projectId: string; userId: string }) {
     return this.stub.acquireCodeArchiveLease(input);
+  }
+
+  renewCodeArchiveLease(leaseId: string) {
+    return this.stub.renewCodeArchiveLease(leaseId);
   }
 
   releaseCodeArchiveLease(leaseId: string) {

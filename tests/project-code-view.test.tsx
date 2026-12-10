@@ -576,6 +576,18 @@ describe("ProjectCodeView", () => {
     expect(sessionStorage.length).toBe(0);
   });
 
+  it("discards the open edit before saving if the tab missed the logout signal", async () => {
+    const fetcher = mockApi();
+    const view = show();
+    await edit("pending");
+    localStorage.setItem("camelai:code-drafts:cleared-at", String(Date.now()));
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: path })).toHaveValue("old"));
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+    view.unmount();
+    expect(sessionStorage.length).toBe(0);
+  });
+
   it("offers only discard or keep editing for a restored draft with view-only access", async () => {
     saveCodeDraft(location, { content: "my draft", baseVersion: "1" });
     mockApi({ data: { ...tree, canEdit: false } });

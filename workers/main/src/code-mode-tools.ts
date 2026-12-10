@@ -3308,16 +3308,16 @@ class CodeModeToolsExecutor {
     const overlaps = (root: string, target: string) => sourceIsDirectory
       ? this.isMovePathEqualOrDescendant(root, target)
       : root === target;
-    let unsafe = overlaps(sourcePath, destinationPath);
-    if (source.location !== "r2") {
-      // Directory copies include their basename. Account for the /workspace alias
-      // applied by the file store to the tool's already-normalized paths.
-      const copyRoot = sourceIsDirectory
-        ? joinMoveDestinationPath(destination.location, destination.path, basenameForMove(sourcePath))
-        : destination.path;
-      const storedDestination = normalizeDurableWorkspacePath(normalizeDurableWorkspacePath(copyRoot));
-      unsafe ||= overlaps(sourcePath, storedDestination) || overlaps(normalizeDurableWorkspacePath(sourcePath), storedDestination);
-    }
+    // Directory copies include their basename on every backend.
+    const copyRoot = sourceIsDirectory
+      ? joinMoveDestinationPath(destination.location, destination.path, basenameForMove(sourcePath))
+      : destination.path;
+    // File stores also apply the /workspace alias to the tool's already-normalized paths.
+    const storedDestination = source.location === "r2"
+      ? await this.comparableMovePath({ ...destination, path: copyRoot })
+      : normalizeDurableWorkspacePath(normalizeDurableWorkspacePath(copyRoot));
+    const unsafe = overlaps(sourcePath, destinationPath) || overlaps(sourcePath, storedDestination) ||
+      (source.location !== "r2" && overlaps(normalizeDurableWorkspacePath(sourcePath), storedDestination));
     if (unsafe) {
       throw new Error("move with deleteSource cannot use an equal or descendant destination in the same location");
     }

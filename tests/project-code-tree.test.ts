@@ -148,6 +148,9 @@ describe("project code tree", () => {
   });
   it.each([
     ["workspace/src/a.ts", "/src/a.ts"], ["src/../b.ts", "/b.ts"], ["src\\a.ts", "/src/a.ts"],
+    ["./workspace/settings.json", "/settings.json"], ["workspace/./x", "/x"], ["a//../b", "/a/b"],
+    ["../x", null], ["///a/../../x", null], [".. ", null], ["~/x", "/~/x"],
+    ["dir/..\\workspace/x", "/workspace/x"], ["./workspace/x ", "/x"],
     ["a%2Fb.ts", null], ["/", null], ["a\nb.ts", null],
   ] as const)("maps the preview path %j to its exact Code path", (input, expected) => {
     expect(previewCodePath(input)).toBe(expected);

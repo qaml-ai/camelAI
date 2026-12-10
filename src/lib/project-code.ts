@@ -1,9 +1,28 @@
-import { normalizeWorkspacePath } from "../../workers/main/src/workspace-path";
+import { normalizeWorkspacePath, normalizeWorkspaceRoutePath } from "../../workers/main/src/workspace-path";
 import { parseProjectCodePath } from "../../workers/main/src/project-code-access";
 
 export function previewCodePath(path: string): string | null {
-  if (path.includes("%")) return null;
-  return parseProjectCodePath(normalizeWorkspacePath("/" + path.replace(/^\/+/, "")));
+  // isWellFormed is missing in older browsers; those fall through to the same checks without it.
+  if (path.includes("%") || (typeof path.isWellFormed === "function" && !path.isWellFormed())) return null;
+  // The browser resolves dot segments before the route sees the decoded path.
+  // Empty segments count toward its depth, and a final dot segment leaves a slash.
+  const segments = path.replace(/^\/+/, "").split("/");
+  const resolved: string[] = [];
+  for (const part of segments) {
+    if (part === "..") {
+      if (!resolved.length) return null;
+      resolved.pop();
+    } else if (part !== ".") {
+      resolved.push(part);
+    }
+  }
+  if (segments.at(-1) === "." || segments.at(-1) === "..") resolved.push("");
+  try {
+    const routePath = normalizeWorkspaceRoutePath("/" + resolved.join("/"));
+    return parseProjectCodePath(normalizeWorkspacePath(routePath));
+  } catch {
+    return null; // Trimming the decoded path can expose another "..".
+  }
 }
 
 export function displayCodePath(text: string): string {

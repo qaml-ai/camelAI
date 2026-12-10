@@ -31,9 +31,8 @@ describe('goal transcript messages', () => {
     expect(note).toHaveFocus();
     expect(await screen.findByRole('tooltip')).toHaveTextContent('Sent automatically because the goal isn’t done yet.');
   });
-  it('renders a resume as a note', async () => {
-    // Resume uses a server-derived request ID.
-    renderMessage('<camelai system message>[camelai goal: resume]</camelai system message>', undefined, 'goal_resume_abc_2');
+  it.each(['goal_resume_abc_2', 'goal-resume-abc'])('renders a resume with request ID %s as a note', async id => {
+    renderMessage('<camelai system message>[camelai goal: resume]</camelai system message>', undefined, id);
     expect(screen.getByRole('note')).toHaveTextContent('Goal resumed');
     expect(screen.queryByLabelText('Message actions')).toBeNull();
     await userEvent.tab();

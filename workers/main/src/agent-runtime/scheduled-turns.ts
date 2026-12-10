@@ -102,7 +102,7 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     invocationText: request.invocationText ?? request.message,
     text: `<camelai system message>${RUNTIME_AUTOMATION_OUTCOME_INSTRUCTION}</camelai system message>\n\n${request.message}`,
     clientMessageId: request.runId,
-    beforeSubmit: row.goalId && goalModeEnabled(env) ? () => pauseGoalForOtherSender(env, context, request.userId) : undefined,
+    beforeSubmit: goalModeEnabled(env) ? () => pauseGoalForOtherSender(env, context, request.userId) : undefined,
     source: "scheduled prompt",
     // Only timed runs have cron frequency/count bounds; run-now counts.
     skipCamelCodeAllowance: request.trigger === "schedule",

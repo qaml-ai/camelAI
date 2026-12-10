@@ -89,6 +89,12 @@ export class OrgThreadGoals {
     return this.sql.exec("SELECT 1 FROM members WHERE user_id = ? AND role != 'viewer'", userId).toArray().length > 0;
   }
 
+  private confirmedStartTurn(goalId: string) {
+    return this.sql.exec<{ run_id: string }>(
+      "SELECT run_id FROM thread_goal_turns WHERE goal_id = ? AND kind = 'start' AND cancelled_at IS NULL LIMIT 1", goalId,
+    ).toArray()[0];
+  }
+
   private limitError(threadId: string, owner: string, now: number, limits: Limits) {
     const counts = this.sql.exec<{ org: number; user: number }>(`SELECT COUNT(*) AS org,
       COUNT(*) FILTER (WHERE started_by = ?) AS user FROM thread_goals
@@ -109,22 +115,23 @@ export class OrgThreadGoals {
       if (used) {
         const goal = this.get(threadId);
         if (goal?.id !== used.goal_id) return { goal: null, created: false };
-        const startTurn = this.sql.exec<{ run_id: string }>(
-          "SELECT run_id FROM thread_goal_turns WHERE goal_id = ? AND kind = 'start' AND cancelled_at IS NULL LIMIT 1", goal.id,
-        ).toArray()[0];
+        const startTurn = this.confirmedStartTurn(goal.id);
         if (startTurn) return { goal, created: false, runId: startTurn.run_id };
       }
       if (!this.sql.exec("SELECT 1 FROM threads WHERE id = ?", threadId).toArray().length) throw new Error("Thread not found");
       const error = this.limitError(threadId, startedBy, now, limits);
       if (error) return { goal: null, created: false, code: "goal_limit", error };
       expireReplacements();
-      const previous = this.sql.exec("SELECT * FROM thread_goals WHERE thread_id = ?", threadId).toArray()[0];
+      const previous = this.sql.exec<{
+        goal_id: string; created_at: number; started_by: string; start_message_id: string; replaced_goal_json: string | null;
+      }>("SELECT * FROM thread_goals WHERE thread_id = ?", threadId).toArray()[0];
       // Expiration may have restored the preceding goal during this retry.
       if (used && previous?.goal_id !== used.goal_id) return { goal: null, created: false };
       if (previous?.start_message_id === startMessageId && previous.started_by === startedBy) {
         return { goal: this.get(threadId)!, created: false };
       }
-      if (previous?.replaced_goal_json != null || previous?.start_message_id === startMessageId) {
+      if (previous?.replaced_goal_json != null || previous?.start_message_id === startMessageId ||
+          (previous && previous.created_at > now - GOAL_REPLACEMENT_TIMEOUT_MS && !this.confirmedStartTurn(previous.goal_id))) {
         return { goal: null, created: false, error: GOAL_START_PENDING };
       }
       this.sql.exec(`INSERT OR REPLACE INTO thread_goals
@@ -172,7 +179,7 @@ export class OrgThreadGoals {
     }
   }
 
-  finishStart(key: GoalKey & TurnEnd & { runId: string | null; now: number; startMessageId?: string }) {
+  finishStart(key: GoalKey & TurnEnd & { runId: string | null; now: number; startMessageId?: string; dropReceiptOnRollback?: boolean }) {
     return this.storage.transactionSync(() => {
       const { threadId, goalId, epoch, runId } = key;
       const row = this.sql.exec<{ status: ThreadGoalStatus; epoch: number; reason: ThreadGoalReason | null; replaced_goal_json: string | null }>(
@@ -191,9 +198,9 @@ export class OrgThreadGoals {
         this.recordCancellation({ ...key, runId, kind: "start" });
       }
       if (row && (current || (row.status === "paused" && row.replaced_goal_json)) &&
-          !this.sql.exec("SELECT 1 FROM thread_goal_turns WHERE goal_id = ? AND kind = 'start' AND cancelled_at IS NULL", goalId).toArray().length) {
+          !this.confirmedStartTurn(goalId)) {
         const pause = row.reason === "other_sender" ? "other_sender" : "stopped";
-        if (runId === null) this.sql.exec(`DELETE FROM thread_goal_starts WHERE thread_id = ? AND goal_id = ?
+        if (runId === null && key.dropReceiptOnRollback) this.sql.exec(`DELETE FROM thread_goal_starts WHERE thread_id = ? AND goal_id = ?
           AND NOT EXISTS (SELECT 1 FROM thread_goal_turns WHERE goal_id = ?)`, threadId, goalId, goalId);
         this.rollbackStart(threadId, goalId, row.replaced_goal_json, key.now, current ? undefined : pause);
       }
@@ -318,6 +325,7 @@ export class OrgThreadGoals {
       const previous = this.get(threadId);
       if (!previous || (previous.status !== "active" && previous.status !== "blocked")) return null;
       if (previous.startedBy !== senderId) return { otherSender: true as const };
+      if (!this.eligibleOwner(senderId)) return null;
       if (previous.status === "active") return { goal: previous, previous };
       if (this.limitError(threadId, senderId, now, limits)) {
         return { refused: true as const, goal: this.pauseRefused(threadId, GOAL_LIMIT_DETAIL, now) };

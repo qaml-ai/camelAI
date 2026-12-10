@@ -28,6 +28,7 @@ import {
   startChannelRuntimeTurn,
   type ChannelTurnRequest,
 } from "../src/agent-runtime/channel-turns";
+import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
 import type { ChatEnv } from "../src/chat-thread/types";
 
 const ROW = { threadId: "t1", agentId: "agt_1", model: "m", keyScope: "hosted", configured: null, createdAt: 1, updatedAt: 1 };
@@ -157,6 +158,16 @@ describe("startChannelRuntimeTurn", () => {
     expect(startRuntimeTurnMock.mock.calls[1][1].text).toContain("Report sent");
   });
 
+  it.each(["workspace_guidance_unavailable", "workspace_guidance_changed"])("restores queued history after %s", async code => {
+    const { env } = fakeEnv();
+    await queueChannelHistoryNote(env, "t1", { channelKind: "discord", sentAt: 0, text: "Report sent" });
+    const error = new RuntimeApiError("Couldn't apply guidance", 503, code);
+    startRuntimeTurnMock.mockRejectedValueOnce(error);
+    await expect(startChannelRuntimeTurn(env, request())).rejects.toBe(error);
+    await startChannelRuntimeTurn(env, request());
+    expect(startRuntimeTurnMock.mock.calls[1][1].text).toContain("Report sent");
+  });
+
   it("preserves daily-limit refusal metadata even if history restoration fails", async () => {
     const { env } = fakeEnv();
     await queueChannelHistoryNote(env, "t1", { channelKind: "discord", sentAt: 0, text: "Report sent" });
@@ -171,6 +182,7 @@ describe("channel request ids", () => {
   it("rewrites the reserved prefix after sanitizing, including mixed case and maximum-length IDs", () => {
     const id = "GoAl:" + "x".repeat(79);
     expect(channelRequestId(id)).toBe("c_GoAl_" + "x".repeat(73));
+    expect(channelRequestId("GoAl-resume-mine")).toBe("c_GoAl-resume-mine");
   });
   it("makes a channel's message id a valid runtime request id, and invents one when there is none", () => {
     expect(channelRequestId("discord:1234")).toBe("discord_1234");

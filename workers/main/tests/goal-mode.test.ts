@@ -12,6 +12,8 @@ import { RUNTIME_REQUEST_ID } from "../../../src/lib/agent-runtime-shared";
 import { getThreadUserMessageSources } from "../../../src/lib/thread-title";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import { GoalRetryableError, goalAwareUserTurn, goalPromptBlock, pauseThreadGoal, resumeThreadGoal, startThreadGoal } from "../src/agent-runtime/goal-mode";
+import { startChannelRuntimeTurn } from "../src/agent-runtime/channel-turns";
+import { startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns";
 import { GOAL_REPLACEMENT_TIMEOUT_MS, GOAL_STALL_MS } from "../src/identity/org/thread-goals";
 import { ChatThreadMetadata } from "../src/chat-thread/metadata";
 import { CAMEL_CODE_COMPACT_THRESHOLD_TOKENS, CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
@@ -171,8 +173,8 @@ describe("OrgDO thread goals", () => {
     expect(await s.org.setThreadGoalStatus({ ...key, from: ["blocked"], status: "paused", reason: "user" })).toMatchObject({ detail: "access" });
     const resumed = await s.org.resumeThreadGoal({ ...key, epoch: key.epoch + 1, startedBy: goal.startedBy });
     expect(resumed?.goal).toMatchObject({ detail: null, reason: null });
-    await s.org.recordThreadGoalTurn({ ...key, epoch: resumed!.goal.epoch, runId, kind: "resume" });
-    await s.org.claimThreadGoalContinuation({ ...key, epoch: resumed!.goal.epoch, runId });
+    await s.org.recordThreadGoalTurn({ ...key, epoch: resumed!.goal.epoch, runId: "run_resume", kind: "resume" });
+    await s.org.claimThreadGoalContinuation({ ...key, epoch: resumed!.goal.epoch, runId: "run_resume" });
     const replaced = await s.start(1, "start_2");
     expect(replaced.goal.id).not.toBe(goal.id);
     expect(await s.org.endThreadGoal(key)).toBeNull();
@@ -520,6 +522,21 @@ describe("web goal turns and tools", () => {
     }
   });
 
+  it("keeps the start receipt when a retry fails guidance after the first response was lost", async () => {
+    const s = await setup();
+    await s.org.setWorkspaceInstructions(s.context.workspaceId, "Team instructions", s.context.userId, null);
+    const start = () => startThreadGoal(s.runEnv, { ...s.input, objective, text: "/goal " + objective });
+    s.runtime.onSubmit = async () => { throw new Error("response lost"); };
+    await expect(start()).rejects.toThrow("response lost");
+    expect(s.acceptedRuns.has(s.input.clientMessageId)).toBe(true);
+    overrideOrg(s, { getWorkspaceAgentGuidance: async () => { throw new Error("Guidance outage"); } });
+    await expect(start()).rejects.toMatchObject({ code: "workspace_guidance_unavailable" });
+    expect(await s.goal()).toBeNull();
+    expect(await startReceiptCount(s, s.input.clientMessageId)).toBe(1);
+    expect(await start()).toMatchObject({ status: "error", error: expect.stringContaining("cancelled or replaced") });
+    expect(s.submissions).toHaveLength(1);
+  });
+
   it("F3: resuming transfers ownership, billing and the cap extension to the clicker", async () => {
     const s = await setup("v2", "enterprise");
     const alice = await createUser(testEnv, `goal-alice-${crypto.randomUUID()}@example.com`, "password", "Alice");
@@ -730,7 +747,6 @@ function countOrgCalls(s: Fixture) {
     if (typeof prop !== "string" || typeof method !== "function") return method;
     return (...args: unknown[]) => {
       calls.push(prop);
-      if (prop.includes("Goal")) throw new Error("Unexpected goal RPC " + prop);
       return Reflect.apply(method, target, args);
     };
   } });
@@ -764,6 +780,33 @@ async function anotherGoal(s: Fixture, startedBy: string) {
 }
 
 describe("goal ownership and concurrency", () => {
+  it.each(["web", "channel", "scheduled"])("pauses another member's goal started during a %s send", async surface => {
+    const s = await setup("v2", "team");
+    const owner = "another-member";
+    await s.org.addMember(owner, "member", s.context.userId);
+    overrideOrg(s, { getWorkspaceAgentGuidance: async (...args) => {
+      await s.start(3, "late_start", owner);
+      return s.org.getWorkspaceAgentGuidance(...args);
+    } });
+    s.runtime.onSubmit = async () => {
+      expect(await s.goal()).toMatchObject({ startedBy: owner, status: "paused", reason: "other_sender" });
+    };
+    if (surface === "web") {
+      vi.spyOn(routeLifetime, "waitUntil").mockImplementation(s.input.waitUntil);
+      const response = await sendMessage(await routeRequest(s, { text: "Hello", clientMessageId: "plain" }));
+      expect(await response.json()).toMatchObject({ status: "accepted" });
+    } else if (surface === "channel") {
+      expect(await startChannelRuntimeTurn(s.runEnv, { ...s.context, channelKind: "slack", systemMessage: "",
+        message: "Hello", clientMessageId: "plain" })).toEqual({ status: "accepted" });
+    } else {
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json({ activeRunId: null, lastRun: null }));
+      expect(await startScheduledRuntimeTurn(s.runEnv, { ...s.context, trigger: "schedule",
+        message: "Hello", runId: "plain" })).toEqual({ status: "accepted" });
+    }
+    expect(s.submissions).toHaveLength(1);
+    await s.flush();
+  });
+
   it.each(["active", "paused"])("rechecks ownership before submitting a reply prepared while the goal was %s", async status => {
     const s = await setup("v2", "team");
     const { goal } = await s.start();
@@ -950,9 +993,25 @@ describe("goal ownership and concurrency", () => {
     await s.flush();
   });
 
-  it("rejects messages with server-reserved request IDs", async () => {
+  it("sends a demoted owner's reply as an ordinary turn and leaves the goal blocked", async () => {
+    const s = await setup("v2", "team");
+    const { userId } = await createUser(testEnv, `member-${crypto.randomUUID()}@example.com`, "password", "Member");
+    await s.org.addMember(userId, "member", s.context.userId);
+    await s.start(3, "first", userId);
+    const blocked = await s.org.blockThreadGoal({ threadId: s.threadId, runId, reason: "Need details", now: Date.now() });
+    await s.org.updateMemberRole(userId, "viewer", s.context.userId);
+    vi.spyOn(routeLifetime, "waitUntil").mockImplementation(s.input.waitUntil);
+    const response = await sendMessage(await routeRequest(s, { text: "The details", clientMessageId: "reply" }, userId));
+    expect(await response.json()).toMatchObject({ status: "accepted" });
+    expect(s.submissions.map(turn => turn.prompt)).toEqual(["The details"]);
+    expect(await s.goal()).toEqual(blocked!.goal);
+    expect(await s.org.getThreadGoal(s.threadId, "run_reply")).toBeNull();
+    await s.flush();
+  });
+
+  it.each(["gOaL_mine", "GoAl-resume-mine"])("rejects messages with server-reserved request ID %s", async clientMessageId => {
     const s = await setup();
-    const response = await sendMessage(await routeRequest(s, { text: "hello", clientMessageId: "gOaL_mine" }));
+    const response = await sendMessage(await routeRequest(s, { text: "hello", clientMessageId }));
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ status: "error", error: expect.any(String) });
     expect(s.submissions).toEqual([]);
@@ -995,12 +1054,20 @@ describe("goal ownership and concurrency", () => {
     await s.flush();
   });
 
-  it("keeps a start with a lost response from replacing a newer confirmed goal on retry", async () => {
+  it("protects an unconfirmed first start until timeout and deduplicates its retry after replacement", async () => {
     const s = await setup();
     const input = { ...s.input, objective, text: "/goal " + objective };
     s.runtime.onSubmit = async () => { throw new Error("response lost"); };
     await expect(startThreadGoal(s.runEnv, input)).rejects.toThrow("response lost");
     s.runtime.onSubmit = undefined;
+    const current = (await s.goal())!;
+    const expiresAt = current.createdAt + GOAL_REPLACEMENT_TIMEOUT_MS;
+    const now = vi.spyOn(Date, "now").mockReturnValue(expiresAt - 1);
+    expect(await startThreadGoal(s.runEnv, { ...input, clientMessageId: "newer" }))
+      .toEqual({ status: "error", error: "The previous goal is still starting. Try again in a moment." });
+    expect(await s.goal()).toEqual(current);
+    expect(await startReceiptCount(s, "newer")).toBe(0);
+    now.mockReturnValue(expiresAt);
     const { goal } = await s.start(3, "newer");
     expect(await startThreadGoal(s.runEnv, input)).toMatchObject({ status: "error", error: expect.stringContaining("cancelled or replaced") });
     expect(await s.goal()).toEqual(goal);
@@ -1012,7 +1079,7 @@ describe("goal ownership and concurrency", () => {
     const input = { threadId: s.threadId, startedBy: s.context.userId, startMessageId: "race", objective, maxIterations: 1, now: Date.now() };
     const { goal } = await s.org.startThreadGoal(input);
     const key = { threadId: s.threadId, goalId: goal!.id, epoch: goal!.epoch, startMessageId: "race", now: Date.now() };
-    await s.org.finishThreadGoalStart({ ...key, runId: null });
+    await s.org.finishThreadGoalStart({ ...key, runId: null, dropReceiptOnRollback: true });
     expect(await startReceiptCount(s, "race")).toBe(0);
     await s.org.finishThreadGoalStart({ ...key, runId });
     expect(await s.org.wasThreadGoalRunCancelled(s.threadId, runId)).toBe(true);
@@ -1725,9 +1792,9 @@ describe("goal mode scope", () => {
   });
 
   // Pre-goal OrgDO budgets at de23a98d, including the send's deferred metadata and allowance writes.
-  // A web send has one more since workspace guidance (getWorkspaceAgentGuidance, in the run gates' parallel round).
-  it.each([["web send", 13], ["run.started", 2], ["run.completed", 3], ["Stop", 1], ["page seed", 2]] as const)(
-    "S3: %s on an ordinary thread makes zero goal RPCs and preserves the baseline", async (path, total) => {
+  // Web sends also read workspace guidance and check for another sender's goal before submitting.
+  it.each([["web send", 14], ["run.started", 2], ["run.completed", 3], ["Stop", 1], ["page seed", 2]] as const)(
+    "S3: %s on an ordinary thread stays within its OrgDO budget", async (path, total) => {
       const s = await setup();
       const calls = countOrgCalls(s);
       if (path === "web send") {
@@ -1740,7 +1807,7 @@ describe("goal mode scope", () => {
         const { seed } = await loadRuntimeThreadSeed(s.runEnv, { ...s.context, row: s.input.row });
         expect(seed).toMatchObject({ goal: null, page: { entries: [], next: null } });
       } else await s.deliver(s.event(path.slice(4)));
-      expect(calls.filter(name => name.includes("Goal"))).toEqual([]);
+      expect(calls.filter(name => name.includes("Goal"))).toEqual(path === "web send" ? ["pauseThreadGoalForOtherSender"] : []);
       expect(calls, calls.join(", ")).toHaveLength(total);
     });
 

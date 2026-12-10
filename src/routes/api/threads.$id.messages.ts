@@ -4,7 +4,7 @@ import { waitUntil } from "@/lib/wait-until";
 import { goalModeEnabled, goalUnavailableMessage, RUNTIME_REQUEST_ID } from "@/lib/agent-runtime-shared";
 import { isGoalRequestId, parseGoalCommand } from "@/lib/thread-goal";
 import { startRuntimeTurn } from "../../../workers/main/src/agent-runtime/thread-runtime";
-import { goalAwareUserTurn, startThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
+import { goalAwareUserTurn, pauseGoalForOtherSender, startThreadGoal } from "../../../workers/main/src/agent-runtime/goal-mode";
 import { RuntimeApiError } from "../../../workers/main/src/agent-runtime/runtime-api";
 import { recordRuntimeSendFailure } from "../../../workers/main/src/agent-runtime/runtime-thread-telemetry";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
@@ -35,7 +35,7 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
     );
   }
   if (isGoalRequestId(clientMessageId)) {
-    return Response.json({ status: "error", error: "The goal_ clientMessageId prefix is reserved." }, { status: 400 });
+    return Response.json({ status: "error", error: "The goal_ and goal- clientMessageId prefixes are reserved." }, { status: 400 });
   }
   const { env, context: threadContext, sender, row } = await requireRuntimeThread(
     request,
@@ -45,7 +45,8 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
   );
   try {
     const command = parseGoalCommand(text);
-    if (command && !goalModeEnabled(env)) return Response.json({ status: "error", error: goalUnavailableMessage(env) });
+    const goalsEnabled = goalModeEnabled(env);
+    if (command && !goalsEnabled) return Response.json({ status: "error", error: goalUnavailableMessage(env) });
     if (command && "error" in command) {
       const result = { status: "error", error: command.error } as const;
       recordRuntimeSendFailure(env, threadContext, "send", { result });
@@ -61,7 +62,10 @@ export async function action({ request, context, params }: ActionFunctionArgs) {
       waitUntil,
     };
     const result = command ? await startThreadGoal(env, { ...input, objective: command.objective })
-      : row.goalId && goalModeEnabled(env) ? await goalAwareUserTurn(env, input) : await startRuntimeTurn(env, input);
+      : row.goalId && goalsEnabled ? await goalAwareUserTurn(env, input)
+      : await startRuntimeTurn(env, { ...input,
+        beforeSubmit: goalsEnabled ? () => pauseGoalForOtherSender(env, threadContext, sender.userId) : undefined,
+      });
     if (result.status !== "accepted") recordRuntimeSendFailure(env, threadContext, "send", { result });
     return Response.json(result);
   } catch (error) {

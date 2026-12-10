@@ -14,7 +14,7 @@ import { GOAL_OWNER_ACCESS_ERROR, GOAL_STALL_MS, goalSupersededBy, type GoalEndO
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { isUserBanned } from "../ban-list";
 import { RuntimeApiError } from "./runtime-api";
-import { RuntimeRunRefused } from "./run-gates";
+import { isPreSubmitGuidanceError, RuntimeRunRefused } from "./run-gates";
 import { startRuntimeTurn, type RuntimeThreadSender, type RuntimeTurnResult, type V2TurnReceipt } from "./thread-runtime";
 import { v2AgentPath, v2Json, type V2Agent, type V2Run } from "./runtime-v2";
 
@@ -121,7 +121,7 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
   // An unconfirmed first POST belongs to the starting epoch, even on a later retry.
   if (goal.epoch !== 1 || goal.status !== "active") return stopped;
   const finish = (turn: V2TurnReceipt | null) => org.finishThreadGoalStart({ ...goalKey(goal), startMessageId: input.clientMessageId, now: Date.now(),
-    runId: turn?.runId ?? null, endOutcome: turn ? endOutcome(turn.runStatus) : undefined });
+    dropReceiptOnRollback: created, runId: turn?.runId ?? null, endOutcome: turn ? endOutcome(turn.runStatus) : undefined });
   let retained = false;
   let result: RuntimeTurnResult;
   try {
@@ -141,9 +141,7 @@ export async function startThreadGoal(env: ChatEnv, input: Turn & { objective: s
       await finish(null);
       return stopped;
     }
-    const guidanceFailedBeforeSubmit = error instanceof RuntimeApiError &&
-      (error.code === "workspace_guidance_unavailable" || error.code === "workspace_guidance_changed");
-    if (guidanceFailedBeforeSubmit || definiteRefusal(error)) await finish(null);
+    if (isPreSubmitGuidanceError(error) || definiteRefusal(error)) await finish(null);
     throw error;
   }
   if (result.status === "accepted" && !retained) return stopped;

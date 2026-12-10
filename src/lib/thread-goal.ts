@@ -26,7 +26,7 @@ export function goalConcurrencyLimits(plan: BillingPlan): { org: number; user: n
 
 /** Only the server may submit runtime requests in this namespace. */
 export function isGoalRequestId(id?: string | null): boolean {
-  return typeof id === 'string' && /^goal_/i.test(id);
+  return typeof id === 'string' && /^goal[_-]/i.test(id);
 }
 
 /** Automatic continuations one goal may start before it pauses (server-enforced). */

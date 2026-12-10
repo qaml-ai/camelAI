@@ -17,6 +17,7 @@ import { recordErrorEvent } from "../observability.js";
 import { goalModeEnabled, RUNTIME_REQUEST_ID } from "../../../../src/lib/agent-runtime-shared.js";
 import { isGoalRequestId } from "../../../../src/lib/thread-goal.js";
 import { pauseGoalForOtherSender } from "./goal-mode.js";
+import { isPreSubmitGuidanceError } from "./run-gates.js";
 import { runtimeDirectThreadsEnabled, startRuntimeTurn } from "./thread-runtime.js";
 import { directRuntimeRow, moveThreadForSend, type UnmovableReason } from "./thread-migration.js";
 
@@ -158,9 +159,12 @@ export async function startChannelRuntimeTurn(env: ChatEnv, request: ChannelTurn
     invocationText: request.message,
     text,
     clientMessageId: channelRequestId(request.clientMessageId),
-    beforeSubmit: row.goalId && goalModeEnabled(env) ? () => pauseGoalForOtherSender(env, context, request.userId!) : undefined,
+    beforeSubmit: goalModeEnabled(env) ? () => pauseGoalForOtherSender(env, context, request.userId!) : undefined,
     source: request.channelKind,
     waitUntil: (promise) => { pending.push(promise); },
+  }).catch(async (error: unknown) => {
+    if (isPreSubmitGuidanceError(error)) await restoreChannelHistoryNotes(env, request.threadId, notes);
+    throw error;
   });
   await Promise.allSettled(pending);
   if (result.status !== "accepted") {

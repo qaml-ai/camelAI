@@ -1633,11 +1633,6 @@ async function dispatchToWorker(
   }
 }
 
-function isPlatformSessionCookieName(name: string): boolean {
-  const unprefixed = name.replace(/^__(Host|Secure)-/i, '');
-  return unprefixed.toLowerCase().startsWith('chiridion_session_');
-}
-
 /**
  * Cookie names a deployed app may never set: anything in the platform's
  * `chiridion_` namespace (sessions, dispatcher sessions, OAuth state, preview
@@ -1783,7 +1778,11 @@ export function stripPlatformAuthMaterial(headers: Headers, hostname: string): v
     .filter((cookie) => {
       const separator = cookie.indexOf('=');
       const name = separator >= 0 ? cookie.slice(0, separator).trim() : cookie;
-      return !reservedCookieNames.has(name) && !isPlatformSessionCookieName(name);
+      // The whole chiridion_ namespace (with or without a __Host-/__Secure-
+      // prefix) is the platform's, as isReservedAppCookieName already says for
+      // app Set-Cookie: a cookie a newer dispatcher sets, such as
+      // __Host-chiridion_run_session, never reaches app code on this one either.
+      return !reservedCookieNames.has(name) && !isReservedAppCookieName(name);
     });
   if (cookies?.length) headers.set('Cookie', cookies.join('; '));
   else headers.delete('Cookie');

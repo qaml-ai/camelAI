@@ -64,7 +64,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const workspace = new WorkspaceFilesystemClient(env, params.id);
     const project = await requireCodeProject(workspace, params.project, request);
     const slug = projectNameKey(project.name);
-    const headers = { "Content-Type": "application/zip", "Cache-Control": cacheControl, ...untrustedFileHeaders(slug + ".zip", false) };
+    const headers = { "Content-Type": "application/zip", "Cache-Control": cacheControl, ...untrustedFileHeaders(slug + ".zip", false, "application/zip") };
     if (request.method === "HEAD") return new Response(null, { headers });
 
     const lease = await workspace.acquireCodeArchiveLease({ projectId: project.id, userId: auth.userId });

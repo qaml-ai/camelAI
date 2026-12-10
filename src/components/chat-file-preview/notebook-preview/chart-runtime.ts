@@ -6,7 +6,6 @@ export {
   VEGA_EMBED_CDN_URL,
   VEGA_LITE_CDN_URL,
   ensurePlotlyLoaded,
-  ensureVegaLibrariesLoaded,
 } from './chart-runtime-loader';
 export {
   buildThemedPlotlyFigure,
@@ -24,6 +23,7 @@ export {
   renderVegaLitePngForPdf,
   sanitizeFilename,
   svgToPngBlob,
+  svgStringToPngBlob,
   triggerBlobDownload,
 } from './chart-runtime-export';
 export type {
@@ -31,7 +31,4 @@ export type {
   PlotlyApi,
   PlotlyWindow,
   ThemeMode,
-  VegaEmbedResult,
-  VegaLiteWindow,
-  VegaView,
 } from './chart-runtime-types';

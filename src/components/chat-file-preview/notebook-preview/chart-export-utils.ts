@@ -1,11 +1,13 @@
 'use client';
 
 import type { RefObject } from 'react';
+import { toast } from 'sonner';
+import { chartFrameSelector, requestChartSvg } from './chart-frame';
 import {
-  cloneSvgForExport,
   dataUrlToBlob,
   getChartSvg,
   sanitizeFilename,
+  svgStringToPngBlob,
   svgToPngBlob,
   triggerBlobDownload,
   type PlotlyWindow,
@@ -415,6 +417,21 @@ export function hasSvgExportSupport(kind: ChartKind, spec: Record<string, unknow
   return traces.every((trace) => isPlotlyTraceSvgCapable(trace));
 }
 
+async function downloadVegaChart(container: HTMLElement, filename: string, format: 'png' | 'svg') {
+  const frame = container.querySelector<HTMLIFrameElement>(chartFrameSelector);
+  if (!frame) return;
+  try {
+    const { svg, width, height } = await requestChartSvg(frame);
+    const blob = format === 'svg'
+      ? new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
+      : await svgStringToPngBlob(svg, width, height);
+    if (!blob) throw new Error('Could not convert the chart to PNG.');
+    triggerBlobDownload(blob, filename);
+  } catch (error) {
+    toast.error(error instanceof Error ? error.message : 'Chart download failed.');
+  }
+}
+
 export async function exportAsSvg(
   kind: ChartKind,
   containerRef: RefObject<HTMLDivElement | null>,
@@ -429,14 +446,7 @@ export async function exportAsSvg(
     return;
   }
 
-  const svgElement = getChartSvg(container);
-  if (!svgElement) return;
-
-  const svgString = new XMLSerializer().serializeToString(cloneSvgForExport(svgElement));
-  triggerBlobDownload(
-    new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' }),
-    filename
-  );
+  await downloadVegaChart(container, filename, 'svg');
 }
 
 export async function exportAsPng(
@@ -448,10 +458,13 @@ export async function exportAsPng(
   if (!container) return;
 
   const filename = `${sanitizeFilename(title)}.png`;
-  if (kind === 'plotly') {
-    const exportedByPlotly = await exportPlotlyAsPng(container, filename);
-    if (exportedByPlotly) return;
+  if (kind === 'vegalite') {
+    await downloadVegaChart(container, filename, 'png');
+    return;
   }
+
+  const exportedByPlotly = await exportPlotlyAsPng(container, filename);
+  if (exportedByPlotly) return;
 
   const svgElement = getChartSvg(container);
   if (!svgElement) return;

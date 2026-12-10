@@ -15,6 +15,7 @@
  */
 
 import type { RouteContext } from '../types.js';
+import { isAdmittedOrgMember } from '../../../../src/lib/org-entry.server.js';
 import { redirect, text } from '../helpers/response.js';
 import { getSignedSessionFromRequest } from '../cookies.js';
 import {
@@ -85,11 +86,8 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     return loginRedirect(url);
   }
 
-  // Re-validate the live proxy identity against the org we're about to mint a
-  // token for (the private worker's org), NOT the cookie's current org_id. The
-  // isMember() check below only proves persisted membership, which can outlive a
-  // revoked proxy group; without targeting required_org_id a user whose cookie
-  // still maps to some other org could ride stale membership into this one.
+  // Persisted membership can outlive a revoked proxy group. Check the live
+  // identity against the app's org even when the cookie selects another org.
   const proxyValidation = await validateSessionIdentityMapsToOrg(
     req,
     env,
@@ -106,9 +104,9 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
   if (proxyValidation !== 'valid') {
     let switchOrg: { name: string; slug: string; returnPath: string } | undefined;
     if (session.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE) {
-      const orgStub = getOrgStub(env, stateData.required_org_id);
       try {
-        if (await orgStub.isMember(session.user_id)) {
+        if (await isAdmittedOrgMember(env, session.user_id, stateData.required_org_id)) {
+          const orgStub = getOrgStub(env, stateData.required_org_id);
           const [org, config] = await Promise.all([orgStub.getInfo(), orgStub.getSsoConfig()]);
           if (org?.slug && org.billing_status === 'enterprise' && config?.enabled) {
             switchOrg = { name: org.name, slug: org.slug, returnPath: `${url.pathname}${url.search}` };
@@ -126,12 +124,13 @@ export async function handleWorkerAuth({ req, env, url }: RouteContext): Promise
     }));
   }
 
-  // Check if user is a member of the required org
-  const orgStub = getOrgStub(env, stateData.required_org_id);
-  const isMember = await orgStub.isMember(session.user_id);
-
-  if (!isMember) {
-    return text('Forbidden - not a member of this organization', 403);
+  try {
+    if (!(await isAdmittedOrgMember(env, session.user_id, stateData.required_org_id))) {
+      return text('Forbidden - not a member of this organization', 403);
+    }
+  } catch (error) {
+    console.error('Could not check private-app organization membership', error);
+    return text('Organization check is temporarily unavailable', 503);
   }
 
   const consumedStateData = await validateAndConsumeAuthState(env.APP_KV, state);

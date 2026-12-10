@@ -1,6 +1,6 @@
 /**
  * TenantObjectSupervisorDO — 1:1 sharded SQLite Durable Object hosting a single
- * `"main"` Facet per `${dispatchScriptName}:${className}:${canonicalObjectId}`.
+ * `"main"` Facet per tenant object.
  *
  * Isolation properties:
  * - Each tenant DO instance gets its own 10 GB SQLite DB (inside the `"main"` Facet),
@@ -99,11 +99,22 @@ export const META_QUOTA_KEY = '__chiridion_meta:quota';
 export interface SupervisorIdentity {
   supervisorKey: string;
   dispatchScriptName: string;
+  appInstanceId?: string;
   className: string;
   objectId: string;
   bundleR2Key?: string;
   quotaTier?: AppQuotaTier;
   envVersion?: number;
+}
+
+export function tenantSupervisorKey(
+  dispatchScriptName: string,
+  className: string,
+  objectId: string,
+  appInstanceId?: string,
+): string {
+  const app = appInstanceId ? `${dispatchScriptName}@${appInstanceId}` : dispatchScriptName;
+  return `${app}:${className}:${objectId}`;
 }
 
 export interface SupervisorEnv extends AppTierQuotaEnv, PersistedNameLookupEnv, UserAppCostControlsEnv {
@@ -207,7 +218,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   private facetPeer(identity: SupervisorIdentity, objectId: string): DurableObjectStub<TenantObjectSupervisorDO> {
     const namespace = this.env.TENANT_DO_SUPERVISOR;
     if (!namespace) throw new Error('TENANT_DO_SUPERVISOR is required for persisted facet addresses');
-    return namespace.get(namespace.idFromName(`${identity.dispatchScriptName}:${identity.className}:${objectId}`));
+    const key = tenantSupervisorKey(identity.dispatchScriptName, identity.className, objectId, identity.appInstanceId);
+    return namespace.get(namespace.idFromName(key));
   }
 
   private async readPeerFacetRoute(identity: SupervisorIdentity, objectId: string): Promise<PersistedFacetRoute | null> {
@@ -221,6 +233,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   }
 
   private async resolvePersistedFacetIdentity(identity: SupervisorIdentity): Promise<SupervisorIdentity> {
+    // Import routes belong to the legacy app that owned this name.
+    if (identity.appInstanceId) return identity;
     let objectId = canonicalFacetObjectId(identity.objectId);
     const visited = new Set<string>();
     for (;;) {
@@ -260,7 +274,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
     return objectId === identity.objectId ? identity : {
       ...identity, objectId,
-      supervisorKey: `${identity.dispatchScriptName}:${identity.className}:${objectId}`,
+      supervisorKey: tenantSupervisorKey(identity.dispatchScriptName, identity.className, objectId),
     };
   }
 
@@ -489,6 +503,8 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     onMissing: () => T,
   ): Promise<T> {
     const accessInfo = await getWorkerAccessInfo(this.env.APP_KV, identity.dispatchScriptName);
+    // An old object's alarm must never run replacement code against its storage.
+    if ((accessInfo?.app_instance_id || undefined) !== identity.appInstanceId) return onMissing();
     // KV is the deploy's source of truth for which bundle an app runs. The identity's key
     // is what the calling isolate was booted from (or what a request last reported) and
     // is only a fallback for records without one (local runs): a DO
@@ -633,7 +649,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
 
     const [{ vars, envHash }, enableLogsTail] = await Promise.all([
-      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version),
+      loadDynamicEnvOverlay(this.env, bundleMeta, accessInfo.env_version, identity.appInstanceId),
       isDynamicLogsTailEnabled(this.env, bundleMeta),
     ]);
 
@@ -673,6 +689,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
           observedQuotaLimits: observedQuotaLimitsForTier(quotaTier, this.env, identity.dispatchScriptName, accessInfo.org_slug),
           dailyQuotaDay: quotaState.dayBucket,
           supervisorKey: identity.supervisorKey,
+          appInstanceId: identity.appInstanceId,
           dailyRowsRead: quotaState.rowsRead,
           dailyRowsWritten: quotaState.rowsWritten,
           preferBroker: Boolean(this.env.MAIN_APP_BROKER),
@@ -769,6 +786,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
   async fetch(request: Request): Promise<Response> {
     const startedAt = Date.now();
     const dispatchScriptName = request.headers.get('x-chiridion-app-id')?.trim();
+    const appInstanceId = request.headers.get('x-chiridion-app-instance')?.trim() || undefined;
     const className = request.headers.get('x-chiridion-do-class')?.trim();
     const objectId = request.headers.get('x-chiridion-do-id')?.trim();
     const bundleR2Key = request.headers.get('x-chiridion-bundle-key')?.trim() || undefined;
@@ -776,7 +794,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const supervisorKey =
       request.headers.get('x-chiridion-supervisor-key')?.trim() ||
       (dispatchScriptName && className && objectId
-        ? `${dispatchScriptName}:${className}:${objectId}`
+        ? tenantSupervisorKey(dispatchScriptName, className, objectId, appInstanceId)
         : undefined);
 
     const identity = await this.ensureIdentity(
@@ -784,6 +802,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
         ? {
             supervisorKey,
             dispatchScriptName,
+            appInstanceId,
             className,
             objectId,
             ...(bundleR2Key ? { bundleR2Key } : {}),
@@ -824,6 +843,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       // Strip internal routing headers before handing request to user code.
       const cleanHeaders = new Headers(request.headers);
       cleanHeaders.delete('x-chiridion-app-id');
+      cleanHeaders.delete('x-chiridion-app-instance');
       cleanHeaders.delete('x-chiridion-do-class');
       cleanHeaders.delete('x-chiridion-do-id');
       cleanHeaders.delete('x-chiridion-supervisor-key');

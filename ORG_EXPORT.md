@@ -143,8 +143,9 @@ app-previews/<orgId>/<workspaceId>/
 user-data/<workspaceId>/
 ```
 
-App KV uses `selfhost:user-kv/<workspaceId>/<scriptName>--<orgSlug>/`; the remaining
-key includes the virtual namespace ID. No other KV or R2 scope is readable.
+Hosted apps with an instance ID use the KV prefix `selfhost:user-kv/<workspaceId>/<scriptName>--<orgSlug>@<appInstanceId>/`.
+Legacy apps and all self-host installs omit the `@<appInstanceId>` suffix. Exported keys start with the
+virtual namespace ID. No other KV or R2 scope is readable.
 
 Artifacts returns its actual remote and a 300-second token with scope `read`.
 Git authenticates using `Authorization: Bearer <token>` through Git's environment

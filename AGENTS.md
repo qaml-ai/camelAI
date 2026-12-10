@@ -137,21 +137,27 @@ bun run deploy:usage-guard:staging
 
 ### Real-deploy evals (testing grounds)
 
-Agent evals deploy apps for real to dedicated testing-grounds storage so they are actually
-usable. The agent deploys with the normal `deploy_project` tool, which uploads via
-`deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) through the worker's R2/KV bindings from
-the worker, so nothing eval-specific sits in the deploy path. It publishes to the
-testing-grounds Dynamic Worker bundle store and registers in OrgDO exactly like production —
-so `list_apps` / `set_preview` and `AgentEvalSessionResult.deployedApps` surface the app through
-the normal app path with no eval-specific branches in the agent MCP tool path. The testing-grounds host
-comes from the eval env's `WORKER_BASE_URL` / `LOCAL_APP_VANITY_DOMAIN` (`*.evals.camelai.app`),
-and virtual bindings resolve against the staging main worker (`CF_WORKER_NAME`); these are
-pinned in `wrangler.test.jsonc`. Real deploy is the default for agent eval runs whenever
-`CF_API_TOKEN` is set; `EVAL_REAL_DEPLOY=0` disables it (deploy evals then skip; the gate is
-`isRealEvalDeployEnabled` in `eval-deploy-context.ts`). Served by the evals dispatcher
-(`workers/dispatcher/wrangler.evals.jsonc`); its resources and DNS routes are created out-of-band.
-Eval apps are kept (no cleanup). Live-data bindings (`DATA_PROXY`/`CONNECTIONS`) won't resolve
-to the eval's local workspace; self-contained apps render fully.
+Agent evals deploy apps through the normal path. The agent deploys with the normal `deploy_project`
+tool, which uploads via `deployWorkerModulesDirect` (`direct-dispatch-deploy.ts`) through the
+worker's R2/KV bindings from the worker, so nothing eval-specific sits in the deploy path, and
+registers the app in OrgDO exactly like production — so `list_apps` / `set_preview` and
+`AgentEvalSessionResult.deployedApps` surface it through the normal app path with no eval-specific
+branches in the agent MCP tool path. The testing-grounds host comes from the eval env's
+`WORKER_BASE_URL` / `LOCAL_APP_VANITY_DOMAIN` (`*.evals.camelai.app`), and virtual bindings
+resolve against the staging main worker (`CF_WORKER_NAME`); these are pinned in
+`wrangler.test.jsonc`. Real deploy is the default for agent eval runs whenever `CF_API_TOKEN` is
+set; `EVAL_REAL_DEPLOY=0` disables it (deploy evals then skip; the gate is `isRealEvalDeployEnabled`
+in `eval-deploy-context.ts`).
+
+Real-deploy evals do not reach the evals dispatcher (`workers/dispatcher/wrangler.evals.jsonc`,
+`*.evals.camelai.app`; resources and DNS routes created out-of-band) today: the worker test pool
+starts no build container, and its KV/R2 bindings are Miniflare-local (`vitest.workers.config.ts`,
+`remoteBindings: false`), so an eval's bundle and registry entry never leave the run and the URL it
+reports is not live. The evals dispatcher reads staging's app registry KV and bundle bucket, so it
+keeps normal sign-in: no committed dispatcher config may set `SKIP_AUTH`
+(`tests/dispatcher-skip-auth-config.test.ts`). Serving eval apps there needs dedicated KV/R2, bound
+on both the evals dispatcher and eval runs and never staging's, before any auth relaxation.
+Live-data bindings (`DATA_PROXY`/`CONNECTIONS`) won't resolve to the eval's local workspace.
 
 ### Eval results viewer (`workers/eval-reports/`)
 
@@ -313,6 +319,7 @@ if any of them drift apart.
 - Workspace file API routes live under `/api/workspaces/:id/fs/*`.
 - Code view (developers read, edit and download a project's files): UI in `src/components/project-code/` (chat preview panel "Code" toggle, and `/apps/:scriptName/code`); API `src/routes/api/workspaces.$id.projects.$project.code*.ts` (tree, read, raw, save, zip via `workers/main/src/zip-stream.ts`). The base system prompt tells the agent that users may edit project files directly. Saves need full workspace access and an effective billing plan with `codeEditing` (`authorizeProjectCodeSave` in `src/routes/api/workspace-project-code.server.ts` is the only save authorization, re-checked after the body arrives) and are compare-and-swap on the file's sha256 plus the project DO's identity stamp; each successful save is recorded (actor, path, old/new hash, no content) in the project DO's `project_code_saves` table. Saves hold the project's shared mutation gate; snapshot restore, recursive deletes and the project tombstone hold it exclusively. After the first lookup the UI addresses the project by id (`?by=id`). There is no direct deploy button; the UI hands a fixed deploy request (no file names) to the chat. Tests: `bun run test:run -- project-code zip-stream`, `bun run test:workers -- project-code-access-do runtime-thread-turns`.
 - File safety logic lives in `workers/main/src/file-safety.ts` and is applied before agent turns for suspicious uploaded-file/deploy/bridge workflows.
+- Notebook content is written by any collaborator, so it never renders in the product document: HTML outputs use sandboxed frames, and Vega / Vega-Lite charts render in a `sandbox="allow-scripts"` `data:` frame whose CSP allows only the Vega libraries and no network (`notebook-preview/chart-frame.ts`; tests `tests/notebook-chart-frame.test.tsx`).
 - The agent system prompt is assembled by `workers/main/src/pi-system-prompt.ts` and appended per run from `agent-runtime/run-gates.ts` (`runtimeSystemPromptAppend`); print it with `bun run print:pi-system-prompt`. Keep security-relevant prompt changes explicit and tested.
 - Workspace instructions and skills live in OrgDO (`identity/org/workspace-guidance.ts`). `runtimeSystemPromptAppend` reapplies them when `configured.workspaceGuidance` changes, and `read_skill` serves skill bodies. Tests: `bun run test:workers -- workspace-guidance`.
 
@@ -349,6 +356,7 @@ if any of them drift apart.
 - Session/auth helpers are split between app-side loaders/actions in `src/lib/` and Worker-side helpers in `workers/main/src/helpers/`.
 - The session cookie's `org_id`/`workspace_id` are only the browser's default (new tabs, full page loads). Each tab sends its own workspace as `X-Camel-Org`/`X-Camel-Workspace` (a same-origin `fetch` wrapper, `src/lib/tab-workspace.client.ts`, pinned from the `_app` loader); `src/lib/tab-workspace.server.ts` checks it for React Router and worker-native sessions alike (reads fall back to the cookie, writes get `409 tab_workspace_unavailable`), and explicit switches answer with the same headers. Never resolve a write's workspace from the cookie alone; native navigations (OAuth starts, downloads) pass an explicit `workspaceId`. Tests: `bun run test:workers -- tab-workspace`, `bun run test:run -- tab-workspace`.
 - The main session cookie is a host-only `__Host-` cookie (`workers/main/src/cookies.ts`); never give it a `Domain`. App hosts never see it: private apps sign in via `/auth/worker` into a per-host dispatcher session, and the dispatcher drops app `Set-Cookie`s that carry a `Domain` (on platform hosts) or a platform-reserved name. The legacy `Domain=.camelai.dev` read-and-upgrade fallback is planned for removal 7 days after rollout (active users are upgraded on their first request; the rest sign in again).
+- Main-worker responses may only be framed by the main origin (`frame-ancestors 'self'` + `X-Frame-Options: SAMEORIGIN`, `guardFraming` in `browser-request-security.ts`): app hosts are same-site. A response that sandboxes itself (raw file routes) or sets its own `frame-ancestors` keeps its policy. Raw-file responses that a page including them could run or read (scripts, CSS) also send `Cross-Origin-Resource-Policy: same-origin` (`readableWhenEmbedded` in `src/lib/file-content-headers.ts`); images and media do not, so sandboxed HTML previews can still load them.
 - `ADMIN_API_KEY` cannot change `is_superuser` (only the OAuth-validated admin MCP principal can). Admin MCP OAuth codes/tokens live under sha256 KV keys (`admin_mcp_*_h:`); the plaintext-key reads are rollout compat to delete after 30 days.
 - Reverse-proxy identity providers (auto-login behind Cloudflare Access or Pomerium) share one engine in `workers/main/src/helpers/proxy-auth-core.ts` (JWT verify, JWKS, org mapping, revalidation); per-provider adapters are `access-session.ts` (RS256, get-identity endpoint) and `pomerium-session.ts` (ES256, inline-group claims). The registry/dispatcher is `proxy-auth-providers.ts`; app-side silent login/provisioning is `src/lib/proxy-auth.server.ts`. To add a provider, implement `ProxyAuthProvider` and register it. Tests: `tests/{pomerium,cloudflare-access}-*.test.ts`. Enterprise OIDC SSO per org is separate (`workers/main/src/org-sso.ts`; operator guide `CUSTOMER_SSO_SETUP_GUIDE.md`).
 - Self-host Compose uses containerized Caddy as its ingress/TLS service. Bundled Pomerium is plaintext on loopback `127.0.0.1:5444`; do not restore direct Pomerium TLS or a host-installed Caddy service. TLS modes are `automatic` (Cloudflare/Route 53 DNS validation), `external`, and `provided`.
@@ -402,6 +410,7 @@ if any of them drift apart.
 - Explicitly incomplete imports (an `in_progress` marker or import checkpoint) refuse tenant execution; this is a read-only safety check, with no importer or resumption path. On legacy-marked apps, an unresolved name also needs a completed destination before execution.
 - Quotas and cost: the app quota tier (`AppQuotaTier`: free / starter / pro / enterprise / exempt) follows the org's billing plan (`billingPlanToQuotaTier`) and is re-synced on billing changes; fleet-wide alerts, usage dashboards and limit emails come from one 15-minute Analytics Engine query (`app-quota-alerts.ts`, dataset `APP_USAGE_AE`); the account-wide quarantine is `workers/app-usage-guard/`. Legacy WfP cost-control maintenance remains separate from the dynamic deploy path.
 - Public access: the dispatcher admits a preview token, then a member session, and only then serves an anonymous request when OrgDO's `worker_scripts` row (`getWorkerScript`) says public for the same app instance (`app_instance_id`, stamped into the KV record) as the record it executes. That answer is reused per colo for 5 s as an HMAC-signed Cache API entry (reads coalesced per isolate, 2 s RPC bound; `workers/dispatcher/src/public-access.ts`); the KV registry's `is_public` is not trusted. Anonymous SSE and WebSocket connections recheck every 5 s and reconnect after 5 min (`revocable-response.ts`). Turning access off waits 7 s for new anonymous admissions to stop. Open anonymous live connections are cut within about 10 s of the change (`app-public-access.ts`), and app responses never reach shared caches (`applyAppResponseCachePolicy`). Event `app_public_access_check` records failed and disagreeing checks. Tests: `bun run test:workers -- dispatcher-public-access dispatcher-revocable-response org-do-app-registry`.
+- Member sessions on private apps: `/auth/worker` mints one and the dispatcher re-checks it on every request (`validateWorkerSessionForOrg`), both requiring an active org that still lists the user (`isAdmittedOrgMember` in `src/lib/org-entry.server.ts`, built on OrgDO RPCs the previous main Worker already serves, since the dispatcher deploys first); an archived org keeps its member rows but admits no one. A session's `created_at` is the one-time token's mint time, so a logout during the callback still revokes it. App hosts carry no Cloudflare Access or Pomerium assertion, so a proxy-auth session is refused an hour after `/auth/worker` proved the live identity (`PRIVATE_APP_PROXY_IDENTITY_REPROOF_MS`): a navigation re-proves it there, a background request gets 401 until then. Tests: `bun run test:workers -- worker-auth selfhost-dispatcher-auth single-tab-settings`.
 - Per-app runtime secrets and env vars: `/api/workspaces/:id/apps/:scriptName/env-vars` plus the agent tools `prompt_app_secrets` / `list_app_secrets` (the user enters values in a dialog; the agent never sees them). Custom domains: `code-mode-custom-domains.ts`. Tests: `bun run test:workers -- org-do-app-env-vars user-app-cost-controls app-quota-alerts`.
 
 ## Testing Guidance

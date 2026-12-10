@@ -62,6 +62,7 @@ import type { DynamicServiceBroker } from '../../main/src/dynamic-service-broker
 import { AGENT_TOOL_IDENTITY_HEADER, APP_AGENT_TOOLS_PATH, encodeAgentToolIdentity } from '../../main/src/app-agent-tools';
 import type { AppAgentToolVerification } from '../../main/src/agent-runtime/app-agent-tool-verifier';
 import { recordObservabilityEvent } from '../../main/src/observability';
+import { kvBindingProps } from '../../main/src/kv-virtual-namespace';
 import {
   selfhostWorkerKey,
   type SelfhostWorkerModule,
@@ -136,7 +137,9 @@ interface Env extends UserAppCostControlsEnv {
   /** Read compatibility for existing encrypted app-secret envelopes. */
   MIGRATION_HMAC_SECRET?: string;
   TOKEN_SIGNING_SECRET: string;
-  // Set to "true" to skip all auth checks (local development only)
+  // Set to "true" to skip all auth checks: only in a local `wrangler dev` .dev.vars or an
+  // isolated smoke config. No committed dispatcher config may set it, since every one
+  // binds a shared registry (tests/dispatcher-skip-auth-config.test.ts).
   SKIP_AUTH?: string;
   MAIN_APP_URL?: string;
   CF_ACCOUNT_ID?: string;
@@ -329,7 +332,7 @@ function addVirtualServiceBinding(
   }
   if (entrypoint === 'KVVirtualNamespace') {
     if (!exports.KVVirtualNamespace) throw new Error('KVVirtualNamespace is not exported');
-    result[binding.name] = exports.KVVirtualNamespace({ props });
+    result[binding.name] = exports.KVVirtualNamespace({ props: kvBindingProps(props) });
     return;
   }
   if (entrypoint === 'AssetsVirtualBinding') {
@@ -1323,6 +1326,7 @@ export async function handleAuthCallback(
   const { sessionId } = await createDispatcherSession(env.SESSIONS, {
     user_id: tokenData.user_id,
     org_id: tokenData.org_id,
+    created_at: tokenData.created_at,
     auth_source: tokenData.auth_source,
     user_email: tokenData.user_email,
     expires_at: tokenData.expires_at,

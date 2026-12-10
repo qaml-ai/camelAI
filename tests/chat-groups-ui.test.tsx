@@ -226,6 +226,19 @@ function ChatGroupsProviderProbe({ threadId = "thread_1" }: { threadId?: string 
   );
 }
 
+// After the loader resolves, the probe can appear before the provider's passive effects subscribe.
+function spyOnWindowListeners() {
+  const addEventListener = vi.spyOn(window, "addEventListener");
+  return {
+    waitForWindowListener(type: string) {
+      return waitFor(() => {
+        expect(addEventListener).toHaveBeenCalledWith(type, expect.any(Function));
+      });
+    },
+    restore: () => addEventListener.mockRestore(),
+  };
+}
+
 function authLoaderState(chatGroups: ChatGroupView[] | Promise<ChatGroupView[]>) {
   return {
     authState: {
@@ -2181,6 +2194,16 @@ describe("reconcileGroupAvatarPatchesWithGroups", () => {
 });
 
 describe("ChatGroupsProvider summary patches", () => {
+  let listeners: ReturnType<typeof spyOnWindowListeners>;
+
+  beforeEach(() => {
+    listeners = spyOnWindowListeners();
+  });
+
+  afterEach(() => {
+    listeners.restore();
+  });
+
   it("drops unconfirmed optimistic recency on the next loader snapshot", async () => {
     const newerGroup: ChatGroupView = {
       ...groupView,
@@ -2237,6 +2260,7 @@ describe("ChatGroupsProvider summary patches", () => {
       "group_newer,group_optimistic",
     );
 
+    await listeners.waitForWindowListener("camelai:thread-status");
     act(() => {
       window.dispatchEvent(
         new CustomEvent("camelai:thread-status", {
@@ -2421,7 +2445,6 @@ describe("ChatGroupsProvider summary patches", () => {
         name: "New Chat",
       },
     ]);
-    const addEventListenerSpy = vi.spyOn(window, "addEventListener");
     const router = createMemoryRouter(
       [
         {
@@ -2438,80 +2461,70 @@ describe("ChatGroupsProvider summary patches", () => {
       { initialEntries: ["/"] },
     );
 
-    try {
-      render(<RouterProvider router={router} />);
+    render(<RouterProvider router={router} />);
 
-      expect(await screen.findByTestId("thread-title")).toHaveTextContent(
-        "API plan",
+    expect(await screen.findByTestId("thread-title")).toHaveTextContent(
+      "API plan",
+    );
+
+    await listeners.waitForWindowListener("camelai:thread-status");
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("camelai:thread-status", {
+          detail: {
+            threadId: "thread_1",
+            title: "Optimistic title",
+            updatedAt: 5,
+          },
+        }),
       );
-
-      await waitFor(() => {
-        expect(addEventListenerSpy).toHaveBeenCalledWith(
-          "camelai:thread-status",
-          expect.any(Function),
-        );
-      });
-
-      act(() => {
-        window.dispatchEvent(
-          new CustomEvent("camelai:thread-status", {
-            detail: {
-              threadId: "thread_1",
-              title: "Optimistic title",
-              updatedAt: 5,
-            },
-          }),
-        );
-      });
-      await waitFor(() => {
-        expect(screen.getByTestId("thread-title")).toHaveTextContent(
-          "Optimistic title",
-        );
-      });
-      expect(screen.getByTestId("group-name")).toHaveTextContent(
-        "Optimistic title",
-      );
-
-      loaderState = authLoaderState([
-        {
-          ...groupViewWithThreadRevision("Old title", 1),
-          name: "Old title",
-        },
-      ]);
-      await act(async () => {
-        await router.revalidate();
-      });
-
+    });
+    await waitFor(() => {
       expect(screen.getByTestId("thread-title")).toHaveTextContent(
         "Optimistic title",
       );
+    });
+    expect(screen.getByTestId("group-name")).toHaveTextContent(
+      "Optimistic title",
+    );
 
-      loaderState = authLoaderState([
-        {
-          ...groupViewWithThreadRevision("Server title", 6),
-          name: "Server title",
-        },
-      ]);
-      await act(async () => {
-        await router.revalidate();
-      });
+    loaderState = authLoaderState([
+      {
+        ...groupViewWithThreadRevision("Old title", 1),
+        name: "Old title",
+      },
+    ]);
+    await act(async () => {
+      await router.revalidate();
+    });
 
-      await waitFor(() => {
-        expect(screen.getByTestId("thread-title")).toHaveTextContent(
-          "Server title",
-        );
-      });
-      expect(screen.getByTestId("group-name")).toHaveTextContent(
+    expect(screen.getByTestId("thread-title")).toHaveTextContent(
+      "Optimistic title",
+    );
+
+    loaderState = authLoaderState([
+      {
+        ...groupViewWithThreadRevision("Server title", 6),
+        name: "Server title",
+      },
+    ]);
+    await act(async () => {
+      await router.revalidate();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thread-title")).toHaveTextContent(
         "Server title",
       );
-    } finally {
-      addEventListenerSpy.mockRestore();
-    }
+    });
+    expect(screen.getByTestId("group-name")).toHaveTextContent(
+      "Server title",
+    );
   });
 
   it("applies generated avatar events without waiting for a loader refresh", async () => {
     const loader = vi.fn(() => authLoaderState([groupView]));
-    const addEventListenerSpy = vi.spyOn(window, "addEventListener");
     const router = createMemoryRouter(
       [
         {
@@ -2531,12 +2544,7 @@ describe("ChatGroupsProvider summary patches", () => {
     render(<RouterProvider router={router} />);
 
     expect(await screen.findByTestId("group-avatar")).toHaveTextContent("💬");
-    await waitFor(() => {
-      expect(addEventListenerSpy).toHaveBeenCalledWith(
-        "camelai:chat-group-avatar",
-        expect.any(Function),
-      );
-    });
+    await listeners.waitForWindowListener("camelai:chat-group-avatar");
 
     act(() => {
       window.dispatchEvent(
@@ -2555,7 +2563,6 @@ describe("ChatGroupsProvider summary patches", () => {
       "generated",
     );
     expect(loader).toHaveBeenCalledTimes(1);
-    addEventListenerSpy.mockRestore();
   });
 
   it("applies pin events before revalidation and settles on loader state", async () => {
@@ -2581,6 +2588,7 @@ describe("ChatGroupsProvider summary patches", () => {
       "unpinned",
     );
 
+    await listeners.waitForWindowListener("camelai:chat-group-pinned");
     act(() => {
       window.dispatchEvent(
         new CustomEvent("camelai:chat-group-pinned", {
@@ -2601,7 +2609,6 @@ describe("ChatGroupsProvider summary patches", () => {
 
   it("reconciles pending avatar events with generated loader data", async () => {
     let loaderState = authLoaderState([groupView]);
-    const addEventListenerSpy = vi.spyOn(window, "addEventListener");
     const router = createMemoryRouter(
       [
         {
@@ -2621,12 +2628,7 @@ describe("ChatGroupsProvider summary patches", () => {
     render(<RouterProvider router={router} />);
 
     expect(await screen.findByTestId("group-avatar")).toHaveTextContent("💬");
-    await waitFor(() => {
-      expect(addEventListenerSpy).toHaveBeenCalledWith(
-        "camelai:chat-group-avatar",
-        expect.any(Function),
-      );
-    });
+    await listeners.waitForWindowListener("camelai:chat-group-avatar");
 
     act(() => {
       const updatedAt = Date.now();
@@ -2663,7 +2665,6 @@ describe("ChatGroupsProvider summary patches", () => {
     expect(screen.getByTestId("group-avatar-status")).toHaveTextContent(
       "generated",
     );
-    addEventListenerSpy.mockRestore();
   });
 
   it("expires loader-returned pending avatars after the bounded polling window", async () => {

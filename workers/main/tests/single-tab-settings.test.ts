@@ -1,6 +1,7 @@
 // Exercise the client request shapes against the actual actions and DO storage.
-import { env } from "cloudflare:test";
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import DispatcherEntrypoint from "../../dispatcher/src/index";
 import { createSignedSession } from "../src/signed-session";
 import type { Env } from "../src/types";
 import { APP_BUILD_ID } from "../../../src/lib/app-build-id";
@@ -270,7 +271,7 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     expect(await admin.org.getInvitation(invite.id)).toBeNull();
   });
 
-  it.each(["pomerium", "cloudflare_access"] as const)("resumes private-app sign-in as the new %s identity", async source => {
+  it.each(["pomerium", "cloudflare_access"] as const)("resumes private-app sign-in as the new %s identity and requires proof one hour after mint", async source => {
     const { actor: alice, org, id, ws, headers, context } = await fixture(pinned);
     const bob = await user("Bob");
     await bindings.EMAIL_TO_USER.put("email:" + bob.email, bob.userId);
@@ -301,7 +302,10 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     });
     const proxyHeaders = { ...headers, [pomerium ? "X-Pomerium-Jwt-Assertion" : "Cf-Access-Jwt-Assertion"]: token,
       Cookie: "__Host-chiridion_session_v3=" + oldSession };
-    const state = await createAuthState(bindings.APP_KV, { script_name: "private", return_url: "https://private.example.test", required_org_id: id });
+    const appOrigin = `https://private--${(await org.getInfo())!.slug}.camelai.app`;
+    await org.registerWorkerScript("private", allowed, alice.userId);
+    await org.setWorkerScriptPublic("private", false, alice.userId);
+    const state = await createAuthState(bindings.APP_KV, { script_name: "private", return_url: appOrigin, required_org_id: id });
     const continuation = "/auth/worker?state=" + state;
     const workerAuth = (req: Request) => handleWorkerAuth({ req, url: new URL(req.url), env: context.cloudflare.env } as never);
     const first = await workerAuth(new Request(origin + continuation, { headers: proxyHeaders }));
@@ -320,13 +324,41 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
       user_id: bob.userId, user_email: bob.email, auth_source: source, org_id: id, workspace_id: allowed,
     });
     expect(await org.getWorkspaceAccess(ws, bob.userId)).toBe("none");
+    const mintedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(mintedAt);
     const signedIn = await workerAuth(next);
     expect(signedIn.status).toBe(302);
     const callback = new URL(signedIn.headers.get("Location")!);
-    expect(callback.origin + callback.pathname).toBe("https://private.example.test/__chiridion_auth/callback");
+    expect(callback.origin + callback.pathname).toBe(appOrigin + "/__chiridion_auth/callback");
     expect(callback.searchParams.get("state")).toBe(state);
-    expect(await validateAndConsumeAuthToken(bindings.APP_KV, callback.searchParams.get("token")!)).toMatchObject({ user_id: bob.userId, org_id: id });
+    const appToken = callback.searchParams.get("token")!;
+    expect(await bindings.APP_KV.get("wauth_token:" + appToken, "json")).toMatchObject({
+      user_id: bob.userId, org_id: id, auth_source: source, created_at: mintedAt,
+    });
     expect(await getAuthState(bindings.APP_KV, state)).toBeNull();
+
+    const ctx = createExecutionContext();
+    const dispatcher = new DispatcherEntrypoint(ctx, {
+      ORG: bindings.ORG, USER: bindings.USER, APP_KV: bindings.APP_KV, SESSIONS: bindings.SESSIONS,
+      TOKEN_SIGNING_SECRET: bindings.TOKEN_SIGNING_SECRET, CF_ACCOUNT_ID: "selfhost",
+      SELFHOST_APP_RUNNER: { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response("private app") }) },
+    } as never);
+    const redeemedAt = mintedAt + 30_000;
+    clock.mockReturnValue(redeemedAt);
+    const redeemed = await dispatcher.fetch(new Request(callback));
+    expect(redeemed.status).toBe(302);
+    const cookie = responseCookie(redeemed);
+    expect(await validateAndConsumeAuthToken(bindings.APP_KV, appToken)).toBeNull();
+    const session = await bindings.SESSIONS.get("worker_session:" + cookie.split("=")[1], "json");
+    expect(session).toMatchObject({ auth_source: source, created_at: mintedAt, last_accessed: redeemedAt });
+
+    const fetchApp = () => dispatcher.fetch(new Request(appOrigin, { headers: { Cookie: cookie, Accept: "application/json" } }));
+    const deadline = mintedAt + 60 * 60 * 1000;
+    clock.mockReturnValue(deadline - 1);
+    expect(await (await fetchApp()).text()).toBe("private app");
+    clock.mockReturnValue(deadline);
+    expect((await fetchApp()).status).toBe(401);
+    await waitOnExecutionContext(ctx);
   });
 
   it("creates and archives an in-page workspace", async () => {

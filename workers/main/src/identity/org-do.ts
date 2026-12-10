@@ -113,6 +113,7 @@ import {
 import { normalizeOrgBillingFields } from "./billing-state";
 import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { SCRIPT_PREFIX } from "../types";
+import { selfhostAssetsKey } from "../selfhost-assets-registry";
 import {
   orgBillingToQuotaTier,
   type AppQuotaTier,
@@ -3387,7 +3388,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   readOrgExportOwnership(kind: "workspace" | "thread" | "app", id: string) {
     const set = kind === "workspace" ? "workspaces" : kind === "thread" ? "threads" : "apps";
     const [table, fields] = ORG_EXPORT_SETS[set];
-    const row = readExportRecord(this.ctx.storage.sql, table, kind === "app" ? "script_name" : "id", id, fields);
+    const row = readExportRecord(this.ctx.storage.sql, table, kind === "app" ? "script_name" : "id", id,
+      kind === "app" ? `${fields} app_instance_id` : fields);
     if (row && kind === "thread") row.runtime = readExportRecord(this.ctx.storage.sql, "thread_runtime", "thread_id", id, "agent_id runtime_version model created_at updated_at");
     return row;
   }
@@ -7473,7 +7475,9 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       }
       const org = await this.getInfo();
       if (org?.slug) {
-        await this.env.APP_KV.delete(`${SCRIPT_PREFIX}${scriptName}--${org.slug}`);
+        const dispatchScriptName = `${scriptName}--${org.slug}`;
+        await this.env.APP_KV.delete(`${SCRIPT_PREFIX}${dispatchScriptName}`);
+        await this.env.APP_KV.delete(selfhostAssetsKey(dispatchScriptName));
       }
       this.sql.exec(
         "DELETE FROM worker_scripts WHERE script_name = ?",

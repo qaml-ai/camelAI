@@ -30,11 +30,22 @@ it("reports only blocked editing attempts in the real CodeMirror editor", async 
   fireEvent.cut(editor);
   fireEvent.drop(editor);
   expect(onBlockedEdit).toHaveBeenCalledTimes(8);
+  const mobileEdits = ["insertText", "insertCompositionText", "insertFromPaste", "insertLineBreak", "insertParagraph",
+    "insertReplacementText", "deleteContentBackward", "deleteContentForward", "deleteWordBackward"];
+  for (const inputType of mobileEdits) {
+    const event = new InputEvent("beforeinput", { inputType, bubbles: true, cancelable: true });
+    fireEvent(editor, event);
+    expect(event.defaultPrevented).toBe(true);
+  }
+  expect(onBlockedEdit).toHaveBeenCalledTimes(8 + mobileEdits.length);
+  const nonEdit = new InputEvent("beforeinput", { inputType: "formatBold", bubbles: true, cancelable: true });
+  fireEvent(editor, nonEdit);
+  expect(nonEdit.defaultPrevented).toBe(false);
   for (const key of ["ArrowRight", "Home", "End", "PageDown", "PageUp", "Tab"]) fireEvent.keyDown(editor, { key });
   for (const modifiers of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
     for (const key of ["c", "a", "f", "s", "Backspace"]) fireEvent.keyDown(editor, { key, ...modifiers });
   }
-  expect(onBlockedEdit).toHaveBeenCalledTimes(8);
+  expect(onBlockedEdit).toHaveBeenCalledTimes(8 + mobileEdits.length);
   expect(props.onChange).not.toHaveBeenCalled();
   expect(editor).toHaveTextContent("original");
   view.rerender(createElement(CodeEditor, props));

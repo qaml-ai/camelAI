@@ -548,6 +548,7 @@ export function AppSidebar({
         }}
         reason={upgrade.reason}
         returnTo={upgrade.returnTo}
+        returnFocus={upgrade.returnFocus}
         defaultBillingMode={upgrade.billingMode}
         currentPlan={currentBillingPlan}
         onTopUp={openTopUp}

@@ -1,7 +1,9 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { AppSidebar } from "@/components/sidebar/app-sidebar";
+import { ProjectCodeView } from "@/components/project-code/project-code-view";
+import { clearCodeDraft, saveCodeDraft } from "@/lib/project-code-drafts";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +13,7 @@ import {
 
 vi.mock("@/components/sidebar/workspace-switcher", () => ({ WorkspaceSwitcher: () => null }));
 vi.mock("@/components/sidebar/nav-user", () => ({ NavUser: () => null }));
+vi.mock("@/components/project-code/code-editor", () => ({ CodeEditor: () => null }));
 vi.mock("@/hooks/use-chat-groups", async importOriginal => ({
   ...await importOriginal<typeof import("@/hooks/use-chat-groups")>(),
   useChatGroups: () => ({ groups: [], isLoading: false, activeGroupId: null }),
@@ -21,15 +24,15 @@ function UpgradeTrigger() {
   return <button onClick={() => openPlanUpgrade("code_editing", { billingMode: "team", returnTo: "/apps/demo/code" })}>Open from Code</button>;
 }
 
-function showSidebar(pastDue = false) {
+function showSidebar(pastDue = false, content = <UpgradeTrigger />) {
   const checkout = vi.fn();
   const router = createMemoryRouter([{
     id: "routes/_app", path: "/",
-    loader: () => ({ authState: { currentOrg: { id: "org" }, currentWorkspace: { id: "w" } } }),
+    loader: () => ({ authState: { user: { id: "u" }, currentOrg: { id: "org" }, currentWorkspace: { id: "w" } } }),
     element: <BillingDialogPresenceProvider>
       <SidebarProvider>
         <AppSidebar orgId="org" isOrgAdmin billingAccessMode="camel_free" billingStatus={pastDue ? "past_due" : "inactive"} />
-        <UpgradeTrigger />
+        {content}
       </SidebarProvider>
     </BillingDialogPresenceProvider>,
   }, { path: "/settings/organization/billing", element: <p>Billing settings</p> },
@@ -65,6 +68,31 @@ function PresenceProbe() {
 }
 
 describe("BillingDialogPresenceProvider", () => {
+  it.each(["Edit", "held edits"])("returns focus to the %s opener after Escape", async source => {
+    const project = { id: "p", name: "Demo", createdAt: "today" };
+    const path = "/a.txt";
+    const location = { userId: "u", workspaceId: "w", projectId: project.id, createdAt: project.createdAt, path };
+    const file = { path, kind: "text", content: "old", version: "1", size: 3, modifiedAt: "today" };
+    vi.stubGlobal("fetch", async (url: string) => Response.json(url.includes("/file?") ? file : {
+      project, entries: [{ ...file, type: "file" }], truncated: false, editAccess: "plan",
+      canEdit: false, canManageBilling: true, upgradeBillingMode: "individual",
+    }));
+    try {
+      if (source === "held edits") saveCodeDraft(location, { content: "mine", baseVersion: "1" });
+      showSidebar(false, <ProjectCodeView workspaceId="w" projectRef="Demo" layout="page" initialPath={path} />);
+      const user = userEvent.setup();
+      const opener = await screen.findByRole("button", { name: source === "Edit" ? "Edit" : "See plans" });
+      await user.click(opener);
+      if (source === "Edit") await user.click(screen.getByRole("button", { name: "See plans" }));
+      await screen.findByRole("dialog", { name: "Upgrade to edit code" });
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(opener).toHaveFocus());
+    } finally {
+      vi.unstubAllGlobals();
+      clearCodeDraft(location);
+    }
+  });
+
   it("opens the Team upgrade dialog with the mobile sheet closed and carries the return path into checkout", async () => {
     vi.stubGlobal("innerWidth", 375);
     try {
@@ -100,6 +128,22 @@ describe("BillingDialogPresenceProvider", () => {
     const dialog = await screen.findByRole("dialog", { name: "Choose your plan" });
     expect(within(dialog).getByRole("tab", { name: "Individual" })).toHaveAttribute("aria-selected", "true");
     expect(within(dialog).getByText("Not ready to subscribe?")).toBeInTheDocument();
+    const individual = within(dialog).getByRole("tabpanel", { name: "Individual" });
+    expect(within(individual).getByText("Most popular")).toBeInTheDocument();
+    expect(within(individual).queryByText("Recommended")).toBeNull();
+  });
+
+  it("recommends Starter only when the dialog opens from Code view", async () => {
+    function IndividualTrigger() {
+      const { openPlanUpgrade } = useBillingDialogPresence();
+      return <button onClick={() => openPlanUpgrade("code_editing", { billingMode: "individual" })}>Open individual</button>;
+    }
+    showSidebar(false, <IndividualTrigger />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open individual" }));
+    const dialog = await screen.findByRole("dialog", { name: "Upgrade to edit code" });
+    const individual = within(dialog).getByRole("tabpanel", { name: "Individual" });
+    expect(within(individual).getByText("Recommended")).toBeInTheDocument();
+    expect(within(individual).queryByText("Most popular")).toBeNull();
   });
 
   it("shares sidebar billing-dialog presence with Chat consumers", async () => {

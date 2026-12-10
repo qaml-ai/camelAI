@@ -7,6 +7,7 @@ import {
 } from "@/lib/billing.server";
 import { isBillingPlan } from "@/lib/billing-plans";
 import { getEnv } from "@/lib/cloudflare.server";
+import { safeRedirectPath } from "@/lib/safe-redirect";
 import { actionOnlyLoader } from '@/lib/method-not-allowed';
 
 const SUBSCRIPTION_PLANS = new Set(["starter", "pro", "team"]);
@@ -38,15 +39,9 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const returnTo = formData.get("returnTo");
-  let target = new URL("/chat", request.url);
-  if (typeof returnTo === "string" && returnTo.startsWith("/") && !returnTo.startsWith("//") && !returnTo.includes("\\")) {
-    try {
-      const candidate = new URL(returnTo, request.url);
-      if (candidate.origin === target.origin) target = candidate;
-    } catch {
-      // Malformed paths use the default checkout destination.
-    }
-  }
+  const path = typeof returnTo === "string" && !returnTo.startsWith("//")
+    ? safeRedirectPath(returnTo, "/chat") : "/chat";
+  const target = new URL(path, request.url);
   target.searchParams.set("checkout", "success");
   const successUrl = target.href;
   target.searchParams.set("checkout", "cancelled");

@@ -144,6 +144,24 @@ describe("project code reads", () => {
     expect(getInvitations).toHaveBeenCalledTimes(reads);
   });
 
+  it("serves the Free admin's tree on Individual when occupied seats cannot be read", async () => {
+    setPlan("free", "inactive");
+    vi.mocked(isOrgAdmin).mockResolvedValue(true);
+    const error = new Error("Seat lookup unavailable");
+    getMemberCount.mockRejectedValue(error);
+    const listing = { entries: [entry("/x")], truncated: false };
+    project.projectCodeTree.mockResolvedValue(listing);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await tree(args());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ...listing, editAccess: "plan", upgradeBillingMode: "individual" });
+      expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("returns the storage error message on both read and save", async () => {
     const result = { ok: false, code: "storage_error" };
     project.projectReadCodeFile.mockResolvedValue(result);

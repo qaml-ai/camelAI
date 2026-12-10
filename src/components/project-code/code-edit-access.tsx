@@ -48,7 +48,7 @@ type CodeEditAccessProps = Access & {
   open: boolean;
   openedBy: "click" | "typing" | null;
   onOpenChange(open: boolean): void;
-  onSeePlans(): void;
+  onSeePlans(returnFocus: HTMLElement | null): void;
   onFixPayment(): void;
   onAskCamelCode: (() => void) | null;
 };
@@ -58,6 +58,7 @@ export function CodeEditAccess({
   onOpenChange, onSeePlans, onFixPayment, onAskCamelCode,
 }: CodeEditAccessProps) {
   const id = useId();
+  const editButton = useRef<HTMLButtonElement>(null);
   const handingOffFocus = useRef(false);
   const [hintOpen, setHintOpen] = useState(false);
   if (editAccess === "allowed") return null;
@@ -77,6 +78,7 @@ export function CodeEditAccess({
   const copy = editAccessCopy({ editAccess, canManageBilling, upgradeBillingMode, canAskCamelCode: !!onAskCamelCode });
   function closeThen(action?: () => void) {
     handingOffFocus.current = !!action;
+    setHintOpen(false);
     onOpenChange(false);
     action?.();
   }
@@ -87,7 +89,7 @@ export function CodeEditAccess({
       <Tooltip open={hintOpen && !open} onOpenChange={setHintOpen}>
         <TooltipTrigger asChild>
           <PopoverTrigger asChild>
-            <Button variant="outline" size="sm" aria-haspopup="dialog" aria-describedby={id + "-hint"}>
+            <Button ref={editButton} variant="outline" size="sm" aria-haspopup="dialog" aria-describedby={id + "-hint"}>
               <Pencil /> Edit
             </Button>
           </PopoverTrigger>
@@ -113,7 +115,7 @@ export function CodeEditAccess({
           <PopoverDescription id={id + "-body"} className="leading-relaxed">{copy.body}</PopoverDescription>
         </PopoverHeader>
         <div className="flex flex-wrap items-center gap-1.5">
-          {canManageBilling && <Button size="sm" onClick={() => closeThen(editAccess === "plan" ? onSeePlans : onFixPayment)}>
+          {canManageBilling && <Button size="sm" onClick={() => closeThen(editAccess === "plan" ? () => onSeePlans(editButton.current) : onFixPayment)}>
             {billingActionLabel(editAccess)}
           </Button>}
           {onAskCamelCode && <Button size="sm" variant={canManageBilling ? "outline" : "default"} onClick={() => closeThen(onAskCamelCode)}>

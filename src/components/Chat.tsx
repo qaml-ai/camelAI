@@ -987,10 +987,14 @@ function ChatBody({
   } | null>(null);
   const openPlanUpgrade = useCallback(
     (reason: PlanUpgradeDialogReason = "default") => {
+      if (currentOrg?.billing_status === "past_due") {
+        void navigate("/settings/organization/billing");
+        return;
+      }
       setPlanUpgradeReason(reason);
       transitionBillingDialog({ kind: "plans" });
     },
-    [transitionBillingDialog],
+    [currentOrg?.billing_status, navigate, transitionBillingDialog],
   );
   const openBillingTopUp = useCallback(() => {
     transitionBillingDialog({ kind: "topup" });
@@ -1168,7 +1172,7 @@ function ChatBody({
   } = useCompletedTurns(displayMessages, threadId);
   useFreeTierUpgradePrompt({
     freshlyCompletedTurnId,
-    enabled: billingAccessMode === "camel_free" && !readOnly,
+    enabled: billingAccessMode === "camel_free" && currentOrg?.billing_status !== "past_due" && !readOnly,
     userId: user?.id ?? null,
     orgId: currentOrg?.id ?? null,
     isOrgAdmin,

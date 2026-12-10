@@ -19,8 +19,14 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     const editAccess = !org ? "role"
       : canEditProjectCode(env, org) ? "allowed"
       : org.billing_status === "past_due" ? "payment" : "plan";
-    const upgradeBillingMode = editAccess === "plan" && canManageBilling &&
-      (await getOccupiedSeatCountForOrg(env, auth.orgId)) > 1 ? "team" : "individual";
+    let upgradeBillingMode = "individual";
+    if (editAccess === "plan" && canManageBilling) {
+      try {
+        if (await getOccupiedSeatCountForOrg(env, auth.orgId) > 1) upgradeBillingMode = "team";
+      } catch (error) {
+        console.error("Code view seat lookup failed", error);
+      }
+    }
     return codeJson({ project, editAccess, upgradeBillingMode, canEdit: editAccess === "allowed", canManageBilling, entries, truncated });
   } catch (error) {
     return codeRouteError(error, "Failed to load project files");

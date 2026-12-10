@@ -17,8 +17,11 @@ import {
 
 const BOOK_DEMO_URL = "https://book-demo--camelai-team-d9e.camelai.app/";
 
-/** Founder decision pending: when true, the dialog opened from Code view marks Starter "Recommended" instead of Pro "Most popular". */
-export const CODE_EDITING_RECOMMENDS_STARTER = false;
+/**
+ * Founder decision (2026-12-10): the dialog opened from Code view marks Starter "Recommended"
+ * instead of Pro "Most popular". Set false to restore the default highlight in that context.
+ */
+export const CODE_EDITING_RECOMMENDS_STARTER = true;
 
 export type PlanUpgradeDialogReason = "default" | "app_limit" | "code_editing";
 
@@ -36,6 +39,7 @@ export interface PlanUpgradeDialogProps {
   reason?: PlanUpgradeDialogReason;
   defaultBillingMode?: "individual" | "team";
   returnTo?: string;
+  returnFocus?: HTMLElement | null;
   currentPlan?: BillingPlan | null;
 }
 
@@ -54,6 +58,7 @@ export function PlanUpgradeDialog({
   reason = "default",
   defaultBillingMode = "individual",
   returnTo,
+  returnFocus,
   currentPlan = null,
 }: PlanUpgradeDialogProps) {
   const { currentOrg } = useAuthData();
@@ -105,7 +110,15 @@ export function PlanUpgradeDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto sm:max-w-4xl">
+      <DialogContent
+        className="max-h-[calc(100svh-2rem)] overflow-y-auto sm:max-w-4xl"
+        onCloseAutoFocus={event => {
+          if (returnFocus?.isConnected) {
+            event.preventDefault();
+            returnFocus.focus();
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>
             {codeEditing ? "Upgrade to edit code" : isAppLimit ? "Upgrade to raise your app limits" : "Choose your plan"}

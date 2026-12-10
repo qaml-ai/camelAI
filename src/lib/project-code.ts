@@ -73,6 +73,7 @@ export type CodeFile = { path: string; modifiedAt: string } & (
 );
 export type CodeTextFile = Extract<CodeFile, { kind: "text" }>;
 export type CodeDraft = { content: string; baseVersion: string };
+export type HeldCodeDraft = CodeDraft & { persisted: boolean };
 
 export function ancestorDirs(path: string): string[] {
   const parts = path.split("/").filter(Boolean);
@@ -300,6 +301,7 @@ export type CodeFileState = {
     | { kind: "save_error"; message: string; retryable: boolean };
   comparing: { latest: CodeTextFile } | null;
   restoredDraft: boolean;
+  heldDraft: HeldCodeDraft | null;
   error: string | null;
 };
 
@@ -317,13 +319,14 @@ export const initialCodeFileState: CodeFileState = {
   problem: null,
   comparing: null,
   restoredDraft: false,
+  heldDraft: null,
   error: null,
 };
 
 type CodeFileAction =
-  | { type: "open"; path: string }
+  | { type: "open"; path: string; heldDraft?: HeldCodeDraft | null }
   | { type: "drafts_cleared"; latest: CodeFile | null }
-  | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null }
+  | { type: "load_success"; file: CodeFile; draft?: CodeDraft | null; editAccess?: CodeTreeResponse["editAccess"] }
   | { type: "load_error"; message: string }
   | { type: "edit"; text: string }
   | ({ type: "save_success" } & Omit<CodeSaveResponse, "path">)
@@ -337,8 +340,10 @@ type CodeFileAction =
       type:
         | "not_found"
         | "discard"
+        | "discard_held"
         | "save_deleted"
         | "save_start"
+        | "save_refused"
         | "compare_close"
         | "saved_label_expired"
         | "updated_label_expired"
@@ -366,25 +371,42 @@ function loaded(file: CodeFile, stored?: CodeDraft | null): CodeFileState {
 
 export function codeFileReducer(state: CodeFileState, action: CodeFileAction): CodeFileState {
   switch (action.type) {
-    case "open":
-      return { ...initialCodeFileState, path: action.path, status: "loading" };
-    case "load_success":
-      return loaded(action.file, action.draft);
+    case "open": {
+      const heldDraft = action.heldDraft === undefined && action.path === state.path
+        ? state.heldDraft : action.heldDraft ?? null;
+      return { ...initialCodeFileState, path: action.path, status: "loading", heldDraft };
+    }
+    case "load_success": {
+      const { file, draft, editAccess } = action;
+      if (state.heldDraft) {
+        return editAccess === "allowed" && file.kind === "text"
+          ? loaded(file, state.heldDraft) : { ...loaded(file), heldDraft: state.heldDraft };
+      }
+      if ((editAccess === "plan" || editAccess === "payment") && file.kind === "text" && draft && file.content !== draft.content) {
+        return { ...loaded(file), heldDraft: { ...draft, persisted: true } };
+      }
+      return loaded(file, draft);
+    }
     case "load_error":
       return { ...state, status: "error", error: action.message };
     case "not_found":
-      return { ...initialCodeFileState, path: state.path, status: "error" };
+      return { ...initialCodeFileState, path: state.path, status: "error", heldDraft: state.heldDraft };
     case "edit":
       return { ...state, draft: action.text, dirty: action.text !== state.baseContent, justSaved: false };
     case "drafts_cleared":
+      if (state.heldDraft) return { ...state, heldDraft: null };
       if (!state.dirty && !state.saving && !state.problem) return state;
       if (state.problem?.kind === "deleted" || state.problem?.kind === "project_changed")
         return { ...initialCodeFileState, path: state.path, status: "error" };
       return state.file ? loaded(action.latest ?? state.file) : state;
     case "discard":
       return state.file ? loaded(state.file) : initialCodeFileState;
+    case "discard_held":
+      return { ...state, heldDraft: null };
     case "save_start":
       return { ...state, saving: true, savingContent: state.draft, justSaved: false };
+    case "save_refused":
+      return { ...state, saving: false, savingContent: undefined, problem: null };
     case "save_success": {
       if (state.file?.kind !== "text") return state;
       const content = state.savingContent ?? state.draft;
@@ -454,7 +476,7 @@ export function codeFileReducer(state: CodeFileState, action: CodeFileAction): C
       }
       if (file.kind === "text" && state.file?.kind === "text" && file.version === state.baseVersion)
         return state;
-      return { ...loaded(file), justUpdated: state.file?.kind === "text" && file.kind === "text" };
+      return { ...loaded(file), heldDraft: state.heldDraft, justUpdated: state.file?.kind === "text" && file.kind === "text" };
     }
     case "updated_label_expired":
       return { ...state, justUpdated: false };

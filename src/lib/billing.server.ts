@@ -1372,6 +1372,9 @@ export async function createSubscriptionCheckoutSession(args: {
   if (latestOrg.billing_status === "enterprise") {
     throw new Error("Enterprise orgs are billed outside Stripe Checkout");
   }
+  if (latestOrg.billing_status === "past_due") {
+    throw new Error("Your last payment didn't go through. Update your payment method in billing settings.");
+  }
   const plan = normalizeBillingPlan(args.plan, latestOrg.billing_status);
   if (plan === "free" || plan === "payg" || plan === "enterprise") {
     throw new Error("This plan cannot be started through Stripe Checkout");

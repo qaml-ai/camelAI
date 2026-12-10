@@ -11,7 +11,7 @@ import {
 } from "react";
 import type { PlanUpgradeDialogReason } from "@/components/billing/plan-upgrade-dialog";
 
-export type PlanUpgradeOptions = { returnTo?: string; billingMode?: "individual" | "team" };
+export type PlanUpgradeOptions = { returnTo?: string; billingMode?: "individual" | "team"; returnFocus?: HTMLElement | null };
 type OpenPlanUpgrade = (reason?: PlanUpgradeDialogReason, options?: PlanUpgradeOptions) => void;
 
 interface BillingDialogPresenceContextValue {

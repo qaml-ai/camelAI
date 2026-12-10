@@ -314,7 +314,7 @@ describe("ProjectCodeView", () => {
     fireEvent.click(button("Edit"));
     if (canManageBilling && editAccess === "plan") {
       fireEvent.click(button("See plans"));
-      expect(openUpgrade).toHaveBeenCalledExactlyOnceWith("code_editing", { returnTo: "/?tab=app#code", billingMode: upgradeBillingMode });
+      expect(openUpgrade).toHaveBeenCalledExactlyOnceWith("code_editing", { returnTo: "/?tab=app#code", billingMode: upgradeBillingMode, returnFocus: button("Edit") });
     } else if (canManageBilling) {
       fireEvent.click(button("Update payment method"));
       await screen.findByText("Billing");
@@ -455,6 +455,80 @@ describe("ProjectCodeView", () => {
     expect(await screen.findByText("Couldn't save your changes")).toBeInTheDocument();
     expect(screen.getByText("You have view-only access to this workspace.")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: path })).toHaveValue("mine");
+  });
+
+  it.each(["restore", "discard"])("guards a memory-only draft through access changes until %s", async outcome => {
+    const data = { ...tree };
+    let latest = text;
+    mockApi({ data, file: () => latest });
+    let refresh!: () => void;
+    const router = signedInRouter([{ path: "/", Component: () => {
+      const [key, setKey] = useState(0);
+      refresh = () => setKey(n => n + 1);
+      return <ProjectCodeView {...props} refreshKey={key} />;
+    } }, { path: "/away", element: <p>Away</p> }]);
+    render(<RouterProvider router={router} />);
+    await edit();
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Quota exceeded"); });
+    try {
+      Object.assign(data, { editAccess: "plan", canEdit: false });
+      act(refresh);
+      await screen.findByText("Unsaved edits to App.tsx");
+      expect(write).toHaveBeenCalled();
+      expect(loadCodeDraft(location)).toBeNull();
+      latest = { ...text, version: "2", content: "newer" };
+      data.editAccess = "payment";
+      act(refresh);
+      await screen.findByDisplayValue("newer");
+      const unload = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(unload);
+      expect(unload.defaultPrevented).toBe(true);
+
+      await act(() => router.navigate("/away"));
+      const dialog = await screen.findByRole("alertdialog", { name: "Discard your unsaved edits?" });
+      if (outcome === "discard") {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Discard edits" }));
+        await screen.findByText("Away");
+      } else {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Keep edits" }));
+        expect(router.state.location.pathname).toBe("/");
+        Object.assign(data, tree);
+        act(refresh);
+        expect(await screen.findByDisplayValue("mine")).not.toHaveAttribute("readonly");
+        // The original version still conflicts with the newer saved copy.
+        expect(screen.getByText("This file changed while you were editing")).toBeInTheDocument();
+      }
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("ignores Mod-S after a plan refusal until a fresh tree allows saving", async () => {
+    const put = vi.fn()
+      .mockReturnValueOnce(json({ code: "code_editing_requires_paid_plan" }, 403))
+      .mockReturnValueOnce(json({ path, version: "2", size: 4, modifiedAt: "later" }));
+    const fetcher = mockApi({ put });
+    show();
+    await edit();
+    let finishRefresh!: (response: Response) => void;
+    const originalFetch = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((url, init) => url === codeTreeUrl("w", "id", { byId: true })
+      ? new Promise(resolve => { finishRefresh = resolve; }) : originalFetch(url, init));
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(finishRefresh).toBeDefined());
+    expect(button("Save")).toBeDisabled();
+    const editor = screen.getByRole("textbox", { name: path });
+    fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
+    expect(put).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("treeitem", { name: other.slice(1) }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).queryByRole("button", { name: "Save and continue" })).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Discard" })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+    await act(async () => finishRefresh(json(tree)));
+    fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
+    await screen.findByText("1 file saved · not live yet");
+    expect(put).toHaveBeenCalledTimes(2);
   });
 
   it("restores the checkout file and preview tab in the same scope", async () => {

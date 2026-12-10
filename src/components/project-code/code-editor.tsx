@@ -102,6 +102,9 @@ export function CodeEditor({ path, value, readOnly, onChange, onSave, onBlockedE
               paste: blockEdit,
               cut: blockEdit,
               drop: blockEdit,
+              beforeinput(event) {
+                return /^(insert|delete)/.test(event.inputType) && blockEdit();
+              },
             }),
           ] : [],
           readOnly ? [] : [view.highlightActiveLineGutter(), view.highlightActiveLine()],

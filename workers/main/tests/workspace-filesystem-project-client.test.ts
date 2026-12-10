@@ -91,6 +91,24 @@ describe("ProjectFilesystemClient", () => {
     expect(__testing.fileStoreR2Prefix("project", "do-123")).toBe("project-fs/do-123");
   });
 
+  it("waits for an exclusive project mutation (restore, recursive delete) before comparing", async () => {
+    const bindings = env as unknown as WorkspaceFilesystemEnv;
+    const id = crypto.randomUUID();
+    const client = new ProjectFilesystemClient(bindings, id);
+    await client.writeFile("/bun.lock", "base");
+    await runInDurableObject(bindings.WORKSPACE_FS.getByName(id), async instance => {
+      let writeback: Promise<unknown> | undefined;
+      await instance["mutationGates"].project.run("exclusive", async () => {
+        writeback = instance.projectWriteFileIfUnchanged("/bun.lock", "build", await sha256Hex("base"));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        // A restore holding the gate replaces the file the build read.
+        await instance["projectWorkspace"].writeFile("/bun.lock", "restored");
+      });
+      expect(await writeback).toMatchObject({ success: false, code: "ECONFLICT" });
+    });
+    expect(await client.readFile("/bun.lock")).toMatchObject({ content: "restored" });
+  });
+
   it("compares current bytes before creating or updating a file", async () => {
     const client = new ProjectFilesystemClient(env as never, crypto.randomUUID());
     const base = await sha256Hex("base");

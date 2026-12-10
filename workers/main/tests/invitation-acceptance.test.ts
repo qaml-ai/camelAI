@@ -16,6 +16,14 @@ async function invitationFixture() {
   return { orgId: id, org, owner, restricted: defaultWorkspaceId, allowed: allowed.id, email, invite };
 }
 
+async function verifiedInvitee(email: string, verified = true) {
+  const userId = crypto.randomUUID();
+  const user = testEnv.USER.getByName(userId);
+  await user.createUser(userId, email, "password123", "Invitee");
+  if (verified) await user.markEmailVerified();
+  return userId;
+}
+
 describe("invitation acceptance", () => {
   it("commits workspace restrictions, removes stale grants, and consumes the invitation together", async () => {
     const { org, owner, restricted, allowed, email, invite } = await invitationFixture();
@@ -35,7 +43,7 @@ describe("invitation acceptance", () => {
 
   it("serves the old invitation shape with the committed role and restrictions", async () => {
     const { org, owner, restricted, allowed, invite, email } = await invitationFixture();
-    const userId = crypto.randomUUID();
+    const userId = await verifiedInvitee(email);
     expect(await org.acceptInvitation(invite.id, userId)).toEqual(invite);
     expect(await org.getInvitation(invite.id)).toBeNull();
     expect(await org.getWorkspaceAccess(restricted, userId)).toBe("none");
@@ -45,9 +53,16 @@ describe("invitation acceptance", () => {
     expect(await org.getWorkspaceAccess(restricted, userId)).toBe("none");
   });
 
+  it("refuses compatibility acceptance for an unverified or different account", async () => {
+    const { org, invite, email } = await invitationFixture();
+    expect(await org.acceptInvitation(invite.id, await verifiedInvitee(email, false))).toBeNull();
+    expect(await org.acceptInvitation(invite.id, await verifiedInvitee(`other-${email}`))).toBeNull();
+    expect(await org.getInvitation(invite.id)).toEqual(invite);
+  });
+
   it("rolls back compatibility acceptance if a restriction cannot be stored", async () => {
-    const { org, invite } = await invitationFixture();
-    const userId = crypto.randomUUID();
+    const { org, invite, email } = await invitationFixture();
+    const userId = await verifiedInvitee(email);
     await runInDurableObject(org, (_instance, state) => {
       state.storage.sql.exec(`CREATE TRIGGER reject_restriction BEFORE INSERT ON workspace_memberships
         WHEN NEW.access_level = 'none' BEGIN SELECT RAISE(ABORT, 'restriction failed'); END`);

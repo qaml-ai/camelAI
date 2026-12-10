@@ -58,9 +58,9 @@ export class SignupDO extends DurableObject<SignupEnv> {
   async completePasswordSignup(input: CompletePasswordSignupInput) {
     return this.ctx.blockConcurrencyWhile(async () => {
       const result = await this.runPasswordSignup(input);
-      if (result.status !== "completed") return result;
-      const { orgId, workspaceId } = this.ctx.storage.kv.get<PasswordSignupState>(SIGNUP_STATE_KEY)!;
-      return { ...result, status: "ready" as const, orgId, workspaceId };
+      // The previous Worker would sign a completed replay into the original
+      // org; send it to normal sign-in instead.
+      return result.status === "completed" ? { status: "exists" as const } : result;
     });
   }
 
@@ -81,8 +81,14 @@ export class SignupDO extends DurableObject<SignupEnv> {
 
     if (state) {
       const userStub = this.env.USER.get(this.env.USER.idFromName(state.userId));
-      // Older attempts published the email mapping without a completion marker.
-      if (state.completedAt != null || mappedUserId === state.userId) {
+      const mapped = mappedUserId === state.userId;
+      if (!mapped && !await userStub.getProfile()) {
+        // No mapping and no profile: provisioning died before createUser, or
+        // the account was hard-deleted. The email is free again, under new ids;
+        // an old org is never re-owned.
+        state = undefined;
+      } else if (state.completedAt != null || mapped) {
+        // Older attempts published the email mapping without a completion marker.
         if (state.attemptId !== attemptId || !await userStub.verifyPassword(input.password)) {
           return { status: "exists" };
         }
@@ -97,10 +103,8 @@ export class SignupDO extends DurableObject<SignupEnv> {
           this.ctx.storage.kv.put(SIGNUP_STATE_KEY, { ...state, completedAt: Date.now() });
         }
         return { status: "completed", userId: state.userId, user };
-      }
-
-      if (state.attemptId !== attemptId || !await userStub.getProfile()) {
-        // A missing profile may have been hard-deleted. Never re-own its org.
+      } else if (state.attemptId !== attemptId) {
+        // Nothing can sign in to an unmapped account: a new attempt starts over.
         state = undefined;
       } else if (!await userStub.verifyPassword(input.password)) {
         return { status: "exists" };

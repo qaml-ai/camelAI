@@ -1673,26 +1673,7 @@ export async function acceptInvitation(
     acceptedInvitation = await orgStub.acceptInvitationAtomic(invitationId, userId, email);
   } catch (error) {
     if (!isMissingRpcMethodError(error, "acceptInvitationAtomic")) throw error;
-    const legacyOrg = () => env.ORG.get(env.ORG.idFromName(orgId));
-    const existingMember = await legacyOrg().getMember(userId);
-    const accepted = await legacyOrg().acceptInvitation(invitationId, userId);
-    if (!accepted) return null;
-    let workspaceIds: string[] = [];
-    if (!existingMember) {
-      // During rollout, full access exists between the old DO's commit and these restriction writes.
-      try {
-        for (const [id, access] of Object.entries(accepted.workspace_access ?? {})) {
-          if (access === "none") {
-            await retryInvitationWrite(() => legacyOrg().setWorkspaceAccess(id, userId, "none", userId));
-          }
-        }
-      } catch (restrictionError) {
-        await retryInvitationWrite(() => legacyOrg().removeMember(userId, userId));
-        throw restrictionError;
-      }
-      workspaceIds = (await listOrgWorkspaces(env, orgId)).map(ws => ws.id);
-    }
-    acceptedInvitation = { ...accepted, addedMember: !existingMember, workspaceIds };
+    acceptedInvitation = await acceptOnPreviousOrgDO(env, orgId, invitationId, userId, invitation);
   }
   if (!acceptedInvitation) return null;
 
@@ -1711,6 +1692,48 @@ export async function acceptInvitation(
   }
 
   return linkInvitationMember(env, userId, orgId, acceptedInvitation.role);
+}
+
+/**
+ * Rollout compat: an OrgDO instance still on the previous code has no
+ * acceptInvitationAtomic. Its acceptInvitation commits the membership with full
+ * access and consumes the invitation; the invitation's restrictions are applied
+ * right after, also when its reply was lost, and the new member is removed again
+ * if they cannot be. Full access exists only in between. Remove after rollout.
+ */
+async function acceptOnPreviousOrgDO(
+  env: AuthEnv,
+  orgId: string,
+  invitationId: string,
+  userId: string,
+  invitation: { workspace_access?: Record<string, "full" | "none"> | null },
+) {
+  const org = () => env.ORG.get(env.ORG.idFromName(orgId));
+  const existingMember = await org().getMember(userId);
+  let accepted: Awaited<ReturnType<ReturnType<typeof org>["acceptInvitation"]>> = null;
+  let acceptError: unknown = null;
+  try {
+    accepted = await org().acceptInvitation(invitationId, userId);
+  } catch (error) {
+    acceptError = error;
+  }
+  const addedMember = !existingMember && (accepted !== null || Boolean(await org().getMember(userId)));
+  if (addedMember) {
+    try {
+      for (const [id, access] of Object.entries((accepted ?? invitation).workspace_access ?? {})) {
+        if (access === "none") {
+          await retryInvitationWrite(() => org().setWorkspaceAccess(id, userId, "none", userId));
+        }
+      }
+    } catch (restrictionError) {
+      await retryInvitationWrite(() => org().removeMember(userId, userId));
+      throw restrictionError;
+    }
+  }
+  if (acceptError) throw acceptError;
+  if (!accepted) return null;
+  const workspaceIds = addedMember ? (await listOrgWorkspaces(env, orgId)).map((ws) => ws.id) : [];
+  return { ...accepted, addedMember, workspaceIds };
 }
 
 async function retryInvitationWrite<T>(write: () => Promise<T>): Promise<T> {

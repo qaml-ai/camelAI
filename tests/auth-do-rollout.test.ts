@@ -7,7 +7,7 @@ function namespace<T>(stub: T) {
 }
 
 function missing(name: string) {
-  return new TypeError(`Durable Object does not implement "${name}"`);
+  return new TypeError(`The RPC receiver does not implement the method "${name}".`);
 }
 
 describe("signup on a previous-version SignupDO", () => {
@@ -89,6 +89,18 @@ describe("acceptance on a previous-version OrgDO", () => {
     await expect(run()).rejects.toThrow("restriction failed");
     expect(org.setWorkspaceAccess).toHaveBeenCalledTimes(3);
     expect(org.removeMember.mock.calls).toEqual([["user", "user"], ["user", "user"]]);
+    expect(user.ensureOrg).not.toHaveBeenCalled();
+  });
+
+  it("applies restrictions when the previous OrgDO committed but its reply was lost", async () => {
+    const { run, org, user } = fixture();
+    org.acceptInvitation.mockRejectedValue(new Error("Network connection lost."));
+    org.getMember.mockResolvedValueOnce(null).mockResolvedValueOnce({ role: "admin" });
+    await expect(run()).rejects.toThrow("Network connection lost.");
+    expect(org.setWorkspaceAccess.mock.calls).toEqual([
+      ["one", "user", "none", "user"], ["two", "user", "none", "user"],
+    ]);
+    expect(org.removeMember).not.toHaveBeenCalled();
     expect(user.ensureOrg).not.toHaveBeenCalled();
   });
 

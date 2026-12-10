@@ -179,11 +179,13 @@ function parseDeliveryDraft(raw: string): DeliveryDraftData | null {
   return { ...draft, clientMessageId, acceptedAt };
 }
 
-function evictOldDrafts(storage: Storage, maxDrafts: number) {
+/** Caps one account's drafts; never touches another account's. */
+function evictOldDrafts(storage: Storage, userId: string, maxDrafts: number) {
   const drafts: Array<{ key: string; savedAt: number }> = [];
+  const ownPrefix = `${DRAFT_PREFIX}${encodeURIComponent(userId)}:`;
 
   for (const key of Object.keys(storage)) {
-    if (!key.startsWith(DRAFT_PREFIX)) {
+    if (!key.startsWith(ownPrefix)) {
       continue;
     }
 
@@ -287,7 +289,7 @@ export function writeDraft(
 
   try {
     storage.setItem(key, JSON.stringify(draft));
-    evictOldDrafts(storage, MAX_DRAFTS);
+    evictOldDrafts(storage, userId, MAX_DRAFTS);
     return draft;
   } catch (error) {
     console.warn('Failed to persist draft', error);

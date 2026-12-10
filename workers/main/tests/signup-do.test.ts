@@ -82,7 +82,8 @@ describe("SignupDO", () => {
     await user.removeOrg(first.orgId);
 
     expect(await stub.completePasswordSignupV2(input)).toMatchObject({ status: "completed" });
-    expect(await stub.completePasswordSignup(input)).toEqual({ ...first, status: "ready" });
+    // The previous Worker would sign this replay into the original org.
+    expect(await stub.completePasswordSignup(input)).toEqual({ status: "exists" });
     expect(await org.getMember(first.userId)).toBeNull();
     expect(await org.getMember(successor)).toMatchObject({ role: "owner" });
     expect(await user.hasOrg(first.orgId)).toBe(false);
@@ -195,6 +196,26 @@ describe("SignupDO", () => {
     expect(await testEnv.EMAIL_TO_USER.get(`email:${input.email}`)).toBe(result.userId);
     expect(await oldOrg.getMembers()).toEqual([expect.objectContaining({ user_id: owner, role: "owner" })]);
     expect(await user.getOrgs()).toEqual([]);
+  });
+
+  it("frees the email of a completed signup whose account was hard-deleted", async () => {
+    const { input, stub, first, user, org } = await completedSignup("hard-deleted");
+    const successor = crypto.randomUUID();
+    await org.updateBillingState({ billing_plan: "enterprise", billing_status: "enterprise" });
+    await org.addMember(successor, "admin", first.userId);
+    await org.transferOwnership(first.userId, successor);
+    await org.removeMember(first.userId, successor);
+    // What an admin hard delete leaves behind: no profile, no mapping, the SignupDO record.
+    await runInDurableObject(user, (_instance, state) => { state.storage.sql.exec("DELETE FROM profile"); });
+    await testEnv.EMAIL_TO_USER.delete(`email:${input.email}`);
+
+    const again = await stub.completePasswordSignupV2({ ...input, attemptId: crypto.randomUUID() });
+    expect(again.status).toBe("ready");
+    if (again.status !== "ready") return;
+    expect(again.userId).not.toBe(first.userId);
+    expect(again.orgId).not.toBe(first.orgId);
+    expect(await org.getMember(first.userId)).toBeNull();
+    expect(await org.getMember(successor)).toMatchObject({ role: "owner" });
   });
 
   it("rejects a different attempt after an email has been claimed", async () => {

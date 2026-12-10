@@ -5490,9 +5490,13 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return { ...invitation, addedMember, workspaceIds };
   }
 
-  // Compat for the previous main Worker; remove after rollout.
+  // Compat for the previous main Worker, which checks neither email
+  // verification nor (here) the email itself; remove after rollout.
   async acceptInvitation(invitationId: string, userId: string): Promise<OrgInvitation | null> {
-    const result = await this.#commitInvitation(invitationId, userId, () => true);
+    const profile = await this.env.USER.get(this.env.USER.idFromName(userId)).getProfile();
+    if (!profile || profile.email_verified_at == null) return null;
+    const email = profile.email.trim().toLowerCase();
+    const result = await this.#commitInvitation(invitationId, userId, (rowEmail) => rowEmail.toLowerCase() === email);
     return result?.invitation ?? null;
   }
 

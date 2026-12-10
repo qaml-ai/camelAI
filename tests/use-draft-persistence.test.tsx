@@ -212,13 +212,16 @@ describe('use-draft-persistence', () => {
     vi.setSystemTime(new Date('2026-03-14T00:00:00.000Z'));
     localStorage.setItem('draft:legacy-workspace:new', JSON.stringify({ text: 'legacy', savedAt: Date.now() }));
     localStorage.setItem('delivery-draft:legacy-workspace:new', JSON.stringify({ text: 'legacy send', clientMessageId: 'old' }));
+    writeDraft('user-2', 'ws-1', null, 'another account', []);
+    vi.setSystemTime(Date.now() + 1000);
 
     for (let index = 0; index <= 50; index += 1) {
       writeDraft('user-1', 'ws-1', `thread-${index}`, `draft ${index}`, []);
       vi.setSystemTime(Date.now() + 1000);
     }
 
-    expect(Object.keys(localStorage).filter(key => key.startsWith('draft-v2:'))).toHaveLength(50);
+    expect(Object.keys(localStorage).filter(key => key.startsWith('draft-v2:user-1:'))).toHaveLength(50);
+    expect(loadDraft('user-2', 'ws-1', null)?.text).toBe('another account');
     expect(localStorage.getItem('draft:legacy-workspace:new')).toContain('legacy');
     expect(localStorage.getItem('delivery-draft:legacy-workspace:new')).toContain('legacy send');
     expect(loadDraft('user-1', 'ws-1', 'thread-0')).toBeNull();

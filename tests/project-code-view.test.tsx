@@ -336,7 +336,7 @@ describe("ProjectCodeView", () => {
     await screen.findByText("2 files saved · not live yet");
     fireEvent.click(button("Ask camelCode to deploy"));
     expect(onRequestDeploy).toHaveBeenLastCalledWith(
-      'I edited this project\'s code in the Code view. Please deploy project "id:id" so the changes go live.',
+      "I edited this project's code in the Code view. Please deploy the project with project_id id so the changes go live.",
     );
   });
 
@@ -439,7 +439,7 @@ describe("ProjectCodeView", () => {
     fireEvent.click(button("Save"));
     await screen.findByText("1 file saved · not live yet");
     fireEvent.click(button("Ask camelCode to deploy"));
-    expect(onRequestDeploy).toHaveBeenLastCalledWith('I edited this project\'s code in the Code view. Please deploy project "id:id" so the changes go live.');
+    expect(onRequestDeploy).toHaveBeenLastCalledWith("I edited this project's code in the Code view. Please deploy the project with project_id id so the changes go live.");
     await act(async () => refresh());
     expect(screen.queryByText("Message added to the chat. Send it when you're ready.")).toBeNull();
   });

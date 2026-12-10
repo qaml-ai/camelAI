@@ -859,17 +859,21 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   async #deleteCopiedSources(scope: FileStoreScope, store: Workspace, files: CopiedSourceFile[], directories: string[]) {
     const keptChanged: string[] = [];
     const keptDirectories: string[] = [];
+    // Check links while their target files are still in place.
+    const links: CopiedSourceFile[] = [];
+    const others: CopiedSourceFile[] = [];
     for (const file of files) {
       const path = normalizeWorkspacePath(file.path);
+      const batch = (await store.lstat(path))?.type === "symlink" ? links : others;
+      batch.push({ path, sha256: file.sha256 });
+    }
+    for (const { path, sha256 } of [...links, ...others]) {
       await this.withFileMutationQueue(scope, path, async () => {
         const stat = await store.lstat(path);
         if (!stat) return;
-        if (stat.type === "symlink") {
-          await store.rm(path);
-          return;
-        }
-        const current = stat.type === "file" ? await this.#readStoredFileStream(path, scope) : null;
-        if (!current || await sha256Stream(current.stream) !== file.sha256) {
+        const target = stat.type === "symlink" ? await store.stat(path) : stat;
+        const current = target?.type === "file" ? await this.#readStoredFileStream(target.path, scope) : null;
+        if (!current || await sha256Stream(current.stream) !== sha256) {
           keptChanged.push(path);
           return;
         }

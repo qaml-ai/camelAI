@@ -1,10 +1,11 @@
-import { __testing as codeMode } from "../src/code-mode-tools";
+import { CODE_MODE_TOOL_DEFINITIONS, __testing as codeMode } from "../src/code-mode-tools";
 import { collectProjectSourceFiles } from "../src/project-build-source";
 import type { ProjectBuildSandboxLike } from "../src/project-worker-bundle";
 import type { ChatEnv } from "../src/chat-thread/types";
 import { readTestZip } from "../../../tests/read-test-zip";
 import * as codeLimits from "../src/project-code-access";
 import { env as bindings, runInDurableObject } from "cloudflare:test";
+import type { TObject } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, WorkspaceFilesystemDO, type WorkspaceFilesystemEnv, type WorkspaceProject } from "../src/workspace-filesystem-do";
 import {
@@ -739,6 +740,36 @@ describe("project code", () => {
     await expect(move()).rejects.toThrow("Path not found: /src");
   });
 
+  it.each([
+    ["symlink", "/different"], ["file", "/different"], ["symlink", "/missing"],
+  ])("keeps a copied %s replaced with a link to %s before move cleanup", async (sourceType, target) => {
+    const { workspace, stub, id } = fixture();
+    const path = "/src/file";
+    await workspace.writeFile("/different", "changed");
+    if (sourceType === "file") await workspace.writeFile(path, "original");
+    else {
+      await workspace.writeFile("/original", "original");
+      await runInDurableObject(stub, instance => instance["workspace"].symlink("/original", path));
+    }
+    const cleanup = vi.spyOn(WorkspaceFilesystemClient.prototype, "deleteFilesIfUnchanged")
+      .mockImplementationOnce(async (files, directories) => {
+        await runInDurableObject(stub, async instance => {
+          const store = instance["workspace"];
+          await store.rm(path);
+          await store.symlink(target, path);
+        });
+        return stub.deleteFilesIfUnchanged(files, directories);
+      });
+    try {
+      const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
+      await expect(tools.callTool("move", { source: { location: "workspace", path: "/src" },
+        destination: { location: "workspace", path: "/dest" }, deleteSource: true }))
+        .resolves.toMatchObject({ details: { keptChanged: [path], keptDirectories: ["/src"] } });
+      expect(await workspace.readFile("/dest" + path)).toMatchObject({ content: "original" });
+      expect(await runInDurableObject(stub, instance => instance["workspace"].readlink(path))).toBe(target);
+    } finally { cleanup.mockRestore(); }
+  });
+
   it("finishes move cleanup while a later write to the same descendant is still pending", async () => {
     const { stub, project } = fixture();
     const path = "/src/child";
@@ -812,22 +843,55 @@ describe("project code", () => {
     } finally { hook.mockRestore(); }
   });
 
-  it("deploys by exact prefixed id even when another project's name equals that id", async () => {
+  it("exposes project_id only on deploy_project and allows either selector", () => {
+    const withId = CODE_MODE_TOOL_DEFINITIONS.filter(tool => (tool.parameters as TObject).properties.project_id);
+    expect(withId.map(tool => tool.name)).toEqual(["deploy_project"]);
+    const { properties, required = [] } = withId[0].parameters as TObject;
+    expect(properties.project).toEqual({ type: "string" });
+    expect(properties.project_id).toEqual({ type: "string", description: "Exact project id; use it when the request names a project id." });
+    expect(required).not.toContain("project");
+    expect(required).not.toContain("project_id");
+  });
+
+  it("deploys by exact id or by name, including names starting with id:", async () => {
     const { workspace, id } = fixture();
     const original = await workspace.createProject({ name: "reports", description: "Deploy by id" });
     const namesake = await workspace.createProject({ name: original.id, description: "Deploy by name" });
-    for (const project of [original, namesake]) {
+    const prefixed = await workspace.createProject({ name: "id:reports", description: "Literal project name" });
+    for (const project of [original, namesake, prefixed]) {
       await new ProjectFilesystemClient(env, project.id).writeFile("/analysis.ipynb", '{"cells":[]}');
     }
     const assets = { fetch: async (request: Request) => request.url.endsWith("/manifest.json")
       ? Response.json({ files: ["index.html"] }) : new Response("<html><head></head></html>") };
     const tools = new codeMode.CodeModeToolsExecutor({ ...env, ASSETS: assets } as unknown as ChatEnv, { props: { workspaceId: id } } as never);
-    const deploy = (project: string) => tools.callTool("deploy_project", { project, dry_run: true });
-    await expect(deploy(`id:${original.id}`)).resolves.toMatchObject({ success: true, project: original.name });
-    await expect(deploy(original.id)).resolves.toMatchObject({ success: true, project: namesake.name });
-    for (const unknown of [original.name, original.id.toUpperCase(), ""]) {
-      await expect(deploy(`id:${unknown}`)).rejects.toThrow("Project not found");
+    const deploy = (args: { project?: string; project_id?: string }) => tools.callTool("deploy_project", { ...args, dry_run: true });
+    for (const args of [{ project_id: original.id }, { project: original.name }, { project: original.name, project_id: original.id }]) {
+      await expect(deploy(args)).resolves.toMatchObject({ success: true, project: original.name });
     }
+    await expect(deploy({ project: original.id })).resolves.toMatchObject({ success: true, project: namesake.name });
+    await expect(deploy({ project: "id:reports" })).resolves.toMatchObject({ success: true, project: prefixed.name });
+    for (const name of [namesake.name, "missing", ""]) {
+      await expect(deploy({ project: name, project_id: original.id })).rejects.toThrow("project and project_id name different projects");
+    }
+    for (const unknown of [original.name, original.id.toUpperCase(), "missing"]) {
+      await expect(deploy({ project_id: unknown })).rejects.toThrow("Project not found");
+    }
+    for (const args of [{}, { project_id: "" }]) {
+      await expect(deploy(args)).rejects.toThrow("project or project_id is required");
+    }
+  });
+
+  it("passes the restored project's exact id to its follow-up deploy", async () => {
+    const { workspace, id } = fixture();
+    const project = await workspace.createProject({ name: "reports", description: "Revert and deploy" });
+    const files = new ProjectFilesystemClient(env, project.id);
+    await files.writeFile("/index.js", "original");
+    const snapshot = await files.createSourceSnapshot({});
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
+    const deployProject = vi.fn();
+    Object.assign(tools, { deployProject });
+    await tools.callTool("revert_project", { project: project.name, snapshot_id: snapshot.id, deploy: true });
+    expect(deployProject).toHaveBeenCalledExactlyOnceWith({ project_id: project.id });
   });
 
   it.each([true, false])("refuses to bundle a malformed notebook with dry_run=%s", async dry_run => {

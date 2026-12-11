@@ -41,24 +41,25 @@ describe('public app domain page', () => {
   }
 
   it('keeps the published wording and heading structure', () => {
-    expect(doc.title).toBe('camelai.app · Apps made with camelAI');
+    expect(doc.title).toBe('camelai.app · Sites built by camelAI users');
     expect(texts('main .label')).toEqual(['camelai.app']);
-    expect(texts('h1')).toEqual(['Apps made with camelAI']);
+    expect(texts('h1')).toEqual(['Sites built by camelAI users']);
     expect(texts('main .lede')).toEqual([
-      'Every site at an address like name.camelai.app was built and published by someone using camelAI. camelAI hosts these apps but doesn’t make them.',
+      'Every site at an address like name.camelai.app was built and published by someone using camelAI. camelAI hosts these sites but doesn’t make them.',
     ]);
-    expect(texts('h2')).toEqual(['Report an app']);
+    expect(texts('h2')).toEqual(['Report a site']);
     expect(texts('.report p')).toEqual([
-      'If an app here is phishing, spreading malware, or harming people in another way, tell us. Include the app’s full address and what you saw. We look into every report.',
-      'Found a security issue in camelAI itself? Email security@camelai.app.',
+      'If a site here is phishing, spreading malware, or harming people in another way, tell us. Include the site’s full address and what you saw. We look into every report.',
+      'Entered a password or card details? Change that password or call your bank now.',
+      'Security researchers: report vulnerabilities in camelAI itself to security@camelai.app.',
     ]);
     expect(texts('a.btn')).toEqual(['Email abuse@camelai.app']);
-    expect(texts('footer a')).toEqual(['Build your own app at camelai.com']);
+    expect(texts('footer a')).toEqual(['About camelAI']);
   });
 
   it('links only to abuse reporting, security and camelAI, in order', () => {
     expect(Array.from(doc.querySelectorAll('a'), link => link.getAttribute('href'))).toEqual([
-      'mailto:abuse@camelai.app?subject=Report%20an%20app%20on%20camelai.app',
+      'mailto:abuse@camelai.app?subject=Report%20a%20site%20on%20camelai.app',
       'mailto:security@camelai.app',
       'https://camelai.com/',
     ]);

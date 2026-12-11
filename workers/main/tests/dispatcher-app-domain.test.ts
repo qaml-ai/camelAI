@@ -10,7 +10,7 @@ const staging = { MAIN_APP_URL: 'https://staging.camelai.dev' };
 const evals = { ...staging, LOCAL_APP_VANITY_DOMAIN: 'evals.camelai.app' };
 const origin = 'https://camelai.app';
 const securityPath = '/.well-known/security.txt';
-const abuseLink = 'href="mailto:abuse@camelai.app?subject=Report%20an%20app%20on%20camelai.app"';
+const abuseLink = 'href="mailto:abuse@camelai.app?subject=Report%20a%20site%20on%20camelai.app"';
 const publicHeaders = { 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' };
 
 function setup(bindings: Record<string, unknown> = {}) {

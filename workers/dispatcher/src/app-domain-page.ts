@@ -2,7 +2,7 @@ import { fontStylesheetLinks, RADIAL_GRID_CSS, RADIAL_GRID_MARKUP, RADIAL_GRID_S
 
 /**
  * The public page at the bare platform app domain (camelai.app): what the
- * domain is and how to report an app hosted on it. It has no dynamic content.
+ * domain is and how to report a site hosted on it. It has no dynamic content.
  * Wording is owned by the product team: change it only on their request.
  */
 
@@ -23,7 +23,7 @@ const APP_DOMAIN_PAGE = `<!DOCTYPE html>
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)">
-<title>camelai.app · Apps made with camelAI</title>
+<title>camelai.app · Sites built by camelAI users</title>
 <link rel="icon" href="${FAVICON_DATA_URI}" type="image/svg+xml">
 ${fontStylesheetLinks('optional')}
 <style>
@@ -76,7 +76,7 @@ ${RADIAL_GRID_CSS}
   min-height:100vh;min-height:100dvh;
   padding:2.5rem;
 }
-main{flex:1 0 auto;display:flex;align-items:center;width:100%;max-width:72rem;margin:0 auto}
+main{flex:1 0 auto;display:flex;align-items:center;width:100%;max-width:66rem;margin:0 auto}
 .layout{
   display:grid;grid-template-columns:minmax(0,1fr) minmax(0,25.5rem);
   align-items:center;gap:clamp(3rem,7vw,6.5rem);width:100%;
@@ -100,7 +100,7 @@ h1{
   font-size:clamp(2.25rem,1.5rem + 3vw,3.5rem);line-height:1.08;letter-spacing:-.01em;
   color:var(--ink);margin-bottom:1.25rem;text-wrap:balance;
 }
-.lede{font-size:1.0625rem;line-height:1.65;max-width:31rem;text-wrap:pretty}
+.lede{font-size:1.0625rem;line-height:1.6;max-width:31rem;text-wrap:pretty}
 .addr{
   font-family:'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   font-size:.9em;color:var(--ink);white-space:nowrap;
@@ -115,7 +115,7 @@ h1{
   font-size:1.25rem;font-weight:600;line-height:1.3;letter-spacing:-.005em;
   color:var(--ink);margin-bottom:.625rem;
 }
-.report p{font-size:1rem;line-height:1.6}
+.report p{font-size:1rem;line-height:1.6;text-wrap:pretty}
 .btn{
   display:flex;align-items:center;justify-content:center;gap:.625rem;
   width:100%;min-height:3rem;margin-top:1.5rem;padding:.75rem 1.25rem;
@@ -126,6 +126,7 @@ h1{
 }
 .btn:hover{background:var(--btn-hover)}
 .btn svg{width:1.125rem;height:1.125rem;flex:none}
+.report .hint{margin-top:.75rem;font-size:.8125rem;line-height:1.55;color:var(--text)}
 .report .aside{
   margin-top:1.5rem;padding-top:1.25rem;border-top:1px solid var(--line);
   font-size:.8125rem;line-height:1.55;color:var(--muted);
@@ -137,7 +138,7 @@ h1{
 }
 .aside a:hover{text-decoration-color:currentColor}
 
-footer{width:100%;max-width:72rem;margin:0 auto;padding-top:2.5rem;font-size:.875rem;line-height:1.4}
+footer{width:100%;max-width:66rem;margin:0 auto;padding-top:2.5rem;font-size:.875rem;line-height:1.4}
 footer a{display:inline-flex;align-items:center;gap:.375rem;color:var(--muted);text-decoration:none}
 footer a:hover{color:var(--ink)}
 footer svg{width:.875rem;height:.875rem;flex:none}
@@ -179,19 +180,20 @@ ${RADIAL_GRID_MARKUP}
           <div class="badge" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="82 82 302 302" fill="currentColor"><path d="${CAMEL_GLYPH_PATH}"/></svg></div>
           <p class="label">camelai.app</p>
         </div>
-        <h1>Apps made with camelAI</h1>
-        <p class="lede">Every site at an address like <span class="addr">name.camelai.app</span> was built and published by someone using camelAI. camelAI hosts these apps but doesn’t make them.</p>
+        <h1>Sites built by camelAI users</h1>
+        <p class="lede">Every site at an address like <span class="addr">name.camelai.app</span> was built and published by someone using camelAI. camelAI hosts these sites but doesn’t make them.</p>
       </div>
       <section class="report" aria-labelledby="report-title">
-        <h2 id="report-title">Report an app</h2>
-        <p>If an app here is phishing, spreading malware, or harming people in another way, tell us. Include the app’s full address and what you saw. We look into every report.</p>
-        <a class="btn" href="mailto:abuse@camelai.app?subject=Report%20an%20app%20on%20camelai.app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>Email abuse@camelai.app</a>
-        <p class="aside">Found a security issue in camelAI itself? Email <a href="mailto:security@camelai.app">security@camelai.app</a>.</p>
+        <h2 id="report-title">Report a site</h2>
+        <p>If a site here is phishing, spreading malware, or harming people in another way, tell us. Include the site’s full address and what you saw. We look into every report.</p>
+        <a class="btn" href="mailto:abuse@camelai.app?subject=Report%20a%20site%20on%20camelai.app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>Email abuse@camelai.app</a>
+        <p class="hint">Entered a password or card details? Change that password or call your bank now.</p>
+        <p class="aside">Security researchers: report vulnerabilities in camelAI itself to <a href="mailto:security@camelai.app">security@camelai.app</a>.</p>
       </section>
     </div>
   </main>
   <footer>
-    <a href="https://camelai.com/" data-calm>Build your own app at camelai.com<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg></a>
+    <a href="https://camelai.com/" data-calm>About camelAI<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg></a>
   </footer>
 </div>
 <script>

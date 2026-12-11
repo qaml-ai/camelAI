@@ -7,6 +7,8 @@
  * - "Go home" and "Sign in" action buttons
  */
 
+import { escapeHtml, fontStylesheetLinks, RADIAL_GRID_CSS, RADIAL_GRID_MARKUP, RADIAL_GRID_SCRIPT } from './styled-page';
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -310,20 +312,14 @@ function renderErrorPage(opts: ErrorPageOptions): string {
   const primary = primaryAction ?? { label: 'Go home', href: `${homeUrl}/` };
   const secondary = secondaryAction === undefined ? { label: 'Sign in', href: `${homeUrl}/login` } : secondaryAction;
 
-  // Escape HTML entities in dynamic strings
-  const esc = (s: string) =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${statusCode} - ${esc(statusLabel)} | camelAI</title>
-<link rel="icon" href="${esc(homeUrl)}/favicon.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Figtree:ital,wght@0,300..900;1,300..900&family=Geist+Mono:wght@100..900&display=swap" rel="stylesheet">
+<title>${statusCode} - ${escapeHtml(statusLabel)} | camelAI</title>
+<link rel="icon" href="${escapeHtml(homeUrl)}/favicon.svg" type="image/svg+xml">
+${fontStylesheetLinks('swap')}
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%;overflow:hidden}
@@ -336,8 +332,7 @@ body{
 }
 
 /* Canvas background */
-#bg-wrap{position:fixed;inset:0;z-index:0;overflow:hidden}
-#bg-wrap canvas{display:block}
+${RADIAL_GRID_CSS}
 
 /* Content overlay */
 .page{
@@ -434,19 +429,19 @@ body{
 </head>
 <body>
 
-<div id="bg-wrap"><canvas id="bg" aria-hidden="true"></canvas></div>
+${RADIAL_GRID_MARKUP}
 
 <div class="page">
   <div class="content">
     <div class="info">
       <div class="icon-badge">${icon}</div>
-      <div class="status-label">${esc(statusLabel)}</div>
-      <h1 class="title">${esc(title)}</h1>
-      <p class="desc">${esc(description)}</p>
-      ${detail ? `<p class="detail">${esc(detail)}</p>` : ''}
+      <div class="status-label">${escapeHtml(statusLabel)}</div>
+      <h1 class="title">${escapeHtml(title)}</h1>
+      <p class="desc">${escapeHtml(description)}</p>
+      ${detail ? `<p class="detail">${escapeHtml(detail)}</p>` : ''}
       <div class="actions">
-        <a href="${esc(primary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-primary">${esc(primary.label)}</a>
-        ${secondary ? `<a href="${esc(secondary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-ghost">${esc(secondary.label)}</a>` : ''}
+        <a href="${escapeHtml(primary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-primary">${escapeHtml(primary.label)}</a>
+        ${secondary ? `<a href="${escapeHtml(secondary.href)}"${statusCode === 429 ? ' target="_top" rel="noopener noreferrer"' : ''} class="btn btn-ghost">${escapeHtml(secondary.label)}</a>` : ''}
       </div>
     </div>
     <div class="code-col">
@@ -456,78 +451,13 @@ body{
 </div>
 
 <script>
-(function(){
 // Notify parent frame so preview panel can retry transient deploy errors
 if(window.parent!==window){
   try{window.parent.postMessage({type:'chiridion-preview-error',status:${statusCode}},'*');}catch(e){}
 }
-var c=document.getElementById('bg'),w=c.parentElement;
-var ctx=c.getContext('2d');if(!ctx)return;
-var dpr=Math.min(window.devicePixelRatio||1,2);
-var sp=28,pts=[],pls=[],W=0,H=0;
-
-function resize(){
-  W=w.clientWidth;H=w.clientHeight;
-  c.width=Math.floor(W*dpr);c.height=Math.floor(H*dpr);
-  c.style.width=W+'px';c.style.height=H+'px';
-  pts=[];
-  for(var y=-sp;y<=H+sp;y+=sp)
-    for(var x=-sp;x<=W+sp;x+=sp)
-      pts.push({x:x,y:y});
-}
-
-function spawn(){
-  if(!W||!H)return;
-  pls.push({x:Math.random()*W,y:Math.random()*H,age:0,
-    dur:2500+Math.random()*2000,
-    mr:Math.min(W,H)*(0.3+Math.random()*0.4)});
-}
-
-setTimeout(spawn,100);setTimeout(spawn,900);
-setInterval(function(){if(pls.length<3)spawn()},1500);
-
-var lt=0,OP=0.3;
-function draw(t){
-  var dt=lt?t-lt:16;lt=t;
-  if(!W||!H){requestAnimationFrame(draw);return;}
-  var dx=Math.sin(t*0.0003)*4,dy=Math.cos(t*0.00025)*4;
-  for(var i=pls.length-1;i>=0;i--){pls[i].age+=dt;if(pls[i].age>pls[i].dur)pls.splice(i,1);}
-  ctx.clearRect(0,0,c.width,c.height);
-  ctx.lineCap='round';
-  var col='rgba(250,250,250,1)';
-  for(var i=0;i<pts.length;i++){
-    var px=pts[i].x+dx,py=pts[i].y+dy;
-    var mi=0,ma=0;
-    for(var j=0;j<pls.length;j++){
-      var p=pls[j],ddx=px-p.x,ddy=py-p.y;
-      var d=Math.hypot(ddx,ddy);
-      var pr=p.age/p.dur,en=Math.sin(pr*Math.PI);
-      var cr=p.mr*en;
-      if(d<cr){var f=1-d/cr;var inf=f*f*en;
-        if(inf>mi){mi=inf;ma=Math.atan2(ddy,ddx);}
-      }
-    }
-    if(mi<0.05){
-      ctx.globalAlpha=0.4*OP;ctx.fillStyle=col;
-      ctx.beginPath();ctx.arc(px*dpr,py*dpr,1.25*dpr,0,Math.PI*2);ctx.fill();
-      continue;
-    }
-    var len=6+mi*14,half=len/2;
-    var cs=Math.cos(ma),sn=Math.sin(ma);
-    ctx.globalAlpha=(0.35+mi*0.5)*OP;
-    ctx.lineWidth=(1+mi*1.5)*dpr;ctx.strokeStyle=col;
-    ctx.beginPath();
-    ctx.moveTo((px-cs*half)*dpr,(py-sn*half)*dpr);
-    ctx.lineTo((px+cs*half)*dpr,(py+sn*half)*dpr);
-    ctx.stroke();
-  }
-  ctx.globalAlpha=1;
-  requestAnimationFrame(draw);
-}
-
-resize();window.addEventListener('resize',resize);
-requestAnimationFrame(draw);
-})();
+</script>
+<script>
+${RADIAL_GRID_SCRIPT}
 </script>
 
 </body>

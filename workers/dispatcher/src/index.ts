@@ -49,6 +49,7 @@ import {
   isSelfhostPublishingMode,
   type WorkerAccessInfo,
 } from './access-control';
+import { getPlatformAppDomain, handleAppDomainRequest } from './app-domain';
 import { resolveCustomDomainRoute, customDomainFailureResponse } from './custom-domain-route';
 import { resolveAppPublicAccess, resolveRegistryScriptName, withAppAccessTimeout } from './public-access';
 import { checkMemberAdmission, checkPreviewAdmission } from './private-access';
@@ -1303,6 +1304,11 @@ export default class DispatcherEntrypoint extends WorkerEntrypoint<Env> {
       // Self-host Durable Objects are routed exclusively through the host-bound
       // SelfhostDoRouter WorkerEntrypoint; the legacy HTTP bridge is disabled.
       return new Response('Not found', { status: 404 });
+    }
+
+    const appDomain = getPlatformAppDomain(env);
+    if (hostname === appDomain) {
+      return handleAppDomainRequest(request.method, url.pathname, appDomain, getMainAppUrl(hostname, env.MAIN_APP_URL));
     }
 
     // Parse worker route from hostname

@@ -21,7 +21,9 @@
 		// bucket, so skipping sign-in would serve every staging app, private ones included.
 		// Eval runs do not reach it yet (AGENTS.md, "Real-deploy evals"); serving eval apps
 		// here needs dedicated KV/R2, never staging's, before any auth relaxation.
-		"MAIN_APP_URL": "https://staging.camelai.dev"
+		"MAIN_APP_URL": "https://staging.camelai.dev",
+		// The app domain this dispatcher serves. Its bare host serves the public abuse page.
+		"LOCAL_APP_VANITY_DOMAIN": "evals.camelai.app"
 	},
 	"worker_loaders": [
 		{ "binding": "USER_APP_LOADER" }

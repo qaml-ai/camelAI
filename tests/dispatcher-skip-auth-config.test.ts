@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { getPlatformAppDomain } from '../workers/dispatcher/src/app-domain';
 
 // SKIP_AUTH makes the dispatcher serve every app in its registry without
 // sign-in. Every dispatcher config here binds a registry other environments
@@ -13,6 +14,7 @@ const LOCAL_DEV_CONFIG = 'wrangler.jsonc';
 
 interface WranglerConfig {
   vars?: Record<string, string>;
+  routes?: { pattern: string }[];
   env?: Record<string, WranglerConfig>;
 }
 
@@ -57,14 +59,22 @@ function readConfig(name: string): WranglerConfig {
   return parseJsonc(readFileSync(join(dispatcherDir, name), 'utf8')) as WranglerConfig;
 }
 
+const configs = readdirSync(dispatcherDir).filter(name => /^wrangler.*\.jsonc$/.test(name));
+
+describe('dispatcher app domain configuration', () => {
+  it.each(configs)('%s routes apps under its platform app domain', name => {
+    const { vars, routes } = readConfig(name);
+    const domain = getPlatformAppDomain(vars ?? {});
+    expect(routes?.map(route => route.pattern)).toContain(`*.${domain}/*`);
+  });
+});
+
 describe('dispatcher SKIP_AUTH configuration', () => {
   it('parses wrangler JSONC with comments, URLs and trailing commas', () => {
     expect(parseJsonc('{\n  // note\n  "a": "https://x.test/*", /* b */ "c": ["d",],\n}')).toEqual({
       a: 'https://x.test/*', c: ['d'],
     });
   });
-
-  const configs = readdirSync(dispatcherDir).filter(name => /^wrangler(\..+)?\.jsonc$/.test(name));
 
   it('covers the local-dev, staging, production and evals dispatchers', () => {
     expect(configs).toEqual(expect.arrayContaining([

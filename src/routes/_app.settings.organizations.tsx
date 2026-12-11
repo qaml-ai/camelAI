@@ -3,6 +3,7 @@ import { useLoaderData } from "react-router";
 import type { Route } from "./+types/_app.settings.organizations";
 import { requireAuthContext, getAuthEnv } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
+import { orgSsoRequirementDenial } from "@/lib/org-entry.server";
 import * as authDO from "@/lib/auth-do";
 import { normalizeBillingPlan } from "@/lib/billing-plans";
 import { Separator } from "@/components/ui/separator";
@@ -49,6 +50,8 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (isEnterpriseSession && authContext.session.org_id !== orgId) {
       return Response.json({ error: "Forbidden" }, { status: 403 });
     }
+    const denial = await orgSsoRequirementDenial(request, env, authContext.session, orgId);
+    if (denial) return denial;
     await authDO.removeOrgMember(authEnv, orgId, actorId, actorId);
     return { success: true };
   }
@@ -64,7 +67,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   // Fetch each org display summary without hydrating members/workspaces.
   const orgSummaries = await Promise.all(
     authContext.orgs.map(async (org) => {
-      const summary = await authDO.getOrgSettingsSummary(authEnv, org.org_id);
+      const [summary, ssoDenial] = await Promise.all([
+        authDO.getOrgSettingsSummary(authEnv, org.org_id),
+        org.org_id !== authContext.currentOrg.id
+          ? orgSsoRequirementDenial(request, env, authContext.session, org.org_id)
+          : null,
+      ]);
 
       return {
         org_id: org.org_id,
@@ -78,8 +86,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           summary?.billing_plan,
           summary?.billing_status ?? "inactive",
         ),
-        member_count: summary?.member_count ?? 0,
-        workspace_count: summary?.workspace_count ?? 0,
+        member_count: ssoDenial ? null : summary?.member_count ?? 0,
+        workspace_count: ssoDenial ? null : summary?.workspace_count ?? 0,
       };
     }),
   );

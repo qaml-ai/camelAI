@@ -9,7 +9,13 @@ import {
 import { mintDoRpcCapability, type DoRpcCapabilityEnv } from "./do-rpc-capability";
 import { redirect, type AppLoadContext } from "react-router";
 import { getEnv } from "./cloudflare.server";
-import { getActiveOrgMember, isOrgMember, orgEntryDenial } from "./org-entry.server";
+import {
+  getActiveOrgMember,
+  isOrgMember,
+  orgEntryDenial,
+  orgSsoNavigationDenial,
+  orgSsoRequirementDenial,
+} from "./org-entry.server";
 import { createSessionCookieHeader, getRemainingSessionCookieMaxAge, getSignedSessionFromRequest } from "./cookies.server";
 import { redirectIfBannedSession } from "./ban.server";
 import {
@@ -209,7 +215,10 @@ async function getSessionUncached(
 ): Promise<SessionContext | null> {
   const cookie = await readDefaultSession(request, context, options);
   if (!cookie) return null;
-  const session = await resolveTabWorkspace(request, getEnv(context), cookie.session);
+  const env = getEnv(context);
+  const session = await resolveTabWorkspace(request, env, cookie.session);
+  const denial = await orgSsoRequirementDenial(request, env, cookie.session, session.org_id);
+  if (denial) throw orgSsoNavigationDenial(request, denial);
   return session === cookie.session ? cookie : { ...cookie, session, tabWorkspaceApplied: true };
 }
 
@@ -728,6 +737,10 @@ async function getAuthContextUncached(
   }
 
   const env = getEnv(context);
+  if (useCookieFallback) {
+    const denial = await orgSsoRequirementDenial(request, env, sessionContext.session, sessionContext.session.org_id);
+    if (denial) throw orgSsoNavigationDenial(request, denial);
+  }
   const authEnv = getAuthEnv(env);
   const userStub = authEnv.USER.get(
     authEnv.USER.idFromName(sessionContext.session.user_id),
@@ -846,6 +859,7 @@ async function getAuthContextUncached(
       preloadedWorkspacesByOrgId: new Map([
         [currentOrg.id, currentOrgWorkspaces],
       ]),
+      session: sessionContext.session,
     },
   );
 
@@ -1034,6 +1048,8 @@ export async function requireOrgAdmin(
     if (mappedOrgError) {
       throw mappedOrgError;
     }
+    const denial = await orgSsoRequirementDenial(request, env, authContext.session, orgId);
+    if (denial) throw orgSsoNavigationDenial(request, denial);
   }
 
   if (!await hasOrgAdminAccess(authContext, orgId, getAuthEnv(env))) {

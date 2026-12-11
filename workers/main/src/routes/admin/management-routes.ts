@@ -231,6 +231,25 @@ managementRoutes.patch(
 );
 
 managementRoutes.post(
+  "/orgs/:id/sso/clear-requirement",
+  openApi({
+    summary: "Turn off Require SSO for organization recovery",
+    responses: { 200: OkSchema, 403: ErrorSchema, 404: ErrorSchema },
+  }),
+  async (c) => {
+    if (c.req.header("x-admin-mcp-user-id") || !c.req.header("Authorization")?.startsWith("Bearer ")) {
+      return c.json({ error: "SSO recovery requires the admin API bearer key" }, 403);
+    }
+    const orgStub = getOrgStub(c.env, c.req.param("id"));
+    if (!(await orgStub.getInfo())) {
+      return c.json({ error: "Organization not found" }, 404);
+    }
+    await orgStub.clearSsoRequirementForRecovery(ACTOR_ID);
+    return c.json({ ok: true as const });
+  },
+);
+
+managementRoutes.post(
   "/orgs/:id/archive",
   openApi({
     summary: "Archive an org (soft delete)",

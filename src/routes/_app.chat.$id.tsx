@@ -44,6 +44,7 @@ import { getEffectiveLlmProviderConfig } from "@/lib/selfhost-ai-provider";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import { modelCatalogEntriesForIds } from "@/lib/model-catalog";
 import { getOrg } from "@/lib/auth-do";
+import { orgSsoRequirementDenial } from "@/lib/org-entry.server";
 import { getChatDebugFlags } from "@/lib/chat-debug-flags";
 import { shouldRevalidateActiveChatRoute } from "@/lib/chat-route-revalidation";
 import { resolveMessageAuthorDisplayName } from "@/lib/message-author";
@@ -499,7 +500,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
   };
 
   if (isAdminReadonly) {
-    await requireSuperuser(request, context);
+    const { session } = await requireSuperuser(request, context);
 
     const threadContext = await authDO.adminGetThreadContextById(
       context,
@@ -508,6 +509,8 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     if (!threadContext) {
       throw redirect("/");
     }
+    const denial = await orgSsoRequirementDenial(request, authEnv, session, threadContext.org_id);
+    if (denial) throw denial;
 
     const thread = await chatDO.getThread(
       context,

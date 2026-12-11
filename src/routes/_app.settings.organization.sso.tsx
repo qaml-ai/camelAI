@@ -3,7 +3,10 @@ import { useFetcher, useLoaderData, useRevalidator } from "react-router";
 import type { Route } from "./+types/_app.settings.organization.sso";
 import { requireAuthContext, requireOrgAdmin } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
-import { buildOrgSsoPublicConfig } from "../../workers/main/src/org-sso";
+import {
+  buildOrgSsoPublicConfig,
+  matchesOrgSsoSession,
+} from "../../workers/main/src/org-sso";
 import { SettingsHeader } from "@/components/settings/settings-header";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -55,6 +58,10 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   ]);
   return {
     org: auth.currentOrg,
+    canChangeRequirement: Boolean(
+      config?.connection_tested_at &&
+      matchesOrgSsoSession(auth.session, auth.currentOrg.id, config),
+    ),
     config: config
       ? buildOrgSsoPublicConfig(
           config,
@@ -84,7 +91,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 }
 
 export default function OrganizationSsoSettings() {
-  const { org, config, connectionTest, callbackUrl } =
+  const { org, config, connectionTest, callbackUrl, canChangeRequirement } =
     useLoaderData<typeof loader>();
   const testFetcher = useFetcher<{
     success?: boolean;
@@ -159,6 +166,15 @@ export default function OrganizationSsoSettings() {
       method: "DELETE",
       action: `/api/orgs/${org.id}/sso`,
     });
+  const setRequirement = (required: boolean) =>
+    mutationFetcher.submit(
+      JSON.stringify({ intent: "set_requirement", require_sso: required }),
+      {
+        method: "POST",
+        action: `/api/orgs/${org.id}/sso`,
+        encType: "application/json",
+      },
+    );
   const copy = async (kind: "callback" | "login", value: string) => {
     await navigator.clipboard.writeText(value);
     setCopied(kind);
@@ -474,12 +490,63 @@ export default function OrganizationSsoSettings() {
                 </div>
               </div>
             )}
+            <div className="flex flex-wrap items-start justify-between gap-4 rounded-lg border p-4">
+              <div className="space-y-1">
+                <h3 className="text-sm font-medium">Require SSO</h3>
+                <p className="text-xs text-muted-foreground">
+                  Require this organization’s identity provider for browser
+                  access to the organization, its workspaces, and its private apps.
+                </p>
+                {config?.require_sso ? (
+                  <p className="text-xs text-muted-foreground">
+                    Turn off Require SSO before replacing or disabling the connection.
+                  </p>
+                ) : !config?.enabled || !config.connection_tested ? (
+                  <p className="text-xs text-muted-foreground">
+                    Apply a successfully tested connection to make this setting available.
+                  </p>
+                ) : !canChangeRequirement && (
+                  <a
+                    className="text-xs underline"
+                    href={`${config.login_url}?redirect=%2Fsettings%2Forganization%2Fsso`}
+                  >
+                    Sign in with organization SSO to change this setting
+                  </a>
+                )}
+              </div>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button variant="outline" disabled={busy || !canChangeRequirement}>
+                    {config?.require_sso ? "Turn off" : "Turn on"}
+                    <span className="sr-only"> Require SSO</span>
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>
+                      {config?.require_sso ? "Turn off Require SSO?" : "Turn on Require SSO?"}
+                    </AlertDialogTitle>
+                    <AlertDialogDescription>
+                      {config?.require_sso
+                        ? "Members will be able to access this organization using other sign-in methods. The SSO connection stays enabled."
+                        : "All members, including admins, will need a session from this organization’s SSO provider. Check that a regular member can sign in before continuing."}
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => setRequirement(!config?.require_sso)}>
+                      {config?.require_sso ? "Turn off" : "Require SSO"}
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            </div>
             <div className="flex justify-between gap-3">
               <div>
                 {config?.enabled && (
                   <AlertDialog>
                     <AlertDialogTrigger asChild>
-                      <Button variant="destructive" disabled={busy}>
+                      <Button variant="destructive" disabled={busy || config.require_sso}>
                         Disable SSO
                       </Button>
                     </AlertDialogTrigger>
@@ -522,7 +589,7 @@ export default function OrganizationSsoSettings() {
                   )}
                   Test connection
                 </Button>
-                <Button onClick={enable} disabled={busy || !testMatchesForm}>
+                <Button onClick={enable} disabled={busy || !testMatchesForm || config?.require_sso}>
                   {mutationFetcher.state !== "idle" && (
                     <Loader2 className="size-4 animate-spin" />
                   )}

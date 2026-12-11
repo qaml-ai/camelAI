@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createSignedSessionCookieHeader } from "@/lib/cookies.server";
+import type { SignedSessionData } from "../workers/main/src/signed-session";
 
 const getEnvMock = vi.fn();
 const redirectIfBannedSessionMock = vi.fn();
@@ -16,7 +17,7 @@ const { requireSessionWorkspaceAccess } = await import("@/lib/auth.server");
 
 const TOKEN_SIGNING_SECRET = "test-session-secret";
 
-async function makeRequest(): Promise<Request> {
+async function makeRequest(session: Partial<SignedSessionData> = {}): Promise<Request> {
   const request = new Request("https://camelai.test/api/test");
   const cookie = await createSignedSessionCookieHeader(
     {
@@ -27,6 +28,7 @@ async function makeRequest(): Promise<Request> {
       user_name: "Test User",
       user_email: "test@example.com",
       auth_source: null,
+      ...session,
     },
     TOKEN_SIGNING_SECRET,
     request,
@@ -44,6 +46,8 @@ describe("requireSessionWorkspaceAccess", () => {
   };
   let orgStub: {
     getInfo: ReturnType<typeof vi.fn>;
+    getSsoConfig: ReturnType<typeof vi.fn>;
+    getMember: ReturnType<typeof vi.fn>;
     getActiveOrgMember: ReturnType<typeof vi.fn>;
     getWorkspaceAccessContext: ReturnType<typeof vi.fn>;
   };
@@ -59,7 +63,9 @@ describe("requireSessionWorkspaceAccess", () => {
       getSessionInvalidatedAt: vi.fn().mockResolvedValue(null),
     };
     orgStub = {
-      getInfo: vi.fn(async () => ({ archived: false })),
+      getInfo: vi.fn(async () => ({ archived: false, slug: "example-org", billing_status: "enterprise" })),
+      getSsoConfig: vi.fn().mockResolvedValue(null),
+      getMember: vi.fn().mockResolvedValue({ role: "member" }),
       getActiveOrgMember: vi.fn().mockResolvedValue({ role: "member" }),
       getWorkspaceAccessContext: vi.fn().mockResolvedValue({
         orgAccess: "member",
@@ -132,6 +138,27 @@ describe("requireSessionWorkspaceAccess", () => {
     expect(workspaceStub.getInfoAndMemberAccess).not.toHaveBeenCalled();
     expect(workspaceStub.getInfo).not.toHaveBeenCalled();
     expect(workspaceStub.getMemberAccess).not.toHaveBeenCalled();
+  });
+
+  it("checks the active signed session against the current organization policy", async () => {
+    const ordinaryRequest = await makeRequest();
+    orgStub.getSsoConfig.mockResolvedValue({
+      enabled: true,
+      require_sso: true,
+      connection_id: "example-oidc",
+      config_version: 2,
+      email_domains: ["example.com"],
+    });
+
+    await expect(requireSessionWorkspaceAccess(ordinaryRequest, {})).rejects.toMatchObject({ status: 403 });
+
+    const ssoRequest = await makeRequest({
+      auth_source: "enterprise_oidc",
+      sso_connection_id: "example-oidc",
+      sso_config_version: 2,
+      expires_at: Date.now() + 60_000,
+    });
+    await expect(requireSessionWorkspaceAccess(ssoRequest, {})).resolves.toMatchObject({ access: "full" });
   });
 
   it("reuses the validated pin without reading the other tab's cookie workspace", async () => {

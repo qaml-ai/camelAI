@@ -64,8 +64,9 @@ export function WorkspaceSwitcher() {
   // Org names are no longer resolved in the critical auth path (that per-org RPC
   // fan-out was the dominant auth latency). Fetch the full named list lazily, only
   // when the switcher is first opened.
-  const orgsFetcher = useFetcher<{ orgs: OrgMembership[] }>()
+  const orgsFetcher = useFetcher<{ orgs: (OrgMembership & { sso_login_url?: string | null })[] }>()
   const workspaceList = allWorkspaces ?? []
+  const ssoOrgs = orgsFetcher.data?.orgs.filter((org) => org.sso_login_url) ?? []
   // Seed names from the auth context (carries the current org's name) and overlay
   // the lazily-fetched full list once it arrives.
   const orgNameById = new Map<string, string>()
@@ -156,7 +157,7 @@ export function WorkspaceSwitcher() {
             <DropdownMenuLabel className="text-muted-foreground text-xs">
               Workspaces
             </DropdownMenuLabel>
-            {workspaceList.length === 0 ? (
+            {workspaceList.length === 0 && ssoOrgs.length === 0 ? (
               <div className="flex flex-col items-center gap-2 py-4 px-3 text-center">
                 <CircleAlert className="h-5 w-5 text-destructive" />
                 <p className="text-sm text-muted-foreground">
@@ -203,6 +204,11 @@ export function WorkspaceSwitcher() {
                 )
               })
             )}
+            {ssoOrgs.map((org) => (
+              <DropdownMenuItem asChild key={org.org_id}>
+                <a href={org.sso_login_url ?? undefined}>Sign in to {org.org_name} with SSO</a>
+              </DropdownMenuItem>
+            ))}
           </DropdownMenuContent>
         </DropdownMenu>
       </SidebarMenuItem>

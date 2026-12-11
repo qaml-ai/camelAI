@@ -9,6 +9,7 @@ import {
 } from "./auth-do";
 import { createSessionCookieHeader } from "./cookies.server";
 import { tabWorkspaceHeaders } from "./tab-workspace";
+import { selectOrdinaryLoginOrg } from "../../workers/main/src/org-sso";
 
 export async function completePasswordLogin(
   request: Request,
@@ -32,13 +33,14 @@ export async function completePasswordLogin(
     workspaceId = result.workspace.id;
   } else {
     const orgs = await getUserOrgs(authEnv, userId);
-    if (orgs.length === 0) {
+    const [firstOrg, ...otherOrgs] = orgs;
+    if (!firstOrg) {
       return Response.json(
         { error: "User has no organizations" },
         { status: 400 },
       );
     }
-    orgId = orgs[0].org_id;
+    orgId = (await selectOrdinaryLoginOrg(authEnv, [firstOrg, ...otherOrgs])).org_id;
     const workspaces = await listUserWorkspaces(
       authEnv,
       userId,

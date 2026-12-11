@@ -5,6 +5,7 @@ import { getEnv } from "@/lib/cloudflare.server";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
 import { runtimeUrl } from "../../../workers/main/src/agent-runtime/runtime-api";
 import { readV2Thread } from "../../../workers/main/src/agent-runtime/v2-thread-read";
+import { makeRevocableResponse } from "../../../workers/dispatcher/src/revocable-response";
 
 /** Request headers a read passes on: the browser token, and what the event stream resumes by. */
 const FORWARDED = ["authorization", "accept", "last-event-id"];
@@ -34,14 +35,14 @@ const PASSED_TYPES = new Set(["application/json", "text/event-stream"]);
 export async function loader({ request, context, params }: LoaderFunctionArgs) {
   const v2Session = request.headers.get("authorization") === `Bearer ${V2_BROWSER_SESSION}`;
   if (!v2Session && !isSelfhostRuntime(getEnv(context))) return Response.json({ error: "Not found" }, { status: 404 });
-  const { env, row, sender } = await requireRuntimeThread(request, context, params.id, params.workspaceId);
+  const { env, row, sender, ssoSessionExpiresAt } = await requireRuntimeThread(request, context, params.id, params.workspaceId);
   const read = params.read ?? "";
   if (!RUNTIME_BROWSER_READS.has(read) || !row.agentId || params.agentId !== row.agentId) {
     return Response.json({ error: "Not found" }, { status: 404 });
   }
   if (v2Session) {
     if (row.runtimeVersion !== "v2") return Response.json({ error: "Not found" }, { status: 404 });
-    return readV2Thread(env, row.agentId, sender.userId, read, request);
+    return leaseEvents(await readV2Thread(env, row.agentId, sender.userId, read, request));
   }
   if (row.runtimeVersion === "v2") return Response.json({ error: "A v2 session is required" }, { status: 401 });
   if (!/^Bearer\s+\S+$/i.test(request.headers.get("authorization") ?? "")) {
@@ -69,5 +70,23 @@ export async function loader({ request, context, params }: LoaderFunctionArgs) {
   const type = upstream.headers.get("content-type") ?? "";
   const essence = type.split(";")[0].trim().toLowerCase();
   passed.set("Content-Type", PASSED_TYPES.has(essence) ? type : "application/octet-stream");
-  return new Response(upstream.body, { status: upstream.status, headers: passed });
+  return leaseEvents(new Response(upstream.body, { status: upstream.status, headers: passed }));
+
+  function leaseEvents(response: Response) {
+    const responseType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (read !== "events" || responseType !== "text/event-stream") {
+      return response;
+    }
+    // A fresh Request avoids request-scoped authorization caches on an open stream.
+    return makeRevocableResponse(response, async () => {
+      const current = await requireRuntimeThread(new Request(request), context, params.id, params.workspaceId);
+      return current.sender.userId === sender.userId && current.row.agentId === row.agentId &&
+        current.row.runtimeVersion === row.runtimeVersion;
+    }, {
+      recheckMs: 30_000,
+      maxLifetimeMs: 30 * 60_000,
+      revokedReason: "Thread stream authorization ended",
+      expiresAt: ssoSessionExpiresAt,
+    });
+  }
 }

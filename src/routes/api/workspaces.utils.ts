@@ -1,4 +1,4 @@
-import { orgEntryDenial } from "@/lib/org-entry.server";
+import { orgEntryDenial, orgSsoRequirementDenial } from "@/lib/org-entry.server";
 import { canSelectTabWorkspace, requestTabWorkspace } from "@/lib/tab-workspace.server";
 import type { AppLoadContext } from 'react-router';
 import { getSession } from '@/lib/auth.server';
@@ -117,6 +117,10 @@ export async function requireWorkspaceAccess(
     superuser = Boolean(
       userProfile?.is_superuser && userProfile.email_verified_at != null,
     );
+    if (superuser) {
+      const denial = await orgSsoRequirementDenial(request, env, sessionContext.session, workspace.org_id);
+      if (denial) throw denial;
+    }
     return superuser;
   };
 

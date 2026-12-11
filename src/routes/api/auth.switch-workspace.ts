@@ -77,7 +77,10 @@ export async function action({ request, context }: Route.ActionArgs) {
     }
 
     const { orgAccess, access } = await readRequestWorkspaceAccess(request, env, workspace.org_id, workspaceId, session.user_id);
-    const denial = await orgEntryDenial(request, env, session, workspace.org_id, orgAccess === "member");
+    const denial = await orgEntryDenial(
+      request, env, session, workspace.org_id, orgAccess === "member",
+      `/chat?workspaceId=${encodeURIComponent(workspaceId)}`,
+    );
     if (denial) return denial;
     if (workspace.archived || access === "none") {
       return Response.json({ error: "No access to this workspace" }, { status: 403 });

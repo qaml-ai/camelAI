@@ -46,8 +46,8 @@ interface OrgMembershipSummary {
   role: OrgRole
   joined_at: number
   billing_plan: BillingPlan
-  member_count: number
-  workspace_count: number
+  member_count: number | null
+  workspace_count: number | null
 }
 
 interface OrgMembershipsListProps {
@@ -147,7 +147,9 @@ export function OrgMembershipsList({
                   </Badge>
                 </TableCell>
                 <TableCell className="text-muted-foreground text-sm">
-                  {org.member_count} members / {org.workspace_count} workspaces
+                  {org.member_count === null
+                    ? "SSO required"
+                    : `${org.member_count} members / ${org.workspace_count} workspaces`}
                 </TableCell>
                 <TableCell className="text-muted-foreground text-sm">
                   {formatDate(org.joined_at, timeZone)}
@@ -164,9 +166,9 @@ export function OrgMembershipsList({
                         onClick={() => handleSwitchOrg(org.org_id)}
                         className="whitespace-nowrap"
                       >
-                        Switch to this org
+                        {org.member_count === null ? "Sign in with SSO" : "Switch to this org"}
                       </DropdownMenuItem>
-                      {org.role !== "owner" ? (
+                      {org.role !== "owner" && org.member_count !== null ? (
                         <DropdownMenuItem
                           onClick={() => setLeaveTargetId(org.org_id)}
                           className="whitespace-nowrap text-destructive"
@@ -198,7 +200,9 @@ export function OrgMembershipsList({
                   {BILLING_PLAN_LIMITS[org.billing_plan].label}
                 </Badge>
                 <span>
-                  {org.member_count} members / {org.workspace_count} workspaces
+                  {org.member_count === null
+                    ? "SSO required"
+                    : `${org.member_count} members / ${org.workspace_count} workspaces`}
                 </span>
               </div>
             </CardHeader>
@@ -217,9 +221,9 @@ export function OrgMembershipsList({
                     onClick={() => handleSwitchOrg(org.org_id)}
                     className="whitespace-nowrap"
                   >
-                    Switch to this org
+                    {org.member_count === null ? "Sign in with SSO" : "Switch to this org"}
                   </DropdownMenuItem>
-                  {org.role !== "owner" ? (
+                  {org.role !== "owner" && org.member_count !== null ? (
                     <DropdownMenuItem
                       onClick={() => setLeaveTargetId(org.org_id)}
                       className="whitespace-nowrap text-destructive"

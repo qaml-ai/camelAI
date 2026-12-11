@@ -7,6 +7,7 @@ const createSessionMock = vi.fn();
 const markEmailVerified = vi.fn();
 const getUserOrgsMock = vi.fn();
 const listUserWorkspacesMock = vi.fn();
+const getSsoConfig = vi.fn();
 const getBanForEmailMock = vi.fn();
 const validateEmailVerificationTokenMock = vi.fn();
 
@@ -52,7 +53,10 @@ describe("auth verify-email route", () => {
       TOKEN_SIGNING_SECRET: "secret",
       EMAIL_TO_USER: {},
       APP_KV: {},
-      ORG: {},
+      ORG: {
+        idFromName: (id: string) => id,
+        get: (id: string) => ({ getSsoConfig: () => getSsoConfig(id) }),
+      },
       WORKSPACE: {},
       SESSIONS: {},
       USER: {
@@ -62,10 +66,29 @@ describe("auth verify-email route", () => {
     });
     getBanForEmailMock.mockResolvedValue(null);
     getUserOrgsMock.mockResolvedValue([{ org_id: "org-123" }]);
+    getSsoConfig.mockResolvedValue(null);
     listUserWorkspacesMock.mockResolvedValue([{ id: "workspace-123" }]);
     createSessionMock.mockResolvedValue({ signedToken: "signed-session" });
     createSessionCookieHeaderMock.mockReturnValue(
       "chiridion_session_v3=signed-session; Path=/; HttpOnly",
+    );
+  });
+
+  it("uses an unrelated organization when the first organization requires SSO", async () => {
+    getUserOrgsMock.mockResolvedValue([{ org_id: "sso-org" }, { org_id: "ordinary-org" }]);
+    getSsoConfig.mockImplementation(async (id: string) => id === "sso-org" ? { require_sso: true } : null);
+    validateEmailVerificationTokenMock.mockResolvedValue({ user_id: "user-123", email: "test@example.com" });
+
+    const response = await loader({
+      request: new Request("https://camelai.test/api/auth/verify-email?token=test-token"),
+      context: {},
+    });
+
+    expect(response.status).toBe(302);
+    expect(listUserWorkspacesMock).toHaveBeenCalledExactlyOnceWith(expect.anything(), "user-123", "ordinary-org");
+    expect(createSessionMock).toHaveBeenCalledWith(
+      expect.anything(), "user-123", "ordinary-org", "workspace-123",
+      { name: "Test User", email: "test@example.com" },
     );
   });
 

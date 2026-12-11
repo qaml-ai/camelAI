@@ -2,7 +2,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import DispatcherEntrypoint from "../../dispatcher/src/index";
-import { createSignedSession } from "../src/signed-session";
+import { createSignedSession, ENTERPRISE_OIDC_AUTH_SOURCE } from "../src/signed-session";
 import type { Env } from "../src/types";
 import { APP_BUILD_ID } from "../../../src/lib/app-build-id";
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
@@ -56,6 +56,7 @@ import { getSignedSessionFromRequest } from "../src/cookies";
 import { ensureDefaultOrgWorkspace } from "../src/services/oauth";
 import { getOrgBanIdKey } from "../src/ban-list";
 import { handleWorkerAuth } from "../src/routes/worker-auth";
+import { handleAdminApi } from "../src/routes/admin/index";
 import {
   createAuthState, getAuthState, saveWorkerAuthBrowserBinding, validateAndConsumeAuthToken, WORKER_AUTH_NONCE_COOKIE,
 } from "../src/worker-auth";
@@ -616,9 +617,19 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     expect(await org.getOpenAiSubscription(await mintDoRpcCapability(bindings, "OrgDO.getOpenAiSubscription"))).toBeNull();
   });
 
-  it("tests, enables and disables SSO with the original POST and bodyless DELETE shapes", async () => {
-    const { id, org, actor, json, send } = await fixture(pinned);
+  it("tests the connection, requires and recovers SSO, then disables the connection", async () => {
+    const { id, ws, org, actor, context, headers, json, send } = await fixture(pinned);
     const path = `/api/orgs/${id}/sso`;
+    const requirementBody = (require_sso: boolean) =>
+      JSON.stringify({ intent: "set_requirement", require_sso });
+    const mutate = (body: string | undefined, cookie = headers.Cookie, method = "POST") => sso({
+      request: new Request(origin + path, {
+        method, body, headers: { ...headers, Cookie: cookie, "Content-Type": "application/json" },
+      }),
+      context,
+      params: { id },
+    } as never);
+    expect((await mutate(requirementBody(true))).status).toBe(409);
     const issuer = "https://idp.example.com";
     vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
       if (String(input) === issuer + "/jwks") return Response.json({ keys: [{ kty: "RSA", kid: "test" }] });
@@ -638,8 +649,50 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     await org.completeSsoConnectionTest(testId, actor.userId, { status: "succeeded",
       checks: { ...pending!.checks, token_exchange_succeeded: true }, identity: null, error: null, completed_at: Date.now() });
     expect(await json(sso, path, { intent: "enable", test_id: testId }, { id })).toHaveProperty("success", true);
-    expect(await org.getSsoConfig()).toMatchObject({ enabled: true, issuer });
-    expect(await send(readSso, path, {}, { id })).toMatchObject({ configured: true, config: { enabled: true } });
+    const config = (await org.getSsoConfig())!;
+    expect(config).toMatchObject({ enabled: true, issuer, connection_tested_at: expect.any(Number) });
+    expect(await send(readSso, path, {}, { id })).toMatchObject({
+      configured: true, config: { enabled: true, connection_tested: true, require_sso: false },
+    });
+    expect((await mutate(requirementBody(true))).status).toBe(403);
+
+    const token = await createSignedSession(bindings.TOKEN_SIGNING_SECRET, {
+      user_id: actor.userId, user_email: actor.email, org_id: id, workspace_id: ws,
+      created_at: Date.now(), expires_at: Date.now() + 60_000,
+      auth_source: ENTERPRISE_OIDC_AUTH_SOURCE,
+      sso_connection_id: config.connection_id, sso_config_version: config.config_version,
+    });
+    const ssoCookie = "__Host-chiridion_session_v3=" + token;
+    const requireSso = () => mutate(requirementBody(true), ssoCookie);
+    expect((await requireSso()).status).toBe(200);
+    await expect(mutate(requirementBody(false))).rejects.toMatchObject({ status: 403 });
+    expect((await mutate(undefined, ssoCookie, "DELETE")).status).toBe(409);
+    expect((await mutate(JSON.stringify({ intent: "enable", test_id: testId }), ssoCookie)).status).toBe(409);
+    expect((await mutate(requirementBody(false), ssoCookie)).status).toBe(200);
+    expect(await send(readSso, path, {}, { id })).toMatchObject({ config: { require_sso: false } });
+
+    expect((await requireSso()).status).toBe(200);
+    async function recover(key: string) {
+      const url = new URL(`/api/admin/orgs/${id}/sso/clear-requirement`, origin);
+      return handleAdminApi({
+        req: new Request(url, { method: "POST", headers: { Authorization: `Bearer ${key}` } }),
+        env: { ...bindings, ADMIN_API_KEY: "fixture-admin-key" },
+        ctx: createExecutionContext(),
+        url,
+        match: url.pathname.match(/^.*$/)!,
+      });
+    }
+    expect((await recover("wrong-key"))?.status).toBe(401);
+    expect(await org.getSsoConfig()).toMatchObject({ require_sso: true, config_version: config.config_version });
+    expect((await recover("fixture-admin-key"))?.status).toBe(200);
+    expect(await send(readSso, path, {}, { id })).toMatchObject({
+      config: { require_sso: false, enabled: true, config_version: config.config_version },
+    });
+    const audit = await org.getAuditLog();
+    expect(audit).toContainEqual(expect.objectContaining({
+      action: "sso_requirement_updated", actor_id: "admin-api",
+      details: expect.stringContaining('"source":"recovery"'),
+    }));
     expect(await send(sso, path, { method: "DELETE" }, { id })).toHaveProperty("success", true);
     expect(await org.getSsoConfig()).toMatchObject({ enabled: false, config_version: 2 });
   });

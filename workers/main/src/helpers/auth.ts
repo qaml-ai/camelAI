@@ -17,7 +17,7 @@ import {
 } from "../../../../src/lib/do-rpc-retry.server";
 import { validateOrgSsoSession } from "../org-sso.js";
 
-import { isOrgMember } from "../../../../src/lib/org-entry.server";
+import { isOrgMember, orgSsoRequirementDenial } from "../../../../src/lib/org-entry.server";
 import { assertTabUser, readRequestWorkspaceAccess, resolveTabWorkspace } from "../../../../src/lib/tab-workspace.server";
 import { getWorkspaceOrgId } from "../../../../src/lib/workspace-org.server";
 
@@ -94,6 +94,8 @@ export async function requireSession(
         : await isOrgMember(env, session.user_id, session.org_id);
       if (!available) return { error: text("Organization unavailable", 403) };
     }
+    const denial = await orgSsoRequirementDenial(req, env, auth.session, session.org_id);
+    if (denial) return { error: denial };
     return { session };
   } catch (error) {
     if (error instanceof Response) return { error };

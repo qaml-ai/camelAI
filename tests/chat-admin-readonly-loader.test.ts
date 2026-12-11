@@ -11,6 +11,7 @@ const getThreadMock = vi.fn();
 const getWorkspaceModelPickerStateMock = vi.fn();
 const getOrgBillingOverviewMock = vi.fn();
 const getOrgMock = vi.fn();
+const getSsoConfigMock = vi.fn();
 const switchSessionWorkspaceMock = vi.fn();
 const getWorkerScriptMock = vi.fn();
 const listWorkspaceIntegrationRecordsMock = vi.fn();
@@ -83,6 +84,7 @@ const { loader, shouldRevalidate } = await import('@/routes/_app.chat.$id');
 describe('chat loader admin readonly mode', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getSsoConfigMock.mockResolvedValue(null);
     getEnvMock.mockReturnValue({
       WORKSPACE: {
         idFromName: (id: string) => id,
@@ -97,6 +99,7 @@ describe('chat loader admin readonly mode', () => {
         get: () => ({
           getThread: async () => null,
           getInfo: async () => ({ id: 'org_active', slug: 'acme' }),
+          getSsoConfig: getSsoConfigMock,
         }),
       },
     });
@@ -153,6 +156,7 @@ describe('chat loader admin readonly mode', () => {
   it('returns read-only loader payload for superusers', async () => {
     requireSuperuserMock.mockResolvedValue({
       user: { is_superuser: true },
+      session: { org_id: 'org_active' },
     });
     adminGetThreadContextByIdMock.mockResolvedValue({
       org_id: 'org_123',
@@ -187,6 +191,20 @@ describe('chat loader admin readonly mode', () => {
       activeTabId: null,
     });
     expect(readThreadMessagesMock).toHaveBeenCalledWith({}, expect.objectContaining({ threadId: 'thread_123', skipBanCheck: true }));
+  });
+
+  it('requires organization SSO before reading a transcript in a different org', async () => {
+    requireSuperuserMock.mockResolvedValue({ user: { is_superuser: true }, session: { org_id: 'org_active' } });
+    adminGetThreadContextByIdMock.mockResolvedValue({ org_id: 'org_123', workspace_id: 'ws_123' });
+    getSsoConfigMock.mockResolvedValueOnce({ require_sso: true });
+
+    await expect(loader({
+      request: new Request('https://camelai.dev/chat/thread_123?adminReadonly=1'),
+      context: {},
+      params: { id: 'thread_123' },
+    } as never)).rejects.toMatchObject({ status: 403 });
+    expect(getThreadMock).not.toHaveBeenCalled();
+    expect(readThreadMessagesMock).not.toHaveBeenCalled();
   });
 });
 
@@ -230,6 +248,7 @@ describe('chat loader workspace mismatch handling', () => {
     const org = {
       getThread: vi.fn(async () => thread),
       getInfo: async () => ({ archived: false }),
+      getSsoConfig: async () => null,
       getActiveOrgMember: async () => ({ role: "member" }),
       getWorkspaceAccessContext: async () => ({ orgAccess: "member", workspace: { id: 'ws_target', org_id: 'org_active' }, access: 'full' }),
     };

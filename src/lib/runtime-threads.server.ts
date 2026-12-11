@@ -8,7 +8,7 @@ import type { AppLoadContext } from "react-router";
 import type { OrgRole } from "@/types";
 import { requestTabWorkspace, resolveTabWorkspace } from "./tab-workspace.server";
 import { getWorkspaceOrgId } from "./workspace-org.server";
-import { isOrgMember } from "./org-entry.server";
+import { isOrgMember, orgSsoRequiredResponse, orgSsoRequirementDenial } from "./org-entry.server";
 import { requireSession } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import { getAuthEnv } from "@/lib/auth-helpers";
@@ -30,12 +30,14 @@ import type { ChatThreadReadOnlyHistory } from "../../workers/main/src/chat-thre
 import { normalizePreviewTabs } from "../../workers/main/src/chat-thread/preview-state";
 import { goalModeEnabled, requireSameOriginJson, runtimeReadProxyBase, startErrorStillCurrent } from "@/lib/agent-runtime-shared";
 import { v2HistoryPage } from "../../workers/main/src/agent-runtime/v2-thread-read";
+import { ENTERPRISE_OIDC_AUTH_SOURCE } from "../../workers/main/src/signed-session";
 
 export interface RuntimeThreadAccess {
   role?: OrgRole;
   env: ChatEnv;
   context: ChatContextState;
   sender: RuntimeThreadSender;
+  ssoSessionExpiresAt?: number;
   /** Null for a thread still on ChatThreadDO (not moved to the runtime yet). */
   row: ThreadRuntimeRecord | null;
 }
@@ -60,8 +62,14 @@ export async function requireRuntimeThreadAccess(
   const authEnv = getAuthEnv(env);
   const id = threadId?.trim();
   if (!id) throw json("Thread ID required", 400);
-  const validate = (orgId: string, workspace: string) => authEnv.ORG.get(authEnv.ORG.idFromName(orgId))
-    .validateChatWebSocketAccess(cookie.user_id, workspace, id) as Promise<OrgChatWebSocketAccessResult>;
+  const validate = async (orgId: string, workspace: string): Promise<OrgChatWebSocketAccessResult> => {
+    const access = await authEnv.ORG.get(authEnv.ORG.idFromName(orgId))
+      .validateChatWebSocketAccess(cookie.user_id, workspace, id, cookie);
+    if (!access.ok && access.reason === "sso_required") {
+      throw orgSsoRequiredResponse(request, access.orgSlug);
+    }
+    return access;
+  };
   const pin = requestTabWorkspace(request);
   const requestedWorkspace = workspaceId?.trim();
   // A successful thread check also authorizes a matching cookie pin. On a
@@ -92,6 +100,11 @@ export async function requireRuntimeThreadAccess(
     if (access.reason === "forbidden") throw json("Forbidden", 403);
     throw json(access.reason === "thread_not_found" ? "Thread not found" : "Workspace not found", 404);
   }
+  // An OrgDO on the previous version did not check the browser credential.
+  if (!access.ssoRequirementChecked) {
+    const denial = await orgSsoRequirementDenial(request, env, cookie, access.orgId);
+    if (denial) throw denial;
+  }
   return {
     env: env as unknown as ChatEnv,
     role: access.role,
@@ -108,6 +121,7 @@ export async function requireRuntimeThreadAccess(
       userName: session.user_name ?? null,
       userEmail: session.user_email ?? null,
     },
+    ssoSessionExpiresAt: cookie.auth_source === ENTERPRISE_OIDC_AUTH_SOURCE ? cookie.expires_at ?? undefined : undefined,
     row: access.runtime ?? null,
   };
 }

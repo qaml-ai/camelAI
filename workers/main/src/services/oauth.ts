@@ -7,6 +7,7 @@ import type { OAuthProvider } from '../../../../src/lib/oauth-config.js';
 import { assertEmailDomainAllowed, getBlocklistFromKV } from '../../../../src/lib/email-domain-blocklist.js';
 import { getUserStub, getOrgStub } from '../helpers/stubs.js';
 import { getAppIndexReadDatabase } from '../app-index-db.js';
+import { selectOrdinaryLoginOrg } from '../org-sso.js';
 
 function normalizeSignupIp(ip: string | null | undefined): string | null {
   const normalized = ip?.trim().toLowerCase();
@@ -113,7 +114,8 @@ export async function ensureDefaultOrgWorkspace(
   const userStub = getUserStub(env, userId);
   const userOrgs = await userStub.getOrgs();
 
-  if (userOrgs.length === 0) {
+  const [firstOrg, ...otherOrgs] = userOrgs;
+  if (!firstOrg) {
     // Create default org
     const orgId = crypto.randomUUID();
     const { defaultWorkspaceId } = await getOrgStub(env, orgId).createOrg(
@@ -125,7 +127,7 @@ export async function ensureDefaultOrgWorkspace(
     return { orgId, workspaceId: defaultWorkspaceId };
   }
 
-  const { org_id: orgId, last_workspace_id: remembered } = userOrgs[0];
+  const { org_id: orgId, last_workspace_id: remembered } = await selectOrdinaryLoginOrg(env, [firstOrg, ...otherOrgs]);
   const workspaces = await getOrgStub(env, orgId).listUserWorkspaces(userId);
   const workspace = workspaces.find((ws) => ws.id === remembered) ?? workspaces[0];
   return { orgId, workspaceId: workspace?.id ?? null };

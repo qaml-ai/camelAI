@@ -18,7 +18,7 @@ import { isUserBanned } from './ban-list.js';
 import { sha256Hex } from './sha256.js';
 import type { OrgDO, UserDO } from './auth.js';
 import { isProxyAuthSource } from './helpers/proxy-auth-providers.js';
-import { validateOrgSsoSession } from './org-sso.js';
+import { checkOrgSsoRequirement, validateOrgSsoSession } from './org-sso.js';
 import {
   ENTERPRISE_OIDC_AUTH_SOURCE,
   type AuthSource,
@@ -134,7 +134,9 @@ export async function validateWorkerSessionForOrg(
   const [invalidatedAt, admitted, ssoValid, userBan] = await Promise.all([
     env.USER.get(env.USER.idFromName(session.user_id)).getSessionInvalidatedAt(),
     isAdmittedOrgMember(env, session.user_id, requiredOrgId),
-    isEnterpriseSso ? validateOrgSsoSession(env, session) : true,
+    isEnterpriseSso
+      ? validateOrgSsoSession(env, session)
+      : checkOrgSsoRequirement(env, session, requiredOrgId).then(result => result === 'allowed'),
     isUserBanned(env.APP_KV, { userId: session.user_id, email: session.user_email }),
   ]);
   if (invalidatedAt && session.created_at < invalidatedAt) return false;

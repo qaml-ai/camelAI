@@ -1189,6 +1189,7 @@ import ArrowUp from "lucide-react/dist/esm/icons/arrow-up.js";
 import Check from "lucide-react/dist/esm/icons/check.js";
 import CircleAlert from "lucide-react/dist/esm/icons/circle-alert.js";
 import CircleQuestionMark from "lucide-react/dist/esm/icons/circle-question-mark.js";
+import LoaderCircle from "lucide-react/dist/esm/icons/loader-circle.js";
 import ShieldCheck from "lucide-react/dist/esm/icons/shield-check.js";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles.js";
 import Square from "lucide-react/dist/esm/icons/square.js";
@@ -1471,7 +1472,6 @@ function InputRequest({
 
 function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; error: string | null }) {
   const { draft, setDraft } = chat;
-  const notice = chat.waitingForSlot ? copy.waitingForSlot : error;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const loading = chat.status === "loading";
   // The next message can be typed while a reply runs and sent once it is done.
@@ -1501,10 +1501,16 @@ function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; e
           submit();
         }}
       >
-        {notice ? (
+        {/* Waiting for a free slot is not a failure: a calm status replaces any error from the last attempt. */}
+        {chat.waitingForSlot ? (
+          <p role="status" aria-live="polite" className="flex items-start gap-2 text-sm text-balance text-muted-foreground">
+            <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            {copy.waitingForSlot}
+          </p>
+        ) : error ? (
           <p role="alert" className="flex items-center gap-2 text-sm text-destructive">
             <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
-            {notice}
+            {error}
           </p>
         ) : null}
         <InputGroup className="rounded-2xl bg-background shadow-sm">

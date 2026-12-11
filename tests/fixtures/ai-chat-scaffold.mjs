@@ -274,8 +274,15 @@ test("a busy send keeps its optimistic message and retries the same submission a
   assert.equal(chat.error, null);
   assert.partialDeepStrictEqual(chat.messages[0], { text: "Hello", pending: true });
   const view = JSDOM.fragment(renderToStaticMarkup(createElement(AgentChat, { chat })));
-  assert.equal(view.querySelector('form [role="alert"]').textContent,
+  // Waiting for a slot is a calm status, not an error.
+  assert.equal(view.querySelector('form [role="status"]').textContent,
     "Lots of people are chatting right now. Your message will send in a moment.");
+  assert.equal(view.querySelector('form [role="alert"]'), null);
+  // An error left from an earlier attempt does not sit beside the waiting status.
+  const stale = JSDOM.fragment(renderToStaticMarkup(createElement(AgentChat, { chat: { ...chat, error: "Earlier failure." } })));
+  assert.equal(stale.querySelector('form [role="status"]').textContent,
+    "Lots of people are chatting right now. Your message will send in a moment.");
+  assert.equal(stale.querySelector('form [role="alert"]'), null);
   await act(async () => { t.mock.timers.tick(6999); });
   assert.equal(posts.length, 1);
   await act(async () => { t.mock.timers.tick(1); await sending; });

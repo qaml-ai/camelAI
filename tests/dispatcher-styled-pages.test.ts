@@ -49,7 +49,7 @@ describe('public app domain page', () => {
     ]);
     expect(texts('h2')).toEqual(['Report a site']);
     expect(texts('.report p')).toEqual([
-      'If a site here is phishing, spreading malware, or harming people in another way, tell us. Include the site’s full address and what you saw. We look into every report.',
+      'If a site here is phishing, spreading malware, or harming people in another way, tell us what you saw. Include its address, or forward the message that led you there. We look into every report.',
       'Entered a password or card details? Change that password or call your bank now.',
       'Security researchers: report vulnerabilities in camelAI itself to security@camelai.app.',
     ]);

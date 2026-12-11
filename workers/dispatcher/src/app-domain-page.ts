@@ -185,7 +185,7 @@ ${RADIAL_GRID_MARKUP}
       </div>
       <section class="report" aria-labelledby="report-title">
         <h2 id="report-title">Report a site</h2>
-        <p>If a site here is phishing, spreading malware, or harming people in another way, tell us. Include the site’s full address and what you saw. We look into every report.</p>
+        <p>If a site here is phishing, spreading malware, or harming people in another way, tell us what you saw. Include its address, or forward the message that led you there. We look into every report.</p>
         <a class="btn" href="mailto:abuse@camelai.app?subject=Report%20a%20site%20on%20camelai.app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>Email abuse@camelai.app</a>
         <p class="hint">Entered a password or card details? Change that password or call your bank now.</p>
         <p class="aside">Security researchers: report vulnerabilities in camelAI itself to <a href="mailto:security@camelai.app">security@camelai.app</a>.</p>

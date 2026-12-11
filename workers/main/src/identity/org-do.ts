@@ -97,13 +97,6 @@ import {
   getOrgSeatLimit,
 } from "../../../../src/lib/billing-plans";
 import { calculateEffectiveUsageCostUsd } from "../../../../src/lib/usage-pricing";
-import {
-  getCapabilityAllowancePolicy,
-  isHostedCapability,
-  nextUtcDayStart,
-  utcDayKey,
-  type HostedCapability,
-} from "../../../../src/lib/capability-allowances";
 import type { AdminEventType } from "../admin-index-types";
 import { getAppIndexDatabase, workspaceMemberMirrorKey } from "../app-index-db";
 import {
@@ -899,22 +892,6 @@ export interface UsageRecordInput {
   created_at_ms?: number | null;
   source?: string | null;
   source_id?: string | null;
-}
-
-export interface ConsumeCapabilityAllowanceInput {
-  capability: HostedCapability;
-  user_id?: string | null;
-  idempotency_key?: string | null;
-  now_ms?: number | null;
-}
-
-export interface CapabilityAllowanceResult {
-  allowed: boolean;
-  capability: HostedCapability;
-  daily_limit: number | null;
-  used: number;
-  remaining: number | null;
-  reset_at_ms: number;
 }
 
 export interface UsageLogQuery {
@@ -11207,128 +11184,6 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       tokenId ?? null,
       now,
     );
-  }
-
-  consumeCapabilityAllowance(
-    input: ConsumeCapabilityAllowanceInput,
-  ): CapabilityAllowanceResult {
-    if (!isHostedCapability(input.capability)) {
-      throw new Error(`Unknown hosted capability: ${String(input.capability)}`);
-    }
-
-    const now = usageInteger(input.now_ms) || Date.now();
-    const dayKey = utcDayKey(now);
-    const resetAtMs = nextUtcDayStart(now);
-    const userId = usageText(input.user_id) || "org";
-    const idempotencyKey = usageText(input.idempotency_key);
-    const info = this.getInfoSync();
-    const policy = getCapabilityAllowancePolicy(
-      input.capability,
-      info?.billing_plan,
-      info?.billing_status,
-    );
-    const dailyLimit = policy.dailyLimit;
-
-    if (dailyLimit === null) {
-      return {
-        allowed: true,
-        capability: input.capability,
-        daily_limit: null,
-        used: 0,
-        remaining: null,
-        reset_at_ms: resetAtMs,
-      };
-    }
-
-    return this.ctx.storage.transactionSync(() => {
-      // Retain only today's small counter/event set. Usage telemetry remains in
-      // usage_log; this table is solely the current allowance window.
-      this.sql.exec("DELETE FROM capability_daily_usage WHERE day_key != ?", dayKey);
-      this.sql.exec("DELETE FROM capability_usage_events WHERE day_key != ?", dayKey);
-
-      const readUsed = () => Number(
-        this.sql
-          .exec<{ used: number }>(
-            `SELECT used FROM capability_daily_usage
-             WHERE day_key = ? AND capability = ? AND user_id = ?`,
-            dayKey,
-            input.capability,
-            userId,
-          )
-          .toArray()[0]?.used ?? 0,
-      );
-
-      if (idempotencyKey) {
-        const existing = this.sql
-          .exec<{ idempotency_key: string }>(
-            `SELECT idempotency_key FROM capability_usage_events
-             WHERE day_key = ? AND capability = ? AND user_id = ? AND idempotency_key = ?`,
-            dayKey,
-            input.capability,
-            userId,
-            idempotencyKey,
-          )
-          .toArray()[0];
-        if (existing) {
-          const used = readUsed();
-          return {
-            allowed: true,
-            capability: input.capability,
-            daily_limit: dailyLimit,
-            used,
-            remaining: Math.max(0, dailyLimit - used),
-            reset_at_ms: resetAtMs,
-          };
-        }
-      }
-
-      const used = readUsed();
-      if (used >= dailyLimit) {
-        return {
-          allowed: false,
-          capability: input.capability,
-          daily_limit: dailyLimit,
-          used,
-          remaining: 0,
-          reset_at_ms: resetAtMs,
-        };
-      }
-
-      const nextUsed = used + 1;
-      this.sql.exec(
-        `INSERT INTO capability_daily_usage (
-           day_key, capability, user_id, used, updated_at_ms
-         ) VALUES (?, ?, ?, 1, ?)
-         ON CONFLICT(day_key, capability, user_id) DO UPDATE SET
-           used = used + 1,
-           updated_at_ms = excluded.updated_at_ms`,
-        dayKey,
-        input.capability,
-        userId,
-        now,
-      );
-      if (idempotencyKey) {
-        this.sql.exec(
-          `INSERT INTO capability_usage_events (
-            idempotency_key, day_key, capability, user_id, created_at_ms
-           ) VALUES (?, ?, ?, ?, ?)`,
-          idempotencyKey,
-          dayKey,
-          input.capability,
-          userId,
-          now,
-        );
-      }
-
-      return {
-        allowed: true,
-        capability: input.capability,
-        daily_limit: dailyLimit,
-        used: nextUsed,
-        remaining: Math.max(0, dailyLimit - nextUsed),
-        reset_at_ms: resetAtMs,
-      };
-    });
   }
 
   recordUsage(usage: UsageRecordInput): {

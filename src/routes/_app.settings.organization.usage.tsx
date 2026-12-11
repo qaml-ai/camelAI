@@ -37,7 +37,9 @@ import {
   createCreditsCheckoutSession,
   fetchConfiguredCreditPacks,
   getOrgBillingOverview,
+  getStripeSubscriptionSummary,
   isStripeBillingConfigured,
+  StripeRequestError,
 } from "@/lib/billing.server";
 import {
   formatCreditBalance,
@@ -48,6 +50,7 @@ import {
   formatTopUpCreditPacks,
 } from "@/lib/billing-credit-packs";
 import { BYOK_PROVIDERS } from "@/lib/byok-providers";
+import { getCreditPeriodLabel } from "@/lib/credit-period-label";
 import {
   formatDate,
   formatDateTime,
@@ -87,6 +90,12 @@ interface UsageLogEntry {
   created_at_ms: number;
   usage_kind?: string | null;
 }
+
+const CREDIT_PERIOD_LABELS = {
+  resets: "Resets",
+  trial_ends: "Trial ends",
+  plan_ends: "Plan ends",
+};
 
 export function meta() {
   return [
@@ -128,8 +137,27 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     authContext.currentOrg.billing_status,
   );
 
-  const [overview, log, creditPacks, llmProviderConfig, hostedAppUsage] = await Promise.all([
+  const [
+    overview,
+    subscription,
+    log,
+    creditPacks,
+    llmProviderConfig,
+    hostedAppUsage,
+  ] = await Promise.all([
     getOrgBillingOverview(env, authContext.currentOrg).catch(() => null),
+    stripeConfigured
+      ? getStripeSubscriptionSummary(env, authContext.currentOrg).catch(
+          (error) => {
+            console.error("Failed to load Stripe subscription summary for Usage", {
+              orgId,
+              errorName: error instanceof Error ? error.name : "UnknownError",
+              status: error instanceof StripeRequestError ? error.status : undefined,
+            });
+            return null;
+          },
+        )
+      : Promise.resolve(null),
     (async () => {
       try {
         const authEnv = getAuthEnv(env);
@@ -190,6 +218,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     orgName: authContext.currentOrg.name,
     orgQuotaTier,
     overview,
+    subscription: subscription
+      ? {
+          status: subscription.status,
+          trial_end_ms: subscription.trial_end_ms,
+          is_canceling: subscription.is_canceling,
+          cancellation_date_ms: subscription.cancellation_date_ms,
+          current_period_end_ms: subscription.current_period_end_ms,
+        }
+      : null,
+    nowMs: Date.now(),
     log,
     hostedAppUsage,
     stripeConfigured,
@@ -246,6 +284,8 @@ export default function OrganizationUsagePage() {
     orgName,
     orgQuotaTier,
     overview,
+    subscription,
+    nowMs,
     log,
     hostedAppUsage,
     stripeConfigured,
@@ -310,9 +350,13 @@ export default function OrganizationUsagePage() {
   const usagePercent =
     totalLimitCents > 0 ? Math.min(100, (usageCents / totalLimitCents) * 100) : 0;
 
-  const renewalLabel = overview.billing_trial_ends_at
-    ? formatDate(overview.billing_trial_ends_at, timeZone)
-    : null;
+  const creditPeriodLabel = getCreditPeriodLabel(
+    billingPlan,
+    overview.billing_status,
+    subscription,
+    nowMs,
+    (timestampMs) => formatDate(timestampMs, timeZone),
+  );
 
   const topUpUnavailable =
     !stripeConfigured || creditPacks.length === 0 || !canTopUpCredits;
@@ -388,7 +432,9 @@ export default function OrganizationUsagePage() {
             <p className="text-sm text-muted-foreground">
               {(usageCents / 100).toFixed(2)} used of{" "}
               {formatCreditBalance(totalLimitCents)}.
-              {renewalLabel ? ` Resets ${renewalLabel}.` : ""}
+              {creditPeriodLabel
+                ? ` ${CREDIT_PERIOD_LABELS[creditPeriodLabel.kind]} ${creditPeriodLabel.date}.`
+                : ""}
             </p>
             <p className="text-sm text-muted-foreground">
               Credits pay for hosted LLM calls and the web searches they make.

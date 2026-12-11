@@ -298,6 +298,8 @@ describe("billing helpers", () => {
   });
 
   it("matches the v1 billing design plan matrix", () => {
+    expect(BILLING_PLAN_LIMITS.payg.appAgentConcurrentRuns).toBe(3);
+    expect(BILLING_PLAN_LIMITS.enterprise.appAgentConcurrentRuns).toBeNull();
     expect(BILLING_PLAN_LIMITS.payg.label).toBe("Free");
     expect(BILLING_PLAN_LIMITS.free).toMatchObject({
       monthlyPriceCents: 0,
@@ -306,6 +308,7 @@ describe("billing helpers", () => {
       storageGbPerWorkspace: 5,
       includedCreditCentsBase: 0,
       includedCreditCentsPerSeat: 0,
+      appAgentConcurrentRuns: 3,
       maxDeployedAppsPerWorkspace: 3,
       maxCustomDomains: 0,
       maxCronJobsPerWorkspace: 1,
@@ -323,6 +326,7 @@ describe("billing helpers", () => {
       storageGbPerWorkspace: 50,
       includedCreditCentsBase: 1000,
       includedCreditCentsPerSeat: 0,
+      appAgentConcurrentRuns: 3,
       maxDeployedAppsPerWorkspace: 30,
       maxCustomDomains: 10,
       maxCronJobsPerWorkspace: 1,
@@ -340,6 +344,7 @@ describe("billing helpers", () => {
       storageGbPerWorkspace: 100,
       includedCreditCentsBase: 4000,
       includedCreditCentsPerSeat: 0,
+      appAgentConcurrentRuns: 10,
       maxDeployedAppsPerWorkspace: null,
       maxCustomDomains: null,
       maxCronJobsPerWorkspace: 50,
@@ -357,6 +362,7 @@ describe("billing helpers", () => {
       storageGbPerWorkspace: 100,
       includedCreditCentsBase: 0,
       includedCreditCentsPerSeat: 5000,
+      appAgentConcurrentRuns: 25,
       maxDeployedAppsPerWorkspace: null,
       maxCustomDomains: null,
       maxCronJobsPerWorkspace: null,

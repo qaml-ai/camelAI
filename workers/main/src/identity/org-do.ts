@@ -26,6 +26,7 @@ import {
   sumResealCounts,
   type IntegrationResealResult,
 } from "./org/integration-reseal";
+import { OrgAppAgentRunSlots, type AppAgentSlotKey } from "./org/app-agent-run-slots";
 import { assertDoRpcCapability, mintDoRpcCapability, type DoRpcCapability } from "../../../../src/lib/do-rpc-capability";
 import {
   type OpenAiSubscriptionCredentials,
@@ -1502,6 +1503,29 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     return this.threadGoals.mark(input);
   }
 
+  private get appAgentRunSlots() {
+    return new OrgAppAgentRunSlots(this.ctx.storage.sql);
+  }
+
+  reserveAppAgentRunSlot(input: { appId: string; agentId: string }) {
+    const info = this.getInfoSync();
+    if (!info) throw new Error("Organization not found");
+    const limit = getBillingPlanLimits(info.billing_plan, info.billing_status).appAgentConcurrentRuns;
+    return this.appAgentRunSlots.reserve(input, limit);
+  }
+
+  bindAppAgentRunSlot(slotId: string, runId: string) {
+    this.appAgentRunSlots.bind(slotId, runId);
+  }
+
+  releaseAppAgentRunSlot(key: AppAgentSlotKey) {
+    this.appAgentRunSlots.release(key);
+  }
+
+  refreshAppAgentRunSlots(agentId: string) {
+    this.appAgentRunSlots.refresh(agentId);
+  }
+
   private get camelCodeAllowance(): OrgCamelCodeAllowance {
     return new OrgCamelCodeAllowance({
       sql: this.sql,
@@ -2912,7 +2936,11 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       this.ensureColumn("worker_scripts", "storage_scope", "TEXT");
     }
 
-    const CURRENT_SCHEMA_VERSION = 60;
+    if (version < 61) {
+      OrgAppAgentRunSlots.ensureSchema(this.sql);
+    }
+
+    const CURRENT_SCHEMA_VERSION = 61;
     const completedSchemaVersion = camelCodeSchemaReady ? CURRENT_SCHEMA_VERSION : 54;
     if (version < completedSchemaVersion) {
       this.ctx.storage.kv.put("schemaVersion", completedSchemaVersion);
@@ -9411,6 +9439,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         "SELECT agent_id, runtime_version FROM thread_runtime WHERE agent_id IS NOT NULL",
       ).toArray().map((row) => ({ agentId: row.agent_id, runtimeVersion: row.runtime_version })),
     );
+    this.appAgentRunSlots.purge();
     this.threadGoals.purge();
     this.sql.exec("DELETE FROM thread_runtime");
     this.sql.exec("DELETE FROM thread_ui_state");

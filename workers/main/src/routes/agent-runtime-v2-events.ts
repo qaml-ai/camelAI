@@ -1,3 +1,4 @@
+import { waitUntil } from "cloudflare:workers";
 import { goalModeEnabled } from "../../../../src/lib/agent-runtime-shared";
 import { handleGoalRunEvent, type GoalRunEvent } from "../agent-runtime/goal-mode";
 import { HOSTED_KEY_SCOPE } from "../agent-runtime/key-scopes.js";
@@ -10,6 +11,7 @@ import { recordObservabilityEvent } from "../observability.js";
 import { recordRuntimeToolUsage, recordRuntimeUsage, type AppUsageSource, type ToolUsagePayer } from "../agent-runtime/usage.js";
 import { verifyV2Webhook } from "../agent-runtime/webhooks.js";
 import { parseAppAgentContextApp } from "../camelrun-app-routes.js";
+import { awaitRpc } from "../rpc-result.js";
 import { recordWorkspaceThreadStreaming } from "../thread-status.js";
 import type { ThreadRuntimeRecord } from "../identity/org-do.js";
 import type { RouteContext } from "../types.js";
@@ -57,11 +59,26 @@ interface RuntimeEvent {
   };
 }
 
+function releasesAppRunSlot(type: unknown) {
+  return type === "run.completed" || type === "run.failed" || type === "run.cancelled" || type === "run.input_required";
+}
+
 async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
-  if (event.type !== "usage.recorded" && event.type !== "usage.tool_recorded") return new Response(null, { status: 204 });
   const data = event.data;
   const { appId } = parseAppAgentContextApp(text(data?.context?.app));
   const orgId = text(data?.context?.org);
+  if (event.type !== "usage.recorded" && event.type !== "usage.tool_recorded") {
+    const runId = text(data?.runId);
+    if (releasesAppRunSlot(event.type) && appId && orgId && runId) {
+      try {
+        const org = env.ORG.get(env.ORG.idFromName(orgId));
+        await awaitRpc(org.releaseAppAgentRunSlot({ runId }));
+      } catch {
+        console.error("[app_agents] Failed to release run slot", { orgId, runId });
+      }
+    }
+    return new Response(null, { status: 204 });
+  }
   const workspaceId = text(data?.context?.workspace);
   const billing = data?.context?.billing;
   if (!appId || !orgId || !workspaceId || (billing !== "hosted" && billing !== "byok") ||
@@ -80,7 +97,14 @@ async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
     return Response.json({ error: "Event does not match an app in this organization and workspace" }, { status: 409 });
   }
   const app = { appId, billing } satisfies AppUsageSource;
-  return event.type === "usage.tool_recorded" ? recordToolUsageEvent(env, event, { app }) : recordUsageEvent(env, event, null, app);
+  if (event.type === "usage.tool_recorded") return recordToolUsageEvent(env, event, { app });
+  const response = await recordUsageEvent(env, event, null, app);
+  if (response.ok) {
+    const agentId = text(data?.agentId);
+    waitUntil(awaitRpc(org.refreshAppAgentRunSlots(agentId)).catch(() =>
+      console.error("[app_agents] Failed to refresh run slots", { orgId, agentId })));
+  }
+  return response;
 }
 
 async function recordToolUsageEvent(env: RouteContext["env"], event: RuntimeEvent, payer: ToolUsagePayer) {
@@ -149,6 +173,8 @@ export async function handleAgentRuntimeV2Events({ req, env, ctx }: Pick<RouteCo
     return Response.json({ error: "Unexpected runtime tenant" }, { status: 403 });
   }
   if (event.data?.context && Object.hasOwn(event.data.context, "app")) return handleAppEvent(env, event);
+  // A signed run event without context identifies neither an app org nor a thread.
+  if (!event.data?.context && text(event.type).startsWith("run.")) return new Response(null, { status: 204 });
   const id = text(event.id);
   const usage = event.data;
   const agentId = text(usage?.agentId);

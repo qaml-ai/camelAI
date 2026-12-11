@@ -14,13 +14,17 @@ export async function orgSsoRequirementDenial(
   if (await checkOrgSsoRequirement(env, session, orgId) === "allowed") return null;
   const org = await retryTransientDurableObjectRead("OrgDO.getInfo", () =>
     env.ORG.get(env.ORG.idFromName(orgId)).getInfo());
+  return orgSsoRequiredResponse(request, org?.slug, returnTo);
+}
+
+export function orgSsoRequiredResponse(request: Request, orgSlug?: string, returnTo?: string): Response {
   const url = new URL(request.url);
   const documentRead = ["GET", "HEAD"].includes(request.method) &&
     !/^\/(?:api|auth|mcp)(?:\/|$)/.test(url.pathname);
   const destination = getSafeSsoRedirect(returnTo ??
     (documentRead ? url.pathname.replace(/\.data$/, "") + url.search : "/"));
-  const redirect = org?.slug
-    ? `/sso/${encodeURIComponent(org.slug)}?redirect=${encodeURIComponent(destination)}`
+  const redirect = orgSlug
+    ? `/sso/${encodeURIComponent(orgSlug)}?redirect=${encodeURIComponent(destination)}`
     : null;
   return Response.json({
     error: "Sign in with this organization's SSO provider to continue.",

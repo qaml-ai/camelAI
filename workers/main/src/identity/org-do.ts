@@ -133,9 +133,11 @@ import {
 } from "../chat-error-metadata";
 import { ORG_SLUG_KV_PREFIX, generateUniqueOrgSlug, hashOrgSlug, registerOrgSlug } from "./org-slugs";
 import {
+  matchesOrgSsoSession,
   ORG_SSO_CONFIG_KEY,
   type OrgSsoConnectionTest,
   type OrgSsoConfig,
+  type OrgSsoSession,
   type OrgSsoTransaction,
 } from "../org-sso.js";
 import { normalizeThreadCompletionSummaryStatus } from "./thread-summary";
@@ -857,6 +859,7 @@ export type OrgChatWebSocketAccessResult =
       orgSlug: string;
       workspaceId: string;
       threadId: string;
+      ssoRequirementChecked?: true;
       /** The thread's runtime row: set for a thread that runs directly on the agent runtime. */
       runtime?: ThreadRuntimeRecord | null;
     }
@@ -867,7 +870,8 @@ export type OrgChatWebSocketAccessResult =
         | "workspace_not_found"
         | "forbidden"
         | "thread_not_found";
-    };
+    }
+  | { ok: false; reason: "sso_required"; orgSlug: string };
 
 export interface ProxyUsageInput {
   input_tokens: number;
@@ -10916,6 +10920,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     userId: string,
     workspaceId: string,
     threadId: string,
+    browserSession?: OrgSsoSession,
   ): Promise<OrgChatWebSocketAccessResult> {
     const info = this.getInfoSync();
     if (!info || info.archived) {
@@ -10961,6 +10966,15 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       return { ok: false, reason: "thread_not_found" };
     }
 
+    // Interactive callers pass the verified cookie's original provenance.
+    // Runtime MCP and scheduled continuations use their own credentials.
+    if (browserSession) {
+      const config = this.getSsoConfig();
+      if (config?.require_sso === true && !matchesOrgSsoSession(browserSession, info.id, config)) {
+        return { ok: false, reason: "sso_required", orgSlug: info.slug };
+      }
+    }
+
     return {
       ok: true,
       role: member.role,
@@ -10968,6 +10982,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       orgSlug: info.slug || info.id.slice(0, 5),
       workspaceId,
       threadId,
+      ...(browserSession ? { ssoRequirementChecked: true as const } : {}),
       runtime: this.getThreadRuntime(threadId),
     };
   }

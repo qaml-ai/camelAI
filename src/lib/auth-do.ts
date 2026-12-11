@@ -1657,7 +1657,7 @@ export async function getInvitation(
 export async function acceptInvitation(
   request: Request,
   env: AuthEnv,
-  session: SessionData,
+  session: Pick<SessionData, "user_id" | "org_id"> & OrgSsoSession,
   orgId: string,
   invitationId: string,
 ): Promise<{ workspaceId: string | null } | null> {

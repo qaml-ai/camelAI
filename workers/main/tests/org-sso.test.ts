@@ -12,6 +12,7 @@ import { createSignedSession, ENTERPRISE_OIDC_AUTH_SOURCE } from "../src/signed-
 import { action as switchOrg } from "../../../src/routes/api/auth.switch-org";
 import { action as switchWorkspace } from "../../../src/routes/api/auth.switch-workspace";
 import { action as updateSso } from "../../../src/routes/api/orgs.$id.sso";
+import { action as stopThread } from "../../../src/routes/api/threads.$id.stop";
 import { handleAdminApi } from "../src/routes/admin";
 import type { Env, RouteContext } from "../src/types";
 
@@ -86,6 +87,33 @@ describe("OrgDO enterprise SSO state", () => {
     } as never);
     expect((await requireSso(ordinaryToken, true)).status).toBe(403);
     expect((await requireSso(ssoToken, true)).status).toBe(200);
+
+    const thread = await orgStub.createThread(workspaceId, "Synthetic thread", userId);
+    await orgStub.pinThreadRuntime(thread.id, null, "v2");
+    const stopWith = (token: string, loadContext: { cloudflare: { env: object } } = context) => stopThread({
+      request: new Request(`${origin}/api/threads/${thread.id}/stop`, {
+        method: "POST",
+        headers: {
+          Cookie: `__Host-chiridion_session_v3=${token}`, "Content-Type": "application/json",
+        },
+      }),
+      context: loadContext,
+      params: { id: thread.id },
+    } as never);
+    await expect(stopWith(ordinaryToken)).rejects.toMatchObject({ status: 403 });
+    await expect((await stopWith(ssoToken)).json()).resolves.toEqual({ stopped: false });
+
+    const previousOrgStub = {
+      validateChatWebSocketAccess: (user: string, workspace: string, id: string) =>
+        orgStub.validateChatWebSocketAccess(user, workspace, id),
+      getSsoConfig: () => orgStub.getSsoConfig(),
+      getInfo: () => orgStub.getInfo(),
+    };
+    const previousOrgContext = { cloudflare: { env: {
+      ...context.cloudflare.env,
+      ORG: { idFromName: String, get: () => previousOrgStub },
+    } } };
+    await expect(stopWith(ordinaryToken, previousOrgContext)).rejects.toMatchObject({ status: 403 });
 
     for (const [action, path, target, unrelated] of [
       [switchOrg, "/api/auth/switch-org", { orgId: org.id }, { orgId: other.org.id }],

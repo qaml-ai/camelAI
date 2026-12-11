@@ -108,6 +108,7 @@ describe("Bug 1: _app.apps cross-workspace authorization", () => {
     vi.resetAllMocks();
     const orgStub = {
       listWorkerScripts: listWorkerScriptsMock,
+      getSsoConfig: async () => null,
       getLlmProviderConfig: getLlmProviderConfigMock,
       setLlmProviderConfig: setLlmProviderConfigMock,
       notifyByokChanged: notifyByokChangedMock,

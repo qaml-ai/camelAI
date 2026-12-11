@@ -49,6 +49,7 @@ describe("acceptance on a previous-version OrgDO", () => {
     const invitation = { email: "member@example.com", role: "admin", workspace_access: { one: "none", two: "none", three: "full" } };
     const org = {
       getInfo: async () => ({ id: "org" }),
+      getSsoConfig: async () => null,
       getInvitation: async () => invitation,
       acceptInvitationAtomic: vi.fn().mockRejectedValue(missing("acceptInvitationAtomic")),
       acceptInvitation: vi.fn().mockResolvedValue(invitation),

@@ -173,11 +173,11 @@ it("authorizes a runtime request with a matching cookie pin in the thread RPC", 
   const org = bindings.ORG.getByName(first.org.id);
   const workspaceId = first.defaultWorkspaceId;
   const thread = await org.createThread(workspaceId, "Pinned thread", userId);
-  const validate = vi.fn((user: string, workspace: string, id: string) => org.validateChatWebSocketAccess(user, workspace, id));
+  const validate = vi.fn((...args: Parameters<typeof org.validateChatWebSocketAccess>) =>
+    org.validateChatWebSocketAccess(...args));
   const context = { cloudflare: { env: { ...bindings, ORG: {
     idFromName: String, get: () => ({
       validateChatWebSocketAccess: validate,
-      getSsoConfig: () => org.getSsoConfig(),
     }),
   } } } };
   const request = () => new Request("https://camelai.dev/api/threads/" + thread.id + "/stop", {
@@ -186,7 +186,9 @@ it("authorizes a runtime request with a matching cookie pin in the thread RPC", 
   await expect(requireRuntimeThreadAccess(request(), context as never, thread.id)).resolves.toMatchObject({
     context: { orgId: first.org.id, workspaceId, threadId: thread.id },
   });
-  expect(validate).toHaveBeenCalledExactlyOnceWith(userId, workspaceId, thread.id);
+  expect(validate).toHaveBeenCalledExactlyOnceWith(userId, workspaceId, thread.id, expect.objectContaining({
+    user_id: userId, org_id: first.org.id, workspace_id: workspaceId,
+  }));
 
   await org.archiveOrg(userId);
   await expect(requireRuntimeThreadAccess(request(), { cloudflare: { env: bindings } } as never, thread.id))

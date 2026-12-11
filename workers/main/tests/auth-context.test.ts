@@ -518,6 +518,7 @@ describe('Auth context building (parallel DO calls)', () => {
         app_instance_id: app.app_instance_id,
         org_id: org.id,
         org_slug: orgInfo?.slug,
+        workspace_id: defaultWorkspaceId,
         is_public: false,
       });
 
@@ -527,6 +528,7 @@ describe('Auth context building (parallel DO calls)', () => {
         app_instance_id: app.app_instance_id,
         org_id: org.id,
         org_slug: orgInfo?.slug,
+        workspace_id: defaultWorkspaceId,
         is_public: true,
       });
     });

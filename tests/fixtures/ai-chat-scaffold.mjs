@@ -206,7 +206,7 @@ test("the built resource routes use one visitor agent, restore history, forward 
   const busy = await route("messages", { text: "Hi", clientMessageId: "stable" }, claimed);
   assert.equal(busy.status, 429);
   assert.equal(busy.headers.get("Retry-After"), "7");
-  assert.deepEqual(await busy.json(), { code: "app_agent_busy", error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again." });
+  assert.deepEqual(await busy.json(), { code: "app_agent_busy", error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again in a minute." });
 
   respond = () => Response.json({ error: { code: "credits_exhausted", message: "No credits left" } }, { status: 402 });
   for (const [path, body] of [["messages", { text: "Hi", clientMessageId: "again" }], ["state"], ["events?after=4"]]) {
@@ -263,7 +263,7 @@ test("a busy send keeps its optimistic message and retries the same submission a
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url === "/demo/state") return Response.json({ ...empty, cursor: 0 });
     posts.push(JSON.parse(init.body));
-    return posts.length === 1 ? Response.json({ error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again.", code: "app_agent_busy" },
+    return posts.length === 1 ? Response.json({ error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again in a minute.", code: "app_agent_busy" },
       { status: 429, headers: { "Retry-After": "7" } }) : Response.json({ runId: "accepted" });
   });
   let chat, sending;
@@ -297,7 +297,7 @@ test("a busy send defaults to five seconds and returns to the normal failure sta
   t.mock.method(globalThis, "fetch", async url => {
     if (url === "/demo/state") return Response.json({ ...empty, cursor: 0 });
     attempts++;
-    return Response.json({ error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again.", code: "app_agent_busy" }, {
+    return Response.json({ error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again in a minute.", code: "app_agent_busy" }, {
       status: 429, headers: attempts === 1 ? {} : { "Retry-After": "180" },
     });
   });
@@ -309,7 +309,7 @@ test("a busy send defaults to five seconds and returns to the normal failure sta
   assert.equal(attempts, 2);
   await act(async () => { t.mock.timers.tick(115_000); await sending; });
   assert.equal(attempts, 2);
-  assert.equal(chat.error, "Your message didn't send because the assistant is busy. We put it back in the box so you can try again.");
+  assert.equal(chat.error, "Your message didn't send because the assistant is busy. We put it back in the box so you can try again in a minute.");
   assert.equal(chat.status, "error");
   assert.deepEqual(chat.messages, []);
   // The visitor's text comes back so nothing they typed is lost.

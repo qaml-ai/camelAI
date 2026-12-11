@@ -504,7 +504,7 @@ export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false
     } catch (error) {
       if (error instanceof AppAgentBusy) {
         // The platform's message names the plan limit; visitors see this only if the wait runs out.
-        reply = Response.json({ code: "app_agent_busy", error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again." }, {
+        reply = Response.json({ code: "app_agent_busy", error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again in a minute." }, {
           status: 429, headers: { "Retry-After": error.retryAfter ?? "5" },
         });
       } else if (!(error instanceof CamelRunError)) {

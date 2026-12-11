@@ -1,4 +1,4 @@
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import type { DiscordControlDO } from "../src/discord-control-do";
 import { DiscordBridgeError } from "../src/types";
@@ -848,12 +848,27 @@ describe("DiscordControlDO delivery recovery", () => {
       }
     });
 
+    const expectSuccessorEnqueued = () => runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec<{
+        state: string;
+        payload_json: string | null;
+      }>(
+        "SELECT state, payload_json FROM ingress_outbox WHERE event_id = ?",
+        "ordered-event-2",
+      ).toArray()[0]).toMatchObject({
+        state: "enqueued",
+        payload_json: expect.any(String),
+      });
+    });
+
     const ordered = await requestJson(
       stub,
       "/internal/v1/deliveries/ordered-event-2/claim",
       { method: "POST" },
     );
     expect(ordered.body).toEqual({ ok: true, status: "ordered_wait" });
+    await expectSuccessorEnqueued();
+    expect(published).toEqual([]);
 
     const predecessor = await requestJson(
       stub,
@@ -861,6 +876,9 @@ describe("DiscordControlDO delivery recovery", () => {
       { method: "POST" },
     );
     expect(predecessor.body.status).toBe("claimed");
+    await expectSuccessorEnqueued();
+    expect(published).toEqual([]);
+
     await requestJson(
       stub,
       "/internal/v1/deliveries/ordered-event-1/complete",
@@ -871,24 +889,10 @@ describe("DiscordControlDO delivery recovery", () => {
       },
     );
 
-    await runInDurableObject(stub, async (instance, state) => {
-      expect(state.storage.sql.exec<{
-        state: string;
-        payload_json: string | null;
-      }>(
-        "SELECT state, payload_json FROM ingress_outbox WHERE event_id = ?",
-        "ordered-event-2",
-      ).toArray()[0]).toMatchObject({
-        state: "pending",
-        payload_json: expect.any(String),
-      });
-      const actor = instance as unknown as { alarm(): Promise<void> };
-      await actor.alarm();
-      expect(state.storage.sql.exec<{ state: string }>(
-        "SELECT state FROM ingress_outbox WHERE event_id = ?",
-        "ordered-event-2",
-      ).toArray()[0]?.state).toBe("enqueued");
-    });
+    // Completion arms a 1 ms alarm that may republish the successor before we look.
+    // Drive it if still scheduled instead of checking the transient pending state.
+    await runDurableObjectAlarm(stub);
+    await expectSuccessorEnqueued();
     expect(published).toEqual([
       { version: 1, eventId: "ordered-event-2" },
     ]);

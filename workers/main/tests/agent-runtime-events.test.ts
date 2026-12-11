@@ -6,7 +6,7 @@
  * Run with: bun run test:workers
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
@@ -209,6 +209,28 @@ describe("POST /agent-runtime/events/v2", () => {
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0.001);
   });
 
+  it("frees app slots on completion, failure, cancellation and human input, and ignores missing context", async () => {
+    const { orgStub, orgId, send, streaming } = await setupToolUsage();
+    const context = { org: orgId, app: "customer-chat" };
+    expect((await send({ type: "run.started", tenantId: tenant, data: { runId: "unattributed" } })).status).toBe(204);
+    for (const type of ["run.completed", "run.failed", "run.cancelled", "run.input_required"]) {
+      const slot = await orgStub.reserveAppAgentRunSlot({ appId: context.app, agentId: "agt_app" });
+      if (!slot.ok || !slot.slotId) throw new Error("Expected a reserved slot");
+      const runId = crypto.randomUUID();
+      await orgStub.bindAppAgentRunSlot(slot.slotId, runId);
+      const event = { type, tenantId: tenant, id: eventId(), createdAt: Date.now() };
+      for (const data of [{ runId }, { runId, context: { app: context.app } }, { context }]) {
+        expect((await send({ ...event, data })).status).toBe(204);
+      }
+      const active = () => runInDurableObject(orgStub, (_, state) =>
+        state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM app_agent_run_slots").one().n);
+      expect(await active()).toBe(1);
+      expect((await send({ ...event, data: { runId, context } })).status).toBe(204);
+      expect(await active()).toBe(0);
+    }
+    expect(streaming).not.toHaveBeenCalled();
+  });
+
   it("checks app ownership and bills each app event once using its context when org keys change", async () => {
     const { orgStub, metadata, runEnv, streaming, userId, workspaceId } = await setup({ v2: true });
     const info = await orgStub.getInfo();
@@ -223,14 +245,25 @@ describe("POST /agent-runtime/events/v2", () => {
       },
     };
     const send = async (body: object) => (await handleAgentRuntimeV2Events({ req: await signedRequest(body), env: configured })).status;
+    const slot = await orgStub.reserveAppAgentRunSlot({ appId: app, agentId: event.data.agentId });
+    if (!slot.ok || !slot.slotId) throw new Error("Expected a reserved slot");
+    await orgStub.bindAppAgentRunSlot(slot.slotId, "run-in-progress");
+    const soon = Date.now() + 30_000;
+    await runInDurableObject(orgStub, (_, state) => {
+      state.storage.sql.exec("UPDATE app_agent_run_slots SET lease_expires_at = ?", soon);
+    });
+    const expiry = () => runInDurableObject(orgStub, (_, state) =>
+      state.storage.sql.exec<{ expires: number }>("SELECT lease_expires_at AS expires FROM app_agent_run_slots").one().expires);
     expect(await send({ ...event, type: "run.completed", data: { context: { app } } })).toBe(204);
     for (const change of [{ org: "wrong-org" }, { workspace: "wrong-workspace" }, { app: script + "--some-other-org" }]) {
       expect(await send({ ...event, data: { ...event.data, context: { ...event.data.context, ...change } } })).toBe(409);
     }
     expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+    expect(await expiry()).toBe(soon);
     const encrypted = await encryptCredentials({ api_key: "fixture-key" }, runEnv);
     await orgStub.setLlmProviderConfig("openai", encrypted, "{}", userId);
     expect(await send(event)).toBe(204);
+    await vi.waitFor(async () => expect(await expiry()).toBeGreaterThan(soon));
     expect(await send(event)).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toMatchObject([{
       usage_surface: "app_agent", thread_id: `app:${app}`, workspace_id: workspaceId,

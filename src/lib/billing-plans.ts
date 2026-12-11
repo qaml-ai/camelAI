@@ -20,6 +20,7 @@ export interface BillingPlanLimits {
   includedCreditCentsBase: number;
   camelCodeDailyMessages: number | null;
   camelCodeDailyMessagesPerSeat: number | null;
+  appAgentConcurrentRuns: number | null;
   maxDeployedAppsPerWorkspace: number | null;
   maxCustomDomains: number | null;
   maxCronJobsPerWorkspace: number | null;
@@ -46,6 +47,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     includedCreditCentsBase: 0,
     camelCodeDailyMessages: 25,
     camelCodeDailyMessagesPerSeat: null,
+    appAgentConcurrentRuns: 3,
     maxDeployedAppsPerWorkspace: 3,
     maxCustomDomains: 0,
     maxCronJobsPerWorkspace: 1,
@@ -66,6 +68,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     includedCreditCentsBase: 0,
     camelCodeDailyMessages: 25,
     camelCodeDailyMessagesPerSeat: null,
+    appAgentConcurrentRuns: 3,
     maxDeployedAppsPerWorkspace: 3,
     maxCustomDomains: 0,
     maxCronJobsPerWorkspace: 1,
@@ -86,6 +89,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     includedCreditCentsBase: 1000,
     camelCodeDailyMessages: 150,
     camelCodeDailyMessagesPerSeat: null,
+    appAgentConcurrentRuns: 3,
     maxDeployedAppsPerWorkspace: 30,
     maxCustomDomains: 10,
     maxCronJobsPerWorkspace: 1,
@@ -106,6 +110,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     includedCreditCentsBase: 4000,
     camelCodeDailyMessages: 500,
     camelCodeDailyMessagesPerSeat: null,
+    appAgentConcurrentRuns: 10,
     maxDeployedAppsPerWorkspace: null,
     maxCustomDomains: null,
     maxCronJobsPerWorkspace: 50,
@@ -126,6 +131,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     includedCreditCentsBase: 0,
     camelCodeDailyMessages: null,
     camelCodeDailyMessagesPerSeat: 300,
+    appAgentConcurrentRuns: 25,
     maxDeployedAppsPerWorkspace: null,
     maxCustomDomains: null,
     maxCronJobsPerWorkspace: null,
@@ -146,6 +152,7 @@ export const BILLING_PLAN_LIMITS: Record<BillingPlan, BillingPlanLimits> = {
     includedCreditCentsBase: 0,
     camelCodeDailyMessages: null,
     camelCodeDailyMessagesPerSeat: null,
+    appAgentConcurrentRuns: null,
     maxDeployedAppsPerWorkspace: null,
     maxCustomDomains: null,
     maxCronJobsPerWorkspace: null,

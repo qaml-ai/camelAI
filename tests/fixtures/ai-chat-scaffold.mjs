@@ -199,6 +199,15 @@ test("the built resource routes use one visitor agent, restore history, forward 
   assert.deepEqual(seen.at(-1).body, { approved: false, actor });
   assert.deepEqual(await (await route("stop", {})).json(), { aborted: true });
 
+  respond = ({ method }) => method === "PUT" ? Response.json({ id: agentKey, key: agentKey })
+    : Response.json({ error: { code: "app_agent_busy", message: "Plan limit reached." } }, {
+      status: 429, headers: { "Retry-After": "7" },
+    });
+  const busy = await route("messages", { text: "Hi", clientMessageId: "stable" }, claimed);
+  assert.equal(busy.status, 429);
+  assert.equal(busy.headers.get("Retry-After"), "7");
+  assert.deepEqual(await busy.json(), { code: "app_agent_busy", error: "Plan limit reached." });
+
   respond = () => Response.json({ error: { code: "credits_exhausted", message: "No credits left" } }, { status: 402 });
   for (const [path, body] of [["messages", { text: "Hi", clientMessageId: "again" }], ["state"], ["events?after=4"]]) {
     const failed = await route(path, body);
@@ -247,6 +256,56 @@ async function mountChat(t, onRender) {
   await act(async () => { root.render(createElement(Chat)); });
   return streams;
 }
+
+test("a busy send keeps its optimistic message and retries the same submission after Retry-After", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const posts = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url === "/demo/state") return Response.json({ ...empty, cursor: 0 });
+    posts.push(JSON.parse(init.body));
+    return posts.length === 1 ? Response.json({ error: "Plan limit reached.", code: "app_agent_busy" },
+      { status: 429, headers: { "Retry-After": "7" } }) : Response.json({ runId: "accepted" });
+  });
+  let chat, sending;
+  await mountChat(t, current => { chat = current; });
+  await act(async () => { sending = chat.send("Hello"); });
+  assert.equal(chat.status, "submitting");
+  assert.equal(chat.messages.length, 1);
+  assert.equal(chat.error, null);
+  assert.partialDeepStrictEqual(chat.messages[0], { text: "Hello", pending: true });
+  const view = JSDOM.fragment(renderToStaticMarkup(createElement(AgentChat, { chat })));
+  assert.equal(view.querySelector('form [role="alert"]').textContent,
+    "Lots of people are chatting right now. Your message will send in a moment.");
+  await act(async () => { t.mock.timers.tick(6999); });
+  assert.equal(posts.length, 1);
+  await act(async () => { t.mock.timers.tick(1); await sending; });
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.deepEqual(chat.messages, [{ role: "user", id: "user-accepted", text: "Hello" }]);
+  assert.equal(chat.error, null);
+});
+
+test("a busy send defaults to five seconds and returns to the normal failure state at two minutes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let attempts = 0, chat, sending;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === "/demo/state") return Response.json({ ...empty, cursor: 0 });
+    attempts++;
+    return Response.json({ error: "Plan limit reached.", code: "app_agent_busy" }, {
+      status: 429, headers: attempts === 1 ? {} : { "Retry-After": "180" },
+    });
+  });
+  await mountChat(t, current => { chat = current; });
+  await act(async () => { sending = chat.send("Hello"); t.mock.timers.tick(0); });
+  await act(async () => { t.mock.timers.tick(4999); });
+  assert.equal(attempts, 1);
+  await act(async () => { t.mock.timers.tick(1); });
+  assert.equal(attempts, 2);
+  await act(async () => { t.mock.timers.tick(115_000); await sending; });
+  assert.equal(attempts, 2);
+  assert.equal(chat.error, "Plan limit reached.");
+  assert.equal(chat.status, "error");
+  assert.deepEqual(chat.messages, []);
+});
 
 test("a fresh visitor stays idle until the first send and sees only the friendly live failure", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });

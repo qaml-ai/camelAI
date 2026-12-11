@@ -1,4 +1,4 @@
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { waitUntil, WorkerEntrypoint } from "cloudflare:workers";
 import { isDeepStrictEqual } from "node:util";
 import { v2RuntimeConfigured } from "../../../src/lib/agent-runtime-shared";
 import {
@@ -25,6 +25,8 @@ import {
 } from "./agent-runtime/runtime-funding";
 import { v2AgentPath, v2Fetch, type V2Agent } from "./agent-runtime/runtime-v2";
 import { recordObservabilityEvent } from "./observability";
+import { awaitRpc, materializeRpcResult } from "./rpc-result";
+import type { AppAgentSlotReservation } from "./identity/org/app-agent-run-slots";
 import type { Env } from "./types";
 import type { VirtualServiceScope } from "./virtual-service-scope";
 
@@ -72,6 +74,7 @@ class Refusal extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly headers?: HeadersInit,
   ) {
     super(message);
   }
@@ -80,8 +83,8 @@ class Refusal extends Error {
 function invalid(message: string, code = "invalid_request"): never {
   throw new Refusal(400, code, message);
 }
-function errorResponse(status: number, code: string, message: string) {
-  return Response.json({ error: { code, message } }, { status });
+function errorResponse(status: number, code: string, message: string, headers?: HeadersInit) {
+  return Response.json({ error: { code, message } }, { status, headers });
 }
 function isObject(value: unknown): value is Fields {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -313,11 +316,56 @@ const queryFields: Partial<Record<AppAgentOperation, string[]>> = {
   history: ["after", "before", "limit"],
 };
 
+// The request deadline owns the reservation, including an RPC that is still
+// in flight when the upstream request is aborted.
+function appRunSlot({ env, props }: Scope) {
+  const org = env.ORG.get(env.ORG.idFromName(props.orgId));
+  let pending: Promise<AppAgentSlotReservation> | undefined;
+  let slotId: string | null = null;
+  return {
+    async reserve(agentId: string, signal: AbortSignal) {
+      signal.throwIfAborted();
+      pending = awaitRpc(org.reserveAppAgentRunSlot({
+        appId: props.appId!, agentId,
+      })).then(result => materializeRpcResult(result));
+      const result = await pending;
+      pending = undefined;
+      if (!result.ok) {
+        const { active, limit } = result;
+        recordObservabilityEvent(env, { event: "app_agent_run_cap", component: "app_agents",
+          operation: "run_start", status: "refused", orgId: props.orgId, workspaceId: props.workspaceId,
+          count: active, size: limit });
+        throw new Refusal(429, "app_agent_busy",
+          `This app already has ${limit} agent replies in progress, the most its plan allows. Try again in a moment.`,
+          { "Retry-After": "5" });
+      }
+      slotId = result.slotId;
+      signal.throwIfAborted();
+    },
+    async bind(response: Response) {
+      if (!slotId) return;
+      const run = await response.clone().json<{ id?: unknown; status?: string }>();
+      if (typeof run?.id !== "string" || !run.id) throw new Error("Missing camelRun run id");
+      await awaitRpc(org.bindAppAgentRunSlot(slotId, run.id));
+      // An idempotent retry can return an already settled run.
+      if (["completed", "failed", "cancelled", "input_required"].includes(run.status ?? "")) {
+        await awaitRpc(org.releaseAppAgentRunSlot({ runId: run.id }));
+      }
+    },
+    async release() {
+      // If the caller left during admission, let reserve receive the slot id first.
+      if (pending) await pending.catch(() => undefined);
+      if (slotId) await awaitRpc(org.releaseAppAgentRunSlot({ slotId }));
+    },
+  };
+}
+
 async function proxyRequest(
   scope: Scope,
   request: Request,
   url: URL,
   route: NonNullable<ReturnType<typeof matchCamelRunAppRoute>>,
+  slot?: ReturnType<typeof appRunSlot>,
 ) {
   const { env, props } = scope;
   if (!props.workspaceId || !props.orgId) throw new Error("Missing app scope");
@@ -387,11 +435,14 @@ async function proxyRequest(
   if (body && (operation === "run_start" || operation === "fork")) {
     const state = await v2Fetch(env, agentPath, { signal: request.signal });
     if (!state.ok) return state;
-    const identity = readAppAgentIdentity(await state.json(), props, key);
+    const agent = await state.json<Fields>();
+    const identity = readAppAgentIdentity(agent, props, key);
     if (operation === "run_start") {
       // Pin the scope that admission checked, including null for hosted. An
       // app cannot supply this field or change it while the request is queued.
       body = { ...(await sanitizeRun(scope, body, identity.billing)), keyScope: identity.keyScope };
+      if (!slot || typeof agent.id !== "string" || !agent.id) throw new Error("Missing camelRun agent id");
+      await slot.reserve(agent.id, request.signal);
     } else {
       validateFields(body, ["key", "atSeq", "atCommit", "forkRepo", "instructions"], "invalid_request");
       const child = validateAgentKey(body.key);
@@ -427,8 +478,9 @@ async function proxyResponse(
   request: Request,
   url: URL,
   route: NonNullable<ReturnType<typeof matchCamelRunAppRoute>>,
+  slot?: ReturnType<typeof appRunSlot>,
 ) {
-  const response = await proxyRequest(scope, request, url, route);
+  const response = await proxyRequest(scope, request, url, route, slot);
   if (response.status === 402) {
     const failure = await response
       .clone()
@@ -449,10 +501,12 @@ async function proxyResponse(
       return errorResponse(402, RUNTIME_FUNDING_UNAVAILABLE_CODE, RUNTIME_FUNDING_USER_MESSAGE);
     }
   }
-  if (!response.body || response.headers.get("Content-Type")?.split(";")[0].trim() === "text/event-stream") {
+  if (!slot && (!response.body || response.headers.get("Content-Type")?.split(";")[0].trim() === "text/event-stream")) {
     return response;
   }
-  return new Response(await response.arrayBuffer(), response);
+  const buffered = new Response(response.body ? await response.arrayBuffer() : null, response);
+  if (buffered.ok && slot) await slot.bind(buffered);
+  return buffered;
 }
 
 export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_TIMEOUT_MS) {
@@ -465,6 +519,9 @@ export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_
       const controller = new AbortController();
       const timeout = new Error("camelRun did not respond within the app request deadline.");
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const signal = AbortSignal.any([request.signal, controller.signal]);
+      let onAbort: (() => void) | undefined;
+      let slot: ReturnType<typeof appRunSlot> | undefined;
       let status = "error";
       let statusCode = 502;
       try {
@@ -479,16 +536,17 @@ export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_
             "not_available_in_apps",
             `${request.method} ${url.pathname} is not available in camelAI apps.`,
           );
-        const signal = AbortSignal.any([request.signal, controller.signal]);
+        signal.throwIfAborted();
+        if (operation === "run_start") slot = appRunSlot(scope);
         const response = await Promise.race([
-          proxyResponse(scope, new Request(request, { signal }), url, route),
+          proxyResponse(scope, new Request(request, { signal }), url, route, slot),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              controller.abort();
-              reject(timeout);
-            }, timeoutMs);
+            onAbort = () => reject(controller.signal.aborted ? timeout : signal.reason);
+            signal.addEventListener("abort", onAbort, { once: true });
+            timer = setTimeout(() => controller.abort(), timeoutMs);
           }),
         ]);
+        signal.throwIfAborted();
         statusCode = response.status;
         status = response.ok ? "ok" : `upstream_${statusCode}`;
         return response;
@@ -500,7 +558,7 @@ export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_
         if (error instanceof Refusal || error instanceof HostedModelAccessDenied) {
           status = "refused";
           statusCode = error instanceof Refusal ? error.status : 402;
-          return errorResponse(statusCode, error.code, error.message);
+          return errorResponse(statusCode, error.code, error.message, error instanceof Refusal ? error.headers : undefined);
         }
         if (error instanceof URIError) {
           status = "refused";
@@ -517,6 +575,14 @@ export function createCamelRunAppService(scope: Scope, timeoutMs = CAMELRUN_APP_
         return errorResponse(statusCode, "runtime_error", "camelAI could not complete the camelRun request.");
       } finally {
         clearTimeout(timer);
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+        if (slot && status !== "ok") {
+          const cleanup = slot.release().catch(() =>
+            console.error("[app_agents] Failed to release run reservation", { orgId: scope.props.orgId }));
+          // A pending reserve RPC must not hold the timeout response open.
+          if (signal.aborted) waitUntil(cleanup);
+          else await cleanup;
+        }
         recordObservabilityEvent(scope.env, {
           event: "app_agent_proxy",
           component: "app_agents",

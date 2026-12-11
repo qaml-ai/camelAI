@@ -15,6 +15,7 @@ import type { Env } from "../src/types";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
 interface StoredAgent {
+  id: string;
   key: string;
   keyScope: string | null;
   toolIdentity: { subject: string; context: Record<string, unknown> };
@@ -36,7 +37,7 @@ function fakeCamelRun() {
     const key = decodeURIComponent(segment);
     if (!action && request.method === "PUT") {
       const body = await request.json<Pick<StoredAgent, "keyScope" | "toolIdentity">>();
-      const agent = { ...body, key, runs: agents.get(key)?.runs ?? [] };
+      const agent = { ...body, id: agents.get(key)?.id ?? crypto.randomUUID(), key, runs: agents.get(key)?.runs ?? [] };
       agents.set(key, agent);
       return Response.json(agent);
     }
@@ -57,7 +58,7 @@ function fakeCamelRun() {
     }
     if (request.method === "POST" && action === "fork") {
       const body = await request.json<Pick<StoredAgent, "key" | "toolIdentity">>();
-      const child = { ...structuredClone(agent), ...body };
+      const child = { ...structuredClone(agent), ...body, id: crypto.randomUUID() };
       agents.set(child.key, child);
       return Response.json(child);
     }

@@ -75,6 +75,7 @@ export default {
 
   file("/app/lib/camelrun.server.ts", `import { CamelRun, CamelRunError } from "@camelai/run";
 import type { Env } from "../../workers/app";
+import { AppAgentBusy } from "./chat-state";
 
 const baseUrl = "https://camelrun.internal";
 
@@ -83,7 +84,18 @@ export function camelRun(env: Env) {
     baseUrl,
     apiKey: "camelai-app",
     // SDK 2.0.1 types allow generic Uint8Array bodies. These v2 requests carry JSON strings.
-    fetch: (input, init) => env.CAMELRUN.fetch(new Request(input, init as RequestInit)),
+    fetch: async (input, init) => {
+      const request = new Request(input, init as RequestInit);
+      const response = await env.CAMELRUN.fetch(request);
+      // SDK 2.0.1 drops response headers when constructing a CamelRunError.
+      if (response.status === 429 && request.method === "POST" && new URL(request.url).pathname.endsWith("/runs")) {
+        const detail = await response.clone().json<{ error?: { code?: string; message: string } }>().catch(() => null);
+        if (detail?.error?.code === "app_agent_busy") {
+          throw new AppAgentBusy(detail.error.message, response.headers.get("Retry-After"));
+        }
+      }
+      return response;
+    },
   });
 }
 
@@ -289,6 +301,10 @@ export async function handleAgentToolsRequest(request: Request, env: Env) {
   file("/app/lib/chat-state.ts", `import type { AgentEvent, HumanInput, RunRecord } from "@camelai/run";
 import { toolLabel } from "./agent-tool-labels";
 
+export class AppAgentBusy extends Error {
+  constructor(message: string, readonly retryAfter: string | null) { super(message); }
+}
+
 export type ToolActivity = { id: string; name: string; label: string; status: "running" | "done" | "error"; parentId?: string };
 export type ChatMessage =
   | { id: string; role: "user"; text: string; pending?: boolean }
@@ -449,7 +465,7 @@ import type { AppLoadContext } from "react-router";
 import type { Env } from "../../workers/app";
 import { actorFor, agentKey, conversation, ensureAgent, readConversationId } from "./agent.server";
 import { agentRead, camelRun } from "./camelrun.server";
-import { assistantMessage, failureMessage, mapInput, object, updateTool, type ChatMessage, type ChatSnapshot } from "./chat-state";
+import { AppAgentBusy, assistantMessage, failureMessage, mapInput, object, updateTool, type ChatMessage, type ChatSnapshot } from "./chat-state";
 
 type Context = { env: Env; request: Request; id: string; params: Record<string, string | undefined> };
 type RouteArgs = { request: Request; context: AppLoadContext; params: Context["params"] };
@@ -486,8 +502,13 @@ export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false
     try {
       reply = await handle({ env: context.cloudflare.env, request, id, params });
     } catch (error) {
-      if (!(error instanceof CamelRunError)) throw error;
-      if (error.status === 402) {
+      if (error instanceof AppAgentBusy) {
+        reply = Response.json({ code: "app_agent_busy", error: error.message }, {
+          status: 429, headers: { "Retry-After": error.retryAfter ?? "5" },
+        });
+      } else if (!(error instanceof CamelRunError)) {
+        throw error;
+      } else if (error.status === 402) {
         // Out of credits: tell the visitor without showing the workspace's balance. The app's logs keep the detail.
         console.error("camelRun refused for funding:", error.code, error.message);
         reply = Response.json({ error: "The assistant is unavailable right now. Please try again later." }, { status: 402 });
@@ -609,7 +630,7 @@ export async function send({ env, request, id }: Context) {
   if (typeof text !== "string" || !text.trim() || text.length > 16000) return bad("Enter a message of 1 to 16,000 characters.");
   if (typeof clientMessageId !== "string" || !clientMessageId.trim()) return bad("A clientMessageId is required.");
   const agent = await ensureAgent(env, request, id);
-  const run = await agent.submit(text, { actor: actorFor(id), idempotencyKey: clientMessageId });
+  const run = await agent.submit(text, { actor: actorFor(id), idempotencyKey: clientMessageId, signal: request.signal });
   return Response.json({ runId: run.id });
 }
 
@@ -641,7 +662,7 @@ export async function answer({ env, request, id, params }: Context) {
 
   file("/app/lib/use-agent-chat.ts", `import { useEffect, useRef, useState } from "react";
 import type { AgentEvent } from "@camelai/run";
-import { eventTypes, fromSnapshot, object, reduceChatEvent, type ChatSnapshot, type ChatStatus, type LiveChat } from "./chat-state";
+import { AppAgentBusy, eventTypes, fromSnapshot, object, reduceChatEvent, type ChatSnapshot, type ChatStatus, type LiveChat } from "./chat-state";
 
 export type { ToolActivity, ChatMessage, PendingInput, ChatStatus } from "./chat-state";
 export { reduceChatEvent } from "./chat-state";
@@ -664,7 +685,10 @@ async function json<T>(url: string, signal: AbortSignal, conversationId: string 
   let data: unknown = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* An error page, not JSON. */ }
   if (!response.ok) {
-    const { error, conversationId: current } = object(data);
+    const { error, code, conversationId: current } = object(data);
+    if (response.status === 429 && code === "app_agent_busy" && typeof error === "string") {
+      throw new AppAgentBusy(error, response.headers.get("Retry-After"));
+    }
     if (response.status === 409 && error === "conversation_changed" && (typeof current === "string" || current === null)) {
       throw new ConversationChanged(current);
     }
@@ -673,11 +697,46 @@ async function json<T>(url: string, signal: AbortSignal, conversationId: string 
   return data as T;
 }
 
+function waitForRetry(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function submitMessage(url: string, signal: AbortSignal, visitor: string | null,
+  body: { text: string; clientMessageId: string }, onBusy: () => void) {
+  const deadline = Date.now() + 120_000;
+  let retrySignal = signal;
+  let busy: AppAgentBusy | undefined;
+  for (;;) {
+    try {
+      return await json<{ runId: string }>(url, retrySignal, visitor, body);
+    } catch (err) {
+      if (retrySignal.aborted) throw busy ?? err;
+      if (!(err instanceof AppAgentBusy)) throw err;
+      busy = err;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw busy;
+    if (retrySignal === signal) {
+      retrySignal = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
+      onBusy();
+    }
+    const seconds = Number(busy.retryAfter?.trim() || "5");
+    const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 5000;
+    await waitForRetry(Math.min(delay, remaining), retrySignal).catch(() => { throw busy; });
+    if (Date.now() >= deadline) throw busy;
+  }
+}
+
 export function useAgentChat(options?: { endpoint?: string }) {
   const endpoint = (options?.endpoint ?? "/api/chat").replace(/\\/$/, "");
   const [chat, setChat] = useState(empty);
   const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState<false | "sending" | "waiting">(false);
   const [draft, setDraft] = useState("");
   const lifecycle = useRef<AbortController | null>(null);
   const cursor = useRef(0);
@@ -816,9 +875,10 @@ export function useAgentChat(options?: { endpoint?: string }) {
     const id = crypto.randomUUID();
     await mutate(async (signal, visitor) => {
       if (draft === message) setDraft("");
-      setSubmitting(true);
+      setSubmitting("sending");
       setChat((prev) => ({ ...prev, error: null, messages: [...prev.messages, { role: "user", id, text, pending: true }] }));
-      const { runId } = await json<{ runId: string }>(endpoint + "/messages", signal, visitor, { text, clientMessageId: id });
+      const { runId } = await submitMessage(endpoint + "/messages", signal, visitor, { text, clientMessageId: id },
+        () => setSubmitting("waiting"));
       if (signal.aborted || visitor !== conversationId.current) return;
       // Recover history too if the last state read failed before opening a stream.
       if (!source.current && !idle.current) return rehydrate.current?.(visitor);
@@ -857,7 +917,8 @@ export function useAgentChat(options?: { endpoint?: string }) {
   const streaming = chat.messages.some((m) => m.role === "assistant" && m.streaming && m.text);
   const status: ChatStatus = loading ? "loading" : chat.pendingInput ? "waiting_for_input" : busy ? (streaming ? "streaming" : "thinking")
     : submitting ? "submitting" : chat.error ? "error" : "idle";
-  return { messages: chat.messages, status, pendingInput: chat.pendingInput, error: chat.error, busy, draft, setDraft, send, stop, answer, newConversation };
+  return { messages: chat.messages, status, pendingInput: chat.pendingInput, error: chat.error, waitingForSlot: submitting === "waiting",
+    busy, draft, setDraft, send, stop, answer, newConversation };
 }`);
 
   // The chat UI. CHAT_COPY in agent-chat.tsx holds every word it shows.
@@ -1162,6 +1223,7 @@ export const CHAT_COPY = {
   ],
   placeholder: "Message the assistant",
   thinking: "Thinking",
+  waitingForSlot: "Lots of people are chatting right now. Your message will send in a moment.",
   stopped: "Stopped",
   failed: "The assistant couldn't finish this reply. Please try again.",
   approvalTitle: "Approval needed",
@@ -1409,6 +1471,7 @@ function InputRequest({
 
 function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; error: string | null }) {
   const { draft, setDraft } = chat;
+  const notice = chat.waitingForSlot ? copy.waitingForSlot : error;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const loading = chat.status === "loading";
   // The next message can be typed while a reply runs and sent once it is done.
@@ -1438,10 +1501,10 @@ function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; e
           submit();
         }}
       >
-        {error ? (
+        {notice ? (
           <p role="alert" className="flex items-center gap-2 text-sm text-destructive">
             <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
-            {error}
+            {notice}
           </p>
         ) : null}
         <InputGroup className="rounded-2xl bg-background shadow-sm">

@@ -1701,6 +1701,8 @@ async function authenticateAgentToolRequest(
       // infer serializability for AgentToolIdentity.context's unknown values.
       result = materializeRpcResult<AppAgentToolVerification>(await awaitRpc(env.MAIN_APP_BROKER.verifyAppAgentToolCall({
         token, url: request.url, appId, orgId, appRegistration: resolvedAccess.app_instance_id ?? null,
+        // Older registry records omit the workspace, so the verifier skips that check.
+        ...(typeof resolvedAccess.workspace_id === 'string' && resolvedAccess.workspace_id ? { workspaceId: resolvedAccess.workspace_id } : {}),
         ...(appInstanceId ? { appInstanceId } : {}),
       })));
     } catch {

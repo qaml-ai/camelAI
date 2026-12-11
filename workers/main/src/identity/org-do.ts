@@ -7237,10 +7237,15 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     kvKey: string,
     record: AppRegistryRecord,
   ): Promise<void> {
-    const { app_instance_id, storage_scope } = this.sql.exec<{ app_instance_id: string | null; storage_scope: string | null }>(
-      "SELECT app_instance_id, storage_scope FROM worker_scripts WHERE script_name = ?", scriptName,
-    ).one();
-    const value = JSON.stringify({ ...record, app_instance_id: app_instance_id ?? undefined, storage_scope: storage_scope ?? undefined });
+    const { app_instance_id, storage_scope, workspace_id } = this.sql.exec<{
+      app_instance_id: string | null; storage_scope: string | null; workspace_id: string | null;
+    }>("SELECT app_instance_id, storage_scope, workspace_id FROM worker_scripts WHERE script_name = ?", scriptName).one();
+    const value = JSON.stringify({
+      ...record,
+      app_instance_id: app_instance_id ?? undefined,
+      storage_scope: storage_scope ?? undefined,
+      workspace_id: workspace_id ?? undefined,
+    });
     await this.env.APP_KV.put(kvKey, value);
     this.sql.exec(
       "UPDATE worker_scripts SET registry_json = ? WHERE script_name = ?",

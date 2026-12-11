@@ -51,8 +51,16 @@ describe("OrgDO app registry writes", () => {
     const register = () => orgStub.registerWorkerScript(scriptName, defaultWorkspaceId, userId);
     await expect(register()).resolves.toMatchObject({ app_instance_id: original!.app_instance_id });
     await orgStub.writeAppRegistryAfterDeploy(scriptName, { dynamicBundle: deployBundle });
-    await expect(testEnv.APP_KV.get(key, "json")).resolves.toMatchObject({ storage_scope: "instance", app_instance_id: original!.app_instance_id });
     const previousRecord = await testEnv.APP_KV.get(key);
+    expect(JSON.parse(previousRecord!)).toMatchObject({
+      storage_scope: "instance", app_instance_id: original!.app_instance_id, workspace_id: defaultWorkspaceId,
+    });
+    await runInDurableObject(orgStub, (_, state) => {
+      const { registry_json } = state.storage.sql.exec(
+        "SELECT registry_json FROM worker_scripts WHERE script_name = ?", scriptName,
+      ).one();
+      expect(registry_json).toBe(previousRecord);
+    });
     await orgStub.deleteWorkerScript(scriptName, userId);
     const replacement = await register();
     expect(replacement.app_instance_id).toMatch(/^[0-9a-f-]{36}$/);

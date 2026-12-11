@@ -127,13 +127,15 @@ const tools: Record<string, Tool> = defineTools({
 
 - `args` arrive as untyped JSON: the handler checks `required` and `additionalProperties: false`; check types and
   values yourself.
-- `identity` is `{ agent, subject, actor, context, runId, toolCallId }`: the agent's key, its `toolIdentity.subject`
-  (its key again when it has none), who sent the message, and your `toolIdentity.context`. Authorize from it.
+- `identity` is `{ agent, subject, actor, context, runId, toolCallId, approval, origin }`: the agent's key, its
+  `toolIdentity.subject` (its key again when it has none), who sent the message, and your `toolIdentity.context`.
+  Authorize from it. `origin` says where the turn came from; it is null in app chats.
 - Return JSON the model can read (keep it small). Throw an `Error` whose message tells the model what went wrong;
   it reads it and can recover.
 - The model sees tools as `app__<name>`; add each tool's label to `app/lib/agent-tool-labels.ts`.
 - To require a person's approval before a tool runs, add `approvalRequired: ["app__issue_refund"]` to the agent. The
-  chat shows Approve and Decline.
+  chat shows Approve and Decline. A call a person approved carries `identity.approval` (`{ input, by, at }`; null
+  otherwise), so a sensitive tool can refuse to run without it.
 
 Built-ins (`builtins`): `web_search`, `web_fetch`, `files` (the agent's own private files), `codemode` (the model
 writes JavaScript that calls its tools: good for many tool calls or data work), `images` (render SVG to PNG),

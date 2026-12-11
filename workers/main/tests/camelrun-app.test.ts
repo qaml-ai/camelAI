@@ -70,7 +70,16 @@ function fixture(appInstanceId?: string | null) {
         toolIdentity: { subject: "visitor", context: { ...context, app, billing } },
       }),
     );
-  return { env, org, upstream, observe, call, state };
+  const enableByok = async () => {
+    org.getLlmProviderConfig.mockResolvedValue({
+      provider: "openai",
+      config: "{}",
+      // A fresh key makes the runtime's cached scope fingerprint distinct for each test.
+      credentials_encrypted: await encryptCredentials({ api_key: crypto.randomUUID() }, env.INTEGRATION_SECRET_KEY),
+    });
+    upstream.mockResolvedValueOnce(Response.json({ ok: true })); // Key scope sync
+  };
+  return { env, org, upstream, observe, call, state, enableByok };
 }
 afterEach(() => vi.restoreAllMocks());
 
@@ -87,7 +96,7 @@ describe("CAMELRUN", () => {
     const expectedPrefix = appInstanceId ? `capp.demo--acme@${instance}.` : "capp.demo--acme.";
     upstream.mockResolvedValueOnce(Response.json({ key: expectedPrefix + "chat" }));
     const custom = { appInstance: "app-defined" };
-    expect((await call("PUT", "/v2/agents/chat", { toolIdentity: { context: custom } })).status).toBe(200);
+    expect((await call("PUT", "/v2/agents/chat", { toolIdentity: { context: custom } }, { "If-None-Match": "*" })).status).toBe(200);
     const [url, init] = upstream.mock.calls[0];
     expect(url).toBe(appInstanceId
       ? `https://run.camelai.com/v2/agents/capp.demo--acme%40${instance}.chat`
@@ -193,8 +202,10 @@ describe("CAMELRUN", () => {
     );
     expect(await response.json()).toEqual({ id: "chat", key: "chat" });
     expect(response.status).toBe(201);
+    expect(upstream).toHaveBeenCalledOnce();
     const [url, init] = upstream.mock.calls[0];
     expect(url).toBe(base + prefix + "chat");
+    expect(init?.method).toBe("PUT");
     expect(new Headers(init?.headers).get("If-None-Match")).toBe("*");
     expect(JSON.parse(String(init?.body))).toEqual({
       model: CAMEL_CODE_RUNTIME_MODEL,
@@ -204,6 +215,72 @@ describe("CAMELRUN", () => {
       builtins: ["web_search", "files"],
       mcpServers: [{ name: "app", url: "https://demo.example/__camelai/agent-tools", auth: { type: "runtime" } }],
     });
+  });
+  it("creates a missing agent and skips the PUT when the ai-chat config already matches", async () => {
+    const { call, upstream } = fixture();
+    const server = { name: "app", url: "https://demo.example/__camelai/agent-tools", auth: { type: "runtime" }, deferred: false };
+    const config = { instructions: "Offer ***help***", builtins: ["web_search", "web_fetch"], mcpServers: [server] };
+    const agent = { key: prefix + "chat", id: "agt_native", agentToken: "sensitive" };
+    upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    upstream.mockResolvedValueOnce(Response.json(agent, { status: 201 }));
+    expect((await call("PUT", "/v2/agents/chat", config)).status).toBe(201);
+    expect(upstream.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+      [base + prefix + "chat", "GET"], [base + prefix + "chat", "PUT"],
+    ]);
+    const written = JSON.parse(String(upstream.mock.calls[1][1]?.body));
+    const storedConfig = {
+      ...written, mcpServers: [{ deferred: false, auth: server.auth, url: server.url, name: server.name }],
+      repoId: "repo", language: "en", activeRunId: "run", lastRun: { status: "running", output: "private run output" },
+    };
+    upstream.mockClear();
+    upstream.mockResolvedValueOnce(Response.json({ ...agent, ...storedConfig }));
+    const response = await call("PUT", "/v2/agents/chat", config);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toStrictEqual({
+      id: "chat", key: "chat", repoId: "repo", branch: null, model: written.model,
+      effectiveModel: written.model, language: "en", engine: "pi", created: false,
+    });
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(upstream.mock.calls[0][1]?.method ?? "GET").toBe("GET");
+  });
+  it.each([
+    { mcpServers: [{ name: "external", url: "https://example.test/mcp", headers: { Authorization: "***" } }] },
+    { tools: [{ name: "lookup", url: "https://example.test/lookup?token=***" }] },
+  ])("writes matching tool config containing a redacted credential (%j)", async config => {
+    const { call, upstream } = fixture();
+    const stored = {
+      ...config, id: "agt_native", key: prefix + "chat", model: CAMEL_CODE_RUNTIME_MODEL,
+      keyScope: null, toolIdentity: { subject: "chat", context },
+    };
+    upstream.mockResolvedValueOnce(Response.json(stored));
+    upstream.mockResolvedValueOnce(Response.json({ key: stored.key }));
+    const response = await call("PUT", "/v2/agents/chat", { ...config, model: CAMEL_CODE_LLM_MODEL });
+    expect(response.status).toBe(200);
+    expect(upstream.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "PUT"]);
+  });
+  it.each([
+    { instructions: "old" }, { builtins: ["files", "web_search"] }, { model: "previous" }, { keyScope: "previous" },
+    { toolIdentity: { subject: "other", context } },
+  ])("updates an existing agent with different config %j", async storedChange => {
+    const { call, upstream } = fixture();
+    const config = { instructions: "help", builtins: ["web_search", "files"], model: CAMEL_CODE_LLM_MODEL };
+    const stored = {
+      ...config, model: CAMEL_CODE_RUNTIME_MODEL, keyScope: null, toolIdentity: { subject: "chat", context },
+      key: prefix + "chat", activeRunId: "run", ...storedChange,
+    };
+    upstream.mockResolvedValueOnce(Response.json(stored));
+    upstream.mockResolvedValueOnce(Response.json({ key: stored.key }));
+    expect((await call("PUT", "/v2/agents/chat", config)).status).toBe(200);
+    expect(upstream.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "PUT"]);
+  });
+  it("returns a failed config read without writing", async () => {
+    const { call, upstream } = fixture();
+    upstream.mockResolvedValueOnce(new Response("try again", { status: 503, headers: { "Retry-After": "10" } }));
+    const response = await call("PUT", "/v2/agents/chat", {});
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("10");
+    expect(await response.text()).toBe("try again");
+    expect(upstream).toHaveBeenCalledOnce();
   });
   it.each([
     ...["thread", "app", "org", "key", "workspace", "billing"].map((field) => [
@@ -240,24 +317,45 @@ describe("CAMELRUN", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
   it("resolves and syncs the org's own API key before provisioning a BYOK agent", async () => {
-    const { call, env, upstream, org } = fixture();
-    const credentials = await encryptCredentials({ api_key: "org-fixture-key" }, env.INTEGRATION_SECRET_KEY);
-    org.getLlmProviderConfig.mockResolvedValue({
-      provider: "openai",
-      config: "{}",
-      credentials_encrypted: credentials,
-    });
-    upstream.mockResolvedValueOnce(Response.json({ ok: true }));
+    const { call, upstream, org, enableByok } = fixture();
+    await enableByok();
+    upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
     upstream.mockResolvedValueOnce(Response.json({ id: "agt_real", key: prefix + "chat" }));
     const response = await call("PUT", "/v2/agents/chat", { model: "gpt-6-luna" });
     expect(await response.json()).toEqual({ id: "chat", key: "chat" });
     expect(upstream.mock.calls[0][0]).toBe("https://run.camelai.com/v2/key-scopes/org_org/providers/openai");
-    expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toMatchObject({
+    expect(JSON.parse(String(upstream.mock.calls[2][1]?.body))).toMatchObject({
       keyScope: "org_org",
       model: "openai/gpt-6-luna",
       toolIdentity: { subject: "chat", context: { ...context, billing: "byok" } },
     });
     expect(org.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
+  });
+  it.each([
+    { activeRunId: "run", lastRun: null },
+    { activeRunId: null, lastRun: { status: "queued" } },
+    { activeRunId: null, lastRun: { status: "running" } },
+    { activeRunId: null, lastRun: { status: "input_required" } },
+  ])("refuses a billing change while a run is open (%j)", async run => {
+    const { call, upstream, enableByok } = fixture();
+    await enableByok();
+    upstream.mockResolvedValueOnce(Response.json({ ...run, toolIdentity: { context } }));
+    const response = await call("PUT", "/v2/agents/chat", { model: "gpt-6-luna" });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "agent_busy" } });
+    const agentCalls = upstream.mock.calls.filter(([url]) => url === base + prefix + "chat");
+    expect(agentCalls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET"]);
+  });
+  it("updates hosted billing to BYOK after the last run completes", async () => {
+    const { call, upstream, enableByok } = fixture();
+    await enableByok();
+    upstream.mockResolvedValueOnce(Response.json({ activeRunId: null, lastRun: { status: "completed" }, toolIdentity: { context } }));
+    upstream.mockResolvedValueOnce(Response.json({ key: prefix + "chat" }));
+    const response = await call("PUT", "/v2/agents/chat", { model: "gpt-6-luna" });
+    expect(response.status).toBe(200);
+    const [, init] = upstream.mock.calls[2];
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(String(init?.body))).toMatchObject({ keyScope: "org_org", toolIdentity: { context: { billing: "byok" } } });
   });
   it.each(["%2F", "%00", "k".repeat(201)])("rejects invalid keys before contacting camelRun", async (segment) => {
     const { call, upstream } = fixture();

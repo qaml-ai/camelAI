@@ -26,10 +26,12 @@ import { runRuntimeEval } from "./runtime-eval";
 // through its CAMELRUN binding (@camelai/run), serves its own tools at /__camelai/agent-tools,
 // and never hand-rolls a model loop. Those are the hard gates, read from the project source.
 //
-// The harness also chats with the live app, but only as diagnostics: eval apps reach platform
-// services through the staging main worker's broker, where the eval's local org does not exist
-// (the same limit as DATA_PROXY/CONNECTIONS), so CAMELRUN calls from an eval app are refused
-// until the eval stack resolves its orgs there. Verify a live conversation on staging instead.
+// The harness also chats with the deployed app, but only as diagnostics, because an eval app
+// cannot answer yet:
+// - Its bundle and registry entry stay in the worker pool's Miniflare-local KV/R2, so the URL it
+//   reports is not served (AGENTS.md, "Real-deploy evals").
+// - CAMELRUN needs camelRun's v2 API, and the eval stack runs threads on a local v1 runtime.
+// Verify a live conversation on staging instead.
 
 type AppAgentEvalEnv = TestEnv & EvalModelEnv & EvalSignalEnv & {
   WORKSPACE_FS: DurableObjectNamespace<WorkspaceFilesystemDO>;

@@ -7,6 +7,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
+import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
 import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
@@ -208,7 +209,7 @@ describe("POST /agent-runtime/events/v2", () => {
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0.001);
   });
 
-  it("checks app ownership and bills each app event once without touching the thread", async () => {
+  it("checks app ownership and bills each app event once using its context when org keys change", async () => {
     const { orgStub, metadata, runEnv, streaming, userId, workspaceId } = await setup({ v2: true });
     const info = await orgStub.getInfo();
     const script = "customer-chat";
@@ -216,7 +217,7 @@ describe("POST /agent-runtime/events/v2", () => {
     await orgStub.registerWorkerScript(script, workspaceId, userId);
     const configured = { ...runEnv, AGENT_RUNTIME_V2_TENANT: tenant, AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret };
     const event = { type: "usage.recorded", tenantId: tenant, id: eventId(), createdAt: Date.now(),
-      data: { agentId: "agt_app", actor: "visitor", model: "azure/gpt-6.1-terra", kind: "response",
+      data: { agentId: "agt_app", actor: "visitor", model: "openai/gpt-6-luna", kind: "response",
         input: 10, output: 20, cost: { usd: 0.15, source: "catalog" },
         context: { ...metadata, app: `${app}@${crypto.randomUUID()}`, billing: "hosted" },
       },
@@ -227,12 +228,15 @@ describe("POST /agent-runtime/events/v2", () => {
       expect(await send({ ...event, data: { ...event.data, context: { ...event.data.context, ...change } } })).toBe(409);
     }
     expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+    const encrypted = await encryptCredentials({ api_key: "fixture-key" }, runEnv);
+    await orgStub.setLlmProviderConfig("openai", encrypted, "{}", userId);
     expect(await send(event)).toBe(204);
     expect(await send(event)).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toMatchObject([{
       usage_surface: "app_agent", thread_id: `app:${app}`, workspace_id: workspaceId,
       user_id: "visitor", credit_chargeable: 1, billing_source: "hosted", cost_usd: 0.15, source_id: `v2:${event.id}`,
     }]);
+    await orgStub.deleteLlmProviderConfig();
     expect(await send({ ...event, id: eventId(), data: { ...event.data, context: { ...event.data.context, billing: "byok" } } })).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
       usage_surface: "app_agent", credit_chargeable: 0, billing_source: "byok",

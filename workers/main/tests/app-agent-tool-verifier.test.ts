@@ -1,5 +1,6 @@
 import { testRuntime } from '@camelai/run/testing';
 import { env as bindings } from 'cloudflare:test';
+import { Buffer } from 'node:buffer';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_AGENT_TOOLS_PATH, decodeAgentToolIdentity } from '../src/app-agent-tools';
 import { createAppAgentToolVerifier } from '../src/agent-runtime/app-agent-tool-verifier';
@@ -26,9 +27,9 @@ beforeEach(() => {
   verify = createAppAgentToolVerifier(fetcher);
 });
 
-async function check(claims: Record<string, unknown> = {}, appInstanceId?: string | null) {
+async function check(claims: Record<string, unknown> = {}, appInstanceId?: string | null, workspaceId?: string) {
   const token = await runtime.token(identity, audience, { claims });
-  return verify(env, { ...call, token, appInstanceId });
+  return verify(env, { ...call, token, appInstanceId, workspaceId });
 }
 
 describe('app agent tool JWT verification', () => {
@@ -39,20 +40,43 @@ describe('app agent tool JWT verification', () => {
   });
 
   it('projects the signed identity and excludes platform context and unrelated claims', async () => {
+    const approval = { input: 'in-1', by: { id: 'reviewer' }, at: 123 };
+    const origin = { channel: 'slack' };
     expect(await check({
-      sub: 'account', act: 'visitor', req: 'run', tcid: 'call', aud: ['alternate', audience], origin: 'extra',
+      sub: 'account', act: 'visitor', req: 'run', tcid: 'call', aud: ['alternate', audience], approval, origin,
     })).toEqual({
       ok: true, identity: {
         agent: '相棒', subject: 'account', actor: 'visitor', context: { locale: '日本語', custom: { org: 'nested' } },
-        runId: 'run', toolCallId: 'call',
+        runId: 'run', toolCallId: 'call', approval, origin,
       },
     });
   });
 
   it('represents the default subject and absent call metadata as null during discovery', async () => {
     expect(await check()).toMatchObject({
-      ok: true, identity: { subject: null, actor: null, runId: null, toolCallId: null },
+      ok: true, identity: { subject: null, actor: null, runId: null, toolCallId: null, approval: null, origin: null },
     });
+  });
+
+  it('decodes approval and origin objects, nulls, and headers from an older main worker', () => {
+    const base = { agent: 'chat', context: {}, subject: null, actor: null, runId: null, toolCallId: null };
+    const decode = (fields: Record<string, unknown>) =>
+      decodeAgentToolIdentity(Buffer.from(JSON.stringify({ ...base, ...fields })).toString('base64url'));
+    const claims = { approval: { input: 'in-1', by: { id: 'reviewer' }, at: 123 }, origin: { channel: 'slack' } };
+    const absent = { approval: null, origin: null };
+    expect(decode(claims)).toEqual({ ...base, ...claims });
+    expect(decode({})).toEqual({ ...base, ...absent });
+    expect(decode(absent)).toEqual({ ...base, ...absent });
+    expect(decode({ approval: 'yes' })).toBeNull();
+    expect(decode({ origin: [] })).toBeNull();
+  });
+
+  it.each(['ws', undefined])('admits a matching or omitted dispatcher workspace (%j)', async workspaceId => {
+    expect((await check({}, undefined, workspaceId)).ok).toBe(true);
+  });
+
+  it.each(['other', ''])('refuses an invalid dispatcher workspace (%j)', async workspaceId => {
+    expect(await check({}, undefined, workspaceId)).toEqual({ ok: false, reason: 'wrong_workspace' });
   });
 
   it('admits a matching instance and forwards only custom context', async () => {
@@ -109,6 +133,12 @@ describe('app agent tool JWT verification', () => {
     ['wrong_app', { ctx: { ...context, app: 'another--acme' } }],
     ['wrong_org', { ctx: { ...context, org: 'another' } }],
     ['malformed_token', { ctx: { ...context, key: null } }],
+    ['malformed_token', { approval: { input: 'in-1', by: {}, at: 'now' } }],
+    ['malformed_token', { approval: { input: 'in-1', by: 'reviewer', at: 1 } }],
+    ['malformed_token', { approval: { by: {}, at: 1 } }],
+    ['malformed_token', { approval: null }],
+    ['malformed_token', { origin: 'channel' }],
+    ['malformed_token', { origin: null }],
   ] as const)('rejects %s (%j)', async (reason, claims) => {
     expect(await check(claims)).toEqual({ ok: false, reason });
   });

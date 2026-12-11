@@ -503,7 +503,8 @@ export function chatRoute(method: "GET" | "POST", handle: Handler, fresh = false
       reply = await handle({ env: context.cloudflare.env, request, id, params });
     } catch (error) {
       if (error instanceof AppAgentBusy) {
-        reply = Response.json({ code: "app_agent_busy", error: error.message }, {
+        // The platform's message names the plan limit; visitors see this only if the wait runs out.
+        reply = Response.json({ code: "app_agent_busy", error: "Your message didn't send because the assistant is busy. We put it back in the box so you can try again." }, {
           status: 429, headers: { "Retry-After": error.retryAfter ?? "5" },
         });
       } else if (!(error instanceof CamelRunError)) {
@@ -841,6 +842,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
     work: (signal: AbortSignal, visitor: string | null) => Promise<void>,
     fail?: (chat: LiveChat) => LiveChat,
     onChanged?: () => void,
+    onFailed?: () => void,
   ) {
     const signal = lifecycle.current?.signal;
     if (loading || !signal || signal.aborted) return;
@@ -858,6 +860,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
           if (visitor === conversationId.current) await rehydrate.current?.(err.conversationId);
         } else if (visitor === conversationId.current) {
           setChat((prev) => ({ ...(fail ? fail(prev) : prev), error: describe(err) }));
+          onFailed?.();
         }
       }
     })();
@@ -873,6 +876,8 @@ export function useAgentChat(options?: { endpoint?: string }) {
     const text = message.trim();
     const lifecycleAtSend = lifecycle.current;
     const id = crypto.randomUUID();
+    // A send that didn't go through gives its text back, ahead of anything typed since.
+    const restore = () => setDraft((current) => current ? message + "\\n" + current : message);
     await mutate(async (signal, visitor) => {
       if (draft === message) setDraft("");
       setSubmitting("sending");
@@ -890,8 +895,7 @@ export function useAgentChat(options?: { endpoint?: string }) {
         return { ...prev, messages, openRuns: observed || prev.openRuns.includes(runId) ? prev.openRuns : [...prev.openRuns, runId] };
       });
       if (source.current?.readyState !== EventSource.OPEN) reconnect.current?.();
-    }, (prev) => ({ ...prev, messages: prev.messages.filter((m) => m.id !== id) }),
-      () => setDraft((current) => current ? message + "\\n" + current : message));
+    }, (prev) => ({ ...prev, messages: prev.messages.filter((m) => m.id !== id) }), restore, restore);
     if (!lifecycleAtSend?.signal.aborted) setSubmitting(false);
   }
 
@@ -1224,7 +1228,7 @@ export const CHAT_COPY = {
   ],
   placeholder: "Message the assistant",
   thinking: "Thinking",
-  waitingForSlot: "Lots of people are chatting right now. Your message will send in a moment.",
+  waitingForSlot: "The assistant is busy. Keep this page open and your message will send automatically.",
   stopped: "Stopped",
   failed: "The assistant couldn't finish this reply. Please try again.",
   approvalTitle: "Approval needed",
@@ -1503,13 +1507,13 @@ function Composer({ chat, copy, error }: { chat: Chat; copy: typeof CHAT_COPY; e
       >
         {/* Waiting for a free slot is not a failure: a calm status replaces any error from the last attempt. */}
         {chat.waitingForSlot ? (
-          <p role="status" aria-live="polite" className="flex items-start gap-2 text-sm text-balance text-muted-foreground">
+          <p role="status" aria-live="polite" className="flex items-start gap-2 text-sm text-pretty text-muted-foreground">
             <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
             {copy.waitingForSlot}
           </p>
         ) : error ? (
-          <p role="alert" className="flex items-center gap-2 text-sm text-destructive">
-            <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
+          <p role="alert" className="flex items-start gap-2 text-sm text-pretty text-destructive">
+            <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
             {error}
           </p>
         ) : null}

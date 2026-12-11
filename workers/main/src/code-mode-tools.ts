@@ -841,7 +841,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModePassthroughTool(
     "list_projects",
-    "List known projects for this workspace as a nested tree, including descriptions. Top-level rows are source projects; clone projects are nested under each source project's clones[] with cloneCount. Arguments: {}.",
+    "List known projects for this workspace as a nested tree, with each project's id and description. Top-level rows are source projects; clone projects are nested under each source project's clones[] with cloneCount. Arguments: {}.",
   ),
   codeModePassthroughTool(
     "create_project",
@@ -2163,6 +2163,7 @@ function limitSummary(value: string): string {
 
 function projectForAgent(project: WorkspaceProject): Record<string, unknown> {
   return {
+    id: project.id,
     name: project.name,
     description: project.description,
     kind: project.kind,
@@ -2170,6 +2171,7 @@ function projectForAgent(project: WorkspaceProject): Record<string, unknown> {
     defaultVmId: project.defaultVmId,
     cloneSource: project.cloneSource
       ? {
+          id: project.cloneSource.id,
           name: project.cloneSource.name,
           description: project.cloneSource.description,
         }
@@ -2186,6 +2188,7 @@ function projectForAgent(project: WorkspaceProject): Record<string, unknown> {
 
 function projectCloneForAgent(project: WorkspaceProjectCloneSummary): Record<string, unknown> {
   return {
+    id: project.id,
     name: project.name,
     description: project.description,
     backend: "do-r2",

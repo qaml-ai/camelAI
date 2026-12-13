@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { __testing } from "../src/code-mode-tools";
+import type { WorkspaceProject } from "../src/workspace-filesystem-do";
 
 const { CodeModeToolsExecutor } = __testing;
 
@@ -70,5 +71,39 @@ describe("list_deploy_versions pages", () => {
     const last = await listDeployVersions.call(fakeBinding(versions), { script_name: "app-000", offset: 20 });
     expect(last).toMatchObject({ count: 10, offset: 20, next_offset: null });
     expect(last.versions[0].id).toBe("v10");
+  });
+});
+
+describe("list_projects", () => {
+  it("includes ids for projects and their nested clones", async () => {
+    const timestamp = "2026-12-11T00:00:00.000Z";
+    const project: WorkspaceProject = {
+      id: "proj-1",
+      name: "orders",
+      description: "Orders app",
+      defaultVmId: "vm-1",
+      backend: "do-r2",
+      kind: "project",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      cloneCount: 1,
+      clones: [{
+        id: "proj-1-clone",
+        name: "orders-copy",
+        description: "Orders app copy",
+        defaultVmId: "vm-2",
+        backend: "do-r2",
+        clonedFromProjectId: "proj-1",
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      }],
+    };
+    const fake = { workspaceFs: { listProjects: async () => [project] } };
+
+    const result = await CodeModeToolsExecutor.prototype.callTool.call(fake as never, "list_projects", {});
+
+    expect(result).toMatchObject([
+      { id: "proj-1", name: "orders", clones: [{ id: "proj-1-clone", name: "orders-copy" }] },
+    ]);
   });
 });

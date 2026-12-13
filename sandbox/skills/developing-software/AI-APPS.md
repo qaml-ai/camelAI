@@ -84,6 +84,9 @@ const run = await agent.submit(text, { actor: user.id, idempotencyKey: clientMes
 - **Sending while a reply runs**: `submit` queues the message behind the running reply. The template's composer
   shows Stop instead until the reply ends.
 
+When the org reaches its plan’s limit on concurrent runs, starting a run returns HTTP 429
+`app_agent_busy`. Wait the number of seconds in `Retry-After`, then retry with the same `idempotencyKey`.
+
 ## Streaming
 
 `GET /v2/agents/:key/events` with `Accept: text/event-stream` (or `agent.eventStream({ after })`) streams the

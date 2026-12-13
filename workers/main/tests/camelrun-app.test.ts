@@ -1,3 +1,4 @@
+import { env as bindings } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // Load the model catalog during suite setup so the first upsert measures the request itself.
 import "@earendil-works/pi-ai/compat";
@@ -9,6 +10,7 @@ import { DynamicCamelRunService } from "../../dispatcher/src/dynamic/service-pro
 import { invokeBrokeredVirtualService, type DynamicServiceBroker } from "../src/dynamic-service-broker";
 import { createCamelRunAppService } from "../src/camelrun-app-service";
 import { appAgentKeyPrefix } from "../src/camelrun-app-routes";
+import type { AppAgentSlotReservation } from "../src/identity/org/app-agent-run-slots";
 import type { Env } from "../src/types";
 
 const props = { orgId: "org", workspaceId: "ws", appId: "demo--acme" };
@@ -24,6 +26,9 @@ function fixture(appInstanceId?: string | null) {
       billing_plan: "starter",
       billing_credit_grant_total_cents: 225,
     })),
+    reserveAppAgentRunSlot: vi.fn(async (): Promise<AppAgentSlotReservation> => ({ ok: true, slotId: "slot" })),
+    bindAppAgentRunSlot: vi.fn(async () => {}),
+    releaseAppAgentRunSlot: vi.fn(async () => {}),
     getCreditChargeableSpendUsd: vi.fn(async () => 1.5),
     getOpenAiSubscription: vi.fn(async (): Promise<unknown> => null),
     getFreshOpenAiSubscription: vi.fn(async (): Promise<unknown> => null),
@@ -389,11 +394,14 @@ describe("CAMELRUN", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
   it("forces asynchronous queued runs and limits hosted spend to the balance", async () => {
-    const { call, state, upstream } = fixture();
+    const { call, state, upstream, org } = fixture();
     state("hosted");
     upstream.mockResolvedValueOnce(Response.json({ id: "run_real" }));
     const response = await call("POST", "/v2/agents/chat/runs", { wait: true, prompt: "hi", spendLimitUsd: 80 });
     expect(await response.json()).toEqual({ id: "run_real" });
+    expect(org.reserveAppAgentRunSlot).toHaveBeenCalledWith({ appId: props.appId, agentId: "agt_real" });
+    expect(org.bindAppAgentRunSlot).toHaveBeenCalledWith("slot", "run_real");
+    expect(org.releaseAppAgentRunSlot).not.toHaveBeenCalled();
     expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toEqual({
       wait: false,
       prompt: "hi",
@@ -413,6 +421,7 @@ describe("CAMELRUN", () => {
     const info = await org.getInfo();
     org.getInfo.mockResolvedValue({ ...info, billing_status: "enterprise" });
     org.getInfo.mockClear();
+    org.reserveAppAgentRunSlot.mockResolvedValue({ ok: true, slotId: null });
     state(billing);
     upstream.mockResolvedValueOnce(Response.json({}));
     expect(
@@ -426,6 +435,88 @@ describe("CAMELRUN", () => {
     expect(org.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
     if (billing === "byok") expect(org.getInfo).not.toHaveBeenCalled();
   });
+  it("refuses at the org cap before starting a run and reports the active count and limit", async () => {
+    const { org, state, call, observe, upstream } = fixture();
+    state("byok");
+    org.reserveAppAgentRunSlot.mockResolvedValue({ ok: false, active: 3, limit: 3 });
+    const response = await call("POST", "/v2/agents/chat/runs", { prompt: "hi" });
+    expect(response.status).toBe(429);
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(await response.json()).toEqual({ error: { code: "app_agent_busy",
+      message: "This app already has 3 agent replies in progress, the most its plan allows. Try again in a moment." } });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const point = observe.mock.calls.find(([p]) => p.blobs[0] === "app_agent_run_cap")?.[0];
+    expect(point.blobs.slice(2, 5)).toEqual(["app_agents", "run_start", "refused"]);
+    expect(point.blobs.slice(9, 11)).toEqual(["ws", "org"]);
+    expect(point.doubles.slice(3, 5)).toEqual([3, 3]);
+    expect(org.releaseAppAgentRunSlot).not.toHaveBeenCalled();
+  });
+
+  it.each(["refused", "thrown", "malformed", "bind failed"])("releases its reservation when run start is %s", async (failure) => {
+    const { org, state, call, upstream } = fixture();
+    state("byok");
+    if (failure === "thrown") upstream.mockRejectedValueOnce(new Error("upstream unavailable"));
+    if (failure === "refused") upstream.mockResolvedValueOnce(Response.json({}, { status: 400 }));
+    if (failure === "malformed") upstream.mockResolvedValueOnce(Response.json({}));
+    if (failure === "bind failed") {
+      upstream.mockResolvedValueOnce(Response.json({ id: "r" }));
+      org.bindAppAgentRunSlot.mockRejectedValueOnce(new Error("unavailable"));
+    }
+    expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hello" })).status).toBe(failure === "refused" ? 400 : 502);
+    expect(org.releaseAppAgentRunSlot).toHaveBeenCalledWith({ slotId: "slot" });
+  });
+
+  it("releases the slot at the deadline even when the upstream fetch hangs", async () => {
+    const { org, state, env, upstream } = fixture();
+    state("byok");
+    upstream.mockImplementationOnce(() => new Promise(() => {}));
+    const service = createCamelRunAppService({ env, props }, 50);
+    const response = await service.fetch(new Request("https://app/v2/agents/chat/runs", { method: "POST", body: "{}" }));
+    expect(response.status).toBe(504);
+    expect(org.releaseAppAgentRunSlot).toHaveBeenCalledWith({ slotId: "slot" });
+  });
+
+  it("releases a late reservation when the caller aborts before admission returns", async () => {
+    const { org, state, env, upstream } = fixture();
+    state("byok");
+    let finish!: (value: AppAgentSlotReservation) => void;
+    let started!: () => void;
+    const reserving = new Promise<void>(resolve => { started = resolve; });
+    org.reserveAppAgentRunSlot.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; started(); }));
+    const controller = new AbortController();
+    const service = createCamelRunAppService({ env, props });
+    const response = service.fetch(new Request("https://app/v2/agents/chat/runs", {
+      method: "POST", body: "{}", signal: controller.signal,
+    }));
+    await reserving;
+    controller.abort();
+    expect((await response).ok).toBe(false);
+    finish({ ok: true, slotId: "late-slot" });
+    await vi.waitFor(() => expect(org.releaseAppAgentRunSlot).toHaveBeenCalledWith({ slotId: "late-slot" }));
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("admits runs beyond a full starter plan as soon as the org becomes enterprise", async () => {
+    const { env, state, upstream, call } = fixture();
+    env.ORG = (bindings as unknown as Env).ORG;
+    const org = env.ORG.get(env.ORG.idFromName(props.orgId));
+    await org.createOrg(props.orgId, "Run cap", "owner");
+    await org.updateBillingState({ billing_status: "active", billing_plan: "starter" });
+    for (let i = 0; i < 3; i++) {
+      state("byok");
+      upstream.mockResolvedValueOnce(Response.json({ id: "r" + i }));
+      expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hi" })).status).toBe(200);
+    }
+    state("byok");
+    expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hi" })).status).toBe(429);
+    await org.updateBillingState({ billing_status: "enterprise" });
+    for (let i = 3; i < 8; i++) {
+      state("byok");
+      upstream.mockResolvedValueOnce(Response.json({ id: "r" + i }));
+      expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hi" })).status).toBe(200);
+    }
+  });
+
   it("reports the shared credit refusal and passes a missing agent through", async () => {
     const { call, org, state, upstream } = fixture();
     state("hosted");
@@ -452,13 +543,14 @@ describe("CAMELRUN", () => {
     { actor: "" },
     { spendLimitUsd: -1 },
   ])("refuses run field %j", async (body) => {
-    const { call, state, upstream } = fixture();
+    const { call, state, upstream, org } = fixture();
     state("hosted");
     expect((await call("POST", "/v2/agents/chat/runs", body)).status).toBe(400);
+    expect(org.reserveAppAgentRunSlot).not.toHaveBeenCalled();
     expect(upstream.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
   it.each([props.appId, `${props.appId}@another`])("refuses scoped runs and forks for stored app %j", async (stored) => {
-    const { call, state, upstream } = fixture(instance);
+    const { call, state, upstream, org } = fixture(instance);
     for (const action of ["runs", "fork"]) {
       state("hosted", stored);
       const response = await call("POST", "/v2/agents/chat/" + action, action === "fork" ? { key: "child" } : { prompt: "hi" });
@@ -466,9 +558,10 @@ describe("CAMELRUN", () => {
       expect(await response.json()).toMatchObject({ error: { code: "agent_scope_mismatch" } });
     }
     expect(upstream.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "GET"]);
+    expect(org.reserveAppAgentRunSlot).not.toHaveBeenCalled();
   });
   it.each([undefined, instance])("forks with the new key throughout for instance %j and answers inputs without waiting", async appInstanceId => {
-    const { call, state, upstream } = fixture(appInstanceId);
+    const { call, state, upstream, org } = fixture(appInstanceId);
     const childKey = (appInstanceId ? `capp.demo--acme@${instance}.` : prefix) + "child";
     state("byok");
     upstream.mockResolvedValueOnce(
@@ -485,6 +578,7 @@ describe("CAMELRUN", () => {
     });
     upstream.mockResolvedValueOnce(Response.json({}));
     await call("POST", "/v2/agents/chat/inputs/in_1", { approved: true, wait: true });
+    expect(org.reserveAppAgentRunSlot).not.toHaveBeenCalled();
     expect(JSON.parse(String(upstream.mock.calls[2][1]?.body))).toEqual({
       approved: true,
       wait: false,

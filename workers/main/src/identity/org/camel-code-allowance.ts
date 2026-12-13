@@ -4,7 +4,7 @@ import {
   type CamelCodeAllowanceSnapshot,
   type CamelCodeAllowanceRecovery,
 } from "../../../../../src/lib/camel-code-allowance";
-import { utcDayKey } from "../../../../../src/lib/capability-allowances";
+import { utcDayKey } from "../../../../../src/lib/utc-day";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 

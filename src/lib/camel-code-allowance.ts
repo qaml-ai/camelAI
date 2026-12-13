@@ -4,7 +4,7 @@ import {
   getOrgBillingPlan,
   getOrgSeatCount,
 } from "./billing-plans";
-import { nextUtcDayStart } from "./capability-allowances";
+import { nextUtcDayStart } from "./utc-day";
 
 export interface CamelCodeAllowanceRecovery {
   kind: "free" | "switch_model" | "buy_credits" | "payment_required";

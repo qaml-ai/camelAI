@@ -11,8 +11,9 @@
 	"compatibility_date": "2026-07-13",
 	"compatibility_flags": ["nodejs_compat"],
 	"vars": {
-		// Serve custom domains not yet in the CustomDomainHostDO registry; set "enforce" once the registry backfill has run.
-		"CUSTOM_DOMAIN_REGISTRY_MODE": "legacy",
+		// Serve only custom domains the CustomDomainHostDO registry owns. Staging's registry check ran 2026-12-14
+		// (no custom-domain mappings or assignments, so nothing to seed); "legacy" would serve unregistered mappings again.
+		"CUSTOM_DOMAIN_REGISTRY_MODE": "enforce",
 		// Integration key ring write kid (src/lib/integration-crypto.ts). Empty = legacy
 		// sealing. Set only after INTEGRATION_KEYRING is on every dispatcher AND main.
 		"INTEGRATION_KEY_PRIMARY": "",

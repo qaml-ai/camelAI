@@ -26,8 +26,9 @@
 		}
 	},
 	"vars": {
-		// Serve custom domains not yet in the CustomDomainHostDO registry; set "enforce" once the registry backfill has run.
-		"CUSTOM_DOMAIN_REGISTRY_MODE": "legacy",
+		// Serve only custom domains the CustomDomainHostDO registry owns. Production's registry backfill ran 2026-12-14
+		// (every routed hostname seeded); "legacy" would serve unregistered mappings again.
+		"CUSTOM_DOMAIN_REGISTRY_MODE": "enforce",
 		// Integration key ring write kid (src/lib/integration-crypto.ts). Empty = legacy
 		// sealing. Set only after INTEGRATION_KEYRING is on every dispatcher AND main.
 		"INTEGRATION_KEY_PRIMARY": "k2026a",

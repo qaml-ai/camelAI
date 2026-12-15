@@ -662,13 +662,7 @@ export const HTTP_REQUEST_DEFAULT_MAX_CHARACTERS = CODE_MODE_DEFAULT_MAX_OUTPUT_
 export const HTTP_REQUEST_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 const MOVE_ENDPOINT_PARAMETERS = Type.Object({
-  location: Type.Union([
-    Type.Literal("workspace"),
-    Type.Literal("project"),
-    Type.Literal("r2"),
-  ], {
-    description: "Required filesystem location: workspace, project, or r2.",
-  }),
+  location: FILE_LOCATION_PARAMETER,
   path: Type.String({
     description: "Path at that location. R2 paths must be uploads/<path>, outputs/<path>, or tmp/<path> with no leading slash.",
   }),
@@ -771,10 +765,11 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ...CODE_MODE_CONTAINER_TOOL_DEFINITIONS,
   codeModeTool(
     "move",
-    "Transfer files between any two explicit locations: workspace, project, or r2. Copies by default and overwrites the destination. Use deleteSource: true only when you intentionally want a destructive move after a successful copy. Arguments: { source: { location, path, project? }, destination: { location, path, project?, content_type? }, deleteSource? }.",
+    "Copy files between workspace, project, or r2 locations, overwriting the destination. Keeps the source by default or with copy: true. To move instead, pass deleteSource: true without copy. Arguments: { source: { location, path, project? }, destination: { location, path, project?, content_type? }, copy?, deleteSource? }.",
     Type.Object({
       source: MOVE_ENDPOINT_PARAMETERS,
       destination: MOVE_ENDPOINT_PARAMETERS,
+      copy: Type.Optional(Type.Literal(true)),
       deleteSource: Type.Optional(Type.Boolean({
         description: "Delete the source after all destination writes succeed. Defaults to false.",
       })),
@@ -783,12 +778,14 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "import_file",
-    "Save a file from this conversation's scratch space (/workspace) into the camelAI workspace, only when the user asks to keep it. Pass the scratch file as source: { \"$file\": \"/workspace/...\" } (the runtime fills in a link), and where to save it as destination: { location, path, project? }. Arguments: { source, destination }.",
+    'Copy a file to destination: { location, path, project? }, keeping the source. For conversation scratch files, pass source: { "$file": "/workspace/<path>" } only when the user asks to keep the file. For workspace, project or r2 files, pass source: { location, path, project? } as in move.',
     Type.Object({
-      source: Type.String({
-        format: "uri",
-        description: "The scratch file, as { \"$file\": \"/workspace/<path>\" }; the runtime replaces it with a link to the file.",
-      }),
+      // Keep the URI marker for runtimes that replace $file with a signed link.
+      source: Type.Union([
+        Type.String(),
+        Type.Object({ $file: Type.String() }, { additionalProperties: false }),
+        MOVE_ENDPOINT_PARAMETERS,
+      ], { format: "uri" }),
       destination: MOVE_ENDPOINT_PARAMETERS,
     }, { additionalProperties: false }),
     { category: "workspace", sideEffect: true },
@@ -3321,6 +3318,9 @@ class CodeModeToolsExecutor {
     const source = this.normalizeMoveEndpoint(args.source, "source");
     const destination = this.normalizeMoveEndpoint(args.destination, "destination");
     const deleteSource = args.deleteSource === true || args.delete_source === true;
+    if (args.copy === true && deleteSource) {
+      throw new Error("copy: true and deleteSource: true cannot be used together");
+    }
     if (deleteSource && source.location === "r2") {
       const sourceTarget = this.resolveCodeModeR2Path(source as unknown as Record<string, unknown>, { allowDirectory: true });
       if (sourceTarget.mount === "uploads") throw new Error("uploads/ is read-only");
@@ -3426,19 +3426,17 @@ class CodeModeToolsExecutor {
     };
   }
 
-  /**
-   * import_file: copy a runtime thread's scratch file into the workspace. The
-   * runtime turns the model's `{"$file": "/workspace/..."}` into a signed link
-   * to that file (its /v1/links route), the only source this reads. The hosted
-   * runtime answers at two names and links at its public one, which may not be
-   * AGENT_RUNTIME_URL: a link at either is read through AGENT_RUNTIME_URL.
-   */
   private async importFile(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const source = args.source;
+    if (source && typeof source === "object" && "location" in source) {
+      if ("$file" in source) throw new Error("Specify either a scratch $file or a source location");
+      return this.moveFile({ source, destination: args.destination });
+    }
     const destination = this.normalizeMoveEndpoint(args.destination, "destination");
     if (destination.location === "r2") {
       this.resolveCodeModeR2Path(destination as unknown as Record<string, unknown>, { requireWritable: true });
     }
-    const response = await this.readRuntimeImportSource(args.source);
+    const response = await this.readRuntimeImportSource(source);
     if (!response.ok) {
       await response.body?.cancel();
       throw new Error(`Could not read the scratch file (HTTP ${response.status}); its link may have expired, so pass { "$file": … } again`);

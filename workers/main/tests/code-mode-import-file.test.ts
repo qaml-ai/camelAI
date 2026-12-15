@@ -1,9 +1,9 @@
 /**
- * import_file: copy a runtime thread's scratch file (/workspace/...) into the
- * camelAI workspace. The runtime fills the `source` of a `{"$file": path}`
- * argument with a signed link to that file; the tool reads only such links.
+ * Scratch imports accept a thread's $file reference or a signed runtime link.
+ * Project exports exercise the real filesystem and R2 in project-code-access-do.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Value } from "typebox/value";
 import { CODE_MODE_TOOL_DEFINITIONS, __testing } from "../src/code-mode-tools";
 import { agentMcpTools } from "../src/routes/agent-mcp";
 
@@ -56,6 +56,15 @@ describe("import_file", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(writes).toEqual([{ destination: expect.objectContaining({ location: "r2", path: "outputs/data.csv" }), path: "outputs/data.csv", bytes: "a,b\n1,2\n", contentType: "text/csv" }]);
     expect(result).toMatchObject({ details: { destination: { location: "r2", path: "outputs/data.csv" }, bytes: 8 } });
+  });
+
+  it("accepts a scratch reference or its signed link and rejects mixed sources", () => {
+    const schema = agentMcpTools().find(tool => tool.name === "import_file")!.inputSchema;
+    const destination = { location: "workspace", path: "/report.csv" };
+    const source = { $file: "/workspace/report.csv" };
+    expect(Value.Check(schema, { source, destination })).toBe(true);
+    expect(Value.Check(schema, { source: `${RUNTIME}/v1/links/tok/report.csv`, destination })).toBe(true);
+    expect(Value.Check(schema, { source: { ...source, ...destination }, destination })).toBe(false);
   });
 
   it("reads only the runtime's signed links", async () => {

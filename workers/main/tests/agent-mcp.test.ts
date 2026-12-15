@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { Check } from "typebox/value";
 import { testRuntime, type TestIdentity } from "@camelai/run/testing";
 
 import { AGENT_MCP_TOOL_NAMES, agentMcpHandler, type ToolsFactory } from "../src/routes/agent-mcp";
@@ -164,6 +165,16 @@ describe("agent MCP", () => {
     expect(names.indexOf("run_notebook")).toBeLessThan(64);
     expect(new Set(names)).toEqual(AGENT_MCP_TOOL_NAMES);
     for (const tool of body.result.tools) expect(tool.inputSchema.type).toBe("object");
+    const invoke = body.result.tools.find((tool) => tool.name === "connections_invoke")!.inputSchema;
+    expect(invoke).toMatchObject({ properties: {
+      method: { type: "string", description: expect.any(String) },
+      tool: { type: "string", description: expect.stringContaining("method") },
+    } });
+    const args = { connection: "ERP", input: {} };
+    expect(Check(invoke, { ...args, method: "query" })).toBe(true);
+    expect(Check(invoke, { ...args, tool: "list_dataset_ids" })).toBe(true);
+    expect(Check(invoke, { ...args, method: "query", tool: "query" })).toBe(true);
+    expect(Check(invoke, args)).toBe(false);
     const exposure = (name: string) => body.result.tools.find((tool) => tool.name === name)?._meta["agent-runtime/exposure"];
     // Tools that wait on the user cannot run in js_exec; long builds stay direct too.
     expect(exposure("delete_app")).toBe("direct");

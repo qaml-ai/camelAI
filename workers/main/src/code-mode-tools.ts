@@ -1502,15 +1502,16 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "connections_invoke",
-    "Call one method of a workspace connection, exactly like connections[alias][method](input) in js_exec. List method names and input schemas with connections_find or connections_methods. Custom API connections expose `fetch`, which injects the stored credentials: input { input: '/path or URL', init: { method?, headers?, body? } }. Arguments: { connection, method, input? }.",
+    "Call one method of a workspace connection, exactly like connections[alias][method](input) in js_exec. List method names and input schemas with connections_find or connections_methods. Custom API connections expose `fetch`, which injects the stored credentials: input { input: '/path or URL', init: { method?, headers?, body? } }. Arguments: { connection, method, input? }. Use `method` or its alias `tool`. If supplied together, they must match.",
     Type.Object({
       connection: Type.String({ description: "Connection alias, id, or name." }),
-      method: Type.String({ description: "Method name from the connection's method catalog." }),
+      method: Type.Optional(Type.String({ description: "Method name or MCP tool name from the connection's method catalog." })),
+      tool: Type.Optional(Type.String({ description: "Alias for method, e.g. a tool name from connections_tools." })),
       input: Type.Optional(Type.Object({}, {
         additionalProperties: true,
         description: "Method input matching the method's input schema.",
       })),
-    }),
+    }, { anyOf: [{ required: ["method"] }, { required: ["tool"] }] }),
     {
       category: "connections",
       sideEffect: true,
@@ -2347,11 +2348,16 @@ class CodeModeToolsExecutor {
       testConnectionMethodEntry(binding.env, binding.connectionsContext, binding.connectionQuery(args)),
     connections_verify: (binding, args) =>
       verifyConnection(binding.env, binding.connectionsContext, binding.connectionQuery(args)),
-    connections_invoke: (binding, args) => invokeConnectionMethod(binding.env, binding.connectionsContext, {
-      connection: typeof args.connection === "string" ? args.connection : "",
-      method: typeof args.method === "string" ? args.method : undefined,
-      input: args.input,
-    }),
+    connections_invoke: (binding, { connection, tool, method = tool, input }) => {
+      if (tool !== undefined && method !== tool) {
+        throw new Error("method and tool must match when both are supplied");
+      }
+      return invokeConnectionMethod(binding.env, binding.connectionsContext, {
+        connection: typeof connection === "string" ? connection : "",
+        method: typeof method === "string" ? method : undefined,
+        input,
+      });
+    },
     connections_query: (binding, args) => {
       const { connection, toolUseId: _toolUseId, ...input } = args;
       if (typeof connection !== "string" || !connection.trim()) throw new Error("connection is required");

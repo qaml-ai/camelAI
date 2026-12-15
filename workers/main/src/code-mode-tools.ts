@@ -98,6 +98,7 @@ import {
   type SandboxExecDeadline,
 } from "./sandbox-exec-deadline";
 import type { ProjectScaffoldResult } from "./project-scaffold";
+import { browserActionParameters, parseBrowserAction } from "./browser-action";
 import { appBrowserSessionEngine, connectAppBrowserSession, launchAppBrowserSession, resolveAppBrowserEngine } from "./app-browser-binding";
 import { AUDIO_TRANSCRIPTION_MAX_BYTES, transcribeAudioBytes, type AudioTranscriptionAiBinding } from "./audio-transcription";
 import type { GenerateImageOptions, GenerateImageResult } from "./generate-image";
@@ -654,32 +655,7 @@ const FILE_LOCATION_PARAMETER = Type.Union([
   description: "Required filesystem location: workspace, project, or r2.",
 });
 
-/** Methods a browser_launch session answers; the env.BROWSER facade mirrors this list. */
-export const BROWSER_SESSION_METHODS = [
-  "goto",
-  "click",
-  "fill",
-  "type",
-  "press",
-  "select",
-  "hover",
-  "waitForSelector",
-  "waitForText",
-  "waitForFunction",
-  "waitForTimeout",
-  "evaluate",
-  "textContent",
-  "hasText",
-  "getAttribute",
-  "count",
-  "exists",
-  "content",
-  "url",
-  "title",
-  "screenshot",
-  "logs",
-  "close",
-] as const;
+export { BROWSER_SESSION_METHODS } from "./browser-action";
 
 export const HTTP_REQUEST_DEFAULT_MAX_CHARACTERS = CODE_MODE_DEFAULT_MAX_OUTPUT_CHARACTERS;
 /** Response bytes http_request reads before truncating (the body is buffered). */
@@ -874,10 +850,11 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "add_dependency",
-    "Add one npm registry dependency to a DO-backed project with the platform dependency pipeline. This runs a fixed bun add command and persists package.json plus bun.lock back to project storage. Arguments: { project, dependency, dev? }.",
+    "Add one or more npm registry specs to a DO-backed project in one bun add and persist package.json and bun.lock. Pass { project, packages: string[], dev? } or { project, dependency: string | string[], dev? }.",
     Type.Object({
       project: Type.String(),
-      dependency: Type.String(),
+      dependency: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String(), { minItems: 1 })])),
+      packages: Type.Optional(Type.Array(Type.String(), { minItems: 1 })),
       dev: Type.Optional(Type.Boolean()),
     }, { additionalProperties: false }),
     { category: "workspace", sideEffect: true },
@@ -1556,13 +1533,8 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "browser_action",
-    "Run one Playwright-style method on a browser_launch session. args is the method's positional argument list, e.g. click [\"button.submit\"], fill [\"#email\", \"a@b.com\"], waitForText [\"Saved\", { timeoutMs: 5000 }], evaluate [\"document.title\"], textContent [] (visible body text), content [{ selector?, maxChars? }], screenshot [{ fullPage? }], logs [] (console, page errors, failed requests). Call method close when done. Arguments: { session_id, script_name, method, args? }.",
-    Type.Object({
-      session_id: Type.String({ description: "sessionId returned by browser_launch." }),
-      script_name: Type.String({ description: "The script_name the session was launched with." }),
-      method: Type.Union(BROWSER_SESSION_METHODS.map((method) => Type.Literal(method))),
-      args: Type.Optional(Type.Array(Type.Unknown(), { description: "Positional arguments for the method." })),
-    }),
+    'Run one Playwright-style method on a browser_launch session. script_name is optional and defaults to the app recorded at launch. Pass positional args, e.g. { session_id, method: "click", args: ["button.submit"] }, or named fields, e.g. { session_id, method: "waitForText", text: "Saved", timeoutMs: 5000 }. Call close when done.',
+    browserActionParameters,
     { category: "apps", sideEffect: true },
   ),
   codeModeTool(
@@ -4967,11 +4939,17 @@ class CodeModeToolsExecutor {
   }
 
   private async addDependency(args: Record<string, unknown>): Promise<unknown> {
+    const dependency = args.packages ?? args.dependency;
+    if (args.packages !== undefined && (args.dependency !== undefined || !Array.isArray(args.packages))) {
+      throw new Error("Pass either dependency or an array of packages");
+    }
+    if ((typeof dependency !== "string" && !Array.isArray(dependency)) || !dependency.length) {
+      throw new Error("Expected at least one npm spec in dependency or packages");
+    }
     const gate = this.projectBuildReadinessGate("add_dependency");
     const deadline = this.sandboxExecDeadline("add_dependency", undefined, PROJECT_BUILD_EXEC_LIMITS);
     return gate.annotate(await withProjectBuildServiceErrorMapping("add_dependency", async () => {
       const project = await this.resolveDoBackedProjectForAction(args, "add_dependency");
-      const dependency = typeof args.dependency === "string" ? args.dependency : "";
       const sandbox = this.projectBuildSandbox();
       // Cold-boot waiting is charged to the GATE's own 240s budget, not to the
       // install's: a container that has to wake first must not hand the install
@@ -5040,10 +5018,6 @@ class CodeModeToolsExecutor {
     };
   }
 
-  private browserMethodAllowlist(): Set<string> {
-    return new Set<string>(BROWSER_SESSION_METHODS);
-  }
-
   private async browserLaunch(args: Record<string, unknown>): Promise<unknown> {
     const session = await launchAppBrowserSession(this.env, {
       orgId: this.ctx.props.orgId,
@@ -5065,28 +5039,16 @@ class CodeModeToolsExecutor {
   }
 
   private async browserAction(args: Record<string, unknown>): Promise<unknown> {
-    const rawSessionId = typeof args.sessionId === "string" ? args.sessionId : args.session_id;
-    const sessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
-    if (!sessionId) throw new Error("session_id is required");
-    const scriptName = typeof args.scriptName === "string"
-      ? args.scriptName
-      : typeof args.script_name === "string"
-        ? args.script_name
-        : "";
-    const method = typeof args.method === "string" ? args.method.trim() : "";
-    if (!this.browserMethodAllowlist().has(method)) {
-      throw new Error(`Unsupported browser session method: ${method || "(empty)"}`);
-    }
+    const { connection, method, methodArgs } = parseBrowserAction(args);
     const session = await connectAppBrowserSession(this.env, {
       orgId: this.ctx.props.orgId,
       workspaceId: this.ctx.props.workspaceId,
-    }, { sessionId, scriptName });
+    }, connection);
     try {
-      const callable = (session as unknown as Record<string, (...methodArgs: unknown[]) => Promise<unknown>>)[method];
+      const callable = session[method] as (...methodArgs: unknown[]) => Promise<unknown>;
       if (typeof callable !== "function") {
         throw new Error(`Browser session method is not callable: ${method}`);
       }
-      const methodArgs = Array.isArray(args.args) ? args.args : [];
       return await callable.apply(session, methodArgs);
     } finally {
       if (method === "close") {

@@ -20,20 +20,23 @@ async function freshOrg() {
 }
 
 describe('OrgDO browser-session registry', () => {
-  it('keeps the launch viewport and engine for reconnects, scoped to the workspace', async () => {
+  it('keeps the launch app, viewport and engine for reconnects, scoped to the workspace', async () => {
     const { orgStub, workspaceId } = await freshOrg();
     await orgStub.recordBrowserSession(workspaceId, 'mobile', {
+      scriptName: 'mobile-app',
       viewportWidth: 390,
       viewportHeight: 844,
       engine: 'kitesurf',
     });
     await orgStub.recordBrowserSession(workspaceId, 'legacy');
     expect(await orgStub.getBrowserSession(workspaceId, 'mobile')).toEqual({
+      scriptName: 'mobile-app',
       viewportWidth: 390,
       viewportHeight: 844,
       engine: 'kitesurf',
     });
     expect(await orgStub.getBrowserSession(workspaceId, 'legacy')).toEqual({
+      scriptName: null,
       viewportWidth: null,
       viewportHeight: null,
       engine: null,
@@ -53,15 +56,19 @@ describe('OrgDO browser-session registry', () => {
         workspace_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
       )`);
+      sql.exec("INSERT INTO workspace_browser_sessions VALUES ('before-upgrade', ?, 1)", workspaceId);
     });
     await evictDurableObject(orgStub);
 
+    expect(await orgStub.getBrowserSession(workspaceId, 'before-upgrade')).toMatchObject({ scriptName: null });
     await orgStub.recordBrowserSession(workspaceId, 'after-upgrade', {
+      scriptName: 'dashboard',
       viewportWidth: 390,
       viewportHeight: 844,
       engine: 'chromium',
     });
     expect(await orgStub.getBrowserSession(workspaceId, 'after-upgrade')).toEqual({
+      scriptName: 'dashboard',
       viewportWidth: 390,
       viewportHeight: 844,
       engine: 'chromium',

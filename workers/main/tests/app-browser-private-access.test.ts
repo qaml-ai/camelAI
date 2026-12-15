@@ -312,7 +312,7 @@ describe('agent browser sessions on private apps', () => {
 
     expect(recordedSessions).toEqual([{
       sessionId: 'remote-session-1',
-      details: { viewportWidth: 390, viewportHeight: 844, engine: 'kitesurf' },
+      details: { scriptName: 'private-app', viewportWidth: 390, viewportHeight: 844, engine: 'kitesurf' },
     }]);
   });
 
@@ -393,7 +393,48 @@ describe('agent browser sessions on private apps', () => {
     expect(appBrowserSessionEngine(session)).toBe('kitesurf');
   });
 
-  it('refreshes the preview cookie and restores the launch viewport on every reconnect', async () => {
+  it('reconnects using just the session ID even after navigation away from the launch app', async () => {
+    const { env, orgStub } = appEnv({ recorded: { scriptName: 'private-app', engine: 'kitesurf' } });
+    const fake = fakeBrowser();
+    fake.state.url = 'https://example.org/redirect';
+    puppeteerMock.connect.mockResolvedValue(fake.browser);
+
+    const session = await connectAppBrowserSession(env as never, CONTEXT, { sessionId: 'remote-session-1' });
+    expect(orgStub.getBrowserSession).toHaveBeenCalledWith(WORKSPACE_ID, 'remote-session-1');
+    expect(orgStub.getWorkerScript).toHaveBeenCalledWith('private-app');
+    await session.goto('/settings');
+    expect(fake.state.gotoUrls).toEqual([`https://private-app-${ORG_SLUG}.camelai.app/settings`]);
+    await session.disconnect();
+  });
+
+  it('requires an explicit script_name for legacy sessions with no recorded app', async () => {
+    const { env } = appEnv({ recorded: { scriptName: null } });
+    await expect(connectAppBrowserSession(env as never, CONTEXT, {
+      sessionId: 'remote-session-1',
+    })).rejects.toThrow('script_name');
+    expect(puppeteerMock.connect).not.toHaveBeenCalled();
+  });
+
+  it('rejects a script_name that conflicts with the recorded launch app', async () => {
+    const { env } = appEnv({ recorded: { scriptName: 'another-app' } });
+    await expect(connectAppBrowserSession(env as never, CONTEXT, {
+      sessionId: 'remote-session-1',
+      scriptName: 'private-app',
+    })).rejects.toThrow('script_name does not match');
+    expect(puppeteerMock.connect).not.toHaveBeenCalled();
+  });
+
+  it('rechecks that the recorded app still belongs to the session workspace', async () => {
+    const { env, orgStub } = appEnv({ recorded: { scriptName: 'private-app' } });
+    const [script] = await orgStub.listWorkerScriptsByWorkspace();
+    orgStub.getWorkerScript.mockResolvedValue({ ...script, workspace_id: 'other-workspace' });
+    await expect(connectAppBrowserSession(env as never, CONTEXT, {
+      sessionId: 'remote-session-1',
+    })).rejects.toThrow('is not in this workspace');
+    expect(puppeteerMock.connect).not.toHaveBeenCalled();
+  });
+
+  it('uses the explicit app on legacy sessions, refreshes the preview cookie and restores the launch viewport', async () => {
     const { env } = appEnv();
     const fake = fakeBrowser();
     fake.state.url = `https://private-app-${ORG_SLUG}.camelai.app/settings`;

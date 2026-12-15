@@ -21,7 +21,7 @@ export interface ProjectDependencyResult {
   success: boolean;
   projectId: string;
   workdir: string;
-  dependency: string;
+  dependency: string | string[];
   dev: boolean;
   stdout: string;
   stderr: string;

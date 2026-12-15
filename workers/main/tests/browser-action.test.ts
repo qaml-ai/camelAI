@@ -1,0 +1,97 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Check } from "typebox/value";
+import { connectAppBrowserSession } from "../src/app-browser-binding";
+import { agentMcpTools } from "../src/routes/agent-mcp";
+import { __testing } from "../src/code-mode-tools";
+
+vi.mock("../src/app-browser-binding", async (original) => ({
+  ...await original<typeof import("../src/app-browser-binding")>(),
+  connectAppBrowserSession: vi.fn(),
+}));
+
+const props = { orgId: "org1", workspaceId: "ws1" };
+const executor = new __testing.CodeModeToolsExecutor({} as never, { props } as never);
+const schema = agentMcpTools().find(tool => tool.name === "browser_action")!.inputSchema;
+const connect = vi.mocked(connectAppBrowserSession);
+
+describe("browser_action", () => {
+  beforeEach(() => { connect.mockReset(); });
+
+  it.each<[string, Record<string, unknown>, unknown[]]>([
+    ["waitForText", { text: "Download PDF" }, ["Download PDF"]],
+    ["click", { selector: ".bdash-download-button" }, [".bdash-download-button"]],
+    ["waitForTimeout", { ms: 3000 }, [3000]],
+    ["logs", {}, []],
+    ["screenshot", {}, []],
+    ["close", {}, []],
+    ["waitForTimeout", { timeout: 0 }, [0]],
+    ["waitForTimeout", { timeoutMs: 50 }, [50]],
+    ["waitForText", { text: "Saved", timeoutMs: 200 }, ["Saved", { timeoutMs: 200 }]],
+    ["fill", { selector: "input", value: "" }, ["input", ""]],
+    ["fill", { selector: "input", text: "hi" }, ["input", "hi"]],
+    ["type", { selector: "input", text: "hi", timeoutMs: 400 }, ["input", "hi", { timeoutMs: 400 }]],
+    ["type", { selector: "input", value: "x" }, ["input", "x"]],
+    ["goto", { url: "/download" }, ["/download"]],
+    ["goto", { path: "/" }, ["/"]],
+    ["press", { key: "Enter" }, ["Enter"]],
+    ["press", { key: "Enter", selector: "input" }, ["Enter", { selector: "input" }]],
+    ["select", { selector: "select", values: ["a", "b"] }, ["select", ["a", "b"]]],
+    ["hover", { selector: "a" }, ["a"]],
+    ["waitForSelector", { selector: "p", hidden: true, timeoutMs: 300 }, ["p", { hidden: true, timeoutMs: 300 }]],
+    ["waitForFunction", { expression: "window.ready" }, ["window.ready"]],
+    ["evaluate", { script: "1 + 1" }, ["1 + 1"]],
+    ["evaluate", { expression: "document.title" }, ["document.title"]],
+    ["textContent", {}, []],
+    ["textContent", { timeoutMs: 500 }, [undefined, { timeoutMs: 500 }]],
+    ["textContent", { selector: "main" }, ["main"]],
+    ["hasText", { text: "Hi", selector: "h1" }, ["Hi", { selector: "h1" }]],
+    ["getAttribute", { selector: "a", attribute: "href" }, ["a", "href"]],
+    ["count", { selector: "li" }, ["li"]],
+    ["exists", { selector: "li" }, ["li"]],
+    ["content", { selector: "div", maxChars: 10 }, [{ selector: "div", maxChars: 10 }]],
+    ["screenshot", { fullPage: false }, [{ fullPage: false }]],
+    ["url", {}, []],
+    ["title", {}, []],
+  ])("accepts %s %j through the published schema and dispatches positionally", async (method, fields, expected) => {
+    const invoke = vi.fn(async () => "result");
+    const disconnect = vi.fn(async () => {});
+    connect.mockResolvedValue({ [method]: invoke, disconnect } as never);
+    const input = { session_id: "s", method, ...fields };
+    expect(Check(schema, input)).toBe(true);
+    await expect(executor.callTool("browser_action", input)).resolves.toBe("result");
+    expect(connect).toHaveBeenCalledWith({}, props, { sessionId: "s", scriptName: undefined });
+    expect(invoke).toHaveBeenCalledWith(...expected);
+    expect(disconnect).toHaveBeenCalledTimes(method === "close" ? 0 : 1);
+  });
+
+  it("accepts camelCase identifiers and keeps explicit args ahead of named fields", async () => {
+    const click = vi.fn(async () => ({}));
+    connect.mockResolvedValue({ click, disconnect: async () => {} } as never);
+    const input = { sessionId: "s", scriptName: "app", method: "click", args: ["a", { timeoutMs: 100 }], selector: "b" };
+    expect(Check(schema, input)).toBe(true);
+    await executor.callTool("browser_action", input);
+    expect(connect).toHaveBeenCalledWith({}, props, { sessionId: "s", scriptName: "app" });
+    expect(click).toHaveBeenCalledWith("a", { timeoutMs: 100 });
+  });
+
+  it.each([
+    [{ method: "click", selector: "a", text: "wrong" }, /text.*Expected .*click.*selector/],
+    [{ method: "fill", selector: "input" }, /Expected .*fill.*value\|text/],
+    [{ method: "waitForTimeout", timeout: 1, ms: 5 }, /Expected .*ms\|timeoutMs\|timeout/],
+    [{ method: "screenshot", fullPage: "true" }, /Expected .*fullPage/],
+    [{ method: "close", force: true }, /force.*Expected .*close/],
+    [{ method: "click", args: [] }, /Missing positional arguments.*Expected .*selector/],
+    [{ method: "click", args: [{ selector: "a" }] }, /Expected .*positional args: \[selector/],
+    [{ method: "press", key: "Esc", timeoutMs: 200 }, /Expected .*selector/],
+    [{ method: "logs", args: {} }, /args must be an array.*Expected/],
+    [{ method: "constructor" }, /Expected .*Supported methods/],
+  ] as const)("rejects %j with the expected shape before reconnecting", async (input, error) => {
+    await expect(executor.callTool("browser_action", { session_id: "s", ...input })).rejects.toThrow(error);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("requires a session identifier even though either spelling is valid", async () => {
+    await expect(executor.callTool("browser_action", { method: "logs" })).rejects.toThrow(/Expected .*session_id/);
+    expect(connect).not.toHaveBeenCalled();
+  });
+});

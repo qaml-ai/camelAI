@@ -165,7 +165,7 @@ export async function runProjectBuild(input: {
 
 export async function runProjectAddDependency(input: {
   projectId: string;
-  dependency: string;
+  dependency: string | string[];
   dev?: boolean;
   files: ProjectBuildFileStore;
   sandbox: ProjectBuildSandboxLike;
@@ -173,7 +173,10 @@ export async function runProjectAddDependency(input: {
   const startedAt = Date.now();
   const projectId = normalizeProjectBuildId(input.projectId);
   const workdir = `${PROJECT_BUILD_ROOT}/${projectId}`;
-  const dependency = normalizeDependencySpec(input.dependency);
+  const specs = Array.isArray(input.dependency) ? input.dependency : [input.dependency];
+  if (!specs.length) throw new Error("Expected at least one npm package spec");
+  const packages = Array.from(specs, normalizeDependencySpec);
+  const dependency = packages.length === 1 ? packages[0] : packages;
   const dev = input.dev === true;
   const sourceCollection = await collectProjectSourceFiles(input.files, { sandbox: input.sandbox, workdir });
   const sourceFiles = sourceCollection.validationFiles;
@@ -208,7 +211,7 @@ export async function runProjectAddDependency(input: {
     };
   }
   const materializeTiming = await materializeProjectSourceFiles(input.sandbox, workdir, sourceCollection);
-  const command = `bun add ${dev ? "-d " : ""}${shellQuote(dependency)}`;
+  const command = `bun add ${dev ? "-d " : ""}${packages.map(shellQuote).join(" ")}`;
   const commandStartedAt = Date.now();
   const result = normalizeSandboxExecResult(await input.sandbox.exec(command, {
     cwd: workdir,

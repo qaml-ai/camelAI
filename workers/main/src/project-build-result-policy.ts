@@ -43,7 +43,7 @@ export function logProjectCommandFailure(
     fileCount: number;
     durationMs: number;
     timeoutMs?: number;
-    dependency?: string;
+    dependency?: string | string[];
     dev?: boolean;
   },
   result: { stdout: string; stderr: string; exitCode: number },

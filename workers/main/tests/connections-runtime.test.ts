@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
+import { __testing } from '../src/code-mode-tools';
 import {
   callConnectionTool,
   getConnection,
@@ -3670,6 +3671,13 @@ describe('connections runtime', () => {
       totalBytesProcessed: '42',
       rows: [{ name: 'Ada', active: true }],
     });
+
+    const executor = new __testing.CodeModeToolsExecutor(envWith(records) as never, { props: context } as never);
+    const args = { connection: 'analytics', tool: 'execute_sql_readonly', input: { query: 'select name, active from users' } };
+    await expect(executor.callTool('connections_invoke', args)).resolves.toEqual(result);
+    await expect(executor.callTool('connections_invoke', { ...args, method: args.tool })).resolves.toEqual(result);
+    await expect(executor.callTool('connections_invoke', { ...args, method: 'query' }))
+      .rejects.toThrow(/method and tool must match/);
   });
 
   it('forwards BigQuery SQL without keyword filtering', async () => {

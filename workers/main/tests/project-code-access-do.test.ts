@@ -1,4 +1,5 @@
 import { CODE_MODE_TOOL_DEFINITIONS, __testing as codeMode } from "../src/code-mode-tools";
+import { agentMcpTools } from "../src/routes/agent-mcp";
 import { collectProjectSourceFiles } from "../src/project-build-source";
 import type { ProjectBuildSandboxLike } from "../src/project-worker-bundle";
 import type { ChatEnv } from "../src/chat-thread/types";
@@ -6,6 +7,7 @@ import { readTestZip } from "../../../tests/read-test-zip";
 import * as codeLimits from "../src/project-code-access";
 import { env as bindings, runInDurableObject } from "cloudflare:test";
 import type { TObject } from "typebox";
+import { Value } from "typebox/value";
 import { describe, expect, it, vi } from "vitest";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, WorkspaceFilesystemDO, type WorkspaceFilesystemEnv, type WorkspaceProject } from "../src/workspace-filesystem-do";
 import {
@@ -674,6 +676,42 @@ describe("project code", () => {
         expect(await instance.projectReadFile(path)).toMatchObject({ content: "edit" });
       } finally { release.resolve(); paused.mockRestore(); }
     });
+  });
+
+  it.each(["move", "import_file"])("exports a project notebook through %s without deleting it", async name => {
+    const { workspace, id } = fixture();
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { orgId: "org", workspaceId: id } } as never);
+    const record = await workspace.createProject({ name: "reports", description: "Analysis" });
+    const project = new ProjectFilesystemClient(env, record.id);
+    const source = { location: "project", project: record.name, path: "analysis.ipynb" };
+    const destination = { location: "r2", path: "outputs/report.ipynb" };
+    const args = { source, destination, ...(name === "move" ? { copy: true } : {}) };
+    const schema = agentMcpTools().find(tool => tool.name === name)!.inputSchema;
+    expect(Value.Check(schema, args)).toBe(true);
+    const content = JSON.stringify({ cells: [], metadata: {}, nbformat: 4, nbformat_minor: 5 });
+    await project.writeFile(source.path, content);
+    await tools.callTool(name, args);
+    expect(await (await env.R2_BUCKET.get(`org/${id}/user-outputs/report.ipynb`))?.text()).toBe(content);
+    expect(await project.readFile(source.path)).toMatchObject({ content });
+    await expect(tools.callTool(name, { ...args, destination: { location: "r2", path: "uploads/report.ipynb" } }))
+      .rejects.toThrow(/read-only/);
+    const other = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { orgId: "org", workspaceId: fixture().id } } as never);
+    await expect(other.callTool(name, args)).rejects.toThrow(/Project not found/);
+  });
+
+  it("rejects conflicting copy and delete flags before writing and keeps imports copy-only", async () => {
+    const { workspace, id } = fixture();
+    const tools = new codeMode.CodeModeToolsExecutor(env as ChatEnv, { props: { workspaceId: id } } as never);
+    const source = { location: "workspace", path: "/original" };
+    const destination = { location: "workspace", path: "/copy" };
+    await workspace.writeFile(source.path, "keep");
+    await expect(tools.callTool("move", { source, destination, copy: true, deleteSource: true }))
+      .rejects.toThrow(/copy.*deleteSource/);
+    expect(await workspace.exists(destination.path)).toEqual({ exists: false });
+    // Direct callers can bypass MCP schema validation.
+    await tools.callTool("import_file", { source, destination, deleteSource: true, delete_source: true });
+    expect(await workspace.readFile(destination.path)).toMatchObject({ content: "keep" });
+    expect(await workspace.readFile(source.path)).toMatchObject({ content: "keep" });
   });
 
   it("refuses to move a directory onto itself through its parent or an alias", async () => {

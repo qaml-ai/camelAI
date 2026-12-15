@@ -1087,6 +1087,7 @@ export async function launchAppBrowserSession(
     }
     await orgStub
       .recordBrowserSession(context.workspaceId, browserSessionId, {
+        scriptName,
         viewportWidth: viewport.width,
         viewportHeight: viewport.height,
         engine,
@@ -1114,12 +1115,8 @@ export async function launchAppBrowserSession(
 export async function connectAppBrowserSession(
   env: AppBrowserBindingEnv,
   context: AppBrowserBindingProps,
-  input: AppBrowserLaunchInput & { sessionId: string },
+  input: { sessionId: string; scriptName?: string; width?: number; height?: number },
 ): Promise<AppBrowserSession> {
-  const scriptName = input.scriptName?.trim();
-  if (!scriptName) {
-    throw new Error('scriptName is required');
-  }
   const sessionId = input.sessionId?.trim();
   if (!sessionId) {
     throw new Error('sessionId is required');
@@ -1129,16 +1126,24 @@ export async function connectAppBrowserSession(
   }
 
   const orgStub = env.ORG.get(env.ORG.idFromName(context.orgId));
+  const recorded = await orgStub.getBrowserSession(context.workspaceId, sessionId);
+  if (!recorded) {
+    throw new Error('Browser session is unavailable in this workspace. Launch a new browser.');
+  }
+  // The current page may have navigated away from the app that relative paths target.
+  const scriptName = input.scriptName?.trim() || recorded.scriptName;
+  if (!scriptName) {
+    throw new Error('This older browser session needs the launch app. Pass { session_id, script_name, method, args? } or launch a new browser.');
+  }
+  if (recorded.scriptName && scriptName !== recorded.scriptName) {
+    throw new Error('script_name does not match the app for this browser session. Omit script_name to use the launch app.');
+  }
   const script = await orgStub.getWorkerScript(scriptName);
   if (!script) {
     throw new Error(`App not found: ${scriptName}`);
   }
   if (script.workspace_id !== context.workspaceId) {
     throw new Error(`App ${scriptName} is not in this workspace`);
-  }
-  const recorded = await orgStub.getBrowserSession(context.workspaceId, sessionId);
-  if (!recorded) {
-    throw new Error('Browser session is unavailable in this workspace. Launch a new browser.');
   }
   // Sessions recorded before engines were tracked ran on Chromium.
   const engine = resolveAppBrowserEngine(recorded.engine ?? 'chromium', env);

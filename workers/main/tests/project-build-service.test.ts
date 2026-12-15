@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { Value } from "typebox/value";
 
+import { __testing as codeMode } from "../src/code-mode-tools";
+import { agentMcpTools } from "../src/routes/agent-mcp";
 import {
   __testing as projectBuildTesting,
   buildLogTail,
@@ -335,6 +338,59 @@ describe("runProjectBuild", () => {
 });
 
 describe("runProjectAddDependency", () => {
+  it.each(["packages", "dependency"])("accepts %s arrays through add_dependency and writes each file once", async field => {
+    const packages = ["jspdf@^4.2.1", "jspdf-autotable@^5.0.8"];
+    const args = { project: "demo", [field]: packages };
+    const schema = agentMcpTools().find(tool => tool.name === "add_dependency")!.inputSchema;
+    expect(Value.Check(schema, args)).toBe(true);
+    expect(Value.Check(schema, { project: "demo", [field]: [] })).toBe(false);
+    const files = fakeFileStore({ "/package.json": "{}" });
+    const stub = {
+      getProjectByName: async () => ({ id: "demo", name: "demo" }),
+      projectListFiles: files.listFiles,
+      projectReadFile: files.readFile,
+      projectReadFileStream: files.readFileStream,
+      projectWriteFileIfUnchanged: files.writeFileIfUnchanged,
+    };
+    const sandbox = fakeSandbox();
+    const updated = JSON.stringify({ dependencies: { jspdf: "^4.2.1", "jspdf-autotable": "^5.0.8" } });
+    sandbox.readFile.mockImplementation(async (path: string) => {
+      if (path.endsWith("/package.json")) return { content: btoa(updated) };
+      if (path.endsWith("/bun.lock")) return { content: btoa("lock") };
+      return null;
+    });
+    const tools = new codeMode.CodeModeToolsExecutor({
+      WORKSPACE_FS: { idFromName: (id: string) => id, get: () => stub },
+      PROJECT_BUILD_SANDBOX: { getByName: () => sandbox },
+    } as never, { props: { workspaceId: "ws" } } as never);
+    await expect(tools.callTool("add_dependency", args)).resolves.toMatchObject({
+      success: true, dependency: packages, packageJsonPersisted: true, lockfilePersisted: true,
+    });
+    expect(sandbox.exec.mock.calls.map(([command]) => command).filter(command => command.startsWith("bun add")))
+      .toEqual(["bun add 'jspdf@^4.2.1' 'jspdf-autotable@^5.0.8'"]);
+    expect(files.writeFileIfUnchanged).toHaveBeenCalledTimes(2);
+    expect(files.writeFile).toHaveBeenCalledWith("/package.json", updated);
+    expect(files.writeFile).toHaveBeenCalledWith("/bun.lock", "lock");
+  });
+
+  it("rejects absent or ambiguous package inputs", async () => {
+    const tools = new codeMode.CodeModeToolsExecutor({} as never, {} as never);
+    for (const args of [{}, { packages: [] }, { dependency: [] }, { packages: "zod" }, { dependency: "zod", packages: ["react"] }]) {
+      await expect(tools.callTool("add_dependency", { project: "demo", ...args })).rejects.toThrow(/dependency.*packages/);
+    }
+  });
+
+  it("validates the entire list before running any command or writing files", async () => {
+    const files = fakeFileStore({ "/package.json": "{}" });
+    const sandbox = fakeSandbox();
+    for (const dependency of [[], ["zod", "--dev"], ["zod", "https://example.com/pkg"], ["zod", "git:owner/repo"], ["zod", ""]]) {
+      await expect(runProjectAddDependency({ projectId: "demo", files, sandbox, dependency }))
+        .rejects.toThrow(/at least one npm package spec|dependency/);
+    }
+    expect(sandbox.exec).not.toHaveBeenCalled();
+    expect(files.writeFileIfUnchanged).not.toHaveBeenCalled();
+  });
+
   it("runs a fixed bun add command and persists package.json plus bun.lock", async () => {
     const files = fakeFileStore({
       "/package.json": JSON.stringify({ scripts: { build: "vite build" } }),

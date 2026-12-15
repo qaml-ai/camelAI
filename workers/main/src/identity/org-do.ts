@@ -605,6 +605,13 @@ export interface WorkerScript {
   custom_domain_updated_at: number | null;
 }
 
+type BrowserSessionDetails = {
+  scriptName: string | null;
+  viewportWidth: number | null;
+  viewportHeight: number | null;
+  engine: string | null;
+};
+
 export interface WorkerScriptDeployVersion {
   [key: string]: string | number | null;
   id: string;
@@ -2867,7 +2874,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       this.sql.exec("ALTER TABLE thread_runtime ADD COLUMN runtime_version TEXT NOT NULL DEFAULT 'v1'");
     }
 
-    // workspace_browser_sessions viewport/engine columns. Keyed on the columns.
+    // workspace_browser_sessions reconnect metadata. Keyed on the columns.
     this.ensureBrowserSessionsReconnectColumns();
 
     if (version < 56) {
@@ -3005,9 +3012,9 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   /**
-   * What a browser-session reconnect must restore: the viewport the session
-   * was launched with (a reconnect otherwise resets it) and the engine it runs
-   * on. Keyed on the columns, not the schema version, because the table was
+   * A reconnect needs the original app, viewport and engine. A page may
+   * have navigated away and reconnecting resets the viewport. Keyed on
+   * the columns, not the schema version, because the table was
    * created at V39 and every existing org is past that.
    */
   private ensureBrowserSessionsReconnectColumns(): void {
@@ -3021,6 +3028,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       ["viewport_width", "INTEGER"],
       ["viewport_height", "INTEGER"],
       ["engine", "TEXT"],
+      ["script_name", "TEXT"],
     ] as const) {
       if (!columns.has(name)) {
         this.sql.exec(`ALTER TABLE workspace_browser_sessions ADD COLUMN ${name} ${type}`);
@@ -7029,19 +7037,22 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   async recordBrowserSession(
     workspaceId: string,
     sessionId: string,
-    details: { viewportWidth?: number | null; viewportHeight?: number | null; engine?: string | null } = {},
+    details: Partial<BrowserSessionDetails> = {},
   ): Promise<void> {
     if (!workspaceId || !sessionId) return;
     const dimension = (value: number | null | undefined) =>
       typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
     this.sql.exec(
-      "INSERT OR REPLACE INTO workspace_browser_sessions (session_id, workspace_id, created_at, viewport_width, viewport_height, engine) VALUES (?, ?, ?, ?, ?, ?)",
+      `INSERT OR REPLACE INTO workspace_browser_sessions
+         (session_id, workspace_id, created_at, viewport_width, viewport_height, engine, script_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       sessionId,
       workspaceId,
       Date.now(),
       dimension(details.viewportWidth),
       dimension(details.viewportHeight),
       typeof details.engine === "string" && details.engine ? details.engine : null,
+      details.scriptName?.trim() || null,
     );
   }
 
@@ -7053,18 +7064,13 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   getBrowserSession(
     workspaceId: string,
     sessionId: string,
-  ): { viewportWidth: number | null; viewportHeight: number | null; engine: string | null } | null {
-    const row = this.sql.exec<{ viewport_width: number | null; viewport_height: number | null; engine: string | null }>(
-      "SELECT viewport_width, viewport_height, engine FROM workspace_browser_sessions WHERE session_id = ? AND workspace_id = ?",
+  ): BrowserSessionDetails | null {
+    return this.sql.exec<BrowserSessionDetails>(
+      `SELECT script_name AS scriptName, viewport_width AS viewportWidth, viewport_height AS viewportHeight, engine
+       FROM workspace_browser_sessions WHERE session_id = ? AND workspace_id = ?`,
       sessionId,
       workspaceId,
-    ).toArray()[0];
-    if (!row) return null;
-    return {
-      viewportWidth: row.viewport_width ?? null,
-      viewportHeight: row.viewport_height ?? null,
-      engine: row.engine ?? null,
-    };
+    ).toArray()[0] ?? null;
   }
 
   /** Drop a browser session from the registry (best-effort, on session close). */

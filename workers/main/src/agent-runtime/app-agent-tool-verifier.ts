@@ -57,7 +57,12 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
     // Workers' fetch throws on redirect: 'error'. With 'manual', a redirect is a 3xx, which the check below refuses.
     const response = await fetcher(input, { ...init, cache: 'no-store', redirect: 'manual' });
     // Treat an HTTP failure like a network error without depending on SDK error messages.
-    if (!response.ok) throw new Error(`JWKS request failed: HTTP ${response.status}`);
+    if (!response.ok) {
+      // The SDK replaces fetch errors with a generic 503, so record the HTTP status here.
+      const error = new Error(`JWKS request failed: HTTP ${response.status}`);
+      console.error('[app-agent-tools] Could not read camelRun keys:', error);
+      throw error;
+    }
     return response;
   };
 
@@ -83,7 +88,9 @@ export function createAppAgentToolVerifier(fetcher: typeof fetch) {
         runtime, issuer: runtime, tenant, audience, clockTolerance: CLOCK_SKEW_SECONDS, fetch: fetchKeys,
       }));
     } catch (error) {
-      if (error instanceof RuntimeTokenError) return { ok: false, reason: 'invalid_token' };
+      if (error instanceof RuntimeTokenError) {
+        return { ok: false, reason: error.status === 503 ? 'jwks_unavailable' : 'invalid_token' };
+      }
       // Every app tool call fails while the keys are unreadable, so say why. The URL and status are public.
       console.error('[app-agent-tools] Could not read camelRun keys:', error);
       return { ok: false, reason: 'jwks_unavailable' };

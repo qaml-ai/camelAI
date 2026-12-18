@@ -157,7 +157,9 @@ export function getSafeSsoRedirect(value: string | null): string {
   }
   try {
     const parsed = new URL(value, "https://sso.invalid");
-    return parsed.origin === "https://sso.invalid" ? `${parsed.pathname}${parsed.search}${parsed.hash}` : "/";
+    return parsed.origin === "https://sso.invalid" && !parsed.pathname.startsWith("//")
+      ? `${parsed.pathname}${parsed.search}${parsed.hash}`
+      : "/";
   } catch {
     return "/";
   }

@@ -55,7 +55,7 @@ describe("organization OIDC SSO", () => {
 
   it("accepts only same-origin relative post-login redirects", () => {
     expect(getSafeSsoRedirect("/chat/one?x=1")).toBe("/chat/one?x=1");
-    for (const unsafe of ["https://evil.example", "//evil.example", "/\\evil.example", "\\evil.example", "/%5cevil.example", "/%2f%2fevil.example"] ) {
+    for (const unsafe of ["https://evil.example", "//evil.example", "/\\evil.example", "\\evil.example", "/%5cevil.example", "/%2f%2fevil.example", "/chat/..//evil.example", "/chat/%2e%2e//evil.example"] ) {
       expect(getSafeSsoRedirect(unsafe)).toBe("/");
     }
   });

@@ -1548,7 +1548,10 @@ it("labels the chat toolbar refresh action for the active mode", () => {
   expect(toolbar.onRefresh).toHaveBeenCalledOnce();
 });
 
-it("places the Apps card's View code tooltip to the left of its link", async () => {
+it.each([
+  [409, "project_unavailable", "Project source unavailable"],
+  [404, "project_not_found", "Project not found"],
+] as const)("opens the Apps card's View code link and explains a %s response", async (status, code, title) => {
   const app = {
     script_name: "demo", workspace_id: "w", project_id: "id", created_by: "user",
     created_at: 1, updated_at: 1, is_public: false, config_path: null, preview_key: null,
@@ -1556,13 +1559,26 @@ it("places the Apps card's View code tooltip to the left of its link", async () 
     custom_domain_cf_hostname_id: null, custom_domain_status: null, custom_domain_ssl_status: null,
     custom_domain_error: null, custom_domain_updated_at: null,
   };
-  const router = createMemoryRouter([{ path: "/", element: (
-    <AppCard app={app} isAdmin={false} orgSlug="org" onOpenSettings={vi.fn()} onStartChat={vi.fn()} />
-  ) }]);
+  const fetcher = vi.fn().mockResolvedValue(json({ code }, status));
+  vi.stubGlobal("fetch", fetcher);
+  const router = createMemoryRouter([
+    { path: "/apps", element: <AppCard app={app} isAdmin={false} orgSlug="org" onOpenSettings={vi.fn()} onStartChat={vi.fn()} /> },
+    {
+      id: "routes/_app", path: "/apps/:scriptName/code",
+      loader: () => ({ authState: { currentWorkspace: { id: "w" }, workspaces: [] } }),
+      element: <SidebarProvider><AppCodePage loaderData={{ orgId: "org", scriptName: "demo", workspaceId: "w", projectId: "id", appUrl: "https://demo.example.com" }} /></SidebarProvider>,
+    },
+  ], { initialEntries: ["/apps"] });
   render(<RouterProvider router={router} />);
   fireEvent.focus(screen.getByRole("link", { name: "View code" }));
   const tooltip = await screen.findByRole("tooltip");
   expect(tooltip.closest('[data-slot="tooltip-content"]')).toHaveAttribute("data-side", "left");
+  fireEvent.click(screen.getByRole("link", { name: "View code" }));
+  await screen.findByText(title);
+  expect(screen.getByText(/Contact support to check/)).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/apps/demo/code");
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher.mock.calls[0][0]).toBe(codeTreeUrl("w", "id", { byId: true }));
 });
 
 it.each([

@@ -56,8 +56,13 @@ export function freshAuthRequest(request: Request) {
   return new Request(request.url, { method: request.method, headers: request.headers });
 }
 
+export function unavailableProjectResponse() {
+  return codeJson({ code: "project_unavailable", error: "This project uses older storage. Contact support to check whether its source can be recovered." }, 409);
+}
+
 export async function requireCodeProject(workspace: WorkspaceFilesystemClient, ref: string, request: Request) {
   const project = await workspace.resolveCodeProject(ref, { byId: new URL(request.url).searchParams.get("by") === "id" });
+  if (project === "unavailable") throw unavailableProjectResponse();
   if (project === "ambiguous") {
     throw codeJson({ code: "ambiguous_project", error: "More than one project matches this name, so its code can't be shown." }, 409);
   }

@@ -178,7 +178,7 @@ function ProjectCodeSession({
 }: ProjectCodeViewProps & { userId?: string }) {
   const [tree, setTree] = useState<SessionTree | null>(null);
   const canSave = tree?.editAccess === "allowed" && !tree.awaitingEditAccess;
-  const [treeError, setTreeError] = useState<"missing" | "ambiguous" | "error" | null>(null);
+  const [treeError, setTreeError] = useState<"missing" | "unavailable" | "ambiguous" | "error" | null>(null);
   const [retry, setRetry] = useState(0);
   const location = useLocation();
   const navigate = useNavigate();
@@ -441,6 +441,11 @@ function ProjectCodeSession({
       if (!response.ok) {
         const error = await responseError(response);
         if (request.signal.aborted) return;
+        if (response.status === 409 && error.code === "project_unavailable") {
+          setTreeError("unavailable");
+          checkoutResult(false);
+          return;
+        }
         if (response.status === 409 && error.code === "ambiguous_project") {
           setTreeError("ambiguous");
           checkoutResult(false);
@@ -1026,11 +1031,17 @@ function ProjectCodeSession({
               title="Couldn't open this project's code"
               description="More than one project matches this name."
             />
+          ) : treeError === "unavailable" ? (
+            <CodeViewState
+              icon={FolderX}
+              title="Project source unavailable"
+              description="This project uses older storage. Contact support to check whether its source can be recovered."
+            />
           ) : treeError === "missing" ? (
             <CodeViewState
               icon={FolderX}
               title="Project not found"
-              description="It may have been deleted or renamed."
+              description={appName ? "This app’s linked project could not be found in this workspace. Contact support to check recovery options." : "It may have been deleted or renamed."}
             />
           ) : (
             <CodeViewState

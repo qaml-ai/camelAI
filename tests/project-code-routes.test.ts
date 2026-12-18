@@ -190,6 +190,16 @@ describe("project code reads", () => {
     for (const op of Object.values(project)) expect(op).not.toHaveBeenCalled();
   });
 
+  it("stops at an unavailable registration before accessing files", async () => {
+    vi.mocked(getWorkerScript).mockResolvedValueOnce({ workspace_id: "ws", project_id: "p" } as never);
+    workspace.resolveCodeProject.mockResolvedValue("unavailable");
+    for (const response of [await app(args()), await tree(args("?by=id")), await save(put(input))]) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "project_unavailable" });
+    }
+    for (const op of Object.values(project)) expect(op).not.toHaveBeenCalled();
+  });
+
   it("reports missing projects and unexpected storage errors", async () => {
     workspace.resolveCodeProject.mockResolvedValueOnce(null);
     const missing = await tree(args());

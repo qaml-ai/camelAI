@@ -1527,7 +1527,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
 
   resolveCodeProject(ref: string, { byId }: { byId: boolean }) {
     if (!ref.trim()) return null;
-    const projects = this.readProjects();
+    const projects = this.registryEntries().filter(isProjectRegistration);
     const id = byId ? ref : normalizeGlobalProjectId(ref);
     let project = id ? projects.find(candidate => candidate.id === id) : undefined;
     if (!byId) {
@@ -1538,7 +1538,9 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       if (!id && matches[0]?.name !== ref.trim()) return null;
       project = matches[0] ?? project;
     }
-    return project ? { id: project.id, name: project.name, createdAt: project.createdAt } : null;
+    if (!project) return null;
+    if (!isWorkspaceProject(project)) return "unavailable" as const;
+    return { id: project.id, name: project.name, createdAt: project.createdAt };
   }
 
   acquireCodeArchiveLease({ projectId, userId }: { projectId: string; userId: string }) {
@@ -1626,7 +1628,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       const previous = this.ctx.storage.kv.get<number>(PROJECT_LAST_CREATED_AT_KEY) ?? 0;
       const latest = deleted.reduce((at, project) => Math.max(at, Date.parse(project.createdAt) || 0), previous);
       if (latest > previous) this.ctx.storage.kv.put(PROJECT_LAST_CREATED_AT_KEY, latest);
-      this.ctx.storage.kv.put(PROJECTS_KEY, retained);
+      this.writeProjects(retained);
     });
     await Promise.all(deleted.map(async project => {
       try {
@@ -1644,6 +1646,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
   async #registerProject(project: WorkspaceProject) {
     const kv = this.ctx.storage.kv;
     const checkAvailable = () => {
+      this.checkReservedProject(project.id, project.name);
       const projects = this.readProjects();
       if (projects.some(existing => existing.id === project.id || projectNameKey(existing.name) === projectNameKey(project.name))) {
         throw new Error(`Project already exists: ${project.name}`);
@@ -1662,7 +1665,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     await this.#projectStub(project.id).setProjectIdentity({ createdAt: project.createdAt });
     const projects = checkAvailable();
     if (kv.get<number>(pendingKey) !== timestamp) throw new Error(`Project registration changed: ${project.name}`);
-    kv.put(PROJECTS_KEY, [...projects, project]);
+    this.writeProjects([...projects, project]);
     kv.delete(pendingKey);
     return toPublicProject(project);
   }
@@ -1681,6 +1684,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     }
     const workspaceId = requireWorkspaceId(input.workspaceId);
     const id = globalProjectId(workspaceId, input.id ?? name);
+    this.checkReservedProject(id, name);
     if (projects.some((project) => project.id === id)) {
       throw new Error(`Project already exists: ${name}`);
     }
@@ -1715,7 +1719,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
       updatedAt: new Date().toISOString(),
     };
     projects[index] = updated;
-    await this.ctx.storage.kv.put(PROJECTS_KEY, projects);
+    this.writeProjects(projects);
     return toPublicProject(updated);
   }
 
@@ -1757,6 +1761,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     const requestedId = input.id ?? cloneName;
     const workspaceId = requireWorkspaceId(input.workspaceId);
     const id = globalProjectId(workspaceId, requestedId);
+    this.checkReservedProject(id, cloneName);
     if (projects.some((project) => project.id === id)) {
       throw new Error(`Project already exists: ${cloneName}`);
     }
@@ -1825,9 +1830,30 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     };
   }
 
+  private registryEntries(): unknown[] {
+    const value = this.ctx.storage.kv.get<unknown>(PROJECTS_KEY);
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) throw new Error("Invalid project registry");
+    return value;
+  }
+
   private readProjects(): WorkspaceProject[] {
-    const value = this.ctx.storage.kv.get<WorkspaceProject[]>(PROJECTS_KEY);
-    return Array.isArray(value) ? value.filter(isWorkspaceProject) : [];
+    return this.registryEntries().filter(isWorkspaceProject);
+  }
+
+  // Older registrations can still be referenced by deployed apps. Keep them
+  // intact without treating their source as available in the current store.
+  private writeProjects(projects: WorkspaceProject[]) {
+    const inactive = this.registryEntries().filter(entry => !isWorkspaceProject(entry));
+    this.ctx.storage.kv.put(PROJECTS_KEY, [...projects, ...inactive]);
+  }
+
+  private checkReservedProject(id: string, name: string) {
+    const key = projectNameKey(name);
+    if (this.registryEntries().some(entry => isProjectRegistration(entry) && !isWorkspaceProject(entry)
+      && (entry.id === id || projectNameKey(entry.name) === key))) {
+      throw new Error("An unavailable project reserves this name or ID. Contact support before reusing it.");
+    }
   }
 
   private async ensureProjectArtifactRepo(project: WorkspaceProject): Promise<WorkspaceProject> {
@@ -1899,7 +1925,7 @@ export class WorkspaceFilesystemDO extends DurableObject<WorkspaceFilesystemEnv>
     const index = projects.findIndex(candidate => candidate.id === project.id && candidate.createdAt === project.createdAt);
     if (index === -1) return;
     projects[index] = project;
-    await this.ctx.storage.kv.put(PROJECTS_KEY, projects);
+    this.writeProjects(projects);
   }
 
   private async collectEntries(
@@ -2459,14 +2485,13 @@ function fnv1a(value: string): number {
   return hash >>> 0;
 }
 
+function isProjectRegistration(value: unknown): value is { id: string; name: string; backend?: unknown } {
+  return !!value && typeof value === "object" && "id" in value && typeof value.id === "string"
+    && "name" in value && typeof value.name === "string";
+}
+
 function isWorkspaceProject(value: unknown): value is WorkspaceProject {
-  return Boolean(
-    value &&
-      typeof value === "object" &&
-      typeof (value as WorkspaceProject).id === "string" &&
-      typeof (value as WorkspaceProject).name === "string" &&
-      (value as WorkspaceProject).backend === "do-r2",
-  );
+  return isProjectRegistration(value) && value.backend === "do-r2";
 }
 
 function projectDescription(project: Pick<WorkspaceProject, "id" | "name"> & { description?: unknown }): string {

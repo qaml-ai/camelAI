@@ -9,7 +9,7 @@ import { env as bindings, runInDurableObject } from "cloudflare:test";
 import type { TObject } from "typebox";
 import { Value } from "typebox/value";
 import { describe, expect, it, vi } from "vitest";
-import { ProjectFilesystemClient, WorkspaceFilesystemClient, WorkspaceFilesystemDO, type WorkspaceFilesystemEnv, type WorkspaceProject } from "../src/workspace-filesystem-do";
+import { globalProjectId, ProjectFilesystemClient, WorkspaceFilesystemClient, WorkspaceFilesystemDO, type WorkspaceFilesystemEnv, type WorkspaceProject } from "../src/workspace-filesystem-do";
 import {
   PROJECT_CODE_ARCHIVE_MAX_BYTES, PROJECT_CODE_ARCHIVE_MAX_FILES, PROJECT_CODE_MAX_FILE_BYTES,
   PROJECT_CODE_TREE_LIMIT, PROJECT_CODE_TREE_MAX_LIMIT, sha256HexOfBytes,
@@ -31,6 +31,23 @@ function seedFiles(sql: SqlStorage, parent: string, type: "file" | "symlink", co
 }
 
 describe("project code", () => {
+  it.each([{}, { backend: "vm" }])("preserves unavailable registrations across active project changes (%j)", async backend => {
+    const { workspace, stub, id } = fixture();
+    const old = { id: globalProjectId(id, "old"), name: "Older App", createdAt: projectCreatedAt, ...backend };
+    await runInDurableObject(stub, async (_, state) => { state.storage.kv.put("projects:v1", [old]); });
+    expect(await workspace.resolveCodeProject(old.id, { byId: true })).toBe("unavailable");
+    expect(await workspace.listProjects()).toEqual([]);
+    await runInDurableObject(stub, async instance => {
+      await expect(instance.createProject({ workspaceId: id, name: old.name, description: "test" })).rejects.toThrow(/reserves/);
+      await expect(instance.createProject({ workspaceId: id, id: "old", name: "Different", description: "test" })).rejects.toThrow(/reserves/);
+    });
+    const active = await workspace.createProject({ name: "Other", description: "test" });
+    await workspace.setProjectDescription({ projectId: active.id, description: "updated" });
+    expect(await workspace.resolveCodeProject(active.id, { byId: true })).toMatchObject({ name: "Other" });
+    await workspace.removeProjects([active.id]);
+    await runInDurableObject(stub, async (_, state) => { expect(state.storage.kv.get("projects:v1")).toEqual([old]); });
+  });
+
   it("lists hidden files and real directories, and never follows a link for browsing, editing or export", async () => {
     const { stub, project, editor } = fixture();
     await project.writeFile("/src/App.tsx", "hello");

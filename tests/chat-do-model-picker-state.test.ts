@@ -707,7 +707,7 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
 
   it('only offers More models when the org setup leaves unlockable catalog gaps', async () => {
     async function loadState(args: {
-      provider?: 'anthropic' | 'openrouter' | 'custom';
+      provider?: 'anthropic' | 'openrouter' | 'gemini' | 'custom';
       billingStatus?: 'inactive' | 'active' | 'enterprise';
       purchasedCredits?: number;
     }) {
@@ -766,6 +766,14 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
       billingAccessMode: 'byok',
       canUnlockPremiumModels: true,
     });
+    const gemini = await loadState({ provider: 'gemini' });
+    expect(gemini).toMatchObject({
+      billingAccessMode: 'byok',
+      defaultModel: 'gemini-3.8-flash',
+      canUnlockPremiumModels: true,
+    });
+    expect(gemini?.modelOptions.filter(entry => !entry.locked).map(entry => entry.id))
+      .toEqual(['deepseek-v4-auto', 'gemini-3.8-flash']);
     await expect(loadState({ provider: 'openrouter' })).resolves.toMatchObject({
       billingAccessMode: 'byok',
       canUnlockPremiumModels: false,

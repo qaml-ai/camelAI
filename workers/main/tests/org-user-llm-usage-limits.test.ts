@@ -481,6 +481,23 @@ describe("OrgDO per-user LLM usage controls", () => {
     });
   });
 
+  it("meters native Gemini usage for user limits without charging hosted credit", async () => {
+    const { userId } = await createUser(testEnv, email("gemini-owner"), "password123", "Gemini Owner");
+    const { org } = await createOrg(testEnv, "Gemini Pricing", userId);
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const model = { user_id: userId, provider: "gemini", model: "gemini-3.8-flash" };
+    await orgStub.setUserLlmUsageLimits(userId, [{ window_hours: 24, limit_usd: 0.5, label: "daily" }]);
+    expect(await orgStub.checkUserLlmUsageAccess(model)).toMatchObject({ allowed: true });
+    await orgStub.recordUsage({
+      ...model, billing_source: "byok", credit_chargeable: false, input_tokens: 1_000_000,
+      usage_kind: "llm", usage_surface: "agent", source: "agent_runtime", source_id: "gemini-byok",
+    });
+    expect((await orgStub.getUsageLog({ user_id: userId })).entries[0])
+      .toMatchObject({ metered_cost_usd: 0.75, cost_source: "builtin_pricing" });
+    expect(await orgStub.checkUserLlmUsageAccess(model)).toMatchObject({ allowed: false, reason: "limit_exceeded" });
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+  });
+
   it("settles Bedrock GPT request ids with built-in pricing", async () => {
     const { userId } = await createUser(testEnv, email("bedrock-gpt-owner"), "password123", "Bedrock GPT Owner");
     const { org } = await createOrg(testEnv, "Bedrock GPT Pricing", userId);

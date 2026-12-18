@@ -108,6 +108,7 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
   // chiridion's usage and pricing name Bedrock `bedrock`, its OpenAI models'
   // scope model providers (`bedrock-openai-<region>`) included.
   if (provider === "amazon-bedrock" || provider.startsWith("bedrock-openai-")) provider = "bedrock";
+  if (provider === "google" && model.startsWith("gemini-")) provider = "gemini";
   const freeTier = isCreditFreeRuntimeModel(`${provider}/${model}`);
   const context = data.context ?? {};
   return {

@@ -75,9 +75,9 @@ function fixture(appInstanceId?: string | null) {
         toolIdentity: { subject: "visitor", context: { ...context, app, billing } },
       }),
     );
-  const enableByok = async () => {
+  const enableByok = async (provider = "openai") => {
     org.getLlmProviderConfig.mockResolvedValue({
-      provider: "openai",
+      provider,
       config: "{}",
       // A fresh key makes the runtime's cached scope fingerprint distinct for each test.
       credentials_encrypted: await encryptCredentials({ api_key: crypto.randomUUID() }, env.INTEGRATION_SECRET_KEY),
@@ -321,17 +321,33 @@ describe("CAMELRUN", () => {
     });
     expect(upstream).not.toHaveBeenCalled();
   });
-  it("resolves and syncs the org's own API key before provisioning a BYOK agent", async () => {
+  it("refuses a missing Gemini key without checking credits or provisioning a hosted agent", async () => {
+    const { env, call, org, upstream } = fixture();
+    org.getLlmProviderConfig.mockResolvedValue({
+      provider: "gemini", config: "{}",
+      credentials_encrypted: await encryptCredentials({}, env.INTEGRATION_SECRET_KEY),
+    });
+    const response = await call("PUT", "/v2/agents/chat", { model: "gemini-3.8-flash" });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("Gemini key is missing");
+    expect(org.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["openai", "gpt-6-luna"],
+    ["gemini", "gemini-3.8-flash"],
+  ])("syncs the org's %s key before provisioning a BYOK agent", async (provider, model) => {
     const { call, upstream, org, enableByok } = fixture();
-    await enableByok();
+    await enableByok(provider);
     upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
     upstream.mockResolvedValueOnce(Response.json({ id: "agt_real", key: prefix + "chat" }));
-    const response = await call("PUT", "/v2/agents/chat", { model: "gpt-6-luna" });
+    const response = await call("PUT", "/v2/agents/chat", { model });
     expect(await response.json()).toEqual({ id: "chat", key: "chat" });
-    expect(upstream.mock.calls[0][0]).toBe("https://run.camelai.com/v2/key-scopes/org_org/providers/openai");
+    expect(upstream.mock.calls[0][0]).toBe(`https://run.camelai.com/v2/key-scopes/org_org/providers/${provider}`);
     expect(JSON.parse(String(upstream.mock.calls[2][1]?.body))).toMatchObject({
       keyScope: "org_org",
-      model: "openai/gpt-6-luna",
+      model: `${provider}/${model}`,
       toolIdentity: { subject: "chat", context: { ...context, billing: "byok" } },
     });
     expect(org.getCreditChargeableSpendUsd).not.toHaveBeenCalled();

@@ -19,17 +19,20 @@ describe('web model provider wiring', () => {
 
   const testEmail = () => `test-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`;
 
-  it('defaults new web threads to an OpenAI model when the org provider is OpenAI', async () => {
-    const { userId } = await createUser(testEnv, testEmail(), 'password123', 'OpenAI User');
-    const { org, defaultWorkspaceId } = await createOrg(testEnv, 'OpenAI Org', userId);
+  it.each([
+    ['openai', 'gpt-6-luna'],
+    ['gemini', 'gemini-3.8-flash'],
+  ] as const)('defaults new web threads for %s keys to %s', async (provider, model) => {
+    const { userId } = await createUser(testEnv, testEmail(), 'password123', 'BYOK User');
+    const { org, defaultWorkspaceId } = await createOrg(testEnv, 'BYOK Org', userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
 
     const encrypted = await encryptCredentials(
-      { api_key: 'sk-test-openai-1234567890' },
+      { api_key: `test-${provider}-1234567890` },
       testEnv.INTEGRATION_SECRET_KEY ?? 'test-secret'
     );
     await orgStub.setLlmProviderConfig(
-      'openai',
+      provider,
       encrypted,
       stringifyStoredLlmProviderConfig({}),
       userId
@@ -37,11 +40,11 @@ describe('web model provider wiring', () => {
     const thread = await createThread(
       buildContext(testEnv) as never,
       defaultWorkspaceId,
-      'OpenAI thread',
+      'BYOK thread',
       userId,
       'Reply with pong'
     );
-    expect(thread.model).toBe('gpt-6-luna');
+    expect(thread.model).toBe(model);
   });
 
   it('creates standard hosted web threads on GPT-6 Luna and still allows explicit models', async () => {

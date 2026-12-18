@@ -580,7 +580,8 @@ export interface WorkerScriptWithCreator extends WorkerScript {
 }
 
 // LLM Provider BYOK types
-export type LlmProvider = "anthropic" | "bedrock" | "custom" | "openai" | "openrouter";
+export const LLM_PROVIDERS = ["anthropic", "bedrock", "custom", "gemini", "openai", "openrouter"] as const;
+export type LlmProvider = (typeof LLM_PROVIDERS)[number];
 export type LlmModel =
   | "sonnet"
   | "haiku-5.5"

@@ -162,8 +162,15 @@ export async function resolveThreadRuntimeRoute(
           env,
           modelMapping,
           getChatMetadata: () => context,
-          resolveByokCredentials: (byokContext, options) =>
-            resolveCurrentByokCredentials(env, async () => llmProviderRecord, byokContext, options),
+          resolveByokCredentials: async (byokContext, options) => {
+            const credentials = await resolveCurrentByokCredentials(env, async () => llmProviderRecord, byokContext, options);
+            // A damaged Gemini record must never silently route Flash to hosted OpenRouter.
+            if (resolved.provider === "google" && llmProviderRecord?.provider === "gemini" &&
+                (typeof credentials?.apiKey !== "string" || !credentials.apiKey.trim())) {
+              throw new RuntimeRunRefused("The saved Gemini key is missing. Re-save it in Settings → AI Provider.", "no_route");
+            }
+            return credentials;
+          },
           checkHostedModelAccess: (hostedContext, model) => checkHostedPiModelAccess(env, hostedContext, model),
         },
         resolved,

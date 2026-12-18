@@ -16,6 +16,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { type OnboardingByokProvider } from "@/lib/byok-providers";
+import {
+  EMPTY_BYOK_CREDENTIAL,
+  resolveOrgScopedByokApiKey,
+  type OrgScopedByokCredential,
+} from "@/lib/byok-credential-state";
 import { isBillingPlan } from "@/lib/billing-plans";
 import { useOptionalAuthData } from "@/hooks/use-auth-data";
 import type { BillingPlan } from "@/types";
@@ -58,7 +63,8 @@ export function PaywallTakeover({
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] =
     useState<OnboardingByokProvider>("openrouter");
-  const [providerApiKey, setProviderApiKey] = useState("");
+  const [credential, setCredential] = useState<OrgScopedByokCredential>(EMPTY_BYOK_CREDENTIAL);
+  const providerApiKey = resolveOrgScopedByokApiKey(credential, activeOrgId);
   const [awsRegion, setAwsRegion] = useState("us-east-1");
   const [byokDialogOpen, setByokDialogOpen] = useState(false);
   const [paygChoiceOpen, setPaygChoiceOpen] = useState(false);
@@ -112,6 +118,7 @@ export function PaywallTakeover({
       return;
     }
     setByokDialogOpen(false);
+    setCredential(EMPTY_BYOK_CREDENTIAL);
     setError(null);
     setShowProviderError(false);
   }, [providerFetcher.data, providerFetcher.state]);
@@ -252,6 +259,7 @@ export function PaywallTakeover({
             onOpenChange={(open) => {
               setByokDialogOpen(open);
               if (!open) {
+                setCredential(EMPTY_BYOK_CREDENTIAL);
                 setError(null);
                 setShowProviderError(false);
               }
@@ -264,7 +272,7 @@ export function PaywallTakeover({
             }}
             apiKey={providerApiKey}
             onApiKeyChange={(key) => {
-              setProviderApiKey(key);
+              setCredential({ orgId: activeOrgId, apiKey: key });
               setError(null);
               setShowProviderError(false);
             }}

@@ -1,9 +1,6 @@
 import type { LlmProvider } from "@/types";
 
-export type OnboardingByokProvider = Extract<
-  LlmProvider,
-  "anthropic" | "bedrock" | "custom" | "openai" | "openrouter"
->;
+export type OnboardingByokProvider = LlmProvider;
 
 export interface ByokProviderMeta {
   value: OnboardingByokProvider;
@@ -90,6 +87,20 @@ export const BYOK_PROVIDERS: Record<OnboardingByokProvider, ByokProviderMeta> =
         body: "OpenAI lets you generate a key without adding a payment method, but it won't process messages until you load credits on the Platform.",
       },
     },
+    gemini: {
+      value: "gemini",
+      label: "Gemini",
+      fieldLabel: "Gemini API key",
+      placeholder: "Enter your Google AI Studio key",
+      getKeyUrl: "https://aistudio.google.com/apikey",
+      getKeyLinkLabel: "Get a key in Google AI Studio",
+      requiresRegion: false,
+      description: "Use Gemini 3.8 Flash directly with your Google AI Studio API key.",
+      warning: {
+        title: "Google handles usage and billing",
+        body: "Your Google project’s quotas and rates apply. Gemini chats with this key won’t use camelAI credits.",
+      },
+    },
     bedrock: {
       value: "bedrock",
       label: "Bedrock",
@@ -130,6 +141,7 @@ export const BYOK_PROVIDER_ORDER: OnboardingByokProvider[] = [
   "openrouter",
   "anthropic",
   "openai",
+  "gemini",
   "bedrock",
   "custom",
 ];
@@ -137,16 +149,14 @@ export const BYOK_PROVIDER_ORDER: OnboardingByokProvider[] = [
 export function getByokProviderLabel(
   provider: string | null | undefined,
 ): string | null {
-  if (!provider || !(provider in BYOK_PROVIDERS)) {
-    return null;
-  }
-  return BYOK_PROVIDERS[provider as OnboardingByokProvider].label;
+  const parsed = parseByokProvider(provider);
+  return parsed ? BYOK_PROVIDERS[parsed].label : null;
 }
 
 export function parseByokProvider(
   provider: unknown,
 ): OnboardingByokProvider | null {
-  if (typeof provider !== "string" || !(provider in BYOK_PROVIDERS)) {
+  if (typeof provider !== "string" || !Object.hasOwn(BYOK_PROVIDERS, provider)) {
     return null;
   }
   return provider as OnboardingByokProvider;

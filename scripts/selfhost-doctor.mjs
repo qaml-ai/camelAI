@@ -272,6 +272,7 @@ await check("AI provider", async () => {
     "anthropic",
     "bedrock",
     "custom",
+    "gemini",
     "openai",
     "openrouter",
   ]);

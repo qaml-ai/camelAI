@@ -10,6 +10,7 @@ const AUXILIARY_MODEL_IDS = new Set([
 const AUXILIARY_MODELS = {
   anthropic: "claude-sonnet-5-5",
   bedrock: "openai.gpt-5.6-luna",
+  gemini: "gemini-3.8-flash",
   openai: "gpt-6-luna",
   openrouter: "openai/gpt-6-luna",
 };
@@ -30,6 +31,7 @@ const SUPPORTED_PROVIDERS = new Set([
   "bedrock",
   "cloudflare-ai-gateway",
   "custom",
+  "gemini",
   "openai",
   "openrouter",
 ]);
@@ -262,6 +264,16 @@ class SelfhostAiBinding {
         return this.runBedrock(providerModel, inputs);
       case "cloudflare-ai-gateway":
         return this.runCloudflareGateway(providerModel, inputs);
+      case "gemini":
+        // Flash counts thinking toward max_tokens. Leave room for the short
+        // title or icon even when the caller only budgeted for visible text.
+        return this.runOpenAiCompletions(
+          providerModel,
+          { ...inputs, max_tokens: Math.max(512, positiveTokenLimit(inputs.max_tokens)) },
+          "https://generativelanguage.googleapis.com/v1beta/openai",
+          { Authorization: `Bearer ${this.apiKey}` },
+          { reasoningEffort: "low" },
+        );
       case "openai":
         return this.runOpenAiResponses(
           providerModel,
@@ -322,7 +334,7 @@ class SelfhostAiBinding {
     inputs,
     baseUrl,
     authHeaders,
-    { disableReasoning = false } = {},
+    { disableReasoning = false, reasoningEffort } = {},
   ) {
     const payload = await fetchJson(appendEndpoint(baseUrl, "/chat/completions"), {
       method: "POST",
@@ -338,6 +350,7 @@ class SelfhostAiBinding {
           ? { temperature: inputs.temperature }
           : {}),
         ...(disableReasoning ? { reasoning: { effort: "none" } } : {}),
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       }),
     });
     return normalizedResult(payload);

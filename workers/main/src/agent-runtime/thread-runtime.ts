@@ -29,7 +29,7 @@ import { buildWorkspaceScopedR2Key } from "../../../../src/lib/workspace-r2-path
 import { applyMentionContext } from "../mention-context";
 import { WorkspaceFilesystemClient } from "../workspace-filesystem-do";
 import { HOSTED_KEY_SCOPE } from "./key-scopes";
-import { CAMEL_CODE_RUNTIME_MODEL, runtimeRunLimits, V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS, v2CompactThresholdTokens, v2WireKeyScope } from "./model-routes";
+import { CAMEL_CODE_RUNTIME_MODEL, runtimeRunLimits, V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS, v2CompactThresholdTokens, v2RuntimeRouteTarget, v2WireKeyScope } from "./model-routes";
 import { retryTransientDurableObjectRpc } from "../../../../src/lib/do-rpc-retry.server";
 import { RuntimeApiError, runtimeApi, runtimeUrl } from "./runtime-api";
 import { attachV2Uploads, createV2ThreadAgent, isV2NativeImageContentType, v2AgentPath, v2Json, type V2Run } from "./runtime-v2";
@@ -145,8 +145,7 @@ export async function ensureLegacyThreadPromotedToV2(
     try {
       const resolved = await resolveThreadRuntimeRoute(env, context, { persistFallback: false });
       if (resolved.route) {
-        model = resolved.route.model;
-        keyScope = resolved.route.kind === "scope" ? resolved.route.keyScope : null;
+        ({ model, keyScope } = v2RuntimeRouteTarget(resolved.route, context.orgId));
       }
     } catch {
       // Fall back to stored or default hosted model below so the thread still opens cleanly.
@@ -689,9 +688,14 @@ async function sendRuntimeTurn(
   const { context, sender } = input;
   const text = input.text.trim();
   if (!text) return { status: "error", error: "Empty message" };
+  // A dormant v1 thread can receive a message before anyone opens it. Prepare
+  // keys and the model for the runtime that will actually receive the turn.
+  const placement = input.row.runtimeVersion !== "v2" && v2RuntimeConfigured(env)
+    ? { ...input.row, runtimeVersion: "v2" as const }
+    : input.row;
   const [banned, prepared] = await Promise.all([
     timed(timings, "ban", () => isOrgBanned(env.APP_KV, { orgId: context.orgId })),
-    timed(timings, "prepare", () => prepareThreadRuntimeRun(env, context, sender.userId, input.row, timings, input.allowModelFallback)).then(
+    timed(timings, "prepare", () => prepareThreadRuntimeRun(env, context, sender.userId, placement, timings, input.allowModelFallback)).then(
       (run) => ({ run }),
       (error: unknown) => {
         if (error instanceof RuntimeRunRefused) return { refused: error };

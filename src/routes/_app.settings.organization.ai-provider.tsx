@@ -19,7 +19,8 @@ import {
 } from "@/lib/auth.server";
 import { getEnv } from "@/lib/cloudflare.server";
 import {
-  BYOK_PROVIDERS,
+  getByokProviderLabel,
+  parseByokProvider,
   type OnboardingByokProvider,
 } from "@/lib/byok-providers";
 import { buildPublicLlmProviderConfig } from "@/lib/llm-provider-config";
@@ -113,29 +114,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   };
 }
 
-function isOnboardingByokProvider(
-  value: string,
-): value is OnboardingByokProvider {
-  return (
-    value === "openrouter" ||
-    value === "anthropic" ||
-    value === "openai" ||
-    value === "bedrock" ||
-    value === "custom"
-  );
-}
-
 export default function AiProviderPage() {
   const { config, orgId, selfhostAiProvider, openAiSubscription } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<ProviderActionResponse>();
 
-  const initialProvider: OnboardingByokProvider =
-    config && isOnboardingByokProvider(config.provider)
-      ? config.provider
-      : "openrouter";
-
   const [selectedProvider, setSelectedProvider] =
-    useState<OnboardingByokProvider>(initialProvider);
+    useState<OnboardingByokProvider>(parseByokProvider(config?.provider) ?? "openrouter");
   const [apiKey, setApiKey] = useState("");
   const [awsRegion, setAwsRegion] = useState(
     config?.config?.aws_region ?? "us-east-1",
@@ -162,19 +146,26 @@ export default function AiProviderPage() {
   const fetcherData = fetcher.data;
   const isSubmitting = fetcher.state !== "idle";
 
-  useEffect(() => {
-    if (config && isOnboardingByokProvider(config.provider)) {
-      setSelectedProvider(config.provider);
-    } else if (!config) {
-      setSelectedProvider("openrouter");
-    }
+  // Revalidation (e.g. Test) returns a fresh config object. Keep the selected
+  // provider and draft key together until the org or saved credentials change.
+  const [draftSource, setDraftSource] = useState({
+    orgId, provider: config?.provider, updatedAt: config?.updated_at,
+  });
+  if (
+    draftSource.orgId !== orgId ||
+    draftSource.provider !== config?.provider ||
+    draftSource.updatedAt !== config?.updated_at
+  ) {
+    setDraftSource({ orgId, provider: config?.provider, updatedAt: config?.updated_at });
+    setApiKey("");
+    setSelectedProvider(parseByokProvider(config?.provider) ?? "openrouter");
     setAwsRegion(config?.config?.aws_region ?? "us-east-1");
     setCustomName(config?.config?.custom_name ?? "");
     setCustomBaseUrl(config?.config?.custom_base_url ?? "");
     setCustomModelId(config?.config?.custom_model_id ?? "");
     setCustomAuthType(config?.config?.custom_auth_type ?? "bearer");
     setCustomApi(config?.config?.custom_api ?? "openai-completions");
-  }, [config]);
+  }
 
   useEffect(() => {
     if (fetcher.state !== "idle" || !fetcherData) {
@@ -317,9 +308,7 @@ export default function AiProviderPage() {
   const configuredProviderLabel =
     configuredProvider === "custom" && config?.config?.custom_name
       ? config.config.custom_name
-      : configuredProvider && isOnboardingByokProvider(configuredProvider)
-      ? BYOK_PROVIDERS[configuredProvider].label
-      : (configuredProvider ?? "");
+      : getByokProviderLabel(configuredProvider) ?? configuredProvider ?? "";
 
   const submitDisabled = (() => {
     if (isSubmitting) return true;

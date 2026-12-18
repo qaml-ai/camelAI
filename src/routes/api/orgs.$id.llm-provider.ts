@@ -4,6 +4,7 @@ import { requirePathOrgSession, getAuthEnv } from '@/lib/auth.server';
 import { getEnv } from '@/lib/cloudflare.server';
 import { encryptCredentials, decryptCredentials } from '@/lib/integration-crypto';
 import {
+  DEFAULT_GEMINI_MODEL,
   buildPublicLlmProviderConfig,
   parseStoredLlmProviderConfig,
   stringifyStoredLlmProviderConfig,
@@ -23,9 +24,8 @@ import {
   DEFAULT_MCP_HTTP_TIMEOUT_MS,
   fetchMcpHttp,
 } from '../../../workers/main/src/mcp-values';
-import type { LlmProvider, LlmProviderConfigPublic } from '@/types';
+import { LLM_PROVIDERS, type LlmProvider, type LlmProviderConfigPublic } from '@/types';
 
-const VALID_PROVIDERS: LlmProvider[] = ['anthropic', 'bedrock', 'custom', 'openai', 'openrouter'];
 export const ANTHROPIC_API_KEY_VALIDATION_MODEL = 'claude-sonnet-5-5';
 const VALID_CUSTOM_AUTH_TYPES = ['bearer', 'x-api-key'] as const;
 const VALID_CUSTOM_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'] as const;
@@ -178,7 +178,7 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
         result.identity.planType,
       );
       waitUntil(
-        orgStub.notifyByokChanged().catch((error: unknown) => {
+        orgStub.notifyByokChanged("subscription").catch((error: unknown) => {
           console.error('[llm-provider] Failed to notify threads after OpenAI subscription connect:', error);
         }),
       );
@@ -201,7 +201,7 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
     const orgStub = authEnv.ORG.get(authEnv.ORG.idFromName(orgId));
     await orgStub.deleteOpenAiSubscription();
     waitUntil(
-      orgStub.notifyByokChanged().catch((error: unknown) => {
+      orgStub.notifyByokChanged("subscription").catch((error: unknown) => {
         console.error('[llm-provider] Failed to notify threads after OpenAI subscription disconnect:', error);
       }),
     );
@@ -210,9 +210,9 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
 
   if (intent === 'setProvider') {
     const provider = body.provider as string;
-    if (!VALID_PROVIDERS.includes(provider as LlmProvider)) {
+    if (!LLM_PROVIDERS.includes(provider as LlmProvider)) {
       return Response.json(
-        { error: `Invalid provider. Must be one of: ${VALID_PROVIDERS.join(', ')}` },
+        { error: `Invalid provider. Must be one of: ${LLM_PROVIDERS.join(', ')}` },
         { status: 400 }
       );
     }
@@ -362,8 +362,8 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
       return Response.json({ success: true, key_hint: keyHint(apiKey) });
     }
 
-    if (provider === 'openai' || provider === 'openrouter') {
-      const apiKey = (body.api_key as string)?.trim();
+    if (provider === 'openai' || provider === 'openrouter' || provider === 'gemini') {
+      const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
       if (!apiKey) {
         return Response.json({ error: 'API key is required' }, { status: 400 });
       }
@@ -378,6 +378,11 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
           { error: 'Invalid OpenRouter API key format. Keys should start with sk-or-' },
           { status: 400 }
         );
+      }
+      // Google AI Studio issues both standard and auth keys. Allow either format,
+      // but require more than the eight characters shown in the public hint.
+      if (provider === 'gemini' && (!/^[\x21-\x7e]{9,}$/.test(apiKey) || apiKey.startsWith('sk-'))) {
+        return Response.json({ error: 'Enter a Gemini API key from Google AI Studio.' }, { status: 400 });
       }
 
       const encrypted = await encryptCredentials({ api_key: apiKey }, env);
@@ -482,6 +487,25 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
           { success: false, message: `Bedrock API returned ${resp.status}` },
           { status: 200 }
         );
+      }
+
+      if (record.provider === 'gemini') {
+        if (typeof creds.api_key !== 'string' || !creds.api_key.trim()) {
+          return Response.json({ success: false, message: 'The saved Gemini key is missing. Save a new key and try again.' });
+        }
+        // Check the model without sending a prompt or putting the secret in a URL.
+        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}`, {
+          headers: { 'x-goog-api-key': creds.api_key },
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (resp.ok) {
+          return Response.json({ success: true, message: 'Gemini API key is valid' });
+        }
+        const message = [400, 401, 403].includes(resp.status)
+          ? 'Check your Gemini API key and its permissions in Google AI Studio. If the key is new, try again in a minute.'
+          : `Gemini API returned ${resp.status}. Check model availability and try again.`;
+        return Response.json({ success: false, message });
       }
 
       if (record.provider === 'openai' || record.provider === 'openrouter') {
@@ -596,6 +620,9 @@ export async function action({ request, context, params }: Pick<Route.ActionArgs
 
       return Response.json({ error: 'Unknown provider' }, { status: 400 });
     } catch (err) {
+      if (record.provider === 'gemini') {
+        return Response.json({ success: false, message: 'Could not verify the Gemini API key. Try again.' });
+      }
       return Response.json(
         { success: false, message: `Test failed: ${(err as Error).message}` },
         { status: 200 }

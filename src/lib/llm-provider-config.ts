@@ -10,6 +10,7 @@ import { decryptCredentials, type IntegrationKeyInput } from "./integration-cryp
 export const DEFAULT_LLM_MODEL: LlmModel = "gpt-6-luna";
 export const DEFAULT_OPENAI_MODEL: LlmModel = "gpt-6-luna";
 export const DEFAULT_OPENROUTER_MODEL: LlmModel = "gpt-6-luna";
+export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash" satisfies LlmModel;
 /** The default for keys that cannot run Luna (Anthropic, Claude-only Bedrock). */
 export const DEFAULT_ANTHROPIC_MODEL: LlmModel = "sonnet";
 export const CUSTOM_LLM_MODEL: LlmModel = "custom";
@@ -131,9 +132,9 @@ export const OPENAI_COMPATIBLE_LLM_MODEL_OPTIONS: ReadonlyArray<{
     description: "GPT-5.6 Terra through Amazon Bedrock",
   },
   {
-    value: "gemini-3.8-flash",
+    value: DEFAULT_GEMINI_MODEL,
     label: "Gemini 3.8 Flash",
-    description: "OpenRouter/camelAI hosted fast high-intelligence coding model",
+    description: "Fast Google coding model",
   },
   {
     value: "deepseek-v4-auto",
@@ -189,12 +190,14 @@ export const LLM_MODEL_OPTIONS: ReadonlyArray<{
   ...CUSTOM_LLM_MODEL_OPTIONS,
 ];
 
-const OPENROUTER_ONLY_MODELS = new Set<LlmModel>([
+// OpenAI-compatible picker entries served through OpenRouter on hosted
+// credits. None run on an OpenAI key or subscription. Gemini also has BYOK.
+const OPENROUTER_ROUTED_MODELS = new Set<LlmModel>([
   "kimi-k3",
   "grok-4.7",
   "glm-5.3",
   "glm-5.3-flash",
-  "gemini-3.8-flash",
+  DEFAULT_GEMINI_MODEL,
   "deepseek-v4.1-flash",
 ]);
 
@@ -285,6 +288,7 @@ export function getDefaultLlmModel(
 ): LlmModel {
   if (orgProvider === "openai") return DEFAULT_OPENAI_MODEL;
   if (orgProvider === "openrouter") return DEFAULT_OPENROUTER_MODEL;
+  if (orgProvider === "gemini") return DEFAULT_GEMINI_MODEL;
   if (
     orgProvider === "bedrock" &&
     isBedrockOpenAiModelAllowedInRegion(
@@ -339,7 +343,7 @@ export function isLlmModelCoveredByOpenAiSubscription(
 ): boolean {
   return (
     isOpenAiCompatibleLlmModel(model) &&
-    !OPENROUTER_ONLY_MODELS.has(model) &&
+    !OPENROUTER_ROUTED_MODELS.has(model) &&
     !BEDROCK_ONLY_OPENAI_MODELS.has(model) &&
     !CAMELAI_HOSTED_ONLY_MODELS.has(model)
   );
@@ -438,9 +442,10 @@ export function isLlmModelAllowedForOrgProvider(
   if (CAMELAI_HOSTED_ONLY_MODELS.has(model) && orgProvider) {
     return false;
   }
+  if (orgProvider === "gemini") return model === DEFAULT_GEMINI_MODEL;
   if (orgProvider === "openai") {
     return isOpenAiCompatibleLlmModel(model) &&
-      !OPENROUTER_ONLY_MODELS.has(model) &&
+      !OPENROUTER_ROUTED_MODELS.has(model) &&
       !BEDROCK_ONLY_OPENAI_MODELS.has(model);
   }
   if (orgProvider === "anthropic") {
@@ -460,13 +465,10 @@ export function isLlmModelAllowedForOrgProvider(
     }
     if (isOpenAiCompatibleCustomApi(options?.customApi)) {
       return isOpenAiCompatibleLlmModel(model) &&
-        !OPENROUTER_ONLY_MODELS.has(model) &&
+        !OPENROUTER_ROUTED_MODELS.has(model) &&
         !BEDROCK_ONLY_OPENAI_MODELS.has(model);
     }
     return !BEDROCK_ONLY_OPENAI_MODELS.has(model);
-  }
-  if (OPENROUTER_ONLY_MODELS.has(model)) {
-    return orgProvider !== "openai";
   }
   if (BEDROCK_ONLY_OPENAI_MODELS.has(model)) return false;
   if (model === CUSTOM_LLM_MODEL) return false;
@@ -480,6 +482,7 @@ export function isLlmModelCoveredByByokProvider(
   if (!provider) return false;
   if (!model) return true;
   if (provider === "openrouter") return true;
+  if (provider === "gemini") return model === DEFAULT_GEMINI_MODEL;
   if (provider === "anthropic") {
     return isAnthropicLlmModel(model);
   }
@@ -490,7 +493,7 @@ export function isLlmModelCoveredByByokProvider(
   }
   if (provider === "openai") {
     return isOpenAiCompatibleLlmModel(model) &&
-      !OPENROUTER_ONLY_MODELS.has(model) &&
+      !OPENROUTER_ROUTED_MODELS.has(model) &&
       !BEDROCK_ONLY_OPENAI_MODELS.has(model);
   }
   if (provider === "custom") return true;
@@ -665,13 +668,7 @@ export async function buildPublicLlmProviderConfig(
       integrationKeys,
       { store: "llm_provider_config" },
     );
-    const primaryKey =
-      record.provider === "anthropic" ||
-      record.provider === "openai" ||
-      record.provider === "openrouter" ||
-      record.provider === "custom"
-        ? creds.api_key
-        : creds.bearer_token;
+    const primaryKey = record.provider === "bedrock" ? creds.bearer_token : creds.api_key;
     if (primaryKey) {
       hint = keyHint(primaryKey);
     }

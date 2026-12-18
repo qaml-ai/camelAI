@@ -12,6 +12,7 @@ import {
   getVisibleLlmModelOptions,
   isLlmModel,
   isLlmModelAllowedForNewThread,
+  isLlmModelCoveredByByokProvider,
   normalizeLlmModel,
   parseStoredLlmProviderConfig,
   resolveStoredLlmModel,
@@ -50,7 +51,7 @@ const PINNED_HOSTED_MODELS = [
   ...OPENAI_COMPATIBLE_MODELS.filter((model) => model !== CAMEL_CODE_MODEL),
 ] as const;
 
-const OPENROUTER_ONLY_MODELS = [
+const OPENROUTER_ROUTED_MODELS = [
   "gemini-3.8-flash",
   "deepseek-v4.1-flash",
   "kimi-k3",
@@ -110,6 +111,17 @@ describe("llm provider config helpers", () => {
       }),
     ).toBe("custom");
     expect(parseStoredLlmProviderConfig("{}")).toEqual({});
+  });
+
+  it("uses Gemini 3.8 Flash for Gemini keys while preserving independent model access", () => {
+    const flash = "gemini-3.8-flash";
+    expect(normalizeLlmModel(undefined, "gemini")).toBe(flash);
+    expect(normalizeLlmModel("gemini-3.5-flash", "gemini")).toBe(flash);
+    expect(getLlmModelOptions("gemini", { allowCamelCode: false }).map(m => m.value)).toEqual([flash]);
+    expect(isLlmModelAllowedForNewThread("gpt-6-luna", "gemini", { allowOpenAiSubscription: true })).toBe(true);
+    expect(ALL_LLM_MODELS.filter(model => isLlmModelCoveredByByokProvider(model, "gemini"))).toEqual([flash]);
+    expect(isLlmModelCoveredByByokProvider(flash, "openai")).toBe(false);
+    expect(isLlmModelCoveredByByokProvider(flash, "openrouter")).toBe(true);
   });
 
   it("keeps explicitly stored models instead of moving them to the new default", () => {
@@ -391,7 +403,7 @@ describe("llm provider config helpers", () => {
     expect(
       isLlmModelAllowedForNewThread("gpt-5.4-mini", "openrouter"),
     ).toBe(false);
-    for (const model of OPENROUTER_ONLY_MODELS) {
+    for (const model of OPENROUTER_ROUTED_MODELS) {
       expect(
         isLlmModelAllowedForNewThread(model, "openrouter"),
       ).toBe(true);

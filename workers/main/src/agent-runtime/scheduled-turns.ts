@@ -10,7 +10,7 @@ import { RUNTIME_TOOL_PREFIX } from "../../../../src/lib/agent-runtime-shared.js
 import { runtimeApi } from "./runtime-api.js";
 import { v2AgentPath, v2Json, type V2Agent, type V2Run } from "./runtime-v2.js";
 import { directRuntimeRow, moveThreadForSend, type UnmovableReason } from "./thread-migration.js";
-import { runtimeDirectThreadsEnabled, startRuntimeTurn } from "./thread-runtime.js";
+import { ensureLegacyThreadPromotedToV2, runtimeDirectThreadsEnabled, startRuntimeTurn } from "./thread-runtime.js";
 
 /** What a scheduled run must do before it ends, naming the outcome tool as the run's agent has it. */
 export function automationOutcomeInstruction(toolName: string, howToCall = ""): string {
@@ -90,6 +90,9 @@ export async function startScheduledRuntimeTurn(env: ChatEnv, request: Scheduled
     row = moved.row;
   }
   if (!row) return null;
+  if (row.agentId && row.runtimeVersion !== "v2") {
+    row = await ensureLegacyThreadPromotedToV2(env, context, row, request.userId);
+  }
   if (row.agentId && await agentRunning(env, row.agentId, row.runtimeVersion)) {
     return { status: "busy", error: "Thread is busy with another run" };
   }

@@ -156,6 +156,10 @@ describe("usageRowFor", () => {
       .toMatchObject({ provider: "bedrock", model: "openai.gpt-5.6-terra", billing_source: "byok", credit_chargeable: false, estimated_cost_usd: 0.02 });
     expect(row({ keyScope: "org_org1", provider: "custom", model: "acme-70b" }))
       .toMatchObject({ provider: "custom", model: "acme-70b", billing_source: "byok", credit_chargeable: false });
+    for (const provider of ["google", "gemini"]) {
+      expect(row({ keyScope: "org_org1", provider, model: "gemini-3.8-flash" }))
+        .toMatchObject({ provider: "gemini", model: "gemini-3.8-flash", billing_source: "byok", credit_chargeable: false });
+    }
     // The runtime reports the agent as subject when it has none: no user then.
     expect(row({ actor: null, subject: "client_1" }).user_id).toBe("");
   });

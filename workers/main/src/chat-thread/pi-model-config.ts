@@ -438,12 +438,14 @@ export async function resolvePiRequestConfig(
       };
     }
   }
-  if (byokAllowed && byok?.provider === resolved.provider && byok.apiKey) {
+  // Pi's native Gemini catalog and the v1 runtime call this provider "google".
+  const nativeProvider = resolved.provider === "google" ? "gemini" : resolved.provider;
+  if (byokAllowed && byok?.provider === nativeProvider && byok.apiKey) {
     return {
       apiKey: byok.apiKey,
       billingSource: "byok",
       creditChargeable: false,
-      usageProvider: resolved.provider,
+      usageProvider: nativeProvider,
     };
   }
 
@@ -626,14 +628,12 @@ export async function resolveCurrentByokCredentials(
   );
   const config = parseStoredLlmProviderConfig(record.config);
 
-  if (record.provider === "anthropic" && creds.api_key) {
-    return withSubscription({ provider: "anthropic", apiKey: creds.api_key });
-  }
-  if (record.provider === "openai" && creds.api_key) {
-    return withSubscription({ provider: "openai", apiKey: creds.api_key });
-  }
-  if (record.provider === "openrouter" && creds.api_key) {
-    return withSubscription({ provider: "openrouter", apiKey: creds.api_key });
+  if (
+    creds.api_key &&
+    (record.provider === "anthropic" || record.provider === "openai" ||
+      record.provider === "gemini" || record.provider === "openrouter")
+  ) {
+    return withSubscription({ provider: record.provider, apiKey: creds.api_key });
   }
   if (record.provider === "custom" && creds.api_key && config.custom_base_url && config.custom_api) {
     return withSubscription({

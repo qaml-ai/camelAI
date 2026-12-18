@@ -11191,7 +11191,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   /** The org's provider keys changed: keep the runtime's key scope in step (threads pick them up on their next run). */
-  async notifyByokChanged(): Promise<number> {
+  async notifyByokChanged(change: "provider" | "subscription" = "provider"): Promise<number> {
     const env = this.env as unknown as KeyScopeEnv;
     const chatEnv = this.env as unknown as ChatEnv;
     const orgId = this.getInfoSync()?.id;
@@ -11208,7 +11208,9 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     }
     if (orgId && chatEnv.AGENT_RUNTIME_V2_API_TOKEN) {
       this.ctx.waitUntil(
-        syncV2OrgKeyScopesOnProviderChange(chatEnv, orgId, providerConfig).catch((error) => {
+        syncV2OrgKeyScopesOnProviderChange(chatEnv, orgId, providerConfig, {
+          subscriptionChanged: change === "subscription",
+        }).catch((error) => {
           console.error("[OrgDO] agent runtime v2 key scope sync failed", {
             orgId,
             error: error instanceof Error ? error.message : String(error),

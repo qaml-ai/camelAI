@@ -269,6 +269,7 @@ Parameters:
     AllowedValues:
       - bedrock
       - anthropic
+      - gemini
       - openai
       - openrouter
       - custom

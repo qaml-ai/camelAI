@@ -218,6 +218,24 @@ describe("selfhost ai binding", () => {
     });
   });
 
+  it("uses Gemini Flash for auxiliary generation with a Gemini operator key", async () => {
+    const fetchMock = vi.fn(async () =>
+      Response.json({ choices: [{ message: { content: "Generated title" } }] }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const binding = makeBinding({ provider: "gemini", apiKey: "gemini-fixture" });
+    await expect(binding.run(AUXILIARY_AI_MODEL, {
+      messages: [{ role: "user", content: "Build a search page" }],
+      max_tokens: 30,
+    })).resolves.toEqual({ response: "Generated title" });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer gemini-fixture" });
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      model: "gemini-3.8-flash", reasoning_effort: "low", max_tokens: 512,
+    });
+  });
+
   it("uses a fast inexpensive model for OpenRouter auxiliary generation", async () => {
     const fetchMock = vi.fn(async () =>
       Response.json({

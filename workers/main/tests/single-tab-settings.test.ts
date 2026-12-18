@@ -570,6 +570,53 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     expect((await org.getWorkerScript("web"))?.custom_domain_hostname).toBeNull();
   });
 
+  it("rejects malformed Gemini keys before replacing an org's credentials", async () => {
+    const { id, org, headers, context } = await fixture(pinned);
+    for (const api_key of [null, " ", "tiny", "AIza key with spaces", "sk-or-v1-wrong-provider"]) {
+      const request = new Request(`${origin}/api/orgs/${id}/llm-provider`, {
+        method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ intent: "setProvider", provider: "gemini", api_key }),
+      });
+      const result = await provider({ request, context, params: { id } } as never);
+      expect(result.status).toBe(400);
+    }
+    expect(await org.getLlmProviderConfig(await mintDoRpcCapability(bindings, "OrgDO.getLlmProviderConfig"))).toBeNull();
+  });
+
+  it("saves a redacted Gemini key and tests Flash without sending a prompt", async () => {
+    const { id, org, json, send, orgScope } = await fixture(pinned);
+    const apiKey = "AQ.test-gemini-secret";
+    const path = `/api/orgs/${id}/llm-provider`;
+    const saved = await json(aiProvider, orgSettings + "ai-provider", {
+      ...orgScope, intent: "setProvider", provider: "gemini", api_key: ` ${apiKey} `,
+    });
+    expect(saved).toEqual({ success: true, key_hint: "AQ.test-..." });
+    const record = await org.getLlmProviderConfig(await mintDoRpcCapability(bindings, "OrgDO.getLlmProviderConfig"));
+    expect(record?.provider).toBe("gemini");
+    expect(JSON.stringify(record)).not.toContain(apiKey);
+    const result = await send(readProvider, path, {}, { id });
+    expect(result.config).toMatchObject({ provider: "gemini", key_hint: saved.key_hint });
+    expect(JSON.stringify(result)).not.toContain(apiKey);
+
+    const probe = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ name: "models/gemini-3.8-flash" }))
+      .mockResolvedValueOnce(new Response(apiKey, { status: 403 }))
+      .mockRejectedValueOnce(new Error(apiKey));
+    const test = () => json(provider, path, { intent: "testProvider" }, { id });
+    expect(await test()).toHaveProperty("success", true);
+    expect(probe).toHaveBeenCalledWith(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash",
+      expect.objectContaining({ headers: { "x-goog-api-key": apiKey }, redirect: "error" }),
+    );
+    expect(probe.mock.calls[0][1]?.body).toBeUndefined();
+    const denied = await test();
+    expect(denied).toMatchObject({ success: false, message: expect.stringContaining("permissions") });
+    expect(JSON.stringify(denied)).not.toContain(apiKey);
+    const failed = await test();
+    expect(failed).toMatchObject({ success: false });
+    expect(JSON.stringify(failed)).not.toContain(apiKey);
+  });
+
   it.each(["page", "api"])("saves and deletes BYOK and disconnects a subscription via the %s", async surface => {
     const { id, org, json, send, orgScope } = await fixture(pinned);
     const save = (fields: Record<string, string>) => surface === "page"
@@ -586,6 +633,7 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     const providers: Record<string, string>[] = [
       { provider: "openai", api_key: "sk-localfixture" },
       { provider: "openrouter", api_key: "sk-or-localfixture" },
+      { provider: "gemini", api_key: "AIza-localfixture" },
       { provider: "custom", api_key: "fixture", custom_name: "Local", custom_base_url: "https://provider.example.com",
         custom_model_id: "local", custom_auth_type: "bearer", custom_api: "openai-completions" },
       { provider: "bedrock", aws_region: "us-east-1", bearer_token: "fixture" },

@@ -28,7 +28,7 @@ references from one manifest.
 | Capability | Single-node release |
 | --- | --- |
 | Web application and reverse-proxy SSO | Supported |
-| Bedrock, Anthropic, OpenAI, OpenRouter, or custom key-backed chat | Supported |
+| Bedrock, Anthropic, Gemini, OpenAI, OpenRouter, or custom key-backed chat | Supported |
 | `env.AI.run()` in deployed apps | Supported with `SELFHOST_AI_PROVIDER=bedrock` (text generation) or a Cloudflare AI Gateway; not yet with other providers |
 | Custom agent skills + prompt append via `.selfhost/agent/` | Supported (additive; see `SELF_HOSTING.md`) |
 | Durable Objects, KV, R2, D1, queues, and workflows | Supported by local `workerd` services |
@@ -356,10 +356,11 @@ that names the model. See "AI calls from deployed apps" in `SELF_HOSTING.md`.
 The standalone default is the supported Bedrock model configured by the model
 catalog.
 
-Anthropic, OpenAI, and OpenRouter use the same key fields:
+Anthropic, Gemini, OpenAI, and OpenRouter use the same key fields. This
+example selects Gemini 3.8 Flash with a Google AI Studio key.
 
 ```dotenv
-SELFHOST_AI_PROVIDER=openrouter
+SELFHOST_AI_PROVIDER=gemini
 SELFHOST_AI_API_KEY=...
 ```
 

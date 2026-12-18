@@ -6,6 +6,7 @@
 // remain on ChatThreadDO and call into a PiModelMapping instance.
 import {
   DEFAULT_ANTHROPIC_MODEL,
+  DEFAULT_GEMINI_MODEL,
   DEFAULT_OPENAI_MODEL,
   getBedrockOpenAiModelRegions,
   normalizeLlmModel,
@@ -103,8 +104,13 @@ export class PiModelMapping {
         return openRouterReference("z-ai/glm-5.3");
       case "glm-5.3-flash":
         return openRouterReference("z-ai/glm-5.3-flash");
-      case "gemini-3.8-flash":
-        return openRouterReference("google/gemini-3.8-flash");
+      case DEFAULT_GEMINI_MODEL:
+        return {
+          provider: "google",
+          modelId: normalizedModelId,
+          hostedGatewayProvider: "openrouter",
+          hostedModelId: this.openRouterNitroModel(`google/${normalizedModelId}`),
+        };
       case "deepseek-v4.1-flash":
         return openRouterReference("deepseek/deepseek-v4.1-flash");
       case "deepseek-v4-auto":

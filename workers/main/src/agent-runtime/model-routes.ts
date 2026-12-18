@@ -50,6 +50,11 @@ export function v2RuntimeRouteTarget(
     const modelId = route.model.startsWith(prefix) ? route.model.slice(prefix.length) : route.model;
     return { model: `openai-codex/${modelId}`, keyScope: orgKeyScope(orgId) };
   }
+  // Pi/v1 calls the native provider google. v2 uses gemini for both
+  // the model prefix and the org's provider record (key-scopes.ts).
+  if (route.model.startsWith("google/")) {
+    return { model: `gemini/${route.model.slice("google/".length)}`, keyScope: route.keyScope };
+  }
   // Bedrock Claude runs as the inference-profile id runtimeModelRoute names
   // (`us.`/`eu.`/`jp.`/`au.`/`global.`), under the org's Bedrock Claude scope,
   // whose amazon-bedrock record is bedrock-runtime's Anthropic endpoint, which
@@ -208,6 +213,9 @@ export function runtimeModelRoute(
   if (config.usageProvider === "openrouter") {
     if (!/^https:\/\/openrouter\.ai\/api(\/v1)?\/?$/.test(model.baseUrl)) return null;
     return { kind: "scope", model: `openrouter/${model.id}`, keyScope: scope };
+  }
+  if (config.usageProvider === "gemini" && model.provider === "google" && model.api === "google-generative-ai") {
+    return { kind: "scope", model: `google/${model.id}`, keyScope: scope };
   }
   if ((config.usageProvider === "anthropic" || config.usageProvider === "openai") && model.provider === config.usageProvider) {
     return { kind: "scope", model: `${config.usageProvider}/${model.id}`, keyScope: scope };

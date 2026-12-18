@@ -434,6 +434,49 @@ describe("hosted virtual AI is unchanged by self-host Bedrock support", () => {
     await expect(resolveRouting(noRing, "smart")).rejects.toThrow(/integration key "d1" is unavailable/);
   });
 
+  it.each(["   ", 42])("refuses a malformed stored Gemini key (%j) before sending anything", async apiKey => {
+    const { scope, orgStub } = virtualAiTestScope();
+    orgStub.getLlmProviderConfig.mockResolvedValue({
+      provider: "gemini", config: "{}",
+      credentials_encrypted: await encryptCredentials({ api_key: apiKey }, "secret"),
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+    await expect(executeVirtualAiRun(scope, "auto", { messages: [{ role: "user", content: "hello" }] }))
+      .rejects.toThrow(/missing an API key/);
+    expect(orgStub.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps Gemini tiers and Flash on the org's Google key without using it for other models", async () => {
+    const { scope, orgStub, backgroundTasks } = virtualAiTestScope();
+    orgStub.getLlmProviderConfig.mockResolvedValue({
+      provider: "gemini", config: "{}",
+      credentials_encrypted: await encryptCredentials({ api_key: "org-google-key" }, "secret"),
+    });
+    const model = "google-ai-studio/gemini-3.8-flash";
+    for (const requested of ["cheap", "fast", "auto", "smart", "gemini-3.8-flash", "google/gemini-3.8-flash"]) {
+      expect(await resolveRouting(scope, requested)).toMatchObject({
+        provider: "gemini", gatewayProvider: "compat", model, byokKey: "org-google-key",
+      });
+    }
+    expect((await resolveRouting(scope, "openai/gpt-6-luna")).byokKey).toBeUndefined();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      choices: [{ message: { content: "ok" } }], usage: { prompt_tokens: 3, completion_tokens: 1 },
+    }));
+    await executeVirtualAiRun(scope, "auto", { messages: [{ role: "user", content: "hello" }] });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://gateway.ai.cloudflare.com/v1/acct/gateway/compat/chat/completions");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer org-google-key");
+    expect(JSON.parse(String(init?.body))).toMatchObject({ model });
+    const metered = { provider: "gemini", model: "gemini-3.8-flash" };
+    expect(orgStub.checkUserLlmUsageAccess).toHaveBeenCalledWith({ user_id: "user1", ...metered });
+    expect(orgStub.getCreditChargeableSpendUsd).not.toHaveBeenCalled();
+    await Promise.all(backgroundTasks);
+    expect(orgStub.recordUsage).toHaveBeenCalledWith(expect.objectContaining({
+      ...metered, billing_source: "byok", credit_chargeable: false,
+    }));
+  });
+
   it("still sends hosted auto to AI Gateway with the hosted token and credit check", async () => {
     const completion = {
       choices: [{ message: { content: "ok" } }],

@@ -3,6 +3,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { OrgDO } from "./auth";
 import { decryptCredentials, IntegrationKeyUnavailableError } from "../../../src/lib/integration-crypto";
 import {
+  DEFAULT_GEMINI_MODEL,
   isCreditFreeHostedModel,
   parseStoredLlmProviderConfig,
 } from "../../../src/lib/llm-provider-config";
@@ -55,7 +56,7 @@ export interface VirtualAiRunScope extends VirtualServiceScope<AIVirtualBindingE
 }
 
 export type TierName = "cheap" | "fast" | "auto" | "smart";
-export type ProviderKind = "openai" | "anthropic" | "bedrock" | "openrouter";
+export type ProviderKind = "openai" | "anthropic" | "bedrock" | "gemini" | "openrouter";
 export type GatewayProvider = "compat" | "openrouter";
 
 const TIERS: ReadonlySet<TierName> = new Set(["cheap", "fast", "auto", "smart"]);
@@ -78,6 +79,12 @@ const TIER_MODELS: Readonly<Record<ProviderKind, Readonly<Record<TierName, strin
     fast: "anthropic.claude-sonnet-5-5",
     auto: "anthropic.claude-sonnet-5-5",
     smart: "anthropic.claude-opus-5-5",
+  },
+  gemini: {
+    cheap: DEFAULT_GEMINI_MODEL,
+    fast: DEFAULT_GEMINI_MODEL,
+    auto: DEFAULT_GEMINI_MODEL,
+    smart: DEFAULT_GEMINI_MODEL,
   },
   openrouter: {
     cheap: "openai/gpt-6-luna",
@@ -264,9 +271,9 @@ interface ResolvedRouting {
  * Resolve a model string + the org's BYOK config into a concrete provider route.
  *
  * Friendly tiers (`cheap`/`fast`/`auto`/`smart`) pick a per-provider model based
- * on the org's active BYOK key (Anthropic / OpenAI / Bedrock / OpenRouter) —
+ * on the org's active BYOK key (Anthropic / OpenAI / Bedrock / Gemini / OpenRouter) —
  * orgs without BYOK get the OpenRouter mapping routed through our hosted credits.
- * Anything else is treated as a real OpenRouter model id and passes through to
+ * Gemini keys also cover the picker's explicit Flash id. Other ids pass through to
  * the OpenRouter route (still using the org's OpenRouter BYOK if present).
  *
  * A self-hosted install whose own provider is Bedrock (SELFHOST_AI_PROVIDER)
@@ -290,6 +297,17 @@ export async function resolveRouting(
   }
   const byok = await readOrgByok(scope.env, scope.props);
   const trimmed = normalizeLegacyModel(rawModel);
+
+  // The picker alias normalizes to an OpenRouter id. Only route this
+  // specific Gemini model to Google with the org's Gemini key.
+  if (byok?.provider === "gemini" && trimmed === `google/${DEFAULT_GEMINI_MODEL}`) {
+    return {
+      provider: "gemini",
+      gatewayProvider: "compat",
+      model: formatModelForProvider("gemini", DEFAULT_GEMINI_MODEL),
+      byokKey: byok.apiKey,
+    };
+  }
 
   if (TIERS.has(trimmed as TierName)) {
     const tier = trimmed as TierName;
@@ -373,14 +391,11 @@ async function readOrgByok(
 
   switch (record.provider) {
     case "openai":
-      if (!creds.api_key) throw missingKey();
-      return { provider: "openai", apiKey: creds.api_key };
     case "anthropic":
-      if (!creds.api_key) throw missingKey();
-      return { provider: "anthropic", apiKey: creds.api_key };
+    case "gemini":
     case "openrouter":
-      if (!creds.api_key) throw missingKey();
-      return { provider: "openrouter", apiKey: creds.api_key };
+      if (typeof creds.api_key !== "string" || !creds.api_key.trim()) throw missingKey();
+      return { provider: record.provider, apiKey: creds.api_key };
     case "bedrock":
       if (!creds.bearer_token) throw missingKey();
       return {
@@ -437,6 +452,11 @@ export async function executeVirtualAiRun(
       );
   const billingSource: "byok" | "hosted" = usesByok ? "byok" : "hosted";
   const usageProvider = routing.usageProvider ?? routing.provider;
+  // Pricing overrides match the same provider and model as chat and app agents.
+  // The google-ai-studio prefix only selects the destination at the gateway.
+  const usageModel = routing.provider === "gemini"
+    ? routing.model.replace(/^google-ai-studio\//, "")
+    : routing.model;
   const requestId = crypto.randomUUID();
   if (scope.props.userId) {
     const orgStub = scope.env.ORG.get(scope.env.ORG.idFromName(scope.props.orgId));
@@ -447,7 +467,7 @@ export async function executeVirtualAiRun(
       threadId: "virtual-ai",
       userId: scope.props.userId,
       provider: usageProvider,
-      model: routing.model,
+      model: usageModel,
     });
   } else if (requestId.charCodeAt(0) % 16 === 0) {
     recordObservabilityEvent(scope.env, {
@@ -459,7 +479,7 @@ export async function executeVirtualAiRun(
       orgId: scope.props.orgId,
       workspaceId: scope.props.workspaceId,
       provider: usageProvider,
-      model: routing.model,
+      model: usageModel,
       sampleIndex: scope.props.workspaceId,
     });
   }
@@ -476,7 +496,7 @@ export async function executeVirtualAiRun(
       scope.props,
       usage,
       usageProvider,
-      routing.model,
+      usageModel,
       Date.now() - startedAt,
       access.creditChargeable,
       billingSource,
@@ -815,7 +835,7 @@ function buildGatewayURL(
 /**
  * Format a tier-resolved model id for the destination route.
  *
- * - OpenAI/Anthropic compat routing requires `provider/model` (CF AI Gateway's
+ * - OpenAI/Anthropic/Gemini compat routing requires `provider/model` (CF AI Gateway's
  *   unified API dispatches on the prefix).
  * - OpenRouter ids stay bare and get `:nitro` appended.
  * - Bedrock ids go in the URL path, not the body, so they're returned as-is.
@@ -829,6 +849,8 @@ function formatModelForProvider(
       return `openai/${baseModel}`;
     case "anthropic":
       return `anthropic/${baseModel}`;
+    case "gemini":
+      return `google-ai-studio/${baseModel}`;
     case "bedrock":
       return baseModel;
     case "openrouter":

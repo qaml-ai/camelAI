@@ -35,6 +35,7 @@ import {
   putKeyScopeModelProvider,
   putKeyScopeProvider,
   runtimeApi,
+  RuntimeApiError,
   type KeyScopeModel,
   type KeyScopeModelProvider,
   type KeyScopeProvider,
@@ -154,7 +155,7 @@ export function hostedModelHeaders(thread: { orgId: string; workspaceId: string;
 
 /**
  * An org's key scope, from its AI provider settings: its BYOK key for
- * Anthropic, OpenAI, OpenRouter or Bedrock (its API key, at its region's
+ * Anthropic, OpenAI, Gemini, OpenRouter or Bedrock (its API key, at its region's
  * bedrock-runtime), and as model providers of the scope its custom endpoint,
  * or Bedrock's OpenAI models over bedrock-mantle. The ChatGPT subscription has
  * no entry (Codex goes through chiridion's forwarder).
@@ -219,6 +220,10 @@ async function scopeEntries(
     case "anthropic":
     case "openai":
       return { providers: creds.api_key ? { [provider]: { apiKey: creds.api_key } } : {} };
+    case "gemini": {
+      const apiKey = typeof creds.api_key === "string" ? creds.api_key.trim() : "";
+      return { providers: apiKey ? { google: { apiKey } } : {} };
+    }
     case "openrouter":
       return { providers: creds.api_key ? { openrouter: { apiKey: creds.api_key, headers: OPENROUTER_ATTRIBUTION } } : {} };
     case "bedrock": {
@@ -426,6 +431,23 @@ function rememberSynced(scope: string, print: string): void {
   syncedHere.set(scope, { print, at: Date.now() });
 }
 
+// A missing key is already removed. Retry transient failures once, then leave
+// the old sync record intact so a later sync still knows what to remove.
+async function removeRuntimeKey(remove: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await remove();
+      return;
+    } catch (error) {
+      if (error instanceof RuntimeApiError && error.status === 404) return;
+      if (attempt > 0 || (error instanceof RuntimeApiError && error.status < 500 && error.status !== 429)) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+}
+
 /**
  * Make the runtime's scope hold exactly `entries`: put changed entries, then
  * drop ones no longer configured (so a rotation never leaves the scope empty
@@ -448,7 +470,7 @@ export async function syncKeyScope(
   const names = Object.keys(providers);
   const modelNames = Object.keys(modelProviders);
   if (names.length === 0 && modelNames.length === 0) {
-    if (synced) await deleteKeyScope(env, scope, fetcher);
+    if (synced) await removeRuntimeKey(() => deleteKeyScope(env, scope, fetcher));
     await env.APP_KV.delete(syncedKey(scope));
     rememberSynced(scope, print);
     return;
@@ -457,12 +479,11 @@ export async function syncKeyScope(
   for (const name of modelNames) await putKeyScopeModelProvider(env, scope, name, modelProviders[name], fetcher);
   for (const stale of synced?.providers ?? []) {
     if (!names.includes(stale)) {
-      await runtimeApi(env, "DELETE", `/v1/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(stale)}`, undefined, {}, fetcher)
-        .catch(() => undefined);
+      await removeRuntimeKey(() => runtimeApi(env, "DELETE", `/v1/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(stale)}`, undefined, {}, fetcher));
     }
   }
   for (const stale of synced?.modelProviders ?? []) {
-    if (!modelNames.includes(stale)) await deleteKeyScopeModelProvider(env, scope, stale, fetcher).catch(() => undefined);
+    if (!modelNames.includes(stale)) await removeRuntimeKey(() => deleteKeyScopeModelProvider(env, scope, stale, fetcher));
   }
   await env.APP_KV.put(syncedKey(scope), JSON.stringify({
     fingerprint: print,
@@ -561,6 +582,10 @@ async function v2EntriesFromScope(
 ): Promise<Record<string, V2ScopeProviderPayload>> {
   const out: Record<string, V2ScopeProviderPayload> = {};
   for (const [name, entry] of Object.entries(entries.providers)) {
+    if (name === "google") {
+      out.gemini = { apiKey: entry.apiKey ?? "", apiStyle: "gemini" };
+      continue;
+    }
     if (name === "amazon-bedrock") {
       const region = BEDROCK_RUNTIME_BASE_URL.exec(entry.baseUrl ?? "")?.[1];
       if (bedrockRuntime) {
@@ -637,7 +662,8 @@ async function v2EntriesFromScope(
 const BEDROCK_RUNTIME_BASE_URL = /^https:\/\/bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com\/?$/;
 
 const syncedV2Key = (scope: string) => `agent_runtime_v2_key_scope:${scope}`;
-const syncedV2Here = new Map<string, { print: string; at: number }>();
+type SyncedV2Scope = { fingerprint: string; providers: string[]; byokFingerprint?: string };
+const syncedV2Here = new Map<string, SyncedV2Scope & { at: number }>();
 
 async function fingerprintV2(entries: Record<string, V2ScopeProviderPayload>): Promise<string> {
   const canonical = JSON.stringify(canonicalOf(entries));
@@ -652,38 +678,58 @@ export async function syncV2KeyScope(
   codex?: CodexRoute | null,
 ): Promise<boolean> {
   const mapped = await v2EntriesFromScope(entries, codex, bedrockRuntimeScope(scope));
+  // Ordinary BYOK turns don't load the subscription. They must leave its
+  // credential alone, even when rotating the API key in the same scope.
+  // An explicit null clears it on subscription replacement or disconnect.
   const print = await fingerprintV2(mapped);
+  const matches = (state: SyncedV2Scope) =>
+    codex !== null && (state.fingerprint === print || (codex === undefined && state.byokFingerprint === print));
   const seen = syncedV2Here.get(scope);
-  if (seen?.print === print && Date.now() - seen.at < SYNCED_HERE_TTL_MS) return false;
-  const synced = await env.APP_KV.get<{ fingerprint: string; providers: string[] }>(syncedV2Key(scope), "json");
-  if (synced?.fingerprint === print) {
+  if (seen && matches(seen) && Date.now() - seen.at < SYNCED_HERE_TTL_MS) return false;
+  const synced = await env.APP_KV.get<SyncedV2Scope>(syncedV2Key(scope), "json");
+  if (synced && matches(synced)) {
     if (syncedV2Here.size >= SYNCED_HERE_MAX) syncedV2Here.clear();
-    syncedV2Here.set(scope, { print, at: Date.now() });
+    syncedV2Here.set(scope, { ...synced, at: Date.now() });
     return false;
   }
   const names = Object.keys(mapped);
+  const keepCodex = codex === undefined && synced?.providers.includes("openai-codex");
+  if (keepCodex) names.push("openai-codex");
   if (names.length === 0) {
-    if (synced) await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}`, { method: "DELETE" }).catch(() => undefined);
+    if (synced || codex === null) await removeRuntimeKey(() => v2Json(env, `/key-scopes/${encodeURIComponent(scope)}`, { method: "DELETE" }));
     await env.APP_KV.delete(syncedV2Key(scope));
-    syncedV2Here.set(scope, { print, at: Date.now() });
+    syncedV2Here.delete(scope);
     return true;
   }
-  for (const name of names) {
+  for (const name of Object.keys(mapped)) {
     await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(name)}`, {
       method: "PUT",
       body: mapped[name],
     });
   }
-  for (const stale of synced?.providers ?? []) {
+  // The subscription may have been added by another isolate since our last KV read.
+  const previous = new Set(synced?.providers);
+  if (codex === null) previous.add("openai-codex");
+  for (const stale of previous) {
     if (!names.includes(stale)) {
-      await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(stale)}`, {
+      await removeRuntimeKey(() => v2Json(env, `/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(stale)}`, {
         method: "DELETE",
-      }).catch(() => undefined);
+      }));
     }
   }
-  await env.APP_KV.put(syncedV2Key(scope), JSON.stringify({ fingerprint: print, providers: names }));
+  // Preserve the full-scope fingerprint format for older workers. When a
+  // rotation retained an unseen subscription, only the BYOK hash is known.
+  const state: SyncedV2Scope = { fingerprint: print, providers: names };
+  if (keepCodex) {
+    state.fingerprint = "partial";
+    state.byokFingerprint = print;
+  } else if (codex) {
+    const { "openai-codex": _subscription, ...byok } = mapped;
+    state.byokFingerprint = await fingerprintV2(byok);
+  }
+  await env.APP_KV.put(syncedV2Key(scope), JSON.stringify(state));
   if (syncedV2Here.size >= SYNCED_HERE_MAX) syncedV2Here.clear();
-  syncedV2Here.set(scope, { print, at: Date.now() });
+  syncedV2Here.set(scope, { ...state, at: Date.now() });
   return true;
 }
 
@@ -725,9 +771,11 @@ export async function syncV2OrgKeyScopesOnProviderChange(
   env: ChatEnv,
   orgId: string,
   record: ProviderRecord,
+  options: { subscriptionChanged?: boolean } = {},
 ): Promise<void> {
   const entries = await v2OrgScopeEntries(env, orgId, record);
-  await syncV2KeyScope(env, orgKeyScope(orgId), entries);
+  syncedV2Here.delete(orgKeyScope(orgId));
+  await syncV2KeyScope(env, orgKeyScope(orgId), entries, options.subscriptionChanged ? null : undefined);
   if (entries.providers["amazon-bedrock"]) await syncV2KeyScope(env, v2BedrockRuntimeKeyScope(orgId), entries);
   else await dropV2BedrockRuntimeScope(env, orgId);
 }
@@ -754,7 +802,7 @@ async function v2OrgScopeEntries(
 async function dropV2BedrockRuntimeScope(env: ChatEnv, orgId: string): Promise<void> {
   const scope = v2BedrockRuntimeKeyScope(orgId);
   if (!await env.APP_KV.get(syncedV2Key(scope))) return;
-  await v2Json(env, `/key-scopes/${encodeURIComponent(scope)}`, { method: "DELETE" });
+  await removeRuntimeKey(() => v2Json(env, `/key-scopes/${encodeURIComponent(scope)}`, { method: "DELETE" }));
   await env.APP_KV.delete(syncedV2Key(scope));
   syncedV2Here.delete(scope);
 }

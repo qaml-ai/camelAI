@@ -74,6 +74,7 @@ describe("key scope providers", () => {
 
   it("builds an org scope from its BYOK settings", async () => {
     const { kv } = memoryKv();
+    expect(await orgScopeProviders(env(kv), await record("gemini", { api_key: "  " }))).toEqual({ providers: {} });
     expect(await orgScopeProviders(env(kv), await record("anthropic", { api_key: "sk-ant" }))).toEqual({ providers: { anthropic: { apiKey: "sk-ant" } } });
     expect(await orgScopeProviders(env(kv), await record("openrouter", { api_key: "sk-or" }))).toMatchObject({ providers: { openrouter: { apiKey: "sk-or" } } });
     expect(await orgScopeProviders(env(kv), await record("custom", { api_key: "k" }))).toEqual({ providers: {}, modelProviders: {} });
@@ -180,6 +181,25 @@ describe("key scope providers", () => {
 });
 
 describe("syncKeyScope", () => {
+  it("keeps a failed v1 removal retryable and accepts a missing provider", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeRuntime();
+    const keyScope = "org_v1_retry";
+    await syncKeyScope(env(kv), keyScope, { providers: { google: { apiKey: "old" } } }, runtime.fetch);
+    const next = { providers: { openrouter: { apiKey: "new" } } };
+    let status = 500;
+    const fetcher = vi.fn(async (url, init) => init?.method === "DELETE"
+      ? new Response(null, { status })
+      : runtime.fetch(url, init));
+    await expect(syncKeyScope(env(kv), keyScope, next, fetcher)).rejects.toMatchObject({ status: 500 });
+    status = 404;
+    await syncKeyScope(env(kv), keyScope, next, fetcher);
+    expect(fetcher.mock.calls.at(-1)?.[0]).toContain("/providers/google");
+    fetcher.mockClear();
+    await syncKeyScope(env(kv), keyScope, next, fetcher);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it("puts a scope once, rotates it without emptying it, and deletes it when the key is removed", async () => {
     const { kv } = memoryKv();
     const runtime = fakeRuntime();
@@ -358,7 +378,7 @@ describe("self-host key scopes", () => {
 });
 
 /** camelRun v2's key scopes as the sync leaves them: scope -> provider -> record. */
-function fakeV2Runtime() {
+function fakeV2Runtime(onDelete?: (path: string) => Response | undefined) {
   const scopes = new Map<string, Map<string, Record<string, unknown>>>();
   const calls: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -366,6 +386,8 @@ function fakeV2Runtime() {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, path, ...(body ? { body } : {}) });
+    const failure = method === "DELETE" && onDelete?.(path);
+    if (failure) return failure;
     const [, , , scope, , provider] = path.split("/").map(decodeURIComponent);
     if (method === "PUT" && provider) {
       if (!scopes.has(scope)) scopes.set(scope, new Map());
@@ -402,6 +424,77 @@ const bedrockClaudeV2 = (geo: (id: string) => string) => ({
 const EU_WEST_1_CLAUDE = bedrockClaudeV2((id) => (/opus|haiku-4-5/.test(id) ? `eu.${id}` : `global.${id}`));
 
 describe("syncV2OrgKeyScope", () => {
+  it.each(["replace", "remove"])("retries a failed Gemini deletion on %s without losing the old key record", async action => {
+    const { kv, data } = memoryKv();
+    const org = `gemini_${action}`;
+    const key = `agent_runtime_v2_key_scope:org_${org}`;
+    let failures = 2;
+    const runtime = fakeV2Runtime(() => failures-- > 0 ? new Response(null, { status: 500 }) : undefined);
+    try {
+      const sync = (rec: Awaited<ReturnType<typeof record>> | null) =>
+        syncV2OrgKeyScopesOnProviderChange(v2EnvOf(kv), org, rec);
+      await sync(await record("gemini", { api_key: "old" }));
+      const next = action === "replace" ? await record("openrouter", { api_key: "new" }) : null;
+      await expect(sync(next)).rejects.toMatchObject({ status: 500 });
+      expect(JSON.parse(data.get(key)!).providers).toContain("gemini");
+      await sync(next);
+      expect(runtime.providers(`org_${org}`)).toEqual(next ? ["openrouter"] : []);
+      expect(runtime.calls.filter(c => c.method === "DELETE")).toHaveLength(3);
+      expect(data.has(key)).toBe(Boolean(next));
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("keeps a connected subscription across Gemini turns, rotations and removal until disconnect", async () => {
+    const { kv, data } = memoryKv();
+    const env = v2EnvOf(kv);
+    const org = "gemini_with_subscription";
+    const scope = `org_${org}`;
+    const runtime = fakeV2Runtime();
+    const codex = { credential: "fixture", accountId: "test", upstreamBase: "https://chatgpt.com/backend-api/codex", headers: {} };
+    try {
+      const gemini = await record("gemini", { api_key: "first" });
+      await syncV2OrgKeyScope(env, org, gemini, codex);
+      const snapshot = JSON.parse(data.get(`agent_runtime_v2_key_scope:${scope}`)!);
+      expect(snapshot.fingerprint).not.toEqual(snapshot.byokFingerprint);
+      runtime.calls.length = 0;
+      await syncV2OrgKeyScope(env, org, gemini);
+      await syncV2OrgKeyScope(env, org, gemini, codex);
+      expect(runtime.calls).toEqual([]);
+      const rotated = await record("gemini", { api_key: "rotated" });
+      await syncV2OrgKeyScopesOnProviderChange(env, org, rotated);
+      expect(runtime.providers(scope)).toEqual(["gemini", "openai-codex"]);
+      await syncV2OrgKeyScopesOnProviderChange(env, org, null);
+      expect(runtime.providers(scope)).toEqual(["openai-codex"]);
+      await syncV2OrgKeyScopesOnProviderChange(env, org, null, { subscriptionChanged: true });
+      expect(runtime.scopes.has(scope)).toBe(false);
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("revokes a disconnected subscription even when both caches only know about Gemini", async () => {
+    const { kv } = memoryKv();
+    const env = v2EnvOf(kv);
+    const org = "stale_subscription";
+    const scope = `org_${org}`;
+    const runtime = fakeV2Runtime();
+    try {
+      const gemini = await record("gemini", { api_key: "current" });
+      await syncV2OrgKeyScope(env, org, gemini);
+      // Another isolate added a subscription. Its KV write isn't visible yet.
+      runtime.scopes.get(scope)!.set("openai-codex", { apiKey: "revoked" });
+      await syncV2OrgKeyScopesOnProviderChange(env, org, gemini, { subscriptionChanged: true });
+      expect(runtime.providers(scope)).toEqual(["gemini"]);
+      expect(runtime.calls.at(-1)).toMatchObject({
+        method: "DELETE", path: `/v2/key-scopes/${scope}/providers/openai-codex`,
+      });
+    } finally {
+      runtime.restore();
+    }
+  });
+
   it("syncs an org's v2 scope exactly as before, and Bedrock Claude's own scope with bedrock-runtime's record", async () => {
     const { kv } = memoryKv();
     const runtime = fakeV2Runtime();

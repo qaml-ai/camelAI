@@ -367,6 +367,7 @@ description: Follow ACME runbooks. Use when shipping internal tools.
   // silently remain at their defaults.
   for (const providerCase of [
     { provider: 'anthropic' },
+    { provider: 'gemini' },
     { provider: 'openai' },
     { provider: 'openrouter' },
     {

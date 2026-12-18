@@ -49,7 +49,7 @@ import {
   canBuyCreditsForBillingState,
   formatTopUpCreditPacks,
 } from "@/lib/billing-credit-packs";
-import { BYOK_PROVIDERS } from "@/lib/byok-providers";
+import { getByokProviderLabel } from "@/lib/byok-providers";
 import { getCreditPeriodLabel } from "@/lib/credit-period-label";
 import {
   formatDate,
@@ -77,7 +77,6 @@ import {
   TopUpDialog,
   type TopUpDialogPack,
 } from "@/components/billing/top-up-dialog";
-import type { LlmProvider } from "@/types";
 
 interface UsageLogEntry {
   id: number;
@@ -105,18 +104,6 @@ export function meta() {
       content: "Track camelAI credit consumption.",
     },
   ];
-}
-
-function getByokProviderLabel(provider: LlmProvider): string {
-  if (
-    provider === "anthropic" ||
-    provider === "openai" ||
-    provider === "openrouter" ||
-    provider === "bedrock"
-  ) {
-    return BYOK_PROVIDERS[provider].label;
-  }
-  return provider;
 }
 
 export async function loader({ request, context }: Route.LoaderArgs) {

@@ -1,4 +1,4 @@
-import type { LlmProvider, LlmProviderConfigPublic } from "../types";
+import { LLM_PROVIDERS, type LlmProvider, type LlmProviderConfigPublic } from "../types";
 import { isSelfhostRuntime } from "./selfhost-runtime";
 import {
   keyHint,
@@ -44,13 +44,6 @@ export interface SelfhostAiProviderStatus {
   publicConfig?: LlmProviderConfigPublic;
 }
 
-const VALID_PROVIDERS = new Set<LlmProvider>([
-  "anthropic",
-  "bedrock",
-  "custom",
-  "openai",
-  "openrouter",
-]);
 const VALID_CUSTOM_APIS = new Set<CustomLlmProviderApi>([
   "openai-completions",
   "openai-responses",
@@ -127,12 +120,12 @@ export function getSelfhostAiProviderStatus(
       : { configured: false, valid: false };
   }
 
-  if (!VALID_PROVIDERS.has(providerValue as LlmProvider)) {
+  if (!LLM_PROVIDERS.includes(providerValue as LlmProvider)) {
     return {
       configured: true,
       valid: false,
       message:
-        "SELFHOST_AI_PROVIDER must be one of anthropic, bedrock, custom, openai, or openrouter.",
+        `SELFHOST_AI_PROVIDER must be one of ${LLM_PROVIDERS.join(", ")}.`,
     };
   }
 

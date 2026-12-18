@@ -354,7 +354,7 @@ export function resolveStrictUsageCost(
     (provider === "openai" && model.includes("gpt")) ||
     (provider === "anthropic" && model.includes("claude")) ||
     (provider === "bedrock" && (model.includes("claude") || model.includes("gpt"))) ||
-    ((provider === "google" || provider === "vertex") && model.includes("gemini"));
+    ((provider === "gemini" || provider === "google" || provider === "vertex") && model.includes("gemini"));
   const builtin = builtinProviderCompatible ? lookupPricingOrNull(input.model) : null;
   if (builtin) {
     return { meteredCostMicrousd: costFromBuiltin(input, builtin), costSource: "builtin_pricing" };

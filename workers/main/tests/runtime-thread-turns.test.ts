@@ -282,6 +282,59 @@ describe("startRuntimeTurn", () => {
     expect(configure.body).toHaveProperty("runLimits", null);
   });
 
+  it("uses Pi's google provider for both the key and Flash model on self-host v1", async () => {
+    const setup = await runtimeThread();
+    await setup.orgStub.updateThreadModel(setup.threadId, "gemini-3.8-flash");
+    const calls = fakeRuntime();
+    const selfhost = {
+      ...runtimeEnv,
+      CF_ACCOUNT_ID: "selfhost",
+      SELFHOST_AI_PROVIDER: "gemini",
+      SELFHOST_AI_API_KEY: "gemini-operator-fixture",
+    };
+    await send(setup, "Hello", "cm_google", undefined, selfhost);
+    const keyScope = `org_${setup.context.orgId}`;
+    expect(calls.find(call => call.path === `/v1/key-scopes/${keyScope}/providers/google`)?.body)
+      .toEqual({ apiKey: "gemini-operator-fixture" });
+    expect(calls.find(call => call.path === "/v1/agents")?.body)
+      .toMatchObject({ model: "google/gemini-3.8-flash", keyScope });
+  });
+
+  it("switches an existing Flash chat from OpenRouter to Gemini and rotates its key without changing models", async () => {
+    const setup = await runtimeThread("v2");
+    const { orgStub, context, sender, threadId } = setup;
+    const hostedEnv = {
+      ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
+      AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+    };
+    const keyScope = `org_${context.orgId}`;
+    const providerPath = `/v2/key-scopes/${keyScope}/providers`;
+    const agentPath = `/v2/agents/chiridion-thread-${threadId}`;
+    await orgStub.updateThreadModel(threadId, "gemini-3.8-flash");
+    const calls = fakeRuntime({
+      [`PUT ${agentPath}`]: () => Response.json({ id: "agt_flash" }),
+      "POST /v2/agents/agt_flash/runs": () => Response.json({ id: crypto.randomUUID(), status: "queued" }),
+    }, "https://run.camelai.com");
+    const turn = async (provider: string, apiKey: string) => {
+      const encrypted = await encryptCredentials({ api_key: apiKey }, hostedEnv);
+      await orgStub.setLlmProviderConfig(provider, encrypted, "{}", sender.userId);
+      calls.length = 0;
+      expect(await send(setup, "hello", crypto.randomUUID(), undefined, hostedEnv)).toMatchObject({ status: "accepted" });
+      expect(JSON.stringify(calls.filter(call => call.path.startsWith("/v2/agents/")))).not.toContain(apiKey);
+      return calls.find(call => call.path === agentPath && call.method === "PUT")?.body;
+    };
+    expect(await turn("openrouter", "sk-or-fixture")).toMatchObject({ model: "openrouter/google/gemini-3.8-flash", keyScope });
+    expect(await turn("gemini", "gemini-fixture-secret")).toMatchObject({ model: "gemini/gemini-3.8-flash", keyScope });
+    expect(calls.filter(call => call.path.startsWith(providerPath))).toMatchObject([
+      { method: "PUT", path: `${providerPath}/gemini`, body: { apiKey: "gemini-fixture-secret", apiStyle: "gemini" } },
+      { method: "DELETE", path: `${providerPath}/openrouter` },
+    ]);
+    await turn("gemini", "rotated-fixture-secret");
+    expect(calls.find(call => call.path === `${providerPath}/gemini`)?.body)
+      .toEqual({ apiKey: "rotated-fixture-secret", apiStyle: "gemini" });
+    expect(await orgStub.getThreadRuntime(threadId)).toMatchObject({ agentId: "agt_flash", model: "gemini/gemini-3.8-flash", keyScope });
+  });
+
   it.each([null, ...PREVIOUS_CAMEL_CODE_RUNTIME_MODELS])("uses Terra for every v2 camelCode agent, moving one configured on a previous route (%s)", async (configured) => {
     const setup = await runtimeThread();
     const { orgStub, context, sender } = setup;
@@ -1207,6 +1260,41 @@ describe("runtime seed request options", () => {
 
 describe("a v1 thread promoted to camelRun v2", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.each(["open", "send", "schedule"])("uses native Gemini on first %s with only v2 configured", async surface => {
+    const setup = await runtimeThread();
+    const { orgStub, context, sender, threadId } = setup;
+    const hostedEnv = {
+      ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
+      AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+      AGENT_RUNTIME_URL: undefined, AGENT_RUNTIME_API_TOKEN: undefined,
+    };
+    const encrypted = await encryptCredentials({ api_key: "gemini-fixture" }, hostedEnv);
+    await orgStub.setLlmProviderConfig("gemini", encrypted, "{}", sender.userId);
+    await orgStub.updateThreadModel(threadId, "gemini-3.8-flash");
+    await orgStub.setThreadRuntimeAgent(threadId, {
+      agentId: "client_before", model: "openrouter/google/gemini-3.8-flash", keyScope: "hosted", configured: {},
+    });
+    const row = (await orgStub.getThreadRuntime(threadId))!;
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/chiridion-thread-${threadId}-v2`]: () => Response.json({ id: "agt_promoted" }),
+      "GET /v2/agents/agt_promoted": () => Response.json({ id: "agt_promoted", activeRunId: null }),
+      "POST /v2/agents/agt_promoted/runs": () => Response.json({ id: "run", status: "queued" }),
+    }, "https://run.camelai.com");
+    const target = { model: "gemini/gemini-3.8-flash", keyScope: `org_${context.orgId}` };
+    if (surface === "open") {
+      expect(await ensureLegacyThreadPromotedToV2(hostedEnv, context, row, sender.userId)).toMatchObject(target);
+    } else {
+      const result = surface === "schedule"
+        ? await startScheduledRuntimeTurn(hostedEnv, { ...context, runId: "scheduled", message: "hello", trigger: "schedule" })
+        : await send(setup, "hello", "cm_promote", undefined, hostedEnv);
+      expect(result).toMatchObject({ status: "accepted" });
+      expect(calls.find(c => c.path.endsWith("/providers/gemini"))?.body)
+        .toEqual({ apiStyle: "gemini", apiKey: "gemini-fixture" });
+      expect(calls.find(c => c.path.endsWith("/runs"))?.body).toMatchObject({ keyScope: target.keyScope });
+    }
+    expect(calls.find(call => call.path.startsWith("/v2/agents/"))?.body).toMatchObject(target);
+  });
 
   it("gets a v2 agent under its -v2 key, seeded from what ChatThreadDO holds, and a row that says so", async () => {
     const { userId } = await createUser(testEnv, `promote-${crypto.randomUUID()}@example.com`, "password", "Promoted");

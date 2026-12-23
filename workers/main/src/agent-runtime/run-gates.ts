@@ -42,7 +42,7 @@ import { recordErrorEvent, recordObservabilityEvent } from "../observability";
 import { createPiSystemPrompt } from "../pi-system-prompt";
 import { appAgentsAvailable } from "./app-agents-availability";
 import { resolveAgentSkillCatalog } from "../selfhost-agent-pack";
-import { RUNTIME_PROMPT_PREAMBLE, type RuntimeRunConfig } from "./runtime-prompt";
+import { RUNTIME_PROMPT_PREAMBLE, RUNTIME_V2_PROMPT_PREAMBLE, type RuntimeRunConfig } from "./runtime-prompt";
 import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_AZURE_SOL_CAMEL_CODE_RUNTIME_MODEL, runtimeModelRoute, v2RuntimeRouteTarget, type RuntimeModelRoute } from "./model-routes";
 import { HOSTED_KEY_SCOPE, ensureHostedKeyScope, hostedModelHeaders, selfhostOperatorEndpointOrigin, syncOrgKeyScope, syncV2OrgKeyScope } from "./key-scopes";
 import { codexRoute } from "./codex-forwarder";
@@ -464,10 +464,7 @@ export function runtimeSystemPromptAppend(
     deployedConnectionsBindingEnabled: connectionsBindingEnabled(env),
     appAgentsEnabled: appAgentsAvailable(env),
   };
-  const scratch = runtimeVersion === "v2"
-    ? "\n\nOn camelRun v2, use codemode's fs.readFile, fs.writeFile and fs.readdir for the thread's scratch workspace."
-    : "";
-  const prefix = `${RUNTIME_PROMPT_PREAMBLE}${scratch}\n\n`;
+  const prefix = (runtimeVersion === "v2" ? RUNTIME_V2_PROMPT_PREAMBLE : RUNTIME_PROMPT_PREAMBLE) + "\n\n";
   const base = prefix + createPiSystemPrompt(context, options);
   const budget = runtimeVersion === "v2" ? WORKSPACE_GUIDANCE_PROMPT_MAX_CHARS
     : Math.max(0, V1_SYSTEM_PROMPT_APPEND_MAX_CHARS - base.length - PROMPT_BUDGET_MARGIN_CHARS);

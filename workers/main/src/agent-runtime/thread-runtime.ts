@@ -753,7 +753,13 @@ async function sendRuntimeTurn(
       return await v2Json<V2Run>(env, v2AgentPath(id) + "/runs", {
         method: "POST",
         body: {
-          prompt: promptText,
+          prompt: runFiles.length ? [
+            promptText,
+            "",
+            "<camelai system message>",
+            `Read either uploads/ path with \`await tools.${RUNTIME_TOOL_PREFIX}read({ location: "r2", path })\`. The user upload is the R2 original. A "Workspace attachment" is a copy in this thread's runtime repository and may be resized. Use the original path for other tools.`,
+            "</camelai system message>",
+          ].join("\n") : promptText,
           actor: sender.userId,
           ...(wireKeyScope ? { keyScope: wireKeyScope } : {}),
           idempotencyKey: input.clientMessageId,

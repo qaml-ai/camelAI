@@ -5,13 +5,16 @@
  *
  * Run with: bun run test:workers
  */
+import { Buffer } from "node:buffer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
+import { appendUserUploadReferences, parseUploadRefs } from "../../../src/lib/chat-attachment-refs";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
 import { stripSystemMessageTagsOnly } from "../../../src/lib/message-author";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
 import type { ChatEnv } from "../src/chat-thread/types";
+import { __testing as codeMode } from "../src/code-mode-tools";
 import { RUNTIME_PROMPT_VERSION } from "../src/agent-runtime/runtime-prompt";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import {
@@ -1083,7 +1086,7 @@ describe("the runtime prompt's two filesystems", () => {
     const append: string = calls.find((call) => call.path === "/v1/agents")!.body.systemPromptAppend;
     expect(append).toContain("/workspace is this conversation's scratch space");
     expect(append).toContain("fs in js_exec");
-    // Right on both runtimes: codemode has no fs, its code reads /workspace with tools.read.
+    // On v1 codemode reads /workspace with tools.read.
     expect(append).toContain("Your code tool is `codemode` (`js_exec` on older runtimes)");
     expect(append).toContain("tools.read and tools.write in codemode");
     expect(append).toContain("tools.read with offset and length in codemode, fs.readFile in js_exec");
@@ -1091,7 +1094,7 @@ describe("the runtime prompt's two filesystems", () => {
     expect(append).toContain("camel__import_file");
     expect(append).toContain("/workspace/tool-results/");
     expect(append).not.toMatch(/not fs\b/);
-    expect(RUNTIME_PROMPT_VERSION).toBe(9);
+    expect(RUNTIME_PROMPT_VERSION).toBe(10);
     expect(append).not.toContain("save_workspace_skill");
     expect(append).toContain("web_search, ask_human, and human-interactive tools");
     expect(append).toContain("`codemode` has no default 30-second timeout");
@@ -1148,6 +1151,114 @@ describe("uploads attached to the runtime message", () => {
     await testEnv.R2_BUCKET.put(buildWorkspaceScopedR2Key(setup.context.orgId, setup.context.workspaceId, `user-uploads/${filename}`), body, { httpMetadata: { contentType } });
   }
   const uploadRoute = (call: Call) => call.method === "PUT" && call.path.includes("/uploads/");
+  const hostedEnv = {
+    ...runtimeEnv, WORKER_BASE_URL: "https://camelai.dev", AGENT_RUNTIME_V2_TENANT: "test-v2",
+    AGENT_RUNTIME_V2_API_TOKEN: "test-key", AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: "test-secret",
+  };
+
+  async function attachmentReader(file: () => Response, images = hostedEnv.IMAGES) {
+    const { context, orgStub } = await runtimeThread("v2");
+    await orgStub.setThreadRuntimeAgent(context.threadId, {
+      agentId: "agt_upload", runtimeVersion: "v2", model: null, keyScope: null,
+    });
+    const calls = fakeRuntime({
+      "GET /v2/agents/agt_upload": () => Response.json({ repoId: "repo_upload", branch: "main" }),
+      "GET /v2/repos/repo_upload/files": file,
+    }, "https://run.camelai.com");
+    const read = (path: string, props: Partial<typeof context> = {}) =>
+      new codeMode.CodeModeToolsExecutor({ ...hostedEnv, IMAGES: images }, { props: { ...context, ...props } } as never)
+        .callTool("read", { location: "r2", path });
+    return { context, calls, read };
+  }
+
+  it.each([
+    ["pasted-text-1790000000000-ab12cd.txt", "text/plain", "first line\nsecond line ☕", "1-pasted-text.txt"],
+    ["report-1790000000001-ef34gh.csv", "text/csv", "item,count\nbooks,7", "1-report.csv"],
+  ])("reads both the prompt and v2 Workspace attachment paths for %s", async (filename, type, text, stagedName) => {
+    const setup = await runtimeThread("v2");
+    await upload(setup, filename, text, type);
+    const repo = { repoId: "repo_upload", branch: "refs/heads/thread" };
+    const commit = "a".repeat(64);
+    const files = new Map<string, Uint8Array>();
+    const calls = fakeRuntime({
+      [`PUT /v2/agents/chiridion-thread-${setup.threadId}`]: () => Response.json({ id: "agt_upload" }),
+      "PUT /v2/agents/agt_upload/repo": () => Response.json(repo),
+      "POST /v2/repos/repo_upload/write": ({ body }) => {
+        for (const file of body.puts) files.set(file.path, Buffer.from(file.base64, "base64"));
+        return Response.json({ commit });
+      },
+      "POST /v2/agents/agt_upload/runs": () => Response.json({ id: "run_1", status: "queued" }),
+      "GET /v2/agents/agt_upload": () => Response.json(repo),
+      "GET /v2/repos/repo_upload/files": ({ path }) => {
+        const query = new URL(path, RUNTIME).searchParams;
+        const bytes = files.get(query.get("path")!);
+        if (query.get("at") !== repo.branch || !bytes) return Response.json({}, { status: 404 });
+        return Response.json({ commit, size: bytes.byteLength, content: new TextDecoder().decode(bytes), base64: null });
+      },
+    }, "https://run.camelai.com");
+    const message = appendUserUploadReferences("Read this", [`uploads/${filename}`]);
+    expect(await send(setup, message, "client_123", undefined, hostedEnv)).toMatchObject({ status: "accepted" });
+    const { prompt, files: attached } = calls.find(call => call.path.endsWith("/runs"))!.body;
+    const original = parseUploadRefs(prompt).refs[0].mountPath;
+    expect(original).toBe(`uploads/${filename}`);
+    // camelRun appends each files[].path to the prompt as "Workspace attachment".
+    expect(attached).toEqual([{ path: `uploads/client_123/${stagedName}`, contentType: type, commit }]);
+    const tools = new codeMode.CodeModeToolsExecutor(hostedEnv, { props: setup.context } as never);
+    for (const path of [original, attached[0].path]) {
+      const details = path === original
+        ? { publicUrl: `/api/workspaces/${setup.context.workspaceId}/${path}` }
+        : { publicUrl: null, source: "workspace_attachment" };
+      await expect(tools.callTool("read", { location: "r2", path })).resolves.toMatchObject({ text, details });
+      await expect(tools.callTool("read", { location: "r2", path, offset: 2, limit: 1 }))
+        .resolves.toMatchObject({ text: text.split("\n")[1] });
+    }
+    expect(prompt).toContain('tools.camel__read({ location: "r2", path })');
+    expect(prompt).toContain("Workspace attachment");
+    expect(stripSystemMessageTagsOnly(prompt)).toBe(message);
+  });
+
+  it("only checks this thread's v2 repo for missing attachment paths and prefers real R2 objects", async () => {
+    const { context, calls, read } = await attachmentReader(() => Response.json({}, { status: 404 }));
+    const staged = "uploads/client_123/1-notes.txt";
+    await expect(read(staged, { workspaceId: "another" })).rejects.toThrow("R2 object not found");
+    await expect(read(staged, { threadId: undefined })).rejects.toThrow("R2 object not found");
+    for (const path of ["uploads/notes.txt", "uploads/client_123/notes.txt", "outputs/client_123/1-notes.txt"]) {
+      await expect(read(path)).rejects.toThrow("R2 object not found");
+    }
+    await expect(read("uploads/../1-notes.txt")).rejects.toThrow("segments");
+    expect(calls).toHaveLength(0);
+    await expect(read(staged)).rejects.toThrow("R2 object not found");
+    expect(calls.map(call => call.path.split("?")[0])).toEqual(["/v2/agents/agt_upload", "/v2/repos/repo_upload/files"]);
+    calls.length = 0;
+    await testEnv.R2_BUCKET.put(buildWorkspaceScopedR2Key(context.orgId, context.workspaceId, "user-uploads/client_123/1-notes.txt"), "R2 wins");
+    await expect(read(staged)).resolves.toMatchObject({ text: "R2 wins" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("reads a staged JPEG and retries inline processing without downloading it again", async () => {
+    const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0xff, 0xd9]);
+    const base64 = bytes.toString("base64");
+    const inputs: string[] = [];
+    const images = {
+      input: (stream: ReadableStream) => ({
+        transform: () => ({
+          output: async () => {
+            inputs.push(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64"));
+            if (inputs.length === 1) throw new Error("Try a smaller size");
+            return { image: () => new Response(base64).body, contentType: () => "image/jpeg" };
+          },
+        }),
+      }),
+    } as unknown as ImagesBinding;
+    const { calls, read } = await attachmentReader(() => Response.json({ size: bytes.length, content: null, base64 }), images);
+    const path = "uploads/initial_123/2-screenshot.jpg";
+    await expect(read(path)).resolves.toMatchObject({
+      content: [{ type: "text" }, { type: "image", mimeType: "image/jpeg", data: base64 }],
+      details: { path, publicUrl: null, source: "workspace_attachment" },
+    });
+    expect(inputs).toEqual([base64, base64]);
+    expect(calls.filter(call => call.path.includes("/files?"))).toHaveLength(1);
+  });
 
   it("streams the message's uploads from R2 to the agent and attaches them, keeping the R2 reference in the text", async () => {
     const setup = await runtimeThread();

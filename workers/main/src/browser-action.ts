@@ -1,26 +1,35 @@
 import { Type } from "typebox";
 import { Check } from "typebox/value";
+import { TEXT_SELECTOR_HELP } from "./browser-text-selector";
 import type { AppBrowserSession } from "./app-browser-binding";
 
-const nonBlank = Type.String({ pattern: "\\S" });
-const milliseconds = Type.Number({ minimum: 0 });
+const nonBlank = (description: string) => Type.String({ pattern: "\\S", description });
+const searchText = nonBlank("Text to search for.");
 const fields = {
-  selector: nonBlank,
-  text: Type.String(),
-  value: Type.String(),
-  values: Type.Union([Type.String(), Type.Array(Type.String())]),
-  key: nonBlank,
-  path: Type.String(),
-  url: Type.String(),
-  expression: nonBlank,
-  script: nonBlank,
-  attribute: nonBlank,
-  ms: milliseconds,
-  timeoutMs: milliseconds,
-  timeout: milliseconds,
-  hidden: Type.Boolean(),
-  maxChars: Type.Integer({ minimum: 1 }),
-  fullPage: Type.Boolean(),
+  selector: nonBlank(`${TEXT_SELECTOR_HELP} Text matches a case-insensitive substring of visible text.`),
+  text: Type.String({ description: "Text for waitForText or hasText, or the value for fill or type." }),
+  value: Type.String({ description: "For fill, type, or a single select value." }),
+  values: Type.Union([Type.String(), Type.Array(Type.String())], {
+    description: "For select, pass one option value or an array. Use either values or value.",
+  }),
+  key: nonBlank("Key for press."),
+  path: Type.String({ description: "App path for goto." }),
+  url: Type.String({ description: "Alias for goto path." }),
+  expression: nonBlank("JavaScript for evaluate or waitForFunction."),
+  script: nonBlank("Alias for evaluate or waitForFunction expression."),
+  attribute: nonBlank("Attribute name for getAttribute."),
+  ms: Type.Number({ minimum: 0, description: "Duration for waitForTimeout." }),
+  timeoutMs: Type.Number({
+    minimum: 0,
+    description: "For click, fill, type, select, hover, press with selector, getAttribute, textContent, innerText and waitFor*.",
+  }),
+  timeout: Type.Number({ minimum: 0, description: "Alias for timeoutMs." }),
+  hidden: Type.Boolean({ description: "For waitForSelector, wait for the match to disappear." }),
+  maxChars: Type.Integer({
+    minimum: 1,
+    description: "Limits textContent, innerText or content to the requested length (up to 30,000 characters). Shortened results include truncated=true and originalLength.",
+  }),
+  fullPage: Type.Boolean({ description: "For screenshot, capture the full page." }),
 };
 
 type Field = keyof typeof fields;
@@ -45,7 +54,7 @@ const methods = {
   waitForFunction: { params: ["expression"], options: ["timeoutMs"] },
   waitForTimeout: { params: ["ms"] },
   evaluate: { params: ["expression"] },
-  textContent: { params: ["selector"], optional: true, options: ["timeoutMs"] },
+  textContent: { params: ["selector"], optional: true, options: ["timeoutMs", "maxChars"] },
   hasText: { params: ["text"], options: ["selector"] },
   getAttribute: { params: ["selector", "attribute"], options: ["timeoutMs"] },
   count: { params: ["selector"] },
@@ -61,12 +70,13 @@ const methods = {
 const aliases: Partial<Record<Field, Field[]>> = {
   path: ["url"],
   value: ["text"],
+  values: ["value"],
   expression: ["script"],
   ms: ["timeoutMs", "timeout"],
 };
 
 type BrowserMethod = keyof typeof methods;
-export const BROWSER_SESSION_METHODS = Object.keys(methods) as BrowserMethod[];
+export const BROWSER_SESSION_METHODS = [...Object.keys(methods), "innerText"];
 
 function isBrowserMethod(method: string): method is BrowserMethod {
   return Object.hasOwn(methods, method);
@@ -84,7 +94,8 @@ export const browserActionParameters = Type.Object({
 
 export function parseBrowserAction(input: Record<string, unknown>) {
   const { session_id, sessionId = session_id, script_name, scriptName = script_name, method: rawMethod, args, ...named } = input;
-  const method = typeof rawMethod === "string" ? rawMethod.trim() : "";
+  const name = typeof rawMethod === "string" ? rawMethod.trim() : "";
+  const method = name === "innerText" ? "textContent" : name;
   const shape = "Expected { session_id, script_name?, method, args? } or named method fields instead of args.";
   if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error(`session_id is required. ${shape}`);
   if (scriptName !== undefined && typeof scriptName !== "string") throw new Error(`Invalid script_name. ${shape}`);
@@ -95,7 +106,7 @@ export function parseBrowserAction(input: Record<string, unknown>) {
   const { params, optional, options = [] }: Signature = methods[method];
   function invalid(reason: string): never {
     const names = params.map(key => [key, ...(aliases[key] ?? [])].join("|") + (optional ? "?" : ""));
-    const keys = ["session_id", "script_name?", `method: "${method}"`, ...names, ...options.map(key => key + "?")];
+    const keys = ["session_id", "script_name?", `method: "${name}"`, ...names, ...options.map(key => key + "?")];
     const positional = params.map(key => key + (optional ? "?" : ""));
     if (options.length) positional.push(`{ ${options.map(key => key + "?").join(", ")} }?`);
     throw new Error(`${reason}. Expected { ${keys.join(", ")} } or positional args: [${positional.join(", ")}].`);
@@ -103,7 +114,7 @@ export function parseBrowserAction(input: Record<string, unknown>) {
 
   // An empty fill/type value is meaningful, an empty text search isn't.
   function checkParam(key: Field, value: unknown) {
-    if (!Check(key === "text" ? nonBlank : fields[key], value)) invalid(`Invalid ${key}`);
+    if (!Check(key === "text" ? searchText : fields[key], value)) invalid(`Invalid ${key}`);
   }
 
   const connection = { sessionId: sessionId.trim(), scriptName };
@@ -130,6 +141,11 @@ export function parseBrowserAction(input: Record<string, unknown>) {
     delete named[supplied[0]];
     return value;
   });
+  if (options.includes("timeoutMs") && Object.hasOwn(named, "timeout")) {
+    if (Object.hasOwn(named, "timeoutMs")) invalid("Provide only one of timeoutMs, timeout");
+    named.timeoutMs = named.timeout;
+    delete named.timeout;
+  }
   for (const [key, value] of Object.entries(named)) {
     const option = options.find(k => k === key);
     if (!option || !Check(fields[option], value)) invalid(`Unexpected or invalid field "${key}"`);

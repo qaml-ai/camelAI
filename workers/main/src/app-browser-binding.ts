@@ -1,5 +1,6 @@
 import { RpcTarget, WorkerEntrypoint } from 'cloudflare:workers';
-import type { Browser, HTTPRequest, HTTPResponse, KeyInput, Page } from '@cloudflare/puppeteer';
+import type { Browser, ElementHandle, HTTPRequest, HTTPResponse, KeyInput, Page } from '@cloudflare/puppeteer';
+import { parseTextSelector, queryBrowserText } from './browser-text-selector.js';
 import type { CodeModeToolsProps } from './code-mode-tools.js';
 import type { OrgDO } from './auth.js';
 import {
@@ -193,9 +194,12 @@ function clampActionTimeout(timeoutMs: number | undefined): number {
   return Math.min(Math.max(Math.floor(timeoutMs), 100), BROWSER_SESSION_MAX_ACTION_TIMEOUT_MS);
 }
 
-function truncateText(value: string, maxLength: number): { text: string; truncated: boolean } {
+function truncateText(value: string, maxChars = BROWSER_SESSION_MAX_TEXT_CHARS) {
+  const maxLength = typeof maxChars === 'number' && maxChars >= 1
+    ? Math.min(Math.floor(maxChars), BROWSER_SESSION_MAX_TEXT_CHARS)
+    : BROWSER_SESSION_MAX_TEXT_CHARS;
   if (value.length <= maxLength) return { text: value, truncated: false };
-  return { text: value.slice(0, maxLength), truncated: true };
+  return { text: value.slice(0, maxLength), truncated: true, originalLength: value.length };
 }
 
 function toJsonSafe(value: unknown): unknown {
@@ -436,18 +440,47 @@ async function runBrowserSessionAction<T>(
   }
 }
 
-async function waitForBrowserSelector(
+type ElementQuery = AppBrowserActionOptions & {
+  mode: 'visible' | 'attached' | 'hidden' | 'control' | 'immediate';
+};
+
+async function browserElementHandle(page: Page, selector: string, { mode, timeoutMs }: ElementQuery) {
+  const query = parseTextSelector(requireSelector(selector));
+  if (mode === 'immediate') {
+    return query ? page.evaluateHandle(queryBrowserText, query, 'first' as const) : page.$(selector);
+  }
+  const timeout = clampActionTimeout(timeoutMs);
+  if (query) {
+    const match = mode === 'hidden' || mode === 'control' ? mode : 'first' as const;
+    return page.waitForFunction(queryBrowserText, { timeout }, query, match);
+  }
+  return page.waitForSelector(selector, {
+    timeout,
+    visible: mode === 'hidden' ? undefined : mode !== 'attached',
+    hidden: mode === 'hidden' || undefined,
+  });
+}
+
+// Reuse the handle returned by the wait. In particular, clearing a field
+// can change the very text that identified it.
+async function withBrowserElement<T>(
   state: AppBrowserSessionState,
   selector: string,
-  timeoutMs: number | undefined,
-  visible: boolean,
-  hidden = false,
-): Promise<void> {
-  await state.page.waitForSelector(selector, {
-    timeout: clampActionTimeout(timeoutMs),
-    visible: hidden ? undefined : visible,
-    hidden: hidden || undefined,
-  });
+  options: ElementQuery,
+  use: (element: ElementHandle<Element>) => Promise<T>,
+  missing?: T,
+): Promise<T> {
+  const handle = await browserElementHandle(state.page, selector, options);
+  try {
+    const element = handle?.asElement();
+    if (!element) {
+      if (missing !== undefined) return missing;
+      throw new Error(`No element matches ${selector}`);
+    }
+    return await use(element as ElementHandle<Element>);
+  } finally {
+    await handle?.dispose();
+  }
 }
 
 function resolveBrowserTarget(state: AppBrowserSessionState, path: string | undefined): string {
@@ -598,11 +631,9 @@ export class AppBrowserSession extends RpcTarget {
   }
 
   async click(selector: string, options?: AppBrowserActionOptions): Promise<{ ok: true }> {
-    requireSelector(selector);
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `click ${selector}`, async () => {
-      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
-      await state.page.click(selector);
+      await withBrowserElement(state, selector, { ...options, mode: 'visible' }, element => element.click());
       return { ok: true as const };
     });
   }
@@ -612,16 +643,15 @@ export class AppBrowserSession extends RpcTarget {
     value: string,
     options?: AppBrowserActionOptions,
   ): Promise<{ ok: true }> {
-    requireSelector(selector);
     const text = typeof value === 'string' ? value : String(value ?? '');
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `fill ${selector}`, async () => {
-      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
-      // Select-all then delete clears controlled inputs (e.g. React) through
-      // real key events, unlike assigning element.value directly.
-      await state.page.click(selector, { clickCount: 3 });
-      await state.page.keyboard.press('Backspace');
-      if (text) await state.page.type(selector, text);
+      await withBrowserElement(state, selector, { ...options, mode: 'control' }, async (element) => {
+        // Clear controlled inputs (e.g. React) through real key events.
+        await element.click({ clickCount: 3 });
+        await state.page.keyboard.press('Backspace');
+        if (text) await element.type(text);
+      });
       return { ok: true as const };
     });
   }
@@ -631,11 +661,10 @@ export class AppBrowserSession extends RpcTarget {
     text: string,
     options?: AppBrowserActionOptions,
   ): Promise<{ ok: true }> {
-    requireSelector(selector);
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `type into ${selector}`, async () => {
-      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
-      await state.page.type(selector, typeof text === 'string' ? text : String(text ?? ''));
+      await withBrowserElement(state, selector, { ...options, mode: 'control' },
+        element => element.type(typeof text === 'string' ? text : String(text ?? '')));
       return { ok: true as const };
     });
   }
@@ -647,8 +676,7 @@ export class AppBrowserSession extends RpcTarget {
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `press ${key}`, async () => {
       if (options?.selector) {
-        await waitForBrowserSelector(state, options.selector, options?.timeoutMs, true);
-        await state.page.focus(options.selector);
+        await withBrowserElement(state, options.selector, { ...options, mode: 'control' }, element => element.focus());
       }
       await state.page.keyboard.press(key as KeyInput);
       return { ok: true as const };
@@ -660,22 +688,19 @@ export class AppBrowserSession extends RpcTarget {
     values: string | string[],
     options?: AppBrowserActionOptions,
   ): Promise<{ selected: string[] }> {
-    requireSelector(selector);
     const list = (Array.isArray(values) ? values : [values]).map((value) => String(value));
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `select ${selector}`, async () => {
-      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
-      const selected = await state.page.select(selector, ...list);
+      const selected = await withBrowserElement(state, selector, { ...options, mode: 'control' },
+        element => element.select(...list));
       return { selected };
     });
   }
 
   async hover(selector: string, options?: AppBrowserActionOptions): Promise<{ ok: true }> {
-    requireSelector(selector);
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `hover ${selector}`, async () => {
-      await waitForBrowserSelector(state, selector, options?.timeoutMs, true);
-      await state.page.hover(selector);
+      await withBrowserElement(state, selector, { ...options, mode: 'visible' }, element => element.hover());
       return { ok: true as const };
     });
   }
@@ -684,17 +709,13 @@ export class AppBrowserSession extends RpcTarget {
     selector: string,
     options?: { hidden?: boolean } & AppBrowserActionOptions,
   ): Promise<{ ok: true }> {
-    requireSelector(selector);
     const action = options?.hidden ? `wait for ${selector} to disappear` : `wait for ${selector}`;
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, action, async () => {
-      await waitForBrowserSelector(
-        state,
-        selector,
-        options?.timeoutMs,
-        true,
-        options?.hidden === true,
-      );
+      const handle = await browserElementHandle(state.page, selector, {
+        timeoutMs: options?.timeoutMs, mode: options?.hidden ? 'hidden' : 'visible',
+      });
+      await handle?.dispose();
       return { ok: true as const };
     });
   }
@@ -752,17 +773,14 @@ export class AppBrowserSession extends RpcTarget {
 
   async textContent(
     selector?: string,
-    options?: AppBrowserActionOptions,
-  ): Promise<{ text: string; truncated: boolean }> {
-    const target = selector === undefined ? 'body' : requireSelector(selector);
+    options?: AppBrowserActionOptions & { maxChars?: number },
+  ): Promise<{ text: string; truncated: boolean; originalLength?: number }> {
+    const target = selector === undefined ? 'body' : selector;
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `read text of ${target}`, async () => {
-      await waitForBrowserSelector(state, target, options?.timeoutMs, false);
-      const raw = await state.page.$eval(
-        target,
-        (element) => (element instanceof HTMLElement ? element.innerText : element.textContent) ?? '',
-      );
-      return truncateText(raw.trim(), BROWSER_SESSION_MAX_TEXT_CHARS);
+      const raw = await withBrowserElement(state, target, { ...options, mode: 'attached' },
+        element => element.evaluate(el => (el instanceof HTMLElement ? el.innerText : el.textContent) ?? ''));
+      return truncateText(raw.trim(), options?.maxChars);
     });
   }
 
@@ -773,22 +791,12 @@ export class AppBrowserSession extends RpcTarget {
     if (typeof text !== 'string' || !text.trim()) {
       throw new Error('text must be a non-empty string');
     }
-    const target = options?.selector === undefined
-      ? 'body'
-      : requireSelector(options.selector);
+    const target = options?.selector === undefined ? 'body' : options.selector;
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `check text ${JSON.stringify(text)} in ${target}`, async () => {
-      if (!await state.page.$(target)) return false;
-      return await state.page.$eval(
-        target,
-        (element, expected) => {
-          const visibleText = element instanceof HTMLElement
-            ? element.innerText
-            : element.textContent ?? '';
-          return visibleText.includes(expected);
-        },
-        text,
-      );
+      return withBrowserElement(state, target, { mode: 'immediate' }, element =>
+        element.evaluate((el, expected) =>
+          ((el instanceof HTMLElement ? el.innerText : el.textContent) ?? '').includes(expected), text), false);
     });
   }
 
@@ -797,50 +805,44 @@ export class AppBrowserSession extends RpcTarget {
     attribute: string,
     options?: AppBrowserActionOptions,
   ): Promise<string | null> {
-    requireSelector(selector);
     if (typeof attribute !== 'string' || !attribute.trim()) {
       throw new Error('attribute must be a non-empty string');
     }
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `read ${attribute} of ${selector}`, async () => {
-      await waitForBrowserSelector(state, selector, options?.timeoutMs, false);
-      return state.page.$eval(selector, (element, name) => element.getAttribute(name), attribute);
+      return withBrowserElement(state, selector, { ...options, mode: 'attached' },
+        element => element.evaluate((el, name) => el.getAttribute(name), attribute));
     });
   }
 
   async count(selector: string): Promise<number> {
-    requireSelector(selector);
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `count ${selector}`, async () => {
+      const query = parseTextSelector(requireSelector(selector));
+      if (query) return await state.page.evaluate(queryBrowserText, query, 'count' as const) as number;
       return state.page.$$eval(selector, (elements) => elements.length);
     });
   }
 
   async exists(selector: string): Promise<boolean> {
-    requireSelector(selector);
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, `check ${selector}`, async () => {
-      return Boolean(await state.page.$(selector));
+      return withBrowserElement(state, selector, { mode: 'immediate' }, async () => true, false);
     });
   }
 
   async content(options?: {
     selector?: string;
     maxChars?: number;
-  }): Promise<{ html: string; truncated: boolean }> {
-    const maxChars = Math.min(
-      typeof options?.maxChars === 'number' && options.maxChars > 0
-        ? Math.floor(options.maxChars)
-        : BROWSER_SESSION_MAX_TEXT_CHARS,
-      BROWSER_SESSION_MAX_TEXT_CHARS,
-    );
+  }): Promise<{ html: string; truncated: boolean; originalLength?: number }> {
     const state = getBrowserSessionState(this);
     return await runBrowserSessionAction(state, 'read page content', async () => {
       const html = options?.selector
-        ? await state.page.$eval(requireSelector(options.selector), (element) => element.outerHTML)
+        ? await withBrowserElement(state, options.selector, { mode: 'immediate' },
+          element => element.evaluate(el => el.outerHTML))
         : await state.page.content();
-      const { text, truncated } = truncateText(html, maxChars);
-      return { html: text, truncated };
+      const { text, ...metadata } = truncateText(html, options?.maxChars);
+      return { html: text, ...metadata };
     });
   }
 

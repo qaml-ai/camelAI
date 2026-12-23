@@ -390,13 +390,24 @@ export async function fetchV2Scratch(
 ): Promise<Response> {
   const { repoId, branch } = await v2Json<V2Agent>(env, v2AgentPath(agentId));
   if (!repoId) return new Response(null, { status: 404 });
-  const query = new URLSearchParams({ path: volumePath.replace(/^\//, ""), at: branch, limit: String(MAX_FILE_BYTES + 1) });
-  try {
-    const result = await v2Json<{ size: number; content: string | null; base64: string | null; commit: string }>(
+  const read = (at: string, limit: number) => {
+    const query = new URLSearchParams({ path: volumePath.replace(/^\//, ""), at, limit: String(limit) });
+    return v2Json<{ size: number; content: string | null; base64: string | null; commit: string }>(
       env, `/repos/${encodeURIComponent(repoId)}/files?${query}`,
     );
+  };
+  try {
+    const result = await read(branch, MAX_FILE_BYTES + 1);
     if (result.size > MAX_FILE_BYTES) return new Response(null, { status: 413 });
-    const bytes = result.base64 === null ? new TextEncoder().encode(result.content ?? "") : new Uint8Array(Buffer.from(result.base64, "base64"));
+    let bytes = result.base64 === null ? new TextEncoder().encode(result.content ?? "") : new Uint8Array(Buffer.from(result.base64, "base64"));
+    // camelFS decodes text slices without the UTF-8 BOM, but counts its three bytes.
+    // Confirm the prefix at the same commit before restoring it for byte-exact reads.
+    if (result.content !== null && result.base64 === null && bytes.byteLength + 3 === result.size) {
+      const prefix = await read(result.commit, 3);
+      if (prefix.commit === result.commit && prefix.size === result.size && prefix.content === "") {
+        bytes = new TextEncoder().encode("\uFEFF" + result.content);
+      }
+    }
     if (bytes.byteLength !== result.size) throw new RuntimeApiError("camelRun v2 returned an incomplete file", 502);
     const headers = new Headers({
       "Accept-Ranges": "bytes",

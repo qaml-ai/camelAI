@@ -6,7 +6,7 @@ import {
 } from "../src/agent-runtime/workspace-guidance-prompt";
 import { createPiSystemPrompt } from "../src/pi-system-prompt";
 
-import { RUNTIME_PROMPT_PREAMBLE } from "../src/agent-runtime/runtime-prompt";
+import { RUNTIME_PROMPT_PREAMBLE, RUNTIME_V2_PROMPT_PREAMBLE } from "../src/agent-runtime/runtime-prompt";
 import { resolveAgentSkillCatalog } from "../src/selfhost-agent-pack";
 
 const context = { orgId: "org", workspaceId: "workspace", threadId: "thread", userId: null, userEmail: null, userName: null };
@@ -21,13 +21,19 @@ const maximum = {
 };
 
 describe("workspace guidance prompt budgets", () => {
+  it("directs v2 agents to the available upload reader without advertising unavailable scratch tools", () => {
+    const prompt = runtimeSystemPromptAppend({} as ChatEnv, context, empty, "v2");
+    expect(prompt).not.toContain("tools.read and tools.write in codemode");
+    expect(prompt).not.toContain("fs.readFile");
+    expect(prompt).toContain('tools.camel__read({ location: "r2", path })');
+  });
+
   it.each([undefined, "v2"] as const)("keeps the base prompt identical for empty guidance (%s)", version => {
     const env = { APP_AGENTS_AVAILABLE: "1" } as ChatEnv;
     const base = createPiSystemPrompt(context, resolveAgentSkillCatalog(env));
-    const scratch = version === "v2"
-      ? "\n\nOn camelRun v2, use codemode's fs.readFile, fs.writeFile and fs.readdir for the thread's scratch workspace." : "";
-    expect(RUNTIME_PROMPT_PREAMBLE).not.toContain("save_workspace_skill");
-    expect(runtimeSystemPromptAppend(env, context, empty, version)).toBe(RUNTIME_PROMPT_PREAMBLE + scratch + "\n\n" + base);
+    const preamble = version === "v2" ? RUNTIME_V2_PROMPT_PREAMBLE : RUNTIME_PROMPT_PREAMBLE;
+    expect(preamble).not.toContain("save_workspace_skill");
+    expect(runtimeSystemPromptAppend(env, context, empty, version)).toBe(preamble + "\n\n" + base);
   });
 
   it.each([

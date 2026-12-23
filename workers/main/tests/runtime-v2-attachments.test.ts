@@ -11,7 +11,7 @@ import { env } from "cloudflare:test";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
 import { buildWorkspaceScopedR2Key } from "../../../src/lib/workspace-r2-paths";
 import type { ChatContextState, ChatEnv } from "../src/chat-thread/types";
-import { attachV2Uploads, V2_REQUEST_IMAGE_BYTES } from "../src/agent-runtime/runtime-v2";
+import { attachV2Uploads, fetchV2Scratch, V2_REQUEST_IMAGE_BYTES } from "../src/agent-runtime/runtime-v2";
 import { startRuntimeTurn } from "../src/agent-runtime/thread-runtime";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
@@ -122,6 +122,28 @@ function mockV2RepoWrites() {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("v2 attachment bytes", () => {
+  it.each(["\uFEFF", "abc"])("distinguishes a UTF-8 BOM from a short read (prefix %j)", async prefix => {
+    const bytes = new TextEncoder().encode(prefix + "café,count\n☕,12");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v2/agents/agt_1") return Response.json({ repoId: "repo_1", branch: "main" });
+      // camelFS decodes each requested slice as UTF-8, but reports the whole file's byte size.
+      const checkingPrefix = url.searchParams.get("limit") === "3";
+      if (checkingPrefix) expect(url.searchParams.get("at")).toBe(FAKE_COMMIT);
+      const end = prefix === "abc" ? bytes.length - 3 : bytes.length;
+      const slice = bytes.subarray(0, checkingPrefix ? 3 : end);
+      return Response.json({ commit: FAKE_COMMIT, size: bytes.length, content: new TextDecoder().decode(slice), base64: null });
+    });
+    const read = fetchV2Scratch(baseV2Env(), "agt_1", "uploads/client_123/1-report.csv");
+    if (prefix === "abc") {
+      await expect(read).rejects.toThrow("incomplete file");
+    } else {
+      expect(new Uint8Array(await (await read).arrayBuffer())).toEqual(bytes);
+    }
+  });
 });
 
 describe("attachV2Uploads", () => {

@@ -2679,7 +2679,7 @@ class CodeModeToolsExecutor {
     return `/api/workspaces/${this.ctx.props.workspaceId}/${target.mount}/${target.relativePath}`;
   }
 
-  private formatR2ObjectMetadata(obj: R2Object, target: CodeModeR2Path): Record<string, unknown> {
+  private formatR2ObjectMetadata(obj: R2Object, target: CodeModeR2Path) {
     return {
       location: "r2",
       path: target.path,
@@ -2779,13 +2779,12 @@ class CodeModeToolsExecutor {
   }
 
   private r2ImageReadResult(
-    head: R2Object,
-    target: CodeModeR2Path,
+    metadata: Record<string, unknown>,
     imageMimeType: string,
     inlineImage: PreparedInlineImage | null,
   ): Record<string, unknown> {
-    const metadata = this.formatR2ObjectMetadata(head, target);
-    let text = `Read R2 image object [${inlineImage?.mimeType ?? imageMimeType}]`;
+    const source = metadata.source === "workspace_attachment" ? "workspace attachment" : "R2 image object";
+    let text = `Read ${source} [${inlineImage?.mimeType ?? imageMimeType}]`;
     if (inlineImage?.optimizedForInlineView) {
       text += `\n[Image optimized for inline model context and may be scaled/compressed from the source.]`;
     }
@@ -2819,20 +2818,44 @@ class CodeModeToolsExecutor {
     };
   }
 
+  private async openR2Read(target: CodeModeR2Path) {
+    const head = await this.env.R2_BUCKET.head(target.key);
+    if (head) {
+      return {
+        metadata: this.formatR2ObjectMetadata(head, target),
+        getObject: () => this.env.R2_BUCKET.get(target.key),
+      };
+    }
+
+    // camelRun appends attachV2Uploads' repo paths as "Workspace attachment".
+    // Only resolve that shape, in this thread, after a real R2 miss.
+    if (/^uploads\/[\w-]{1,128}\/[1-9]\d*-[\w.-]+$/.test(target.path)) {
+      const file = await this.fetchThreadScratch(target.path);
+      if (file && file.status !== 404) {
+        if (!file.ok) throw new Error(`Could not read workspace attachment (HTTP ${file.status})`);
+        // fetchV2Scratch bounds the file to 8 MiB. Replay it locally for image retries.
+        const blob = await file.blob();
+        return {
+          metadata: {
+            location: "r2", path: target.path, namespace: target.mount, publicUrl: null,
+            source: "workspace_attachment", size: blob.size, contentType: blob.type,
+          },
+          getObject: () => new Response(blob),
+        };
+      }
+    }
+    throw new Error(`R2 object not found: ${target.path}`);
+  }
+
   private async readR2File(args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const target = this.resolveCodeModeR2Path(args);
     const offset = clampCodeModeInteger(args.offset, 1, 1, Number.MAX_SAFE_INTEGER);
     const limit = typeof args.limit === "number"
       ? clampCodeModeInteger(args.limit, PI_TOOL_RESULT_MAX_LINES, 1, PI_TOOL_RESULT_MAX_LINES)
       : undefined;
-    const head = await this.env.R2_BUCKET.head(target.key);
-    if (!head) {
-      throw new Error(`R2 object not found: ${target.path}`);
-    }
-    const contentTypeImageMimeType = getSupportedImageMimeTypeFromContentType(
-      head.httpMetadata?.contentType,
-    );
-    const object = await this.env.R2_BUCKET.get(target.key);
+    const { metadata, getObject } = await this.openR2Read(target);
+    const contentTypeImageMimeType = getSupportedImageMimeTypeFromContentType(metadata.contentType);
+    const object = await getObject();
     if (!object) {
       throw new Error(`R2 object not found: ${target.path}`);
     }
@@ -2850,17 +2873,17 @@ class CodeModeToolsExecutor {
         if (!images) throw new Error("IMAGES binding is required for image reads");
         const inlineImage = await prepareInlineImageFromStream(sniffed.stream, imageMimeType, images, {
           createRetryStream: async () => {
-            const retryObject = await this.env.R2_BUCKET.get(target.key);
+            const retryObject = await getObject();
             if (!retryObject?.body) throw new Error(`R2 image object is not streamable: ${target.path}`);
             return retryObject.body;
           },
         });
-        return this.r2ImageReadResult(head, target, imageMimeType, inlineImage);
+        return this.r2ImageReadResult(metadata, imageMimeType, inlineImage);
       }
-      if (head.size > CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES) {
+      if (metadata.size > CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES) {
         await sniffed.stream.cancel("R2 object exceeds text read limit").catch(() => undefined);
         throw new Error(
-          `R2 object is too large for text read (${head.size} bytes; max ${CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES} bytes)`,
+          `R2 object is too large for text read (${metadata.size} bytes; max ${CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES} bytes)`,
         );
       }
       bytes = await readStreamBytes(sniffed.stream);
@@ -2876,9 +2899,9 @@ class CodeModeToolsExecutor {
           : null;
       if (imageMimeType) throw new Error(`R2 image object is not streamable: ${target.path}`);
     }
-    if (head.size > CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES) {
+    if (metadata.size > CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES) {
       throw new Error(
-        `R2 object is too large for text read (${head.size} bytes; max ${CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES} bytes)`,
+        `R2 object is too large for text read (${metadata.size} bytes; max ${CODE_MODE_R2_MAX_TEXT_OBJECT_BYTES} bytes)`,
       );
     }
     const fullText = new TextDecoder().decode(bytes);
@@ -2926,7 +2949,7 @@ class CodeModeToolsExecutor {
       text,
       content: [{ type: "text", text }],
       details: {
-        ...this.formatR2ObjectMetadata(head, target),
+        ...metadata,
         offset,
         nextOffset,
         totalLines: allLines.length,
@@ -3467,20 +3490,24 @@ class CodeModeToolsExecutor {
     };
   }
 
+  private async fetchThreadScratch(path: string): Promise<Response | null> {
+    const { threadId, workspaceId } = this.ctx.props;
+    if (!threadId) return null;
+    const org = this.orgStub;
+    const [thread, row] = await Promise.all([
+      org.getThread(threadId), org.getThreadRuntime(threadId) as Promise<ThreadRuntimeRecord | null>,
+    ]);
+    if (thread?.workspace_id !== workspaceId || row?.runtimeVersion !== "v2" || !row.agentId) return null;
+    const { fetchV2Scratch } = await import("./agent-runtime/runtime-v2");
+    return fetchV2Scratch(this.env, row.agentId, path);
+  }
+
   private async readRuntimeImportSource(input: unknown): Promise<Response> {
     if (input && typeof input === "object" && "$file" in input && typeof input.$file === "string") {
-      const { threadId, workspaceId } = this.ctx.props;
       const { scratchVolumePath } = await import("../../../src/lib/agent-runtime-shared");
       const path = scratchVolumePath(input.$file);
-      if (threadId && path) {
-        const org = this.orgStub;
-        const runtime = org as unknown as { getThreadRuntime(id: string): Promise<ThreadRuntimeRecord | null> };
-        const [thread, row] = await Promise.all([org.getThread(threadId), runtime.getThreadRuntime(threadId)]);
-        if (thread?.workspace_id === workspaceId && row?.runtimeVersion === "v2" && row.agentId) {
-          const { fetchV2Scratch } = await import("./agent-runtime/runtime-v2");
-          return fetchV2Scratch(this.env, row.agentId, path);
-        }
-      }
+      const file = path && await this.fetchThreadScratch(path);
+      if (file) return file;
     }
     const configuredUrl = this.env.AGENT_RUNTIME_URL?.trim();
     if (!configuredUrl) {

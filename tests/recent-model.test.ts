@@ -70,6 +70,12 @@ describe('recent model localStorage helpers', () => {
 
   it('remaps retired recent models to their replacements', () => {
     const scope = { orgId: 'org-a', workspaceId: 'ws-a' };
+    window.localStorage.setItem('camelai.recentModel.org-a.ws-a', 'gemini-2.5-flash');
+    expect(getRecentModel(scope)).toBe('gemini-3.8-flash');
+
+    window.localStorage.setItem('camelai.recentModel.org-a.ws-a', 'gpt-4o-mini');
+    expect(getRecentModel(scope)).toBe('gpt-6-luna');
+
     window.localStorage.setItem('camelai.recentModel.org-a.ws-a', 'opus');
     expect(getRecentModel(scope)).toBe('opus-5.5');
 

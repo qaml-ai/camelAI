@@ -85,7 +85,7 @@ import {
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
   isLlmModel,
-  replaceRetiredLlmModel,
+  replaceStoredPickerModel,
   resolveStoredLlmModel,
   type LlmProviderConfigRecord,
 } from "../../../../src/lib/llm-provider-config";
@@ -429,7 +429,7 @@ function normalizeThreadModelForStorage(
   const provider = llmProviderConfig?.provider;
   // A retired model maps to its replacement; only a missing one takes the
   // default, and that default must be one the org's keys can run.
-  const replacement = model ? replaceRetiredLlmModel(model, provider) : null;
+  const replacement = model ? replaceStoredPickerModel(model, provider) : null;
   if (isLlmModel(replacement)) {
     return replacement;
   }

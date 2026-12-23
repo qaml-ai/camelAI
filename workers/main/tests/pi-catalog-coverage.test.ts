@@ -74,3 +74,14 @@ describe("legacy Claude ids", () => {
     expect(replaceRetiredLlmModel("gpt-6-luna")).toBe("gpt-6-luna");
   });
 });
+
+describe("retired provider routes", () => {
+  it.each([
+    ["anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet-5.5"],
+    ["openrouter/openai/gpt-4.1-mini", "openai/gpt-6-luna"],
+    ["google/gemini-2.5-pro", "google/gemini-3.8-flash"],
+  ])("keeps %s on OpenRouter with a current catalog ID", (oldId, modelId) => {
+    expect(mapping.resolvePiModelReference(oldId)).toMatchObject({ provider: "openrouter", modelId });
+    expect(lookup("openrouter", modelId)).toBeTruthy();
+  });
+});

@@ -42,6 +42,23 @@ proxy token.
 The example Caddyfile and systemd units in this directory are the canonical
 machine configuration; replace `PROXY_HOSTNAME` before installing them.
 
-Rotate the token in Secrets Manager, update the Worker secrets, then restart
-`camelai-codex-egress.service` through SSM. Never print the token or enable
-request/header logging.
+### Rotate the proxy token
+
+Never print the token or enable request/header logging. Caddy reads the token
+from `proxy.env`. Restarting the service alone does not fetch it from Secrets
+Manager.
+
+1. Store the new token in Secrets Manager at `camelai/codex-egress/proxy-token`.
+2. Through SSM, replace only `PROXY_TOKEN` in
+   `/opt/camelai-codex-egress/proxy.env` with the current Secrets Manager value.
+   Preserve all other variables, mode `0600` and ownership `root:root`.
+3. Through SSM, run `sudo systemctl restart camelai-codex-egress.service`.
+4. Update `OPENAI_CODEX_PROXY_TOKEN` on both Workers, `chiridion-app` and
+   `chiridion-app-staging`.
+5. POST to `https://codex-egress.camelai.dev/backend-api/codex/responses`
+   without a ChatGPT login. With the current token in `X-CamelAI-Proxy-Token`,
+   expect `401 {"detail":"Unauthorized"}` from ChatGPT. With no token or the
+   old token, expect `403 Forbidden` from Caddy.
+
+An unexpected `403 Forbidden` on ChatGPT subscription runs usually means the
+Worker and Caddy have different proxy tokens.

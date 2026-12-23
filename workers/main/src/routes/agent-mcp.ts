@@ -10,6 +10,7 @@
  * CodeModeToolsBinding scoped to that org/workspace/thread/user, the same
  * implementation js_exec's `tools.<name>()` calls use today.
  */
+import { Buffer } from "node:buffer";
 import { serveTools, type RuntimeIdentity } from "@camelai/run/server";
 import { InputRequired, type CallToolResult, type ToolContext, type ToolServer } from "@camelai/run";
 import { errorToObservabilityFields, recordObservabilityEvent } from "../observability.js";
@@ -178,6 +179,7 @@ export function toMcpResult(envelope: Awaited<ReturnType<ToolsBinding["callToolE
     return {
       content: data.content,
       structuredContent: { ...(isRecord(data.details) ? data.details : {}), text },
+      ...(data.isError === true ? { isError: true } : {}),
     };
   }
   // Screenshots (browser_action screenshot, take_screenshot with
@@ -192,6 +194,96 @@ export function toMcpResult(envelope: Awaited<ReturnType<ToolsBinding["callToolE
     content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data ?? null) }],
     ...(isRecord(data) ? { structuredContent: data } : {}),
   };
+}
+
+// @camelai/run's answerMcp checks the UTF-8 JSON of the whole CallToolResult,
+// including both copies of the output and the escaping in the text block.
+const MCP_RESULT_LIMIT_BYTES = 1024 * 1024;
+
+function mcpResultBytes(result: CallToolResult): number {
+  return Buffer.byteLength(JSON.stringify(result));
+}
+
+function boundMcpResult(name: string, result: CallToolResult): CallToolResult {
+  const bytes = mcpResultBytes(result);
+  if (bytes <= MCP_RESULT_LIMIT_BYTES) return result;
+
+  const size = `The MCP result of ${bytes} bytes exceeded the limit of ${MCP_RESULT_LIMIT_BYTES} bytes (1 MiB).`;
+  const advice = `${size} Write the output to a file, narrow the query, or page through the results.`;
+  const note = `Tool output truncated. ${advice}`;
+  // Never clip a confirmation, turn an error into success, or send a broken image.
+  if (result.resultType === "input_required") return toolError(`${size} Shorten the input request.`);
+  if (result.isError || result.content.some(block => block.type !== "text")) return toolError(advice);
+
+  // Estimate a preview from the original size, then check the actual encoded
+  // result. Rows and escaped characters can vary widely in size.
+  function preview(length: number, render: (keep: number) => CallToolResult): CallToolResult {
+    let keep = Math.max(1, Math.floor(length * MCP_RESULT_LIMIT_BYTES / bytes));
+    while (keep > 0) {
+      const candidate = render(keep);
+      if (mcpResultBytes(candidate) <= MCP_RESULT_LIMIT_BYTES) return candidate;
+      keep = Math.floor(keep / 2);
+    }
+    return toolError(advice);
+  }
+
+  const data = result.structuredContent;
+  if (data && (typeof data.stdout === "string" || typeof data.stderr === "string")) {
+    // Nonzero exits can repeat a whole stream in error. Keep exit status and
+    // short streams intact, and retain the end of tracebacks.
+    const streams = ["stdout", "stderr", "error"];
+    const longest = Math.max(...streams.map(key => typeof data[key] === "string" ? data[key].length : 0));
+    return preview(longest, keep => {
+      const output: Record<string, unknown> = { ...data, truncated: true };
+      for (const key of streams) {
+        const value = data[key];
+        if (typeof value === "string" && value.length > keep) {
+          output[key] = `[${note}]\n${value.slice(-keep).toWellFormed()}`;
+        }
+      }
+      return toMcpResult({ ok: true, data: output });
+    });
+  }
+
+  // Connection adapters return JSON in an MCP text block. The signed runtime
+  // parses that block for codemode, so keep it valid and show only whole rows.
+  if (name === "connections_query" || name === "connections_invoke") {
+    let query: unknown = data;
+    if (typeof data?.text === "string") {
+      try {
+        query = JSON.parse(data.text);
+      } catch {
+        return toolError(advice);
+      }
+    }
+    if (!isRecord(query)) return toolError(advice);
+    const key = Array.isArray(query.rows) ? "rows" : "data";
+    const rows = query[key];
+    if (!Array.isArray(rows) || rows.length < 2) return toolError(advice);
+
+    // Put the warning before the potentially long row list, even if the
+    // upstream connection supplied a notice of its own.
+    const { truncationNote: _upstreamNote, ...fields } = query;
+    return preview(rows.length, keep => {
+      const output = {
+        truncationNote: `${note} Showing the first ${keep} of ${rows.length} rows.`,
+        ...fields,
+        [key]: rows.slice(0, keep),
+        truncated: true,
+      };
+      if (typeof data?.text !== "string") return toMcpResult({ ok: true, data: output });
+      const text = JSON.stringify(output);
+      return { content: [{ type: "text", text }], structuredContent: { ...data, text, truncated: true } };
+    });
+  }
+
+  const text = result.content[0]?.text;
+  if (!data && typeof text === "string") {
+    return preview(text.length, keep => toMcpResult({
+      ok: true, data: `[${note}]\n${text.slice(0, keep).toWellFormed()}`,
+    }));
+  }
+  return toolError(advice);
 }
 
 function imageDataUrlBlock(value: unknown): { type: "image"; data: string; mimeType: string } | null {
@@ -492,13 +584,14 @@ export function agentMcpHandler(env: Env, tools: ToolsFactory, options: AgentMcp
 
 /** A tool result's outcome for telemetry: refused by authorization, failed, waiting on a person, or ok. */
 function callOutcome(result: CallToolResult): string {
-  if ((result as { resultType?: unknown }).resultType === "input_required") return "input_required";
+  if (result.resultType === "input_required") return "input_required";
   if (!result.isError) return "ok";
-  const first = result.content?.[0];
-  return first?.type === "text" && first.text.startsWith("Forbidden") ? "forbidden" : "error";
+  const first = result.content[0];
+  return first?.type === "text" && typeof first.text === "string" && first.text.startsWith("Forbidden") ? "forbidden" : "error";
 }
 
 /**
+ * Bound the final reply for serveTools before recording the tool's outcome.
  * Record each tool call (agent_mcp_call): the tool, its outcome and duration,
  * and the thread it ran for. Only ids and the tool's name; never its arguments
  * or output.
@@ -523,7 +616,7 @@ export function observedToolServer(env: Env, server: ToolServer): ToolServer {
         ...(error === undefined ? {} : { errorName: errorToObservabilityFields(error).errorName }),
       });
       try {
-        const result = await server.callTool(name, args, context);
+        const result = boundMcpResult(name, await server.callTool(name, args, context));
         record(callOutcome(result));
         return result;
       } catch (error) {

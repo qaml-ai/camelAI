@@ -3,6 +3,7 @@ import { Check } from "typebox/value";
 import { testRuntime, type TestIdentity } from "@camelai/run/testing";
 
 import { AGENT_MCP_TOOL_NAMES, agentMcpHandler, type ToolsFactory } from "../src/routes/agent-mcp";
+import { textToolResult } from "../src/mcp-values";
 import type { Env } from "../src/types";
 
 const MCP_URL = "https://camel.test/mcp/agent";
@@ -94,7 +95,7 @@ describe("agent MCP", () => {
     }
   });
 
-  it("scopes v2 tool calls to the signed sender and the thread's current agent", async () => {
+  async function setupV2(result: Envelope = { ok: true, data: { projects: ["a"] } }) {
     const runtime = await testRuntime({ url: "https://run.camelai.com/v2" });
     const url = `${MCP_URL}/v2`;
     const identity: TestIdentity = { ...ALICE, tenant: "chiridion-v2", agent: "agt_v2", actor: "user2" };
@@ -109,10 +110,15 @@ describe("agent MCP", () => {
       ORG: { idFromName: (name: string) => name, get: () => ({ validateChatWebSocketAccess: validate }) },
       WORKSPACE: { idFromName: (name: string) => name, get: () => ({ recordThreadStreaming: async () => {} }) },
     } as unknown as Env;
-    const callToolEnvelope = vi.fn(async () => ({ ok: true as const, data: { projects: ["a"] } }));
+    const callToolEnvelope = vi.fn(async () => result);
     const tools: ToolsFactory = () => ({ callToolEnvelope, describeDestructiveConfirmation: async () => null });
     const options = { version: "v2", fetch: runtime.fetch } as const;
     const handler = agentMcpHandler(env, tools, options);
+    return { runtime, url, identity, env, validate, callToolEnvelope, tools, options, handler };
+  }
+
+  it("scopes v2 tool calls to the signed sender and the thread's current agent", async () => {
+    const { runtime, url, identity, env, validate, callToolEnvelope, tools, options, handler } = await setupV2();
     const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
 
     const disabled = agentMcpHandler({ ...env, AGENT_RUNTIME_V2_TENANT: undefined }, tools, options);
@@ -282,6 +288,92 @@ describe("agent MCP", () => {
     const { handler } = setup({ result: { ok: false, error: { message: "File not found" } } });
     expect(await rt.callTool(handler, MCP_URL, "read", { location: "workspace", path: "x" }, ALICE))
       .toEqual({ content: [{ type: "text", text: "File not found" }], isError: true });
+  });
+
+  describe("MCP result size and error flags", () => {
+    // Exercise serveTools' own check, including the copy in structuredContent
+    // and JSON escaping, through the same HTTP handler the runtime calls.
+    const limit = 1024 * 1024;
+    const size = (result: unknown) => new TextEncoder().encode(JSON.stringify(result)).byteLength;
+    async function call(name: string, result: Envelope) {
+      const { runtime, handler, url, identity } = await setupV2(result);
+      return runtime.callTool(handler, url, name, {}, identity);
+    }
+
+    it("passes exactly 1 MiB through and truncates one byte over", async () => {
+      const content = [{ type: "text", text: "" }];
+      content[0].text = "a".repeat(limit - size({ content }));
+      const exact = await call("run_code", { ok: true, data: content[0].text });
+      expect(exact).toEqual({ content });
+      const over = await call("run_code", { ok: true, data: content[0].text + "x" });
+      expect(over.isError).toBeFalsy();
+      expect(size(over)).toBeLessThanOrEqual(limit);
+      expect(over.content[0].text).toMatch(/truncated.*1048577 bytes.*1048576 bytes/i);
+      expect(over.content[0].text).toContain("aaaa");
+    });
+
+    it("keeps run_code usable when only the combined UTF-8 result is too large", async () => {
+      const data = { ok: true, stdout: "📚".repeat(140_001), stderr: "" };
+      const original = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
+      expect(JSON.stringify(original).length).toBeLessThan(limit);
+      const result = await call("run_code", { ok: true, data });
+      expect(result.isError).toBeFalsy();
+      expect(size(result)).toBeLessThanOrEqual(limit);
+      const value = JSON.parse(result.content[0].text as string);
+      expect(value).toEqual(result.structuredContent);
+      expect(value).toMatchObject({ ok: true, stderr: "", truncated: true });
+      expect(value.stdout).toContain("📚");
+      expect(value.stdout).toBe(value.stdout.toWellFormed());
+      expect(value.stdout).toContain(`${size(original)} bytes`);
+      expect(value.stdout).toMatch(/1048576 bytes.*file/i);
+    });
+
+    it("preserves analysis_exec status and the end of escaped stderr even when error repeats it", async () => {
+      const stderr = '"\\\n'.repeat(60_000) + "Traceback";
+      const data = { ok: false, stdout: "hello", stderr, error: stderr, exitCode: 1 };
+      const result = await call("analysis_exec", { ok: true, data });
+      expect(result.isError).toBeFalsy();
+      expect(size(result)).toBeLessThanOrEqual(limit);
+      const value = JSON.parse(result.content[0].text as string);
+      expect(value).toEqual(result.structuredContent);
+      expect(value).toMatchObject({ ok: false, stdout: "hello", exitCode: 1, truncated: true });
+      expect(value.stderr).toMatch(/truncated[\s\S]*Traceback$/i);
+      expect(value.error).toBe(value.stderr);
+    });
+
+    it.each(["rows", "data"])("returns complete connections_query %s with a notice in the JSON text", async (key) => {
+      const rows = Array.from({ length: 100 }, (_, i) => ({ i, label: "abc".repeat(2000) }));
+      const data = textToolResult({ [key]: rows, truncated: false, truncationNote: "upstream" });
+      const result = await call("connections_query", { ok: true, data });
+      expect(result.isError).toBeFalsy();
+      expect(size(result)).toBeLessThanOrEqual(limit);
+      const text = result.content[0].text as string;
+      expect(result.structuredContent?.text).toBe(text);
+      const value = JSON.parse(text);
+      expect(value.truncated).toBe(true);
+      expect(value.truncationNote).toMatch(/truncated.*1048576 bytes.*narrow.*page/i);
+      expect(value.truncationNote).toContain(`${value[key].length} of ${rows.length} rows`);
+      expect(value[key].length).toBeGreaterThan(0);
+      expect(value[key].length).toBeLessThan(rows.length);
+      expect(value[key]).toEqual(rows.slice(0, value[key].length));
+    });
+
+    const large = "a".repeat(limit);
+    it.each<[string, Envelope]>([
+      ["analysis_exec", { ok: false, error: { message: large } }],
+      ["read", { ok: true, data: { content: [{ type: "image", mimeType: "image/png", data: large }] } }],
+      ["connections_query", { ok: true, data: textToolResult({ rows: [{ body: large }] }) }],
+    ])("returns an actionable error when %s cannot be safely shortened", async (name, envelope) => {
+      const result = await call(name, envelope);
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([{ type: "text", text: expect.stringMatching(/1048576 bytes.*file.*page/i) }]);
+      expect(size(result)).toBeLessThanOrEqual(limit);
+    });
+
+    it("retains a connection MCP tool's explicit failure flag", async () => {
+      const data = { ...textToolResult("Query failed"), isError: true };
+      expect(await call("connections_invoke", { ok: true, data })).toMatchObject(data);
+    });
   });
 
   it("shows screenshot data URLs as image content", async () => {

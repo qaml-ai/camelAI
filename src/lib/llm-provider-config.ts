@@ -1,3 +1,4 @@
+import { currentCustomModel, retiredChatModel } from "./retired-models";
 import type {
   LlmModel,
   LlmProvider,
@@ -514,6 +515,7 @@ export function replaceRetiredLlmModel(
   value: string,
   orgProvider?: string | null,
 ): string {
+  if (value.startsWith("anthropic/")) return value;
   if (
     orgProvider === "bedrock" && STORED_BEDROCK_OPENAI_MODELS.has(value) ||
     value === "gpt-5.6-sol-bedrock" ||
@@ -522,9 +524,18 @@ export function replaceRetiredLlmModel(
   ) {
     return "gpt-5.6-terra-bedrock";
   }
+  const retired = retiredChatModel(value);
+  if (retired?.provider === "openai" && orgProvider === "bedrock") return "gpt-5.6-terra-bedrock";
+  if (retired) return retired.picker;
   return STORED_LLM_MODEL_REPLACEMENTS[value] ??
     replaceLegacyClaudeModelId(value) ??
     value;
+}
+
+// Picker rows need the product ID even for qualified OpenRouter Claude references.
+export function replaceStoredPickerModel(value: string, orgProvider?: string | null): string {
+  if (value.startsWith("anthropic/")) return retiredChatModel(value)?.picker ?? value;
+  return replaceRetiredLlmModel(value, orgProvider);
 }
 
 export function resolveStoredLlmModel(
@@ -534,7 +545,7 @@ export function resolveStoredLlmModel(
 ): LlmModel | null {
   if (typeof value !== "string") return null;
 
-  const replacement = replaceRetiredLlmModel(value, orgProvider);
+  const replacement = replaceStoredPickerModel(value, orgProvider);
 
   return isLlmModel(replacement) &&
       isLlmModelAllowedForOrgProvider(replacement, orgProvider, options)
@@ -594,7 +605,7 @@ export function parseStoredLlmProviderConfig(
       : undefined;
   const customModelId =
     typeof config.custom_model_id === "string" && config.custom_model_id.trim()
-      ? config.custom_model_id.trim().slice(0, 200)
+      ? currentCustomModel(customBaseUrl, config.custom_model_id.trim().slice(0, 200))
       : undefined;
 
   return {

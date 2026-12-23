@@ -681,6 +681,19 @@ describe("extractModelFromInput", () => {
 });
 
 describe("normalizeLegacyModel (back-compat shim)", () => {
+  it.each([
+    ["openai/gpt-5-mini:nitro", "openai/gpt-6.1-terra"],
+    ["gpt-4o", "openai/gpt-6-luna"],
+    ["anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet-5.5"],
+    ["google/gemini-2.5-flash", "google/gemini-3.8-flash"],
+    ["openai/gpt-image-1", "openai/gpt-5.4-image-2"],
+    ["google/gemini-3.1-flash-image-preview", "google/gemini-3.1-flash-image"],
+    ["openai/gpt-5.4-mini", "openai/gpt-5.4-mini"],
+    ["custom/gpt-5", "custom/gpt-5"],
+  ])("routes %s to a supported model", (oldId, current) => {
+    expect(normalizeLegacyModel(oldId)).toBe(current);
+  });
+
   it("maps old auto-family routes to the auto tier", () => {
     expect(normalizeLegacyModel("dynamic/auto")).toBe("auto");
     expect(normalizeLegacyModel("auto_search")).toBe("auto");

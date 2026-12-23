@@ -1,3 +1,4 @@
+import { DEFAULT_OPENAI_MODEL } from "@/lib/llm-provider-config";
 import { ScopeFields } from "@/components/settings/scope-fields";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { ByokProviderInfoCard } from "@/components/byok/byok-provider-info-card";
@@ -183,7 +184,7 @@ export function ByokKeyForm({
               placeholder={
                 customApi === "anthropic-messages"
                   ? "claude-sonnet-5-5"
-                  : "gpt-4o"
+                  : DEFAULT_OPENAI_MODEL
               }
               onChange={(event) => onCustomModelIdChange?.(event.target.value)}
               className="font-mono text-sm"

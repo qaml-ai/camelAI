@@ -18,7 +18,7 @@ import {
 test.describe.configure({ mode: "serial" });
 
 const admin = new StagingAdminClient();
-const premiumModel = process.env.STAGING_E2E_PREMIUM_MODEL || "Gemini 3 Flash Preview";
+const premiumModel = process.env.STAGING_E2E_PREMIUM_MODEL || "Gemini 3.8 Flash";
 
 test.describe("manual staging onboarding and billing", () => {
   test("fresh free onboarding chats, then an open premium chat falls back to camelCode", async ({ page }, testInfo) => {

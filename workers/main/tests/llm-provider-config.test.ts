@@ -536,3 +536,35 @@ describe("admin model enum", () => {
     );
   });
 });
+
+describe("retired provider models", () => {
+  it.each([
+    ["gpt-5-2025-08-07", "gpt-6.1-sol"],
+    ["openai/gpt-4.1-mini", "gpt-6-luna"],
+    ["gpt-4o", "gpt-6-luna"],
+    ["gemini-2.5-pro", "gemini-3.8-flash"],
+    ["google/gemini-3-pro-preview", "gemini-3.8-flash"],
+    ["anthropic/claude-opus-4.5", "opus-5.5"],
+  ])("recovers the picker model for %s", (oldId, current) => {
+    expect(resolveStoredLlmModel(oldId)).toBe(current);
+  });
+
+  it.each([
+    ["api.anthropic.com", "claude-opus-4-5-20251101", "claude-opus-5-5"],
+    ["openrouter.ai", "anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet-5.5"],
+    ["api.deepseek.com", "deepseek-v4-flash", "deepseek-flash"],
+    ["generativelanguage.googleapis.com", "gemini-2.5-flash", "gemini-3.8-flash"],
+    ["api.openai.com", "gpt-4o-mini-transcribe", "gpt-4o-mini-transcribe"],
+  ])("resolves %s custom requests for %s", (host, custom_model_id, expected) => {
+    expect(parseStoredLlmProviderConfig({
+      custom_base_url: `https://${host}/v1`, custom_model_id,
+    }).custom_model_id).toBe(expected);
+  });
+
+  it("updates official provider IDs without changing private deployment names", () => {
+    const read = (custom_base_url: string) =>
+      parseStoredLlmProviderConfig({ custom_base_url, custom_model_id: "gpt-4o" }).custom_model_id;
+    expect(read("https://api.openai.com/v1")).toBe("gpt-6-luna");
+    expect(read("https://api.openai.com.example.org/v1")).toBe("gpt-4o");
+  });
+});

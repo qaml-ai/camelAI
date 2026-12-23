@@ -4,6 +4,7 @@
 // via `this`. The stateful resolution orchestrators (resolvePiModel,
 // resolvePiRequestConfig, getCachedLlmProviderConfig, resolveCurrentByokCredentials)
 // remain on ChatThreadDO and call into a PiModelMapping instance.
+import { retiredChatModel, retiredOpenRouterModel } from "../../../src/lib/retired-models";
 import {
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_GEMINI_MODEL,
@@ -150,7 +151,10 @@ export class PiModelMapping {
 
   normalizePiModelId(modelId: string): string {
     const normalized = modelId.trim();
-    return RETIRED_PI_MODEL_IDS[normalized.toLowerCase()] ??
+    const retired = normalized.includes("/")
+      ? retiredOpenRouterModel(normalized)
+      : retiredChatModel(normalized)?.picker;
+    return retired ?? RETIRED_PI_MODEL_IDS[normalized.toLowerCase()] ??
       replaceLegacyClaudeModelId(normalized) ??
       normalized;
   }

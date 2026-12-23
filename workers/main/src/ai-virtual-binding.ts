@@ -1,3 +1,4 @@
+import { retiredOpenRouterModel } from "../../../src/lib/retired-models";
 import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { OrgDO } from "./auth";
@@ -247,7 +248,14 @@ const DEEPSEEK_V4_VIRTUAL_AI_ROUTES: Readonly<
  */
 export function normalizeLegacyModel(model: string): string {
   const trimmed = model.trim();
-  return LEGACY_MODEL_ALIASES[trimmed] ?? trimmed;
+  // Keep image calls on OpenRouter so the org's key and billing source survive.
+  const id = trimmed.replace(/:nitro$/, "");
+  if (/^(?:openai\/)?(?:gpt-image-1(?:-mini|\.5(?:-2025-12-16)?)?|chatgpt-image-latest|dall-e-[23])$/.test(id)) {
+    return "openai/gpt-5.4-image-2";
+  }
+  if (/^(?:google\/)?gemini-3-pro-image-preview$/.test(id)) return "google/gemini-3-pro-image";
+  if (/^(?:google\/)?gemini-(?:2\.5-flash|3\.1-flash)-image-preview$/.test(id)) return "google/gemini-3.1-flash-image";
+  return LEGACY_MODEL_ALIASES[trimmed] ?? retiredOpenRouterModel(trimmed) ?? trimmed;
 }
 
 interface ResolvedRouting {

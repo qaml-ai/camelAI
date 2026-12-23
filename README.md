@@ -127,7 +127,12 @@ Project files live in `WorkspaceFilesystemDO`, with small files in Durable
 Object SQLite and larger files in R2. Cloudflare Artifacts provides git history.
 Linux is reserved for short-lived jobs that need it: application builds,
 notebook analysis, and database queries run in dedicated Cloudflare sandbox
-containers.
+containers. Builds and analysis use `standard-3`, and queries use `standard-1`.
+With `durable_object` scheduling, each container selects its size at startup
+from [container-sizing.ts](workers/main/src/container-sizing.ts). For larger
+workloads, [Cloudflare allows custom sizes](https://developers.cloudflare.com/containers/platform/limits/)
+up to 8 vCPU, 24 GiB of memory and 40 GB of disk without a limit increase.
+The image must fit the selected disk.
 
 Published user applications run as Cloudflare Dynamic Workers. A deploy stores
 the app's bundle in R2 and its registry entry in KV

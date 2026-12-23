@@ -1531,7 +1531,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "browser_action",
-    'Run one Playwright-style method on a browser_launch session. script_name is optional and defaults to the app recorded at launch. Pass positional args, e.g. { session_id, method: "click", args: ["button.submit"] }, or named fields, e.g. { session_id, method: "waitForText", text: "Saved", timeoutMs: 5000 }. Call close when done.',
+    'Run one browser_launch session method. script_name is optional and defaults to the app recorded at launch. Pass positional args, e.g. { session_id, method: "click", args: ["button.submit"] }, or named fields, e.g. { session_id, method: "click", selector: "text=English" }. textContent (alias innerText) reads visible text, defaulting to body. It and content (HTML) accept maxChars. Call close when done.',
     browserActionParameters,
     { category: "apps", sideEffect: true },
   ),

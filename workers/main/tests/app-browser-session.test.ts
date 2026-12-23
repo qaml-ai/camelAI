@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { Frame } from '@cloudflare/puppeteer';
 import type { Browser, Page } from '@cloudflare/puppeteer';
 import {
   AppBrowserSession,
@@ -28,6 +29,20 @@ function createFakePage(overrides: Partial<Record<string, unknown>> = {}) {
     calls.push({ method, args });
   };
 
+  function handle(selector: string) {
+    return {
+      asElement() { return this; },
+      async dispose() {},
+      click: (options?: unknown) => page.click(selector, options),
+      type: (text: string) => page.type(selector, text),
+      focus: () => page.focus(selector),
+      select: (...values: string[]) => page.select(selector, ...values),
+      hover: () => page.hover(selector),
+      evaluate: (fn: (element: unknown, ...rest: unknown[]) => unknown, ...args: unknown[]) =>
+        page.$eval(selector, fn, ...args),
+    };
+  }
+
   const page = {
     on(event: string, listener: Listener) {
       const existing = listeners.get(event) ?? [];
@@ -56,7 +71,7 @@ function createFakePage(overrides: Partial<Record<string, unknown>> = {}) {
     viewport: () => ({ width: 1280, height: 720, deviceScaleFactor: 1.5 }),
     async waitForSelector(selector: string, options: unknown) {
       record('waitForSelector', selector, options);
-      return {};
+      return handle(selector);
     },
     async click(selector: string, options?: unknown) {
       record('click', selector, options);
@@ -81,6 +96,7 @@ function createFakePage(overrides: Partial<Record<string, unknown>> = {}) {
     },
     async waitForFunction(expression: unknown, options: unknown, ...args: unknown[]) {
       record('waitForFunction', expression, options, ...args);
+      return handle('text match');
     },
     async evaluate(expression: unknown) {
       record('evaluate', expression);
@@ -96,7 +112,7 @@ function createFakePage(overrides: Partial<Record<string, unknown>> = {}) {
     },
     async $(selector: string) {
       record('$', selector);
-      return null;
+      return handle(selector);
     },
     async content() {
       record('content');
@@ -210,6 +226,33 @@ describe('AppBrowserSession', () => {
     await session.close();
   });
 
+  it('clicks text=English without compiling a selector function in workerd', async () => {
+    // Run the installed Puppeteer selector handler up to the CDP boundary.
+    // A plain waitForSelector mock hides its Worker-side new Function call.
+    const frame = {
+      isolatedRealm: () => ({
+        waitForFunction: async () => ({ [Symbol.dispose]() {} }),
+      }),
+    };
+    const fakePage = createFakePage({
+      waitForSelector: Frame.prototype.waitForSelector.bind(frame as unknown as Frame),
+    });
+    const session = createSession(fakePage, createFakeBrowser());
+    // vitest-pool-workers proxies new Function through its unsafe-eval
+    // binding. Restore workerd's real constructor for this test.
+    vi.stubGlobal('Function', Function.prototype.constructor);
+    try {
+      expect(() => new Function('return 1')).toThrow(/Code generation from strings disallowed/);
+      expect(await session.click('text=English')).toEqual({ ok: true });
+      expect(fakePage.calls.map(call => call.method)).toEqual(['waitForFunction', 'click']);
+      expect(fakePage.calls[0].args[2]).toEqual({ text: 'English' });
+      expect(fakePage.calls[1].args[0]).toBe('text match');
+    } finally {
+      vi.unstubAllGlobals();
+      await session.close();
+    }
+  });
+
   it('clears the field with key events before filling', async () => {
     const fakePage = createFakePage();
     const session = createSession(fakePage, createFakeBrowser());
@@ -223,6 +266,32 @@ describe('AppBrowserSession', () => {
     expect(fakePage.calls[1].args[1]).toMatchObject({ clickCount: 3 });
     expect(fakePage.calls[2].args[0]).toBe('Backspace');
     expect(fakePage.calls[3].args).toEqual(['#email', 'a@b.com']);
+    await session.close();
+  });
+
+  it('reuses a text match after clearing the field and passes the wait timeout through', async () => {
+    const fake = createFakePage();
+    const session = createSession(fake, createFakeBrowser());
+    await session.fill('text=Old value', 'New value', { timeoutMs: 450 });
+    expect(fake.calls.map(call => call.method)).toEqual(['waitForFunction', 'click', 'keyboard.press', 'type']);
+    expect(fake.calls[0].args.slice(1)).toEqual([{ timeout: 450 }, { text: 'Old value' }, 'control']);
+    expect(fake.calls[3].args).toEqual(['text match', 'New value']);
+    await session.close();
+  });
+
+  it('waits for text to disappear but checks existence immediately, releasing both handles', async () => {
+    const dispose = vi.fn(async () => {});
+    const handle = { asElement: () => null, dispose };
+    const waitForFunction = vi.fn(async () => handle);
+    const evaluateHandle = vi.fn(async () => handle);
+    const session = createSession(createFakePage({ waitForFunction, evaluateHandle }), createFakeBrowser());
+    await session.waitForSelector('button:has-text("English")', { hidden: true, timeoutMs: 250 });
+    expect(waitForFunction).toHaveBeenCalledWith(
+      expect.any(Function), { timeout: 250 }, { css: 'button', text: 'English' }, 'hidden',
+    );
+    expect(await session.exists('getByText("English")')).toBe(false);
+    expect(evaluateHandle).toHaveBeenCalledWith(expect.any(Function), { text: 'English' }, 'first');
+    expect(dispose).toHaveBeenCalledTimes(2);
     await session.close();
   });
 
@@ -265,6 +334,18 @@ describe('AppBrowserSession', () => {
     const result = await session.textContent('h1');
     expect(result.truncated).toBe(true);
     expect(result.text).toHaveLength(BROWSER_SESSION_MAX_TEXT_CHARS);
+    expect(result).toMatchObject({ originalLength: long.length });
+    expect(await session.textContent('h1', { maxChars: long.length })).toEqual(result);
+    await session.close();
+  });
+
+  it('honors maxChars on visible text and HTML and reports the original length only on truncation', async () => {
+    const session = createSession(createFakePage({ $eval: async () => '  hello world  ' }), createFakeBrowser());
+    expect(await session.textContent(undefined, { maxChars: 5 })).toEqual({
+      text: 'hello', truncated: true, originalLength: 11,
+    });
+    expect(await session.textContent('h1', { maxChars: 11 })).toEqual({ text: 'hello world', truncated: false });
+    expect(await session.content({ maxChars: 6 })).toEqual({ html: '<html>', truncated: true, originalLength: 14 });
     await session.close();
   });
 
@@ -286,7 +367,6 @@ describe('AppBrowserSession', () => {
   it('checks visible text immediately in the body or a selected element', async () => {
     const selectors: string[] = [];
     const fakePage = createFakePage({
-      $: async () => ({}),
       $eval: async (selector: string, _fn: unknown, expected: string) => {
         selectors.push(selector);
         return `${selector} says Saved`.includes(expected);
@@ -306,7 +386,7 @@ describe('AppBrowserSession', () => {
   });
 
   it('returns false from hasText when the target does not exist', async () => {
-    const session = createSession(createFakePage(), createFakeBrowser());
+    const session = createSession(createFakePage({ $: async () => null }), createFakeBrowser());
     expect(await session.hasText('Saved', { selector: '.missing' })).toBe(false);
     await session.close();
   });

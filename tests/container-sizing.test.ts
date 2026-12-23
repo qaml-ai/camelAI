@@ -5,11 +5,13 @@ import { describe, expect, it } from "vitest";
 import {
   ANALYSIS_IDLE_TIMEOUT_MS,
   ANALYSIS_INSTANCE_TYPE,
+  CLOUDFLARE_DEFAULT_INSTANCE_LIMITS,
   DB_QUERY_IDLE_TIMEOUT_MS,
   DB_QUERY_INSTANCE_TYPE,
   PROJECT_BUILD_ACTIVE_SESSION_MAX_WINDOW_MS,
   PROJECT_BUILD_ACTIVE_SESSION_WINDOW_MS,
   PROJECT_BUILD_IDLE_TIMEOUT_MS,
+  PROJECT_BUILD_INSTANCE_TYPE,
 } from "../workers/main/src/container-sizing";
 
 // The image keys only; importing the classes would pull in cloudflare:workers.
@@ -39,13 +41,24 @@ function loadJsonc(path: string): WranglerConfig {
 }
 
 describe("container right-sizing", () => {
+  it("expresses Cloudflare's default per-instance limits in native start() units", () => {
+    expect(CLOUDFLARE_DEFAULT_INSTANCE_LIMITS).toEqual({
+      vcpu: 8,
+      memoryMib: 24_576,
+      diskMb: 40_000,
+    } satisfies ContainerStartupOptions["instance"]);
+  });
+
+  it("keeps the provisioned sizes independent of the platform limits", () => {
+    expect(PROJECT_BUILD_INSTANCE_TYPE).toBe("standard-3");
+    expect(ANALYSIS_INSTANCE_TYPE).toBe("standard-3");
+    expect(DB_QUERY_INSTANCE_TYPE).toBe("standard-1");
+  });
+
   it("keeps idle windows short for provisioned billing", () => {
     expect(PROJECT_BUILD_IDLE_TIMEOUT_MS).toBe(2 * 60_000);
     expect(ANALYSIS_IDLE_TIMEOUT_MS).toBe(5 * 60_000);
     expect(DB_QUERY_IDLE_TIMEOUT_MS).toBe(2 * 60_000);
-    // Chosen in start(): the durable_object policy has no instance_type.
-    expect(ANALYSIS_INSTANCE_TYPE).toBe("standard-3");
-    expect(DB_QUERY_INSTANCE_TYPE).toBe("standard-1");
   });
 
   it("bounds the active build-session warm window", () => {

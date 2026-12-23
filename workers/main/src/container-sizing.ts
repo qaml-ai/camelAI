@@ -13,9 +13,19 @@
  *   standard-3  2    vCPU · 8 GiB   · 16 GB
  *   standard-4  4    vCPU · 12 GiB  · 20 GB
  *
- * Keep wrangler `instance_type` values in sync with these constants
- * (tests/container-sizing.test.ts).
+ * With `durable_object` scheduling, Wrangler declares the images. Each DO
+ * passes a preset or custom resources as `instance` to `container.start()`.
+ * The image must fit the disk of the selected instance.
+ *
+ * Cloudflare allows custom sizes up to 8 vCPU, 24 GiB of memory and 40 GB
+ * of disk without a limit increase. These are reference values only.
+ * https://developers.cloudflare.com/containers/platform/limits/
  */
+export const CLOUDFLARE_DEFAULT_INSTANCE_LIMITS = {
+  vcpu: 8,
+  memoryMib: 24 * 1024,
+  diskMb: 40 * 1000,
+} as const satisfies ContainerStartResources;
 
 /**
  * Per-workspace `bun install && bun run build` with a prewarmed bun cache.
@@ -23,10 +33,7 @@
  */
 export const PROJECT_BUILD_INSTANCE_TYPE = "standard-3";
 
-/**
- * Notebooks + DuckDB over mounted Parquet. Needs headroom above a Vite build,
- * but not the absolute max (standard-4) — most analysis fits in 8 GiB.
- */
+/** Most notebook and DuckDB workloads over mounted Parquet fit in 8 GiB. */
 export const ANALYSIS_INSTANCE_TYPE = "standard-3";
 
 /** Trusted node SQL/export runner; no user code, bounded result buffers. */

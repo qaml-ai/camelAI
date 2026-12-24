@@ -1099,6 +1099,7 @@ export interface OrgSsoIdentityRecord {
 // User Durable Object - one per user
 export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgStub {
   private sql: SqlStorage;
+  private readonly v2ModelCostsSince: number;
   private usageControlsInstance?: OrgUsageControls;
   private workerScriptsHasPreviewColumns = true;
   private readonly integrationRefreshes = new Map<string, Promise<void>>();
@@ -1115,6 +1116,13 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.mirror = new D1MirrorOutbox(ctx.storage);
+
+    // camelRun retries rejected usage.recorded events indefinitely. Remember the
+    // first activation of this code, before this org can admit a new run. Never
+    // move that boundary on eviction or a subsequent deploy.
+    const since = ctx.storage.kv.get<number>("v2ModelCostsSince");
+    this.v2ModelCostsSince = since ?? Date.now();
+    if (since === undefined) ctx.storage.kv.put("v2ModelCostsSince", this.v2ModelCostsSince);
 
     ctx.blockConcurrencyWhile(async () => {
       this.migrate();
@@ -9426,7 +9434,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     this.threadGoals.purge();
     this.sql.exec("DELETE FROM thread_runtime");
     this.sql.exec("DELETE FROM thread_ui_state");
-    for (const prefix of ["guidance-apply:", "tool-confirmation:"]) {
+    for (const prefix of ["guidance-apply:", "tool-confirmation:", "v2RunKeyScope:"]) {
       for (const [key] of this.ctx.storage.kv.list({ prefix })) this.ctx.storage.kv.delete(key);
     }
     this.ctx.storage.kv.delete("tool-confirmation-sweep");
@@ -11298,6 +11306,21 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     );
   }
 
+  // usage.recorded identifies the run but omits its key scope. Keep the
+  // original scope even when a retried send finds the same run after a switch.
+  rememberV2RunKeyScope(agentId: string, runId: string, keyScope: string): void {
+    const key = `v2RunKeyScope:${agentId}:${runId}`;
+    if (this.ctx.storage.kv.get(key) === undefined) this.ctx.storage.kv.put(key, keyScope);
+  }
+
+  getV2ModelUsageBilling(agentId: string, runId: string) {
+    return {
+      billing_status: this.getInfoSync()?.billing_status,
+      costsSince: this.v2ModelCostsSince,
+      keyScope: runId ? this.ctx.storage.kv.get<string>(`v2RunKeyScope:${agentId}:${runId}`) : undefined,
+    };
+  }
+
   recordUsage(usage: UsageRecordInput): {
     id: number;
     cost_usd: number;
@@ -11344,8 +11367,13 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
             cacheCreationInputTokens: cacheCreationTokens,
             cacheReadInputTokens: cacheReadTokens,
           }));
+    // A confirmed $0 receipt is authoritative for user limits too. Other
+    // callers use reported_cost_usd: 0 alone as a missing-cost placeholder.
+    const zeroReceipt = source === "agent_runtime" && providedCost === 0 && reportedCost === 0;
     const strictCost = usageKind === "llm"
-      ? this.usageControls.resolveStrictCost({
+      ? zeroReceipt
+        ? { meteredCostMicrousd: 0, costSource: "provider_reported" as const }
+        : this.usageControls.resolveStrictCost({
           provider,
           model,
           input_tokens: inputTokens,

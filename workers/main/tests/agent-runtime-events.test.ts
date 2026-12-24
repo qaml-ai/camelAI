@@ -6,12 +6,13 @@
  * Run with: bun run test:workers
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { handleAgentRuntimeEventsRequest } from "../src/routes/agent-runtime-events";
 import { handleAgentRuntimeV2Events } from "../src/routes/agent-runtime-v2-events";
 import { CAMEL_CODE_RUNTIME_MODEL, PREVIOUS_CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
-import { runtimeAgentThreadKey } from "../src/agent-runtime/thread-runtime";
+import { prepareThreadRuntimeRun } from "../src/agent-runtime/run-gates";
+import { runtimeAgentThreadKey, startRuntimeTurn } from "../src/agent-runtime/thread-runtime";
 import { RuntimeApiError } from "../src/agent-runtime/runtime-api";
 import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-funding";
 import { v2Json } from "../src/agent-runtime/runtime-v2";
@@ -107,10 +108,207 @@ describe("POST /agent-runtime/events/v2", () => {
     });
   }
 
-  async function setupToolUsage() {
+  async function setupV2() {
     const fixture = await setup({ v2: true });
     const env = { ...fixture.runEnv, AGENT_RUNTIME_V2_TENANT: tenant, AGENT_RUNTIME_V2_EVENTS_WEBHOOK_SECRET: secret };
     const send = async (body: object) => handleAgentRuntimeV2Events({ req: await signedRequest(body), env });
+    return { ...fixture, env, send };
+  }
+
+  async function setupModelUsage(model = "openrouter/anthropic/claude-opus-5.5") {
+    const fixture = await setupV2();
+    const { orgStub, threadId, agentId, userId, metadata } = fixture;
+    await orgStub.setThreadRuntimeAgent(threadId, { agentId, model, keyScope: "hosted" });
+    const event = {
+      id: eventId(), tenantId: tenant, type: "usage.recorded", createdAt: Date.now(),
+      data: {
+        agentId, actor: userId, context: metadata, runId: "run_model", model,
+        kind: "response", input: 5000, output: 1000, cacheRead: 2500,
+        cost: { usd: 1.23456789, source: "openrouter" },
+      },
+    };
+    return { ...fixture, event };
+  }
+
+  it("debits OpenRouter receipts once and stops paid turns at the remaining credit limit", async () => {
+    const { env, event, send, orgStub, orgId, workspaceId, threadId, userId } = await setupModelUsage();
+    await orgStub.updateThreadModel(threadId, "opus-5.5");
+    await orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000, billing_credit_purchase_total_cents: 0 });
+    const prepare = async () => prepareThreadRuntimeRun(
+      { ...env, CF_ACCOUNT_ID: "account", CF_GATEWAY_NAME: "gateway", AI_GATEWAY_AUTH_TOKEN: "fixture" },
+      { orgId, workspaceId, threadId, userId, userName: null, userEmail: null },
+      userId, (await orgStub.getThreadRuntime(threadId))!, undefined, false,
+    );
+    expect(await prepare()).toMatchObject({ model: event.data.model, spendLimitUsd: 10 });
+    expect((await send(event)).status).toBe(204);
+    expect((await send(event)).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+      provider: "openrouter", model: "anthropic/claude-opus-5.5", billing_source: "hosted", credit_chargeable: 1,
+      usage_kind: "llm", usage_surface: "agent", cost_usd: 1.23456789, cost_source: "provider_reported",
+      metered_cost_usd: 1.234568, source_id: `v2:${event.id}`, user_id: userId, thread_id: threadId,
+    }]);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(1.23456789);
+    expect((await prepare()).spendLimitUsd).toBe(8.77);
+    // The same run may have several distinct receipts, including compaction.
+    const compact = { ...event, id: eventId(), data: { ...event.data, kind: "compaction", cost: { source: "openrouter", usd: 8.76543211 } } };
+    expect((await send(compact)).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
+      source_id: `v2:${compact.id}`, usage_surface: "compaction", cost_usd: 8.76543211,
+    }));
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBeCloseTo(10, 8);
+    await expect(prepare()).rejects.toMatchObject({ code: "hosted_access" });
+  });
+
+  it.each(["anthropic/claude-fable-5.1:nitro", "anthropic/claude-sonnet-5.5:nitro", "other/new-model"])(
+    "uses the billed OpenRouter cost for %s without a pricing lookup", async (model) => {
+      const { event, send, orgStub } = await setupModelUsage(`openrouter/${model}`);
+      expect((await send(event)).status).toBe(204);
+      expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+        provider: "openrouter", model, credit_chargeable: 1, cost_usd: event.data.cost.usd, cost_source: "provider_reported",
+      }]);
+    },
+  );
+
+  it("records OpenRouter BYOK costs and estimates without debiting credits", async () => {
+    const { event, send, orgStub, threadId, agentId, orgId } = await setupModelUsage();
+    await orgStub.setThreadRuntimeAgent(threadId, { agentId, model: event.data.model, keyScope: `org_${orgId}` });
+    for (const source of ["openrouter", "estimate"]) {
+      const id = eventId();
+      const cost = { source, usd: 0.45 };
+      expect((await send({ ...event, id, data: { ...event.data, cost } })).status).toBe(204);
+      expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
+        source_id: `v2:${id}`, billing_source: "byok", cost_usd: cost.usd, credit_chargeable: 0,
+      }));
+    }
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+  });
+
+  it.each([false, true])("keeps the original payer when a delayed receipt follows a key switch (lost reply %s)", async (lostReply) => {
+    const { env, event, send, orgStub, orgId, threadId, workspaceId, userId, agentId } = await setupModelUsage();
+    const settings = { ...env, WORKER_BASE_URL: "https://camel.test", AGENT_RUNTIME_V2_API_TOKEN: "test-key",
+      CF_ACCOUNT_ID: "account", CF_GATEWAY_NAME: "gateway", AI_GATEWAY_AUTH_TOKEN: "fixture" };
+    const agentKey = `chiridion-thread-${threadId}`;
+    const sender = { userId, userName: "Sender", userEmail: null };
+    const context = { ...sender, orgId, workspaceId, threadId };
+    const scopes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const { pathname: path, search } = new URL(String(input));
+      if (path.startsWith("/v2/key-scopes/")) return Response.json({});
+      if (path === `/v2/agents/${agentId}` || path === `/v2/agents/${agentKey}`) return Response.json({ id: agentId, key: agentKey });
+      if (path === `/v2/agents/${agentId}/runs`) {
+        const body = JSON.parse(String(init?.body));
+        scopes.push(body.keyScope);
+        if (lostReply && scopes.length === 1) throw new Error("Run reply lost");
+        return Response.json({ id: `run_${body.idempotencyKey}`, idempotencyKey: body.idempotencyKey, status: "queued" });
+      }
+      if (path === `/v2/agents/${agentId}/runs/model` && search === "?by=idempotency-key") {
+        return Response.json({ id: "run_model", idempotencyKey: "model", actor: userId, status: "running" });
+      }
+      throw new Error(`Unexpected path ${path}`);
+    });
+    const submit = async (clientMessageId: string) => {
+      const pending: Promise<unknown>[] = [];
+      const row = (await orgStub.getThreadRuntime(threadId))!;
+      const turn = startRuntimeTurn(settings, {
+        context, row, sender, text: "test", clientMessageId, waitUntil: promise => { pending.push(promise); },
+      });
+      if (lostReply && scopes.length === 0) await expect(turn).rejects.toThrow("Run reply lost");
+      else expect(await turn).toMatchObject({ status: "accepted" });
+      await Promise.allSettled(pending);
+    };
+    await orgStub.updateThreadModel(threadId, "opus-5.5");
+    await orgStub.updateBillingState({ billing_credit_grant_total_cents: 1000 });
+    await orgStub.setLlmProviderConfig("openrouter", await encryptCredentials({ api_key: "test" }, settings), "{}", userId);
+    await submit("model");
+    await orgStub.deleteLlmProviderConfig();
+    await submit("hosted");
+    await submit("model"); // A retry must not replace the original payer.
+    expect(scopes).toEqual([`org_${orgId}`, undefined, undefined]);
+    await evictDurableObject(orgStub);
+    expect((await send({ ...event, createdAt: Date.now() })).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{ billing_source: "byok", credit_chargeable: 0 }]);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+    await orgStub.setThreadRuntimeAgent(threadId, { agentId, model: event.data.model, keyScope: `org_${orgId}` });
+    const data = { ...event.data, runId: "run_hosted" };
+    expect((await send({ ...event, id: eventId(), data })).status).toBe(204);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(event.data.cost.usd);
+  });
+
+  it("never debits a hosted OpenRouter estimate as a receipt", async () => {
+    const { event, send, orgStub } = await setupModelUsage();
+    const data = { ...event.data, cost: { source: "estimate", usd: 1.25 } };
+    expect((await send({ ...event, data })).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{ cost_usd: 1.25, credit_chargeable: 0 }]);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+  });
+
+  it("bills OpenRouter app usage once according to the app's signed billing context", async () => {
+    const { event, send, orgStub, workspaceId, userId } = await setupModelUsage();
+    const script = "model-chat";
+    const app = `${script}--${(await orgStub.getInfo())!.slug}`;
+    await orgStub.registerWorkerScript(script, workspaceId, userId);
+    for (const billing of ["byok", "hosted"]) {
+      const id = eventId();
+      const data = { ...event.data, context: { ...event.data.context, app, billing } };
+      expect((await send({ ...event, id, data })).status).toBe(204);
+      expect((await send({ ...event, id, data })).status).toBe(204);
+      expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
+        source_id: `v2:${id}`, usage_surface: "app_agent", billing_source: billing, cost_source: "provider_reported",
+        credit_chargeable: billing === "hosted" ? 1 : 0, cost_usd: event.data.cost.usd,
+      }));
+    }
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(event.data.cost.usd);
+  });
+
+  it.each(["openrouter", "catalog"])("does not reprice a zero OpenRouter cost (source %s) from tokens", async (source) => {
+    const { event, send, orgStub } = await setupModelUsage();
+    const data = { ...event.data, cost: { source, usd: 0 } };
+    expect((await send({ ...event, data })).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+      cost_usd: 0, ...(source === "openrouter" && { metered_cost_usd: 0, cost_source: "provider_reported" }),
+    }]);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+  });
+
+  it("acknowledges pre-fix retries without charging and keeps the cutoff across eviction", async () => {
+    const { event, send, orgStub, streaming } = await setupModelUsage();
+    for (const source of ["openrouter", "estimate"]) {
+      const data = { ...event.data, cost: { ...event.data.cost, source } };
+      expect((await send({ ...event, data, id: eventId(), createdAt: Date.now() - 60_000 })).status).toBe(204);
+    }
+    expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+    expect(streaming).not.toHaveBeenCalled();
+    await evictDurableObject(orgStub);
+    expect((await send(event)).status).toBe(204);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(event.data.cost.usd);
+  });
+
+  it("records direct model estimates and preserves Azure and Luna exemptions", async () => {
+    const { event, send, orgStub } = await setupModelUsage("openai/gpt-6.1-sol");
+    for (const model of [event.data.model, "azure/gpt-6.1-terra", "openai/gpt-6-luna"]) {
+      const id = eventId();
+      const data = { ...event.data, model, cost: { source: "estimate", usd: 0.19 } };
+      expect((await send({ ...event, id, data })).status).toBe(204);
+      expect((await orgStub.getUsageLog()).entries).toContainEqual(expect.objectContaining({
+        source_id: `v2:${id}`, cost_usd: 0.19, credit_chargeable: model === event.data.model ? 1 : 0,
+        cost_source: expect.not.stringMatching(/^provider_reported$/),
+      }));
+    }
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0.19);
+  });
+
+  it("rejects invalid v2 model costs without recording usage", async () => {
+    const { event, send, orgStub } = await setupModelUsage();
+    for (const cost of [undefined, { usd: 1, source: "unknown" }, { source: "openrouter", usd: -1 },
+      { source: "openrouter", usd: "1" }, { source: "estimate", usd: null }]) {
+      expect((await send({ ...event, id: eventId(), data: { ...event.data, cost } })).status).toBe(400);
+    }
+    expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
+  });
+
+  async function setupToolUsage() {
+    const fixture = await setupV2();
     const event = {
       id: eventId(), tenantId: tenant, type: "usage.tool_recorded", createdAt: Date.now(),
       data: {
@@ -119,7 +317,7 @@ describe("POST /agent-runtime/events/v2", () => {
         billingMode: "platform", costUsd: 0.00025, cost: { usd: 0.00025, source: "catalog" },
       },
     };
-    return { ...fixture, event, send };
+    return { ...fixture, event };
   }
 
   it("records a hosted search fee once without renewing the thread lease", async () => {

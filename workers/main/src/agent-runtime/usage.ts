@@ -119,8 +119,11 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
   if (provider === "amazon-bedrock" || provider.startsWith("bedrock-openai-")) provider = "bedrock";
   if (provider === "google" && model.startsWith("gemini-")) provider = "gemini";
   const freeTier = isCreditFreeRuntimeModel(`${provider}/${model}`);
-  // camelRun's OpenRouter estimate is informational when a receipt is missing.
-  const openRouterEstimate = provider === "openrouter" && data.cost?.source === "estimate";
+  // A catalog zero can mean a pending generation. Like an estimate it carries
+  // no billed amount. Only an OpenRouter receipt confirms a provider zero.
+  const unconfirmedOpenRouterCost = provider === "openrouter" && (
+    data.cost?.source === "estimate" || (data.cost?.source === "catalog" && data.cost.usd === 0)
+  );
   const context = data.context ?? {};
   return {
     workspace_id: text(context.workspace),
@@ -131,7 +134,7 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     provider: provider || "unknown",
     billing_source: hosted ? "hosted" : "byok",
     // A superseded response (blocked, and answered by the fallback's) is the platform's cost: the user pays for the answer once.
-    credit_chargeable: hosted && (app !== undefined || !freeTier) && !openRouterEstimate &&
+    credit_chargeable: hosted && (app !== undefined || !freeTier) && !unconfirmedOpenRouterCost &&
       !data.superseded && org?.billing_status !== "enterprise",
     // Audio attached to a runtime message is transcribed for its agent, and its generate_image tool makes
     // images for it: audio and image usage, on the agent's surface (auxiliary when made alone, with no agent).

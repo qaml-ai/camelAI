@@ -94,6 +94,7 @@ afterEach(() => vi.restoreAllMocks());
 describe("POST /agent-runtime/events/v2", () => {
   const secret = "chiridion-v2-test-secret";
   const tenant = "chiridion-v2-test";
+  const modelCostCutoff = Date.parse("2026-12-24T06:00:00Z");
 
   async function signedRequest(event: object, key = secret, timestamp = Math.floor(Date.now() / 1000)) {
     const body = JSON.stringify(event);
@@ -120,7 +121,7 @@ describe("POST /agent-runtime/events/v2", () => {
     const { orgStub, threadId, agentId, userId, metadata } = fixture;
     await orgStub.setThreadRuntimeAgent(threadId, { agentId, model, keyScope: "hosted" });
     const event = {
-      id: eventId(), tenantId: tenant, type: "usage.recorded", createdAt: Date.now(),
+      id: eventId(), tenantId: tenant, type: "usage.recorded", createdAt: modelCostCutoff + 1_000,
       data: {
         agentId, actor: userId, context: metadata, runId: "run_model", model,
         kind: "response", input: 5000, output: 1000, cacheRead: 2500,
@@ -225,7 +226,7 @@ describe("POST /agent-runtime/events/v2", () => {
     await submit("model"); // A retry must not replace the original payer.
     expect(scopes).toEqual([`org_${orgId}`, undefined, undefined]);
     await evictDurableObject(orgStub);
-    expect((await send({ ...event, createdAt: Date.now() })).status).toBe(204);
+    expect((await send(event)).status).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toMatchObject([{ billing_source: "byok", credit_chargeable: 0 }]);
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
     await orgStub.setThreadRuntimeAgent(threadId, { agentId, model: event.data.model, keyScope: `org_${orgId}` });
@@ -265,7 +266,10 @@ describe("POST /agent-runtime/events/v2", () => {
     const data = { ...event.data, cost: { source, usd: 0 } };
     expect((await send({ ...event, data })).status).toBe(204);
     expect((await orgStub.getUsageLog()).entries).toMatchObject([{
-      cost_usd: 0, ...(source === "openrouter" && { metered_cost_usd: 0, cost_source: "provider_reported" }),
+      cost_usd: 0,
+      ...(source === "openrouter"
+        ? { metered_cost_usd: 0, cost_source: "provider_reported" }
+        : { credit_chargeable: 0, metered_cost_usd: 0.04, cost_source: "builtin_pricing" }),
     }]);
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
   });
@@ -274,13 +278,29 @@ describe("POST /agent-runtime/events/v2", () => {
     const { event, send, orgStub, streaming } = await setupModelUsage();
     for (const source of ["openrouter", "estimate"]) {
       const data = { ...event.data, cost: { ...event.data.cost, source } };
-      expect((await send({ ...event, data, id: eventId(), createdAt: Date.now() - 60_000 })).status).toBe(204);
+      expect((await send({ ...event, data, id: eventId(), createdAt: modelCostCutoff - 1 })).status).toBe(204);
     }
     expect((await orgStub.getUsageLog()).entries).toHaveLength(0);
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
     expect(streaming).not.toHaveBeenCalled();
     await evictDurableObject(orgStub);
+    expect((await send({ ...event, createdAt: modelCostCutoff })).status).toBe(204);
+    expect(await orgStub.getCreditChargeableSpendUsd()).toBe(event.data.cost.usd);
+  });
+
+  it("charges a post-cutoff receipt when delivery wakes a cold org for the first time after rollout", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(modelCostCutoff - 60_000);
+    const { event, send, orgStub } = await setupModelUsage();
+    // An existing org coming from production has no per-org cutoff in storage.
+    await runInDurableObject(orgStub, (_, state) => { state.storage.kv.delete("v2ModelCostsSince"); });
+    await evictDurableObject(orgStub);
+    clock.mockReturnValue(modelCostCutoff + 60_000);
     expect((await send(event)).status).toBe(204);
+    expect((await send(event)).status).toBe(204);
+    expect((await orgStub.getUsageLog()).entries).toMatchObject([{
+      source_id: `v2:${event.id}`, created_at_ms: modelCostCutoff + 1_000,
+      credit_chargeable: 1, cost_usd: event.data.cost.usd,
+    }]);
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(event.data.cost.usd);
   });
 

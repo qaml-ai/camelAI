@@ -1099,7 +1099,6 @@ export interface OrgSsoIdentityRecord {
 // User Durable Object - one per user
 export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgStub {
   private sql: SqlStorage;
-  private readonly v2ModelCostsSince: number;
   private usageControlsInstance?: OrgUsageControls;
   private workerScriptsHasPreviewColumns = true;
   private readonly integrationRefreshes = new Map<string, Promise<void>>();
@@ -1116,13 +1115,6 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.mirror = new D1MirrorOutbox(ctx.storage);
-
-    // camelRun retries rejected usage.recorded events indefinitely. Remember the
-    // first activation of this code, before this org can admit a new run. Never
-    // move that boundary on eviction or a subsequent deploy.
-    const since = ctx.storage.kv.get<number>("v2ModelCostsSince");
-    this.v2ModelCostsSince = since ?? Date.now();
-    if (since === undefined) ctx.storage.kv.put("v2ModelCostsSince", this.v2ModelCostsSince);
 
     ctx.blockConcurrencyWhile(async () => {
       this.migrate();
@@ -11316,7 +11308,6 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   getV2ModelUsageBilling(agentId: string, runId: string) {
     return {
       billing_status: this.getInfoSync()?.billing_status,
-      costsSince: this.v2ModelCostsSince,
       keyScope: runId ? this.ctx.storage.kv.get<string>(`v2RunKeyScope:${agentId}:${runId}`) : undefined,
     };
   }

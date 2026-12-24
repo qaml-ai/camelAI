@@ -20,9 +20,9 @@ const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
 const tokenCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-// 2026-12-24T06:00:00Z (midnight CST). A cold org can first wake on delivery,
+// 2026-12-24T06:45:00Z (12:45 AM CST). A cold org can first wake on delivery,
 // so the boundary for previously rejected cost sources must be independent of OrgDO startup.
-const V2_MODEL_COSTS_SINCE_MS = 1_798_092_000_000;
+const V2_MODEL_COSTS_SINCE_MS = 1_798_094_700_000;
 
 async function declineUnattendedInput(env: RouteContext["env"], path: string, run: V2Run, actor: string) {
   for (const input of run.inputs) {

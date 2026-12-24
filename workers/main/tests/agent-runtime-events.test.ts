@@ -94,7 +94,7 @@ afterEach(() => vi.restoreAllMocks());
 describe("POST /agent-runtime/events/v2", () => {
   const secret = "chiridion-v2-test-secret";
   const tenant = "chiridion-v2-test";
-  const modelCostCutoff = Date.parse("2026-12-24T06:00:00Z");
+  const modelCostCutoff = Date.parse("2026-12-24T06:45:00Z");
 
   async function signedRequest(event: object, key = secret, timestamp = Math.floor(Date.now() / 1000)) {
     const body = JSON.stringify(event);
@@ -276,6 +276,8 @@ describe("POST /agent-runtime/events/v2", () => {
 
   it("acknowledges pre-fix retries without charging and keeps the cutoff across eviction", async () => {
     const { event, send, orgStub, streaming } = await setupModelUsage();
+    // The retry is signed after the cutoff, but the original event predates it.
+    vi.spyOn(Date, "now").mockReturnValue(modelCostCutoff + 60_000);
     for (const source of ["openrouter", "estimate"]) {
       const data = { ...event.data, cost: { ...event.data.cost, source } };
       expect((await send({ ...event, data, id: eventId(), createdAt: modelCostCutoff - 1 })).status).toBe(204);

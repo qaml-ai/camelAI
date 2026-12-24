@@ -94,7 +94,7 @@ afterEach(() => vi.restoreAllMocks());
 describe("POST /agent-runtime/events/v2", () => {
   const secret = "chiridion-v2-test-secret";
   const tenant = "chiridion-v2-test";
-  const modelCostCutoff = Date.parse("2026-12-24T06:45:00Z");
+  const modelCostCutoff = Date.parse("2026-12-24T08:00:00Z");
 
   async function signedRequest(event: object, key = secret, timestamp = Math.floor(Date.now() / 1000)) {
     const body = JSON.stringify(event);

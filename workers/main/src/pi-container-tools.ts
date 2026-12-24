@@ -19,6 +19,7 @@ import {
   generateTextEditDetails,
   normalizeTextEditArguments,
 } from "./text-edit";
+import { aliasedNumber, aliasedString } from "./tool-arguments";
 
 const CONTAINER_CWD = "/workspace";
 const DEFAULT_MAX_LINES = 2000;
@@ -78,23 +79,29 @@ export const PI_WRITE_PARAMETERS = Type.Object({
   ...PI_FILE_LOCATION_PARAMETERS,
 }, { additionalProperties: false });
 
+const EDIT_FIELDS = {
+  oldText: Type.Optional(Type.String({ description: "Exact text unique in the original file, disjoint from other edits." })),
+  newText: Type.Optional(Type.String({ description: "Replacement text." })),
+  old_string: Type.Optional(Type.String({ description: "Alias for oldText." })),
+  new_string: Type.Optional(Type.String({ description: "Alias for newText." })),
+};
+
 export const PI_EDIT_PARAMETERS = Type.Object({
   path: Type.String({ description: "Path to the file to edit (relative or absolute)" }),
   edits: Type.Optional(Type.Union([
-    Type.Array(Type.Object({
-      oldText: Type.String({
-        description:
-          "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
-      }),
-      newText: Type.String({ description: "Replacement text for this targeted edit." }),
-    }, { additionalProperties: false })),
+    Type.Array(Type.Object(EDIT_FIELDS, {
+      additionalProperties: false,
+      allOf: [
+        { anyOf: [{ required: ["oldText"] }, { required: ["old_string"] }] },
+        { anyOf: [{ required: ["newText"] }, { required: ["new_string"] }] },
+      ],
+    })),
     Type.String({ description: "Compatibility form: a JSON-encoded edits array." }),
   ], {
     description:
       "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits.",
   })),
-  oldText: Type.Optional(Type.String({ description: "Compatibility form for a single replacement." })),
-  newText: Type.Optional(Type.String({ description: "Compatibility form for a single replacement." })),
+  ...EDIT_FIELDS,
   ...PI_FILE_LOCATION_PARAMETERS,
 }, { additionalProperties: false });
 
@@ -112,6 +119,9 @@ export const PI_LS_PARAMETERS = Type.Object({
   ...PI_FILE_LOCATION_PARAMETERS,
 }, { additionalProperties: false });
 
+const GREP_OUTPUT_MODES = ["content", "files_with_matches", "count"] as const;
+const GREP_OUTPUT_LITERALS = GREP_OUTPUT_MODES.map(mode => Type.Literal(mode));
+
 export const PI_GREP_PARAMETERS = Type.Object({
   pattern: Type.String({ description: "Search pattern (regex or literal string)" }),
   path: Type.Optional(Type.String({ description: "Directory or file to search (default: current directory)" })),
@@ -119,7 +129,12 @@ export const PI_GREP_PARAMETERS = Type.Object({
   ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default: false)" })),
   literal: Type.Optional(Type.Boolean({ description: "Treat pattern as literal string instead of regex (default: false)" })),
   context: Type.Optional(Type.Number({ description: "Number of lines to show before and after each match (default: 0)" })),
-  limit: Type.Optional(Type.Number({ description: "Maximum number of matches to return (default: 100)" })),
+  output_mode: Type.Optional(Type.Union(GREP_OUTPUT_LITERALS, {
+    description: "Return matching lines (content, default), matching paths (files_with_matches), or matching line counts per file (count).",
+  })),
+  outputMode: Type.Optional(Type.Union(GREP_OUTPUT_LITERALS, { description: "Alias for output_mode." })),
+  limit: Type.Optional(Type.Number({ description: "Maximum matching lines (content) or files to return (default: 100)." })),
+  maxResults: Type.Optional(Type.Number({ description: "Alias for limit." })),
   ...PI_FILE_LOCATION_PARAMETERS,
 }, { additionalProperties: false });
 
@@ -151,7 +166,7 @@ export const PI_CONTAINER_TOOL_DEFINITIONS = {
     name: "edit",
     label: "edit",
     description:
-      "Edit a single text file at a required location: use location='workspace' for loose durable workspace files, location='project' plus project for DO-backed project source files, or location='r2' for workspace-scoped R2. Use one call with multiple entries for disjoint changes. Every edits[].oldText is matched against the original file and must identify a unique, non-overlapping region. Merge nearby changes, and keep oldText as small as possible while still unique; do not pad it with large unchanged regions.",
+      "Edit a single text file at a required location: use location='workspace' for loose durable workspace files, location='project' plus project for DO-backed project source files, or location='r2' for workspace-scoped R2. Supply oldText and newText for one replacement or edits[] for disjoint changes. Both accept old_string and new_string as aliases. Every edits[].oldText is matched against the original file and must identify a unique, non-overlapping region. Merge nearby changes, and keep oldText as small as possible while still unique; do not pad it with large unchanged regions.",
     parameters: PI_EDIT_PARAMETERS,
   },
   delete: {
@@ -172,7 +187,7 @@ export const PI_CONTAINER_TOOL_DEFINITIONS = {
     name: "grep",
     label: "grep",
     description:
-      "Search file contents at a required location: use location='workspace' for loose durable workspace files, or location='project' plus project for DO-backed project source files. R2 search is not supported. Returns matching lines with file paths and line numbers.",
+      "Search file contents at a required location: use location='workspace' for loose durable workspace files, or location='project' plus project for DO-backed project source files. R2 search is not supported. Returns matching lines with paths and line numbers by default. Use output_mode for paths or counts per file.",
     parameters: PI_GREP_PARAMETERS,
   },
   find: {
@@ -565,10 +580,11 @@ export class PiContainerTools {
   private async grep(args: Record<string, unknown>): Promise<PiContainerToolResult> {
     if (typeof args.pattern !== "string" || !args.pattern.trim()) throw new Error("pattern is required");
     const path = normalizePath(args.path);
-    const limit = Math.min(
-      GREP_MAX_MATCHES,
-      Math.max(1, typeof args.limit === "number" ? args.limit : 100),
-    );
+    const mode = aliasedString(args, "output_mode", "outputMode") ?? "content";
+    if (!GREP_OUTPUT_MODES.some(value => value === mode)) {
+      throw new Error(`output_mode must be one of ${GREP_OUTPUT_MODES.join(", ")}`);
+    }
+    const limit = Math.min(GREP_MAX_MATCHES, Math.max(1, aliasedNumber(args, "limit", "maxResults") ?? 100));
     const globRegex = typeof args.glob === "string" && args.glob.trim()
       ? globToRegex(args.glob.trim())
       : null;
@@ -620,10 +636,21 @@ export class PiContainerTools {
       startRead(fileIndex + GREP_READ_CONCURRENCY);
       if (!file.success || file.isBinary) continue;
       const lines = String(file.content ?? "").split("\n");
+      // A trailing newline terminates a line. Do not count a synthetic empty line.
+      if (mode !== "content" && lines.at(-1) === "") lines.pop();
+      let matchingLines = 0;
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
         const haystack = ignoreCase ? line.toLowerCase() : line;
         if (matcher ? matcher.test(line) : haystack.includes(literal)) {
+          if (mode === "files_with_matches") {
+            matches.push(displayPath);
+            break;
+          }
+          if (mode === "count") {
+            matchingLines++;
+            continue;
+          }
           const text = line.length > GREP_MAX_LINE_LENGTH
             ? `${line.slice(0, GREP_MAX_LINE_LENGTH)}... [truncated]`
             : line;
@@ -633,6 +660,7 @@ export class PiContainerTools {
         }
         if (matcher) matcher.lastIndex = 0;
       }
+      if (matchingLines > 0) matches.push(`${displayPath}:${matchingLines}`);
       if (matches.length >= limit) break;
     }
     if (matches.length === 0) return result("No matches found");

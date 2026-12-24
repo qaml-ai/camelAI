@@ -2,6 +2,7 @@ import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { stripAuthScheme } from '../../../src/lib/integration-token';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { getIntegrationDefinition } from '../../../src/lib/integration-registry';
+import { slug } from '../../../src/lib/mentions';
 import {
   getConnectionContract,
   type ConnectionContract,
@@ -173,6 +174,8 @@ export interface ConnectionInvokeRequest {
   method?: string;
   input?: unknown;
 }
+
+type OperationAccountAliases = { account_id?: unknown; accountId?: unknown };
 
 export type ConnectionFindQuery =
   | string
@@ -1237,10 +1240,17 @@ function findCatalogMatches(
 export async function findConnectionMethodEntry(
   env: ConnectionsRuntimeEnv,
   context: ConnectionsContext,
-  query: ConnectionFindQuery
+  query: ConnectionFindQuery,
+  options?: { allowMention?: boolean },
 ): Promise<ConnectionMethodCatalogEntry> {
   const catalog = await listConnectionMethods(env, context);
-  const matches = findCatalogMatches(catalog, query);
+  let matches = findCatalogMatches(catalog, query);
+  // Discovery can resolve a unique chat mention. Never guess between colliding
+  // slugs, or change how invoke, test and deletion resolve a connection.
+  if (!matches.length && options?.allowMention && typeof query === 'string' && query.trim().startsWith('@')) {
+    const mention = query.trim().slice(1).toLowerCase();
+    if (mention) matches = catalog.filter(entry => slug(entry.connection.name) === mention);
+  }
   const label = typeof query === 'string' ? query : JSON.stringify(query);
   if (matches.length === 0) {
     throw Object.assign(new Error(`No connected integration matched ${label}`), {
@@ -1593,12 +1603,13 @@ function connectionInvocationDiagnosticError(error: unknown, statusCode: number 
 export async function invokeConnectionMethod(
   env: ConnectionsRuntimeEnv,
   context: ConnectionsContext,
-  request: ConnectionInvokeRequest
+  request: ConnectionInvokeRequest,
+  accountAliases?: OperationAccountAliases,
 ): Promise<unknown> {
   const startedAt = Date.now();
   const diagnostics: ConnectionInvocationDiagnostics = {};
   try {
-    const result = await invokeConnectionMethodInternal(env, context, request, diagnostics);
+    const result = await invokeConnectionMethodInternal(env, context, request, diagnostics, accountAliases);
     recordObservabilityEvent(env, {
       event: 'connection_invocation',
       component: 'connections-runtime',
@@ -1641,6 +1652,7 @@ async function invokeConnectionMethodInternal(
   context: ConnectionsContext,
   request: ConnectionInvokeRequest,
   diagnostics: ConnectionInvocationDiagnostics,
+  accountAliases?: OperationAccountAliases,
 ): Promise<unknown> {
   const method = typeof request.method === 'string' ? request.method : '';
   if (!method.trim()) {
@@ -1687,6 +1699,7 @@ async function invokeConnectionMethodInternal(
       target.connection.id,
       targetMethod.tool.slice(IMPORTED_OPERATION_TOOL_PREFIX.length),
       input,
+      accountAliases,
     );
   }
   if (target.connection.type === GOOGLE_ANALYTICS_INTEGRATION_TYPE) {
@@ -1902,6 +1915,7 @@ async function callImportedIntegrationOperation(
   connection: string,
   operationId: string,
   input: Record<string, unknown>,
+  accountAliases?: OperationAccountAliases,
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
   const resolved = resolveIntegration(records, connection);
@@ -1925,6 +1939,9 @@ async function callImportedIntegrationOperation(
       ),
       { status: 403, code: 'CONNECTION_POLICY_BLOCKED' },
     );
+  }
+  if (accountAliases && operation.path.includes('{account_id}')) {
+    input = normalizeOperationAccount(operation, input, accountAliases);
   }
   const requestPath = renderOperationPath(operation, input.path);
   const url = requestPath
@@ -1955,6 +1972,50 @@ async function callImportedIntegrationOperation(
   );
 }
 
+function normalizeOperationAccount(
+  operation: IntegrationOperationDefinition,
+  input: Record<string, unknown>,
+  aliases: OperationAccountAliases,
+): Record<string, unknown> {
+  const asRecord = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+  const path = asRecord(input.path);
+  if (input.path !== undefined && !path) {
+    throw Object.assign(new Error('input.path must be an object containing account_id.'), { status: 400 });
+  }
+  // A declared query parameter or a body field can have independent meaning.
+  // Only move undeclared query aliases, leaving all other request data intact.
+  const params = asRecord(input.params);
+  const query = { ...asRecord(input.query) };
+  const properties = asRecord(operation.inputSchema?.properties);
+  const declaredQuery = asRecord(asRecord(properties?.query)?.properties) ?? {};
+  const values = [
+    path?.account_id, input.account_id, input.accountId, params?.account_id, params?.accountId,
+    aliases.account_id, aliases.accountId,
+  ];
+  if (!operation.path.includes('{accountId}')) values.push(path?.accountId);
+  for (const key of ['account_id', 'accountId']) {
+    if (!Object.hasOwn(declaredQuery, key) && Object.hasOwn(query, key)) {
+      values.push(query[key]);
+      delete query[key];
+    }
+  }
+  const supplied = values.filter(value => value !== undefined);
+  if (!supplied.length) return input;
+  if (supplied.some(value => value !== supplied[0])) {
+    throw Object.assign(new Error('input.path.account_id and account ID aliases must match.'), { status: 400 });
+  }
+  const id = supplied[0];
+  if (!(typeof id === 'string' && id.trim()) && !(typeof id === 'number' && Number.isFinite(id))) {
+    throw Object.assign(new Error('input.path.account_id must be a non-empty string or number.'), { status: 400 });
+  }
+  if (id === '.' || id === '..') {
+    throw Object.assign(new Error('input.path.account_id cannot be a URL dot segment.'), { status: 400 });
+  }
+  return { ...input, path: { ...path, account_id: id }, query };
+}
+
 function renderOperationPath(operation: IntegrationOperationDefinition, rawPath: unknown): string {
   const pathValues = rawPath && typeof rawPath === 'object' && !Array.isArray(rawPath)
     ? rawPath as Record<string, unknown>
@@ -1962,7 +2023,7 @@ function renderOperationPath(operation: IntegrationOperationDefinition, rawPath:
   return operation.path.replace(/\{([^}]+)\}/g, (_match, key: string) => {
     const value = pathValues[key];
     if (value === undefined || value === null || value === '') {
-      throw Object.assign(new Error(`Operation "${operation.name}" requires path.${key}.`), { status: 400 });
+      throw Object.assign(new Error(`Operation "${operation.name}" requires path.${key}. Pass input: { path: { ${key} } }.`), { status: 400 });
     }
     return encodeURIComponent(String(value));
   });

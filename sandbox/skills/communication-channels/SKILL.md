@@ -12,16 +12,16 @@ Normal chat replies stay in chat. Sending through a channel is an external side 
 
 ## Discovery
 
-Channel send tools are available inside `js_exec`, not as top-level tools:
+Discover the configured channels in `codemode` and call send tools there.
 
 ```js
-await tools.help("communication")
+await tools.camel__list_integrations({ category: "communication" })
 ```
 
 For the current workspace email address:
 
 ```js
-await env.WORKSPACE.emailAddress()
+(await tools.camel__workspace_info({})).email_address
 ```
 
 This returns the address string or `null`.
@@ -29,9 +29,9 @@ This returns the address string or `null`.
 ## Common Calls
 
 ```js
-await tools.send_email({ to, subject, text })
-await tools.send_slack_message({ integration_id, channel_id, text })
-await tools.send_telegram_message({ integration_id, text })
+await tools.camel__send_email({ to, subject, text })
+await tools.camel__send_slack_message({ integration_id, channel_id, text })
+await tools.camel__send_telegram_message({ integration_id, text })
 ```
 
 Do not invent Telegram chat IDs. Outside Telegram-originated threads, pass `integration_id` when more than one Telegram connection exists.

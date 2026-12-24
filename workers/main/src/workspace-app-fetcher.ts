@@ -254,11 +254,8 @@ export async function buildWorkspaceAppUrl(
 ): Promise<string> {
   const orgStub = env.ORG.get(env.ORG.idFromName(context.orgId));
   const script = await orgStub.getWorkerScript(scriptName);
-  if (!script) {
-    throw new Error(`App not found: ${scriptName}`);
-  }
-  if (script.workspace_id !== context.workspaceId) {
-    throw new Error(`App ${scriptName} is not in this workspace`);
+  if (!script || script.workspace_id !== context.workspaceId) {
+    throw new Error(`script_name "${scriptName}" is not a deployed app in this workspace. Use list_apps to find a valid name.`);
   }
   const info = await orgStub.getInfo();
   const orgSlug = typeof info?.slug === 'string' && info.slug.trim()

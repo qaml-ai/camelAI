@@ -150,8 +150,8 @@ export class AutomationWorkflow extends WorkflowEntrypoint {
 }
 `;
 
-await tools.validate_workflow({ source });
-await tools.create_workflow({
+await tools.camel__validate_workflow({ source });
+await tools.camel__create_workflow({
   name: "Daily health check",
   description: "Fetches the public health endpoint every morning.",
   source,
@@ -164,9 +164,10 @@ Cron expressions are 5 fields in UTC: `minute hour day-of-month month day-of-wee
 ## Editing
 
 ```js
-await tools.list_workflows({});
-await tools.read({ path: "/workspace/.camelai/automations/<workflow_id>.js" });
-await tools.edit({
+await tools.camel__list_workflows({});
+await tools.camel__read({ location: "workspace", path: "/workspace/.camelai/automations/<workflow_id>.js" });
+await tools.camel__edit({
+  location: "workspace",
   path: "/workspace/.camelai/automations/<workflow_id>.js",
   edits: [{ oldText: "old code", newText: "new code" }],
 });

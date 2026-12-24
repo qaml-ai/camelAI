@@ -337,13 +337,60 @@ describe("runProjectBuild", () => {
   });
 });
 
-describe("runProjectAddDependency", () => {
-  it.each(["packages", "dependency"])("accepts %s arrays through add_dependency and writes each file once", async field => {
-    const packages = ["jspdf@^4.2.1", "jspdf-autotable@^5.0.8"];
-    const args = { project: "demo", [field]: packages };
-    const schema = agentMcpTools().find(tool => tool.name === "add_dependency")!.inputSchema;
+describe("add_python_dependency", () => {
+  const schema = agentMcpTools().find(tool => tool.name === "add_python_dependency")!.inputSchema;
+
+  function pythonFixture(names: string[]) {
+    const projects = names.map(name => ({ id: `id-${name}`, name }));
+    const stub = {
+      listProjectsForMigrationReset: vi.fn(async () => projects),
+      getProject: async (id: string) => projects.find(project => project.id === id),
+      getProjectByName: async (name: string) => projects.find(project => project.name === name),
+      projectListFiles: async () => ({ files: [] }),
+    };
+    const addDependency = vi.fn(async () => ({ ok: true }));
+    const tools = new codeMode.CodeModeToolsExecutor({
+      WORKSPACE_FS: { idFromName: (id: string) => id, get: () => stub },
+    } as never, {
+      props: { workspaceId: "ws", orgId: "org" },
+      exports: { AnalysisService: () => ({ addDependency }) },
+    } as never);
+    return { tools, addDependency, stub };
+  }
+
+  it("accepts package and targets the only workspace project", async () => {
+    const { tools, addDependency } = pythonFixture(["report"]);
+    const args = { package: "extract-msg" };
     expect(Value.Check(schema, args)).toBe(true);
-    expect(Value.Check(schema, { project: "demo", [field]: [] })).toBe(false);
+    await expect(tools.callTool("add_python_dependency", args)).resolves.toEqual({ ok: true, project: "report" });
+    expect(addDependency).toHaveBeenCalledExactlyOnceWith({ projectId: "id-report", packages: ["extract-msg"], dev: false });
+  });
+
+  it("requires an explicit project when there are zero or multiple candidates, including clones", async () => {
+    for (const names of [[], ["report", "report-clone"]]) {
+      const { tools, addDependency } = pythonFixture(names);
+      await expect(tools.callTool("add_python_dependency", { package: "extract-msg" })).rejects.toThrow(/project.*required/);
+      expect(addDependency).not.toHaveBeenCalled();
+    }
+  });
+
+  it("validates both spellings and never replaces an explicit project", async () => {
+    const { tools, addDependency, stub } = pythonFixture(["report"]);
+    const args = { project: "report", packages: ["extract-msg"], package: "extract-msg", dev: true };
+    expect(Value.Check(schema, args)).toBe(true);
+    expect(Value.Check(schema, { project: "report" })).toBe(false);
+    await expect(tools.callTool("add_python_dependency", { ...args, package: "other" })).rejects.toThrow(/packages.*package/);
+    await expect(tools.callTool("add_python_dependency", { ...args, project: "" })).rejects.toThrow(/project/);
+    await expect(tools.callTool("add_python_dependency", args)).resolves.toMatchObject({ ok: true });
+    expect(stub.listProjectsForMigrationReset).not.toHaveBeenCalled();
+    expect(addDependency).toHaveBeenCalledExactlyOnceWith({ projectId: "id-report", packages: ["extract-msg"], dev: true });
+  });
+});
+
+describe("runProjectAddDependency", () => {
+  const schema = agentMcpTools().find(tool => tool.name === "add_dependency")!.inputSchema;
+
+  function dependencyFixture(updated: string) {
     const files = fakeFileStore({ "/package.json": "{}" });
     const stub = {
       getProjectByName: async () => ({ id: "demo", name: "demo" }),
@@ -353,7 +400,6 @@ describe("runProjectAddDependency", () => {
       projectWriteFileIfUnchanged: files.writeFileIfUnchanged,
     };
     const sandbox = fakeSandbox();
-    const updated = JSON.stringify({ dependencies: { jspdf: "^4.2.1", "jspdf-autotable": "^5.0.8" } });
     sandbox.readFile.mockImplementation(async (path: string) => {
       if (path.endsWith("/package.json")) return { content: btoa(updated) };
       if (path.endsWith("/bun.lock")) return { content: btoa("lock") };
@@ -363,6 +409,16 @@ describe("runProjectAddDependency", () => {
       WORKSPACE_FS: { idFromName: (id: string) => id, get: () => stub },
       PROJECT_BUILD_SANDBOX: { getByName: () => sandbox },
     } as never, { props: { workspaceId: "ws" } } as never);
+    return { tools, files, sandbox };
+  }
+
+  it.each(["packages", "dependency", "dependencies"])("accepts %s arrays through add_dependency and writes each file once", async field => {
+    const packages = ["jspdf@^4.2.1", "jspdf-autotable@^5.0.8"];
+    const args = { project: "demo", [field]: packages };
+    expect(Value.Check(schema, args)).toBe(true);
+    expect(Value.Check(schema, { project: "demo", [field]: [] })).toBe(false);
+    const updated = JSON.stringify({ dependencies: { jspdf: "^4.2.1", "jspdf-autotable": "^5.0.8" } });
+    const { tools, files, sandbox } = dependencyFixture(updated);
     await expect(tools.callTool("add_dependency", args)).resolves.toMatchObject({
       success: true, dependency: packages, packageJsonPersisted: true, lockfilePersisted: true,
     });
@@ -373,11 +429,36 @@ describe("runProjectAddDependency", () => {
     expect(files.writeFile).toHaveBeenCalledWith("/bun.lock", "lock");
   });
 
+  it.each(["package", "name", "packages", "dependency", "dependencies"])("accepts and validates a %s string via add_dependency", async field => {
+    const { tools, sandbox } = dependencyFixture('{"dependencies":{"zod":"^4.0.0"}}');
+    const args = { project: "demo", [field]: "zod" };
+    expect(Value.Check(schema, args)).toBe(true);
+    await expect(tools.callTool("add_dependency", { ...args, [field]: "https://example.com/pkg" }))
+      .rejects.toThrow(/npm registry/);
+    await expect(tools.callTool("add_dependency", args)).resolves.toMatchObject({
+      success: true, dependency: "zod", packageJsonPersisted: true, lockfilePersisted: true,
+    });
+    expect(sandbox.exec.mock.calls.map(([command]) => command).filter(command => command.startsWith("bun add")))
+      .toEqual(["bun add 'zod'"]);
+  });
+
+  it("installs equivalent dependency aliases just once", async () => {
+    const { tools, sandbox } = dependencyFixture('{"dependencies":{"zod":"^4.0.0"}}');
+    const args = { project: "demo", packages: ["zod"], name: "zod" };
+    expect(Value.Check(schema, args)).toBe(true);
+    await expect(tools.callTool("add_dependency", args)).resolves.toMatchObject({ success: true, dependency: "zod" });
+    expect(sandbox.exec.mock.calls.map(([command]) => command).filter(command => command.startsWith("bun add")))
+      .toEqual(["bun add 'zod'"]);
+  });
+
   it("rejects absent or ambiguous package inputs", async () => {
     const tools = new codeMode.CodeModeToolsExecutor({} as never, {} as never);
-    for (const args of [{}, { packages: [] }, { dependency: [] }, { packages: "zod" }, { dependency: "zod", packages: ["react"] }]) {
+    expect(Value.Check(schema, { project: "demo" })).toBe(false);
+    for (const args of [{}, { packages: [] }, { dependency: [] }, { packages: 42 }, { dependency: "react", packages: "zod" }, { dependency: "zod", packages: ["react"] }]) {
       await expect(tools.callTool("add_dependency", { project: "demo", ...args })).rejects.toThrow(/dependency.*packages/);
     }
+    await expect(tools.callTool("add_dependency", { project: "demo", name: "react", package: "zod" }))
+      .rejects.toThrow(/package.*name|name.*package/);
   });
 
   it("validates the entire list before running any command or writing files", async () => {

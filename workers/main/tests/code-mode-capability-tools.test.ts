@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { Check } from "typebox/value";
+import { agentMcpTools } from "../src/routes/agent-mcp";
 
 vi.mock("../src/connections-runtime", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/connections-runtime")>()),
@@ -179,6 +181,66 @@ describe("transcribe_audio", () => {
 const appHosts = async () => ({ routesByHostname: new Map(), hostnames: new Set(["app.example.test"]) });
 
 describe("http_request", () => {
+  function workspaceRequest() {
+    const script = {
+      script_name: "demo", workspace_id: "ws1", is_public: false, custom_domain_hostname: "demo.example.test",
+      custom_domain_status: "active", custom_domain_ssl_status: "active",
+    };
+    const org = {
+      getInfo: async () => ({ slug: "alpha12" }),
+      getWorkerScript: async (name: string) => name === "demo" ? script :
+        name === "other" ? { ...script, workspace_id: "ws2" } : null,
+      listWorkerScriptsByWorkspace: vi.fn(async () => [script]),
+    };
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response("abcdef"));
+    const instance = new CodeModeToolsExecutor({
+      ORG: { idFromName: (id: string) => id, get: () => org },
+    } as never, { props: PROPS } as never);
+    Object.assign(instance, { secureFetchBinding: () => ({ fetch }) });
+    return { request: (args: object) => instance.callTool("http_request", args), fetch, org };
+  }
+
+  it("resolves script_name and path using the same private app URL and secure fetch as a URL request", async () => {
+    const schema = agentMcpTools().find(tool => tool.name === "http_request")!.inputSchema;
+    const args = { script_name: "demo", path: "/status?detail=1" };
+    expect(Check(schema, args)).toBe(true);
+    expect(Check(schema, { path: "/" })).toBe(false);
+    const { request, fetch, org } = workspaceRequest();
+    await request(args);
+    expect(fetch).toHaveBeenCalledWith("https://demo.example.test/status?detail=1", expect.objectContaining({ method: "GET" }));
+    const post = { script_name: "demo", path: "api", method: "post", headers: { "x-test": "yes" }, maxCharacters: 3 };
+    expect(Check(schema, post)).toBe(true);
+    await expect(request(post)).resolves.toMatchObject({ body: "abc", truncated: true });
+    expect(fetch.mock.calls[1][0]).toBe("https://demo.example.test/api");
+    expect(fetch.mock.calls[1][1].method).toBe("POST");
+    expect(new Headers(fetch.mock.calls[1][1].headers).get("x-test")).toBe("yes");
+    expect(org.listWorkerScriptsByWorkspace).toHaveBeenCalledWith("ws1");
+    const both = { ...args, scriptName: "demo", url: "https://demo.example.test/status?detail=1", responseFormat: "base64" };
+    expect(Check(schema, both)).toBe(true);
+    await expect(request(both)).resolves.toMatchObject({ encoding: "base64", body: "YWJjZGVm" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects unknown, cross-workspace, stale, conflicting and off-origin app targets before fetch", async () => {
+    const { request, fetch, org } = workspaceRequest();
+    for (const script_name of ["unknown", "other", ""]) {
+      await expect(request({ script_name, path: "/" })).rejects.toThrow(/script_name.*list_apps/);
+    }
+    for (const path of ["//outside.example", "https://outside.example"]) {
+      await expect(request({ script_name: "demo", path })).rejects.toThrow(/path.*origin/);
+    }
+    await expect(request({ script_name: "demo", scriptName: "bad" })).rejects.toThrow(/script_name.*scriptName/);
+    await expect(request({ scriptName: "demo", response_format: "text", responseFormat: "base64" }))
+      .rejects.toThrow(/response_format.*responseFormat/);
+    await expect(request({ scriptName: "demo", max_characters: 100, maxCharacters: 101 }))
+      .rejects.toThrow(/max_characters.*maxCharacters/);
+    await expect(request({ url: "https://demo.example.test/a", script_name: "demo", path: "/b" }))
+      .rejects.toThrow(/url.*script_name.*path/);
+    org.listWorkerScriptsByWorkspace.mockResolvedValueOnce([]);
+    await expect(request({ script_name: "demo" })).rejects.toThrow(/script_name.*list_apps/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("fetches through the secure fetch binding and returns a bounded body", async () => {
     const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response("abcdef", {
       status: 201, headers: { "content-type": "text/plain" },

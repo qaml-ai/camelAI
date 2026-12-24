@@ -20,13 +20,13 @@ Uploads live in workspace-scoped R2. Use the normal file tools with `location: "
 
 ```js
 // List uploaded files
-await tools.ls({ location: "r2", path: "uploads" });
+await tools.camel__ls({ location: "r2", path: "uploads" });
 
 // Read a specific text file
-await tools.read({ location: "r2", path: "uploads/filename.txt" });
+await tools.camel__read({ location: "r2", path: "uploads/filename.txt" });
 
 // Read an image; supported images are returned as image tool content
-await tools.read({ location: "r2", path: "uploads/image.png" });
+await tools.camel__read({ location: "r2", path: "uploads/image.png" });
 ```
 
 If you need a durable copy inside a project, copy it explicitly. For analysis,
@@ -34,7 +34,7 @@ prefer reading the mounted upload directly at `/uploads/<name>` so large inputs
 are not duplicated:
 
 ```js
-await tools.move({
+await tools.camel__move({
   source: { location: "r2", path: "uploads/input.csv" },
   destination: { location: "project", project: "analysis-app", path: "input.csv" },
 });
@@ -50,8 +50,8 @@ Dockerfiles, dependency manifests, or other executable configuration directly
 from the archive:
 
 ```js
-await tools.inspect_archive({ path: "uploads/source.zip" });
-await tools.inspect_archive({
+await tools.camel__inspect_archive({ path: "uploads/source.zip" });
+await tools.camel__inspect_archive({
   path: "uploads/source.zip",
   entry: "scripts/setup.sh",
 });
@@ -62,7 +62,7 @@ the purpose-built extractor. It rejects traversal paths, links, encrypted or
 special entries, ZIP bombs, and archives too large to persist safely:
 
 ```js
-await tools.extract_archive({
+await tools.camel__extract_archive({
   path: "uploads/source.zip",
   project: "website",
   destination: ".",
@@ -78,7 +78,7 @@ Files the user should download or preview must be written to workspace-scoped R2
 
 ```js
 // Save a text file directly to R2 outputs
-await tools.write({
+await tools.camel__write({
   location: "r2",
   path: "outputs/report.txt",
   content: "Report content here",
@@ -86,13 +86,13 @@ await tools.write({
 });
 
 // Copy a generated project file to R2 outputs
-await tools.move({
+await tools.camel__move({
   source: { location: "project", project: "analysis-app", path: "output.pdf" },
   destination: { location: "r2", path: "outputs/report.pdf" },
 });
 
 // Copy a generated project directory to R2 outputs
-await tools.move({
+await tools.camel__move({
   source: { location: "project", project: "analysis-app", path: "charts" },
   destination: { location: "r2", path: "outputs/charts" },
 });
@@ -137,8 +137,8 @@ Images will display inline in the chat; other files will download when clicked.
    project storage, and then copy it to R2 outputs:
 
    ```js
-   await tools.analysis_exec({ project: "analysis-app", command: "zip -r all-files.zip generated-files/" });
-   await tools.move({
+   await tools.camel__analysis_exec({ project: "analysis-app", command: "zip -r all-files.zip generated-files/" });
+   await tools.camel__move({
      source: { location: "project", project: "analysis-app", path: "all-files.zip" },
      destination: { location: "r2", path: "outputs/all-files.zip" },
    });

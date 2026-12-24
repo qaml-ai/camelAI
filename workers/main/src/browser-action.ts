@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { TEXT_SELECTOR_HELP } from "./browser-text-selector";
+import { aliasedString } from "./tool-arguments";
 import type { AppBrowserSession } from "./app-browser-binding";
 
 const nonBlank = (description: string) => Type.String({ pattern: "\\S", description });
@@ -21,13 +22,13 @@ const fields = {
   ms: Type.Number({ minimum: 0, description: "Duration for waitForTimeout." }),
   timeoutMs: Type.Number({
     minimum: 0,
-    description: "For click, fill, type, select, hover, press with selector, getAttribute, textContent, innerText and waitFor*.",
+    description: "For click, fill, type, select, hover, press with selector, getAttribute, textContent, innerText and waitFor*. Accepted but ignored by evaluate.",
   }),
   timeout: Type.Number({ minimum: 0, description: "Alias for timeoutMs." }),
   hidden: Type.Boolean({ description: "For waitForSelector, wait for the match to disappear." }),
   maxChars: Type.Integer({
     minimum: 1,
-    description: "Limits textContent, innerText or content to the requested length (up to 30,000 characters). Shortened results include truncated=true and originalLength.",
+    description: "Limits textContent, innerText or content to the requested length (up to 30,000 characters). Shortened results include truncated=true and originalLength. Ignored by url and title.",
   }),
   fullPage: Type.Boolean({ description: "For screenshot, capture the full page." }),
 };
@@ -53,15 +54,15 @@ const methods = {
   waitForText: { params: ["text"], options: ["timeoutMs"] },
   waitForFunction: { params: ["expression"], options: ["timeoutMs"] },
   waitForTimeout: { params: ["ms"] },
-  evaluate: { params: ["expression"] },
+  evaluate: { params: ["expression"], options: ["timeoutMs"] },
   textContent: { params: ["selector"], optional: true, options: ["timeoutMs", "maxChars"] },
   hasText: { params: ["text"], options: ["selector"] },
   getAttribute: { params: ["selector", "attribute"], options: ["timeoutMs"] },
   count: { params: ["selector"] },
   exists: { params: ["selector"] },
   content: { params: [], options: ["selector", "maxChars"] },
-  url: { params: [] },
-  title: { params: [] },
+  url: { params: [], options: ["maxChars"] },
+  title: { params: [], options: ["maxChars"] },
   screenshot: { params: [], options: ["fullPage"] },
   logs: { params: [] },
   close: { params: [] },
@@ -84,21 +85,22 @@ function isBrowserMethod(method: string): method is BrowserMethod {
 
 export const browserActionParameters = Type.Object({
   session_id: Type.Optional(Type.String({ description: "sessionId returned by browser_launch. Required unless using sessionId." })),
-  sessionId: Type.Optional(Type.String()),
+  sessionId: Type.Optional(Type.String({ description: "Alias for session_id." })),
   script_name: Type.Optional(Type.String({ description: "Defaults to the app recorded at launch." })),
-  scriptName: Type.Optional(Type.String()),
+  scriptName: Type.Optional(Type.String({ description: "Alias for script_name." })),
   method: Type.Union(BROWSER_SESSION_METHODS.map((method) => Type.Literal(method))),
   args: Type.Optional(Type.Array(Type.Unknown(), { description: "Positional arguments. Takes precedence over named fields." })),
   ...Type.Partial(Type.Object(fields)).properties,
 });
 
 export function parseBrowserAction(input: Record<string, unknown>) {
-  const { session_id, sessionId = session_id, script_name, scriptName = script_name, method: rawMethod, args, ...named } = input;
+  const { session_id, sessionId, script_name, scriptName, method: rawMethod, args, ...named } = input;
+  const session = aliasedString({ session_id, sessionId }, "session_id", "sessionId")?.trim();
+  const script = aliasedString({ script_name, scriptName }, "script_name", "scriptName");
   const name = typeof rawMethod === "string" ? rawMethod.trim() : "";
   const method = name === "innerText" ? "textContent" : name;
   const shape = "Expected { session_id, script_name?, method, args? } or named method fields instead of args.";
-  if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error(`session_id is required. ${shape}`);
-  if (scriptName !== undefined && typeof scriptName !== "string") throw new Error(`Invalid script_name. ${shape}`);
+  if (!session) throw new Error(`session_id is required. ${shape}`);
   if (!isBrowserMethod(method)) {
     throw new Error(`${shape} Supported methods: ${BROWSER_SESSION_METHODS.join(", ")}.`);
   }
@@ -117,7 +119,7 @@ export function parseBrowserAction(input: Record<string, unknown>) {
     if (!Check(key === "text" ? searchText : fields[key], value)) invalid(`Invalid ${key}`);
   }
 
-  const connection = { sessionId: sessionId.trim(), scriptName };
+  const connection = { sessionId: session, scriptName: script };
   if (args !== undefined) {
     if (!Array.isArray(args)) invalid("args must be an array");
     if (!optional && args.length < params.length) invalid("Missing positional arguments");
@@ -150,6 +152,9 @@ export function parseBrowserAction(input: Record<string, unknown>) {
     const option = options.find(k => k === key);
     if (!option || !Check(fields[option], value)) invalid(`Unexpected or invalid field "${key}"`);
   }
+  // These methods have no options argument. Validate compatibility fields above, then discard them.
+  if (method === "url" || method === "title") delete named.maxChars;
+  if (method === "evaluate") delete named.timeoutMs;
   if (method === "press" && named.timeoutMs !== undefined && named.selector === undefined) {
     invalid("press uses timeoutMs only when waiting for a selector");
   }

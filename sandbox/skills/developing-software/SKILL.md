@@ -5,7 +5,7 @@ description: Build and deploy software with camelAI projects on Cloudflare Worke
 
 # Developing Software
 
-Read this file completely once per task before the first `create_project` call. Do not reread it during the same task unless the instructions change. Read a reference below with `read_skill({ skill: "developing-software", file: "<filename>" })`; do not use the generic project/workspace file tools for skill files.
+Read this file completely once per task before the first `create_project` call. Do not reread it during the same task unless the instructions change. Read a reference below with `await tools.camel__read_skill({ skill: "developing-software", file: "<filename>" })`; do not use the generic project/workspace file tools for skill files.
 
 ## Workflow
 
@@ -13,9 +13,9 @@ Read this file completely once per task before the first `create_project` call. 
 2. Create the project with a concise description and an explicit `template`.
 3. Inspect the seeded files before editing. Treat the scaffold as working architecture, not disposable sample code.
 4. Reshape the starter into the requested product. Rename the example entity, schema, routes, actions, validation, and UI copy consistently instead of adding a second implementation beside the demo.
-5. In React Router projects, add standard UI through `add_shadcn_component`; do not hand-write components or page shells that the bundled registry provides. In `vanilla` projects, work directly in `public/`.
+5. In React Router projects, add standard UI through `tools.camel__add_shadcn_component`; do not hand-write components or page shells that the bundled registry provides. In `vanilla` projects, work directly in `public/`.
 6. Use `deploy_project` directly to build, publish, return the live URL, and open the app in preview. No manual `set_preview` or `list_apps` call is needed afterward; `set_preview` remains available when you explicitly want to reopen or switch previews. Pass `dry_run: true` only when the user explicitly wants validation without publishing.
-7. Treat a successful deploy as sufficient completion evidence for routine build-and-ship requests. Do not automatically launch `env.BROWSER` or capture screenshots after every deploy. Use browser or visual verification only when the user asks for it, the task is specifically diagnosing a deployed UI/runtime issue, or the task explicitly requires browser evidence.
+7. Treat a successful deploy as sufficient completion evidence for routine build-and-ship requests. Do not automatically launch a browser or capture screenshots after every deploy. Use browser or visual verification only when the user asks for it, the task is specifically diagnosing a deployed UI/runtime issue, or the task explicitly requires browser evidence.
 
 Use camelAI project tools for scaffolding, dependencies, builds, and deploys. Do not run `create-worker`, `wrangler init`, `npm create cloudflare`, package-manager deploy commands, or shell-based scaffolding.
 
@@ -33,7 +33,7 @@ Use camelAI project tools for scaffolding, dependencies, builds, and deploys. Do
 For mixed requests, choose the dominant experience and add secondary capabilities. Templates are starting architectures, not feature restrictions: CRUD apps can call AI, AI chats can persist conversations, and data dashboards can query connections. Ask one brief question only when the dominant experience is genuinely unclear and the choice would cause substantial rework.
 
 ```ts
-await tools.create_project({
+await tools.camel__create_project({
   name: "my-app",
   description: "Stateful operations portal for ...",
   template: "crud",
@@ -50,18 +50,18 @@ The React Router templates include SSR, Tailwind v4, Cloudflare deployment metad
 - Keep Durable Object exports, `durable_objects.bindings`, and `migrations.new_sqlite_classes` aligned.
 - Use virtual `CAMELRUN`, `AI`, `CONNECTIONS`, `ANALYSIS`, and R2 bindings; never place connection or model credentials in source or environment variables.
 - Every agent or chatbot runs on camelRun through the `CAMELRUN` binding; never hand-roll an agent loop (see `AI-APPS.md`).
-- Declare every package and build CLI in `package.json`. Add packages with `add_dependency`.
+- Declare every package and build CLI in `package.json`. Add packages with `tools.camel__add_dependency`.
 - Preserve the scaffold's build script, deploy-manifest writer, TypeScript strictness, and binding metadata unless the architecture requires a deliberate change.
 - Fail loudly on unexpected persistence, binding, or runtime errors. Do not turn failures into empty data.
 - Never silently replace requested live data with samples, random values, modeled estimates, cached fixtures, or fallback data. If a non-live mode is explicitly useful, label it in the UI and API as `sample`, `simulated`, `modeled`, `cached`, or `delayed`, include freshness where known, and keep connection failures visible.
 
 ## Read Only the Relevant Reference
 
-- Call `read_skill({ skill: "developing-software", file: "VANILLA-APPS.md" })` when using the `vanilla` template or building a client-only browser game.
-- Call `read_skill({ skill: "developing-software", file: "REACT-ROUTER.md" })` when adding routes, forms, APIs, or UI behavior.
-- Call `read_skill({ skill: "developing-software", file: "DURABLE-OBJECTS.md" })` when changing persistence, migrations, instance identity, transactions, or WebSockets.
-- Call `read_skill({ skill: "developing-software", file: "AI-APPS.md" })` when the app has an agent, chatbot or assistant, agent tools, model calls, or image generation.
-- Call `read_skill({ skill: "developing-software", file: "CONNECTIONS-AND-STORAGE.md" })` when using workspace connections, databases, external providers, uploads, R2, or large analytics (`ANALYSIS` / DuckDB).
+- Call `await tools.camel__read_skill({ skill: "developing-software", file: "VANILLA-APPS.md" })` when using the `vanilla` template or building a client-only browser game.
+- Call `await tools.camel__read_skill({ skill: "developing-software", file: "REACT-ROUTER.md" })` when adding routes, forms, APIs, or UI behavior.
+- Call `await tools.camel__read_skill({ skill: "developing-software", file: "DURABLE-OBJECTS.md" })` when changing persistence, migrations, instance identity, transactions, or WebSockets.
+- Call `await tools.camel__read_skill({ skill: "developing-software", file: "AI-APPS.md" })` when the app has an agent, chatbot or assistant, agent tools, model calls, or image generation.
+- Call `await tools.camel__read_skill({ skill: "developing-software", file: "CONNECTIONS-AND-STORAGE.md" })` when using workspace connections, databases, external providers, uploads, R2, or large analytics (`ANALYSIS` / DuckDB).
 
 Do not load references unrelated to the requested feature.
 
@@ -69,10 +69,10 @@ Do not load references unrelated to the requested feature.
 
 ```ts
 // Publishing: deploy_project builds first and opens the app in preview
-await tools.deploy_project({ project: "my-app", script_name: "my-app" });
+await tools.camel__deploy_project({ project: "my-app", script_name: "my-app" });
 
 // Validation only, without publishing or changing preview
-await tools.deploy_project({ project: "my-app", dry_run: true });
+await tools.camel__deploy_project({ project: "my-app", dry_run: true });
 ```
 
 If a build or deploy fails, read the returned error and log excerpt, fix the source, and retry. Never report success for a failed deploy.
@@ -83,11 +83,15 @@ When the task explicitly requires live API or runtime correctness, verify respon
 Do not run browser automation merely because deployment succeeded. When the user requests browser/E2E verification, the task is specifically debugging deployed behavior, or the task explicitly requires browser evidence, use a focused check:
 
 ```ts
-const browser = await env.BROWSER.launch({ scriptName: "my-app" });
-await browser.click("button");
-await browser.waitForText("Saved");
-const logs = await browser.logs();
-await browser.close();
+const { sessionId } = await tools.camel__browser_launch({ script_name: "my-app" });
+try {
+  await tools.camel__browser_action({ sessionId, method: "click", selector: "button" });
+  await tools.camel__browser_action({ sessionId, method: "waitForText", text: "Saved" });
+  const logs = await tools.camel__browser_action({ sessionId, method: "logs" });
+  if (logs.pageErrors.length) throw new Error(logs.pageErrors.join("\n"));
+} finally {
+  await tools.camel__browser_action({ sessionId, method: "close" });
+}
 ```
 
 Limit the check to the relevant flow and inspect `logs.pageErrors`. Avoid expanding a routine deploy into a broad E2E test pass.

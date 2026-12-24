@@ -652,6 +652,30 @@ type RuntimeTurnInput = {
   waitUntil(promise: Promise<unknown>): void;
 };
 
+// A later turn can reconfigure the agent before its model receipts arrive.
+// Only paid models need a payer to decide whether to debit credits.
+function rememberRunScope(env: ChatEnv, input: RuntimeTurnInput, run: PreparedRuntimeRun, agentId: string, runId?: string) {
+  if (run.camelCodeHosted) return;
+  const { context, clientMessageId } = input;
+  const save = async () => {
+    // The run may have been accepted even if the POST's response was lost.
+    // Recover its id without resubmitting or changing the send's error.
+    let id = runId;
+    if (!id) {
+      const path = `${v2AgentPath(agentId)}/runs/${encodeURIComponent(clientMessageId)}?by=idempotency-key`;
+      const existing = await v2Json<V2Run>(env, path);
+      if (!existing.id || existing.idempotencyKey !== clientMessageId || existing.actor !== input.sender.userId) return;
+      id = existing.id;
+    }
+    await onceMore("remember_run_scope", () =>
+      env.ORG.get(env.ORG.idFromName(context.orgId)).rememberV2RunKeyScope(agentId, id, run.keyScope ?? HOSTED_KEY_SCOPE)
+    );
+  };
+  input.waitUntil(save().catch(error => {
+    recordErrorEvent(env, { event: "runtime_run_scope_persist_failed", component: "runtime_thread", operation: "send", ...context, error });
+  }));
+}
+
 /**
  * Send a user's message to a runtime thread (plans/runtime-threads-direct.md
  * §4.2): the ban check and the run gates as the sender, at once; the thread
@@ -721,7 +745,7 @@ async function sendRuntimeTurn(
   // Running from when the message was taken, and before the prompt, so the
   // run's own events can end the mark but a quick run never finds it after.
   const marked = markThreadRunning(env, context, startedAt);
-  let agentId: string;
+  let agentId: string | undefined;
   let request: { runId?: string; runStatus?: V2Run["status"]; id?: unknown; state?: unknown; steeredInto?: unknown };
   let usedV2 = input.row.runtimeVersion === "v2";
   let promptStarted = false;
@@ -828,6 +852,8 @@ async function sendRuntimeTurn(
     // receipt so a retry under the same id remains free and can settle it.
     if (!promptStarted || (error instanceof RuntimeApiError && error.status >= 400 && error.status < 500)) {
       await settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, false);
+    } else if (usedV2 && agentId) {
+      rememberRunScope(env, input, run, agentId);
     }
     if (await marked) await unmarkThreadRunning(env, context, startedAt);
     if (error instanceof RuntimeApiError && error.status === 429) {
@@ -840,6 +866,7 @@ async function sendRuntimeTurn(
   const acceptedTurn: AcceptedRuntimeTurn = { status: "accepted", requestId, agentId, fallback: run.fallback };
   const receipt = usedV2 && request.runId && request.runStatus
     ? { ...acceptedTurn, runId: request.runId, runStatus: request.runStatus } : null;
+  if (receipt) rememberRunScope(env, input, run, agentId, receipt.runId);
   const accepted = receipt && input.afterAccepted ? await input.afterAccepted(receipt) : true;
   input.waitUntil(settleCamelCodeRuntimeTurn(env, context, input.clientMessageId, allowance, accepted,
     input.source === "goal" ? receipt?.runId : undefined));

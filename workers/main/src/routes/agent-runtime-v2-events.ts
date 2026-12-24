@@ -20,6 +20,10 @@ const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
 const tokenCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+// 2026-12-24T08:00:00Z (2:00 AM CST). A cold org can first wake on delivery,
+// so the boundary for previously rejected cost sources must be independent of OrgDO startup.
+const V2_MODEL_COSTS_SINCE_MS = 1_798_099_200_000;
+
 async function declineUnattendedInput(env: RouteContext["env"], path: string, run: V2Run, actor: string) {
   for (const input of run.inputs) {
     if (input.status !== "pending") continue;
@@ -98,13 +102,7 @@ async function handleAppEvent(env: RouteContext["env"], event: RuntimeEvent) {
   }
   const app = { appId, billing } satisfies AppUsageSource;
   if (event.type === "usage.tool_recorded") return recordToolUsageEvent(env, event, { app });
-  const response = await recordUsageEvent(env, event, null, app);
-  if (response.ok) {
-    const agentId = text(data?.agentId);
-    waitUntil(awaitRpc(org.refreshAppAgentRunSlots(agentId)).catch(() =>
-      console.error("[app_agents] Failed to refresh run slots", { orgId, agentId })));
-  }
-  return response;
+  return recordUsageEvent(env, event, null, app);
 }
 
 async function recordToolUsageEvent(env: RouteContext["env"], event: RuntimeEvent, payer: ToolUsagePayer) {
@@ -131,25 +129,41 @@ async function recordUsageEvent(env: RouteContext["env"], event: RuntimeEvent, k
     separator < 1 || separator === modelRoute.length - 1 ||
     (usage?.kind !== "response" && usage?.kind !== "compaction") ||
     !tokenCount(usage.input) || !tokenCount(usage.output) ||
-    usage.cost?.source !== "catalog" || typeof usage.cost.usd !== "number" ||
+    (usage.cost?.source !== "catalog" && usage.cost?.source !== "openrouter" && usage.cost?.source !== "estimate") ||
+    typeof usage.cost.usd !== "number" ||
     !Number.isFinite(usage.cost.usd) || usage.cost.usd < 0
   ) {
     return Response.json({ error: "Invalid v2 usage event" }, { status: 400 });
   }
+  // Only catalog events were previously accepted. Acknowledge the backlog
+  // by original event time, never by the timestamp of the signed redelivery.
+  if (usage.cost.source !== "catalog" && Number(event.createdAt) < V2_MODEL_COSTS_SINCE_MS) {
+    return new Response(null, { status: 204 });
+  }
+  const orgId = text(usage.context?.org);
+  const agentId = text(usage.agentId);
+  const org = env.ORG.get(env.ORG.idFromName(orgId));
+  const billing = await org.getV2ModelUsageBilling(agentId, text(usage.runId));
   await recordRuntimeUsage(env, `v2:${text(event.id)}`, {
-    agentId: text(usage.agentId),
+    agentId,
     actor: text(usage.actor),
     context: usage.context,
-    keyScope,
+    // App billing comes from signed context. A thread event may beat the
+    // run-start reply, in which case its agent's current scope still applies.
+    keyScope: billing.keyScope ?? keyScope,
     provider: modelRoute.slice(0, separator),
     model: modelRoute.slice(separator + 1),
     kind: usage.kind,
     input: usage.input,
     output: usage.output,
-    cost: { usd: usage.cost.usd, source: "catalog" },
+    cost: { usd: usage.cost.usd, source: usage.cost.source },
     ...(app && tokenCount(usage.cacheRead) ? { cacheRead: usage.cacheRead } : {}),
     at: Number(event.createdAt),
-  }, app);
+  }, app, billing);
+  if (app) {
+    waitUntil(awaitRpc(org.refreshAppAgentRunSlots(agentId)).catch(() =>
+      console.error("[app_agents] Failed to refresh run slots", { orgId, agentId })));
+  }
   return new Response(null, { status: 204 });
 }
 

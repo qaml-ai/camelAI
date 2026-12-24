@@ -44,7 +44,7 @@ export interface RuntimeUsageRecorded {
   cacheRead?: number;
   cacheWrite?: number;
   reasoning?: number;
-  cost?: { usd?: number; source?: "provider" | "catalog" };
+  cost?: { usd?: number; source?: "provider" | "catalog" | "openrouter" | "estimate" };
   /**
    * A response that is not the answer: `content_filter`, its provider's content filter blocked it and the runtime made
    * the request again on the fallback model, whose own event follows. Kept for the books; never charged.
@@ -93,6 +93,15 @@ export function isCreditFreeRuntimeModel(runtimeModel: string): boolean {
     .some((free) => model === free.replace(/:nitro$/, ""));
 }
 
+function modelCostFields(cost: RuntimeUsageRecorded["cost"], preserveZero: boolean) {
+  if (typeof cost?.usd !== "number" || !Number.isFinite(cost.usd) || cost.usd < 0) return {};
+  // An OpenRouter receipt sets both the credit cost and the per-user meter,
+  // even at $0. A pending receipt can also arrive as catalog $0.
+  if (cost.source === "openrouter") return { cost_usd: cost.usd, reported_cost_usd: cost.usd };
+  if (cost.usd === 0) return preserveZero ? { cost_usd: 0 } : {};
+  return cost.source === "provider" ? { reported_cost_usd: cost.usd } : { estimated_cost_usd: cost.usd };
+}
+
 /** The usage_log row an event becomes (the provider and model as chiridion names them). */
 export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { billing_status?: unknown } | null, app?: AppUsageSource) {
   const hosted = app ? app.billing === "hosted" : data.keyScope === HOSTED_KEY_SCOPE;
@@ -110,6 +119,11 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
   if (provider === "amazon-bedrock" || provider.startsWith("bedrock-openai-")) provider = "bedrock";
   if (provider === "google" && model.startsWith("gemini-")) provider = "gemini";
   const freeTier = isCreditFreeRuntimeModel(`${provider}/${model}`);
+  // A catalog zero can mean a pending generation. Like an estimate it carries
+  // no billed amount. Only an OpenRouter receipt confirms a provider zero.
+  const unconfirmedOpenRouterCost = provider === "openrouter" && (
+    data.cost?.source === "estimate" || (data.cost?.source === "catalog" && data.cost.usd === 0)
+  );
   const context = data.context ?? {};
   return {
     workspace_id: text(context.workspace),
@@ -120,7 +134,8 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     provider: provider || "unknown",
     billing_source: hosted ? "hosted" : "byok",
     // A superseded response (blocked, and answered by the fallback's) is the platform's cost: the user pays for the answer once.
-    credit_chargeable: hosted && (app !== undefined || !freeTier) && !data.superseded && org?.billing_status !== "enterprise",
+    credit_chargeable: hosted && (app !== undefined || !freeTier) && !unconfirmedOpenRouterCost &&
+      !data.superseded && org?.billing_status !== "enterprise",
     // Audio attached to a runtime message is transcribed for its agent, and its generate_image tool makes
     // images for it: audio and image usage, on the agent's surface (auxiliary when made alone, with no agent).
     // A kind chiridion does not know yet is still recorded, at the runtime's cost, as `unknown`: never
@@ -131,12 +146,7 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     output_tokens: count(data.output),
     cache_creation_input_tokens: count(data.cacheWrite),
     cache_read_input_tokens: count(data.cacheRead),
-    ...(app && data.cost?.usd === 0 ? { cost_usd: 0 } : {}),
-    ...(typeof data.cost?.usd === "number" && data.cost.usd > 0
-      ? data.cost.source === "provider"
-        ? { reported_cost_usd: data.cost.usd }
-        : { estimated_cost_usd: data.cost.usd }
-      : {}),
+    ...modelCostFields(data.cost, app !== undefined || provider === "openrouter"),
     duration_ms: 0,
     created_at_ms: typeof data.at === "number" ? data.at : Date.now(),
     source: "agent_runtime",
@@ -194,11 +204,13 @@ export async function recordRuntimeToolUsage(env: Env, eventId: string, data: Ru
 }
 
 /** Record one event's usage; false when it names no org chiridion can bill (acknowledged all the same). */
-export async function recordRuntimeUsage(env: Env, eventId: string, data: RuntimeUsageRecorded, app?: AppUsageSource): Promise<boolean> {
+export async function recordRuntimeUsage(
+  env: Env, eventId: string, data: RuntimeUsageRecorded, app?: AppUsageSource, billing?: { billing_status?: unknown },
+): Promise<boolean> {
   const orgId = text(data.context?.org);
   if (!orgId) return false;
   const org = env.ORG.get(env.ORG.idFromName(orgId));
-  const info = await org.getInfo();
+  const info = billing ?? await org.getInfo();
   // Idempotent by (source, source_id): a redelivery finds the row and inserts nothing.
   const row = usageRowFor(eventId, data, info, app);
   await org.recordUsage(row);

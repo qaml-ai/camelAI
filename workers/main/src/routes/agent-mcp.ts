@@ -13,6 +13,7 @@
 import { Buffer } from "node:buffer";
 import { serveTools, type RuntimeIdentity } from "@camelai/run/server";
 import { InputRequired, type CallToolResult, type ToolContext, type ToolServer } from "@camelai/run";
+import { RUNTIME_TOOL_PREFIX } from "../../../../src/lib/agent-runtime-shared";
 import { errorToObservabilityFields, recordObservabilityEvent } from "../observability.js";
 import { changedToolConfirmation, CODE_MODE_PI_PASSTHROUGH_TOOL_DEFINITIONS, CODE_MODE_TOOL_DEFINITIONS } from "../code-mode-tools.js";
 import type { CodeModeToolsProps, DestructiveConfirmation } from "../code-mode-tools.js";
@@ -139,7 +140,10 @@ function buildAgentMcpTools() {
     ...served.filter((definition) => !DIRECT_FIRST.has(definition.name)),
   ].map((definition) => ({
       name: definition.name,
-      description: definition.description,
+      // Only qualify examples in our own descriptions. The runtime qualifies
+      // the registered tool name separately when it imports this MCP server.
+      description: definition.description.replace(/\btools\.(\w+)/g, (example, name) =>
+        AGENT_MCP_TOOL_NAMES.has(name) ? `tools.${RUNTIME_TOOL_PREFIX}${name}` : example),
       // Tools that wait on the user cannot run in js_exec; the ones chiridion's
       // loop gives the model directly (long builds and notebooks among them,
       // which outlast js_exec's 120 s) stay direct too; the rest are for code.

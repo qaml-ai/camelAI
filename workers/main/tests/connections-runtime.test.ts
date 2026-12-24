@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Check } from 'typebox/value';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
 import { __testing } from '../src/code-mode-tools';
+import { agentMcpTools } from '../src/routes/agent-mcp';
 import {
   callConnectionTool,
   getConnection,
@@ -147,10 +149,40 @@ async function encryptedCredentials(credentials: Record<string, unknown>): Promi
   return encryptCredentials(credentials, 'test-secret');
 }
 
+function connectionSchema(name: string) {
+  return agentMcpTools().find(tool => tool.name === name)!.inputSchema;
+}
+
 describe('connections runtime', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it('publishes and dispatches connection lookup aliases without guessing a SQL target', async () => {
+    const record = integration({ integration_type: 'slack', name: 'MS Clarity Ola CV' });
+    const executor = new __testing.CodeModeToolsExecutor(envWith([record]) as never, { props: context } as never);
+    const find = { connection: '@ms_clarity_ola_cv' };
+    expect(Check(connectionSchema('connections_find'), find)).toBe(true);
+    expect(Check(connectionSchema('connections_find'), {})).toBe(false);
+    await expect(executor.callTool('connections_find', find)).resolves.toMatchObject({ connection: { id: record.id } });
+    await expect(executor.callTool('connections_find', { query: { id: record.id } }))
+      .resolves.toMatchObject({ connection: { id: record.id } });
+    await expect(executor.callTool('connections_find', { ...find, query: 'other' })).rejects.toThrow(/query.*connection/);
+    const collision = integration({ ...record, id: 'int_2', name: 'ms_clarity_ola_cv' });
+    const ambiguous = new __testing.CodeModeToolsExecutor(envWith([record, collision]) as never, { props: context } as never);
+    await expect(ambiguous.callTool('connections_find', find)).rejects.toMatchObject({ status: 409 });
+
+    const tools = connectionSchema('connections_tools');
+    expect(Check(tools, {})).toBe(false);
+    for (const args of [{ connection_id: record.id }, { connectionId: record.id }, { name: record.name }]) {
+      expect(Check(tools, args)).toBe(true);
+      await expect(executor.callTool('connections_tools', args)).resolves.toContainEqual(expect.objectContaining({ name: 'slack_api' }));
+    }
+    await expect(executor.callTool('connections_tools', { connection: record.id, connection_id: 'other' }))
+      .rejects.toThrow(/connection.*connection_id/);
+    expect(Check(connectionSchema('connections_query'), { query: '' })).toBe(false);
+    await expect(executor.callTool('connections_query', { query: '' })).rejects.toThrow('connection is required');
   });
 
   it('lists connected integrations with MCP capabilities', async () => {
@@ -4006,6 +4038,57 @@ describe('connections runtime', () => {
       message: 'Connection type "discord" does not have MCP-backed tools.',
       status: 404,
     });
+  });
+
+  it('maps account IDs only for imported path placeholders and rejects ambiguous targets before fetching', async () => {
+    const record = integration({
+      integration_type: 'other', name: 'example',
+      config: JSON.stringify({ base_url: 'https://api.example.com', auth_type: 'bearer', operation_policy: 'read_only' }),
+      credentials_encrypted: await encryptedCredentials({ api_key: 'test-token' }),
+      definition_id: 'definition_1',
+      definition: JSON.stringify({
+        schemaVersion: 1, slug: 'example', displayName: 'Example', baseUrl: 'https://api.example.com',
+        auth: [{ kind: 'bearer' }], provenance: { kind: 'discovered' },
+        operations: [
+          { id: 'items', name: 'items', method: 'GET', path: '/{account_id}/items', access: 'read' },
+          { id: 'remove', name: 'remove', method: 'DELETE', path: '/{account_id}/items', access: 'write' },
+          { id: 'search', name: 'search', method: 'GET', path: '/search', access: 'read' },
+          {
+            id: 'filter', name: 'filter', method: 'GET', path: '/{account_id}/filter', access: 'read',
+            inputSchema: { properties: { query: { properties: { account_id: { type: 'string' } } } } },
+          },
+        ],
+      }),
+    });
+    const executor = new __testing.CodeModeToolsExecutor(envWith([record]) as never, { props: context } as never);
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const invoke = (args: Record<string, unknown>) =>
+      executor.callTool('connections_invoke', { connection: record.id, method: 'items', ...args });
+    await expect(invoke({})).rejects.toThrow(/input.*path.*account_id/);
+    await expect(invoke({ accountId: 'wrong', input: { path: { account_id: 'right' } } })).rejects.toThrow(/account_id.*match/);
+    await expect(invoke({ input: { accountId: 'a', params: { account_id: 'b' } } })).rejects.toThrow(/account_id.*match/);
+    await expect(invoke({ accountId: '..' })).rejects.toThrow(/account_id/);
+    await expect(invoke({ method: 'filter', input: { query: { account_id: 'filter' } } })).rejects.toThrow(/input.*path.*account_id/);
+    await expect(invoke({ method: 'remove', accountId: 'abc' })).rejects.toMatchObject({ status: 403 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const id = 'a/b';
+    const schema = connectionSchema('connections_invoke');
+    expect(schema.properties).toHaveProperty('account_id');
+    expect(schema.properties).toHaveProperty('accountId');
+    for (const args of [
+      { account_id: id }, { accountId: id }, { input: { account_id: id } },
+      { input: { path: { accountId: id } } }, { input: { params: { account_id: id } } },
+      { input: { query: { accountId: id, page: 2 } } },
+    ]) {
+      expect(Check(schema, { connection: record.id, method: 'items', ...args })).toBe(true);
+      await expect(invoke(args)).resolves.toMatchObject({ status: 200 });
+      expect(String(fetchMock.mock.lastCall![0])).toBe('https://api.example.com/a%2Fb/items' + (args.input?.query ? '?page=2' : ''));
+    }
+    await expect(invoke({ method: 'search', input: { query: { account_id: 'abc' } } })).resolves.toMatchObject({ status: 200 });
+    expect(String(fetchMock.mock.lastCall![0])).toBe('https://api.example.com/search?account_id=abc');
+    await expect(invoke({ method: 'filter', accountId: 42, input: { query: { account_id: 'abc' } } })).resolves.toMatchObject({ status: 200 });
+    expect(String(fetchMock.mock.lastCall![0])).toBe('https://api.example.com/42/filter?account_id=abc');
   });
 
   it('exposes imported OpenAPI operations alongside generic fetch and enforces write policy', async () => {

@@ -2,7 +2,9 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { Check } from "typebox/value";
 import { testRuntime, type TestIdentity } from "@camelai/run/testing";
 
-import { AGENT_MCP_TOOL_NAMES, agentMcpHandler, type ToolsFactory } from "../src/routes/agent-mcp";
+import { AGENT_MCP_TOOL_NAMES, agentMcpHandler, agentMcpTools, type ToolsFactory } from "../src/routes/agent-mcp";
+import { PI_SKILL_FILES } from "../src/pi-skills-bundle";
+import { RUNTIME_TOOL_PREFIX } from "../../../src/lib/agent-runtime-shared";
 import { textToolResult } from "../src/mcp-values";
 import type { Env } from "../src/types";
 
@@ -143,6 +145,17 @@ describe("agent MCP", () => {
       .toMatchObject({ structuredContent: { projects: ["a"] } });
     expect(validate).toHaveBeenLastCalledWith("user2", "ws1", "thread1");
     expect(callToolEnvelope).toHaveBeenCalledOnce();
+  });
+
+  it("shows registered codemode names in tool descriptions and bundled skill examples", () => {
+    const tools = agentMcpTools();
+    const callable = tools.filter(tool => tool._meta["agent-runtime/exposure"] !== "direct")
+      .map(tool => RUNTIME_TOOL_PREFIX + tool.name);
+    expect(tools.find(tool => tool.name === "run_code")!.description).toContain("tools.camel__write");
+    expect(PI_SKILL_FILES["developing-software/SKILL.md"]).toContain("tools.camel__read_skill(");
+    for (const text of [...Object.values(PI_SKILL_FILES), ...tools.map(tool => tool.description)]) {
+      for (const [, name] of text.matchAll(/\btools\.(\w+)\(/g)) expect(callable).toContain(name);
+    }
   });
 
   it("lists the served tools with JSON schemas", async () => {

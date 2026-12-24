@@ -54,7 +54,7 @@ A 30x speedup means you can iterate 30 times faster. This compounds: what takes 
 
 6. **Deploy** - Once tests pass, publish through the mediated project tool (not a package-manager or Wrangler deploy command)
    ```js
-   await tools.deploy_project({ project: "<project-name>" });
+   await tools.camel__deploy_project({ project: "<project-name>" });
    ```
 
 ### Test File Location
@@ -257,12 +257,10 @@ bun test --coverage
 
 Screenshots and browser sessions are opt-in verification tools, not an automatic post-deploy step. A successful deploy is enough for routine build-and-ship requests. Use these tools when the user asks for visual/browser/E2E verification, the task is specifically diagnosing a deployed UI/runtime issue, or browser evidence is explicitly required.
 
-For a requested deployed app UI check, use js_exec:
+For a requested deployed app UI check, use codemode.
 
 ```javascript
-await env.SCREENSHOT.capture({ scriptName: "my-app", path: "/" });
-// or
-await tools.take_screenshot({ script_name: "my-app", path: "/" });
+await tools.camel__take_screenshot({ script_name: "my-app", path: "/" });
 ```
 
 This uses Cloudflare Browser Rendering through the platform binding, including
@@ -273,28 +271,29 @@ and API behavior.
 
 For requested or task-required end-to-end checks of a deployed app — clicking
 buttons, filling forms, asserting rendered text, catching console errors —
-launch an interactive browser session in js_exec with `env.BROWSER`. Do not add
+launch an interactive browser session in codemode. Do not add
 this pass automatically after a successful deploy. It runs on Cloudflare
 Browser Rendering (access-controlled apps included) and exposes a
 Playwright-style API:
 
 ```javascript
-const b = await env.BROWSER.launch({ scriptName: "my-app", path: "/" });
+const { sessionId } = await tools.camel__browser_launch({ script_name: "my-app", path: "/" });
+const act = (method, ...args) => tools.camel__browser_action({ sessionId, method, args });
 try {
-  await b.fill("#todo-input", "buy milk");
-  await b.click("button[type=submit]");
-  await b.waitForText("buy milk");           // throws if it never appears
-  if (!await b.hasText("buy milk")) throw new Error("todo is not visible");
-  const count = await b.count(".todo-item");
+  await act("fill", "#todo-input", "buy milk");
+  await act("click", "button[type=submit]");
+  await act("waitForText", "buy milk");           // throws if it never appears
+  if (!await act("hasText", "buy milk")) throw new Error("todo is not visible");
+  const count = await act("count", ".todo-item");
   if (count !== 1) throw new Error(`expected 1 todo, got ${count}`);
-  const logs = await b.logs();               // { console, pageErrors, requestFailures }
+  const logs = await act("logs");               // { console, pageErrors, requestFailures }
   if (logs.pageErrors.length) throw new Error(`page errors: ${logs.pageErrors.join("; ")}`);
 } finally {
-  await b.close();
+  await act("close");
 }
 ```
 
-Other session methods: `goto`, `type`, `press`, `select`, `hover`, `waitForSelector`, `waitForFunction`, `waitForTimeout` (fixed sleep in ms — prefer the condition-based waits), `evaluate` (run JS in the page), `textContent` (no selector returns visible body text), `hasText` (immediate boolean check), `getAttribute`, `exists`, `content` (HTML), `url`, `title`, `screenshot`. `press(key)` dispatches to the currently focused element/page; pass `{ selector }` to focus first, and verify its effect from UI state rather than assuming an application listener handled it. Run `await tools.help({ runtime: "env.BROWSER" })` for full usage. Keep the whole test inside one js_exec call, always `close()` the session, and note sessions auto-close after 5 minutes.
+Other session methods: `goto`, `type`, `press`, `select`, `hover`, `waitForSelector`, `waitForFunction`, `waitForTimeout` (fixed sleep in ms — prefer the condition-based waits), `evaluate` (run JS in the page), `textContent` (no selector returns visible body text), `hasText` (immediate boolean check), `getAttribute`, `exists`, `content` (HTML), `url`, `title`, `screenshot`. `press(key)` dispatches to the currently focused element/page; pass `{ selector }` to focus first, and verify its effect from UI state rather than assuming an application listener handled it. Keep the test in one codemode call. Always close the session in finally. Sessions auto-close after 5 minutes.
 
 **Limitation:** for **access-controlled** apps, server-streamed responses (Server-Sent
 Events / streaming `fetch`) are buffered by the session's request proxy, so
@@ -310,12 +309,12 @@ for the streaming path.
 | Scenario | Approach |
 |----------|----------|
 | Logic bug in a function | Unit test (faster) |
-| Visual layout issue | js_exec screenshot |
-| Form submission flow | `env.BROWSER` session against the deployed app |
-| Multi-step user flow on the deployed app | `env.BROWSER` session |
+| Visual layout issue | codemode screenshot |
+| Form submission flow | `tools.camel__browser_launch` session against the deployed app |
+| Multi-step user flow on the deployed app | `tools.camel__browser_launch` session |
 | API response handling | Unit test with mocks |
-| Deployed app smoke check | `env.SCREENSHOT.capture` |
-| Console/runtime errors on a deployed page | `env.BROWSER` session `logs()` |
+| Deployed app smoke check | `tools.camel__take_screenshot` |
+| Console/runtime errors on a deployed page | `tools.camel__browser_action` with method `logs` |
 
 ## Debugging Checklist
 

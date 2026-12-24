@@ -1,18 +1,43 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Check } from "typebox/value";
-import { connectAppBrowserSession } from "../src/app-browser-binding";
+import { connectAppBrowserSession, launchAppBrowserSession } from "../src/app-browser-binding";
 import { agentMcpTools } from "../src/routes/agent-mcp";
 import { __testing } from "../src/code-mode-tools";
 
 vi.mock("../src/app-browser-binding", async (original) => ({
   ...await original<typeof import("../src/app-browser-binding")>(),
   connectAppBrowserSession: vi.fn(),
+  launchAppBrowserSession: vi.fn(),
+  appBrowserSessionEngine: () => "kitesurf",
 }));
 
 const props = { orgId: "org1", workspaceId: "ws1" };
 const executor = new __testing.CodeModeToolsExecutor({} as never, { props } as never);
 const schema = agentMcpTools().find(tool => tool.name === "browser_action")!.inputSchema;
 const connect = vi.mocked(connectAppBrowserSession);
+
+describe("browser_launch", () => {
+  const launchSchema = agentMcpTools().find(tool => tool.name === "browser_launch")!.inputSchema;
+
+  it("publishes both script names and dispatches the camelCase form to the workspace browser", async () => {
+    const input = { scriptName: "demo" };
+    expect(Check(launchSchema, input)).toBe(true);
+    expect(Check(launchSchema, { script_name: "demo" })).toBe(true);
+    expect(Check(launchSchema, {})).toBe(false);
+    vi.mocked(launchAppBrowserSession).mockResolvedValueOnce({
+      sessionId: () => "s", disconnect: async () => {},
+    } as never);
+    await expect(executor.callTool("browser_launch", input)).resolves.toMatchObject({ sessionId: "s", scriptName: "demo" });
+    expect(launchAppBrowserSession).toHaveBeenCalledWith({}, props, expect.objectContaining(input), { reconnectable: true });
+  });
+
+  it("rejects conflicting names before opening a session", async () => {
+    vi.mocked(launchAppBrowserSession).mockClear();
+    await expect(executor.callTool("browser_launch", { script_name: "a", scriptName: "b" }))
+      .rejects.toThrow(/script_name.*scriptName/);
+    expect(launchAppBrowserSession).not.toHaveBeenCalled();
+  });
+});
 
 describe("browser_action", () => {
   beforeEach(() => { connect.mockReset(); });
@@ -43,6 +68,7 @@ describe("browser_action", () => {
     ["waitForFunction", { expression: "window.ready" }, ["window.ready"]],
     ["evaluate", { script: "1 + 1" }, ["1 + 1"]],
     ["evaluate", { expression: "document.title" }, ["document.title"]],
+    ["evaluate", { expression: "document.title", timeoutMs: 1000 }, ["document.title"]],
     ["textContent", {}, []],
     ["textContent", { timeoutMs: 500 }, [undefined, { timeoutMs: 500 }]],
     ["textContent", { selector: "main" }, ["main"]],
@@ -57,6 +83,8 @@ describe("browser_action", () => {
     ["screenshot", { fullPage: false }, [{ fullPage: false }]],
     ["url", {}, []],
     ["title", {}, []],
+    ["url", { maxChars: 500 }, []],
+    ["title", { maxChars: 500 }, []],
   ])("accepts %s %j through the published schema and dispatches positionally", async (method, fields, expected) => {
     const invoke = vi.fn(async () => "result");
     const disconnect = vi.fn(async () => {});
@@ -114,6 +142,10 @@ describe("browser_action", () => {
     [{ method: "select", selector: "#language", values: ["fr"], value: "en" }, /only one of values, value/],
     [{ method: "textContent", maxChars: 0 }, /maxChars.*Expected/],
     [{ method: "textContent", maxChars: 2.5 }, /maxChars.*Expected/],
+    [{ method: "url", maxChars: 0 }, /maxChars.*Expected/],
+    [{ method: "evaluate", expression: "1", timeoutMs: -1 }, /timeoutMs.*Expected/],
+    [{ method: "title", script_name: "a", scriptName: "b" }, /script_name.*scriptName/],
+    [{ method: "title", sessionId: "other" }, /session_id.*sessionId/],
     [{ method: "logs", args: {} }, /args must be an array.*Expected/],
     [{ method: "constructor" }, /Expected .*Supported methods/],
   ] as const)("rejects %j with the expected shape before reconnecting", async (input, error) => {

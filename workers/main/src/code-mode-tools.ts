@@ -6,7 +6,9 @@ import { goalTool } from "./agent-runtime/goal-mode";
 import { GOAL_SUMMARY_MAX_CHARS, GOAL_BLOCK_REASON_MAX_CHARS } from "../../../src/lib/thread-goal";
 import {
   buildWorkspaceAppHostIndex,
+  buildWorkspaceAppUrl,
   isWorkspaceAppHostname,
+  resolveWorkspaceAppRoute,
   type WorkspaceAppHostIndex,
 } from "./workspace-app-fetcher";
 import { SECURE_FETCH_REDIRECT_HEADER } from "./secure-fetch";
@@ -17,6 +19,7 @@ import { neutralizePromptTag } from "./pi-system-prompt";
 import type { OrgDO, WorkerScript } from "./auth";
 import type { ThreadRuntimeRecord } from "./identity/org-do";
 import { Type, type TSchema } from "typebox";
+import { Check } from "typebox/value";
 import type { WorkspaceDO } from "./workspace";
 import type { ScheduledRunOutcomeStatus, WorkspaceCronDO } from "./workspace-cron";
 import { ProjectFilesystemClient, WorkspaceFilesystemClient, normalizeWorkspacePath as normalizeDurableWorkspacePath, type WorkspaceFileStoreLike, type WorkspaceProject, type WorkspaceProjectCloneSummary, projectNameKey } from "./workspace-filesystem-do";
@@ -99,6 +102,7 @@ import {
 } from "./sandbox-exec-deadline";
 import type { ProjectScaffoldResult } from "./project-scaffold";
 import { browserActionParameters, parseBrowserAction } from "./browser-action";
+import { aliasedNumber, aliasedString } from "./tool-arguments";
 import { appBrowserSessionEngine, connectAppBrowserSession, launchAppBrowserSession, resolveAppBrowserEngine } from "./app-browser-binding";
 import { AUDIO_TRANSCRIPTION_MAX_BYTES, transcribeAudioBytes, type AudioTranscriptionAiBinding } from "./audio-transcription";
 import type { GenerateImageOptions, GenerateImageResult } from "./generate-image";
@@ -577,6 +581,45 @@ export function normalizeTodoItems(values: unknown[]): NormalizedTodoItem[] {
 }
 
 const EMPTY_PARAMETERS = Type.Object({});
+const PACKAGE_SPEC = Type.String({ minLength: 1 });
+const PACKAGE_LIST = Type.Array(PACKAGE_SPEC, { minItems: 1 });
+const NPM_SPECS = Type.Optional(Type.Union([PACKAGE_SPEC, PACKAGE_LIST]));
+const NPM_PACKAGE_FIELDS = {
+  dependency: NPM_SPECS,
+  packages: NPM_SPECS,
+  dependencies: NPM_SPECS,
+  package: Type.Optional(PACKAGE_SPEC),
+  name: Type.Optional(PACKAGE_SPEC),
+};
+const PYTHON_PACKAGE_FIELDS = {
+  packages: Type.Optional(PACKAGE_LIST),
+  package: Type.Optional(PACKAGE_SPEC),
+};
+
+// Direct calls can skip MCP schema checks. Check every supplied spelling before
+// forwarding one list to the installer's registry-specific validation.
+function dependencySpecs(
+  args: Record<string, unknown>,
+  fields: typeof NPM_PACKAGE_FIELDS | typeof PYTHON_PACKAGE_FIELDS,
+): string[] {
+  let selected: { key: string; specs: string[] } | undefined;
+  for (const [key, schema] of Object.entries(fields)) {
+    if (!Object.hasOwn(args, key)) continue;
+    const value = args[key];
+    if (value === undefined) continue;
+    const specs = typeof value === "string" ? [value] : value;
+    if (!Array.isArray(specs) || !Check(schema, value)) {
+      throw new Error(`Invalid dependency field ${key}. Use ${Object.keys(fields).join(" or ")}.`);
+    }
+    if (selected && (selected.specs.length !== specs.length || selected.specs.some((spec, i) => spec !== specs[i]))) {
+      throw new Error(`Conflicting ${selected.key} and ${key}. Supply the same package specs.`);
+    }
+    selected = { key, specs };
+  }
+  if (!selected) throw new Error(`Expected at least one package spec in ${Object.keys(fields).join(" or ")}.`);
+  return selected.specs;
+}
+
 const CONNECTION_QUERY_PARAMETERS = Type.Object({
   query: Type.Union([
     Type.String(),
@@ -660,6 +703,11 @@ export { BROWSER_SESSION_METHODS } from "./browser-action";
 export const HTTP_REQUEST_DEFAULT_MAX_CHARACTERS = CODE_MODE_DEFAULT_MAX_OUTPUT_CHARACTERS;
 /** Response bytes http_request reads before truncating (the body is buffered). */
 export const HTTP_REQUEST_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+const APP_SCRIPT_FIELDS = {
+  script_name: Type.Optional(Type.String({ description: "Deployed app script name from list_apps." })),
+  scriptName: Type.Optional(Type.String({ description: "Alias for script_name. Both must match if supplied together." })),
+};
 
 const MOVE_ENDPOINT_PARAMETERS = Type.Object({
   location: FILE_LOCATION_PARAMETER,
@@ -847,13 +895,12 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "add_dependency",
-    "Add one or more npm registry specs to a DO-backed project in one bun add and persist package.json and bun.lock. Pass { project, packages: string[], dev? } or { project, dependency: string | string[], dev? }.",
+    "Add npm registry specs to a DO-backed project in one bun add and persist package.json and bun.lock. Pass { project, packages: string | string[], dev? }. Aliases for packages are dependency, dependencies, or for one spec, package or name. Supplied fields must agree.",
     Type.Object({
       project: Type.String(),
-      dependency: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String(), { minItems: 1 })])),
-      packages: Type.Optional(Type.Array(Type.String(), { minItems: 1 })),
+      ...NPM_PACKAGE_FIELDS,
       dev: Type.Optional(Type.Boolean()),
-    }, { additionalProperties: false }),
+    }, { additionalProperties: false, anyOf: Object.keys(NPM_PACKAGE_FIELDS).map(key => ({ required: [key] })) }),
     { category: "workspace", sideEffect: true },
   ),
   codeModeTool(
@@ -1156,12 +1203,12 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModePassthroughTool(
     "add_python_dependency",
-    "Add one or more PyPI packages to a DO-backed project's Python environment (`uv add`), persisting pyproject.toml + uv.lock back to the project. The default data stack is already preinstalled — only use this for packages beyond it. The first add on a project initializes a pyproject.toml seeded with the default stack plus your packages, so notebooks keep the full environment. Arguments: { project, packages: string[], dev? }.",
+    "Add one or more PyPI packages to a DO-backed project's Python environment (`uv add`), persisting pyproject.toml + uv.lock back to the project. The default data stack is already preinstalled — only use this for packages beyond it. The first add on a project initializes a pyproject.toml seeded with the default stack plus your packages, so notebooks keep the full environment. Arguments: { project, packages: string[], dev? }. For one spec, package is a string alias for packages. Omit project only when the workspace has exactly one project.",
     Type.Object({
-      project: Type.String(),
-      packages: Type.Array(Type.String()),
+      project: Type.Optional(Type.String()),
+      ...PYTHON_PACKAGE_FIELDS,
       dev: Type.Optional(Type.Boolean()),
-    }),
+    }, { anyOf: Object.keys(PYTHON_PACKAGE_FIELDS).map(key => ({ required: [key] })) }),
     {
       category: "analysis",
       sideEffect: true,
@@ -1437,8 +1484,13 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "connections_tools",
-    "List MCP-backed tools for a workspace connection. Prefer calling this from js_exec as await env.CONNECTIONS.tools(connection). Arguments: { connection }.",
-    Type.Object({ connection: Type.String() }),
+    "List MCP-backed tools for a workspace connection. Supply connection (id, name or type) or one matching alias.",
+    Type.Object({
+      connection: Type.Optional(Type.String()),
+      connection_id: Type.Optional(Type.String({ description: "Alias for connection." })),
+      connectionId: Type.Optional(Type.String({ description: "Alias for connection." })),
+      name: Type.Optional(Type.String({ description: "Alias for connection." })),
+    }, { anyOf: ["connection", "connection_id", "connectionId", "name"].map(key => ({ required: [key] })) }),
     {
       category: "connections",
       examples: [`await env.CONNECTIONS.tools("stripe")`],
@@ -1455,8 +1507,11 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "connections_find",
-    "Find one workspace connection method catalog entry by alias, id, type, or name. Prefer calling this from js_exec as await env.CONNECTIONS.find(query). Arguments: { query }.",
-    CONNECTION_QUERY_PARAMETERS,
+    "Find one workspace connection method catalog entry by alias, id, type, name or @mention. Supply query or its string alias connection.",
+    Type.Object({
+      query: Type.Optional(CONNECTION_QUERY_PARAMETERS.properties.query),
+      connection: Type.Optional(Type.String({ description: "Alias for a string query. If both are supplied they must match." })),
+    }, { anyOf: [{ required: ["query"] }, { required: ["connection"] }] }),
     {
       category: "connections",
       examples: [`const entry = await env.CONNECTIONS.find("clickhouse")`],
@@ -1504,9 +1559,13 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
       connection: Type.String({ description: "Connection alias, id, or name." }),
       method: Type.Optional(Type.String({ description: "Method name or MCP tool name from the connection's method catalog." })),
       tool: Type.Optional(Type.String({ description: "Alias for method, e.g. a tool name from connections_tools." })),
+      account_id: Type.Optional(Type.Union([Type.String(), Type.Number()], {
+        description: "Alias for input.path.account_id on imported operations requiring that path parameter.",
+      })),
+      accountId: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "Alias for account_id." })),
       input: Type.Optional(Type.Object({}, {
         additionalProperties: true,
-        description: "Method input matching the method's input schema.",
+        description: "Method input matching the method's input schema. Put path parameters in input.path, e.g. { path: { account_id } }. Account ID aliases must agree.",
       })),
     }, { anyOf: [{ required: ["method"] }, { required: ["tool"] }] }),
     {
@@ -1519,14 +1578,14 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "browser_launch",
     "Open an interactive browser session on a deployed workspace app (including access-controlled apps), navigated to path. Opt-in: use it when the user or task calls for testing the running UI, not after every deploy. Runs on Kitesurf (fast, light) unless engine is \"chromium\": choose chromium for apps that use WebGL, video, or need pixel-exact rendering, or when a Kitesurf launch or page fails. Returns { sessionId, scriptName, engine }; drive it with browser_action and always close it (sessions auto-close after 5 minutes). Screenshots taken in a script are attached to its result. Arguments: { script_name, path?, width?, height?, engine? }.",
     Type.Object({
-      script_name: Type.String({ description: "Deployed app script name (see list_apps)." }),
+      ...APP_SCRIPT_FIELDS,
       path: Type.Optional(Type.String({ description: "Path to open. Defaults to /." })),
       width: Type.Optional(Type.Number()),
       height: Type.Optional(Type.Number()),
       engine: Type.Optional(Type.Union([Type.Literal("kitesurf"), Type.Literal("chromium")], {
         description: "Browser engine: kitesurf (default) or chromium (WebGL, video, pixel-exact rendering).",
       })),
-    }),
+    }, { anyOf: [{ required: ["script_name"] }, { required: ["scriptName"] }] }),
     { category: "apps" },
   ),
   codeModeTool(
@@ -1596,19 +1655,25 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "http_request",
-    "Make an HTTP request to one of this workspace's deployed apps (including access-controlled ones), routed to the app through the platform with workspace access. Other URLs are refused: use web_fetch for the web, and connections_invoke with method fetch to call a connected API with its stored credentials. Returns { status, statusText, url, headers, body, bodyBytes, truncated }. Arguments: { url, method?, headers?, body?, response_format?, max_characters? }.",
+    "Make an HTTP request to one of this workspace's deployed apps (including access-controlled ones), routed through the platform with workspace access. Pass url or script_name and an optional path. If both forms are supplied they must resolve to the same URL. Other URLs are refused. Use web_fetch for the web and connections_invoke with method fetch for a connected API. Returns { status, statusText, url, headers, body, bodyBytes, truncated }.",
     Type.Object({
-      url: Type.String({ description: "Absolute http(s) URL of a deployed app in this workspace." }),
+      url: Type.Optional(Type.String({ description: "Absolute http(s) URL of a deployed app in this workspace." })),
+      ...APP_SCRIPT_FIELDS,
+      path: Type.Optional(Type.String({ description: "App-relative path for script_name, including any query string. Defaults to /." })),
       method: Type.Optional(Type.String({ description: "HTTP method. Defaults to GET." })),
       headers: Type.Optional(Type.Record(Type.String(), Type.String())),
       body: Type.Optional(Type.String({ description: "Request body (send JSON as a string with a content-type header)." })),
       response_format: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("base64")], {
         description: "text (default) decodes the body as UTF-8; base64 returns raw bytes for binary responses.",
       })),
+      responseFormat: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("base64")], {
+        description: "Alias for response_format.",
+      })),
       max_characters: Type.Optional(Type.Number({
         description: `Body characters to return (default ${HTTP_REQUEST_DEFAULT_MAX_CHARACTERS}, max ${CODE_MODE_MAX_OUTPUT_CHARACTERS}).`,
       })),
-    }),
+      maxCharacters: Type.Optional(Type.Number({ description: "Alias for max_characters." })),
+    }, { anyOf: [{ required: ["url"] }, { required: ["script_name"] }, { required: ["scriptName"] }] }),
     { category: "apps", sideEffect: true },
   ),
 ];
@@ -2334,18 +2399,23 @@ class CodeModeToolsExecutor {
       return getConnection(binding.env, binding.connectionsContext, connection);
     },
     connections_tools: (binding, args) => {
-      const connection = typeof args.connection === "string" ? args.connection : "";
+      const connection = aliasedString(args, "connection", "connection_id", "connectionId", "name");
       if (!connection) throw new Error("connection is required");
       return listConnectionTools(binding.env, binding.connectionsContext, connection);
     },
     connections_methods: (binding) => listConnectionMethods(binding.env, binding.connectionsContext),
-    connections_find: (binding, args) =>
-      findConnectionMethodEntry(binding.env, binding.connectionsContext, binding.connectionQuery(args)),
+    connections_find: (binding, args) => {
+      const query = args.connection === undefined
+        ? binding.connectionQuery(args)
+        : aliasedString(args, "query", "connection");
+      if (!query) throw new Error("query is required");
+      return findConnectionMethodEntry(binding.env, binding.connectionsContext, query, { allowMention: true });
+    },
     connections_test: (binding, args) =>
       testConnectionMethodEntry(binding.env, binding.connectionsContext, binding.connectionQuery(args)),
     connections_verify: (binding, args) =>
       verifyConnection(binding.env, binding.connectionsContext, binding.connectionQuery(args)),
-    connections_invoke: (binding, { connection, tool, method = tool, input }) => {
+    connections_invoke: (binding, { connection, tool, method = tool, input, account_id, accountId }) => {
       if (tool !== undefined && method !== tool) {
         throw new Error("method and tool must match when both are supplied");
       }
@@ -2353,7 +2423,7 @@ class CodeModeToolsExecutor {
         connection: typeof connection === "string" ? connection : "",
         method: typeof method === "string" ? method : undefined,
         input,
-      });
+      }, { account_id, accountId });
     },
     connections_query: (binding, args) => {
       const { connection, toolUseId: _toolUseId, ...input } = args;
@@ -4381,7 +4451,15 @@ class CodeModeToolsExecutor {
 
   /** http_request: one request to a workspace app through SecureFetchBinding (the dispatcher route). */
   private async httpRequest(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
+    const scriptName = aliasedString(args, "script_name", "scriptName")?.trim();
+    const format = aliasedString(args, "response_format", "responseFormat") ?? "text";
+    const maxCharacters = aliasedNumber(args, "max_characters", "maxCharacters");
+    if (format !== "text" && format !== "base64") throw new Error("response_format must be text or base64");
+    if (scriptName === "") throw new Error("script_name must name a deployed app. Use list_apps.");
+    if (!scriptName && args.path !== undefined) throw new Error("path requires script_name. For url, include the path in the URL.");
+    const appUrl = scriptName && await buildWorkspaceAppUrl(this.env, this.ctx.props, scriptName, aliasedString(args, "path"));
+    const rawUrl = aliasedString(args, "url")?.trim() ?? appUrl;
+    if (rawUrl === undefined) throw new Error("url or script_name is required");
     let url: URL;
     try {
       url = new URL(rawUrl);
@@ -4391,7 +4469,12 @@ class CodeModeToolsExecutor {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       throw new Error("url must be an absolute http(s) URL");
     }
-    if (!isWorkspaceAppHostname(await this.workspaceAppHostIndex(), url.hostname)) {
+    if (appUrl && url.href !== appUrl) throw new Error("url must match the URL resolved from script_name and path");
+    const index = await this.workspaceAppHostIndex();
+    if (scriptName && resolveWorkspaceAppRoute(index, url.hostname)?.scriptName !== scriptName) {
+      throw new Error("script_name does not resolve to a current workspace app. Use list_apps.");
+    }
+    if (!isWorkspaceAppHostname(index, url.hostname)) {
       throw new Error(
         `http_request only reaches this workspace's deployed apps; ${url.hostname} is not one. Use web_fetch for other URLs.`,
       );
@@ -4412,9 +4495,9 @@ class CodeModeToolsExecutor {
     const response = await this.secureFetchBinding().fetch(url.toString(), init);
     return serializeHttpToolResponse(response, {
       requestedUrl: url.toString(),
-      format: args.response_format === "base64" ? "base64" : "text",
+      format,
       maxCharacters: clampCodeModeInteger(
-        args.max_characters,
+        maxCharacters,
         HTTP_REQUEST_DEFAULT_MAX_CHARACTERS,
         1,
         CODE_MODE_MAX_OUTPUT_CHARACTERS,
@@ -4759,13 +4842,18 @@ class CodeModeToolsExecutor {
   }
 
   private async analysisAddDependency(args: Record<string, unknown>): Promise<unknown> {
-    const project = await this.resolveDoBackedProjectForAction(args, "add_python_dependency");
-    const packages = Array.isArray(args.packages)
-      ? (args.packages as unknown[]).filter((p): p is string => typeof p === "string")
-      : typeof args.package === "string"
-        ? [args.package]
-        : [];
-    if (!packages.length) throw new Error("packages is required (one or more PyPI specs)");
+    const packages = dependencySpecs(args, PYTHON_PACKAGE_FIELDS);
+    let project: WorkspaceProject;
+    if (Object.hasOwn(args, "project")) {
+      project = await this.resolveDoBackedProjectForAction(args, "add_python_dependency");
+    } else {
+      // The normal listProjects view nests clones, which are separate install targets.
+      const candidates = await this.workspaceFs.listProjectsForMigrationReset();
+      if (candidates.length !== 1) throw new Error("project is required unless there is exactly one workspace project. Use list_projects.");
+      const only = await this.workspaceFs.getProject(candidates[0].id);
+      if (!only) throw new Error("project is required. Use list_projects to choose a current project.");
+      project = only;
+    }
     const result = await this.analysisService(await this.projectIoOverheadMs(project.id))
       .addDependency({ projectId: project.id, packages, dev: args.dev === true });
     return { ...(result as Record<string, unknown>), project: project.name };
@@ -4970,13 +5058,7 @@ class CodeModeToolsExecutor {
   }
 
   private async addDependency(args: Record<string, unknown>): Promise<unknown> {
-    const dependency = args.packages ?? args.dependency;
-    if (args.packages !== undefined && (args.dependency !== undefined || !Array.isArray(args.packages))) {
-      throw new Error("Pass either dependency or an array of packages");
-    }
-    if ((typeof dependency !== "string" && !Array.isArray(dependency)) || !dependency.length) {
-      throw new Error("Expected at least one npm spec in dependency or packages");
-    }
+    const dependency = dependencySpecs(args, NPM_PACKAGE_FIELDS);
     const gate = this.projectBuildReadinessGate("add_dependency");
     const deadline = this.sandboxExecDeadline("add_dependency", undefined, PROJECT_BUILD_EXEC_LIMITS);
     return gate.annotate(await withProjectBuildServiceErrorMapping("add_dependency", async () => {
@@ -5034,12 +5116,10 @@ class CodeModeToolsExecutor {
     height?: number;
     engine?: "kitesurf" | "chromium";
   } {
+    const scriptName = aliasedString(args, "script_name", "scriptName")?.trim();
+    if (!scriptName) throw new Error("script_name is required. Use list_apps.");
     return {
-      scriptName: typeof args.scriptName === "string"
-        ? args.scriptName
-        : typeof args.script_name === "string"
-          ? args.script_name
-          : "",
+      scriptName,
       path: typeof args.path === "string" ? args.path : undefined,
       width: typeof args.width === "number" ? args.width : undefined,
       height: typeof args.height === "number" ? args.height : undefined,
@@ -5050,10 +5130,11 @@ class CodeModeToolsExecutor {
   }
 
   private async browserLaunch(args: Record<string, unknown>): Promise<unknown> {
+    const input = this.browserLaunchInput(args);
     const session = await launchAppBrowserSession(this.env, {
       orgId: this.ctx.props.orgId,
       workspaceId: this.ctx.props.workspaceId,
-    }, this.browserLaunchInput(args), { reconnectable: true });
+    }, input, { reconnectable: true });
     try {
       const sessionId = session.sessionId();
       if (!sessionId) {
@@ -5061,7 +5142,7 @@ class CodeModeToolsExecutor {
       }
       return {
         sessionId,
-        scriptName: this.browserLaunchInput(args).scriptName,
+        scriptName: input.scriptName,
         engine: appBrowserSessionEngine(session),
       };
     } finally {

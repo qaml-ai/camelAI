@@ -1,4 +1,5 @@
 import * as Diff from "diff";
+import { aliasedString } from "./tool-arguments";
 
 export interface TextEdit {
   oldText: string;
@@ -50,32 +51,16 @@ export function normalizeTextEditArguments(args: Record<string, unknown>): TextE
         throw new Error(`edits[${index}] must be an object`);
       }
       const record = entry as Record<string, unknown>;
-      const oldText = typeof record.oldText === "string"
-        ? record.oldText
-        : typeof record.old_string === "string"
-          ? record.old_string
-          : undefined;
-      const newText = typeof record.newText === "string"
-        ? record.newText
-        : typeof record.new_string === "string"
-          ? record.new_string
-          : undefined;
+      const oldText = aliasedString(record, "oldText", "old_string");
+      const newText = aliasedString(record, "newText", "new_string");
       if (oldText === undefined) throw new Error(`edits[${index}].oldText must be a string`);
       if (newText === undefined) throw new Error(`edits[${index}].newText must be a string`);
       edits.push({ oldText, newText });
     });
   }
 
-  const legacyOldText = typeof args.oldText === "string"
-    ? args.oldText
-    : typeof args.old_string === "string"
-      ? args.old_string
-      : undefined;
-  const legacyNewText = typeof args.newText === "string"
-    ? args.newText
-    : typeof args.new_string === "string"
-      ? args.new_string
-      : undefined;
+  const legacyOldText = aliasedString(args, "oldText", "old_string");
+  const legacyNewText = aliasedString(args, "newText", "new_string");
   if (legacyOldText !== undefined || legacyNewText !== undefined) {
     if (legacyOldText === undefined) throw new Error("oldText must be a string");
     if (legacyNewText === undefined) throw new Error("newText must be a string");

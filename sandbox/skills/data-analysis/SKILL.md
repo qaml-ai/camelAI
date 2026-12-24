@@ -336,7 +336,7 @@ Three steps, all driven from a single `js_exec` block:
    method streams the whole result set server-side (no row cap, credentials stay
    server-side) and returns `{ ok, r2_key }`. Exportable connections: the SQL
    family, ClickHouse, and BigQuery — check with
-   `tools.analysis_list_connections()`, which reports each one's `exportFormat`.
+   `tools.camel__analysis_list_connections({})`, which reports each one's `exportFormat`.
 
    > **Export format depends on the source — read it with the matching DuckDB
    > reader.** SQL databases (Postgres, MySQL, Neon, PlanetScale) and ClickHouse
@@ -346,7 +346,7 @@ Three steps, all driven from a single `js_exec` block:
    > fails. The `r2_key` extension (`.parquet` vs `.ndjson`) and the
    > `exportFormat` field both tell you which reader to use.
 
-2. **Run DuckDB** over the staged exports with `tools.run_code({ code, params })`.
+2. **Run DuckDB** over the staged exports with `tools.camel__run_code({ code, params })`.
    `duckdb`, `pandas`, `pyarrow`, and `numpy` are preinstalled. Each export is
    mounted read-only at `/<r2_key>`, so read it with the reader for its format:
    `duckdb.read_parquet('/' + r2_key)` for SQL/ClickHouse Parquet,
@@ -361,18 +361,20 @@ Three steps, all driven from a single `js_exec` block:
    `TransactionException`.
 
 3. **Use the result** in `js_exec` — write it to a file with
-   `tools.write({ location, path, content })` (`location`: `"workspace"` for durable
+   `tools.camel__write({ location, path, content })` (`location`: `"workspace"` for durable
    workspace files, `"r2"` for user-visible outputs), feed it onward, or load it
    into a notebook to chart.
 
 ```javascript
 // js_exec — export → DuckDB → save to a workspace file, end to end.
-const entry = await env.CONNECTIONS.find("ClickHouse");
-const { r2_key } = await env.CONNECTIONS[entry.alias].export({
-  query: "SELECT database, name, engine FROM system.tables WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')",
+const entry = await tools.camel__connections_find({ query: "ClickHouse" });
+const { r2_key } = await tools.camel__connections_invoke({
+  connection: entry.alias,
+  method: "export",
+  input: { query: "SELECT database, name, engine FROM system.tables WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')" },
 });
 
-const result = await tools.run_code({
+const result = await tools.camel__run_code({
   params: { r2_key },
   code: `
 import duckdb
@@ -382,7 +384,7 @@ print(df.to_csv(index=False))
 });
 const csv = result.stdout; // flat string — no result.logs.stdout[0] digging
 
-await tools.write({ location: "workspace", path: "clickhouse_tables.csv", content: csv });
+await tools.camel__write({ location: "workspace", path: "clickhouse_tables.csv", content: csv });
 return { rows: csv.trim().split("\n").length - 1, saved: "clickhouse_tables.csv" };
 ```
 

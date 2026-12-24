@@ -21,6 +21,20 @@ const maximum = {
 };
 
 describe("workspace guidance prompt budgets", () => {
+  it("uses registered camelAI names in hosted codemode examples and leaves member text alone", () => {
+    const instructions = "A member example: tools.write()";
+    const prompt = runtimeSystemPromptAppend({} as ChatEnv, context, { ...empty, instructions }, "v2");
+    expect(prompt).toContain(instructions);
+    const stock = prompt.split("<workspace_instructions>")[0];
+    for (const tool of ["read_skill", "write", "list_integrations", "add_shadcn_component", "run_code",
+      "list_commits", "add_dependency", "grep", "find"]) {
+      expect(stock).toContain(`tools.camel__${tool}`);
+      expect(stock).not.toContain(`tools.${tool}(`);
+    }
+    expect(stock).toContain('await tools.camel__read_skill({ skill: "developing-software" })');
+    expect(stock).not.toContain('`read_skill(');
+  });
+
   it("directs v2 agents to the available upload reader without advertising unavailable scratch tools", () => {
     const prompt = runtimeSystemPromptAppend({} as ChatEnv, context, empty, "v2");
     expect(prompt).not.toContain("tools.read and tools.write in codemode");

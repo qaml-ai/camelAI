@@ -12,6 +12,7 @@
  */
 
 import { DurableObject } from 'cloudflare:workers';
+import { mintDoRpcCapability } from '../../../../src/lib/do-rpc-capability';
 import type { OrgDO } from '../../../main/src/auth';
 import type { DynamicServiceBroker } from '../../../main/src/dynamic-service-broker';
 import type { UserAppCostControlsEnv } from '../../../main/src/user-app-cost-controls-policy';
@@ -22,7 +23,7 @@ import {
   type DynamicWorkerBundleRecord,
 } from '../../../main/src/dynamic-worker-registry';
 import {
-  disposeRpcResource, forwardRpcResult, forwardRpcStream, toBrokeredFailure, unwrapRpcOutcome, type BrokerInvokeOptions,
+  awaitRpc, disposeRpcResource, forwardRpcResult, forwardRpcStream, toBrokeredFailure, unwrapRpcOutcome, type BrokerInvokeOptions,
 } from '../../../main/src/rpc-result';
 import { getWorkerAccessInfo, isUsageGuardBlocked, type WorkerAccessInfo } from '../access-control';
 import {
@@ -62,6 +63,7 @@ import { dynamicWorkerCpuMs } from './cpu-policy';
 import { hasPersistedNameLookupMarker, lookupImportedNameHex, type PersistedNameLookupEnv } from './persisted-name-lookup';
 
 const META_IDENTITY_KEY = '__chiridion_meta:identity';
+const META_MIGRATION_KEY = '__chiridion_meta:migration';
 const META_TENANT_SERVED_KEY = '__chiridion_meta:tenant_served';
 const META_TENANT_ACTIVITY_KEY = '__chiridion_meta:tenant_activity';
 const META_REGISTRY_MISS_SINCE_KEY = '__chiridion_meta:registry_miss_since';
@@ -73,9 +75,18 @@ const REGISTRY_MISS_RECHECK_MS = 60_000;
 const PERSISTED_HEX_ROUTE_KEY = '__chiridion_meta:hex_route';
 const PERSISTED_NAMED_ROUTE_KEY = '__chiridion_meta:legacy_route';
 interface PersistedFacetRoute { objectId: string; hexId?: string }
+type FacetStatus = 'complete' | 'unused' | 'incomplete';
 
 function canonicalFacetObjectId(objectId: string): string {
   return /^[0-9a-f]{64}$/i.test(objectId) ? objectId.toLowerCase() : objectId;
+}
+
+// Historical operator imports sometimes used the bare name as a storage
+// address. Empty names and IDs reserved for other objects were never candidates.
+function legacyBareCandidate(objectId: string): string | undefined {
+  const bare = objectId.slice(5);
+  if (!bare || /^(?:name:|unique:)/.test(bare) || /^[0-9a-f]{64}$/i.test(bare)) return;
+  return bare;
 }
 
 /** App-level verdict cache TTL: the hot path makes no extra round trip inside this window. */
@@ -122,6 +133,7 @@ export function tenantSupervisorKey(
 }
 
 export interface SupervisorEnv extends AppTierQuotaEnv, PersistedNameLookupEnv, UserAppCostControlsEnv {
+  DO_RPC_CAPABILITY_KEY?: string;
   TENANT_DO_SUPERVISOR?: DurableObjectNamespace<TenantObjectSupervisorDO>;
   APP_KV: KVNamespace;
   R2_BUCKET?: R2Bucket;
@@ -210,12 +222,24 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
 
   hasPersistedFacetState(): boolean {
     if (this.ctx.storage.kv.get('__chiridion_migration_checkpoint') !== undefined) return false;
-    const state = this.ctx.storage.kv.get<{ status?: string }>('__chiridion_meta:migration');
+    const state = this.ctx.storage.kv.get<{ status?: string }>(META_MIGRATION_KEY);
     return state?.status === 'migrated' || state?.status === 'empty' || state?.status === 'native';
   }
 
+  // A missing completion flag alone does not mean that this address is free.
+  readPersistedFacetStatus(): FacetStatus {
+    if (this.hasPersistedFacetState()) return 'complete';
+    const kv = this.ctx.storage.kv;
+    const occupied = [
+      META_MIGRATION_KEY, PERSISTED_HEX_ROUTE_KEY, PERSISTED_NAMED_ROUTE_KEY, META_TENANT_SERVED_KEY, META_TENANT_ACTIVITY_KEY,
+      '__chiridion_migration_checkpoint', '__chiridion_migration_verification', '__chiridion_migration_alarm_hold',
+      '__chiridion_migration_alarm_cancelled', '__chiridion_meta:conflict_hold',
+    ].some(key => kv.get(key) !== undefined);
+    return occupied ? 'incomplete' : 'unused';
+  }
+
   private assertPersistedFacetComplete(): void {
-    const state = this.ctx.storage.kv.get<{ status?: string }>('__chiridion_meta:migration');
+    const state = this.ctx.storage.kv.get<{ status?: string }>(META_MIGRATION_KEY);
     if (state?.status === 'in_progress' || this.ctx.storage.kv.get('__chiridion_migration_checkpoint') !== undefined) {
       throw new Error('Dynamic Worker facet import is incomplete');
     }
@@ -238,7 +262,56 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     }
   }
 
-  private async resolvePersistedFacetIdentity(identity: SupervisorIdentity): Promise<SupervisorIdentity> {
+  private async readPeerFacetStatus(identity: SupervisorIdentity, objectId: string): Promise<FacetStatus> {
+    if (objectId === identity.objectId) return this.readPersistedFacetStatus();
+    const peer = this.facetPeer(identity, objectId);
+    try {
+      return await forwardRpcResult(this.ctx, peer.readPersistedFacetStatus());
+    } finally {
+      disposeRpcResource(peer);
+    }
+  }
+
+  private async resolveImportedName(identity: SupervisorIdentity, allowNewName: boolean): Promise<string> {
+    const { dispatchScriptName, className, objectId } = identity;
+    if (identity.appInstanceId || !objectId.startsWith('name:') ||
+        !await hasPersistedNameLookupMarker(this.env, dispatchScriptName)) return objectId;
+    const hexId = await lookupImportedNameHex(this.env, dispatchScriptName, className, objectId);
+    const coordinator = await this.readPeerFacetRoute(identity, hexId);
+    const alias = coordinator ? null : await this.env.APP_KV.get(dynamicDoAliasKey(dispatchScriptName, className, hexId));
+    const destination = canonicalFacetObjectId(coordinator?.objectId ?? alias ?? hexId);
+    const status = await this.readPeerFacetStatus(identity, destination);
+    if (status === 'complete') return destination;
+
+    // resolve-id computes a hex for every name. A dangling route or partial
+    // import must never be mistaken for a brand-new name.
+    const refusal = new Error('Imported app name has no completed Dynamic Worker facet');
+    const { MAIN_APP_BROKER: broker, TENANT_DO_SUPERVISOR: supervisors } = this.env;
+    if (!allowNewName || coordinator || alias !== null || status !== 'unused' || !broker || !supervisors) throw refusal;
+
+    // HTTP headers can trim the name. Only persist proof on the exact physical
+    // supervisor whose name the shim resolved.
+    const key = tenantSupervisorKey(dispatchScriptName, className, objectId);
+    if (key !== identity.supervisorKey || !this.ctx.id.equals(supervisors.idFromName(key))) throw refusal;
+    const native = () => this.ctx.storage.kv.get<{ status: string }>(META_MIGRATION_KEY)?.status === 'native';
+    if (native()) return objectId;
+    if (this.readPersistedFacetStatus() !== 'unused') throw refusal;
+
+    const capability = await mintDoRpcCapability(this.env, 'DynamicServiceBroker.isImportedObjectAbsent');
+    const absent = await awaitRpc(broker.isImportedObjectAbsent(dispatchScriptName, className, hexId, capability));
+    if (absent !== true) throw refusal;
+    const bare = legacyBareCandidate(objectId);
+    if (bare && await this.readPeerFacetStatus(identity, bare) !== 'unused') throw refusal;
+    if (await this.readPeerFacetStatus(identity, hexId) !== 'unused') throw refusal;
+
+    // Concurrent first requests converge without overwriting state.
+    if (native()) return objectId;
+    if (this.readPersistedFacetStatus() !== 'unused') throw refusal;
+    this.ctx.storage.kv.put(META_MIGRATION_KEY, { status: 'native' });
+    return objectId;
+  }
+
+  private async resolvePersistedFacetIdentity(identity: SupervisorIdentity, allowNewName = false): Promise<SupervisorIdentity> {
     // Import routes belong to the legacy app that owned this name.
     if (identity.appInstanceId) return identity;
     let objectId = canonicalFacetObjectId(identity.objectId);
@@ -248,26 +321,14 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
       visited.add(objectId);
       let route = await this.readPeerFacetRoute(identity, objectId);
       if (!route && objectId === identity.objectId && objectId.startsWith('name:')) {
-        const state = this.ctx.storage.kv.get<{ status?: string; legacyHexId?: string }>('__chiridion_meta:migration');
+        const state = this.ctx.storage.kv.get<{ status?: string; legacyHexId?: string }>(META_MIGRATION_KEY);
         if (state?.status === 'native') break;
         if (state?.legacyHexId) {
           // Named imports already own a physical facet; consult a later persisted
           // coordinator election without needing the source namespace.
           route = { objectId, hexId: state.legacyHexId.toLowerCase() };
-        } else if (await hasPersistedNameLookupMarker(this.env, identity.dispatchScriptName)) {
-          const hexId = await lookupImportedNameHex(this.env, identity.dispatchScriptName, identity.className, objectId);
-          const coordinator = await this.readPeerFacetRoute(identity, hexId);
-          const alias = coordinator ? null : await this.env.APP_KV.get(dynamicDoAliasKey(identity.dispatchScriptName, identity.className, hexId));
-          const destination = canonicalFacetObjectId(coordinator?.objectId ?? alias ?? hexId);
-          const peer = this.facetPeer(identity, destination);
-          try {
-            if (!await forwardRpcResult(this.ctx, peer.hasPersistedFacetState())) {
-              throw new Error('Imported app name has no completed Dynamic Worker facet');
-            }
-          } finally {
-            disposeRpcResource(peer);
-          }
-          route = { objectId: destination };
+        } else {
+          route = { objectId: await this.resolveImportedName(identity, allowNewName) };
         }
       }
       if (!route) break;
@@ -831,7 +892,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     if (!identity) {
       return new Response('Missing Durable Object supervisor identity', { status: 400 });
     }
-    const target = await this.resolvePersistedFacetIdentity(identity);
+    const target = await this.resolvePersistedFacetIdentity(identity, true);
     if (target !== identity) {
       const headers = new Headers(request.headers);
       headers.set('x-chiridion-do-id', target.objectId);
@@ -948,7 +1009,7 @@ export class TenantObjectSupervisorDO extends DurableObject<SupervisorEnv> {
     const startedAt = Date.now();
     const identity = await this.ensureIdentity(identityInput);
     if (!identity) throw new Error('Missing Durable Object supervisor identity');
-    const target = await this.resolvePersistedFacetIdentity(identity);
+    const target = await this.resolvePersistedFacetIdentity(identity, true);
     if (target !== identity) {
       const peer = this.facetPeer(identity, target.objectId);
       try {

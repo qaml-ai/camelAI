@@ -39,7 +39,8 @@ export type DoRpcCapabilityMethod =
   | "WorkspaceDO.resealLegacyIntegrations"
   // WorkerEntrypoint, not a DO, but any Worker in the account can service-bind
   // to it the same way; it returns decrypted integration secrets.
-  | "DynamicServiceBroker.resolveLegacyIntegrationEnvVars";
+  | "DynamicServiceBroker.resolveLegacyIntegrationEnvVars"
+  | "DynamicServiceBroker.isImportedObjectAbsent";
 
 /** Opaque string passed as the capability argument of a gated method. */
 export type DoRpcCapability = string & { readonly __doRpcCapability?: never };

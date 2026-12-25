@@ -37,13 +37,14 @@ export async function lookupImportedNameHex(
   url.searchParams.set('objectId', objectId);
   const response = await env.DISPATCHER.get(appId).fetch(new Request(url, {
     method: 'GET',
+    redirect: 'manual',
     signal: AbortSignal.timeout(10_000),
     headers: {
       'x-chiridion-migration-ts': String(timestamp),
       'x-chiridion-migration-sig': [...signature].map((value) => value.toString(16).padStart(2, '0')).join(''),
     },
   }));
-  if (!response.ok) {
+  if (response.status !== 200) {
     void response.body?.cancel().catch(() => {});
     throw new Error(`Imported app name lookup failed (HTTP ${response.status})`);
   }

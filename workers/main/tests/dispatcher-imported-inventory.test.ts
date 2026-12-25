@@ -60,6 +60,22 @@ describe('imported Durable Object inventory', () => {
     }
   });
 
+  it.each([
+    { location: 'first page', target: hexId, absent: false, cursors: [null] },
+    { location: 'last non-empty page', target: other.id, absent: false, cursors: [null, hexId] },
+    { location: 'no page', target: 'f'.repeat(64), absent: true, cursors: [null, hexId, other.id] },
+  ])('follows last-ID cursors until a match or an empty page (target on $location)', async ({ target, absent, cursors }) => {
+    const { api, check } = broker();
+    api.mockResolvedValueOnce(settings())
+      .mockResolvedValueOnce(page([{ id: hexId, hasStoredData: true }], hexId))
+      .mockResolvedValueOnce(page([other], other.id))
+      .mockResolvedValueOnce(page([], ''));
+
+    await expect(check(target)).resolves.toBe(absent);
+    const requests = api.mock.calls.slice(1).map(([input, init]) => new Request(input, init));
+    expect(requests.map(request => new URL(request.url).searchParams.get('cursor'))).toEqual(cursors);
+  });
+
   it('only reuses a complete signed inventory and refuses a listed ID on a cache hit', async () => {
     const { api, check, cache } = broker();
     api.mockResolvedValueOnce(settings()).mockResolvedValueOnce(page([other]));

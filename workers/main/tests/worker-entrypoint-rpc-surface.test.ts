@@ -321,7 +321,14 @@ describe("WorkerEntrypoint RPC prototype surface", () => {
       cls: DynamicServiceBroker,
       // verifyAppAgentToolCall only checks a camelRun tool token against the app and org the
       // dispatcher resolved from its registry; it reads nothing but camelRun's public keys.
-      expected: ["constructor", "invoke", "resolveLegacyIntegrationEnvVars", "verifyAppAgentToolCall"],
+      expected: [
+        "constructor",
+        "invoke",
+        // Capability-gated. Returns only a boolean, never inventory contents or credentials.
+        "isImportedObjectAbsent",
+        "resolveLegacyIntegrationEnvVars",
+        "verifyAppAgentToolCall",
+      ],
     },
   ];
 

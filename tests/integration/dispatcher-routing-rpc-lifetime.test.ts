@@ -20,6 +20,9 @@ import { TenantObjectSupervisorDO } from './workers/dispatcher/src/dynamic/super
 export { TenantDoRouter };
 class Capability extends RpcTarget { ping() { return 'capability-ok'; } }
 export class Tenant extends WorkerEntrypoint {
+  async isImportedObjectAbsent(appId, className, hexId) {
+    return appId === 'imported--fixture' && className === 'Store' && hexId === 'b'.repeat(64);
+  }
   async call(method) {
     if (method === 'reject') throw new Error('synthetic tenant rejection');
     if (method === 'sentinel') return { __brokerFailure: true, name: 'user-value', message: 'still-data' };
@@ -39,7 +42,16 @@ export class Tenant extends WorkerEntrypoint {
 }
 export class Supervisor extends TenantObjectSupervisorDO {
   constructor(ctx, env) {
-    super(ctx, { ...env, USER_APP_LOADER: {} });
+    super(ctx, {
+      ...env, USER_APP_LOADER: {}, MAIN_APP_BROKER: env.TENANT,
+      DO_RPC_CAPABILITY_KEY: 'fixture-capability', MIGRATION_HMAC_SECRET: 'fixture-lookup',
+      DISPATCHER: { get: () => ({ fetch: async request => {
+        const url = new URL(request.url);
+        if (url.pathname !== '/__migrate/resolve-id') throw new Error('Unexpected source request');
+        const id = url.searchParams.get('objectId');
+        return Response.json({ ok: true, hexId: (id === 'name:new' ? 'b' : 'a').repeat(64) });
+      } }) },
+    });
   }
   async rpcCall(identity, method, args, options) {
     if (options?.errorsAsValues && (method === 'failure-capability' || method === 'failure-stream')) {
@@ -183,12 +195,22 @@ async function fixture(alias?: string, testApp = app) {
   const seed = (id: string, key: string, value: unknown) => mf.dispatchFetch('http://fixture/?' + new URLSearchParams({ surface: 'seed', id }), {
     method: 'POST', body: JSON.stringify({ key, value }), headers: { 'Content-Type': 'application/json' },
   });
-  return { request, seed, log, runtimeOutput };
+  return { request, seed, log, runtimeOutput, mf };
 }
 
 afterEach(async () => { await Promise.all(instances.splice(0).map((mf) => mf.dispose())); });
 
 describe('real Dynamic Worker RPC routing lifetime', () => {
+  it('opens a proven unused name only on its own supervisor and refuses unmigrated source data', async () => {
+    const f = await fixture(undefined, 'imported--fixture');
+    const bucket = await f.mf.getR2Bucket('R2_BUCKET', 'app');
+    await bucket.put('dynamic-bundles/imported--fixture/hex-routing.json', '{"version":1}');
+    expect(await f.request('router', 'name:old')).toMatchObject({ status: 500, message: expect.stringContaining('no completed') });
+    expect(await f.request('fetch', 'name:new')).toMatchObject({ status: 200, value: 'facet:name:new' });
+    expect(await f.request('router', 'name:new', 'identity')).toMatchObject({ status: 200, value: { objectId: 'name:new' } });
+    expect(f.runtimeOutput.join('')).not.toMatch(/code had hung/i);
+  });
+
   it('delivers error envelopes containing capabilities and streams after upstream disposal', async () => {
     const f = await fixture();
     for (const method of ['failure-capability', 'failure-stream']) {

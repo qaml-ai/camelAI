@@ -9,6 +9,7 @@ const namedId = 'name:room';
 const bareId = 'room';
 const routeKey = '__chiridion_meta:legacy_route';
 const coordinatorKey = '__chiridion_meta:hex_route';
+const migrationKey = '__chiridion_meta:migration';
 
 function identity(objectId: string, appInstanceId?: string): SupervisorIdentity {
   return { objectId, dispatchScriptName: appId, className, appInstanceId, supervisorKey: tenantSupervisorKey(appId, className, objectId, appInstanceId) };
@@ -16,7 +17,14 @@ function identity(objectId: string, appInstanceId?: string): SupervisorIdentity 
 
 function cluster(
   records: Record<string, Record<string, unknown>>,
-  options: { appInstanceId?: string; marker?: boolean; rowsWritten?: number; sourceFetch?: (request: Request) => Promise<Response> } = {},
+  options: {
+    appInstanceId?: string;
+    marker?: boolean;
+    rowsWritten?: number;
+    sourceFetch?: (request: Request) => Promise<Response>;
+    alias?: string;
+    sourceIds?: string[];
+  } = {},
 ) {
   const nodes = new Map<string, TenantObjectSupervisorDO>();
   const stores = new Map<string, Map<string, unknown>>();
@@ -26,6 +34,8 @@ function cluster(
   const setAlarm = vi.fn();
   const deleteAlarm = vi.fn();
   const sourceFetch = vi.fn(options.sourceFetch ?? (async () => Response.json({ ok: true, hexId })));
+  const isImportedObjectAbsent = vi.fn(async (_app: string, _class: string, id: string) => !options.sourceIds!.includes(id));
+  const facetValues = new Map<string, unknown>();
   const markerRead = vi.fn(async (_key: string) => options.marker ? {} : null);
   const kvPut = vi.fn((id: string, key: string, value: unknown) => stores.get(id)!.set(key, value));
   const namespace: { idFromName(key: string): string; get(key: string): TenantObjectSupervisorDO } = {
@@ -38,6 +48,7 @@ function cluster(
         store.set('__chiridion_meta:identity', identity(objectId, options.appInstanceId));
         stores.set(objectId, store);
         const ctx = {
+          id: { equals: (other: string) => other === key },
           waitUntil: () => {},
           storage: {
             kv: {
@@ -54,7 +65,9 @@ function cluster(
           ctx: { value: ctx },
           env: { value: {
             TENANT_DO_SUPERVISOR: namespace,
-            APP_KV: { get: async () => null },
+            APP_KV: { get: async (key: string) => key === `do_alias:${appId}:${className}:${hexId}` ? options.alias ?? null : null },
+            MAIN_APP_BROKER: options.sourceIds ? { isImportedObjectAbsent } : undefined,
+            DO_RPC_CAPABILITY_KEY: 'test-capability-key',
             R2_BUCKET: { get: markerRead },
             DISPATCHER: { get: () => ({ fetch: sourceFetch }) },
             MIGRATION_HMAC_SECRET: 'read-only-lookup-secret',
@@ -67,7 +80,12 @@ function cluster(
             run: (facet: unknown) => unknown,
           ) => run({
             fetch: async () => { fetched.push(objectId); return Response.json({ objectId }); },
-            __chiridionCallMethod: async () => { called.push(objectId); return { objectId }; },
+            __chiridionCallMethod: async (method: string, args: unknown[]) => {
+              called.push(objectId);
+              if (method === 'writeValue') facetValues.set(objectId, args[0]);
+              if (method === 'readValue') return facetValues.get(objectId) ?? null;
+              return { objectId };
+            },
             __chiridionRunAlarm: async () => { alarmed.push(objectId); },
             __chiridionFlushMetrics: async () => ({ rowsRead: 0, rowsWritten: options.rowsWritten ?? 0, dbSizeBytes: 0, trips: 0 }),
           }) },
@@ -79,7 +97,7 @@ function cluster(
   };
   return {
     node: (id: string) => namespace.get(identity(id, options.appInstanceId).supervisorKey),
-    fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch, markerRead, kvPut, namespace,
+    fetched, called, alarmed, stores, setAlarm, deleteAlarm, sourceFetch, markerRead, kvPut, namespace, isImportedObjectAbsent,
   };
 }
 
@@ -154,6 +172,87 @@ describe('persisted Dynamic Worker facet addresses', () => {
     expect(await crypto.subtle.verify('HMAC', key, bytes, new TextEncoder().encode(`${timestamp}:/__migrate/resolve-id`))).toBe(true);
     expect(c.stores.get(namedId)?.has(routeKey)).toBe(false);
     expect(c.stores.get(namedId)?.has('__chiridion_meta:migration')).toBe(false);
+  });
+
+  it('starts a never-used name empty on its own facet and remembers it for HTTP, RPC and alarms', async () => {
+    const c = cluster({}, { marker: true, sourceIds: ['b'.repeat(64)] });
+    const node = c.node(namedId);
+    await expect(node.rpcCall(identity(namedId), 'readValue', [])).resolves.toBeNull();
+    expect(c.stores.get(namedId)?.get(migrationKey)).toEqual({ status: 'native' });
+    await node.rpcCall(identity(namedId), 'writeValue', ['saved']);
+    expect(await (await node.fetch(request(namedId))).json()).toEqual({ objectId: namedId });
+    await expect(node.rpcCall(identity(namedId), 'readValue', [])).resolves.toBe('saved');
+    await node.alarm();
+    expect(c.called).toEqual([namedId, namedId, namedId]);
+    expect(c.alarmed).toEqual([namedId]);
+    expect(c.sourceFetch).toHaveBeenCalledOnce();
+    expect(new URL(c.sourceFetch.mock.calls[0]![0].url).pathname).toBe('/__migrate/resolve-id');
+    expect(c.isImportedObjectAbsent).toHaveBeenCalledOnce();
+    expect(c.isImportedObjectAbsent).toHaveBeenCalledWith(appId, className, hexId, expect.any(String));
+    expect(c.setAlarm).not.toHaveBeenCalled();
+    expect(c.deleteAlarm).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unmigrated source object without booting or scheduling an empty facet', async () => {
+    const c = cluster({}, { marker: true, sourceIds: [hexId] });
+    const node = c.node(namedId);
+    await expect(node.fetch(request(namedId))).rejects.toThrow('no completed');
+    await expect(node.rpcCall(identity(namedId), 'read', [])).rejects.toThrow('no completed');
+    expect(c.isImportedObjectAbsent).toHaveBeenCalledWith(appId, className, hexId, expect.any(String));
+    expect(c.stores.get(namedId)?.has(migrationKey)).toBe(false);
+    expect(c.fetched).toEqual([]);
+    expect(c.called).toEqual([]);
+    expect(c.setAlarm).not.toHaveBeenCalled();
+    expect(c.deleteAlarm).not.toHaveBeenCalled();
+  });
+
+  it('serves a migrated bare-name alias without needing the inventory', async () => {
+    const c = cluster({ [bareId]: { [migrationKey]: { status: 'migrated', legacyHexId: hexId } } },
+      { marker: true, alias: bareId, sourceIds: [hexId] });
+    expect(await (await c.node(namedId).fetch(request(namedId))).json()).toEqual({ objectId: bareId });
+    expect(c.isImportedObjectAbsent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { address: namedId, metadata: { [migrationKey]: { status: 'in_progress' } } },
+    { address: hexId, metadata: { [migrationKey]: { status: 'in_progress' } } },
+    { address: hexId, metadata: { '__chiridion_migration_checkpoint': { tableIndex: 1 } } },
+    { address: hexId, metadata: { [coordinatorKey]: { objectId: bareId } } },
+    { address: hexId, metadata: { '__chiridion_meta:tenant_served': true } },
+    { address: bareId, metadata: { '__chiridion_migration_checkpoint': { tableIndex: 1 } } },
+    { address: bareId, metadata: { [migrationKey]: { status: 'migrated', legacyHexId: hexId } } },
+    { address: bareId, metadata: {}, alias: bareId },
+  ])('never creates a native name over an existing claim or unfinished import ($address, $metadata)', async ({ address, metadata, alias }) => {
+    const c = cluster({ [address]: metadata }, { marker: true, sourceIds: [], alias });
+    await expect(c.node(namedId).rpcCall(identity(namedId), 'read', [])).rejects.toThrow(/no completed|incomplete/);
+    expect(c.stores.get(namedId)?.get(migrationKey)).not.toEqual({ status: 'native' });
+    expect(c.called).toEqual([]);
+  });
+
+  it('does not claim a new name from an alarm or a trimmed HTTP identity', async () => {
+    const c = cluster({}, { marker: true, sourceIds: [] });
+    const node = c.node(namedId);
+    await expect(node.alarm()).rejects.toThrow('no completed');
+    await expect(node.setFacetAlarm(Date.now() + 1000)).rejects.toThrow('no completed');
+    await expect(node.deleteFacetAlarm()).rejects.toThrow('no completed');
+    const spaced = namedId + ' ';
+    await expect(c.node(spaced).fetch(request(spaced))).rejects.toThrow('no completed');
+    expect(c.isImportedObjectAbsent).not.toHaveBeenCalled();
+    expect(c.alarmed).toEqual([]);
+    expect(c.setAlarm).not.toHaveBeenCalled();
+    expect(c.deleteAlarm).not.toHaveBeenCalled();
+    expect(c.kvPut).not.toHaveBeenCalled();
+  });
+
+  it('converges on one native facet when two requests first open the same name', async () => {
+    const c = cluster({}, { marker: true, sourceIds: [] });
+    const node = c.node(namedId);
+    const [response, value] = await Promise.all([
+      node.fetch(request(namedId)), node.rpcCall(identity(namedId), 'read', []),
+    ]);
+    expect(await response.json()).toEqual({ objectId: namedId });
+    expect(value).toEqual({ objectId: namedId });
+    expect(c.kvPut.mock.calls.filter(([, key]) => key === migrationKey)).toEqual([[namedId, migrationKey, { status: 'native' }]]);
   });
 
   it('retries a transient marker read failure before serving the completed facet', async () => {

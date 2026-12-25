@@ -20,6 +20,7 @@
 import { assertDoRpcCapability, mintDoRpcCapability, type DoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { verifyAppAgentToolCall, type AppAgentToolCall } from './agent-runtime/app-agent-tool-verifier';
+import { isImportedObjectAbsent } from './imported-object-inventory';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { needsIntegrationTokenRefresh } from './integration-token-refresh.js';
 import { buildIntegrationEnvVars, getIntegrationEnvVarPrefix } from './legacy-integration-env.js';
@@ -272,6 +273,12 @@ export async function invokeBrokeredVirtualService(
 }
 
 export class DynamicServiceBroker extends WorkerEntrypoint<Env> {
+  // Keep account credentials and namespace inventories out of the dispatcher and tenant bindings.
+  async isImportedObjectAbsent(appId: string, className: string, hexId: string, capability: DoRpcCapability) {
+    await assertDoRpcCapability(this.env, 'DynamicServiceBroker.isImportedObjectAbsent', capability);
+    return isImportedObjectAbsent(this.env, appId, className, hexId);
+  }
+
   // Only the dispatcher can supply the app and org resolved from its registry.
   async verifyAppAgentToolCall(call: AppAgentToolCall) {
     return verifyAppAgentToolCall(this.env, call);

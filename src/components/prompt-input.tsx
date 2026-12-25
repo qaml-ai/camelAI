@@ -386,6 +386,11 @@ export function PromptInput({
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (isComposing || e.nativeEvent.isComposing) return;
+    // A held Enter can outlast acknowledgement and turn Send into Stop.
+    if (e.key === 'Enter' && !e.shiftKey && e.repeat) {
+      e.preventDefault();
+      return;
+    }
     if (activeSlashItem && slashTrigger) {
       if (e.key === 'Escape') {
         e.preventDefault();

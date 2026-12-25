@@ -2826,7 +2826,7 @@ function ChatBody({
           // rejection (sendMessage reports those as a resolved status). The
           // server may already have accepted the message and lost only the RPC
           // response, so keep the same clientMessageId queued and retransmit it
-          // after reconnect. ChatThreadDO durably deduplicates/re-acks that id.
+          // after reconnect. The runtime deduplicates that id.
           //
           // The transport can still report OPEN here (a parked stream does by
           // design). Force a fresh stream so the normal onOpen queue flush runs
@@ -4361,10 +4361,6 @@ function ChatBody({
     }
 
     const wasSentDuringStreaming = assistantTurnActive;
-    const clientMessageId = `client_${Date.now()}_${Math.random()
-      .toString(36)
-      .slice(2, 10)}`;
-
     const shouldIncludeAttachmentRefs =
       !opts?.skipAttachmentRefs && !opts?.contentOverride;
     let finalContent: string;
@@ -4376,6 +4372,22 @@ function ChatBody({
       showChatError(error);
       return false;
     }
+
+    // The composer stays populated until acknowledgement. Check the synchronous
+    // tab-local queue before minting a new id, including attachment references.
+    // Reconnect retries bypass this path and reuse the original id.
+    if (pendingMessagesRef.current.some(message =>
+      message.thread_id === threadId &&
+      message.role === "user" &&
+      message.content === finalContent &&
+      !isPendingMessageAccepted(message.clientMessageId ?? message.id)
+    )) {
+      return false;
+    }
+
+    const clientMessageId = `client_${Date.now()}_${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
 
     if (!opts?.preserveDraft && !opts?.contentOverride) {
       preserveDraftForDelivery(

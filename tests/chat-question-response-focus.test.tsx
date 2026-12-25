@@ -7,7 +7,7 @@ import {
   it,
   vi,
 } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { MemoryRouter } from "react-router";
@@ -469,6 +469,48 @@ describe("Chat AskUserQuestion composer focus", () => {
     await waitFor(() => {
       expect(screen.getByLabelText("Prompt")).toHaveFocus();
     });
+  });
+
+  it("submits a pending draft once, allowing steering and a later identical send", async () => {
+    render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} />);
+    const agent = getMainAgent();
+    act(() => agent.emitOpen());
+    let accept!: (result: unknown) => void;
+    const pending = new Promise(resolve => { accept = resolve; });
+    agent.call.mockImplementation(() => pending);
+    const prompt = screen.getByLabelText("Prompt");
+    const submit = () => fireEvent.submit(prompt.closest("form")!);
+    const draft = (value: string) => fireEvent.change(prompt, { target: { value } });
+    const sends = () => agent.call.mock.calls.filter(([method]) => method === "sendMessage");
+
+    draft("update");
+    for (let i = 0; i < 27; i++) submit();
+    expect(sends()).toHaveLength(1);
+    expect(prompt).toHaveValue("update");
+    draft("change direction");
+    submit();
+    expect(sends()).toHaveLength(2);
+    await act(async () => accept({ status: "accepted" }));
+    expect(prompt).toHaveValue("");
+    draft("update");
+    await act(async () => { submit(); });
+    expect(sends().map(([, args]) => args![0])).toEqual(["update", "change direction", "update"]);
+    expect(new Set(sends().map(([, args]) => args![1])).size).toBe(3);
+  });
+
+  it("queues one offline submit even when another tab has the same text pending", async () => {
+    render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} />);
+    const agent = getMainAgent();
+    agent.call.mockResolvedValue({ status: "accepted" });
+    writeDeliveryDraft("user-1", "ws-1", "thread-1", "peer", "same", []);
+    const prompt = screen.getByLabelText("Prompt");
+    fireEvent.change(prompt, { target: { value: "same" } });
+    fireEvent.submit(prompt.closest("form")!);
+    fireEvent.submit(prompt.closest("form")!);
+    expect(agent.call).not.toHaveBeenCalled();
+    await act(async () => agent.emitOpen());
+    expect(agent.call).toHaveBeenCalledOnce();
+    expect(agent.call.mock.calls[0]?.[1]).toEqual(["same", expect.stringMatching(/^client_/)]);
   });
 
   it("reconnects and retransmits an unacknowledged send instead of restoring it as failed", async () => {

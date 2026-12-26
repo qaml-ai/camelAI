@@ -27,7 +27,7 @@ import { normalizeGlobalProjectId } from "./project-vm-protocol";
 import { getPreferredAppUrl } from "../../../src/lib/app-url";
 import { isMissingRpcMethod } from "../../../src/lib/missing-rpc-method";
 import { deleteDeployedAppRuntime } from "../../../src/lib/deployed-app-delete.server";
-import { findConnectionMethodEntry, getConnection, invokeConnectionMethod, listConnectionMethods, listConnections, listConnectionTools, testConnectionMethodEntry, verifyConnection } from "./connections-runtime";
+import { ConnectionLookupError, findConnectionMethodEntry, getConnection, invokeConnectionMethod, listConnectionMethods, listConnections, listConnectionTools, testConnectionMethodEntry, verifyConnection } from "./connections-runtime";
 import { createPatch } from "diff";
 import { sha256Hex } from "./sha256";
 import { confirmDestructiveAction, DESTRUCTIVE_CONFIRM_LABEL } from "./confirmed-destructive-action";
@@ -1484,7 +1484,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
   ),
   codeModeTool(
     "connections_tools",
-    "List MCP-backed tools for a workspace connection. Supply connection (id, name or type) or one matching alias.",
+    "List MCP-backed tools for a workspace connection. Supply connection (id, name, alias, @slug or type) or one matching alias.",
     Type.Object({
       connection: Type.Optional(Type.String()),
       connection_id: Type.Optional(Type.String({ description: "Alias for connection." })),
@@ -1544,7 +1544,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "connections_query",
     "Run a SQL query against a database/warehouse workspace connection (the connection's `query` method; read-only where the adapter enforces it). Find the connection name with connections_list or connections_find first. Arguments: { connection, query, ...extra method inputs }.",
     Type.Object({
-      connection: Type.String({ description: "Connection alias, id, or name." }),
+      connection: Type.String({ description: "Connection alias, id, name, or @slug." }),
       query: Type.String({ description: "SQL text in the connection's dialect." }),
     }, { additionalProperties: true }),
     {
@@ -1556,7 +1556,7 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     "connections_invoke",
     "Call one method of a workspace connection, exactly like connections[alias][method](input) in js_exec. List method names and input schemas with connections_find or connections_methods. Custom API connections expose `fetch`, which injects the stored credentials: input { input: '/path or URL', init: { method?, headers?, body? } }. Arguments: { connection, method, input? }. Use `method` or its alias `tool`. If supplied together, they must match.",
     Type.Object({
-      connection: Type.String({ description: "Connection alias, id, or name." }),
+      connection: Type.String({ description: "Connection alias, id, name, or @slug." }),
       method: Type.Optional(Type.String({ description: "Method name or MCP tool name from the connection's method catalog." })),
       tool: Type.Optional(Type.String({ description: "Alias for method, e.g. a tool name from connections_tools." })),
       account_id: Type.Optional(Type.Union([Type.String(), Type.Number()], {
@@ -2409,7 +2409,7 @@ class CodeModeToolsExecutor {
         ? binding.connectionQuery(args)
         : aliasedString(args, "query", "connection");
       if (!query) throw new Error("query is required");
-      return findConnectionMethodEntry(binding.env, binding.connectionsContext, query, { allowMention: true });
+      return findConnectionMethodEntry(binding.env, binding.connectionsContext, query);
     },
     connections_test: (binding, args) =>
       testConnectionMethodEntry(binding.env, binding.connectionsContext, binding.connectionQuery(args)),
@@ -3660,9 +3660,14 @@ class CodeModeToolsExecutor {
       }
       return { ok: true, data };
     } catch (error) {
-      const message = error instanceof Error && error.message ? error.message : String(error);
-      this.recordCodeModeToolCall(name, startedAtMs, false, message, undefined);
-      this.recordCodeModeToolFailure(name, message, error, "throw");
+      // Workspace connection names and IDs are recovery hints for the caller only.
+      const diagnostic = error instanceof ConnectionLookupError
+        ? new Error(`Connection lookup failed (status ${error.status})`)
+        : error;
+      const detail = diagnostic instanceof Error && diagnostic.message ? diagnostic.message : String(diagnostic);
+      this.recordCodeModeToolCall(name, startedAtMs, false, detail, undefined);
+      this.recordCodeModeToolFailure(name, detail, diagnostic, "throw");
+      const message = error instanceof ConnectionLookupError ? error.toolMessage : detail;
       return { ok: false, error: { tool: name, message, origin: "tool" } };
     }
   }
@@ -5015,7 +5020,7 @@ class CodeModeToolsExecutor {
     const connection = typeof args.connection === "string" ? args.connection.trim() : "";
     if (!connection) throw new Error("connection is required");
 
-    const entry = await findConnectionMethodEntry(this.env, this.connectionsContext, connection);
+    const entry = await findConnectionMethodEntry(this.env, this.connectionsContext, connection, { exactOnly: true });
     const summary = entry.connection;
     const error = await this.authorizeConnectionManagement();
     if (error) return { success: false, error };

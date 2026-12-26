@@ -158,6 +158,23 @@ describe("agent MCP", () => {
     }
   });
 
+  it("advertises total call budgets only for sandbox analysis commands", async () => {
+    const { handler } = setup();
+    const response = await handler(await rt.request(MCP_URL, { jsonrpc: "2.0", id: 1, method: "tools/list" }, ALICE));
+    const body = await response.json() as { result: { tools: Array<{ name: string; _meta: Record<string, unknown> }> } };
+    const key = "agent-runtime/timeoutMs";
+    expect(Object.fromEntries(body.result.tools
+      .filter(tool => Object.hasOwn(tool._meta, key))
+      .map(tool => [tool.name, tool._meta[key]]))).toEqual({
+      run_code: 540_000,
+      inspect_archive: 540_000,
+      analysis_exec: 1_020_000,
+      extract_archive: 1_020_000,
+      run_notebook: 1_020_000,
+      add_python_dependency: 960_000,
+    });
+  });
+
   it("lists the served tools with JSON schemas", async () => {
     const { handler } = setup();
     const response = await handler(await rt.request(MCP_URL, { jsonrpc: "2.0", id: 1, method: "tools/list" }, ALICE));

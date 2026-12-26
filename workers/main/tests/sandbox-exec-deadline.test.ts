@@ -318,6 +318,16 @@ function analysisToolFake(binding: Record<string, unknown>) {
 }
 
 describe('analysis tools under a client-side deadline', () => {
+  it('uses only numeric timeoutMs for the analysis_exec command budget', async () => {
+    const exec = vi.fn(async () => ({ ok: true }));
+    const { fake } = analysisToolFake({ exec });
+    const args = { command: 'true', timeout_ms: 900_000, timeout: 900_000 };
+    await fake.callTool('analysis_exec', args);
+    await fake.callTool('analysis_exec', { ...args, timeoutMs: 600_000 });
+    expect(exec).toHaveBeenNthCalledWith(1, expect.objectContaining({ timeoutMs: undefined }));
+    expect(exec).toHaveBeenNthCalledWith(2, expect.objectContaining({ timeoutMs: 600_000 }));
+  });
+
   it('abandons a hung analysis_exec at its declared budget, not at the 20-minute ceiling', async () => {
     vi.useFakeTimers();
     // The container took the command and never answered — the prod shape.

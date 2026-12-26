@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Check } from 'typebox/value';
 import { encryptCredentials } from '../../../src/lib/integration-crypto';
 import { __testing } from '../src/code-mode-tools';
+import { applyMentionContext } from '../src/mention-context';
 import { agentMcpTools } from '../src/routes/agent-mcp';
 import {
   callConnectionTool,
@@ -157,6 +158,129 @@ describe('connections runtime', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  const hello = integration({
+    id: '8be05693-745e-4aa5-a8e7-eb1849acfe60', name: 'hello.cv', integration_type: 'postgres',
+    category: 'databases', config: '{"host":"db.example.com","database":"appdb","ssl_mode":"require"}',
+  });
+  const clarity = integration({
+    id: 'b37ce79e-fa1e-4165-9435-ad7c04fc8ee4', name: 'ms-clarity (ola.cv)', integration_type: 'other',
+    config: '{"display_name":"private-config"}', credentials_encrypted: 'private-credentials',
+  });
+  const lookupRecords = [
+    hello, clarity,
+    integration({ id: '1788155d-72c6-4b1c-9501-b8ee89a10e05', name: 'ms-clarity (hello.cv)', integration_type: 'other' }),
+    integration({ id: 'registry-id', name: 'registry', integration_type: 'postgres' }),
+    integration({ id: 'chatwoot-id', name: 'Chatwoot', integration_type: 'other' }),
+    integration({ id: 'mixpanel-id', name: 'mixpanel (hello.cv)', integration_type: 'mixpanel' }),
+  ];
+
+  it('round-trips every connection the chat prompt lists, including non-database kinds', async () => {
+    const integrations = [
+      ...lookupRecords,
+      ...[
+        ['remote_mcp', 'fathom'], ['other', 'buffer'], ['remote_mcp', 'notion'],
+        ['remote_mcp', 'Granola'], ['google_analytics', 'GA (hello.cv)'],
+        ['google_analytics', 'GA (ola.cv)'], ['google_analytics', 'GA (hello.cv profiles)'],
+        ['remote_mcp', 'customer.io'], ['stripe', 'OLACV Stripe'], ['postgres', 'OIa.cv'],
+      ].map(([integration_type, name], index) => integration({ integration_type, name, id: `extra-${index}` })),
+    ];
+    const { content } = applyMentionContext('@hello_cv', { integrations, projects: [] });
+    expect(content).toContain(`@hello_cv ⟦ref: postgres "hello.cv" id=${hello.id}⟧`);
+    const entries = [...content.matchAll(/^- (@\S+) — .* \(connection id: ([^)]+)\)$/gm)];
+    expect(entries).toHaveLength(16);
+    for (const [, mention, id] of entries) {
+      expect((await getConnection(envWith(integrations), context, mention!)).id).toBe(id);
+    }
+  });
+
+  it('returns recovery hints in the agent envelope without logging the connection inventory', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const executor = new __testing.CodeModeToolsExecutor(envWith(lookupRecords) as never, { props: context } as never);
+    for (const query of ['missing', 'postgres', { name: 'missing', config: 'private-query' }]) {
+      const result = await executor.callToolEnvelope('connections_find', { query });
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('@hello_cv') } });
+      expect(JSON.stringify(result)).not.toContain('private-');
+    }
+    expect(log).toHaveBeenCalled();
+    expect(JSON.stringify(log.mock.calls)).not.toContain(hello.id);
+  });
+
+  it('keeps object filters conjunctive and deletion exact-only', async () => {
+    const env = envWith(lookupRecords);
+    await expect(findConnectionMethodEntry(env, context, { name: '@hello_cv', type: 'postgres' }))
+      .resolves.toMatchObject({ connection: { id: hello.id } });
+    await expect(findConnectionMethodEntry(env, context, { name: '@hello_cv', type: 'other' }))
+      .rejects.toMatchObject({ status: 404 });
+    await expect(findConnectionMethodEntry(env, context, 'hello_cv', { exactOnly: true }))
+      .rejects.toMatchObject({ status: 404 });
+  });
+
+  it.each([
+    [hello, ['hello.cv', '@hello.cv', '@hello_cv', 'hello_cv', 'postgresHelloCv', hello.id]],
+    [clarity, ['ms-clarity (ola.cv)', '@ms_clarity_ola_cv', 'ms_clarity_ola_cv', 'ms clarity ola cv', '@ms-clarity (ola.cv)']],
+  ] as const)('resolves prompt references for $name through find and get', async (record, queries) => {
+    const env = envWith(lookupRecords);
+    for (const query of queries) {
+      expect((await findConnectionMethodEntry(env, context, query)).connection.id).toBe(record.id);
+      expect((await getConnection(env, context, query)).id).toBe(record.id);
+    }
+  });
+
+  it('uses prompt collision numbering independently of catalog order', async () => {
+    const newer = integration({ ...hello, id: 'second', name: 'Hello CV', created_at: 2 });
+    const env = envWith([newer, hello]);
+    await expect(getConnection(env, context, '@hello_cv')).rejects.toMatchObject({ status: 409 });
+    expect((await getConnection(env, context, '@hello_cv-2')).id).toBe(newer.id);
+    expect((await findConnectionMethodEntry(env, context, 'hello_cv-2')).connection.id).toBe(newer.id);
+    expect((await getConnection(env, context, 'hello.cv')).id).toBe(hello.id);
+  });
+
+  it('uses generated aliases and exact names before partial matches', async () => {
+    const env = envWith([...lookupRecords, integration({ id: 'exact', name: 'ms-clarity' })]);
+    for (const [query, id] of Object.entries({ postgresRegistry: 'registry-id', otherChatwoot: 'chatwoot-id', 'ms-clarity': 'exact' })) {
+      expect((await getConnection(env, context, query)).id).toBe(id);
+      expect((await findConnectionMethodEntry(env, context, query)).connection.id).toBe(id);
+    }
+  });
+
+  it('includes only candidates on ambiguity and all safe references on misses', async () => {
+    const env = envWith(lookupRecords);
+    for (const lookup of [getConnection, findConnectionMethodEntry]) {
+      for (const [query, status] of [['ms-clarity', 409], ['missing', 404]] as const) {
+        const error = await lookup(env, context, query).catch((e: Error) => e);
+        expect(error).toMatchObject({ status });
+        const message = (error as Error).message;
+        expect(message).toContain('@ms_clarity_ola_cv');
+        expect(message).toContain('@ms_clarity_hello_cv');
+        expect(message).not.toContain('private-');
+        if (status === 409) expect(message).not.toContain(hello.id);
+        else for (const record of lookupRecords) {
+          expect(message).toContain(record.name);
+          expect(message).toContain(record.id);
+        }
+      }
+    }
+  });
+
+  it('dispatches mentions through tools, query, invoke, test and verify', async () => {
+    const fake = fakeDbQueryContainerNamespace(() => ({
+      ok: true, rows: [{ ok: 1 }], fields: [{ name: 'ok' }], rowCount: 1, truncated: false, durationMs: 1,
+    }));
+    const env = envWith([{
+      ...hello, credentials_encrypted: await encryptedCredentials({ username: 'app', password: 'secret' }),
+    }], undefined, undefined, { DB_QUERY_SANDBOX: fake.namespace as never });
+    const executor = new __testing.CodeModeToolsExecutor(env as never, { props: context } as never);
+    const connection = '@hello_cv';
+    const input = { query: 'SELECT 1 AS ok' };
+    await executor.callTool('connections_query', { connection, ...input });
+    await executor.callTool('connections_invoke', { connection: 'hello_cv', method: 'query', input });
+    await executor.callTool('connections_test', { query: connection });
+    await executor.callTool('connections_verify', { query: connection });
+    expect(fake.calls).toHaveLength(4);
+    await expect(executor.callTool('connections_tools', { connection: 'postgresHelloCv' }))
+      .resolves.toContainEqual(expect.objectContaining({ name: 'execute_sql_readonly' }));
   });
 
   it('publishes and dispatches connection lookup aliases without guessing a SQL target', async () => {

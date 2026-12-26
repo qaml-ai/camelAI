@@ -2,7 +2,7 @@ import { mintDoRpcCapability } from '../../../src/lib/do-rpc-capability';
 import { stripAuthScheme } from '../../../src/lib/integration-token';
 import { decryptCredentials } from '../../../src/lib/integration-crypto';
 import { getIntegrationDefinition } from '../../../src/lib/integration-registry';
-import { slug } from '../../../src/lib/mentions';
+import { buildSlugMap, slug } from '../../../src/lib/mentions';
 import {
   getConnectionContract,
   type ConnectionContract,
@@ -871,7 +871,7 @@ function toIdentifier(value: string, fallback: string): string {
   return /^[A-Za-z_$]/.test(identifier) ? identifier : `${fallback}${identifier}`;
 }
 
-function connectionAlias(connection: ConnectionSummary, used: Set<string>): string {
+function connectionAlias(connection: Pick<ConnectionSummary, 'type' | 'name'>, used: Set<string>): string {
   const base = toIdentifier(`${connection.type} ${connection.name}`, 'connection');
   let candidate = base;
   let index = 2;
@@ -1023,45 +1023,133 @@ function virtualChannelMethods(connection: ConnectionSummary): ConnectionMethodS
   return [];
 }
 
-export function resolveIntegration(records: WorkspaceIntegrationRecord[], query: string):
-  | { ok: true; record: WorkspaceIntegrationRecord }
-  | { ok: false; status: number; error: string; matches?: Record<string, string>[] } {
-  const normalized = query.trim().toLowerCase();
-  if (!normalized) {
+function connectionReferences(records: WorkspaceIntegrationRecord[]) {
+  // Connections precede projects in buildSlugMap, so projects cannot change these handles.
+  const mentions = buildSlugMap(records.map(({ id, name, created_at, integration_type }) => ({
+    kind: 'connection' as const, id, name, created_at, integration_type,
+  })));
+  const handles = new Map(Array.from(mentions, ([handle, item]) => [item.id, handle]));
+  const used = new Set<string>();
+  return records.map(record => ({
+    record,
+    alias: connectionAlias({ type: record.integration_type, name: record.name }, used),
+    handle: handles.get(record.id),
+    base: slug(record.name),
+  }));
+}
+
+type ConnectionReference = ReturnType<typeof connectionReferences>[number];
+
+function matchReferences(
+  refs: ConnectionReference[],
+  query: ConnectionFindQuery,
+  exactOnly: boolean,
+): ConnectionReference[] {
+  if (typeof query !== 'string') {
+    const id = query.id?.trim().toLowerCase();
+    const alias = query.alias?.trim().toLowerCase();
+    const type = query.type?.trim().toLowerCase();
+    const name = query.name?.trim().toLowerCase();
+    const filtered = refs.filter(ref =>
+      (!id || ref.record.id.toLowerCase() === id) &&
+      (!alias || ref.alias.toLowerCase() === alias) &&
+      (!type || ref.record.integration_type.toLowerCase() === type)
+    );
+    if (!name) return filtered;
+    const exact = filtered.filter(ref => ref.record.name.toLowerCase() === name);
+    return exact.length ? exact : matchNames(filtered, name);
+  }
+
+  const key = query.trim().toLowerCase();
+  // Destructive operations must retain the original exact-only ambiguity checks.
+  if (exactOnly) return refs.filter(ref =>
+    [ref.record.id, ref.record.name, ref.record.integration_type, ref.alias]
+      .some(value => value.toLowerCase() === key)
+  );
+  const ids = refs.filter(ref => ref.record.id.toLowerCase() === key);
+  if (ids.length) return ids;
+  const exact = refs.filter(ref =>
+    ref.record.name.toLowerCase() === key || ref.alias.toLowerCase() === key
+  );
+  if (exact.length) return exact;
+  const types = refs.filter(ref => ref.record.integration_type.toLowerCase() === key);
+  return matchNames(refs, key, types);
+}
+
+function matchNames(refs: ConnectionReference[], key: string, types: ConnectionReference[] = []) {
+  const text = key.replace(/^@/, '').trim();
+  if (!text) return [];
+  // A shared base slug remains ambiguous. Numbered mentions identify a specific record.
+  const handles = refs.filter(ref => ref.handle === text || ref.base === text);
+  if (handles.length) return handles;
+  const names = refs.filter(ref => ref.record.name.toLowerCase() === text);
+  if (names.length) return names;
+  const normalized = slug(text);
+  if (!normalized) return types;
+  const matches = refs.filter(ref => ref.base === normalized);
+  if (matches.length) return matches;
+  if (types.length) return types;
+  // Only complete leading words, so "ms-clarity" can surface both workspace variants.
+  return refs.filter(ref => ref.base.startsWith(normalized + '_'));
+}
+
+export function resolveIntegration(
+  records: WorkspaceIntegrationRecord[],
+  query: ConnectionFindQuery,
+  exactOnly = false,
+): { ok: true; record: WorkspaceIntegrationRecord; alias: string }
+  | { ok: false; status: number; error: string; toolMessage?: string; matches?: Record<string, string>[] } {
+  if (typeof query === 'string' && !query.trim()) {
     return { ok: false, status: 400, error: 'connection is required' };
   }
-
-  const idMatch = records.find((record) => record.id.toLowerCase() === normalized);
-  if (idMatch) return { ok: true, record: idMatch };
-
-  const nameMatches = records.filter((record) => record.name.toLowerCase() === normalized);
-  if (nameMatches.length === 1) return { ok: true, record: nameMatches[0]! };
-  if (nameMatches.length > 1) {
-    return {
-      ok: false,
-      status: 409,
-      error: `Multiple connected integrations matched "${query}". Retry with an integration id.`,
-      matches: nameMatches.map(compactIntegrationRef),
-    };
+  const refs = connectionReferences(records);
+  const matches = matchReferences(refs, query, exactOnly);
+  if (matches.length === 1) {
+    const { record, alias } = matches[0]!;
+    return { ok: true, record, alias };
   }
 
-  const typeMatches = records.filter((record) => record.integration_type.toLowerCase() === normalized);
-  if (typeMatches.length === 1) return { ok: true, record: typeMatches[0]! };
-  if (typeMatches.length > 1) {
-    return {
-      ok: false,
-      status: 409,
-      error: `Multiple connected integrations matched "${query}". Retry with an integration id.`,
-      matches: typeMatches.map(compactIntegrationRef),
-    };
-  }
-
+  const candidates = matches.length ? matches : refs;
+  const label = typeof query === 'string' ? JSON.stringify(query) : JSON.stringify({
+    id: query.id, alias: query.alias, name: query.name, type: query.type,
+  });
+  const summary = matches.length
+    ? `Multiple connected integrations matched ${label}. Retry with an integration id.`
+    : `No connected integration matched ${label}. Available connections:`;
+  const details = candidates.map(({ record, handle }) =>
+    `- ${handle ? '@' + handle + ' ' : ''}${JSON.stringify(record.name)} (id: ${record.id})`
+  );
+  const toolMessage = [summary, ...details].join('\n');
+  // Preserve the existing type-conflict message for API clients with structured matches.
+  // The agent envelope only carries text and always needs the candidate list.
+  const typeConflict = matches.length > 1 && typeof query === 'string' &&
+    matches.every(({ record }) => record.integration_type.toLowerCase() === query.trim().toLowerCase());
   return {
     ok: false,
-    status: 404,
-    error: `No connected integration matched "${query}"`,
-    matches: records.map(compactIntegrationRef),
+    status: matches.length ? 409 : 404,
+    error: typeConflict ? summary : toolMessage,
+    toolMessage,
+    matches: candidates.map(({ record, alias }) => ({ ...compactIntegrationRef(record), alias })),
   };
+}
+
+export class ConnectionLookupError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly matches?: Record<string, string>[],
+    readonly toolMessage = message,
+  ) {
+    super(message);
+  }
+}
+
+function requireIntegration(records: WorkspaceIntegrationRecord[], query: ConnectionFindQuery, exactOnly = false) {
+  const resolved = resolveIntegration(records, query, exactOnly);
+  if (!resolved.ok) {
+    throw new ConnectionLookupError(resolved.error, resolved.status, resolved.matches, resolved.toolMessage);
+  }
+  return resolved;
 }
 
 export async function getWorkspaceIntegrations(
@@ -1086,14 +1174,8 @@ export async function getConnection(
   connection: string
 ): Promise<ConnectionSummary> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
-  }
-  return summarizeConnection(resolved.record, context);
+  const { record } = requireIntegration(records, connection);
+  return summarizeConnection(record, context);
 }
 
 async function invokeNativeMcpRpc(
@@ -1132,14 +1214,8 @@ export async function listConnectionTools(
   connection: string
 ): Promise<unknown[]> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
-  }
-  if (resolved.record.integration_type === 'slack') {
+  const { record } = requireIntegration(records, connection);
+  if (record.integration_type === 'slack') {
     return SLACK_COMMON_API_METHODS.map((method) => ({
       name: method.tool,
       description: method.description,
@@ -1149,7 +1225,7 @@ export async function listConnectionTools(
       },
     }));
   }
-  const result = await invokeNativeMcpRpc(env, context, resolved.record, 'tools/list');
+  const result = await invokeNativeMcpRpc(env, context, record, 'tools/list');
   const tools = (result as { tools?: unknown[] })?.tools;
   return Array.isArray(tools) ? tools : [];
 }
@@ -1159,112 +1235,61 @@ export async function listConnectionMethods(
   context: ConnectionsContext
 ): Promise<ConnectionMethodCatalogEntry[]> {
   const records = await getWorkspaceIntegrations(env, context);
-  const connections = records.map((record) => summarizeConnection(record, context));
-  const usedAliases = new Set<string>();
-  return Promise.all(connections.map(async (connection) => {
-    const entry: ConnectionMethodCatalogEntry = {
-      alias: connectionAlias(connection, usedAliases),
-      connection,
-      methods: [],
-    };
-    if (!connection.nativeMcp || connection.nativeMcp.brokered === false) {
-      entry.methods = attachMethodExamples(entry.alias, addNormalizedMethodAliases(
-        connection,
-        [
-          ...virtualChannelMethods(connection),
-          ...curatedOperationMethods(connection),
-          ...importedOperationMethods(records.find((record) => record.id === connection.id)!),
-          ...authenticatedFetchMethods(connection),
-        ]
-      ));
-      return entry;
-    }
-    try {
-      const tools = await listConnectionTools(env, context, connection.id);
-      entry.methods = attachMethodExamples(
-        entry.alias,
-        addNormalizedMethodAliases(
-          connection,
-          tools
-            .map(toolToMethod)
-            .filter((method): method is ConnectionMethodSummary => method !== null)
-        )
-      );
-    } catch (error) {
-      entry.error = {
-        message: error instanceof Error ? error.message : String(error),
-        code: (error as { code?: unknown })?.code,
-        data: (error as { data?: unknown })?.data,
-      };
-    }
-    return entry;
-  }));
-}
-
-function compactCatalogEntry(entry: ConnectionMethodCatalogEntry): Record<string, unknown> {
-  return {
-    alias: entry.alias,
-    id: entry.connection.id,
-    type: entry.connection.type,
-    name: entry.connection.name,
-  };
-}
-
-function findCatalogMatches(
-  catalog: ConnectionMethodCatalogEntry[],
-  query: ConnectionFindQuery
-): ConnectionMethodCatalogEntry[] {
-  if (typeof query === 'string') {
-    const normalized = query.trim().toLowerCase();
-    if (!normalized) return [];
-    return catalog.filter((entry) => (
-      entry.alias.toLowerCase() === normalized ||
-      entry.connection.id.toLowerCase() === normalized ||
-      entry.connection.name.toLowerCase() === normalized ||
-      entry.connection.type.toLowerCase() === normalized
-    ));
-  }
-
-  const id = query.id?.trim().toLowerCase();
-  const alias = query.alias?.trim().toLowerCase();
-  const type = query.type?.trim().toLowerCase();
-  const name = query.name?.trim().toLowerCase();
-  return catalog.filter((entry) => (
-    (!id || entry.connection.id.toLowerCase() === id) &&
-    (!alias || entry.alias.toLowerCase() === alias) &&
-    (!type || entry.connection.type.toLowerCase() === type) &&
-    (!name || entry.connection.name.toLowerCase() === name)
+  return Promise.all(connectionReferences(records).map(({ record, alias }) =>
+    connectionMethodEntry(env, context, record, alias)
   ));
+}
+
+async function connectionMethodEntry(
+  env: ConnectionsRuntimeEnv,
+  context: ConnectionsContext,
+  record: WorkspaceIntegrationRecord,
+  alias: string,
+): Promise<ConnectionMethodCatalogEntry> {
+  const connection = summarizeConnection(record, context);
+  const entry: ConnectionMethodCatalogEntry = { alias, connection, methods: [] };
+  if (!connection.nativeMcp || connection.nativeMcp.brokered === false) {
+    entry.methods = attachMethodExamples(entry.alias, addNormalizedMethodAliases(
+      connection,
+      [
+        ...virtualChannelMethods(connection),
+        ...curatedOperationMethods(connection),
+        ...importedOperationMethods(record),
+        ...authenticatedFetchMethods(connection),
+      ]
+    ));
+    return entry;
+  }
+  try {
+    const tools = await listConnectionTools(env, context, connection.id);
+    entry.methods = attachMethodExamples(
+      entry.alias,
+      addNormalizedMethodAliases(
+        connection,
+        tools
+          .map(toolToMethod)
+          .filter((method): method is ConnectionMethodSummary => method !== null)
+      )
+    );
+  } catch (error) {
+    entry.error = {
+      message: error instanceof Error ? error.message : String(error),
+      code: (error as { code?: unknown })?.code,
+      data: (error as { data?: unknown })?.data,
+    };
+  }
+  return entry;
 }
 
 export async function findConnectionMethodEntry(
   env: ConnectionsRuntimeEnv,
   context: ConnectionsContext,
   query: ConnectionFindQuery,
-  options?: { allowMention?: boolean },
+  options?: { exactOnly?: boolean },
 ): Promise<ConnectionMethodCatalogEntry> {
-  const catalog = await listConnectionMethods(env, context);
-  let matches = findCatalogMatches(catalog, query);
-  // Discovery can resolve a unique chat mention. Never guess between colliding
-  // slugs, or change how invoke, test and deletion resolve a connection.
-  if (!matches.length && options?.allowMention && typeof query === 'string' && query.trim().startsWith('@')) {
-    const mention = query.trim().slice(1).toLowerCase();
-    if (mention) matches = catalog.filter(entry => slug(entry.connection.name) === mention);
-  }
-  const label = typeof query === 'string' ? query : JSON.stringify(query);
-  if (matches.length === 0) {
-    throw Object.assign(new Error(`No connected integration matched ${label}`), {
-      status: 404,
-      matches: catalog.map(compactCatalogEntry),
-    });
-  }
-  if (matches.length > 1) {
-    throw Object.assign(new Error(`Multiple connected integrations matched ${label}. Retry with a connection alias or id.`), {
-      status: 409,
-      matches: matches.map(compactCatalogEntry),
-    });
-  }
-  return matches[0]!;
+  const records = await getWorkspaceIntegrations(env, context);
+  const { record, alias } = requireIntegration(records, query, options?.exactOnly);
+  return connectionMethodEntry(env, context, record, alias);
 }
 
 export async function testConnectionMethodEntry(
@@ -1294,7 +1319,7 @@ export async function testConnectionMethodEntry(
       connection: entry.connection,
       method: queryMethod.name,
       result: await invokeConnectionMethod(env, context, {
-        connection: entry.alias,
+        connection: entry.connection.id,
         method: queryMethod.name,
         input: { query: 'SELECT 1 AS ok' },
       }),
@@ -1332,34 +1357,8 @@ export async function verifyConnection(
 ): Promise<ConnectionVerificationResult> {
   const startedAt = Date.now();
   const records = await getWorkspaceIntegrations(env, context);
-  const usedAliases = new Set<string>();
-  const verificationCatalog = records.map((candidate) => {
-    const connection = summarizeConnection(candidate, context);
-    return {
-      alias: connectionAlias(connection, usedAliases),
-      connection,
-      methods: [],
-    } satisfies ConnectionMethodCatalogEntry;
-  });
-  const matches = findCatalogMatches(verificationCatalog, query);
-  const label = typeof query === 'string' ? query : JSON.stringify(query);
-  if (matches.length === 0) {
-    throw Object.assign(new Error(`No connected integration matched ${label}`), {
-      status: 404,
-      matches: verificationCatalog.map(compactCatalogEntry),
-    });
-  }
-  if (matches.length > 1) {
-    throw Object.assign(new Error(`Multiple connected integrations matched ${label}. Retry with a connection alias or id.`), {
-      status: 409,
-      matches: matches.map(compactCatalogEntry),
-    });
-  }
-  const entry = matches[0]!;
-  const record = records.find((candidate) => candidate.id === entry.connection.id);
-  if (!record) {
-    throw Object.assign(new Error('Connection disappeared while it was being verified.'), { status: 404 });
-  }
+  const { record } = requireIntegration(records, query);
+  const connection = summarizeConnection(record, context);
 
   const finish = async (
     status: ConnectionVerificationStatus,
@@ -1371,8 +1370,8 @@ export async function verifyConnection(
     const persisted = await persistConnectionVerification(env, context, record, {
       status,
       message,
-      live: entry.connection.contract.verification.live,
-      strategy: entry.connection.contract.verification.strategy,
+      live: connection.contract.verification.live,
+      strategy: connection.contract.verification.strategy,
       checkedAtMs,
     });
     const effectiveStatus = persisted ? status : 'unknown';
@@ -1383,17 +1382,17 @@ export async function verifyConnection(
       ok: persisted && (status === 'ready' || status === 'configured'),
       status: effectiveStatus,
       checkedAt,
-      live: entry.connection.contract.verification.live,
-      strategy: entry.connection.contract.verification.strategy,
+      live: connection.contract.verification.live,
+      strategy: connection.contract.verification.strategy,
       message: effectiveMessage,
       connection: {
-        ...entry.connection,
+        ...connection,
         verification: {
           status: effectiveStatus,
           message: effectiveMessage,
           checkedAt,
-          live: entry.connection.contract.verification.live,
-          strategy: entry.connection.contract.verification.strategy,
+          live: connection.contract.verification.live,
+          strategy: connection.contract.verification.strategy,
         },
       },
       ...(method ? { method } : {}),
@@ -1426,7 +1425,7 @@ export async function verifyConnection(
   }
 
   try {
-    const strategy = entry.connection.contract.verification.strategy;
+    const strategy = connection.contract.verification.strategy;
     let method: string | undefined;
 
     if (strategy === 'database_query') {
@@ -1510,8 +1509,8 @@ export async function verifyConnection(
 
     await markConnectionAuthStatus(env, context, record, 'connected', '', '');
     return finish(
-      entry.connection.contract.verification.live ? 'ready' : 'configured',
-      entry.connection.contract.verification.live
+      connection.contract.verification.live ? 'ready' : 'configured',
+      connection.contract.verification.live
         ? 'Connection verified successfully.'
         : 'Connection configuration is valid. This adapter does not make a network request during verification.',
       method,
@@ -1750,14 +1749,7 @@ async function callAuthenticatedConnectionFetch(
   options?: { policyVerified?: boolean },
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
-  }
-  const record = resolved.record;
+  const { record } = requireIntegration(records, connection);
   const nativeProvider = NATIVE_HTTP_API_CONNECTIONS[record.integration_type];
   if (record.integration_type !== 'other' && !nativeProvider) {
     throw Object.assign(new Error(`Connection "${record.name}" does not support authenticated fetch.`), { status: 400 });
@@ -1918,14 +1910,7 @@ async function callImportedIntegrationOperation(
   accountAliases?: OperationAccountAliases,
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
-  }
-  const record = resolved.record;
+  const { record } = requireIntegration(records, connection);
   const definition = parseWorkspaceIntegrationDefinition(record.definition);
   const operation = definition?.operations.find((candidate) => candidate.id === operationId);
   if (!definition || !operation) {
@@ -2037,14 +2022,7 @@ async function callGoogleAnalyticsConnectionTool(
   input: Record<string, unknown>,
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
-  }
-  const record = resolved.record;
+  const { record } = requireIntegration(records, connection);
   try {
     const result = await googleAnalyticsTool(env, record, tool, input);
     if (record.auth_status && record.auth_status !== 'connected') {
@@ -2072,14 +2050,7 @@ async function callSlackConnectionTool(
   input: Record<string, unknown> = {}
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
-  }
-  const record = resolved.record;
+  const { record } = requireIntegration(records, connection);
   if (record.integration_type !== 'slack') {
     throw Object.assign(new Error(`Connection "${record.name}" is not a Slack connection.`), { status: 400 });
   }
@@ -2468,17 +2439,11 @@ export async function callConnectionTool(
   input: Record<string, unknown> = {}
 ): Promise<unknown> {
   const records = await getWorkspaceIntegrations(env, context);
-  const resolved = resolveIntegration(records, connection);
-  if (!resolved.ok) {
-    throw Object.assign(new Error(resolved.error), {
-      status: resolved.status,
-      matches: resolved.matches,
-    });
+  const { record } = requireIntegration(records, connection);
+  if (record.integration_type === 'slack') {
+    return callSlackConnectionTool(env, context, record.id, tool, input);
   }
-  if (resolved.record.integration_type === 'slack') {
-    return callSlackConnectionTool(env, context, resolved.record.id, tool, input);
-  }
-  return invokeNativeMcpRpc(env, context, resolved.record, 'tools/call', {
+  return invokeNativeMcpRpc(env, context, record, 'tools/call', {
     name: tool,
     arguments: input,
   });

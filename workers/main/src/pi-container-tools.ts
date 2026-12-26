@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { normalizeWorkspacePath } from "./workspace-path";
 import type {
   WorkspaceFileStoreLike,
   WorkspaceReadFileResponse,
@@ -142,7 +143,7 @@ export const PI_FIND_PARAMETERS = Type.Object({
   pattern: Type.String({
     description: "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'",
   }),
-  path: Type.Optional(Type.String({ description: "Directory to search in (default: current directory)" })),
+  path: Type.Optional(Type.String({ description: "Directory or file to search (default: current directory)" })),
   limit: Type.Optional(Type.Number({ description: "Maximum number of results (default: 1000)" })),
   ...PI_FILE_LOCATION_PARAMETERS,
 }, { additionalProperties: false });
@@ -187,14 +188,14 @@ export const PI_CONTAINER_TOOL_DEFINITIONS = {
     name: "grep",
     label: "grep",
     description:
-      "Search file contents at a required location: use location='workspace' for loose durable workspace files, or location='project' plus project for DO-backed project source files. R2 search is not supported. Returns matching lines with paths and line numbers by default. Use output_mode for paths or counts per file.",
+      "Search file contents at a required location: use location='workspace' for loose durable workspace files, or location='project' plus project for DO-backed project source files. R2 search is not supported. Returns matching lines with paths and line numbers by default. Use output_mode for paths or counts per file. Paths are relative to the project or workspace root, even for scoped searches.",
     parameters: PI_GREP_PARAMETERS,
   },
   find: {
     name: "find",
     label: "find",
     description:
-      "Search files by glob pattern at a required location: use location='workspace' for loose durable workspace files, or location='project' plus project for DO-backed project source files. R2 search is not supported. Returns matching file paths relative to the search directory.",
+      "Search files by glob pattern at a required location: use location='workspace' for loose durable workspace files, or location='project' plus project for DO-backed project source files. R2 search is not supported. Returns matching file paths relative to the project or workspace root, even for scoped searches.",
     parameters: PI_FIND_PARAMETERS,
   },
 } as const;
@@ -279,11 +280,14 @@ function normalizePath(value: unknown, fallback = CONTAINER_CWD): string {
   return `${CONTAINER_CWD}/${raw}`;
 }
 
-function relativeTo(base: string, target: string): string {
-  const root = base.replace(/\/+$/, "");
-  if (target.startsWith(`${root}/`)) return target.slice(root.length + 1);
-  if (target.startsWith(`${CONTAINER_CWD}/`)) return target.slice(CONTAINER_CWD.length + 1);
-  return target.replace(/^.*\//, "");
+// The DO lists /dir/file even when the tool searched /workspace/dir.
+// Only filtering is scoped to the search directory. Read/edit/write use the root.
+function searchPaths(root: string, target: string) {
+  const displayPath = normalizeWorkspacePath(target).slice(1);
+  const matchPath = displayPath === root
+    ? displayPath.slice(displayPath.lastIndexOf("/") + 1)
+    : displayPath.startsWith(`${root}/`) ? displayPath.slice(root.length + 1) : displayPath;
+  return { displayPath, matchPath };
 }
 
 function imageMime(path: string): string | null {
@@ -603,15 +607,16 @@ export class PiContainerTools {
       limit: 20_000,
     });
     if (!listing.success) throw new Error(listing.error || `Failed to search ${path}`);
+    const root = normalizeWorkspacePath(path).slice(1);
     const matches: string[] = [];
     let lineTruncated = false;
     let skippedLargeFiles = 0;
     const candidates: Array<{ absolutePath: string; displayPath: string }> = [];
     for (const entry of listing.files) {
       if (entry.type !== "file") continue;
-      const displayPath = relativeTo(path, entry.absolutePath).replace(/\\/g, "/");
-      if (displayPath.split("/").some((segment) => GREP_SKIPPED_DIRS.has(segment))) continue;
-      if (globRegex && !globRegex.test(displayPath)) continue;
+      const { displayPath, matchPath } = searchPaths(root, entry.absolutePath);
+      if (matchPath.split("/").some((segment) => GREP_SKIPPED_DIRS.has(segment))) continue;
+      if (globRegex && !globRegex.test(matchPath)) continue;
       if (typeof entry.size === "number" && entry.size > GREP_MAX_FILE_BYTES) {
         skippedLargeFiles += 1;
         continue;
@@ -698,10 +703,12 @@ export class PiContainerTools {
       limit: 20_000,
     });
     if (!listing.success) throw new Error(listing.error || `Failed to find files in ${path}`);
+    const root = normalizeWorkspacePath(path).slice(1);
     const lines = listing.files
       .filter((entry) => entry.type === "file")
-      .map((entry) => relativeTo(path, entry.absolutePath).replace(/\\/g, "/"))
-      .filter((line) => regex.test(line))
+      .map((entry) => searchPaths(root, entry.absolutePath))
+      .filter(({ matchPath }) => regex.test(matchPath))
+      .map(({ displayPath }) => displayPath)
       .slice(0, limit);
     if (lines.length === 0) return result("No files found matching pattern");
     const output = lines.join("\n");
@@ -715,13 +722,19 @@ export class PiContainerTools {
 }
 
 function globToRegex(pattern: string): RegExp {
-  let source = "^";
+  // A slashless glob matches a filename at any depth.
+  let source = pattern.includes("/") ? "^" : "^(?:.*/)?";
   for (let i = 0; i < pattern.length; i += 1) {
     const char = pattern[i];
     const next = pattern[i + 1];
     if (char === "*" && next === "*") {
-      source += ".*";
-      i += 1;
+      if (pattern[i + 2] === "/") {
+        source += "(?:.*/)?";
+        i += 2;
+      } else {
+        source += ".*";
+        i += 1;
+      }
     } else if (char === "*") {
       source += "[^/]*";
     } else if (char === "?") {

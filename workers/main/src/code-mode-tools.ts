@@ -1142,7 +1142,9 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
     Type.Object({
       project: Type.String(),
       path: Type.String(),
-      timeoutMs: Type.Optional(Type.Number()),
+      timeoutMs: Type.Optional(Type.Number({
+        description: `Command timeout in milliseconds (default ${ANALYSIS_DEFAULT_NOTEBOOK_TIMEOUT_MS}, maximum ${ANALYSIS_MAX_NOTEBOOK_TIMEOUT_MS}). Project transfers have an additional allowance.`,
+      })),
     }),
     {
       category: "analysis",
@@ -1168,7 +1170,9 @@ const CODE_MODE_TOOL_REGISTRY: CodeModeToolRegistration[] = [
       project: Type.Optional(Type.String()),
       cwd: Type.Optional(Type.String()),
       env: Type.Optional(Type.Record(Type.String(), Type.String())),
-      timeoutMs: Type.Optional(Type.Number()),
+      timeoutMs: Type.Optional(Type.Number({
+        description: `Command timeout in milliseconds (default ${ANALYSIS_DEFAULT_EXEC_TIMEOUT_MS}, maximum ${ANALYSIS_MAX_NOTEBOOK_TIMEOUT_MS}). Project transfers have an additional allowance.`,
+      })),
     }),
     {
       category: "analysis",

@@ -15,7 +15,20 @@ import { serveTools, type RuntimeIdentity } from "@camelai/run/server";
 import { InputRequired, type CallToolResult, type ToolContext, type ToolServer } from "@camelai/run";
 import { RUNTIME_TOOL_PREFIX } from "../../../../src/lib/agent-runtime-shared";
 import { errorToObservabilityFields, recordObservabilityEvent } from "../observability.js";
-import { changedToolConfirmation, CODE_MODE_PI_PASSTHROUGH_TOOL_DEFINITIONS, CODE_MODE_TOOL_DEFINITIONS } from "../code-mode-tools.js";
+import {
+  ANALYSIS_DEFAULT_DEP_TIMEOUT_MS,
+  ANALYSIS_DEFAULT_EXEC_TIMEOUT_MS,
+  ANALYSIS_DEFAULT_NOTEBOOK_TIMEOUT_MS,
+  ANALYSIS_NOTEBOOK_VALIDATE_TIMEOUT_MS,
+} from "../analysis-service.js";
+import {
+  ANALYSIS_PROJECT_IO_MAX_OVERHEAD_MS,
+  ANALYSIS_PROJECT_IO_OVERHEAD_MS,
+  changedToolConfirmation,
+  CODE_MODE_PI_PASSTHROUGH_TOOL_DEFINITIONS,
+  CODE_MODE_TOOL_DEFINITIONS,
+} from "../code-mode-tools.js";
+import { SANDBOX_EXEC_DEADLINE_GRACE_MS } from "../sandbox-exec-deadline.js";
 import type { CodeModeToolsProps, DestructiveConfirmation } from "../code-mode-tools.js";
 import type { Env, RouteContext } from "../types.js";
 import { getOrgStub } from "../helpers/stubs.js";
@@ -133,6 +146,31 @@ const DIRECT_FIRST = new Set([
 
 let cachedAgentMcpTools: ReturnType<typeof buildAgentMcpTools> | null = null;
 
+// camelRun takes the larger of this whole-call budget and its allowance for
+// explicit timeoutMs > 300 s. Defaults cover omitted and shorter commands.
+// Match the sandbox deadline plus camelRun's 45 s for setup and reply delivery.
+const MCP_DELIVERY_MARGIN_MS = 45_000;
+
+function analysisTimeoutMeta(name: string) {
+  const margin = SANDBOX_EXEC_DEADLINE_GRACE_MS + MCP_DELIVERY_MARGIN_MS;
+  const project = ANALYSIS_PROJECT_IO_MAX_OVERHEAD_MS + margin;
+  switch (name) {
+    case "run_code":
+    case "inspect_archive":
+      // Scratch calls always use the base allowance, independent of tree size.
+      return { "agent-runtime/timeoutMs": ANALYSIS_DEFAULT_EXEC_TIMEOUT_MS + ANALYSIS_PROJECT_IO_OVERHEAD_MS + margin };
+    case "analysis_exec":
+    case "extract_archive":
+      return { "agent-runtime/timeoutMs": ANALYSIS_DEFAULT_EXEC_TIMEOUT_MS + project };
+    case "run_notebook":
+      return { "agent-runtime/timeoutMs": ANALYSIS_DEFAULT_NOTEBOOK_TIMEOUT_MS + ANALYSIS_NOTEBOOK_VALIDATE_TIMEOUT_MS + project };
+    case "add_python_dependency":
+      return { "agent-runtime/timeoutMs": ANALYSIS_DEFAULT_DEP_TIMEOUT_MS + project };
+    default:
+      return {};
+  }
+}
+
 function buildAgentMcpTools() {
   const served = CODE_MODE_TOOL_DEFINITIONS.filter((definition) => AGENT_MCP_TOOL_NAMES.has(definition.name));
   return [
@@ -148,6 +186,7 @@ function buildAgentMcpTools() {
       // loop gives the model directly (long builds and notebooks among them,
       // which outlast js_exec's 120 s) stay direct too; the rest are for code.
       _meta: {
+        ...analysisTimeoutMeta(definition.name),
         "agent-runtime/exposure": AGENT_MCP_CONFIRMED_TOOL_NAMES.has(definition.name) ||
           definition.name === "prompt_connection_setup" ||
           definition.name === "prompt_app_secrets"

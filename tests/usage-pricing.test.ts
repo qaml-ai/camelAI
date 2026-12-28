@@ -86,7 +86,7 @@ describe("calculateUsageCostUsd", () => {
     );
   });
 
-  it("prices Sonnet 5.5 on every provider id, like Sonnet 5", () => {
+  it("prices Sonnet 5.5 with the current cached input discount", () => {
     for (const id of [
       "claude-sonnet-5-5",
       "anthropic/claude-sonnet-5.5",
@@ -96,10 +96,10 @@ describe("calculateUsageCostUsd", () => {
     ]) {
       expect(lookupPricingOrNull(id)).toEqual(lookupPricing("claude-sonnet-5-5"));
     }
-    expect(lookupPricing("claude-sonnet-5-5")).toEqual(lookupPricing("claude-sonnet-5"));
+    expect(lookupPricing("claude-sonnet-5-5").cacheReadPerToken).toBeCloseTo(0.1e-6, 12);
   });
 
-  it("prices Haiku 5.5 on every provider id at its base price", () => {
+  it("prices Haiku 5.5 on every provider id with its long-context tier", () => {
     for (const id of [
       "claude-haiku-5-5",
       "anthropic/claude-haiku-5.5",
@@ -107,22 +107,20 @@ describe("calculateUsageCostUsd", () => {
       "anthropic.claude-haiku-5-5",
       "global.anthropic.claude-haiku-5-5",
     ]) {
-      expect(lookupPricingOrNull(id)).toEqual({
-        inputPerToken: 0.0000001,
-        outputPerToken: 0.0000005,
-        cacheCreationPerToken: 0.000000125,
-        cacheReadPerToken: 0.00000001,
-      });
+      const pricing = lookupPricingOrNull(id);
+      expect(pricing?.inputPerToken).toBeCloseTo(0.1e-6, 12);
+      expect(pricing?.outputPerToken).toBeCloseTo(0.5e-6, 12);
+      expect(pricing?.cacheCreationPerToken).toBeCloseTo(0.125e-6, 12);
+      expect(pricing?.cacheReadPerToken).toBeCloseTo(0.01e-6, 12);
+      expect(pricing?.tiers?.[0].inputTokensAbove).toBe(100_000);
     }
   });
 
-  it("prices v2's Bedrock inference-profile ids as their bare Bedrock ids", () => {
+  it("prices global Bedrock profiles at the base price", () => {
     for (const [profile, bare] of [
-      ["us.anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5"],
-      ["eu.anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5"],
+      ["global.anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5"],
       ["global.anthropic.claude-sonnet-5-5", "anthropic.claude-sonnet-5-5"],
       ["global.anthropic.claude-haiku-5-5", "anthropic.claude-haiku-5-5"],
-      ["us.anthropic.claude-fable-5-1", "anthropic.claude-fable-5-1"],
       ["global.anthropic.claude-fable-5-1", "anthropic.claude-fable-5-1"],
     ]) {
       expect(lookupPricingOrNull(profile)).not.toBeNull();
@@ -140,11 +138,11 @@ describe("calculateUsageCostUsd", () => {
 
     for (const model of ["glm-5.3", "z-ai/glm-5.3", "camel/z-ai/glm-5.3:nitro"]) {
       expect(lookupPricingOrNull(model)).toEqual({
-        inputPerToken: 0.00000084,
-        outputPerToken: 0.00000264,
-        cacheReadPerToken: 0.000000156,
+        inputPerToken: expect.closeTo(0.00000045, 15),
+        outputPerToken: 0.000002,
+        cacheReadPerToken: 0,
       });
-      expect(calculateUsageCostUsd({ ...usage, model })).toBeCloseTo(3.636);
+      expect(calculateUsageCostUsd({ ...usage, model })).toBeCloseTo(2.45);
     }
     expect(calculateUsageCostUsd({ ...usage, model: "z-ai/glm-5.2" })).toBeCloseTo(5.5);
   });
@@ -172,9 +170,7 @@ describe("calculateUsageCostUsd", () => {
     expect(lookupPricingOrNull("openai.gpt-5.6-sol")).toBe(
       lookupPricing("gpt-5.6-sol"),
     );
-    expect(lookupPricingOrNull("openai.gpt-5.6-terra")).toBe(
-      lookupPricing("gpt-5.6-terra"),
-    );
+    expect(lookupPricingOrNull("openai.gpt-5.6-terra")?.inputPerToken).toBeCloseTo(2.2e-6, 12);
     expect(
       calculateUsageCostUsd({
         model: "gpt-5.6-sol",
@@ -359,8 +355,8 @@ describe("calculateUsageCostUsd", () => {
 });
 
 describe("current model list pricing", () => {
-  const perMillion = (model: string) => {
-    const pricing = lookupPricingOrNull(model);
+  const perMillion = (model: string, at = Date.UTC(2026, 11, 28)) => {
+    const pricing = lookupPricingOrNull(model, at);
     if (!pricing) return null;
     return {
       input: +(pricing.inputPerToken * 1e6).toFixed(6),
@@ -370,28 +366,99 @@ describe("current model list pricing", () => {
     };
   };
 
+  it.each([
+    ["openai-codex/gpt-6.3-astra", 8, 40, 0.4, 10],
+    ["openrouter/openai/gpt-6.2-sol:nitro", 2, 10, 0.1, 2.5],
+    ["openai/gpt-6.1-terra", 1, 5, 0.05, 1.25],
+    ["bedrock-openai-us-east-1/openai.gpt-6.3-astra", 8.8, 44, 0.44, 11],
+    ["openai.gpt-5.6-terra", 2.2, 13.2, 0.22, 2.75],
+    ["bedrock-openai-us-gov-west-1/openai.gpt-5.6-terra", 2.7, 16.2, 0.27, 3.375],
+    ["us.anthropic.claude-opus-5-5", 4.4, 22, 0.22, 5.5],
+    ["eu.anthropic.claude-opus-5-5", 4.4, 22, 0.22, 5.5],
+    ["us.anthropic.claude-fable-5-1", 11, 55, 0.275, 13.75],
+    ["openai.gpt-6.2-sol", 2.2, 11, 0.11, 2.75],
+    ["gpt-6.1-terra-bedrock", 1.1, 5.5, 0.055, 1.375],
+    ["gpt-6-luna-bedrock", 0.11, 0.55, 0.011, 0.1375],
+    ["anthropic/claude-opus-5-6", 4, 20, 0.2, 5],
+    ["openrouter/anthropic/claude-opus-5.6", 4, 20, 0.2, 5],
+    ["amazon-bedrock/us.anthropic.claude-opus-5-6", 4.4, 22, 0.22, 5.5],
+    ["amazon-bedrock/global.anthropic.claude-opus-5-6", 4, 20, 0.2, 5],
+    ["amazon-bedrock/in.anthropic.claude-sonnet-5-6", 2.2, 11, 0.11, 2.75],
+    ["anthropic/claude-sonnet-5.6:nitro", 2, 10, 0.1, 2.5],
+    ["amazon-bedrock/eu.anthropic.claude-fable-5-2", 8.8, 44, 0.22, 11],
+    ["openrouter/anthropic/claude-fable-5.2:nitro", 8, 40, 0.2, 10],
+    ["google/gemini-4-neon", 3, 15, 0.15, 0],
+    ["gemini/gemini-4-carbon", 4, 20, 0.2, 0],
+    ["openrouter/google/gemini-4-hydrogen", 1.5, 7.5, 0.075, 0],
+    ["gemini-helium", 1.5, 7.5, 0.075, 0],
+    ["openrouter/deepseek/deepseek-v4.1-flash-1214", 0.02, 0.1, 0.018, 0],
+    ["moonshotai/kimi-k3.1-pro:nitro", 0.3, 8, 0.15, 0],
+    ["openrouter/moonshotai/kimi-k3.2-flash:nitro", 0.3, 1.2, 0.006, 0],
+    ["openrouter/z-ai/glm-5.4:nitro", 1.4, 4.4, 0.26, 0],
+  ] as const)("prices the exact route %s", (model, input, output, cacheRead, cacheWrite) => {
+    expect(perMillion(model)).toEqual({ input, output, cacheRead, cacheWrite });
+  });
+
+  it.each([
+    ["gpt-6.3-astra", 272_000, 8, 40, 16, 60],
+    ["gpt-6.3-astra-bedrock", 272_000, 8.8, 44, 17.6, 66],
+    ["claude-haiku-5-5", 100_000, 0.1, 0.5, 0.5, 2.5],
+    ["x-ai/grok-4.7", 200_000, 2, 6, 4, 12],
+  ] as const)("applies the %s tier above the prompt threshold, including cached input", (model, threshold, input, output, longInput, longOutput) => {
+    const usage = { model, inputTokens: threshold, outputTokens: 1_000, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 };
+    expect(calculateUsageCostUsd(usage)).toBeCloseTo((threshold * input + 1_000 * output) / 1e6, 10);
+    const cachedRead = lookupPricingOrNull(model)?.tiers?.[0].cacheReadPerToken;
+    expect(cachedRead).toBeGreaterThan(0);
+    expect(calculateUsageCostUsd({ ...usage, cacheReadInputTokens: 1 })).toBeCloseTo(
+      (threshold * longInput + 1_000 * longOutput) / 1e6 + cachedRead!, 10,
+    );
+  });
+
+  it("keeps the rate in effect at the usage timestamp when Flash's discount ends", () => {
+    const cutoff = Date.UTC(2027, 0, 1);
+    for (const model of ["google/gemini-3.8-flash", "gemini/gemini-3.8-flash", "openrouter/google/gemini-3.8-flash:nitro"]) {
+      expect(perMillion(model, cutoff - 1)).toEqual({ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0.041667 });
+      expect(perMillion(model, cutoff)).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0.083333 });
+    }
+  });
+
+  it.each([
+    ["google/gemini-4-neon", 3],
+    ["gemini/gemini-4-carbon", 4],
+    ["openrouter/google/gemini-4-hydrogen", 1.5],
+    ["gemini-helium", 1.5],
+  ] as const)("prices reported cache writes on %s from the January cutoff", (model, input) => {
+    const cutoff = Date.UTC(2027, 0, 12);
+    const usage = {
+      model, inputTokens: 1_000_000, outputTokens: 0,
+      cacheReadInputTokens: 1_000_000, cacheCreationInputTokens: 1_000_000,
+    };
+    expect(calculateUsageCostUsd({ ...usage, createdAtMs: cutoff - 1 })).toBeCloseTo(input * 1.05);
+    expect(calculateUsageCostUsd({ ...usage, createdAtMs: cutoff })).toBeCloseTo(input * 2.3);
+  });
+
   it("prices every spelling of each new model, not the Sonnet fallback", () => {
     const expected: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> = {
       "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       "anthropic/claude-opus-5.5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       "openrouter/anthropic/claude-opus-5.5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       "anthropic.claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-      "amazon-bedrock/us.anthropic.claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+      "amazon-bedrock/us.anthropic.claude-opus-5-5": { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 },
       "claude-fable-5-1": { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
       "camel/anthropic/claude-fable-5.1:nitro": { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
       "anthropic.claude-fable-5-1": { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
       "gpt-6.1-sol": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
       "openrouter/openai/gpt-6.1-sol:nitro": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
       "openai/gpt-6-luna": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
-      "moonshotai/kimi-k3": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
-      "kimi-k3": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
-      "x-ai/grok-4.7:nitro": { input: 1.6, output: 4.8, cacheRead: 0.4, cacheWrite: 0 },
-      "grok-4.7": { input: 1.6, output: 4.8, cacheRead: 0.4, cacheWrite: 0 },
-      "z-ai/glm-5.3-flash": { input: 0.15, output: 0.5, cacheRead: 0.03, cacheWrite: 0 },
-      "glm-5.3-flash": { input: 0.15, output: 0.5, cacheRead: 0.03, cacheWrite: 0 },
+      "moonshotai/kimi-k3": { input: 0.192, output: 15.9, cacheRead: 0.182, cacheWrite: 0 },
+      "kimi-k3": { input: 0.192, output: 15.9, cacheRead: 0.182, cacheWrite: 0 },
+      "x-ai/grok-4.7:nitro": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+      "grok-4.7": { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 },
+      "z-ai/glm-5.3-flash": { input: 0.075, output: 0.25, cacheRead: 0.015, cacheWrite: 0 },
+      "glm-5.3-flash": { input: 0.075, output: 0.25, cacheRead: 0.015, cacheWrite: 0 },
       "google/gemini-3.8-flash": { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0.041667 },
       "gemini-3.8-flash": { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0.041667 },
-      "deepseek/deepseek-v4.1-flash": { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0 },
+      "deepseek/deepseek-v4.1-flash": { input: 0.05, output: 0.24, cacheRead: 0.018, cacheWrite: 0 },
       "deepseek-v4.1-flash": { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0 },
     };
     for (const [model, prices] of Object.entries(expected)) {
@@ -408,7 +475,7 @@ describe("current model list pricing", () => {
     expect(perMillion("x-ai/grok-4.5")?.input).toBe(2);
     expect(perMillion("google/gemini-3.5-flash")?.input).toBe(1.5);
     expect(perMillion("deepseek/deepseek-v4-flash")?.input).toBe(0.14);
-    expect(perMillion("z-ai/glm-5.3")?.input).toBe(0.84);
+    expect(perMillion("z-ai/glm-5.2")?.input).toBe(1.2);
   });
 
   it("applies GPT-6.1 Sol's long-context tier", () => {

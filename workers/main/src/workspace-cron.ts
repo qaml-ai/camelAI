@@ -19,6 +19,7 @@ import type { ProjectBuildContainer } from "./project-build-container";
 import {
   getDefaultLlmModel,
   getStoredBedrockAwsRegion,
+  getVerifiedClaudeModels,
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
 } from "../../../src/lib/llm-provider-config";
@@ -1035,9 +1036,11 @@ export class WorkspaceCronDO extends DurableObject<WorkspaceCronEnv> {
       customModelId,
       awsRegion,
       allowCamelCode: !isSelfhostRuntime(this.env),
+      verifiedClaudeModels: getVerifiedClaudeModels(effectiveLlmProviderConfig),
     });
     const model = resolveDefaultModelForChat({
       effectiveDefaultModel: effectiveConfig.default_model,
+      pickerDefault: effectiveConfig.pickerDefault,
       fallbackModel: getDefaultLlmModel(effectiveLlmProviderConfig?.provider, {
         customApi,
         customModelId,

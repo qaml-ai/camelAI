@@ -28,6 +28,44 @@ describe('model picker config parsing', () => {
     expect(parseOrgModelPickerConfig('{not json')).toEqual(defaultOrgModelPickerConfig());
   });
 
+  it('keeps organization rules separate from retained defaults and ignores workspace grants', () => {
+    const policy = { allow_camel_code: false, default_model: 'opus-5.5' };
+    const org = parseOrgModelPickerConfig(JSON.stringify({
+      policy, use_platform_defaults: true, models: [], default_model: 'sonnet',
+    }));
+    const workspace = parseWorkspaceModelPickerConfig({
+      policy: { allow_camel_code: true, default_model: CAMEL_CODE_LLM_MODEL },
+      use_org_defaults: false, use_platform_defaults: false, default_model: CAMEL_CODE_LLM_MODEL,
+      models: [CAMEL_CODE_LLM_MODEL, 'opus-5.5', 'gpt-6.3-astra-bedrock'].map(id => ({ id, added_at: 1 })),
+    });
+    expect(workspace).not.toHaveProperty('policy');
+    expect(resolveEffectivePickerConfig(org, null)).toMatchObject({
+      source: 'org', use_platform_defaults: true, policy, default_model: 'opus-5.5',
+    });
+    expect(resolveEffectivePickerConfig(org, workspace)).toMatchObject({
+      source: 'workspace', policy, default_model: 'opus-5.5',
+      models: [{ id: 'opus-5.5' }, { id: 'gpt-6.3-astra-bedrock' }],
+    });
+    expect(workspace.models).toHaveLength(3);
+    expect(resolveEffectivePickerConfig(defaultOrgModelPickerConfig(), workspace).default_model)
+      .toBe(CAMEL_CODE_LLM_MODEL);
+  });
+
+  it('does not expand a custom list or discard its default when neither Opus is listed', () => {
+    const org = parseOrgModelPickerConfig({ policy: { allow_camel_code: false, default_model: 'opus-5.6' } });
+    const workspace = parseWorkspaceModelPickerConfig({
+      use_org_defaults: false, use_platform_defaults: false, default_model: 'sonnet',
+      models: [{ id: 'haiku-5.5' }, { id: 'sonnet' }],
+    });
+    expect(resolveEffectivePickerConfig(org, workspace)).toMatchObject({
+      default_model: 'sonnet', models: workspace.models, policy: { allow_camel_code: false },
+    });
+    expect(resolveDefaultModelForChat({
+      effectiveDefaultModel: 'opus-5.6', recentModel: 'gpt-5.6-terra-bedrock',
+      visibleCatalog: [{ id: 'gpt-5.6-terra-bedrock' }, { id: 'opus-5.5' }],
+    })).toBe('opus-5.5');
+  });
+
   it('normalizes org configs', () => {
     const parsed = parseOrgModelPickerConfig({
       use_platform_defaults: false,

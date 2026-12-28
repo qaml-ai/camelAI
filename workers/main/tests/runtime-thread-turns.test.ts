@@ -7,7 +7,7 @@
  */
 import { Buffer } from "node:buffer";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { appendUserUploadReferences, parseUploadRefs } from "../../../src/lib/chat-attachment-refs";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { stringifyStoredLlmProviderConfig } from "../../../src/lib/llm-provider-config";
@@ -25,6 +25,7 @@ import {
   V2_UNCAPPED_COMPACT_THRESHOLD_TOKENS,
 } from "../src/agent-runtime/model-routes";
 import { startChannelRuntimeTurn } from "../src/agent-runtime/channel-turns";
+import { resolveThreadRuntimeRoute } from "../src/agent-runtime/run-gates";
 import { startScheduledRuntimeTurn } from "../src/agent-runtime/scheduled-turns";
 import { getOrCreateChannelThread } from "../src/channels";
 import {
@@ -130,6 +131,63 @@ async function send(setup: Awaited<ReturnType<typeof runtimeThread>>, text: stri
   await Promise.allSettled(pending);
   return result;
 }
+
+describe("organization model policy", () => {
+  it("keeps an enforced denial when a stale list or default is saved", async () => {
+    const { orgStub } = await runtimeThread();
+    const original = await orgStub.getModelPickerConfig();
+    await orgStub.setModelPickerConfig({ ...original, policy: { allow_camel_code: false } }, { field: "allow_camel_code" });
+    const stale = { ...original, use_platform_defaults: false, models: [{ id: "sonnet" as const, added_at: 1 }] };
+    await orgStub.setModelPickerConfig(stale, { field: "picker" });
+    await orgStub.setModelPickerConfig({ ...original, policy: { default_model: "sonnet" } }, { field: "default_model" });
+    expect(await orgStub.getModelPickerConfig()).toMatchObject({
+      ...stale, policy: { allow_camel_code: false, default_model: "sonnet" },
+    });
+    await orgStub.setModelPickerConfig(original, { field: "allow_camel_code" });
+    expect((await orgStub.getModelPickerConfig()).policy).toEqual({ default_model: "sonnet" });
+  });
+
+  it("rejects stale, direct and admin writes and prevents execution of an existing camelCode thread", async () => {
+    const { context, orgStub, sender, threadId } = await runtimeThread();
+    const legacy = await orgStub.createThread(context.workspaceId, "Existing", sender.userId, undefined, CAMEL_CODE_LLM_MODEL);
+    await orgStub.setModelPickerConfig({
+      use_platform_defaults: true, models: [], default_model: null,
+      policy: { allow_camel_code: false, default_model: "opus-5.5" },
+    });
+    expect((await orgStub.getModelPickerConfig()).policy).toEqual({ allow_camel_code: false, default_model: "opus-5.5" });
+    await runInDurableObject(orgStub, async (org) => {
+      expect(() => org.createThread(context.workspaceId, "Forged", sender.userId, undefined, CAMEL_CODE_LLM_MODEL))
+        .toThrow("Invalid thread model");
+      await expect(org.updateThreadModel(threadId, CAMEL_CODE_LLM_MODEL)).rejects.toThrow("Invalid thread model");
+      await expect(org.adminUpdateThread(threadId, { model: CAMEL_CODE_LLM_MODEL })).rejects.toThrow("Invalid thread model");
+      await expect(org.updateThreadModel(threadId, "opus-5.6")).rejects.toThrow("Invalid thread model");
+    });
+    expect((await orgStub.getThread(legacy.id))?.model).toBe(CAMEL_CODE_LLM_MODEL);
+    await expect(resolveThreadRuntimeRoute(runtimeEnv, { ...context, threadId: legacy.id }))
+      .rejects.toMatchObject({ code: "no_route" });
+    await expect(orgStub.updateThreadModel(legacy.id, "opus-5.5")).resolves.toMatchObject({ model: "opus-5.5" });
+    await expect(resolveThreadRuntimeRoute(runtimeEnv, { ...context, threadId: legacy.id }))
+      .resolves.toMatchObject({ route: { model: "anthropic/claude-opus-5-5", keyScope: `org_${context.orgId}` } });
+  });
+
+  it("keeps the org policy across a custom workspace channel picker without granting models", async () => {
+    const { context, orgStub } = await runtimeThread();
+    await orgStub.setModelPickerConfig({
+      use_platform_defaults: true, models: [], default_model: null,
+      policy: { allow_camel_code: false, default_model: "opus-5.5" },
+    });
+    const workspace = testEnv.WORKSPACE.get(testEnv.WORKSPACE.idFromName(context.workspaceId));
+    await workspace.setModelPickerConfig({
+      use_org_defaults: false, use_platform_defaults: false, default_model: CAMEL_CODE_LLM_MODEL,
+      models: [{ id: CAMEL_CODE_LLM_MODEL, added_at: 1 }, { id: "sonnet", added_at: 2 }, { id: "opus-5.5", added_at: 3 }],
+    });
+    const { threadId } = await getOrCreateChannelThread(runtimeEnv as Parameters<typeof getOrCreateChannelThread>[0], {
+      kind: "slack", workspaceId: context.workspaceId, orgId: context.orgId, connectionId: "fixture",
+      remoteConversationId: "policy-chat", title: "Channel chat", inbound: true,
+    });
+    expect((await orgStub.getThread(threadId))?.model).toBe("opus-5.5");
+  });
+});
 
 describe("prewarmThreadAgent", () => {
   it("makes a new thread's agent ahead of its first send, which then only prompts it", async () => {

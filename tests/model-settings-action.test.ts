@@ -79,6 +79,11 @@ function mockAuthContext(
   });
 }
 
+const openAiPickerIds = [
+  'deepseek-v4-auto', 'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna',
+];
+const openAiPickerRows = openAiPickerIds.map(id => ({ id, added_at: expect.any(Number) }));
+
 describe('organization model settings actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -129,6 +134,81 @@ describe('organization model settings actions', () => {
     workspaceSetModelPickerConfigMock.mockImplementation(async (config) => config);
   });
 
+  it('applies an administrator default without freezing the platform list or changing the retained picker', async () => {
+    mockAuthContext({ currentOrgLlmProviderConfig: providerRecord('bedrock', '{"aws_region":"us-east-1"}') });
+    const original = {
+      policy: { allow_camel_code: false }, use_platform_defaults: true,
+      models: [{ id: 'sonnet', added_at: 1 }], default_model: 'sonnet',
+    };
+    orgGetModelPickerConfigMock.mockResolvedValue(original);
+    const request = formRequest({ intent: 'setOrgDefault', model: 'opus-5.5' }, '?scope=org');
+    expect((await action({ request, context: {}, params: {} } as never)).status).toBe(200);
+    expect(requireOrgAdminMock).toHaveBeenCalledWith(request, {}, 'org_123');
+    const policy = { allow_camel_code: false, default_model: 'opus-5.5' };
+    expect(orgSetModelPickerConfigMock).toHaveBeenCalledWith(
+      { ...original, policy }, { actorId: 'user_123', field: 'default_model', details: { intent: 'setOrgDefault', policy } },
+    );
+    expect(workspaceSetModelPickerConfigMock).not.toHaveBeenCalled();
+  });
+
+  it('disables camelCode at organization scope and clears an incompatible policy default', async () => {
+    orgGetModelPickerConfigMock.mockResolvedValue({
+      use_platform_defaults: true, models: [], default_model: null,
+      policy: { default_model: 'deepseek-v4-auto' },
+    });
+    const request = formRequest({ intent: 'setAllowCamelCode', allowCamelCode: 'false' }, '?scope=org');
+    expect((await action({ request, context: {}, params: {} } as never)).status).toBe(200);
+    expect(orgSetModelPickerConfigMock).toHaveBeenCalledWith(
+      { use_platform_defaults: true, models: [], default_model: null, policy: { allow_camel_code: false } },
+      expect.objectContaining({ actorId: 'user_123', field: 'allow_camel_code' }),
+    );
+  });
+
+  it('rejects a locked org default even when a modified form submits it', async () => {
+    mockAuthContext({ currentOrg: {
+      id: 'org_123', billing_status: 'inactive',
+      billing_credit_purchase_total_cents: 0, billing_credit_grant_total_cents: 0,
+    } });
+    const request = formRequest({ intent: 'setOrgDefault', model: 'gpt-6.3-astra' }, '?scope=org');
+    expect((await action({ request, context: {}, params: {} } as never)).status).toBe(400);
+    expect(orgSetModelPickerConfigMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['setOrgDefault', 'opus-5.6', 'org'],
+    ['setOrgDefault', 'fable-5.2', 'org'],
+    ['setOrgDefault', 'deepseek-v4-auto', 'org'],
+    ['setOrgDefault', 'opus-5.5', 'ws'],
+    ['setAllowCamelCode', '', 'ws'],
+    ['addModel', 'deepseek-v4-auto', 'ws'],
+    ['setDefault', 'deepseek-v4-auto', 'ws'],
+  ])('rejects %s for an unavailable %s or incorrect %s scope', async (intent, model, scope) => {
+    mockAuthContext({ currentOrgLlmProviderConfig: providerRecord('bedrock') });
+    orgGetModelPickerConfigMock.mockResolvedValue({
+      use_platform_defaults: true, models: [], default_model: null, policy: { allow_camel_code: false },
+    });
+    workspaceGetModelPickerConfigMock.mockResolvedValue({
+      use_org_defaults: false, use_platform_defaults: false, default_model: null,
+      models: [{ id: 'deepseek-v4-auto', added_at: 1 }, { id: 'sonnet', added_at: 2 }],
+    });
+    const request = formRequest({ intent, model, allowCamelCode: 'true', verified_claude_models: '["opus-5.6"]' },
+      `?scope=${scope}&workspaceId=ws_123`);
+    expect((await action({ request, context: {}, params: {} } as never)).status).toBe(400);
+    expect(orgSetModelPickerConfigMock).not.toHaveBeenCalled();
+    expect(workspaceSetModelPickerConfigMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects a stale organization and refuses a non-admin before any model policy writes', async () => {
+    const fields = { intent: 'setAllowCamelCode', allowCamelCode: 'false' };
+    const stale = formRequest({ ...fields, scopeOrgId: 'other' }, '?scope=org');
+    expect((await action({ request: stale, context: {}, params: {} } as never)).status).toBe(409);
+    requireOrgAdminMock.mockRejectedValueOnce(new Response(null, { status: 403 }));
+    await expect(action({ request: formRequest(fields, '?scope=org'), context: {}, params: {} } as never))
+      .rejects.toMatchObject({ status: 403 });
+    expect(orgSetModelPickerConfigMock).not.toHaveBeenCalled();
+    expect(workspaceSetModelPickerConfigMock).not.toHaveBeenCalled();
+  });
+
   it('accepts an already-open form with the selected workspace in its action URL', async () => {
     mockAuthContext({ currentWorkspace: null });
     const request = new Request('https://camelai.com/settings/organization/models?scope=ws&workspaceId=ws_123', {
@@ -167,11 +247,7 @@ describe('organization model settings actions', () => {
       {
         use_org_defaults: false,
         use_platform_defaults: false,
-        models: [
-          { id: 'deepseek-v4-auto', added_at: expect.any(Number) },
-          { id: 'gpt-6.1-sol', added_at: expect.any(Number) },
-          { id: 'gpt-6-luna', added_at: expect.any(Number) },
-        ],
+        models: openAiPickerRows,
         default_model: null,
       },
       {
@@ -216,11 +292,7 @@ describe('organization model settings actions', () => {
       {
         use_org_defaults: false,
         use_platform_defaults: false,
-        models: [
-          { id: 'deepseek-v4-auto', added_at: expect.any(Number) },
-          { id: 'gpt-6.1-sol', added_at: expect.any(Number) },
-          { id: 'gpt-6-luna', added_at: expect.any(Number) },
-        ],
+        models: openAiPickerRows,
         default_model: null,
       },
       {
@@ -302,6 +374,7 @@ describe('organization model settings actions', () => {
       },
       {
         actorId: 'user_123',
+        field: 'picker',
         details: {
           intent: 'setUsePlatformDefaults',
           use_platform_defaults: true,
@@ -380,6 +453,7 @@ describe('organization model settings actions', () => {
       },
       {
         actorId: 'user_123',
+        field: 'picker',
         details: {
           intent: 'setUsePlatformDefaults',
           use_platform_defaults: false,
@@ -464,11 +538,7 @@ describe('organization model settings actions', () => {
       {
         use_org_defaults: false,
         use_platform_defaults: false,
-        models: [
-          { id: 'deepseek-v4-auto', added_at: expect.any(Number) },
-          { id: 'gpt-6.1-sol', added_at: expect.any(Number) },
-          { id: 'gpt-6-luna', added_at: expect.any(Number) },
-        ],
+        models: openAiPickerRows,
         default_model: null,
       },
       {
@@ -619,11 +689,7 @@ describe('organization model settings actions', () => {
       {
         use_org_defaults: false,
         use_platform_defaults: false,
-        models: [
-          { id: 'deepseek-v4-auto', added_at: expect.any(Number) },
-          { id: 'gpt-6.1-sol', added_at: expect.any(Number) },
-          { id: 'gpt-6-luna', added_at: expect.any(Number) },
-        ],
+        models: openAiPickerRows,
         default_model: null,
       },
       {
@@ -664,10 +730,7 @@ describe('organization model settings actions', () => {
       {
         use_org_defaults: false,
         use_platform_defaults: false,
-        models: [
-          { id: 'deepseek-v4-auto', added_at: expect.any(Number) },
-          { id: 'gpt-6-luna', added_at: expect.any(Number) },
-        ],
+        models: openAiPickerRows.filter(row => row.id !== 'gpt-6.1-sol'),
         default_model: null,
       },
       {
@@ -788,13 +851,9 @@ describe('organization model settings loader', () => {
       params: {},
     } as never);
 
-    expect(result.config.inPicker.map((row) => row.entry.id)).toEqual([
-      'deepseek-v4-auto',
-      'gpt-6.1-sol',
-      'gpt-6-luna',
-    ]);
+    expect(result.config.inPicker.map((row) => row.entry.id)).toEqual(openAiPickerIds);
     expect(result.config.additional).toEqual([]);
-    expect(result.config.capacity.used).toBe(3);
+    expect(result.config.capacity.used).toBe(openAiPickerIds.length);
     expect(result.billingAccessMode).toBe('byok');
     expect(result.showLockedModels).toBe(true);
     expect(result.billingLockedModelIds).toEqual([]);
@@ -867,13 +926,9 @@ describe('organization model settings loader', () => {
       params: {},
     } as never);
 
-    expect(result.config.inPicker.map((row) => row.entry.id)).toEqual([
-      'deepseek-v4-auto',
-      'gpt-6.1-sol',
-      'gpt-6-luna',
-    ]);
+    expect(result.config.inPicker.map((row) => row.entry.id)).toEqual(openAiPickerIds);
     expect(result.config.additional).toEqual([]);
-    expect(result.config.capacity.used).toBe(3);
+    expect(result.config.capacity.used).toBe(openAiPickerIds.length);
   });
 
   it('shows all provider-compatible Claude-family models for Anthropic BYOK orgs', async () => {
@@ -901,11 +956,12 @@ describe('organization model settings loader', () => {
       'deepseek-v4-auto',
       'opus-5.5',
       'fable-5.1',
+      'sonnet-5.6',
       'sonnet',
       'haiku-5.5',
     ]);
     expect(result.config.additional).toEqual([]);
-    expect(result.config.capacity.used).toBe(5);
+    expect(result.config.capacity.used).toBe(6);
   });
 
   it('shows OpenAI-login models as usable with Anthropic BYOK credentials', async () => {

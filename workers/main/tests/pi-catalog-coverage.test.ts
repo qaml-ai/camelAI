@@ -1,8 +1,12 @@
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it } from "vitest";
 
-import { normalizeLlmModel, replaceRetiredLlmModel } from "../../../src/lib/llm-provider-config";
-import { MODEL_CATALOG } from "../../../src/lib/model-catalog";
+import {
+  CAMEL_CODE_LLM_MODEL, isBedrockOpenAiModel, isLlmModel, isLlmModelCoveredByOpenAiSubscription,
+  normalizeLlmModel, replaceRetiredLlmModel,
+} from "../../../src/lib/llm-provider-config";
+import { LLM_MODEL_TO_PRICING_KEY, MODEL_CATALOG } from "../../../src/lib/model-catalog";
+import { lookupPricingOrNull } from "../../../src/lib/usage-pricing";
 import { PiModelMapping } from "../src/pi-model-resolution";
 
 const lookup = getModel as unknown as (provider: string, id: string) => unknown;
@@ -12,6 +16,29 @@ const pickerModels = Object.keys(MODEL_CATALOG).filter((id) => id !== "custom");
 // chiridion keeps no catalog fallbacks (chat-thread/pi-model-config.ts): every
 // model it resolves must be in Pi's catalog, or its threads cannot start.
 describe("Pi's catalog", () => {
+  it.each(pickerModels.filter(isLlmModel))("matches the provider, subscription and price for %s", id => {
+    if (id === CAMEL_CODE_LLM_MODEL) return;
+    const ref = mapping.resolvePiModelReference(id);
+    if (isLlmModelCoveredByOpenAiSubscription(id)) {
+      expect(lookup("openai-codex", ref.modelId), `openai-codex/${ref.modelId}`).toBeTruthy();
+    }
+    const key = LLM_MODEL_TO_PRICING_KEY[id];
+    const native = isBedrockOpenAiModel(id)
+      ? lookup("amazon-bedrock", key)
+      : lookup(ref.provider, ref.modelId);
+    expect(native).toBeTruthy();
+    // The 3.8 Flash promotion is time-limited. Pi lists the standard rates.
+    if (id === "gemini-3.8-flash") return;
+    // Compare against this Pi release's snapshot, before Gemini 4's January change.
+    const price = lookupPricingOrNull(key, Date.UTC(2026, 11, 28))!;
+    expect(native).toMatchObject({ cost: {
+      input: expect.closeTo(price.inputPerToken * 1e6, 7),
+      output: expect.closeTo(price.outputPerToken * 1e6, 7),
+      cacheRead: expect.closeTo((price.cacheReadPerToken ?? 0) * 1e6, 7),
+      cacheWrite: expect.closeTo((price.cacheCreationPerToken ?? 0) * 1e6, 7),
+    } });
+  });
+
   it.each(pickerModels)("has %s as chiridion resolves it", (id) => {
     const reference = mapping.resolvePiModelReference(id);
     expect(lookup(reference.provider, reference.modelId), `${reference.provider}/${reference.modelId}`).toBeTruthy();

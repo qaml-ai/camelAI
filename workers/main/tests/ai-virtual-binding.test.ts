@@ -42,6 +42,7 @@ function bedrockMessagesSseBody(): string {
 
 function virtualAiTestScope(envOverrides: Partial<AIVirtualBindingEnv> = {}) {
   const orgStub = {
+    getModelPickerConfig: vi.fn().mockResolvedValue({}),
     getLlmProviderConfig: vi.fn<() => Promise<{
       provider: string;
       config: string;
@@ -531,7 +532,7 @@ describe("buildBedrockPiModel", () => {
         supportsEagerToolInputStreaming: false,
       },
       thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
-      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+      cost: { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 5.5 },
       contextWindow: 1_000_000,
       maxTokens: 128_000,
     });
@@ -550,7 +551,7 @@ describe("buildBedrockPiModel", () => {
     expect(buildBedrockPiModel("anthropic.claude-fable-5")).toMatchObject({
       id: "us.anthropic.claude-fable-5-1",
       name: "Claude Fable 5.1",
-      cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
+      cost: { input: 11, output: 55, cacheRead: 0.275, cacheWrite: 13.75 },
     });
   });
 
@@ -749,6 +750,96 @@ describe("normalizeLegacyModel (back-compat shim)", () => {
   });
 });
 
+describe("picker routing for app AI bindings", () => {
+  it("applies the same organization denial to camelCode before any provider call", async () => {
+    const { scope, orgStub } = virtualAiTestScope();
+    orgStub.getModelPickerConfig.mockResolvedValue({ policy: { allow_camel_code: false } });
+    await expect(executeVirtualAiRun(scope, "deepseek-v4-auto", { prompt: "example" })).rejects.toThrow(/disabled camelCode/);
+    expect(orgStub.getLlmProviderConfig).not.toHaveBeenCalled();
+    expect(orgStub.recordUsage).not.toHaveBeenCalled();
+  });
+
+  it.each(["opus-5.6", "anthropic/claude-opus-5.6:nitro", "us.anthropic.claude-opus-5-6", "fable-5.2", "claude-fable-5-2"])(
+    "does not fall back to hosted for %s without a verified grant", async id => {
+      const { scope } = virtualAiTestScope();
+      await expect(resolveRouting(scope, id)).rejects.toThrow(/approval/);
+    },
+  );
+
+  it("uses only the explicitly verified model on the original Bedrock key", async () => {
+    const { scope, orgStub } = virtualAiTestScope();
+    orgStub.getLlmProviderConfig.mockResolvedValue({
+      provider: "bedrock", config: JSON.stringify({ aws_region: "us-east-1", verified_claude_models: ["opus-5.6"] }),
+      credentials_encrypted: await encryptCredentials({ bearer_token: "org-bedrock-key" }, "secret"),
+    });
+    expect(await resolveRouting(scope, "opus-5.6")).toMatchObject({
+      provider: "bedrock", model: "anthropic.claude-opus-5-6", byokKey: "org-bedrock-key", awsRegion: "us-east-1",
+    });
+    expect((await resolveRouting(scope, "smart")).model).toBe("anthropic.claude-opus-5-6");
+    expect(await resolveRouting(scope, "opus-5.5")).toMatchObject({
+      provider: "bedrock", model: "anthropic.claude-opus-5-5", byokKey: "org-bedrock-key",
+    });
+    await expect(resolveRouting(scope, "fable-5.2")).rejects.toThrow(/approval/);
+    await expect(resolveRouting(scope, "gpt-6.3-astra-bedrock")).rejects.toThrow(/chat runtime/);
+  });
+
+  it("keeps explicit Opus 5.5 calls on the existing Bedrock key through env.AI.run", async () => {
+    const { scope, orgStub } = virtualAiTestScope();
+    orgStub.getLlmProviderConfig.mockResolvedValue({
+      provider: "bedrock", config: JSON.stringify({ aws_region: "us-west-2" }),
+      credentials_encrypted: await encryptCredentials({ bearer_token: "test-key" }, "secret"),
+    });
+    scope.runBedrock = vi.fn(async () => ({ choices: [{ message: { content: "ok" } }] }));
+    const messages = [{ role: "user", content: "hello" }];
+    await executeVirtualAiRun(scope, "opus-5.5", { messages });
+    await executeVirtualAiRun(scope, "", { model: "opus-5.5", messages });
+    expect(scope.runBedrock).toHaveBeenCalledTimes(2);
+    expect(scope.runBedrock).toHaveBeenCalledWith(expect.objectContaining({
+      modelId: "anthropic.claude-opus-5-5", region: "us-west-2", bearerToken: "test-key",
+    }));
+    await expect(executeVirtualAiRun(scope, "", { model: "opus-5.6", messages })).rejects.toThrow(/approval/);
+    expect(scope.runBedrock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["gemini-4-neon", "google/gemini-4-neon"],
+    ["deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214"],
+    ["gpt-6.3-astra", "openai/gpt-6.3-astra:nitro"],
+    ["glm-5.4", "z-ai/glm-5.4:nitro"],
+    ["kimi-k3.2-flash", "moonshotai/kimi-k3.2-flash:nitro"],
+    ["sonnet-5.6", "anthropic/claude-sonnet-5.6:nitro"],
+  ])("routes %s to the same OpenRouter model as chat", async (id, model) => {
+    const { scope } = virtualAiTestScope();
+    expect(await resolveRouting(scope, id)).toMatchObject({ provider: "openrouter", model });
+  });
+
+  it.each(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"])(
+    "uses the Google key for %s in either spelling", async id => {
+      const { scope, orgStub } = virtualAiTestScope();
+      orgStub.getLlmProviderConfig.mockResolvedValue({
+        provider: "gemini", config: "{}",
+        credentials_encrypted: await encryptCredentials({ api_key: "org-google-key" }, "secret"),
+      });
+      for (const requested of [id, `google/${id}`]) {
+        expect(await resolveRouting(scope, requested)).toMatchObject({
+          provider: "gemini", model: `google-ai-studio/${id}`, byokKey: "org-google-key",
+        });
+      }
+    },
+  );
+
+  it.each([
+    ["anthropic.claude-sonnet-5-6", "ap-south-1", "in.anthropic.claude-sonnet-5-6"],
+    ["anthropic.claude-opus-5-6", "us-west-2", "us.anthropic.claude-opus-5-6"],
+    ["anthropic.claude-fable-5-2", "eu-west-1", "eu.anthropic.claude-fable-5-2"],
+  ])("preserves %s as its Bedrock profile in %s", (id, region, profile) => {
+    expect(buildBedrockPiModel(id, region)).toMatchObject({
+      id: profile, api: "anthropic-messages", contextWindow: 1_000_000,
+      baseUrl: `https://bedrock-runtime.${region}.amazonaws.com/anthropic`,
+    });
+  });
+});
+
 describe("resolveRouting", () => {
   it("routes the legacy DeepSeek V4 Auto id to hosted Luna on OpenRouter", async () => {
     const routing = await resolveRouting(
@@ -758,6 +849,7 @@ describe("resolveRouting", () => {
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
+              getModelPickerConfig: vi.fn().mockResolvedValue({}),
               getLlmProviderConfig: vi.fn(async () => null),
             })),
           } as never,
@@ -834,6 +926,7 @@ describe("resolveRouting", () => {
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
+              getModelPickerConfig: vi.fn().mockResolvedValue({}),
               getLlmProviderConfig: vi.fn(async () => ({
                 provider: "openrouter",
                 config: JSON.stringify({}),
@@ -991,7 +1084,7 @@ describe("resolveRouting tier defaults", () => {
       expect(routing.model, tier).toBe("openai/gpt-6-luna");
     }
     expect((await resolveRouting(hostedScope(), "smart")).model).toBe(
-      "anthropic/claude-sonnet-5.5:nitro",
+      "anthropic/claude-sonnet-5.6:nitro",
     );
   });
 
@@ -1022,7 +1115,7 @@ describe("resolveRouting tier defaults", () => {
       },
       tier,
     );
-    expect((await scope("smart")).model).toBe("openai/gpt-6.1-sol");
+    expect((await scope("smart")).model).toBe("openai/gpt-6.2-sol");
     expect((await scope("auto")).model).toBe("openai/gpt-6-luna");
     expect((await scope("cheap")).model).toBe("openai/gpt-6-luna");
   });
@@ -1058,6 +1151,7 @@ describe("executeVirtualAiRun", () => {
             ORG: {
               idFromName: vi.fn((id: string) => id),
               get: vi.fn(() => ({
+                getModelPickerConfig: vi.fn().mockResolvedValue({}),
                 getLlmProviderConfig: vi.fn(async () => null),
                 getInfo: vi.fn(async () => ({
                   billing_status: "active",
@@ -1122,6 +1216,7 @@ describe("executeVirtualAiRun", () => {
             ORG: {
               idFromName: vi.fn((id: string) => id),
               get: vi.fn(() => ({
+                getModelPickerConfig: vi.fn().mockResolvedValue({}),
                 getLlmProviderConfig: vi.fn(async () => null),
                 getInfo: vi.fn(async () => ({
                   billing_status: "active",
@@ -1208,6 +1303,7 @@ describe("executeVirtualAiRun", () => {
           ORG: {
             idFromName: vi.fn((id: string) => id),
             get: vi.fn(() => ({
+              getModelPickerConfig: vi.fn().mockResolvedValue({}),
               getLlmProviderConfig: vi.fn(async () => null),
               getInfo: vi.fn(async () => ({
                 billing_status: "active",
@@ -1278,6 +1374,7 @@ describe("executeVirtualAiRun", () => {
         ORG: {
           idFromName: vi.fn((id: string) => id),
           get: vi.fn(() => ({
+            getModelPickerConfig: vi.fn().mockResolvedValue({}),
             getLlmProviderConfig: vi.fn(async () => null),
             getInfo: vi.fn(async () => ({
               billing_status: "active",

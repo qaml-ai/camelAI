@@ -14,12 +14,15 @@ import type {
 } from "./types";
 import type { PiModelMapping } from "../pi-model-resolution";
 import { decryptCredentials } from "../../../../src/lib/integration-crypto";
+import { bedrockModelCost } from "../bedrock-pi-model";
 import {
   OPENAI_CODEX_API_BASE_URL,
 } from "../../../../src/lib/openai-subscription.server";
 import {
   CAMEL_CODE_LLM_MODEL,
   DEFAULT_LLM_MODEL,
+  isBedrockOpenAiModel,
+  needsClaudeApproval,
   isCreditFreeHostedModel,
   parseStoredLlmProviderConfig,
 } from "../../../../src/lib/llm-provider-config";
@@ -165,15 +168,25 @@ function hostedDeepseekStickyKey(
 
 /**
  * A model as Pi's catalog has it, for its context window, output limit,
- * reasoning, input and price. Pi 1.1's catalog lists every model chiridion
+ * reasoning, input and price. Pi's catalog lists every model chiridion
  * resolves (workers/main/tests/pi-catalog-coverage.test.ts), so there are no fallbacks.
  */
 export function piCatalogModel(
   getModelFn: (provider: never, modelId: never) => Model<any> | null | undefined,
   provider: string,
   modelId: string,
+  baseUrl?: string,
 ): Model<any> | null {
-  return (getModelFn(provider as never, modelId as never) as Model<any> | null | undefined) ?? null;
+  const model = getModelFn(provider as never, modelId as never) ?? null;
+  if (!model || provider !== "amazon-bedrock" || modelId !== "openai.gpt-5.6-terra") return model;
+  // Preserve the old Terra limit while using Mantle's own prices. Pi only
+  // lists the commercial price for this bare id.
+  const govCloud = baseUrl?.startsWith("https://bedrock-mantle.us-gov-");
+  return {
+    ...model,
+    contextWindow: Math.min(model.contextWindow, 272_000),
+    cost: govCloud ? bedrockModelCost(`us-gov.${modelId}`) : model.cost,
+  };
 }
 
 export async function resolvePiModelConfig(
@@ -230,10 +243,8 @@ export async function resolvePiModelConfig(
   }
   const configuredModel =
     configured.modelLookupProvider && configured.requestModelId
-      ? (getModelFn(
-          configured.modelLookupProvider as never,
-          (configured.modelLookupModelId ?? configured.requestModelId) as never,
-        ) as Model<any> | null | undefined) ?? null
+      ? piCatalogModel(getModelFn, configured.modelLookupProvider,
+          configured.modelLookupModelId ?? configured.requestModelId, configured.baseUrl)
       : null;
   if (configured.modelLookupProvider && !configuredModel) {
     throw new Error(
@@ -328,15 +339,24 @@ export async function resolvePiRequestConfig(
   requestedModelId: string,
 ): Promise<PiRequestConfig> {
   const byokAllowed = resolved.byokAllowed !== false;
+  const bedrockOnly = isBedrockOpenAiModel(requestedModelId);
   const selfhostProvider = deps.forceHosted
     ? null
     : getSelfhostAiProviderCredentials(deps.env);
   const byok = deps.forceHosted || !byokAllowed
     ? null
     : selfhostProvider ?? await deps.resolveByokCredentials(context, {
-      includeOpenAiSubscription: resolved.provider === "openai",
+      includeOpenAiSubscription: resolved.provider === "openai" && !bedrockOnly,
     });
+  if (bedrockOnly && (byok?.provider !== "bedrock" || !byok.apiKey)) {
+    throw new Error("This model requires the organization's Bedrock key.");
+  }
+  if (needsClaudeApproval(requestedModelId) &&
+    (!byok?.apiKey || !["anthropic", "bedrock", "openrouter"].includes(byok.provider))) {
+    throw new Error("This model requires the approved provider key.");
+  }
   if (
+    !bedrockOnly &&
     byokAllowed &&
     byok &&
     "openAiSubscription" in byok &&
@@ -421,7 +441,7 @@ export async function resolvePiRequestConfig(
       usageProvider: "bedrock",
     };
   }
-  if (byokAllowed && byok?.provider === "bedrock" && byok.apiKey && resolved.provider === "openai") {
+  if (bedrockOnly && byok?.provider === "bedrock" && byok.apiKey && resolved.provider === "openai") {
     const bedrockOpenAi = deps.modelMapping.bedrockOpenAiModelConfig(resolved.modelId, byok.awsRegion);
     if (bedrockOpenAi) {
       return {
@@ -431,13 +451,13 @@ export async function resolvePiRequestConfig(
         creditChargeable: false,
         requestProvider: "custom",
         requestModelId: bedrockOpenAi.modelId,
-        modelLookupProvider: "openai",
-        modelLookupModelId: resolved.modelId,
+        modelLookupProvider: "amazon-bedrock",
         baseUrl: bedrockOpenAi.baseUrl,
         usageProvider: "bedrock",
       };
     }
   }
+  if (bedrockOnly) throw new Error("This model is unavailable in the configured Bedrock region.");
   // Pi's native Gemini catalog and the v1 runtime call this provider "google".
   const nativeProvider = resolved.provider === "google" ? "gemini" : resolved.provider;
   if (byokAllowed && byok?.provider === nativeProvider && byok.apiKey) {

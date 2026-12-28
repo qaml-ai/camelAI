@@ -518,7 +518,7 @@ describe('chat loader workspace mismatch handling', () => {
     expect(readThreadMessagesMock).not.toHaveBeenCalled();
   });
 
-  it('falls back to legacy visible models when picker state fails to load', async () => {
+  it('keeps the stored model readable without offering unchecked choices on a picker failure', async () => {
     requireAuthContextMock.mockResolvedValue({
       currentWorkspace: { id: 'ws_active' },
       currentOrg: { id: 'org_active', slug: 'acme' },
@@ -544,12 +544,9 @@ describe('chat loader workspace mismatch handling', () => {
     } as never);
 
     expect(result.threadModel).toBe('opus-5.5');
-    if (!Array.isArray(result.allowedThreadModels)) {
-      throw new Error('Expected fallback allowedThreadModels to be an array');
-    }
-    expect(result.allowedThreadModels).toContain('opus-5.5');
-    expect(result.allowedThreadModels).toContain('sonnet');
-    expect(result.allowedThreadModels.length).toBeGreaterThan(0);
+    expect(result.allowedThreadModels).toEqual([]);
+    expect(result.modelOptions).toEqual([]);
+    expect(result.allowCamelCode).toBe(false);
     consoleErrorSpy.mockRestore();
   });
 });

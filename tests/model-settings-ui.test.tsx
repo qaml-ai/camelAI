@@ -103,6 +103,42 @@ describe('organization model settings UI', () => {
     fetcherFormDataMock.mockReturnValue(null);
   });
 
+  it('submits the organization-wide camelCode setting against the rendered organization', () => {
+    loaderDataMock.mockReturnValue(loaderData({ allowCamelCode: true }));
+    render(<OrganizationModelsPage />);
+    fireEvent.click(screen.getByRole('switch', { name: 'Allow camelCode across workspaces' }));
+    expect(fetcherSubmitMock).toHaveBeenCalledWith({
+      scopeOrgId: 'org_123', intent: 'setAllowCamelCode', allowCamelCode: 'false',
+    }, { method: 'post', action: '?scope=org' });
+  });
+
+  it('sets Opus 5.5 across workspaces without switching to a custom list', async () => {
+    loaderDataMock.mockReturnValue(loaderData({
+      billingAccessMode: 'enterprise',
+      config: {
+        usePlatformDefaults: true,
+        inPicker: [
+          { entry: MODEL_CATALOG['gpt-5.6-terra-bedrock'], addedAt: 1, isDefault: false },
+          { entry: MODEL_CATALOG['opus-5.5'], addedAt: 2, isDefault: false },
+        ],
+        additional: [], capacity: { used: 2, max: 2 },
+      },
+    }));
+    render(<OrganizationModelsPage />);
+    fireEvent.keyDown(screen.getByLabelText('New chats across workspaces'), { key: 'Enter' });
+    fireEvent.keyDown(await screen.findByRole('option', { name: 'Opus 5.5' }), { key: 'Enter' });
+    expect(fetcherSubmitMock).toHaveBeenCalledExactlyOnceWith({
+      scopeOrgId: 'org_123', intent: 'setOrgDefault', model: 'opus-5.5',
+    }, { method: 'post', action: '?scope=org' });
+  });
+
+  it('keeps organization policy controls out of workspace settings', () => {
+    loaderDataMock.mockReturnValue(loaderData({ scope: 'ws', selectedWorkspaceId: 'ws_123', allowCamelCode: false }));
+    render(<OrganizationModelsPage />);
+    expect(screen.queryByLabelText('Allow camelCode across workspaces')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('New chats across workspaces')).not.toBeInTheDocument();
+  });
+
   it('hides the workspace-scope entrypoint for a single-workspace org', () => {
     loaderDataMock.mockReturnValue(loaderData());
 
@@ -297,7 +333,7 @@ describe('organization model settings UI', () => {
 
     expect(
       screen.getByText(
-        "This workspace has its own list. New models won't be added automatically, and changes to org settings won't affect it.",
+        "This workspace has its own list. Organization-wide model policies still apply.",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText('In your picker')).toBeInTheDocument();

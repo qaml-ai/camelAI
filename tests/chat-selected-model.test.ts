@@ -55,6 +55,8 @@ describe("new-chat selected model", () => {
       isModelVisibleForChatRuntime("deepseek-v4-auto", "selfhost"),
     ).toBe(false);
     expect(isModelVisibleForChatRuntime("sonnet", "selfhost")).toBe(true);
+    expect(isModelVisibleForChatRuntime("deepseek-v4-auto", "enterprise", false)).toBe(false);
+    expect(isModelVisibleForChatRuntime("opus-5.5", "byok", false)).toBe(true);
     expect(
       isModelVisibleForChatRuntime("deepseek-v4-auto", "camel_free"),
     ).toBe(true);

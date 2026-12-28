@@ -10,6 +10,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_OPENAI_MODEL,
   getBedrockOpenAiModelRegions,
+  isBedrockOpenAiModel,
   normalizeLlmModel,
   replaceLegacyClaudeModelId,
 } from "../../../src/lib/llm-provider-config";
@@ -81,7 +82,16 @@ export class PiModelMapping {
       hostedGatewayProvider: "openrouter",
       hostedModelId: this.openRouterNitroModel(`openai/${resolvedModelId}`),
     });
+    if (isBedrockOpenAiModel(normalizedModelId)) {
+      return openAiReference(normalizedModelId.slice(0, -"-bedrock".length));
+    }
     switch (normalizedModelId) {
+      case "opus-5.6":
+        return claudeReference("claude-opus-5-6");
+      case "fable-5.2":
+        return claudeReference("claude-fable-5-2");
+      case "sonnet-5.6":
+        return claudeReference("claude-sonnet-5-6");
       case "opus-5.5":
         return claudeReference("claude-opus-5-5");
       case "fable-5.1":
@@ -90,21 +100,28 @@ export class PiModelMapping {
         return claudeReference("claude-sonnet-5-5");
       case "haiku-5.5":
         return claudeReference("claude-haiku-5-5");
+      case "gpt-6.3-astra":
+      case "gpt-6.2-sol":
+      case "gpt-6.1-terra":
       case "gpt-6.1-sol":
       case "gpt-6-luna":
         return openAiReference(normalizedModelId);
-      case "gpt-5.6-terra-bedrock":
-        return openAiReference("gpt-5.6-terra");
       case "custom":
         return openAiReference(DEFAULT_OPENAI_MODEL);
+      case "kimi-k3.1-pro":
+      case "kimi-k3.2-flash":
       case "kimi-k3":
-        return openRouterReference("moonshotai/kimi-k3");
+        return openRouterReference(`moonshotai/${normalizedModelId}`);
       case "grok-4.7":
         return openRouterResponsesReference("x-ai/grok-4.7");
+      case "glm-5.4":
       case "glm-5.3":
-        return openRouterReference("z-ai/glm-5.3");
       case "glm-5.3-flash":
-        return openRouterReference("z-ai/glm-5.3-flash");
+        return openRouterReference(`z-ai/${normalizedModelId}`);
+      case "gemini-4-neon":
+      case "gemini-4-carbon":
+      case "gemini-4-hydrogen":
+      case "gemini-helium":
       case DEFAULT_GEMINI_MODEL:
         return {
           provider: "google",
@@ -112,8 +129,9 @@ export class PiModelMapping {
           hostedGatewayProvider: "openrouter",
           hostedModelId: this.openRouterNitroModel(`google/${normalizedModelId}`),
         };
+      case "deepseek-v4.1-flash-1214":
       case "deepseek-v4.1-flash":
-        return openRouterReference("deepseek/deepseek-v4.1-flash");
+        return openRouterReference(`deepseek/${normalizedModelId}`);
       case "deepseek-v4-auto":
         // Keep the persisted/public camelCode id stable while its hosted
         // backend uses the existing Luna-over-OpenRouter route. This lets old
@@ -213,6 +231,12 @@ export class PiModelMapping {
   /** The OpenRouter id of a Claude model resolvePiModelReference runs. */
   openRouterClaudeModel(model: string): string {
     switch (model.trim().toLowerCase()) {
+      case "claude-opus-5-6":
+        return "anthropic/claude-opus-5.6";
+      case "claude-sonnet-5-6":
+        return "anthropic/claude-sonnet-5.6";
+      case "claude-fable-5-2":
+        return "anthropic/claude-fable-5.2";
       case "claude-sonnet-5-5":
         return "anthropic/claude-sonnet-5.5";
       case "claude-haiku-5-5":
@@ -250,6 +274,10 @@ export class PiModelMapping {
 
   bedrockClaudeModel(modelId: string): string {
     switch (modelId) {
+      case "claude-opus-5-6":
+      case "claude-sonnet-5-6":
+      case "claude-fable-5-2":
+        return `anthropic.${modelId}`;
       case "claude-haiku-4-5-20251001":
         return "anthropic.claude-haiku-4-5";
       case "claude-haiku-5-5":
@@ -312,11 +340,13 @@ export class PiModelMapping {
     if (!match) return [baseUrl];
 
     const currentRegion = match[1];
+    if (currentRegion.startsWith("us-gov-")) return [baseUrl];
     const normalizedModel = modelId.trim().toLowerCase().replace(/^openai\./, "");
     const catalogModel = `${normalizedModel}-bedrock` as Parameters<
       typeof getBedrockOpenAiModelRegions
     >[0];
     const openAiRegions = getBedrockOpenAiModelRegions(catalogModel, currentRegion);
+    if (isBedrockOpenAiModel(catalogModel) && !openAiRegions.length) return [baseUrl];
     const regions = openAiRegions.length > 0
       ? openAiRegions
       : [

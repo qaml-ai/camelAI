@@ -306,11 +306,9 @@ type ChatBillingAccessMode =
 export function isModelVisibleForChatRuntime(
   model: LlmModel,
   billingAccessMode: ChatBillingAccessMode | null,
+  allowCamelCode = true,
 ): boolean {
-  return (
-    billingAccessMode !== "selfhost" ||
-    model !== CAMEL_CODE_LLM_MODEL
-  );
+  return model !== CAMEL_CODE_LLM_MODEL || (allowCamelCode && billingAccessMode !== "selfhost");
 }
 
 function sameJson(left: unknown, right: unknown): boolean {
@@ -353,6 +351,7 @@ interface ChatBaseProps {
   modelOptions?: ReadonlyArray<ModelPickerOption> | null;
   effectivePickerDefaultModel?: LlmModel | null;
   hasEffectivePickerDefault?: boolean;
+  allowCamelCode?: boolean;
   billingAccessMode?: ChatBillingAccessMode | null;
   canUnlockPremiumModels?: boolean;
   hostedCreditsPaused?: { reason: ModelPausedReason } | null;
@@ -646,6 +645,7 @@ function ChatBody({
   modelOptions: providedModelOptions,
   effectivePickerDefaultModel = null,
   hasEffectivePickerDefault = false,
+  allowCamelCode = true,
   billingAccessMode = null,
   canUnlockPremiumModels = false,
   hostedCreditsPaused = null,
@@ -684,16 +684,16 @@ function ChatBody({
   const allowedThreadModels = useMemo(
     () =>
       providedAllowedThreadModels?.filter((model) =>
-        isModelVisibleForChatRuntime(model, billingAccessMode),
+        isModelVisibleForChatRuntime(model, billingAccessMode, allowCamelCode),
       ),
-    [billingAccessMode, providedAllowedThreadModels],
+    [allowCamelCode, billingAccessMode, providedAllowedThreadModels],
   );
   const modelOptions = useMemo(
     () =>
       providedModelOptions?.filter((entry) =>
-        isModelVisibleForChatRuntime(entry.id, billingAccessMode),
+        isModelVisibleForChatRuntime(entry.id, billingAccessMode, allowCamelCode),
       ),
-    [billingAccessMode, providedModelOptions],
+    [allowCamelCode, billingAccessMode, providedModelOptions],
   );
   const navigate = useNavigate();
   const location = useLocation();
@@ -913,6 +913,7 @@ function ChatBody({
   }, [billingIdentityKey, resetByokForm, transitionBillingDialog]);
   useEffect(() => {
     if (
+      !allowCamelCode ||
       billingDialog.kind !== "none" ||
       !billingIdentityKey
     ) {
@@ -946,6 +947,7 @@ function ChatBody({
     };
     transitionBillingDialog(next);
   }, [
+    allowCamelCode,
     billingAccessMode,
     billingDialog,
     billingIdentityKey,
@@ -1248,12 +1250,13 @@ function ChatBody({
       {
         orgProvider: llmProvider,
         allowOpenAiSubscription,
-        allowCamelCode: billingAccessMode !== "selfhost",
+        allowCamelCode: allowCamelCode && billingAccessMode !== "selfhost",
       },
     );
     return modelCatalogEntriesForIds(options.map((option) => option.value));
   }, [
     allowedThreadModels,
+    allowCamelCode,
     allowOpenAiSubscription,
     billingAccessMode,
     llmProvider,
@@ -1293,7 +1296,7 @@ function ChatBody({
     useCamelCodeAllowance({
       workspaceId: resolvedWorkspaceId,
       model: selectedThreadModel,
-      enabled: !readOnly,
+      enabled: !readOnly && allowCamelCode,
     });
   useEffect(() => {
     setError((current) =>
@@ -1374,7 +1377,7 @@ function ChatBody({
     () => findCheapestSelectableModel(availableThreadModels),
     [availableThreadModels],
   );
-  const shouldAddCamelCodeToPicker = shouldPromptToAddCamelCode(
+  const shouldAddCamelCodeToPicker = allowCamelCode && shouldPromptToAddCamelCode(
     availableThreadModels,
     effectiveHostedCreditsPaused,
   );
@@ -4487,7 +4490,7 @@ function ChatBody({
                   </div>
                 ) : null}
                 <ModelFallbackBanner
-                  notice={modelFallbackNotice}
+                  notice={allowCamelCode ? modelFallbackNotice : null}
                   activeModel={selectedThreadModel}
                   isOrgAdmin={isOrgAdmin}
                   onTopUp={openBillingTopUp}
@@ -4503,6 +4506,7 @@ function ChatBody({
                     onOpenUsage={() => navigate("/settings/organization/usage")}
                     onTopUp={openBillingTopUp}
                     canTopUp={Boolean(isAdmin)}
+                    allowCamelCode={allowCamelCode}
                     pauseReason={effectiveHostedCreditsPaused?.reason ?? null}
                     userId={user?.id ?? null}
                     orgId={currentOrg?.id ?? null}
@@ -4740,7 +4744,7 @@ function ChatBody({
       </ChatPreviewProvider>
 
       <CamelCodeWelcomeDialog
-        open={billingDialog.kind === "welcome"}
+        open={allowCamelCode && billingDialog.kind === "welcome"}
         onOpenChange={handleBillingDialogOpenChange}
         onSeePremiumModels={() => openUnlockPremium(null)}
       />

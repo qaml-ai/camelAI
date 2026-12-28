@@ -72,6 +72,16 @@ describe("verifyStandardWebhook", () => {
 });
 
 describe("usageRowFor", () => {
+  it.each([
+    "openai/gpt-6.3-astra:nitro", "openai/gpt-6.2-sol:nitro", "openai/gpt-6.1-terra:nitro",
+    "deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214:nitro",
+  ])("charges hosted %s separately from free camelCode routes", model => {
+    const usage = { ...data, provider: "openrouter", model };
+    expect(usageRowFor("evt", usage, { billing_status: "active" }))
+      .toMatchObject({ billing_source: "hosted", credit_chargeable: true });
+    expect(usageRowFor("evt", usage, { billing_status: "enterprise" }).credit_chargeable).toBe(false);
+  });
+
   it.each(["", ":nitro"])("meters camelCode %s without charging credits for free or paid orgs", (suffix) => {
     for (const billing_status of ["inactive", "active"]) {
       expect(usageRowFor("evt", { ...data, model: `deepseek/deepseek-v4.1-flash-1017${suffix}` }, { billing_status }))

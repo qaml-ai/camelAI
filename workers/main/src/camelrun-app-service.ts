@@ -10,11 +10,13 @@ import {
   type AppAgentOperation,
 } from "./camelrun-app-routes";
 import { getWorkspaceModelPickerStateForOrg, selectNewThreadModel } from "../../../src/lib/chat-do.server";
+import { mintDoRpcCapability } from "../../../src/lib/do-rpc-capability";
+import { getVerifiedClaudeModels, needsClaudeApproval, replaceLegacyClaudeModelId } from "../../../src/lib/llm-provider-config";
 import { APP_AGENT_RESERVED_CONTEXT_KEYS } from "./app-agent-tools";
 import { checkHostedModelAccess, HostedModelAccessDenied, type AIVirtualBindingProps } from "./ai-virtual-binding";
 import { HostedModelFallbackRequiredError } from "./chat-thread/pi-model-config";
 import { orgKeyScope, v2BedrockRuntimeKeyScope } from "./agent-runtime/key-scopes";
-import { v2RuntimeRouteTarget, v2WireKeyScope } from "./agent-runtime/model-routes";
+import { isAzureCamelCodeModel, v2RuntimeRouteTarget, v2WireKeyScope } from "./agent-runtime/model-routes";
 import { resolveThreadRuntimeRoute, RuntimeRunRefused, syncV2RouteKeyScope } from "./agent-runtime/run-gates";
 import { RuntimeApiError } from "./agent-runtime/runtime-api";
 import {
@@ -282,6 +284,31 @@ function readAppAgentIdentity(state: unknown, props: CamelRunAppServiceProps, ke
   return { subject: identity.subject, context: ctx, billing: ctx.billing as Billing, keyScope };
 }
 
+/** Existing app agents and their forks can outlive the policy used at upsert. */
+async function checkStoredAppModel({ env, props }: Scope, agent: Fields, billing: Billing) {
+  const model = typeof agent.model === "string" ? agent.model : agent.effectiveModel;
+  if (typeof model !== "string") return;
+  const org = env.ORG.get(env.ORG.idFromName(props.orgId));
+  if (billing === "hosted" && isAzureCamelCodeModel(model)) {
+    const picker = materializeRpcResult(await awaitRpc(org.getModelPickerConfig()));
+    if (picker.policy?.allow_camel_code === false) {
+      throw new Refusal(403, "model_unavailable", "Your organization disabled camelCode. Upsert the agent with another model.");
+    }
+    return;
+  }
+  const [route, ...parts] = model.split("/");
+  const provider = route === "amazon-bedrock" ? "bedrock" : route;
+  if (provider !== "bedrock" && provider !== "anthropic" && provider !== "openrouter") return;
+  const claude = replaceLegacyClaudeModelId(parts.at(-1)?.replace(/:nitro$/, "") ?? "");
+  if (!needsClaudeApproval(claude)) return;
+  const record = materializeRpcResult(await awaitRpc(
+    org.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig")),
+  ));
+  if (billing !== "byok" || record?.provider !== provider || !getVerifiedClaudeModels(record).includes(claude)) {
+    throw new Refusal(403, "model_unavailable", "This Claude model requires approval on the current provider. Upsert the agent with an available model.");
+  }
+}
+
 async function sanitizeRun(scope: Scope, body: Fields, billing: Billing) {
   validateFields(body, runFields, "invalid_run_config");
   if (body.whileRunning !== undefined && body.whileRunning !== "queue")
@@ -437,6 +464,7 @@ async function proxyRequest(
     if (!state.ok) return state;
     const agent = await state.json<Fields>();
     const identity = readAppAgentIdentity(agent, props, key);
+    await checkStoredAppModel(scope, agent, identity.billing);
     if (operation === "run_start") {
       // Pin the scope that admission checked, including null for hosted. An
       // app cannot supply this field or change it while the request is queued.

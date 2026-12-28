@@ -24,7 +24,11 @@ import {
   CUSTOM_LLM_MODEL,
   type CustomLlmProviderApi,
   type LlmProviderConfigRecord,
+  type VerifiedClaudeModel,
   getDefaultLlmModel,
+  getVerifiedClaudeModels,
+  isBedrockOpenAiModel,
+  needsClaudeApproval,
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
   getStoredBedrockAwsRegion,
@@ -53,6 +57,7 @@ export type {
 } from "./model-picker-access";
 import { parseChannelIndicatorKindsJson } from "./channel-kinds";
 import {
+  compatiblePickerDefault,
   resolveDefaultModelForChat,
   resolveEffectivePickerConfig,
 } from "./model-picker-config";
@@ -312,6 +317,8 @@ async function getWorkspaceInfo(
 
 export interface WorkspaceModelPickerState {
   orgId: string;
+  allowCamelCode?: boolean;
+  verifiedClaudeModels?: readonly VerifiedClaudeModel[];
   llmProvider: LlmProvider | null;
   customApi: CustomLlmProviderApi | null;
   customModelId: string | null;
@@ -336,7 +343,9 @@ const UNLOCKABLE_CATALOG_IDS = (
 ).filter(
   (id) =>
     id !== CUSTOM_LLM_MODEL &&
-    id !== CAMEL_CODE_LLM_MODEL,
+    id !== CAMEL_CODE_LLM_MODEL &&
+    !needsClaudeApproval(id) &&
+    !isBedrockOpenAiModel(id),
 );
 
 export function isBillingLockedModel(
@@ -480,6 +489,8 @@ export async function getWorkspaceModelPickerStateForOrg(
     ? resolvedBillingAccess.mode
     : null;
   const isFreeMode = billingAccessMode === "camel_free";
+  const allowCamelCode = !isSelfhostRuntime(env) && orgPickerConfig.policy?.allow_camel_code !== false;
+  const verifiedClaudeModels = getVerifiedClaudeModels(effectiveLlmProviderConfig);
   const resolvedCatalog = resolveModelPickerCatalog({
     effectiveConfig,
     orgProvider: effectiveLlmProviderConfig?.provider,
@@ -487,11 +498,12 @@ export async function getWorkspaceModelPickerStateForOrg(
     customModelId,
     awsRegion,
     allowOpenAiSubscription,
-    allowCamelCode: billingAccessMode !== "selfhost",
+    allowCamelCode,
+    verifiedClaudeModels,
   });
   const isCustomPicker = effectiveConfig.use_platform_defaults === false;
   const visibleCatalog =
-    isFreeMode &&
+    allowCamelCode && isFreeMode &&
     !isCustomPicker &&
     !resolvedCatalog.some((entry) => entry.id === CAMEL_CODE_LLM_MODEL)
       ? [MODEL_CATALOG[CAMEL_CODE_LLM_MODEL], ...resolvedCatalog]
@@ -534,7 +546,9 @@ export async function getWorkspaceModelPickerStateForOrg(
           )
         ),
     );
-  const configuredDefault = effectiveConfig.default_model;
+  const configuredDefault = compatiblePickerDefault(
+    effectiveConfig.default_model, unlockedIds, effectiveConfig.pickerDefault,
+  );
   const configuredDefaultIsLocked = modelOptions.some(
     (entry) => entry.id === configuredDefault && entry.locked,
   );
@@ -556,6 +570,8 @@ export async function getWorkspaceModelPickerStateForOrg(
 
   return {
     orgId,
+    allowCamelCode,
+    verifiedClaudeModels,
     llmProvider: (effectiveLlmProviderConfig?.provider ?? null) as LlmProvider | null,
     customApi,
     customModelId,
@@ -613,6 +629,8 @@ export function selectNewThreadModel(
         customModelId: pickerState.customModelId,
         awsRegion: pickerState.awsRegion,
         allowOpenAiSubscription: pickerState.allowOpenAiSubscription,
+        allowCamelCode: pickerState.allowCamelCode,
+        verifiedClaudeModels: pickerState.verifiedClaudeModels,
       },
     ) ||
     !pickerState.allowedThreadModels.includes(selectedModel)
@@ -966,6 +984,8 @@ export async function updateThreadModel(
         customModelId: pickerState.customModelId,
         awsRegion: pickerState.awsRegion,
         allowOpenAiSubscription: pickerState.allowOpenAiSubscription,
+        allowCamelCode: pickerState.allowCamelCode,
+        verifiedClaudeModels: pickerState.verifiedClaudeModels,
       },
     ) ||
     !pickerState.allowedThreadModels.includes(model)

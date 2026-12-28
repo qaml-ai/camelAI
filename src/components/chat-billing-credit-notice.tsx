@@ -32,27 +32,27 @@ function storageKey(userId: string, orgId: string): string {
 const hostedCreditPauseCopy = {
   payg_credits_exhausted: {
     title: "Out of hosted credits",
-    admin: "camelCode is still available. Add credits to restore premium models.",
-    member: "camelCode is still available. Ask an admin to add credits.",
+    admin: "Add credits to restore premium models.",
+    member: "Ask an admin to add credits.",
   },
   included_credits_exhausted: {
     title: "Plan credits used",
     admin:
-      "camelCode is still available. Premium models return at renewal or after adding credits.",
+      "Premium models return at renewal or after adding credits.",
     member:
-      "camelCode is still available. Premium models return at renewal or after an admin adds credits.",
+      "Premium models return at renewal or after an admin adds credits.",
   },
   trial_credits_exhausted: {
     title: "Trial credits used",
     admin:
-      "camelCode is still available. Upgrade or add credits to restore premium models.",
+      "Upgrade or add credits to restore premium models.",
     member:
-      "camelCode is still available. Ask an admin to upgrade or add credits.",
+      "Ask an admin to upgrade or add credits.",
   },
   subscription_unavailable: {
     title: "Payment issue",
-    admin: "camelCode is still available. Fix payment to restore premium models.",
-    member: "camelCode is still available. Ask an admin to fix payment.",
+    admin: "Fix payment to restore premium models.",
+    member: "Ask an admin to fix payment.",
   },
 } satisfies Record<
   ModelPausedReason,
@@ -107,6 +107,7 @@ export function BillingCreditNotice({
   onOpenUsage,
   onTopUp,
   canTopUp = true,
+  allowCamelCode = true,
   pauseReason = null,
   userId = null,
   orgId = null,
@@ -116,6 +117,7 @@ export function BillingCreditNotice({
   onOpenUsage: () => void;
   onTopUp: () => void;
   canTopUp?: boolean;
+  allowCamelCode?: boolean;
   pauseReason?: ModelPausedReason | null;
   userId?: string | null;
   orgId?: string | null;
@@ -204,9 +206,8 @@ export function BillingCreditNotice({
     const pauseCopy = pauseReason ? hostedCreditPauseCopy[pauseReason] : null;
     const title = pauseCopy?.title ?? "You're out of hosted credits";
     const pauseDescription = pauseCopy
-      ? canTopUp
-        ? pauseCopy.admin
-        : pauseCopy.member
+      ? (allowCamelCode ? "camelCode is still available. " : "") +
+        (canTopUp ? pauseCopy.admin : pauseCopy.member)
       : null;
     const description =
       pauseDescription ??

@@ -16,6 +16,7 @@ export interface ModelPricingTier {
 
 export interface UsageTokens {
   model: string;
+  createdAtMs?: number;
   inputTokens: number;
   outputTokens: number;
   cacheCreationInputTokens: number;
@@ -58,7 +59,57 @@ const GPT_TERRA_STANDARD_PRICING: ModelPricing = {
   ],
 };
 
+// Prices in provider docs are per million tokens. Receipts always take
+// precedence over this fallback, in particular for variable OpenRouter routes.
+function rates(input: number, output: number, read: number, write = 0): ModelPricing {
+  return {
+    inputPerToken: input / 1e6,
+    outputPerToken: output / 1e6,
+    cacheReadPerToken: read / 1e6,
+    ...(write ? { cacheCreationPerToken: write / 1e6 } : {}),
+  };
+}
+
+function tiered(base: ModelPricing, inputTokensAbove: number, long: ModelPricing): ModelPricing {
+  return { ...base, tiers: [{ inputTokensAbove, ...long }] };
+}
+
+const HAIKU_55 = tiered(rates(0.1, 0.5, 0.01, 0.125), 100_000, rates(0.5, 2.5, 0.05, 0.625));
+const GROK_47 = tiered(rates(2, 6, 0.5), 200_000, rates(4, 12, 1));
+const SONNET_55 = rates(2, 10, 0.1, 2.5);
+// Keep the existing five-minute storage estimate for explicit Flash cache
+// creations. Google's hourly storage rate doubles when the promotion ends.
+const GEMINI_FLASH_38_STANDARD = rates(1.50, 7.50, 0.15, 1 / 12);
+const GEMINI_FLASH_38_PROMO = rates(0.75, 3.75, 0.075, 1 / 24);
+
+/** Google's published 50% discount runs through 2026-12-31. */
+function geminiFlash38Discounted(atMs = Date.now()): boolean {
+  return atMs < Date.UTC(2027, 0, 1);
+}
+
 const modelPricingTable: Record<string, ModelPricing> = {
+  // December 2026. The Bedrock Mantle in-region prices differ from OpenAI's.
+  "gpt-6.3-astra": tiered(rates(8, 40, 0.4, 10), 272_000, rates(16, 60, 0.8, 20)),
+  "openai.gpt-5.6-terra": tiered(rates(2.2, 13.2, 0.22, 2.75), 272_000, rates(4.4, 19.8, 0.44, 5.5)),
+  "us-gov.openai.gpt-5.6-terra": tiered(rates(2.7, 16.2, 0.27, 3.375), 272_000, rates(5.4, 24.3, 0.54, 6.75)),
+  "openai.gpt-6.3-astra": tiered(rates(8.8, 44, 0.44, 11), 272_000, rates(17.6, 66, 0.88, 22)),
+  "openai.gpt-6.2-sol": tiered(rates(2.2, 11, 0.11, 2.75), 272_000, rates(4.4, 16.5, 0.22, 5.5)),
+  "openai.gpt-6.1-terra": tiered(rates(1.1, 5.5, 0.055, 1.375), 272_000, rates(2.2, 8.25, 0.11, 2.75)),
+  "openai.gpt-6-luna": tiered(rates(0.11, 0.55, 0.011, 0.1375), 272_000, rates(0.22, 0.825, 0.022, 0.275)),
+  "claude-opus-5-6": rates(4, 20, 0.2, 5),
+  "claude-sonnet-5-6": rates(2, 10, 0.1, 2.5),
+  "claude-fable-5-2": rates(8, 40, 0.2, 10),
+  "google/gemini-4-neon": rates(3, 15, 0.15),
+  "google/gemini-4-carbon": rates(4, 20, 0.2),
+  "google/gemini-4-hydrogen": rates(1.5, 7.5, 0.075),
+  "google/gemini-helium": rates(1.5, 7.5, 0.075),
+  // OpenRouter catalog estimates for the exact deployed slugs, not the
+  // direct DeepSeek API's peak / off-peak rates or the old 1017 release.
+  "deepseek/deepseek-v4.1-flash-1214": rates(0.02, 0.10, 0.018),
+  "moonshotai/kimi-k3.1-pro": rates(0.30, 8, 0.15),
+  "moonshotai/kimi-k3.2-flash": rates(0.30, 1.20, 0.006),
+  "z-ai/glm-5.4": rates(1.4, 4.4, 0.26),
+
   // OpenRouter /api/v1/models and runtime catalog pricing, 2026-09-28.
   "claude-fable-5-1": {
     inputPerToken: 0.00001,
@@ -120,56 +171,14 @@ const modelPricingTable: Record<string, ModelPricing> = {
     cacheCreationPerToken: 0.0000125,
     cacheReadPerToken: 0.000001,
   },
-  "claude-sonnet-5-5": {
-    inputPerToken: 0.000002,
-    outputPerToken: 0.00001,
-    cacheCreationPerToken: 0.0000025,
-    cacheReadPerToken: 0.0000002,
-  },
-  "anthropic/claude-sonnet-5.5": {
-    inputPerToken: 0.000002,
-    outputPerToken: 0.00001,
-    cacheCreationPerToken: 0.0000025,
-    cacheReadPerToken: 0.0000002,
-  },
-  "anthropic/claude-sonnet-5-5": {
-    inputPerToken: 0.000002,
-    outputPerToken: 0.00001,
-    cacheCreationPerToken: 0.0000025,
-    cacheReadPerToken: 0.0000002,
-  },
-  "anthropic.claude-sonnet-5-5": {
-    inputPerToken: 0.000002,
-    outputPerToken: 0.00001,
-    cacheCreationPerToken: 0.0000025,
-    cacheReadPerToken: 0.0000002,
-  },
-  // Claude Haiku 5.5 (Pi 1.1 catalog, 2026-10-09): prompts over 100,000 input
-  // tokens cost 5x; this table has no tiers, so it holds the base price.
-  "claude-haiku-5-5": {
-    inputPerToken: 0.0000001,
-    outputPerToken: 0.0000005,
-    cacheCreationPerToken: 0.000000125,
-    cacheReadPerToken: 0.00000001,
-  },
-  "anthropic/claude-haiku-5.5": {
-    inputPerToken: 0.0000001,
-    outputPerToken: 0.0000005,
-    cacheCreationPerToken: 0.000000125,
-    cacheReadPerToken: 0.00000001,
-  },
-  "anthropic/claude-haiku-5-5": {
-    inputPerToken: 0.0000001,
-    outputPerToken: 0.0000005,
-    cacheCreationPerToken: 0.000000125,
-    cacheReadPerToken: 0.00000001,
-  },
-  "anthropic.claude-haiku-5-5": {
-    inputPerToken: 0.0000001,
-    outputPerToken: 0.0000005,
-    cacheCreationPerToken: 0.000000125,
-    cacheReadPerToken: 0.00000001,
-  },
+  "claude-sonnet-5-5": SONNET_55,
+  "anthropic/claude-sonnet-5.5": SONNET_55,
+  "anthropic/claude-sonnet-5-5": SONNET_55,
+  "anthropic.claude-sonnet-5-5": SONNET_55,
+  "claude-haiku-5-5": HAIKU_55,
+  "anthropic/claude-haiku-5.5": HAIKU_55,
+  "anthropic/claude-haiku-5-5": HAIKU_55,
+  "anthropic.claude-haiku-5-5": HAIKU_55,
   "claude-sonnet-5": {
     inputPerToken: 0.000002,
     outputPerToken: 0.00001,
@@ -418,49 +427,15 @@ const modelPricingTable: Record<string, ModelPricing> = {
     outputPerToken: 0,
     cacheReadPerToken: 0,
   },
-  // OpenRouter /api/v1/models pricing snapshot, 2026-09-28.
-  "moonshotai/kimi-k3": {
-    inputPerToken: 0.000003,
-    outputPerToken: 0.000015,
-    cacheReadPerToken: 0.0000003,
-  },
-  "kimi-k3": {
-    inputPerToken: 0.000003,
-    outputPerToken: 0.000015,
-    cacheReadPerToken: 0.0000003,
-  },
-  "x-ai/grok-4.7": {
-    inputPerToken: 0.0000016,
-    outputPerToken: 0.0000048,
-    cacheReadPerToken: 0.0000004,
-  },
-  "grok-4.7": {
-    inputPerToken: 0.0000016,
-    outputPerToken: 0.0000048,
-    cacheReadPerToken: 0.0000004,
-  },
-  "z-ai/glm-5.3-flash": {
-    inputPerToken: 0.00000015,
-    outputPerToken: 0.0000005,
-    cacheReadPerToken: 0.00000003,
-  },
-  "glm-5.3-flash": {
-    inputPerToken: 0.00000015,
-    outputPerToken: 0.0000005,
-    cacheReadPerToken: 0.00000003,
-  },
-  "google/gemini-3.8-flash": {
-    inputPerToken: 0.00000075,
-    outputPerToken: 0.00000375,
-    cacheCreationPerToken: 0.0000000416666666666667,
-    cacheReadPerToken: 0.000000075,
-  },
-  "gemini-3.8-flash": {
-    inputPerToken: 0.00000075,
-    outputPerToken: 0.00000375,
-    cacheCreationPerToken: 0.0000000416666666666667,
-    cacheReadPerToken: 0.000000075,
-  },
+  // OpenRouter estimates for the current Pi provider catalog, December 2026.
+  "moonshotai/kimi-k3": rates(0.192, 15.9, 0.182),
+  "kimi-k3": rates(0.192, 15.9, 0.182),
+  "x-ai/grok-4.7": GROK_47,
+  "grok-4.7": GROK_47,
+  "z-ai/glm-5.3-flash": rates(0.075, 0.25, 0.015),
+  "glm-5.3-flash": rates(0.075, 0.25, 0.015),
+  "google/gemini-3.8-flash": GEMINI_FLASH_38_STANDARD,
+  "gemini-3.8-flash": GEMINI_FLASH_38_STANDARD,
   "deepseek/deepseek-v4.1-flash-1017": {
     inputPerToken: 0.00000015,
     outputPerToken: 0.0000006,
@@ -471,11 +446,7 @@ const modelPricingTable: Record<string, ModelPricing> = {
     outputPerToken: 0.0000006,
     cacheReadPerToken: 0.000000003,
   },
-  "deepseek/deepseek-v4.1-flash": {
-    inputPerToken: 0.0000003,
-    outputPerToken: 0.0000012,
-    cacheReadPerToken: 0.000000006,
-  },
+  "deepseek/deepseek-v4.1-flash": rates(0.05, 0.24, 0.018),
   // Historical camelCode on camelRun's platform Azure deployment.
   "azure/deepseek-v4.1-flash": {
     inputPerToken: 0.0000003,
@@ -519,17 +490,9 @@ const modelPricingTable: Record<string, ModelPricing> = {
     outputPerToken: 0.000006,
     cacheReadPerToken: 0.0000005,
   },
-  // OpenRouter /api/v1/models pricing snapshot, 2026-09-23.
-  "z-ai/glm-5.3": {
-    inputPerToken: 0.00000084,
-    outputPerToken: 0.00000264,
-    cacheReadPerToken: 0.000000156,
-  },
-  "glm-5.3": {
-    inputPerToken: 0.00000084,
-    outputPerToken: 0.00000264,
-    cacheReadPerToken: 0.000000156,
-  },
+  // GLM 5.3 uses the current router estimate. Preserve 5.2 for historical usage.
+  "z-ai/glm-5.3": rates(0.45, 2, 0),
+  "glm-5.3": rates(0.45, 2, 0),
   "z-ai/glm-5.2": {
     inputPerToken: 0.0000012,
     outputPerToken: 0.0000041,
@@ -603,12 +566,27 @@ const modelPricingTable: Record<string, ModelPricing> = {
   },
 };
 
+// Geographic profiles have their own rates. Bare ids and global profiles
+// keep the base price. Receipts take precedence for account-specific rates.
+const bedrockGeoRates: Readonly<Record<string, ModelPricing>> = {
+  "opus-5-6": rates(4.4, 22, 0.22, 5.5),
+  "opus-5-5": rates(4.4, 22, 0.22, 5.5),
+  "sonnet-5-6": rates(2.2, 11, 0.11, 2.75),
+  "fable-5-2": rates(8.8, 44, 0.22, 11),
+  "fable-5-1": rates(11, 55, 0.275, 13.75),
+  "haiku-4-5-20251001-v1:0": rates(1.1, 5.5, 0.11, 1.375),
+};
+
 export function normalizePricingModel(model: string): string {
-  let normalized = model.trim();
+  let normalized = model.trim()
+    .replace(/^bedrock-openai-us-gov-(?:east|west)-1\//, "us-gov.")
+    .replace(/^(?:amazon-bedrock|bedrock|bedrock-openai-[a-z0-9-]+|openai-codex|gemini)\//, "")
+    .replace(/^(gpt-(?:6[^/]+|5\.6-terra))-bedrock$/, "openai.$1");
   normalized = normalized.endsWith(":nitro")
     ? normalized.slice(0, -":nitro".length)
     : normalized;
   while (true) {
+    if (Object.hasOwn(modelPricingTable, normalized)) return normalized;
     const before = normalized;
     for (const prefix of [
       "camel/",
@@ -625,8 +603,8 @@ export function normalizePricingModel(model: string): string {
   }
 }
 
-export function lookupPricing(model: string): ModelPricing {
-  return lookupPricingOrNull(model) ?? modelPricingTable[SONNET_FALLBACK_MODEL];
+export function lookupPricing(model: string, atMs?: number): ModelPricing {
+  return lookupPricingOrNull(model, atMs) ?? modelPricingTable[SONNET_FALLBACK_MODEL];
 }
 
 /**
@@ -634,10 +612,35 @@ export function lookupPricing(model: string): ModelPricing {
  * `lookupPricing`, this helper never applies the compatibility Sonnet fallback
  * and is therefore safe to use as an accounting authority for hard limits.
  */
-export function lookupPricingOrNull(model: string): ModelPricing | null {
-  if (modelPricingTable[model]) return modelPricingTable[model];
+export function lookupPricingOrNull(model: string, atMs?: number): ModelPricing | null {
   const normalized = normalizePricingModel(model);
-  if (modelPricingTable[normalized]) return modelPricingTable[normalized];
+  if (normalized.includes("gemini-3.8-flash")) {
+    return geminiFlash38Discounted(atMs) ? GEMINI_FLASH_38_PROMO : GEMINI_FLASH_38_STANDARD;
+  }
+  // Gemini 4 charges for cache writes from January 12. Only bill tokens
+  // reported as cache creations, never infer a write from ordinary input.
+  if (/^(?:google\/)?gemini-(?:4-(?:neon|carbon|hydrogen)|helium)$/.test(normalized)) {
+    const price = modelPricingTable[normalized.startsWith("google/") ? normalized : `google/${normalized}`];
+    return (atMs ?? Date.now()) >= Date.UTC(2027, 0, 12)
+      ? { ...price, cacheCreationPerToken: price.inputPerToken * 1.25 }
+      : price;
+  }
+  if (Object.hasOwn(modelPricingTable, normalized)) return modelPricingTable[normalized];
+
+  // Match current versions before older family-level fallbacks.
+  const geo = /^(?:us|eu|in|jp|au|us-gov)\.anthropic\.claude-(.+)$/.exec(normalized);
+  if (geo && Object.hasOwn(bedrockGeoRates, geo[1])) return bedrockGeoRates[geo[1]];
+  const claude = /^(?:global\.)?(?:anthropic[./])?(?:claude-)?(opus-5[.-]6|sonnet-5[.-]6|fable-5[.-]2)$/.exec(normalized);
+  if (claude) return modelPricingTable[`claude-${claude[1].replace(".", "-")}`];
+  if (normalized.startsWith("gpt-6.3-astra-")) return modelPricingTable["gpt-6.3-astra"];
+  if (normalized.startsWith("gpt-6.2-sol-")) return modelPricingTable["gpt-6.2-sol"];
+  if (normalized.startsWith("gemini-") && Object.hasOwn(modelPricingTable, `google/${normalized}`)) {
+    return modelPricingTable[`google/${normalized}`];
+  }
+  if (normalized === "deepseek-v4.1-flash-1214") return modelPricingTable["deepseek/deepseek-v4.1-flash-1214"];
+  if (normalized === "deepseek-v4.1-flash-1017") return modelPricingTable["deepseek/deepseek-v4.1-flash-1017"];
+  if (normalized === "kimi-k3.1-pro" || normalized === "kimi-k3.2-flash") return modelPricingTable[`moonshotai/${normalized}`];
+  if (normalized === "glm-5.4") return modelPricingTable["z-ai/glm-5.4"];
 
   if (normalized.startsWith("gpt-5.6-terra")) {
     return modelPricingTable["gpt-5.6-terra"];
@@ -756,9 +759,6 @@ export function lookupPricingOrNull(model: string): ModelPricing | null {
   ) {
     return modelPricingTable["anthropic/claude-haiku-4.5"];
   }
-  if (normalized.includes("gemini-3.8-flash")) {
-    return modelPricingTable["google/gemini-3.8-flash"];
-  }
   if (normalized.includes("gemini-3.5-flash")) {
     return modelPricingTable["google/gemini-3.5-flash"];
   }
@@ -772,7 +772,7 @@ export function lookupPricingOrNull(model: string): ModelPricing | null {
 }
 
 export function calculateUsageCostUsd(usage: UsageTokens): number {
-  const basePricing = lookupPricing(usage.model);
+  const basePricing = lookupPricing(usage.model, usage.createdAtMs);
   const totalPromptTokens =
     Math.max(0, usage.inputTokens) +
     Math.max(0, usage.cacheCreationInputTokens) +

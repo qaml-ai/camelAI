@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { OrgUsageControls } from "../src/identity/org/usage-controls";
+import { usageRowFor } from "../src/agent-runtime/usage";
 import { createOrg, createUser, type TestEnv } from "./test-helpers";
 
 const testEnv = env as unknown as TestEnv;
@@ -493,16 +494,54 @@ describe("OrgDO per-user LLM usage controls", () => {
       usage_kind: "llm", usage_surface: "agent", source: "agent_runtime", source_id: "gemini-byok",
     });
     expect((await orgStub.getUsageLog({ user_id: userId })).entries[0])
-      .toMatchObject({ metered_cost_usd: 0.75, cost_source: "builtin_pricing" });
+      .toMatchObject({ metered_cost_usd: Date.now() < Date.UTC(2027, 0, 1) ? 0.75 : 1.5, cost_source: "builtin_pricing" });
     expect(await orgStub.checkUserLlmUsageAccess(model)).toMatchObject({ allowed: false, reason: "limit_exceeded" });
     expect(await orgStub.getCreditChargeableSpendUsd()).toBe(0);
+  });
+
+  it("applies the Gemini discount at generation time even for delayed events", async () => {
+    const { userId } = await createUser(testEnv, email("flash-price"), "password123", "Gemini Owner");
+    const { org } = await createOrg(testEnv, "Flash Pricing", userId);
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const cutoff = Date.UTC(2027, 0, 1);
+    for (const at of [cutoff, cutoff - 1]) {
+      await orgStub.recordUsage(usageRowFor(`flash-${at}`, {
+        agentId: "agent", actor: userId, keyScope: "org_scope", provider: "google",
+        model: "gemini-3.8-flash", input: 1_000_000, at,
+      }, null));
+    }
+    const { entries } = await orgStub.getUsageLog({ user_id: userId });
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ created_at_ms: cutoff, cost_usd: 1.5, metered_cost_usd: 1.5 }),
+      expect.objectContaining({ created_at_ms: cutoff - 1, cost_usd: 0.75, metered_cost_usd: 0.75 }),
+    ]));
+  });
+
+  it("keeps GovCloud pricing without changing Mantle IDs or overriding an org rate", async () => {
+    const { userId } = await createUser(testEnv, email("gov-price"), "password123", "GovCloud Owner");
+    const { org } = await createOrg(testEnv, "Partition Pricing", userId);
+    const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
+    const model = "openai.gpt-5.6-terra";
+    const event = {
+      agentId: "agent", actor: userId, keyScope: "org_scope", model, input: 100_000,
+    };
+    await orgStub.recordUsage(usageRowFor("gov-west", { ...event, provider: "bedrock-openai-us-gov-west-1" }, null));
+    await orgStub.setLlmUsagePricing([{
+      provider: "bedrock", model, input_usd_per_million: 1, output_usd_per_million: 1,
+    }]);
+    await orgStub.recordUsage(usageRowFor("gov-east", { ...event, provider: "bedrock-openai-us-gov-east-1" }, null));
+    const { entries } = await orgStub.getUsageLog({ user_id: userId, provider: "bedrock", model });
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ cost_usd: 0.27, metered_cost_usd: 0.27, cost_source: "builtin_pricing" }),
+      expect.objectContaining({ cost_usd: 0.27, metered_cost_usd: 0.1, cost_source: "org_override" }),
+    ]));
   });
 
   it("settles Bedrock GPT request ids with built-in pricing", async () => {
     const { userId } = await createUser(testEnv, email("bedrock-gpt-owner"), "password123", "Bedrock GPT Owner");
     const { org } = await createOrg(testEnv, "Bedrock GPT Pricing", userId);
     const orgStub = testEnv.ORG.get(testEnv.ORG.idFromName(org.id));
-    for (const model of ["openai.gpt-5.6-sol", "openai.gpt-5.6-terra"]) {
+    for (const model of ["openai.gpt-5.6-sol", "openai.gpt-5.6-terra", "openai.gpt-6.3-astra"]) {
       await orgStub.recordUsage({
         user_id: userId,
         provider: "bedrock",
@@ -516,7 +555,7 @@ describe("OrgDO per-user LLM usage controls", () => {
     }
 
     const page = await orgStub.getUsageLog({ user_id: userId, limit: 10 });
-    expect(page.entries).toHaveLength(2);
+    expect(page.entries).toHaveLength(3);
     expect(page.entries).toEqual(expect.arrayContaining([
       expect.objectContaining({
         model: "openai.gpt-5.6-sol",
@@ -526,7 +565,12 @@ describe("OrgDO per-user LLM usage controls", () => {
       expect.objectContaining({
         model: "openai.gpt-5.6-terra",
         cost_source: "builtin_pricing",
-        metered_cost_usd: 0.2,
+        metered_cost_usd: 0.22,
+      }),
+      expect.objectContaining({
+        model: "openai.gpt-6.3-astra",
+        cost_source: "builtin_pricing",
+        metered_cost_usd: 0.88,
       }),
     ]));
   });

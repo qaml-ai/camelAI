@@ -15,6 +15,8 @@ import { ModelLogo } from "@/components/model-logo";
 import { SettingsHeader } from "@/components/settings/settings-header";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -42,16 +44,20 @@ import {
   sortAdditionalModelCatalogEntries,
   type ModelCatalogEntry,
 } from "@/lib/model-catalog";
-import { resolveEffectivePickerConfig } from "@/lib/model-picker-config";
+import { compatiblePickerDefault, resolveEffectivePickerConfig } from "@/lib/model-picker-config";
 import {
   CAMEL_CODE_LLM_MODEL,
   CUSTOM_LLM_MODEL,
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
   getStoredBedrockAwsRegion,
+  getVerifiedClaudeModels,
   getVisibleLlmModelOptions,
+  isBedrockOpenAiModel,
   isLlmModel,
+  needsClaudeApproval,
   type CustomLlmProviderApi,
+  type VerifiedClaudeModel,
 } from "@/lib/llm-provider-config";
 import {
   isOrgBillingAccessReady,
@@ -110,6 +116,7 @@ type ActionTarget =
       scope: "org";
       config: OrgModelPickerConfig;
       visibleModelIds: Set<LlmModel>;
+      canSetDefault: (model: LlmModel) => boolean;
       save: (
         config: OrgModelPickerConfig,
         details: Record<string, unknown>,
@@ -158,6 +165,7 @@ function buildPickerRows(
     awsRegion?: string | null;
     allowOpenAiSubscription?: boolean;
     allowCamelCode?: boolean;
+    verifiedClaudeModels?: readonly VerifiedClaudeModel[];
   },
 ): PickerModelRow[] {
   return resolveModelPickerCatalog({
@@ -168,14 +176,13 @@ function buildPickerRows(
     awsRegion: options.awsRegion,
     allowOpenAiSubscription: options.allowOpenAiSubscription,
     allowCamelCode: options.allowCamelCode,
+    verifiedClaudeModels: options.verifiedClaudeModels,
   })
     .filter((entry) => visibleModelIds.has(entry.id))
     .map((entry) => ({
       entry,
       addedAt: entry.addedAt,
-      isDefault:
-        config.use_platform_defaults === false &&
-        entry.id === config.default_model,
+      isDefault: entry.id === config.default_model,
     }));
 }
 
@@ -256,7 +263,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const billingAccessMode = isOrgBillingAccessReady(billingAccess)
     ? billingAccess.mode
     : null;
-  const allowCamelCode = billingAccessMode !== "selfhost";
+  const allowCamelCode = !isSelfhostRuntime(env) && orgConfig.policy?.allow_camel_code !== false;
+  const verifiedClaudeModels = getVerifiedClaudeModels(effectiveLlmProviderConfig);
   const visibleModelIds = getVisibleModelIdsForSettings(
     effectiveLlmProviderConfig?.provider,
     customApi,
@@ -264,6 +272,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     awsRegion,
     allowOpenAiSubscription,
     allowCamelCode,
+    verifiedClaudeModels,
   );
   const showLockedModels =
     billingAccessMode !== "enterprise" && billingAccessMode !== "selfhost";
@@ -282,6 +291,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           .filter(
             (entry) =>
               !visibleModelIds.has(entry.id) &&
+              !needsClaudeApproval(entry.id) &&
+              !isBedrockOpenAiModel(entry.id) &&
               entry.id !== CUSTOM_LLM_MODEL &&
               entry.id !== CAMEL_CODE_LLM_MODEL,
           )
@@ -295,10 +306,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const workspaceConfig = selectedWorkspace
     ? (workspaceConfigs.get(selectedWorkspace.id) ?? null)
     : null;
-  const effectiveConfig =
-    scope === "ws"
-      ? resolveEffectivePickerConfig(orgConfig, workspaceConfig)
-      : { ...orgConfig, source: "org" as const };
+  const effectiveConfig = resolveEffectivePickerConfig(orgConfig, workspaceConfig);
+  effectiveConfig.default_model = compatiblePickerDefault(
+    effectiveConfig.default_model,
+    effectiveConfig.use_platform_defaults
+      ? visibleModelIds
+      : new Set(effectiveConfig.models.map(({ id }) => id).filter((id) => visibleModelIds.has(id))),
+    effectiveConfig.pickerDefault,
+  );
   const displayConfig = normalizeConfigForVisibleModels(
     effectiveConfig,
     visibleModelIds,
@@ -310,6 +325,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     awsRegion,
     allowOpenAiSubscription,
     allowCamelCode,
+    verifiedClaudeModels,
   });
   const useOrgDefaults =
     scope === "ws" ? (workspaceConfig?.use_org_defaults ?? true) : false;
@@ -327,6 +343,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         workspaceConfigs.get(workspace.id)?.use_org_defaults === false,
     })),
     useOrgDefaults,
+    allowCamelCode,
+    orgDefault: orgConfig.policy?.default_model ?? null,
     allowOpenAiSubscription,
     billingAccessMode,
     billingStatus: authContext.currentOrg.billing_status,
@@ -363,28 +381,39 @@ async function loadActionTarget(args: {
     env,
     authContext.currentOrgLlmProviderConfig,
   );
-  const allowOpenAiSubscription =
-    (await orgStub.getOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getOpenAiSubscription"))) !== null;
+  const [orgConfig, subscription] = await Promise.all([
+    orgStub.getModelPickerConfig(),
+    orgStub.getOpenAiSubscription(await mintDoRpcCapability(env, "OrgDO.getOpenAiSubscription")),
+  ]);
+  const allowOpenAiSubscription = subscription !== null;
   const visibleModelIds = getVisibleModelIdsForSettings(
     effectiveLlmProviderConfig?.provider,
     getStoredCustomLlmProviderApi(effectiveLlmProviderConfig),
     getStoredCustomLlmProviderModelId(effectiveLlmProviderConfig),
     getStoredBedrockAwsRegion(effectiveLlmProviderConfig),
     allowOpenAiSubscription,
-    !isSelfhostRuntime(env),
+    !isSelfhostRuntime(env) && orgConfig.policy?.allow_camel_code !== false,
+    getVerifiedClaudeModels(effectiveLlmProviderConfig),
   );
 
   if (scope === "org") {
+    const access = resolveOrgBillingAccess({
+      env, org: authContext.currentOrg, llmProviderConfig: effectiveLlmProviderConfig,
+    });
+    const isFreeMode = isOrgBillingAccessReady(access) && access.mode === "camel_free";
     return {
       scope,
-      config: await orgStub.getModelPickerConfig(),
+      config: orgConfig,
       visibleModelIds,
+      canSetDefault: (model) => !isBillingLockedModel(model, { isFreeMode, allowOpenAiSubscription }),
       save: async (
         config: OrgModelPickerConfig,
         details: Record<string, unknown>,
       ) =>
         await orgStub.setModelPickerConfig(config, {
           actorId: authContext.user.id,
+          field: details.intent === "setAllowCamelCode" ? "allow_camel_code"
+            : details.intent === "setOrgDefault" ? "default_model" : "picker",
           details,
         }),
     };
@@ -396,10 +425,7 @@ async function loadActionTarget(args: {
     workspaces,
   );
   const workspaceStub = getWorkspaceStub(authEnv, workspace.id);
-  const [orgConfig, workspaceConfig] = await Promise.all([
-    orgStub.getModelPickerConfig(),
-    workspaceStub.getModelPickerConfig(),
-  ]);
+  const workspaceConfig = await workspaceStub.getModelPickerConfig();
 
   return {
     scope,
@@ -471,6 +497,7 @@ function getVisibleModelIdsForSettings(
   awsRegion?: string | null,
   allowOpenAiSubscription?: boolean,
   allowCamelCode?: boolean,
+  verifiedClaudeModels?: readonly VerifiedClaudeModel[],
 ): Set<LlmModel> {
   return new Set(
     getVisibleLlmModelOptions(null, {
@@ -480,6 +507,7 @@ function getVisibleModelIdsForSettings(
       awsRegion,
       allowOpenAiSubscription,
       allowCamelCode,
+      verifiedClaudeModels,
     }).map((option) => option.value),
   );
 }
@@ -557,6 +585,35 @@ export async function action({ request, context }: Route.ActionArgs) {
     workspaceId: formData.get("workspaceId")?.toString() ?? null,
   });
   const intent = formData.get("intent");
+
+  if (intent === "setAllowCamelCode" || intent === "setOrgDefault") {
+    if (target.scope !== "org") {
+      return response({ error: "Only organization settings can change this policy." }, { status: 400 });
+    }
+    const policy = { ...target.config.policy };
+    if (intent === "setAllowCamelCode") {
+      const allow = formData.get("allowCamelCode");
+      if (isSelfhostRuntime(getEnv(context)) || (allow !== "true" && allow !== "false")) {
+        return response({ error: "Invalid camelCode setting." }, { status: 400 });
+      }
+      if (allow === "true") delete policy.allow_camel_code;
+      else {
+        policy.allow_camel_code = false;
+        if (policy.default_model === CAMEL_CODE_LLM_MODEL) delete policy.default_model;
+      }
+    } else {
+      const model = formData.get("model");
+      if (model === "") delete policy.default_model;
+      else if (isLlmModel(model) && target.visibleModelIds.has(model) && target.canSetDefault(model) &&
+        (target.config.use_platform_defaults !== false || target.config.models.some(({ id }) => id === model))) {
+        policy.default_model = model;
+      } else {
+        return response({ error: "Choose a model available in the organization picker." }, { status: 400 });
+      }
+    }
+    await target.save({ ...target.config, policy }, { intent, policy });
+    return response({ success: true, message: "Updated organization model policy" });
+  }
 
   if (intent === "setUseOrgDefaults") {
     if (target.scope !== "ws") {
@@ -700,12 +757,12 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (rawModelString && !model) {
       return response({ error: "A valid model is required" }, { status: 400 });
     }
-  const nextDefault = model;
-  if (
-    nextDefault &&
+    const nextDefault = model;
+    if (
+      nextDefault &&
       currentConfig.use_platform_defaults === false &&
       !currentConfig.models.some((item) => item.id === nextDefault)
-  ) {
+    ) {
       return response({ error: "Default model must be in the picker" }, { status: 400 });
     }
     if (nextDefault) {
@@ -870,6 +927,7 @@ export default function OrganizationModelsPage() {
   const source = pendingSource ?? derivedSource;
   const editable = source === "custom";
   const editingCustomList = data.config.usePlatformDefaults === false;
+  const hasOrgDefault = data.config.inPicker.some(({ entry }) => entry.id === data.orgDefault);
   const orgResolvedDataAvailable = data.useOrgDefaults;
   const sourceDescription =
     data.scope === "org"
@@ -877,7 +935,7 @@ export default function OrganizationModelsPage() {
         ? "Kept up to date by camelAI. New models appear automatically and retired models are removed."
         : "You manage this list. New models won't be added automatically."
       : source === "custom"
-        ? "This workspace has its own list. New models won't be added automatically, and changes to org settings won't affect it."
+        ? "This workspace has its own list. Organization-wide model policies still apply."
         : orgResolvedDataAvailable
           ? data.config.usePlatformDefaults
             ? "This workspace follows your org's setting, which is currently camelAI's default lineup."
@@ -969,6 +1027,51 @@ export default function OrganizationModelsPage() {
         title="Models"
         description="Choose which models appear in your team's picker."
       />
+
+      {data.scope === "org" && (
+        <section className="space-y-3" aria-label="Organization model policy">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-sm font-medium" htmlFor="org-chat-default">New chats across workspaces</label>
+            <Select
+              value={data.orgDefault ?? "inherit"}
+              disabled={isSubmitting}
+              onValueChange={(value) => submit("setOrgDefault", isLlmModel(value) ? value : null)}
+            >
+              <SelectTrigger id="org-chat-default" className="w-56"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="inherit">Use picker defaults</SelectItem>
+                {data.orgDefault && !hasOrgDefault && (
+                  <SelectItem value={data.orgDefault} disabled>{modelLabel(data.orgDefault)} (unavailable)</SelectItem>
+                )}
+                {data.config.inPicker.map(({ entry }) => (
+                  <SelectItem key={entry.id} value={entry.id} disabled={billingLockedModelIds.has(entry.id)}>
+                    {entry.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <p className="text-sm text-muted-foreground">
+            This choice takes priority wherever the workspace picker includes the model. Existing chats keep their model.
+          </p>
+          {data.billingAccessMode !== "selfhost" && (
+            <div className="flex items-center justify-between gap-4">
+              <label htmlFor="org-camel-code" className="text-sm font-medium">Allow camelCode across workspaces</label>
+              <Switch
+                id="org-camel-code"
+                checked={data.allowCamelCode !== false}
+                disabled={isSubmitting}
+                onCheckedChange={(allow) => submitForm({ intent: "setAllowCamelCode", allowCamelCode: String(allow) })}
+              />
+            </div>
+          )}
+          {data.allowCamelCode === false && data.billingAccessMode !== "selfhost" && (
+            <p className="text-sm text-muted-foreground">
+              camelCode is disabled, including automatic credit fallback. Chats using it need a different model to continue.
+            </p>
+          )}
+        </section>
+      )}
 
       {data.showLockedModels && data.billingLockedModelIds.length > 0 ? (
         <div className="space-y-2 rounded-lg border p-4">
@@ -1105,7 +1208,7 @@ export default function OrganizationModelsPage() {
                 editable={editable}
                 billingLocked={billingLockedModelIds.has(row.entry.id)}
                 actionDisabled={isSubmitting}
-                defaultDisabled={isSubmitting || !editingCustomList}
+                defaultDisabled={isSubmitting || !editingCustomList || hasOrgDefault}
               />
             ))}
           </div>

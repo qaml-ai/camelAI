@@ -268,11 +268,11 @@ function isBillingOrCreditError(lowerMessage: string): boolean {
   );
 }
 
-function isBedrockProviderDataShareRequired(lowerMessage: string): boolean {
+function isBedrockRetentionMismatch(lowerMessage: string): boolean {
   return (
-    lowerMessage.includes("data retention mode") &&
-    lowerMessage.includes("default") &&
-    lowerMessage.includes("not available")
+    lowerMessage.includes("aws_review") ||
+    (lowerMessage.includes("data retention mode") &&
+      (lowerMessage.includes("not available") || lowerMessage.includes("not supported")))
   );
 }
 
@@ -357,13 +357,13 @@ export function getChatApiErrorPresentation(
 
   if (
     context.llmProvider === "bedrock" &&
-    isBedrockProviderDataShareRequired(lowerMessage)
+    isBedrockRetentionMismatch(lowerMessage)
   ) {
     return {
       kind: "generic",
-      title: "Bedrock data retention must be enabled for Fable 5.1",
+      title: "This model is unavailable under your Bedrock retention policy",
       message:
-        "Claude Fable 5.1 on Bedrock requires provider data sharing. Ask an AWS admin to grant bedrock-mantle:PutAccountDataRetention, then set Bedrock Mantle data retention to provider_data_share. Account-level API: PUT https://bedrock-mantle.<region>.api.aws/v1/data_retention with {\"mode\":\"provider_data_share\"}. Project-level API: POST https://bedrock-mantle.<region>.api.aws/v1/organization/projects/{project_id} with {\"data_retention\":{\"mode\":\"provider_data_share\"}}. This is an AWS data-sharing setting, so camelAI cannot enable it automatically.",
+        "Choose a model your AWS account already supports. For zero data retention, use Opus 5.5 unless AWS has confirmed Opus 5.6 eligibility for your account. camelAI has not changed your retention settings.",
       actionHref: BEDROCK_DATA_RETENTION_DOCS_URL,
       actionLabel: "Open AWS data retention docs",
     };

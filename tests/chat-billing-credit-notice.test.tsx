@@ -14,6 +14,7 @@ const exhaustedStatus: BillingCreditStatus = {
 function renderNotice(
   pauseReason: ModelPausedReason | null,
   canTopUp = true,
+  allowCamelCode = true,
 ) {
   return render(
     <BillingCreditNotice
@@ -21,6 +22,7 @@ function renderNotice(
       onOpenUsage={vi.fn()}
       onTopUp={vi.fn()}
       canTopUp={canTopUp}
+      allowCamelCode={allowCamelCode}
       pauseReason={pauseReason}
     />,
   );
@@ -28,6 +30,12 @@ function renderNotice(
 
 describe("BillingCreditNotice", () => {
   afterEach(cleanup);
+
+  it("does not offer camelCode when the organization disabled it", () => {
+    const { container } = renderNotice("payg_credits_exhausted", false, false);
+    expect(container).toHaveTextContent("Ask an admin to add credits.");
+    expect(container).not.toHaveTextContent("camelCode");
+  });
 
   it.each([
     [

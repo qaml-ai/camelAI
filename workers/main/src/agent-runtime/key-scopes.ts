@@ -15,8 +15,11 @@ import {
   BEDROCK_OPENAI_MODEL_REGIONS,
   getLlmModelOptions,
   isBedrockOpenAiModelAllowedInRegion,
+  needsClaudeApproval,
   parseStoredLlmProviderConfig,
+  replaceLegacyClaudeModelId,
   type LlmProviderStoredConfig,
+  type VerifiedClaudeModel,
 } from "../../../../src/lib/llm-provider-config";
 import { buildCloudflareGatewayUrl } from "../../../../src/lib/cloudflare-ai-gateway";
 import {
@@ -96,6 +99,7 @@ type ModelProviders = Record<string, KeyScopeModelProvider>;
 export interface ScopeEntries {
   providers: Providers;
   modelProviders?: ModelProviders;
+  verifiedClaudeModels?: readonly VerifiedClaudeModel[];
 }
 
 /** The scope model provider an org's custom endpoint is: its agents name `custom/<model id>`. */
@@ -237,6 +241,7 @@ async function scopeEntries(
       return {
         providers: { "amazon-bedrock": { apiKey: creds.bearer_token, baseUrl: `https://bedrock-runtime.${region}.amazonaws.com` } },
         modelProviders: await bedrockOpenAiModelProviders(creds.bearer_token, region),
+        verifiedClaudeModels: config.verified_claude_models,
       };
     }
     case "custom": {
@@ -386,7 +391,8 @@ async function bedrockOpenAiModelProviders(apiKey: string, region: string): Prom
     const bedrock = mapping.bedrockOpenAiModelConfig(reference.modelId, region);
     const served = bedrock ? BEDROCK_OPENAI_BASE_URL.exec(bedrock.baseUrl)?.[1] : undefined;
     if (!bedrock || !served) continue;
-    const declared = declaredModel(bedrock.modelId, piCatalogModel(getModel, reference.provider, reference.modelId));
+    const declared = declaredModel(bedrock.modelId,
+      piCatalogModel(getModel, "amazon-bedrock", bedrock.modelId, bedrock.baseUrl));
     if (!declared) continue;
     const provider = providers[bedrockOpenAiModelProvider(served)] ??=
       { type: "openai-responses", baseUrl: bedrock.baseUrl, apiKey, headers: null, models: [] };
@@ -562,13 +568,21 @@ function v2DeclaredModels(models: readonly KeyScopeModel[]): Record<string, V2De
  * the Pi catalog's bare model: the `us-gov.` ids of GovCloud are in no catalog, so v2 needs them declared. A
  * declaration never overrides v2's catalog, which sizes the ids it lists itself.
  */
-async function bedrockClaudeDeclarations(region: string): Promise<Record<string, V2DeclaredModel> | undefined> {
+async function bedrockClaudeDeclarations(
+  region: string,
+  verifiedModels: readonly VerifiedClaudeModel[] = [],
+): Promise<Record<string, V2DeclaredModel> | undefined> {
   const getModel = await catalogGetModel();
   const models: KeyScopeModel[] = [];
   for (const id of BEDROCK_CLAUDE_MODEL_IDS) {
-    const declared = declaredModel(
-      bedrockInferenceProfileId(id, region),
-      piCatalogModel(getModel, "amazon-bedrock", bedrockConverseModelId(id)),
+    const pickerModel = replaceLegacyClaudeModelId(id);
+    if (needsClaudeApproval(pickerModel) && !verifiedModels.includes(pickerModel)) continue;
+    const profile = bedrockInferenceProfileId(id, region);
+    // Runtime-only releases have no bare Mantle catalog entry.
+    const declared = declaredModel(profile,
+      piCatalogModel(getModel, "amazon-bedrock", profile)
+      ?? piCatalogModel(getModel, "amazon-bedrock", bedrockConverseModelId(id))
+      ?? piCatalogModel(getModel, "amazon-bedrock", `global.${bedrockConverseModelId(id)}`),
     );
     if (declared) models.push(declared);
   }
@@ -594,7 +608,7 @@ async function v2EntriesFromScope(
         // without a base URL is the documented us-east-1 default; one naming no bedrock-runtime region is refused.
         if (entry.baseUrl && !region) throw new Error(`The org's Bedrock key scope entry names no bedrock-runtime region (${entry.baseUrl})`);
         const runtimeRegion = region ?? DEFAULT_BEDROCK_SCOPE_REGION;
-        const models = await bedrockClaudeDeclarations(runtimeRegion);
+        const models = await bedrockClaudeDeclarations(runtimeRegion, entries.verifiedClaudeModels);
         out["amazon-bedrock"] = {
           apiKey: entry.apiKey ?? "",
           baseUrl: `https://bedrock-runtime.${runtimeRegion}.amazonaws.com/anthropic`,

@@ -7,6 +7,7 @@ import { getOrgStub, getWorkspaceStub } from "./helpers/stubs.js";
 import {
   getDefaultLlmModel,
   getStoredBedrockAwsRegion,
+  getVerifiedClaudeModels,
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
 } from "../../../src/lib/llm-provider-config.js";
@@ -314,9 +315,11 @@ export async function resolveDefaultChannelThreadModel(
     customModelId,
     awsRegion,
     allowCamelCode: !isSelfhostRuntime(env),
+    verifiedClaudeModels: getVerifiedClaudeModels(effectiveLlmProviderConfig),
   });
   const model = resolveDefaultModelForChat({
     effectiveDefaultModel: effectiveConfig.default_model,
+    pickerDefault: effectiveConfig.pickerDefault,
     fallbackModel: getDefaultLlmModel(effectiveLlmProviderConfig?.provider, {
       customApi,
       customModelId,

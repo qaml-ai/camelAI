@@ -104,39 +104,25 @@ interface PromptInputProps {
   autocomplete?: PromptInputAutocompleteConfig | null;
 }
 
-interface SendButtonProps {
-  showStopButton: boolean;
-  isSubmitDisabled: boolean;
-  isLoading: boolean;
-  onClick: (e: React.MouseEvent) => void;
-}
-
 const LONG_PASTE_CHAR_THRESHOLD = 8_000;
 const DEFAULT_MODEL_OPTIONS = modelCatalogEntriesForIds(
   LLM_MODEL_OPTIONS.map((option) => option.value),
 );
 
-const MemoizedSendButton = memo(function MemoizedSendButton({
-  showStopButton,
-  isSubmitDisabled,
-  isLoading,
-  onClick,
-}: SendButtonProps) {
+const MemoizedSendButton = memo(function SendButton({ disabled, isLoading }: { disabled: boolean; isLoading: boolean }) {
   return (
     <InputGroupButton
-      type={showStopButton ? 'button' : 'submit'}
+      type="submit"
+      aria-label="Send message"
       size="icon-sm"
-      variant={showStopButton ? 'destructive' : 'default'}
-      disabled={isSubmitDisabled}
-      onClick={onClick}
+      variant="default"
+      disabled={disabled}
       className="rounded-full"
     >
       {isLoading ? (
-        <Loader2 className="size-4 animate-spin" />
-      ) : showStopButton ? (
-        <Square className="size-3" />
+        <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden />
       ) : (
-        <ArrowUp className="size-4" />
+        <ArrowUp className="size-4" aria-hidden />
       )}
     </InputGroupButton>
   );
@@ -186,8 +172,6 @@ export function PromptInput({
 }: PromptInputProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragOver, setIsDragOver] = useState(false);
-  const onStopRef = useRef(onStop);
-  onStopRef.current = onStop;
 
   // @-mention state
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -316,8 +300,10 @@ export function PromptInput({
   const isActiveRecording = isWarmingUp || isRecording;
   const showVoiceButton = enableVoiceRecording && isVoiceSupported;
 
-  // Show stop button when assistant is running and input is empty
-  const showStopButton = Boolean(isAssistantRunning && !value.trim() && onStop);
+  // Keep Stop available while drafting. Enter only means Stop when the
+  // composer is empty, including attachments.
+  const showStopButton = Boolean(isAssistantRunning && onStop);
+  const stopOnEnter = showStopButton && !value.trim() && attachments.length === 0;
   const effectivePlaceholder = animatedPlaceholder ?? placeholder;
   const hasUploadingAttachments = attachments.some(a => a.status === 'uploading');
   const hasCompletedAttachments = attachments.some(a => a.status === 'complete');
@@ -449,29 +435,19 @@ export function PromptInput({
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (showStopButton) {
-        onStopRef.current?.();
-      } else if ((hasSendableText || hasCompletedAttachments) && !disabled) {
-        onSubmit();
-      }
+      submitOrStop();
     }
+  }
+
+  function submitOrStop() {
+    if (stopOnEnter) onStop?.();
+    else if (!isSubmitDisabled) onSubmit();
   }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (showStopButton) {
-      onStopRef.current?.();
-    } else if ((hasSendableText || hasCompletedAttachments) && !disabled) {
-      onSubmit();
-    }
+    submitOrStop();
   }
-
-  const handleButtonClick = useCallback((e: React.MouseEvent) => {
-    if (showStopButton) {
-      e.preventDefault();
-      onStopRef.current?.();
-    }
-  }, [showStopButton]);
 
   function handleFileInputChange(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files;
@@ -525,7 +501,7 @@ export function PromptInput({
     || isLoading
     || hasUploadingAttachments
     || isTranscribing
-    || (!showStopButton && !hasSendableText && !hasCompletedAttachments);
+    || (!hasSendableText && !hasCompletedAttachments);
   const showFileUpload = !!onFilesSelected;
 
   useEffect(() => {
@@ -667,6 +643,7 @@ export function PromptInput({
                   onCompositionEnd={() => setIsComposing(false)}
                   onPaste={handlePaste}
                   placeholder={effectivePlaceholder}
+                  aria-label="Message"
                   disabled={disabled || isActiveRecording}
                   autoFocus={autoFocus}
                   onFocus={() => {
@@ -800,12 +777,21 @@ export function PromptInput({
                     </Tooltip>
                   )}
 
-                  <MemoizedSendButton
-                    showStopButton={showStopButton}
-                    isSubmitDisabled={isSubmitDisabled}
-                    isLoading={isLoading}
-                    onClick={handleButtonClick}
-                  />
+                  {showStopButton && (
+                    <InputGroupButton
+                      type="button"
+                      aria-label="Stop generating"
+                      size="icon-sm"
+                      variant="destructive"
+                      onClick={onStop}
+                      className="rounded-full"
+                    >
+                      <Square className="size-3" aria-hidden />
+                    </InputGroupButton>
+                  )}
+                  {!stopOnEnter && (
+                    <MemoizedSendButton disabled={isSubmitDisabled} isLoading={isLoading} />
+                  )}
                 </div>
               </>
             )}

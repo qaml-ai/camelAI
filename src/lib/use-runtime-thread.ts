@@ -12,16 +12,17 @@
  * errors) is derived here and handed to Chat's `onStateUpdate`. A new tool
  * result can open a preview through `onPreviewOpen`.
  */
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { AgentMessage } from "@/lib/agent-messages";
 import type { ThreadGoal } from "@/lib/thread-goal";
 import type { Message, PreviewTarget } from "@/types";
 import { normalizePreviewTarget } from "../../workers/main/src/chat-thread/preview-state";
 import { localToolName, runtimeInputAppSecrets, runtimeInputQuestions, runtimeSpendLimitError, V2_BROWSER_SESSION, type RuntimeAppSecretsPrompt, type RuntimeInput } from "@/lib/agent-runtime-shared";
 import { latestRuntimeTodos, piRender, type PiRenderMemo } from "@/lib/pi-render";
+import { createRuntimeFrameReader, type RuntimeFrame } from "@/lib/runtime-stream-view";
 import { watchAgent, type AgentView, type Watcher } from "@camelai/run/watch";
 import { stripSystemMessageTags } from "@/lib/turn-utils";
-import { runtimeWatchProtocol, trackRuntimeViewMissedReply, trackRuntimeWatchError, trackRuntimeWatchLifecycle } from "@/lib/chat-sse-telemetry";
+import { runtimeWatchProtocol, SEND_ACK_TIMEOUT_MS, trackRuntimeViewMissedReply, trackRuntimeWatchError, trackRuntimeWatchLifecycle } from "@/lib/chat-sse-telemetry";
 import { toast } from "sonner";
 
 /** What the loader read server-side for first paint: a token, and the newest page of history. */
@@ -71,6 +72,7 @@ export interface RuntimeThreadCallbacks {
   onStateUpdate(state: RuntimeThreadState): void;
   onPreviewOpen?(target: PreviewTarget): void;
   onSendAborted?(clientMessageId: string, text: string): void;
+  onSendConfirmed?(clientMessageId: string): void;
 }
 
 /** A connection's readyState while it takes calls (as a WebSocket's OPEN). */
@@ -84,9 +86,11 @@ const RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 /**
  * A watcher disconnected this long has stopped (a 403 or 404 ends it without
- * `expired`) or cannot get through: watch again. Its own reconnects take less.
+ * `expired`) or cannot get through: watch again. Allow a resumable partial
+ * two SDK backoff intervals before giving up its cursor.
  */
 const WATCH_STALL_MS = 20_000;
+const RESUME_STALL_MS = 60_000;
 /** A drop shorter than this is a routine reconnect, not worth showing. */
 const RECONNECTING_NOTICE_MS = 3_000;
 /** How long after a run ends its messages may take to reach the view before it counts as missed. */
@@ -122,7 +126,8 @@ export function abortedLocalSendId(
     ? outcome.id : null;
 }
 
-type View = Pick<AgentView, "messages" | "partial" | "progress" | "indexes" | "running" | "pendingInputs" | "lastOutcome" | "hasOlder" | "loaded"> & { abortedSendIds: string[] };
+type SendOutcomes = Map<string, "aborted" | "confirmed">;
+type View = Pick<RuntimeFrame, "messages" | "partial" | "interrupted" | "progress" | "indexes" | "running" | "pendingInputs" | "lastOutcome" | "hasOlder" | "loaded"> & { sendOutcomes: SendOutcomes };
 
 function seedView(seed: RuntimeThreadSeed | null | undefined): View {
   const entries = [...(seed?.page?.entries ?? [])].sort((a, b) => a.index - b.index);
@@ -134,7 +139,7 @@ function seedView(seed: RuntimeThreadSeed | null | undefined): View {
     running: false,
     pendingInputs: [],
     lastOutcome: null,
-    abortedSendIds: [],
+    sendOutcomes: new Map(),
     hasOlder: Boolean(seed?.page?.next),
     // What the loader read is what the page shows until the watcher has read history itself.
     loaded: Boolean(seed?.page),
@@ -152,16 +157,17 @@ export function olderPageHasPrompt(messages: readonly unknown[], indexes: readon
 
 const maxIndex = (indexes: number[]) => (indexes.length > 0 ? indexes[indexes.length - 1] : -1);
 
-function snapshot(state: AgentView, abortedSendIds: Set<string>): View {
+function snapshot(state: RuntimeFrame, sendOutcomes: SendOutcomes): View {
   return {
     messages: [...state.messages],
     indexes: [...state.indexes],
     partial: state.partial,
+    interrupted: state.interrupted,
     progress: new Map(state.progress),
     running: state.running,
     pendingInputs: [...state.pendingInputs],
     lastOutcome: state.lastOutcome,
-    abortedSendIds: [...abortedSendIds],
+    sendOutcomes: new Map(sendOutcomes),
     hasOlder: state.hasOlder,
     loaded: state.loaded,
   };
@@ -183,16 +189,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-async function postJson(url: string, body?: unknown): Promise<{ ok: boolean; status: number; data: any }> {
+async function postJson(url: string, body?: unknown, signal?: AbortSignal): Promise<{ ok: boolean; status: number; data: any }> {
   const response = await fetch(url, {
     method: "POST",
+    signal,
     credentials: "same-origin",
     // Always JSON: the routes refuse anything else (cross-site request forgery).
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
   });
   const data = await response.json().catch(() => null);
+  signal?.throwIfAborted();
   return { ok: response.ok, status: response.status, data };
+}
+
+/** A timeout leaves delivery unknown. Cancel outstanding requests on exit. */
+function useThreadRequest() {
+  const inFlight = useRef(new Set<AbortController>());
+  useLayoutEffect(() => {
+    const requests = inFlight.current;
+    return () => {
+      for (const controller of requests) controller.abort();
+    };
+  }, []);
+  return useCallback(async (url: string, body?: unknown, timeout = SEND_ACK_TIMEOUT_MS) => {
+    const controller = new AbortController();
+    inFlight.current.add(controller);
+    const timer = window.setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), timeout);
+    try {
+      return await postJson(url, body, controller.signal);
+    } finally {
+      window.clearTimeout(timer);
+      inFlight.current.delete(controller);
+    }
+  }, []);
 }
 
 function extractPreviewTarget(toolName: string | undefined, payload: unknown): PreviewTarget | null {
@@ -234,6 +264,7 @@ function previewTargetOf(message: AgentMessage): PreviewTarget | null {
 export function useRuntimeThread(options: {
   threadId: string | undefined;
   workspaceId: string | null | undefined;
+  viewerId?: string;
   seed: RuntimeThreadSeed | null | undefined;
   enabled: boolean;
   activity?: ThreadActivity;
@@ -246,12 +277,13 @@ export function useRuntimeThread(options: {
   /** The watcher has been down a while and is being re-created. */
   reconnecting: boolean;
 } {
-  const { threadId, workspaceId, seed, enabled, callbacks, activity } = options;
+  const { threadId, workspaceId, viewerId, seed, enabled, callbacks, activity } = options;
   const [view, setView] = useState<View>(() => seedView(seed));
   const [agentId, setAgentId] = useState<string | null>(seed?.agentId ?? null);
   const agentIdRef = useRef(agentId);
   agentIdRef.current = agentId;
-  const [submittedAt, setSubmittedAt] = useState<number | null>(null);
+  const [submittedId, setSubmittedId] = useState<string | null>(null);
+  const request = useThreadRequest();
   const [reconnecting, setReconnecting] = useState(false);
   /** Bumped when this tab sends: the view places a starting turn after messages on their way. */
   const [sends, countSend] = useReducer((count: number) => count + 1, 0);
@@ -261,8 +293,8 @@ export function useRuntimeThread(options: {
   const watcherRef = useRef<Watcher | null>(null);
   const watcherAgentRef = useRef<string | null>(null);
   /** Messages this tab sent and has not seen come back, oldest first. */
-  const sentRef = useRef<Array<{ clientMessageId: string; text: string; sentAt: number; afterIndex: number }>>([]);
-  const abortedSendIds = useRef(new Set<string>());
+  const sentRef = useRef<Array<{ clientMessageId: string; text: string; afterIndex: number; steering: boolean }>>([]);
+  const sendOutcomes = useRef<SendOutcomes>(new Map());
   /** The client message id of each user message this tab matched to its send, by history index. */
   const [clientMessageIds, setClientMessageIds] = useState<ReadonlyMap<number, string>>(() => new Map());
   /** The newest index seen: its preview results, and any older ones, are history, not news. */
@@ -286,15 +318,16 @@ export function useRuntimeThread(options: {
   const discoveredToken = useRef<BrowserToken | null>(null);
   const getToken = useCallback(async () => {
     const requestedAgent = agentIdRef.current;
-    const minted = await postJson(`${base}/token${query}`);
+    const minted = await request(`${base}/token${query}`);
     if (!minted.ok) throw Object.assign(new Error(minted.data?.error ?? `token: HTTP ${minted.status}`), { status: minted.status });
     const token = minted.data as BrowserToken;
+    if (!token?.agentId || !token.token || !token.url) throw new Error("Invalid runtime token response");
     if (!requestedAgent) discoveredToken.current = token;
     // A handoff changes the agent behind this thread. Retire the old watcher;
     // a token request started before a newer placement must not switch it back.
     setAgentId((current) => current === requestedAgent ? token.agentId : current);
     return token;
-  }, [base, query]);
+  }, [base, query, request]);
 
   const discoveryInFlight = useRef(false);
   const activityDuringDiscovery = useRef(false);
@@ -347,7 +380,8 @@ export function useRuntimeThread(options: {
     watcherAgentRef.current = agentId;
     let cancelled = false;
     let frame: number | null = null;
-    let latest: AgentView | null = null;
+    let latest: RuntimeFrame | null = null;
+    const readFrame = createRuntimeFrameReader();
     let restart: number | null = null;
     let stall: number | null = null;
     let notice: number | null = null;
@@ -355,40 +389,55 @@ export function useRuntimeThread(options: {
     // Which watcher is current: a replaced one's late changes are ignored.
     let generation = 0;
     let restartDelay = RECONNECT_DELAY_MS;
+    let sdkStopped = false;
     const flush = () => {
       frame = null;
       // Until the watcher has read history its messages are empty only because
       // they are on their way: keep what is on screen (the seed, or the last
       // watcher's view) rather than flash an empty chat.
-      if (!cancelled && latest?.loaded) setView(snapshot(latest, abortedSendIds.current));
+      if (!cancelled && latest?.loaded) setView(snapshot(latest, sendOutcomes.current));
+    };
+    const armNotice = () => {
+      if (cancelled || pageHidden() || notice !== null) return;
+      notice = window.setTimeout(() => {
+        notice = null;
+        if (!cancelled) setReconnecting(true);
+      }, RECONNECTING_NOTICE_MS);
+    };
+    const retireWatcher = () => {
+      // Disconnects can deliver one final callback synchronously or during
+      // backoff. Invalidate the generation before closing the old watcher.
+      generation++;
+      watcherRef.current?.close();
+      watcherRef.current = null;
     };
     const rewatch = () => {
       if (restart !== null || cancelled) return;
+      armNotice();
       restart = window.setTimeout(() => {
         restart = null;
         if (cancelled) return;
-        start(true).then(() => { restartDelay = RECONNECT_DELAY_MS; }, (error) => {
+        start(true).catch((error) => {
+          if (cancelled) return;
           console.warn("[runtime-thread] could not watch the agent again", error);
           trackRuntimeWatchError(threadId, error, "rewatch");
           rewatch();
         });
       }, restartDelay);
-      restartDelay = Math.min(restartDelay * 2, 30_000);
+      restartDelay = Math.min(restartDelay * 2, MAX_RECONNECT_DELAY_MS);
     };
+    const canResume = () => watcherRef.current && !sdkStopped && latest?.partial && "streamStep" in latest.partial;
     // A watcher down a while is watched again, unless the page is hidden
     // (its watcher waits for it to show, then catches up by itself).
     const armStall = (showNotice = true) => {
       if (stall !== null || pageHidden()) return;
-      if (showNotice) notice ??= window.setTimeout(() => {
-        notice = null;
-        if (!cancelled) setReconnecting(true);
-      }, RECONNECTING_NOTICE_MS);
+      if (showNotice) armNotice();
       stall = window.setTimeout(() => {
         stall = null;
         if (cancelled) return;
-        watcherRef.current?.close();
+        retireWatcher();
         rewatch();
-      }, WATCH_STALL_MS);
+      }, canResume() ? RESUME_STALL_MS : WATCH_STALL_MS);
     };
     const onVisibility = () => {
       if (pageHidden()) {
@@ -399,13 +448,16 @@ export function useRuntimeThread(options: {
       } else {
         const fresh = needsFreshWatch(hiddenAt, Date.now());
         hiddenAt = null;
-        if (fresh) {
+        // The SDK resumes a paused SSE stream from its cursor. A brand-new
+        // watcher starts at "latest" and loses text not yet in history.
+        if (fresh && !canResume()) {
           if (restart !== null) window.clearTimeout(restart);
           restart = null;
           runStartRef.current = undefined;
           autoOlderRef.current = null;
           setReconnecting(false);
           start(true, true).catch(error => {
+            if (cancelled) return;
             trackRuntimeWatchError(threadId, error, "rewatch");
             rewatch();
           });
@@ -416,10 +468,10 @@ export function useRuntimeThread(options: {
     };
     document.addEventListener("visibilitychange", onVisibility);
     const start = async (fresh = false, resumed = false) => {
-      const mine = ++generation;
-      watcherRef.current?.close();
-      watcherRef.current = null;
+      retireWatcher();
+      const mine = generation;
       latest = null;
+      sdkStopped = false;
       const cached = discoveredToken.current ?? seed;
       discoveredToken.current = null;
       const initial = !fresh && cached?.token && cached.agentId === agentId && cached.url && (cached.expiresAt ?? 0) - Date.now() > 60_000
@@ -448,12 +500,13 @@ export function useRuntimeThread(options: {
             trackRuntimeWatchLifecycle(threadId, "expired", { transport: state.transport, agentId, generation: mine });
             if (stall !== null) window.clearTimeout(stall);
             stall = null;
-            setReconnecting(true);
-            watcherRef.current?.close();
+            retireWatcher();
             rewatch();
             return;
           }
           if (state.connected) {
+            sdkStopped = false;
+            restartDelay = RECONNECT_DELAY_MS;
             if (!opened) {
               opened = true;
               trackRuntimeWatchLifecycle(threadId, "open", {
@@ -469,22 +522,42 @@ export function useRuntimeThread(options: {
           } else {
             armStall(!resumed || opened);
           }
+          // agent_start can precede turn_opened, and v2 snapshots have no
+          // turn_opened at all. A settled history tail is never the new turn.
+          const previous = latest?.loaded ? latest : latestViewRef.current;
+          const tail = previous.messages.at(-1);
+          if (state.loaded && !state.running) runStartRef.current = undefined;
+          if (state.running && !previous.running && tail?.role === "assistant" && tail.stopReason === "stop") {
+            runStartRef.current ??= maxIndex(previous.indexes) + 1;
+          }
           // Several response frames can arrive before the next render. Keep each
-          // local cancellation until the history matcher has consumed the echoes.
+          // local outcome until the history matcher has consumed the echoes.
           const aborted = abortedLocalSendId(state.lastOutcome, sentRef.current);
-          if (aborted) abortedSendIds.current.add(aborted);
-          latest = state;
+          if (aborted) sendOutcomes.current.set(aborted, "aborted");
+          else if (state.lastOutcome && sentRef.current.some(send => send.clientMessageId === state.lastOutcome?.id)) {
+            sendOutcomes.current.set(state.lastOutcome.id, "confirmed");
+          }
+          latest = readFrame(state);
           // Deltas arrive per token: render at most once a frame.
           if (frame === null) frame = requestAnimationFrame(flush);
         },
         onError: (error) => {
           if (cancelled || mine !== generation) return;
+          // Transient failures are progress: the SDK is still retrying at
+          // its cursor (up to 30s between attempts). 403/404 end that loop.
+          if (canResume()) {
+            const status = (error as { status?: number }).status;
+            sdkStopped = status === 403 || status === 404;
+            if (stall !== null) window.clearTimeout(stall);
+            stall = null;
+          }
           console.warn("[runtime-thread] watcher", error.message);
           trackRuntimeWatchError(threadId, error, "watch");
         },
       });
     };
     start().catch((error) => {
+      if (cancelled) return;
       console.error("[runtime-thread] could not watch the agent", error);
       trackRuntimeWatchError(threadId, error, "start");
       rewatch();
@@ -496,8 +569,7 @@ export function useRuntimeThread(options: {
       if (restart !== null) window.clearTimeout(restart);
       if (stall !== null) window.clearTimeout(stall);
       if (notice !== null) window.clearTimeout(notice);
-      watcherRef.current?.close();
-      watcherRef.current = null;
+      retireWatcher();
     };
     // The seed is read once, when the watcher starts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -511,62 +583,54 @@ export function useRuntimeThread(options: {
     return () => window.clearTimeout(timer);
   }, [enabled, threadId, callbacks]);
 
-  // Match this tab's sends to the user messages they became, so optimistic
-  // bubbles give way to them. The runtime echoes each message's `requestId`
-  // (our client message id), which pi-render carries onto the message; only
-  // messages recorded before it did are matched here, by the text the user
-  // typed (without the model-only context and @-mention annotations the
-  // model's copy carries), else as the first user message after the send.
-  useEffect(() => {
-    if (sentRef.current.length === 0) return;
-    let changed = false;
-    const next = new Map(clientMessageIds);
-    const take = (index: number, at: number) => {
-      const [sent] = sentRef.current.splice(at, 1);
-      next.set(index, sent.clientMessageId);
-      changed = true;
-    };
-    // An explicit echo can already be on screen when the tab retries its send.
-    // Only consider later messages for legacy matches by text or timestamp.
-    const after = Math.min(...sentRef.current.map((sent) => sent.afterIndex));
-    const unmatched = view.messages.flatMap((message, position) => {
-      const index = view.indexes[position];
-      if (message.role !== "user") return [];
-      const requestId = (message as { requestId?: unknown }).requestId;
-      if (typeof requestId === "string" && requestId) {
-        const byId = sentRef.current.findIndex(sent => sent.clientMessageId === requestId);
-        if (byId >= 0) sentRef.current.splice(byId, 1);
-        return [];
-      }
-      return index > after && !next.has(index) ? [{ message, index }] : [];
-    });
-    const rest: typeof unmatched = [];
-    for (const entry of unmatched) {
-      const text = comparableText(userText(entry.message));
-      const byText = sentRef.current.findIndex((sent) => entry.index > sent.afterIndex && text.endsWith(comparableText(sent.text)));
-      if (byText >= 0) take(entry.index, byText);
-      else rest.push(entry);
+  // Match explicit ids before trying the legacy (pre-requestId) text fallback.
+  // Use the same match for the first render and cleanup. A nearby timestamp
+  // or a suffix of a collaborator’s message is not proof of delivery.
+  const matches = useMemo(() => {
+    const echoed = new Set<string>();
+    if (!sentRef.current.length) return { echoed, legacy: clientMessageIds, pendingSends: 0 };
+    const legacy = new Map(clientMessageIds);
+    for (const message of view.messages) {
+      const id = message.requestId;
+      if (message.role === "user" && typeof id === "string" && id) echoed.add(id);
     }
-    for (const entry of rest) {
-      if (sentRef.current.length === 0) break;
-      const at = (entry.message as { timestamp?: unknown }).timestamp;
-      const oldest = sentRef.current[0];
-      if (entry.index > oldest.afterIndex && typeof at === "number" && at >= oldest.sentAt - 2_000) take(entry.index, 0);
+    const pending = sentRef.current.filter(send => !echoed.has(send.clientMessageId));
+    for (let i = 0; pending.length && i < view.messages.length; i++) {
+      const message = view.messages[i];
+      const index = view.indexes[i];
+      if (message.role !== "user" || message.requestId || message.source?.kind === "agent" || legacy.has(index)) continue;
+      // Older runtime rows also carry the sender outside the SDK's type.
+      if (viewerId && "from" in message && isRecord(message.from) && message.from.id && message.from.id !== viewerId) continue;
+      const text = comparableText(userText(message));
+      const at = pending.findIndex(send => index > send.afterIndex && text && text === comparableText(send.text));
+      if (at === -1) continue;
+      const [matched] = pending.splice(at, 1);
+      legacy.set(index, matched.clientMessageId);
+      echoed.add(matched.clientMessageId);
     }
-    if (changed) setClientMessageIds(next);
-    for (const id of view.abortedSendIds) {
-      abortedSendIds.current.delete(id);
-      const at = sentRef.current.findIndex(sent => sent.clientMessageId === id);
+    return { echoed, legacy, pendingSends: pending.filter(send => !send.steering).length };
+    // `sends` changes when a local send starts or is refused.
+  }, [view, clientMessageIds, sends, viewerId]);
+
+  useLayoutEffect(() => {
+    if (matches.legacy.size !== clientMessageIds.size) setClientMessageIds(matches.legacy);
+    if (sentRef.current.length) {
+      sentRef.current = sentRef.current.filter(send => !matches.echoed.has(send.clientMessageId));
+    }
+    for (const [id, outcome] of view.sendOutcomes) {
+      sendOutcomes.current.delete(id);
+      const at = sentRef.current.findIndex(send => send.clientMessageId === id);
       if (at < 0) continue;
       const [send] = sentRef.current.splice(at, 1);
-      callbacks.current.onSendAborted?.(id, send.text);
+      if (outcome === "aborted") callbacks.current.onSendAborted?.(id, send.text);
+      else callbacks.current.onSendConfirmed?.(id);
       countSend();
     }
-  }, [view, clientMessageIds, callbacks]);
+  }, [view, matches, clientMessageIds, callbacks]);
 
   useEffect(() => {
-    if (view.running || view.lastOutcome) setSubmittedAt(null);
-  }, [view.running, view.lastOutcome]);
+    if (view.running || view.lastOutcome?.id === submittedId) setSubmittedId(null);
+  }, [view.running, view.lastOutcome, submittedId]);
 
   const latestViewRef = useRef(view);
   latestViewRef.current = view;
@@ -605,15 +669,15 @@ export function useRuntimeThread(options: {
     return () => window.clearTimeout(timer);
   }, [view.running, reportMissedReply]);
   useEffect(() => {
-    if (submittedAt === null) return;
+    if (submittedId === null) return;
     // What was on screen when the message went: its run adds past it.
     const from = maxIndex(latestViewRef.current.indexes);
     const timer = window.setTimeout(() => {
-      setSubmittedAt(null);
+      setSubmittedId(null);
       reportMissedReply("submitted_expired", from);
     }, SUBMITTED_WINDOW_MS);
     return () => window.clearTimeout(timer);
-  }, [submittedAt, reportMissedReply]);
+  }, [submittedId, reportMissedReply]);
 
   // A set_preview the agent runs while the page watches opens its tab. Only
   // messages newer than any seen are news: an older page of history (Load
@@ -639,24 +703,19 @@ export function useRuntimeThread(options: {
   // Rows that did not change keep their objects between events (see PiRenderMemo).
   const renderMemoRef = useRef<PiRenderMemo>(new Map());
   const rendered = useMemo(() => {
-    const echoed = new Set<string>(clientMessageIds.values());
-    for (const message of view.messages) {
-      const requestId = (message as { requestId?: unknown }).requestId;
-      if (typeof requestId === "string") echoed.add(requestId);
-    }
     return piRender({
       threadId: threadId ?? "",
       messages: view.messages,
       indexes: view.indexes,
       partial: view.partial,
+      interrupted: view.interrupted,
       progress: view.progress,
       running: view.running,
-      clientMessageIds,
-      pendingSends: sentRef.current.filter((sent) => !echoed.has(sent.clientMessageId)).length,
+      clientMessageIds: matches.legacy,
+      pendingSends: matches.pendingSends,
       runStartIndex: view.running ? runStartRef.current : undefined,
     }, renderMemoRef.current);
-    // `sends` changes when sentRef does.
-  }, [threadId, view, clientMessageIds, sends]);
+  }, [threadId, view, matches]);
 
   // Inputs the chat cannot ask (arbitrary forms with fields) are cancelled, as the DO did, so the turn goes on.
   useEffect(() => {
@@ -724,15 +783,13 @@ export function useRuntimeThread(options: {
     callbacks.current.onStateUpdate(agentState);
   }, [enabled, agentState, callbacks]);
 
-  const viewRef = useRef(view);
-  viewRef.current = view;
   /** Sends that failed in a row, and the pending reopen after them (see `reconnect`). */
   const sendFailuresRef = useRef(0);
   const reopenRef = useRef<number | null>(null);
   useEffect(() => () => {
     if (reopenRef.current !== null) window.clearTimeout(reopenRef.current);
   }, []);
-  const call = useCallback(async (method: string, args: unknown[] = []): Promise<any> => {
+  const call = useCallback(async (method: string, args: unknown[] = [], options?: { timeout?: number }): Promise<any> => {
     if (!base) throw new Error("No thread");
     switch (method) {
       case "sendMessage": {
@@ -740,26 +797,35 @@ export function useRuntimeThread(options: {
         const requestedAgent = agentIdRef.current;
         // A retry of the same message keeps its one entry.
         if (!sentRef.current.some((entry) => entry.clientMessageId === clientMessageId)) {
-          const known = viewRef.current.indexes;
+          const known = latestViewRef.current;
           sentRef.current.push({
             clientMessageId,
             text,
-            sentAt: Date.now(),
-            afterIndex: known.length > 0 ? known[known.length - 1] : -1,
+            afterIndex: maxIndex(known.indexes),
+            steering: known.running || known.partial !== null,
           });
           countSend();
         }
-        const sent = await postJson(`${base}/messages${query}`, { text, clientMessageId });
-        // The runtime or the network failed: a transport failure to Chat, which
-        // resends under the same id (the runtime deduplicates it) after `reconnect`'s pause.
-        if (sent.status >= 500 || !isRecord(sent.data)) {
-          sendFailuresRef.current++;
-          throw new Error(isRecord(sent.data) && typeof sent.data.error === "string" ? sent.data.error : `HTTP ${sent.status}`);
+        let sent;
+        try {
+          sent = await request(`${base}/messages${query}`, { text, clientMessageId }, options?.timeout);
+          // A malformed success is ambiguous. A definitive refusal (including
+          // an HTML 403) must not start an automatic retry loop.
+          if (sent.status >= 500 || (sent.ok && !["accepted", "busy", "error"].includes(sent.data?.status))) {
+            throw new Error(typeof sent.data?.error === "string" ? sent.data.error : `Invalid send response (HTTP ${sent.status})`);
+          }
+        } catch (error) {
+          if (sentRef.current.some(send => send.clientMessageId === clientMessageId)) sendFailuresRef.current++;
+          throw error;
         }
         sendFailuresRef.current = 0;
-        const result = sent.data;
+        const result = sent.ok || sent.data?.status === "error" || sent.data?.status === "busy"
+          ? sent.data
+          : { status: "error", error: sent.data?.error || `Could not send the message (HTTP ${sent.status}).` };
         if (result.status === "accepted") {
-          if (sentRef.current.some(entry => entry.clientMessageId === clientMessageId)) setSubmittedAt(Date.now());
+          const current = latestViewRef.current;
+          if (!current.running && current.lastOutcome?.id !== clientMessageId &&
+              sentRef.current.some(entry => entry.clientMessageId === clientMessageId)) setSubmittedId(clientMessageId);
           if (typeof result.agentId === "string") {
             setAgentId((current) => current === requestedAgent ? result.agentId as string : current);
           }
@@ -767,17 +833,20 @@ export function useRuntimeThread(options: {
           if (fallback) setFallbackNotice({ id: `rt-fallback:${clientMessageId}`, ...fallback, createdAt: Date.now() });
         } else {
           sentRef.current = sentRef.current.filter((entry) => entry.clientMessageId !== clientMessageId);
+          countSend();
         }
         return result;
       }
       case "requestStop": {
-        const stopped = await postJson(`${base}/stop${query}`);
-        if (!stopped.ok) toast.error(typeof stopped.data?.error === "string" ? stopped.data.error : "Could not stop camelAI.");
+        const stopped = await request(`${base}/stop${query}`, undefined, options?.timeout);
+        if (!stopped.ok || stopped.data?.stopped !== true) {
+          toast.error(typeof stopped.data?.error === "string" ? stopped.data.error : "Couldn’t confirm that the chat stopped. Try again.");
+        }
         return undefined;
       }
       case "answerQuestion": {
         const [questionId, answers] = args as [string, Record<string, unknown>];
-        const input = (viewRef.current.pendingInputs as RuntimeInput[]).find((entry) => entry.id === questionId);
+        const input = (latestViewRef.current.pendingInputs as RuntimeInput[]).find((entry) => entry.id === questionId);
         const card = input ? runtimeInputQuestions(input) : null;
         if (!card) return undefined;
         const answered = await postJson(`${base}/inputs/${encodeURIComponent(questionId)}${query}`, card.answer(answers));
@@ -812,7 +881,7 @@ export function useRuntimeThread(options: {
       default:
         throw new Error(`${method} is not available on runtime threads`);
     }
-  }, [base, query]);
+  }, [base, query, request]);
 
   const client = useMemo<RuntimeThreadClient>(() => ({
     readyState: enabled ? OPEN : CLOSED,
@@ -838,11 +907,11 @@ export function useRuntimeThread(options: {
     messages: rendered.messages,
     // Streaming once a turn row streams; before its first token the run (or
     // this tab's send) is submitted.
-    status: rendered.streamingMessageId !== null ? "streaming" : streaming || submittedAt !== null ? "submitted" : "ready",
+    status: rendered.streamingMessageId !== null ? "streaming" : streaming || submittedId !== null ? "submitted" : "ready",
     isStreaming: streaming,
     isStallClamped: false,
     streamingMessageId: rendered.streamingMessageId,
-  }), [rendered, streaming, submittedAt]);
+  }), [rendered, streaming, submittedId]);
 
   const loadOlder = useCallback(async () => {
     const watcher = watcherRef.current;

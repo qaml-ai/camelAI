@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ChatMovingNotice, MOVE_RETRY_FALLBACK_MS, readOnlyMoveNotice } from "@/components/chat/chat-moving-notice";
@@ -118,6 +119,57 @@ describe("ChatMovingNotice", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps checking after consecutive transport failures, without requesting an extra move", async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockResolvedValueOnce(Response.json({ state: "runtime" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onSettled = vi.fn();
+    render(<ChatMovingNotice threadId="t1" workspaceId="ws-1" onSettled={onSettled} intervalMs={1_000} />);
+    for (let attempt = 0; attempt < 3; attempt++) await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls.every(([url]) => !url.includes("retry=1"))).toBe(true);
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith("runtime");
+  });
+
+  it("shares a single check between manual and scheduled retry under Strict Mode", async () => {
+    const { promise, resolve } = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn(() => promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const onSettled = vi.fn();
+    render(
+      <StrictMode>
+        <ChatMovingNotice threadId="t1" workspaceId="ws-1" initial={{ state: "retrying", retryAt: Date.now() + 1_000 }}
+          intervalMs={1_000} onSettled={onSettled} />
+      </StrictMode>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
+    await act(() => vi.advanceTimersByTimeAsync(1_200));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(async () => resolve(Response.json({ state: "runtime" })));
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith("runtime");
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not present an HTTP failure as a successful move and aborts a pending check on unmount", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ state: "runtime" }, { status: 503 }))
+      .mockReturnValueOnce(new Promise(() => {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const onSettled = vi.fn();
+    const page = render(<ChatMovingNotice threadId="t1" workspaceId="ws-1"
+      initial={{ state: "blocked", message: "Move unavailable" }} onSettled={onSettled} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry now" })));
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent(/couldn.t check/i);
+    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
+    const signal = fetchMock.mock.calls[1][1].signal;
+    page.unmount();
+    expect(signal.aborted).toBe(true);
   });
 });
 

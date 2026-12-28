@@ -47,15 +47,15 @@ export class ChatTranscriptErrorBoundary extends Component<
   render() {
     if (this.state.hasRenderError) {
       return (
-        <div className="mt-8 flex flex-col items-center gap-3 rounded-lg border border-border bg-muted/40 px-4 py-6 text-center">
+        <div role="alert" className="mt-8 flex flex-col items-center gap-3 rounded-lg border border-border bg-muted/40 px-4 py-6 text-center">
           <p className="text-sm text-muted-foreground">
-            The chat transcript failed to render. This can be caused by browser
-            translation or extensions modifying the page.
+            The chat transcript failed to render. Retrying only redraws the conversation.
+            It won’t resend your message.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2">
             <Button type="button" size="sm" onClick={this.handleRetry}>
               <RefreshCw aria-hidden="true" />
-              Retry
+              Retry display
             </Button>
             <Button
               type="button"

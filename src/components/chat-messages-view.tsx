@@ -306,6 +306,7 @@ export const ChatMessagesView = memo(function ChatMessagesView({
           messageGroup.turnKey === activeTurnKey;
         const shouldShowSummary =
           messageGroup.isAssistantTurn &&
+          !messageGroup.messages.some(message => message.interrupted) &&
           !isActiveTurn &&
           !isDeferredCurrentTurnChunk &&
           messageGroup.stepCount > 0;
@@ -337,7 +338,7 @@ export const ChatMessagesView = memo(function ChatMessagesView({
                 message={msg}
                 onCopy={copyMessage}
                 copiedId={copiedMessageId}
-                onFork={forkMessage}
+                onFork={msg.interrupted ? undefined : forkMessage}
                 forkingId={forkingMessageId}
                 suppressFinalizedState={
                   isCompacting && msg.id === compactingPriorMessageId
@@ -365,6 +366,11 @@ export const ChatMessagesView = memo(function ChatMessagesView({
                 threadModel={threadModel}
                 messageTimeZone={messageTimeZone}
               />
+              {msg.interrupted && (
+                <p role="status" className="mt-1 mb-2 text-xs text-muted-foreground">
+                  Incomplete response · Only visible in this tab
+                </p>
+              )}
             </div>
           );
         };

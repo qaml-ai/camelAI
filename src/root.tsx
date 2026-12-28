@@ -6,11 +6,12 @@ import {
   ScrollRestoration,
   isRouteErrorResponse,
 } from 'react-router';
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import type { Route } from './+types/root';
 import { Button } from '@/components/ui/button';
+import { LogoIcon } from '@/components/ui/logo';
 import { isTabUserChanged, isTabWorkspaceUnavailable } from '@/lib/tab-workspace';
 import { Toaster } from '@/components/ui/sonner';
 import { ThemeProvider } from '@/components/theme-provider';
@@ -124,11 +125,10 @@ export default function Root() {
 }
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
-  let message = 'Something went wrong';
-  let details = `Try reloading the page. If the issue persists, email ${SUPPORT_EMAIL}.`;
+  let message = 'This page couldn’t load';
+  let details = 'Reload the page to try again. If the problem continues, contact support.';
   let stack: string | undefined;
   const statusCode = isRouteErrorResponse(error) ? error.status : undefined;
-  const [isRecovering, setIsRecovering] = useState(false);
 
   // A write from a tab whose workspace was archived or lost access (often in
   // another tab): the server refused it rather than retarget it.
@@ -142,7 +142,7 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
     details =
       'It may have been archived, or your access changed. Your change wasn’t saved. Reload to continue in a workspace you can use.';
   } else if (isRouteErrorResponse(error)) {
-    message = error.status === 404 ? '404' : 'Something went wrong';
+    message = error.status === 404 ? '404' : message;
     details =
       error.status === 404
         ? 'The requested page could not be found.'
@@ -160,38 +160,31 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
       routeId: 'root',
       statusCode,
     });
-    setIsRecovering(
-      scheduleClientErrorReload({
-        error,
-        statusCode,
-        recoverableOnly: false,
-      }),
-    );
+    // Only a missing asset can self-heal with a reload. A route or render
+    // error says nothing about the outcome of an in-flight message.
+    scheduleClientErrorReload({ error, statusCode });
   }, [error, statusCode]);
 
-  if (isRecovering) {
-    message = 'Retrying...';
-    details = 'Reloading the page to recover from a temporary error.';
-  }
-
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center p-4">
-      <div className="max-w-md text-center">
-        <h1 className="text-4xl font-bold text-foreground">{message}</h1>
-        <p className="mt-4 text-muted-foreground">
-          {details}
-        </p>
-        {!isRecovering && statusCode !== 404 && (
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+    <main className="flex min-h-dvh items-center justify-center p-6">
+      <div className="w-full max-w-sm text-center">
+        <LogoIcon className="mx-auto mb-4 size-8" />
+        <div role="alert">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">{message}</h1>
+          <p className="mt-2 text-balance text-sm text-muted-foreground">{details}</p>
+        </div>
+        {statusCode !== 404 && (
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
             <Button
               type="button"
+              size="lg"
               onClick={() => window.location.reload()}
             >
               <RefreshCw aria-hidden="true" />
               Reload
             </Button>
             {!tabWorkspaceUnavailable && !tabUserChanged && (
-              <Button variant="outline" asChild>
+              <Button variant="outline" size="lg" asChild>
                 <a href={`mailto:${SUPPORT_EMAIL}`}>Email support</a>
               </Button>
             )}

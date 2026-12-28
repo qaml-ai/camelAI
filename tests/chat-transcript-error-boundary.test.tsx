@@ -51,6 +51,7 @@ describe("ChatTranscriptErrorBoundary", () => {
     expect(
       screen.getByText(/chat transcript failed to render/i),
     ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("It won’t resend your message.");
     expect(reportClientError).toHaveBeenCalledWith(
       expect.objectContaining({
         source: "react_error_boundary",

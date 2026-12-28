@@ -74,11 +74,35 @@ describe("piRender", () => {
   it("ends an aborted response with the stop notice and a failed one with a readable error", () => {
     const aborted = render([user("hi", 1), assistant([{ type: "text", text: "partial" }], 2, { stopReason: "aborted" })]);
     expect(blocks(aborted.messages[1].content).at(-1)).toMatchObject({ type: "text", text: "Stopped by user", itemKind: "userStop" });
+    expect(aborted.messages[1].completedAtMs).toBeUndefined();
     const failed = render([
       user("hi", 1),
       assistant([], 2, { stopReason: "error", errorMessage: 'openrouter API error (429): {"error":{"message":"Slow down."}}' }),
     ]);
     expect(blocks(failed.messages[1].content)).toEqual([{ type: "error", error: "Slow down." }]);
+    expect(failed.messages[1].completedAtMs).toBeUndefined();
+  });
+
+  it("gives an interrupted step and a later untagged user entry distinct keys", () => {
+    const partial = assistant([{ type: "text", text: "Only part" }], 2) as AssistantMessage;
+    const { messages } = render([user("A", 1), user("B", 3)], {
+      interrupted: new Map([[0, partial]]),
+    });
+    expect(messages.map(message => message.role)).toEqual(["user", "assistant", "user"]);
+    expect(new Set(messages.map(message => message.id)).size).toBe(3);
+    expect(messages[1].forkEntryId).toBeUndefined();
+    expect(messages[2].forkEntryId).toBe("rt:1");
+  });
+
+  it("points at the new stream when its prompt hasn't arrived after an interruption", () => {
+    const prior = assistant([{ type: "text", text: "Only part" }], 2) as AssistantMessage;
+    const partial = assistant([{ type: "text", text: "More" }], 4) as AssistantMessage;
+    const { messages, streamingMessageId } = render([user("A", 1)], {
+      interrupted: new Map([[0, prior]]), partial, running: true,
+    });
+    expect(messages[1]).toMatchObject({ interrupted: true });
+    expect(messages[2]).toMatchObject({ id: streamingMessageId, isStreaming: true });
+    expect(messages[1].id).not.toBe(streamingMessageId);
   });
 
   it("shows the streaming turn, its partial response and live tool output", () => {

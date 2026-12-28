@@ -1,15 +1,14 @@
 import {
   createContext,
   use,
-  useCallback,
   useMemo,
-  useRef,
   type ReactNode,
 } from "react";
 import type { TodoItem } from "@/components/floating-todo";
 import type { Message } from "@/types";
 
 export interface ChatThreadSnapshot {
+  runtime?: boolean;
   messages: Message[];
   // Id of the assistant message that was mid-stream when this snapshot was
   // captured (null when idle).
@@ -19,6 +18,7 @@ export interface ChatThreadSnapshot {
 }
 
 interface ChatThreadSnapshotsContextValue {
+  scope: string;
   getSnapshot: (threadId: string) => ChatThreadSnapshot | null;
   setSnapshot: (threadId: string, snapshot: Omit<ChatThreadSnapshot, "updatedAt">) => void;
 }
@@ -28,32 +28,23 @@ const ChatThreadSnapshotsContext =
 
 export function ChatThreadSnapshotsProvider({
   children,
+  scope,
 }: {
   children: ReactNode;
+  scope: string;
 }) {
-  const snapshotsRef = useRef<Map<string, ChatThreadSnapshot>>(new Map());
-
-  const getSnapshot = useCallback((threadId: string) => {
-    return snapshotsRef.current.get(threadId) ?? null;
-  }, []);
-
-  const setSnapshot = useCallback(
-    (threadId: string, snapshot: Omit<ChatThreadSnapshot, "updatedAt">) => {
-      snapshotsRef.current.set(threadId, {
-        ...snapshot,
-        updatedAt: Date.now(),
-      });
-    },
-    [],
-  );
-
-  const value = useMemo(
-    () => ({
-      getSnapshot,
-      setSnapshot,
-    }),
-    [getSnapshot, setSnapshot],
-  );
+  // Switch synchronously. A late callback from the previous workspace keeps
+  // its old map and cannot populate the new account's instant-paint cache.
+  const value = useMemo<ChatThreadSnapshotsContextValue>(() => {
+    const snapshots = new Map<string, ChatThreadSnapshot>();
+    return {
+      scope,
+      getSnapshot: threadId => snapshots.get(threadId) ?? null,
+      setSnapshot: (threadId, snapshot) => {
+        snapshots.set(threadId, { ...snapshot, updatedAt: Date.now() });
+      },
+    };
+  }, [scope]);
 
   return (
     <ChatThreadSnapshotsContext.Provider value={value}>

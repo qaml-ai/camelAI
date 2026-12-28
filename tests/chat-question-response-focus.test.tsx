@@ -11,12 +11,15 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { MemoryRouter } from "react-router";
+import type { Message } from "@/types";
 
 const mockNavigate = vi.fn();
 const mockRevalidate = vi.fn();
 const mockSubmit = vi.fn();
 const mockFetcherLoad = vi.fn();
 let mockBillingStatus = "active";
+let mockWorkspace = "ws-1";
+let mockOrg = "org-1";
 
 function createFetcher() {
   return {
@@ -61,8 +64,8 @@ vi.mock("@/hooks/use-auth-data", () => ({
   useOptionalAuthData: () => ({ currentOrg: { id: "org-1" } }),
   useAuthData: () => ({
     user: { id: "user-1", name: "Illiana" },
-    currentWorkspace: { id: "ws-1", name: "Workspace 1" },
-    currentOrg: { id: "org-1", name: "Org 1", billing_status: mockBillingStatus },
+    currentWorkspace: { id: mockWorkspace, name: "Workspace" },
+    currentOrg: { id: mockOrg, name: "Org", billing_status: mockBillingStatus },
     orgs: [{ org_id: "org-1", role: "owner" }],
   }),
 }));
@@ -80,11 +83,13 @@ vi.mock("@/components/prompt-input", () => ({
     value,
     onChange,
     onSubmit,
+    onStop,
     textareaRef,
   }: {
     value: string;
     onChange: (value: string) => void;
     onSubmit: () => void;
+    onStop?: () => void;
     textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   }) => (
     <form
@@ -100,6 +105,7 @@ vi.mock("@/components/prompt-input", () => ({
         onChange={(event) => onChange(event.currentTarget.value)}
       />
       <button type="submit">Send message</button>
+      {onStop && <button type="button" onClick={onStop}>Stop generating</button>}
     </form>
   ),
 }));
@@ -255,7 +261,7 @@ const agentRuntime = vi.hoisted(() => {
 
   const registry = new Map<string, MockAgentClient>();
   const chat = {
-    messages: [],
+    messages: [] as Message[],
     status: "ready",
     isStreaming: false,
     isStallClamped: false,
@@ -291,6 +297,7 @@ const agentRuntime = vi.hoisted(() => {
     registry.clear();
     MockAgentClient.instances = [];
     chat.isStreaming = false;
+    chat.messages = [];
   }
 
   return { useRuntimeThread, reset, MockAgentClient, chat };
@@ -345,6 +352,8 @@ describe("Chat AskUserQuestion composer focus", () => {
     vi.clearAllMocks();
     agentRuntime.reset();
     mockBillingStatus = "active";
+    mockWorkspace = "ws-1";
+    mockOrg = "org-1";
     localStorage.clear();
   });
 
@@ -575,6 +584,204 @@ describe("Chat AskUserQuestion composer focus", () => {
     expect(screen.queryByText(/restored your message/i)).not.toBeInTheDocument();
   });
 
+  function openChat() {
+    const chat = () => <Chat threadId="thread-1" workspaceId={mockWorkspace} initialMessages={[]} />;
+    const page = render(chat());
+    const agent = getMainAgent();
+    act(() => agent.emitOpen());
+    const prompt = screen.getByLabelText("Prompt");
+    const type = (value: string) => fireEvent.change(prompt, { target: { value } });
+    const submit = (value: string) => {
+      type(value);
+      fireEvent.submit(prompt.closest("form")!);
+    };
+    const sends = () => agent.call.mock.calls.filter(([method]) => method === "sendMessage").map(([, args]) => args as [string, string]);
+    return { agent, prompt, type, submit, sends, refresh: () => page.rerender(chat()), unmount: page.unmount };
+  }
+
+  it("only retries the lost acknowledgement, never a slow request alongside it", async () => {
+    const { agent, submit, sends, prompt } = openChat();
+    let accept!: (result: unknown) => void;
+    agent.call.mockImplementationOnce(() => new Promise(resolve => { accept = resolve; }))
+      .mockRejectedValueOnce(new Error("lost"))
+      .mockResolvedValue({ status: "accepted" });
+    await act(async () => {
+      submit("slow");
+      submit("lost");
+    });
+    await act(async () => agent.emitOpen());
+    expect(sends()).toEqual([["slow", expect.any(String)], ["lost", sends()[1][1]], ["lost", sends()[1][1]]]);
+    expect(prompt).toHaveValue("");
+    await act(async () => accept({ status: "accepted" }));
+  });
+
+  it.each(["refusal", "turn end", "turn failure"])("keeps the newer send and its draft after an earlier %s", async event => {
+    const { agent, submit, sends, prompt, refresh } = openChat();
+    let settle!: (result: unknown) => void;
+    let accept!: (result: unknown) => void;
+    agent.call.mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { accept = resolve; }));
+    submit("first");
+    agentRuntime.chat.isStreaming = true;
+    refresh();
+    submit("still awaiting acknowledgement");
+    const id = sends()[1][1];
+    if (event === "refusal") {
+      await act(async () => settle({ status: "busy" }));
+    } else {
+      await act(async () => settle({ status: "accepted" }));
+      if (event === "turn failure") {
+        act(() => agent.emitStateUpdate({ lastError: { id: "old", error: "Model failed" } }));
+      }
+      agentRuntime.chat.isStreaming = false;
+      refresh();
+    }
+    expect(prompt).toHaveValue("still awaiting acknowledgement");
+    expect(loadDeliveryDraft("user-1", "ws-1", "thread-1")?.clientMessageId).toBe(id);
+    expect(screen.getByText(id)).toBeInTheDocument();
+    submit("still awaiting acknowledgement");
+    expect(sends()).toHaveLength(2);
+    await act(async () => accept({ status: "accepted" }));
+    expect(prompt).toHaveValue("");
+  });
+
+  it("treats a persisted echo as confirmation before a late HTTP failure", async () => {
+    const { agent, submit, sends, prompt, refresh, type } = openChat();
+    let lose!: (error: Error) => void;
+    agent.call.mockImplementationOnce(() => new Promise((_, reject) => { lose = reject; }));
+    submit("arrived");
+    const [content, id] = sends()[0];
+    agentRuntime.chat.messages = [{ id, clientMessageId: id, role: "user", content, thread_id: "thread-1", created_at: Date.now() }];
+    refresh();
+    expect(prompt).toHaveValue("");
+    type("a newer draft");
+    await act(async () => lose(new Error("Response lost")));
+    act(() => agent.emitOpen());
+    expect(sends()).toHaveLength(1);
+    expect(agent.reconnect).not.toHaveBeenCalled();
+    expect(prompt).toHaveValue("a newer draft");
+  });
+
+  it("does not erase a later identical draft at the end of a turn", async () => {
+    const { agent, submit, prompt, type, refresh } = openChat();
+    agent.call.mockResolvedValue({ status: "accepted" });
+    await act(async () => submit("go on"));
+    agentRuntime.chat.isStreaming = true;
+    refresh();
+    type("go on");
+    agentRuntime.chat.isStreaming = false;
+    refresh();
+    expect(prompt).toHaveValue("go on");
+  });
+
+  it("drops pending work and late callbacks at the organization boundary", async () => {
+    const { agent, submit, sends, refresh } = openChat();
+    let lose!: (error: Error) => void;
+    agent.call.mockImplementationOnce(() => new Promise((_, reject) => { lose = reject; }));
+    submit("private to this workspace");
+    mockOrg = "org-2";
+    mockWorkspace = "ws-2";
+    refresh();
+    await act(async () => lose(new Error("Response lost")));
+    act(() => agent.emitOpen());
+    expect(sends()).toHaveLength(1);
+    expect(agent.reconnect).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Prompt")).toHaveValue("");
+    expect(screen.queryByText(sends()[0][1])).not.toBeInTheDocument();
+    expect(loadDraft("user-1", "ws-2", "thread-1")).toBeNull();
+  });
+
+  it.each([false, true])("restores this tab’s uncertain delivery on remount, already echoed: %s", async echoed => {
+    const first = openChat();
+    first.agent.call.mockImplementationOnce(() => new Promise(() => {}));
+    first.submit("check once");
+    const [content, id] = first.sends()[0];
+    first.unmount();
+    agentRuntime.reset();
+    if (echoed) {
+      agentRuntime.chat.messages = [{ role: "user", id, clientMessageId: id, thread_id: "thread-1", content, created_at: Date.now() }];
+    }
+    const second = openChat();
+    expect(second.sends()).toHaveLength(0);
+    if (echoed) {
+      expect(second.prompt).toHaveValue("");
+      expect(screen.queryByRole("button", { name: /retry delivery/i })).not.toBeInTheDocument();
+      expect(loadDeliveryDraft("user-1", "ws-1", "thread-1")).toBeNull();
+    } else {
+      expect(second.prompt).toHaveValue(content);
+      second.agent.call.mockResolvedValueOnce({ status: "accepted" });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /retry delivery/i })); });
+      expect(second.sends()).toEqual([[content, id]]);
+      expect(second.prompt).toHaveValue("");
+    }
+  });
+
+  it("pauses after repeated failures and retries only that delivery with its original id", async () => {
+    const { agent, submit, sends, prompt, type } = openChat();
+    agent.call.mockRejectedValue(new Error("Offline"));
+    await act(async () => submit("one message"));
+    for (let open = 0; open < 5; open++) await act(async () => agent.emitOpen());
+    expect(sends()).toHaveLength(3);
+    expect(prompt).toHaveValue("one message");
+    type("another draft");
+    agent.call.mockResolvedValue({ status: "accepted" });
+    const retry = screen.getByRole("button", { name: /retry delivery/i });
+    await act(async () => {
+      fireEvent.click(retry);
+      fireEvent.click(retry);
+    });
+    expect(sends()).toEqual(Array(4).fill(sends()[0]));
+    expect(prompt).toHaveValue("another draft");
+    expect(prompt).toHaveFocus();
+    expect(screen.queryByRole("button", { name: /retry delivery/i })).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])("Stop pauses automatic retries even with a POST still in flight: %s", async inFlight => {
+    const { agent, submit, sends, prompt } = openChat();
+    let lose!: (error: Error) => void;
+    let stopped!: () => void;
+    agent.call.mockImplementationOnce(() => new Promise((_, reject) => { lose = reject; }))
+      .mockImplementationOnce(() => new Promise(resolve => { stopped = () => resolve({ stopped: true }); }))
+      .mockRejectedValue(new Error("Still offline"));
+    submit("unknown result");
+    if (!inFlight) await act(async () => lose(new Error("lost")));
+    const stop = screen.getByRole("button", { name: "Stop generating" });
+    fireEvent.click(stop);
+    fireEvent.click(stop);
+    expect(agent.call.mock.calls.filter(([method]) => method === "requestStop")).toHaveLength(1);
+    await act(async () => {
+      if (inFlight) lose(new Error("lost"));
+      stopped();
+    });
+    await act(async () => agent.emitOpen());
+    expect(sends()).toHaveLength(1);
+    const retry = screen.getByRole("button", { name: /retry delivery/i });
+    await act(async () => { fireEvent.click(retry); });
+    await act(async () => agent.emitOpen());
+    expect(sends()).toEqual([sends()[0], sends()[0]]);
+    expect(prompt).toHaveValue("unknown result");
+    expect(screen.getByRole("button", { name: /retry delivery/i })).toBeEnabled();
+  });
+
+  it.each([false, true])("handles an initial send discovered after opening the thread, already echoed: %s", async echoed => {
+    const page = render(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} />);
+    const agent = getMainAgent();
+    agent.call.mockResolvedValue({ status: "accepted" });
+    act(() => agent.emitOpen());
+    const initialSend = { clientMessageId: "initial_1", text: "Hello" };
+    if (echoed) {
+      agentRuntime.chat.messages = [{
+        id: "initial_1", clientMessageId: "initial_1", role: "user", thread_id: "thread-1", content: "Hello", created_at: 1,
+      }];
+    }
+    await act(async () => {
+      page.rerender(<Chat threadId="thread-1" workspaceId="ws-1" initialMessages={[]} initialSend={initialSend} />);
+    });
+    expect(agent.call).toHaveBeenCalledTimes(echoed ? 0 : 1);
+    await act(async () => agent.emitOpen());
+    expect(agent.call).toHaveBeenCalledTimes(echoed ? 0 : 1);
+  });
+
   it("keeps a rejected message in the composer without reconnecting", async () => {
     const user = userEvent.setup();
 
@@ -631,6 +838,21 @@ describe("Chat AskUserQuestion composer focus", () => {
     });
 
     expect(prompt).toHaveValue("");
+  });
+
+  it("restores the editable draft and its upload after an accepted follow-up is cancelled", async () => {
+    const file = { id: "file-1", name: "report.csv", path: "uploads/report.csv", status: "complete" as const };
+    writeDraft("user-1", "ws-1", "thread-1", "Read this", [file]);
+    const { agent, submit, sends, prompt } = openChat();
+    agent.call.mockResolvedValue({ status: "accepted" });
+    await act(async () => submit("Read this"));
+    const [content, id] = sends()[0];
+    expect(content).toContain("uploads/report.csv");
+    expect(prompt).toHaveValue("");
+    act(() => agent.options.onSendAborted!(id, content));
+    expect(prompt).toHaveValue("Read this");
+    await act(async () => submit("Read that file"));
+    expect(sends()[1][0]).toBe(content.replace("Read this", "Read that file"));
   });
 
   it.each([false, true])("recovers an aborted message when the composer has newer text: %s", async occupied => {

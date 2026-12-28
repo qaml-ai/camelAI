@@ -8,43 +8,8 @@ import {
   type VersionSkewTrigger,
 } from "@/lib/version-skew";
 
-/**
- * Generic backstop for routes that register no guard of their own: a silent
- * reload must never eat text a user is in the middle of entering. Chat's guard
- * is precise (draft, attachments, in-flight turn); everywhere else this DOM
- * scan is the conservative substitute, and it fails toward "prompt instead of
- * reload", which still heals the tab.
- */
-export function documentHoldsUnsavedInput(): boolean {
-  if (typeof document === "undefined") return false;
-  // An open modal is a task in progress (checkout, rename, confirm): reloading
-  // it away is exactly the kind of surprise this guard exists to prevent.
-  if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) {
-    return true;
-  }
-  const active = document.activeElement;
-  if (active instanceof HTMLElement && active.isContentEditable) {
-    if ((active.textContent ?? "").trim() !== "") return true;
-  }
-  for (const field of document.querySelectorAll("input, textarea")) {
-    if (
-      field instanceof HTMLInputElement &&
-      // Only free-text entry can hold work in progress; a checkbox or a hidden
-      // field is either persisted already or not user-entered at all.
-      !["text", "email", "password", "search", "tel", "url", "number"].includes(
-        field.type,
-      )
-    ) {
-      continue;
-    }
-    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) {
-      continue;
-    }
-    if (field.disabled || field.readOnly) continue;
-    if (field.value.trim() !== "") return true;
-  }
-  return false;
-}
+import { documentHoldsUnsavedInput } from "@/lib/reload-safety";
+export { documentHoldsUnsavedInput } from "@/lib/reload-safety";
 
 /**
  * App-shell version-skew watcher.

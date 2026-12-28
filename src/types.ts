@@ -310,6 +310,8 @@ export interface Message {
   /** Wall-clock completion time of the turn (ms since epoch). */
   completedAtMs?: number;
   isStreaming?: boolean;
+  /** Locally retained text without a settled history entry or fork point. */
+  interrupted?: boolean;
   /** True if this user message was sent while assistant was streaming */
   sentDuringStreaming?: boolean;
   /** @internal Block offset for streaming, cleared when done */

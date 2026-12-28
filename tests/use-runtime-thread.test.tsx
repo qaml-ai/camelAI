@@ -97,8 +97,8 @@ const seed: RuntimeThreadSeed = {
 };
 
 function mount(initialSeed: RuntimeThreadSeed | null = seed) {
-  const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn(), onSendAborted: vi.fn() } };
-  const hook = renderHook(() => useRuntimeThread({ threadId: "t1", workspaceId: "w1", seed: initialSeed, enabled: true, callbacks }));
+  const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn(), onSendAborted: vi.fn(), onSendConfirmed: vi.fn() } };
+  const hook = renderHook(() => useRuntimeThread({ threadId: "t1", workspaceId: "w1", viewerId: "me", seed: initialSeed, enabled: true, callbacks }));
   return { ...hook, callbacks };
 }
 
@@ -350,6 +350,47 @@ describe("useRuntimeThread", () => {
     responses["/api/threads/t1/token"] = { token: "abt_late", expiresAt: Date.now() + 900_000, url: "https://agents.test", agentId: "agt_1" };
     await waitFor(() => expect(watchers).toHaveLength(1), { timeout: 3_000 });
     expect(watchers[0].options).toMatchObject({ token: "abt_late" });
+  });
+
+  it("shows delayed reconnect feedback when token reads keep failing, then clears it on a healthy stream", async () => {
+    vi.useFakeTimers();
+    try {
+      statuses["/api/threads/t1/token"] = 503;
+      const { result, callbacks } = mount({ ...seed, expiresAt: 0 });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_900); });
+      expect(result.current.reconnecting).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(result.current.reconnecting).toBe(true);
+      expect(result.current.chat.messages).toHaveLength(2);
+      statuses["/api/threads/t1/token"] = 200;
+      responses["/api/threads/t1/token"] = { ...seed, expiresAt: Date.now() + 900_000 };
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+      expect(watchers).toHaveLength(1);
+      act(() => watchers[0].emit({ connected: true, loaded: false }));
+      expect(result.current.reconnecting).toBe(false);
+      expect(callbacks.current.onOpen).toHaveBeenCalledOnce();
+      const requests = fetchCalls.filter(call => call.url !== "/api/client-errors");
+      expect(requests).toHaveLength(4);
+      expect(requests.every(call => call.url.startsWith("/api/threads/t1/token"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores late frames even during the pause before replacing an expired watcher", async () => {
+    vi.useFakeTimers();
+    try {
+      const { result } = mount();
+      act(() => watchers[0].emit({ expired: true, connected: false }));
+      act(() => watchers[0].emit({
+        expired: false, connected: true, messages: [{ role: "user", content: "stale" }], indexes: [5],
+      }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(result.current.chat.messages.map(message => message.id)).toEqual(["rt:0", "rt:1"]);
+      expect(result.current.reconnecting).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says it is reconnecting while the watcher stays down, and not after a short drop", async () => {
@@ -608,6 +649,81 @@ describe("useRuntimeThread", () => {
     await waitFor(() => expect(result.current.chat.messages.some((message) => message.id === "cm_theirs" && message.clientMessageId === "cm_theirs")).toBe(true));
   });
 
+  it("does not confirm delivery using an unrelated recent message without a request id", async () => {
+    const { result, callbacks } = mount();
+    responses["/api/threads/t1/messages"] = { status: "accepted" };
+    await act(async () => { await result.current.client.call("sendMessage", ["go", "mine"]); });
+    act(() => watchers[0].emit({
+      messages: [...seed.page!.entries.map(entry => entry.message),
+        { role: "user", content: "another user's question", timestamp: Date.now() },
+        { role: "user", content: "a long time ago", timestamp: Date.now() },
+        { role: "user", content: "go", timestamp: Date.now(), from: { id: "peer" } },
+        { role: "user", content: "go", timestamp: Date.now(), source: { kind: "agent", agentId: "agt_2" } }],
+      indexes: [0, 1, 2, 3, 4, 5], lastOutcome: { id: "mine", stopped: "aborted" },
+    }));
+    await waitFor(() => expect(result.current.chat.messages).toHaveLength(6));
+    expect(result.current.chat.messages.map(message => message.id)).not.toContain("mine");
+    expect(callbacks.current.onSendAborted).toHaveBeenCalledWith("mine", "go");
+  });
+
+  it("honors the send timeout and cancels outstanding requests when the conversation closes", async () => {
+    const { result, unmount } = mount();
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", vi.fn((_: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    })));
+    vi.useFakeTimers();
+    try {
+      let slow!: Promise<unknown>;
+      let closing!: Promise<unknown>;
+      act(() => {
+        slow = result.current.client.call("sendMessage", ["slow", "cm_slow"], { timeout: 15_000 }).catch(error => error);
+        closing = result.current.client.call("sendMessage", ["leave", "cm_leave"], { timeout: 30_000 }).catch(error => error);
+      });
+      expect(signals[0]?.aborted).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(signals[0].aborted).toBe(true);
+      expect(signals[1].aborted).toBe(false);
+      unmount();
+      expect(signals[1].aborted).toBe(true);
+      expect(await slow).toMatchObject({ name: "TimeoutError" });
+      expect(await closing).toMatchObject({ name: "AbortError" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not accept malformed success responses or retransmit an HTML access refusal", async () => {
+    const { result } = mount();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ unexpected: true }))
+      .mockResolvedValueOnce(new Response("Forbidden", { status: 403 }));
+    await act(async () => {
+      await expect(result.current.client.call("sendMessage", ["test", "id"])).rejects.toThrow();
+      await expect(result.current.client.call("sendMessage", ["test", "id"])).resolves.toMatchObject({ status: "error" });
+    });
+    expect(result.current.chat.status).toBe("ready");
+  });
+
+  it("does not restart the submitted timer on a late acknowledgement of a completed turn", async () => {
+    const { result, callbacks } = mount();
+    let reply!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    let request!: Promise<unknown>;
+    act(() => { request = result.current.client.call("sendMessage", ["done", "cm_done"]); });
+    act(() => watchers[0].emit({
+      messages: [], indexes: [], running: false, lastOutcome: { id: "cm_done" },
+    }));
+    await waitFor(() => expect(result.current.chat.messages).toHaveLength(0));
+    expect(callbacks.current.onSendConfirmed).toHaveBeenCalledWith("cm_done");
+    await act(async () => {
+      reply(Response.json({ status: "accepted" }));
+      await request;
+    });
+    expect(result.current.chat.status).toBe("ready");
+  });
+
   it("turns a failed send into a transport failure, so Chat resends it under the same id", async () => {
     responses["/api/threads/t1/messages"] = { error: "socket hang up", retryable: true };
     statuses["/api/threads/t1/messages"] = 503;
@@ -800,6 +916,63 @@ describe("useRuntimeThread", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     };
     afterEach(() => setVisibility("visible"));
+
+    it("keeps the v2 cursor across long retry backoff, but replaces a stopped watcher", async () => {
+      vi.useFakeTimers();
+      try {
+        responses["/api/threads/t1/token"] = { ...seed, token: V2_BROWSER_SESSION };
+        const { result } = mount({ ...seed, token: V2_BROWSER_SESSION });
+        const partial = { ...reply, streamRunId: "a", streamStep: "a:1" };
+        act(() => watchers[0].emit({ messages: [prompt], indexes: [2], partial, running: true }));
+        const disconnect = (status: number) => act(() => {
+          watchers[0].options.onError(Object.assign(new Error("events"), { status }));
+          watchers[0].emit({ connected: false });
+        });
+        for (let attempt = 0; attempt < 3; attempt++) {
+          disconnect(503);
+          await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+          expect(watchers).toHaveLength(1);
+          expect(watchers[0].closed).toBe(false);
+          expect(result.current.reconnecting).toBe(true);
+        }
+        disconnect(403);
+        await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+        expect(watchers[0].closed).toBe(true);
+        expect(watchers).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not mount an empty v2 response if the first delta is delayed", async () => {
+      const { result } = mount({ ...seed, token: V2_BROWSER_SESSION });
+      const step = { ...reply, streamRunId: "a", streamStep: "a:1" };
+      act(() => watchers[0].emit({ messages: [prompt], indexes: [2], partial: { ...step, content: [] }, running: true }));
+      await waitFor(() => expect(result.current.chat.status).toBe("submitted"));
+      expect(result.current.chat.messages).toHaveLength(1);
+      act(() => watchers[0].emit({ partial: step }));
+      await waitFor(() => expect(result.current.chat.streamingMessageId).toBe("rt:3"));
+    });
+
+    it("leaves a hidden v2 partial on its original resumable cursor when the tab wakes", async () => {
+      vi.useFakeTimers();
+      try {
+        responses["/api/threads/t1/token"] = { ...seed, token: V2_BROWSER_SESSION };
+        const { result } = mount({ ...seed, token: V2_BROWSER_SESSION });
+        const partial = { ...reply, streamRunId: "a", streamStep: "a:1" };
+        act(() => watchers[0].emit({ messages: [prompt], indexes: [2], partial, running: true }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+        act(() => setVisibility("hidden"));
+        act(() => watchers[0].emit({ connected: false }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+        await act(async () => setVisibility("visible"));
+        expect(watchers).toHaveLength(1);
+        expect(watchers[0].closed).toBe(false);
+        expect(result.current.chat.streamingMessageId).toBe("rt:3");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 
     it("says so in a visible page, reading nothing", async () => {
       mount();

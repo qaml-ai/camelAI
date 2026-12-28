@@ -17,6 +17,7 @@ interface V2NestedCall {
 
 interface V2Message {
   seq: number;
+  runId?: string | null;
   createdAt: number;
   role: "user" | "assistant" | "system" | "tool";
   content: {
@@ -42,7 +43,7 @@ function assistant(timestamp: number, content: Extract<Message, { role: "assista
   return { role: "assistant", timestamp, provider: "camelRun", model: "v2", stopReason: "stop", content };
 }
 
-function message({ role, content, createdAt: timestamp }: V2Message): Message {
+function message({ role, content, createdAt: timestamp, runId }: V2Message): Message {
   if (content.meta?.v1) return content.meta.v1;
   const text = content.text ?? "";
   if (role === "system") return { role, timestamp, content: text };
@@ -72,7 +73,7 @@ function message({ role, content, createdAt: timestamp }: V2Message): Message {
     };
     blocks.push(toolCall);
   }
-  return { ...assistant(timestamp, blocks), stopReason: content.toolCalls?.length ? "toolUse" : "stop" };
+  return { ...assistant(timestamp, blocks), ...(runId ? { streamRunId: runId } : {}), stopReason: content.toolCalls?.length ? "toolUse" : "stop" };
 }
 
 export async function v2HistoryPage(env: ChatEnv, agentId: string, page: {
@@ -159,21 +160,57 @@ const snapshot = { type: "snapshot" };
 const runningSnapshot = { type: "snapshot", turn: { start: null, messages: [], partial: null } };
 const eventFrame = (event: BrowserFrame) => ({ type: "event", event });
 
+/** Both transports read the same native SSE framing, including split CRLFs. */
+function nativeEventReader() {
+  const decoder = new TextDecoder();
+  let pending = "";
+  return function* read(chunk: Uint8Array) {
+    pending = (pending + decoder.decode(chunk, { stream: true })).replaceAll("\r\n", "\n");
+    for (let end; (end = pending.indexOf("\n\n")) !== -1;) {
+      const packet = pending.slice(0, end);
+      pending = pending.slice(end + 2);
+      const data = packet.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+      const event: V2Event | null = data ? JSON.parse(data) : null;
+      if (event && (!Number.isSafeInteger(event.seq) || event.seq <= 0)) throw new Error("Invalid v2 event sequence");
+      yield event;
+    }
+  };
+}
+
+async function eventPage(env: ChatEnv, resource: string, after: number, signal: AbortSignal) {
+  const page = await v2Json<{ events: V2Event[]; nextAfter: number }>(env, resource + "?after=" + after, { signal });
+  if (!Number.isSafeInteger(page.nextAfter) || page.nextAfter < after) throw new Error("Invalid v2 event cursor");
+  let through = after;
+  const events = page.events.sort((a, b) => a.seq - b.seq).filter(event => {
+    if (!Number.isSafeInteger(event.seq) || event.seq <= 0 || event.seq > page.nextAfter) throw new Error("Invalid v2 event sequence");
+    if (event.seq <= through) return false;
+    through = event.seq;
+    return true;
+  });
+  return { events, nextAfter: page.nextAfter };
+}
+
 function translateEvents(env: ChatEnv, agentId: string, viewer: string, signal: AbortSignal) {
-  let partialStep: unknown = null;
+  let partialStep: string | null = null;
   return async (event: V2Event): Promise<BrowserFrame[]> => {
     const { type, runId, createdAt } = event;
     const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data : {};
     if (type === "text_delta") {
-      const start = partialStep !== data.step || partialStep === null;
-      partialStep = data.step;
+      if (typeof data.delta !== "string" || !data.delta) return [];
+      const step = JSON.stringify([runId, data.step]);
+      const start = partialStep !== step;
+      partialStep = step;
       return [
-        ...(start ? [eventFrame({ type: "message_start", message: assistant(createdAt) })] : []),
+        // The SDK starts a fresh partial here, including when a new SSE
+        // connection resumes the same step. Give the UI its stable identity.
+        ...(start ? [eventFrame({ type: "message_start", message: {
+          ...assistant(createdAt), streamStep: step, streamRunId: runId,
+        } })] : []),
         eventFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: data.delta } }),
       ];
     }
-    partialStep = null;
     if (type === "tool_call_start" || type === "tool_call_end" || type === "run_started" || type === "run_resumed") {
+      partialStep = null;
       // v2 persists assistant and tool messages before publishing these events.
       return [runningSnapshot];
     }
@@ -182,6 +219,7 @@ function translateEvents(env: ChatEnv, agentId: string, viewer: string, signal: 
       return resolvedId !== undefined ? [eventFrame({ type, id: resolvedId, state: data.status })] : [];
     }
     if (!runId || !["run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)) return [];
+    partialStep = null;
     const run = await v2Json<V2Run>(env, v2AgentPath(agentId) + "/runs/" + encodeURIComponent(runId), { signal });
     const id = run.idempotencyKey ?? runId;
     if (type === "input_required") {
@@ -206,7 +244,6 @@ async function v2Events(env: ChatEnv, agentId: string, viewer: string, req: Requ
   const supplied = req.headers.get("Last-Event-ID");
   if (supplied && (!/^\d{1,16}$/.test(supplied) || !Number.isSafeInteger(Number(supplied)))) return Response.json({ error: "Invalid event cursor" }, { status: 400 });
   const { signal } = req;
-  const translate = translateEvents(env, agentId, viewer, signal);
   const query = new URL(req.url).searchParams;
   if (query.has("poll")) {
     const wait = Number(query.get("wait") ?? 0);
@@ -214,8 +251,9 @@ async function v2Events(env: ChatEnv, agentId: string, viewer: string, req: Requ
     if (wait > 0) return pollV2Events(env, agentId, viewer, supplied, req.signal, Math.min(wait, 25) * 1000);
   }
   const cursor = supplied ?? String((await v2Json<{ nextAfter: number }>(env, resource + "?after=latest", { signal })).nextAfter);
+  const translate = translateEvents(env, agentId, viewer, signal);
   if (query.has("poll")) {
-    const page = await v2Json<{ events: V2Event[]; nextAfter: number }>(env, resource + "?after=" + cursor, { signal });
+    const page = await eventPage(env, resource, Number(cursor), signal);
     const events = [];
     if (!supplied) events.push({ id: "", data: snapshot });
     for (const event of page.events) {
@@ -228,29 +266,39 @@ async function v2Events(env: ChatEnv, agentId: string, viewer: string, req: Requ
     await upstream.body?.cancel();
     return Response.json({ error: "Could not open the v2 event stream" }, { status: 502 });
   }
-  let pending = "";
-  const decoder = new TextDecoder();
+  const read = nativeEventReader();
+  let through = Number(cursor);
   const encoder = new TextEncoder();
+  async function relay(event: V2Event, controller: TransformStreamDefaultController<Uint8Array>) {
+    const frames = await translate(event);
+    // Send the cursor only on the last frame. A reconnect must be able to
+    // replay the entire event if it lost the delta after message_start.
+    const encoded = frames.map((data, index) =>
+      `${index === frames.length - 1 ? `id: ${event.seq}\n` : ""}data: ${JSON.stringify(data)}\n\n`).join("");
+    if (encoded) controller.enqueue(encoder.encode(encoded));
+    through = event.seq;
+  }
   const stream = new TransformStream<Uint8Array, Uint8Array>({
     start(controller) {
       controller.enqueue(encoder.encode("event: ready\ndata: {}\n\n"));
       if (!supplied) controller.enqueue(encoder.encode(`id: ${cursor}\ndata: ${JSON.stringify(snapshot)}\n\n`));
     },
     async transform(chunk, controller) {
-      pending += decoder.decode(chunk, { stream: true });
-      for (let end; (end = pending.indexOf("\n\n")) !== -1;) {
-        const packet = pending.slice(0, end);
-        pending = pending.slice(end + 2);
-        const json = packet.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
-        if (!json) {
+      for (const event of read(chunk)) {
+        if (!event) {
           controller.enqueue(encoder.encode(": keepalive\n\n"));
           continue;
         }
-        const event = JSON.parse(json) as V2Event;
-        const frames = await translate(event);
-        const encoded = frames.map((data, index) =>
-          `${index === frames.length - 1 ? `id: ${event.seq}\n` : ""}data: ${JSON.stringify(data)}\n\n`).join("");
-        if (encoded) controller.enqueue(encoder.encode(encoded));
+        if (event.seq <= through) continue;
+        if (event.seq === through + 1) {
+          await relay(event, controller);
+          continue;
+        }
+        // Live subscription and replay can overlap. The runtime commits
+        // before publishing. Only a gap needs a canonical read.
+        const page = await eventPage(env, resource, through, signal);
+        for (const saved of page.events) await relay(saved, controller);
+        if (through < event.seq) throw new Error("The v2 event page did not include the subscribed event");
       }
     },
   });
@@ -284,10 +332,8 @@ async function pollV2Events(
   }, waitMs);
   const response = () => Response.json({ cursor: nextAfter, events }, { headers: { "Cache-Control": "no-store" } });
   async function page() {
-    const page = await v2Json<{ events: V2Event[]; nextAfter: number }>(env, resource + "?after=" + nextAfter, { signal: upstreamSignal });
-    if (!Number.isSafeInteger(page.nextAfter) || page.nextAfter < nextAfter) throw new Error("Invalid v2 event cursor");
+    const page = await eventPage(env, resource, nextAfter, upstreamSignal);
     for (const event of page.events) {
-      if (!Number.isSafeInteger(event.seq) || event.seq <= 0) throw new Error("Invalid v2 event sequence");
       for (const data of await translate(event)) events.push({ id: String(event.seq), data });
     }
     nextAfter = page.nextAfter;
@@ -309,8 +355,7 @@ async function pollV2Events(
     reader = upstream.body.getReader();
     upstreamSignal.addEventListener("abort", cancel, { once: true });
     if (upstreamSignal.aborted) cancel();
-    const decoder = new TextDecoder();
-    let pending = "";
+    const read = nativeEventReader();
     waiting = true;
     for (;;) {
       const { done, value } = await reader.read();
@@ -319,15 +364,8 @@ async function pollV2Events(
         if (!timedOut) throw new Error("The v2 event stream ended before the poll completed");
         return response();
       }
-      pending += decoder.decode(value, { stream: true });
-      for (let end; (end = pending.indexOf("\n\n")) !== -1;) {
-        const packet = pending.slice(0, end);
-        pending = pending.slice(end + 2);
-        const data = packet.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-        if (!data) continue; // Native front-Worker heartbeats must not finish an empty poll.
-        const event = JSON.parse(data) as V2Event;
-        if (!Number.isSafeInteger(event.seq) || event.seq <= 0) throw new Error("Invalid v2 event sequence");
-        if (event.seq <= nextAfter) continue;
+      for (const event of read(value)) {
+        if (!event || event.seq <= nextAfter) continue;
         // The native stream subscribes before replay and persists each event
         // before publishing it. Read its canonical page to preserve batching
         // and projection, including a burst of deltas from one model step.

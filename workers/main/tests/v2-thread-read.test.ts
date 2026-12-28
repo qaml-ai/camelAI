@@ -132,6 +132,23 @@ describe("v2 browser long polls", () => {
     expect(typeof WebSocketPair).toBe("function");
   });
 
+  it.each(["0", "5"])("orders and deduplicates a native page before expanding its deltas (wait=%s)", async wait => {
+    const delta = (seq: number, text: string) => event(seq, "text_delta", { step: 1, delta: text });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      events: [delta(10, "already seen"), delta(13, "ha"), delta(11, "ha"), event(12, "usage_updated"), delta(11, "ha")],
+      nextAfter: 13,
+    }));
+    const response = await readV2Thread(env, agentId, "viewer", "events", poll(10, wait));
+    expect(await response.json()).toMatchObject({
+      cursor: 13,
+      events: [
+        { id: "11", data: { event: { type: "message_start", message: { streamRunId: "run_abc" } } } },
+        { id: "11", data: { event: { assistantMessageEvent: { delta: "ha" } } } },
+        { id: "13", data: { event: { assistantMessageEvent: { delta: "ha" } } } },
+      ],
+    });
+  });
+
   it("holds an empty poll through heartbeats, with no repeated native requests, and cancels at 25 seconds", async () => {
     vi.useFakeTimers();
     const f = fixture();
@@ -398,6 +415,18 @@ describe("v2 input_required and input_resolved event projection", () => {
       type: "event",
       event: { type: "input_resolved", id: "inp_flat_1", state: "approved" },
     });
+  });
+
+  it("does not expose another actor’s input on a resumed stream", async () => {
+    streamFixture([{
+      seq: 2, type: "input_required",
+      data: { inputId: "private_input", toolCallId: "private_call", kind: "approval", prompt: { message: "private question" } },
+    }]);
+    const resumed = new Request(request("events"), { headers: { "Last-Event-ID": "1" } });
+    const response = await readV2Thread(env, agentId, "someone_else", "events", resumed);
+    const frames = await readAllSseFrames(response);
+    expect(frames).toEqual([{ type: "snapshot" }, { type: "response", id: "req_123", outcome: { stopped: "input_required" } }]);
+    expect(JSON.stringify(frames)).not.toContain("private");
   });
 
   it("projects nested event.data.input payloads and question options", async () => {

@@ -248,12 +248,12 @@ import {
   removeDeliveryDraft,
   rememberDeliverySend,
   replaceSubmittedDraft,
+  serializeAttachments,
   useDraftPersistence,
   writeDeliveryDraft,
   writeDraft,
-  type DeliveryDraftData,
 } from "@/hooks/use-draft-persistence";
-import { useBufferedState } from "@/hooks/use-buffered-state";
+import { useChatDelivery, type SubmittedDraft } from "@/hooks/use-chat-delivery";
 import {
   appendAttachmentReferences,
   isUserUploadMountPath,
@@ -583,30 +583,6 @@ function dispatchLocalThreadSummaryUpdate(
   );
 }
 
-interface PendingDeliveryDraft {
-  workspaceId: string;
-  threadId: string | null;
-  clientMessageId: string;
-  text: string;
-  attachments: Attachment[];
-  acceptedAt: number | null;
-}
-
-function pendingDeliveryDraftFromStored(
-  workspaceId: string,
-  threadId: string | null,
-  draft: DeliveryDraftData,
-): PendingDeliveryDraft {
-  return {
-    workspaceId,
-    threadId,
-    clientMessageId: draft.clientMessageId,
-    text: draft.text,
-    attachments: draft.attachments,
-    acceptedAt: draft.acceptedAt,
-  };
-}
-
 function getCompletedAttachments(attachments: Attachment[]): Attachment[] {
   return attachments.filter((attachment) => attachment.status === "complete");
 }
@@ -636,18 +612,23 @@ function sanitizeGeneratedFilename(value: string): string {
   return basename || "chat";
 }
 
-const STREAM_MESSAGE_RENDER_THROTTLE_MS = 50;
-
 const CHAT_SCROLL_CONTAINER_STYLE = {
   overflowAnchor: "none",
 } as CSSProperties;
 
 export default function Chat(props: ChatProps) {
   const auth = useAuthData();
-  // Drop the in-memory composer and pending submissions when the account changes.
+  // A tab may change accounts or workspaces without changing its URL. Never
+  // carry a watcher, composer or retry into another conversation. New chat
+  // manages workspace-prefill transitions separately.
+  const scope = JSON.stringify([
+    auth.user?.id, auth.currentOrg?.id, props.threadId,
+    props.threadId && (props.readOnly ? props.workspaceId : auth.currentWorkspace?.id ?? props.workspaceId),
+    props.readOnly, props.backend,
+  ]);
   return (
     <ProjectCodeLeaveGuardProvider>
-      <ChatBody key={auth.user?.id} auth={auth} {...props} />
+      <ChatBody key={scope} auth={auth} {...props} />
     </ProjectCodeLeaveGuardProvider>
   );
 }
@@ -775,16 +756,7 @@ function ChatBody({
     };
   }, [runtimeSeed, readOnly, initialPreviewTabs, initialActiveTabId, previewWorkspaceId, threadId]);
 
-  // ai-chat owns the durable render history now. `messages` here holds only
-  // optimistic pending user bubbles (the just-sent message before its persisted
-  // skeleton echoes back through the hook); the transcript itself lives in the
-  // stream hook below and is reconciled by id/clientMessageId at render time.
-  const {
-    state: messages,
-    stateRef: messagesRef,
-    setImmediate: setMessages,
-  } = useBufferedState<Message[]>([], STREAM_MESSAGE_RENDER_THROTTLE_MS);
-  const [loading, setLoading] = useState(false);
+  const { queue, messages, waiting, retrying, paused } = useChatDelivery();
   const [billingDialog, setBillingDialog] = useState<BillingDialogState>({
     kind: "none",
   });
@@ -816,7 +788,6 @@ function ChatBody({
   }, []);
   const [modelFallbackNotice, setModelFallbackNotice] =
     useState<ChatAgentModelFallbackNotice | null>(null);
-  const [pendingMessages, setPendingMessagesState] = useState<Message[]>([]);
   const [currentTodos, setCurrentTodos] = useState<TodoItem[]>(initialTodos);
 
   const agentEnabled =
@@ -833,6 +804,7 @@ function ChatBody({
     onStateUpdate: (state: ChatAgentState) => void;
     onPreviewOpen?: (target: PreviewTarget) => void;
     onSendAborted?: (clientMessageId: string, text: string) => void;
+    onSendConfirmed?: (clientMessageId: string) => void;
   }>({
     onOpen: () => {},
     onStateUpdate: () => {},
@@ -842,6 +814,7 @@ function ChatBody({
   const runtimeThread = useRuntimeThread({
     threadId,
     workspaceId: resolvedWorkspaceId,
+    viewerId: user?.id,
     seed: runtimeSeed,
     enabled: agentEnabled,
     activity: activeThreadRunningState,
@@ -858,6 +831,8 @@ function ChatBody({
     null,
   );
   const isStreaming = piChat.isStreaming;
+  const isTurnBusy = isStreaming || piChat.status !== "ready";
+  const loading = waiting || isTurnBusy;
   // A new chat's first streamed output (its reasoning, or its reply).
   useEffect(() => {
     if (piChat.status === "streaming") trackNewChatStage(threadId, "first_output");
@@ -1129,7 +1104,6 @@ function ChatBody({
     }
 
     previousWelcomeWorkspaceIdRef.current = nextWorkspaceId;
-    pendingDeliveryDraftRef.current = null;
     skipNextEmptyDraftSaveRef.current = false;
 
     const nextDraft = initialWelcomeInput
@@ -1185,54 +1159,10 @@ function ChatBody({
   // The most recent terminal error already surfaced, so the state-driven error
   // is shown exactly once even across re-renders/reconnects.
   const lastAppliedErrorIdRef = useRef<string | null>(null);
-  const pendingMessagesRef = useRef(pendingMessages);
-  const acceptedPendingMessageIdsRef = useRef<Set<string>>(new Set());
   const billingRefreshSequenceRef = useRef(0);
-  const pendingThreadContextRef = useRef({
-    workspaceId: resolvedWorkspaceId,
-    threadId,
-    readOnly,
-  });
-  pendingThreadContextRef.current = {
-    workspaceId: resolvedWorkspaceId,
-    threadId,
-    readOnly,
-  };
 
   const prevInitialTodosRef = useRef(initialTodos);
   const previousPreviewThreadIdRef = useRef(threadId);
-
-  const setPendingMessages = useCallback(
-    (updater: Message[] | ((prev: Message[]) => Message[])) => {
-      const next =
-        typeof updater === "function"
-          ? updater(pendingMessagesRef.current)
-          : updater;
-      pendingMessagesRef.current = next;
-      setPendingMessagesState(next);
-    },
-    [],
-  );
-
-  // Drop optimistic pending bubbles once their persisted skeleton has echoed
-  // back through the hook (matched by id / clientMessageId), so the local list
-  // stays bounded to genuinely in-flight sends.
-  useEffect(() => {
-    if (messagesRef.current.length === 0) return;
-    const baseKeys = new Set<string>();
-    for (const message of piChat.messages) {
-      baseKeys.add(message.id);
-      if (message.clientMessageId) baseKeys.add(message.clientMessageId);
-    }
-    const remaining = messagesRef.current.filter(
-      (message) =>
-        !baseKeys.has(message.id) &&
-        !(message.clientMessageId && baseKeys.has(message.clientMessageId)),
-    );
-    if (remaining.length !== messagesRef.current.length) {
-      setMessages(remaining);
-    }
-  }, [piChat.messages, setMessages]);
 
   useLayoutEffect(() => {
     const initialTodosChanged = initialTodos !== prevInitialTodosRef.current;
@@ -1245,13 +1175,13 @@ function ChatBody({
       currentTodos.length > 0 ||
       loading ||
       isStreaming ||
-      pendingMessagesRef.current.length > 0
+      queue.all().length > 0
     ) {
       return;
     }
     prevInitialTodosRef.current = initialTodos;
     setCurrentTodos(initialTodos);
-  }, [currentTodos.length, initialTodos, isStreaming, loading]);
+  }, [currentTodos.length, initialTodos, isStreaming, loading, queue]);
 
   // The streaming assistant message is the transcript tail while the hook
   // reports an active stream (see usePiChatStream.streamingMessageId).
@@ -1503,7 +1433,6 @@ function ChatBody({
   const prevErrorRef = useRef<ChatApiErrorPresentation | null>(null);
   const skipNextEmptyDraftSaveRef = useRef(false);
   const returnedSendTextRef = useRef<string | null>(null);
-  const pendingDeliveryDraftRef = useRef<PendingDeliveryDraft | null>(null);
   const pendingNewThreadSubmissionRef = useRef<{
     workspaceId: string;
     text: string;
@@ -1515,7 +1444,6 @@ function ChatBody({
     message: Message | null;
     startedAt: number;
   } | null>(null);
-  const pendingDraftCountRef = useRef(0);
   const restoredDraftKeyRef = useRef<string | null>(null);
   const { saveDraft, flushSave, cancelSave, clearDraft } = useDraftPersistence(
     user?.id,
@@ -2171,64 +2099,12 @@ function ChatBody({
       setResolvedMentionProjects(data.projects);
     }
   }, [mentionSourcesFetcher.data]);
-  const preserveDraftForDelivery = useCallback(
-    (
-      clientMessageId: string,
-      draftThreadId: string | null,
-      text: string,
-      nextAttachments: Attachment[],
-    ) => {
-      if (!resolvedWorkspaceId) {
-        return;
-      }
-
-      flushSave();
-
-      pendingDraftCountRef.current++;
-      pendingDeliveryDraftRef.current = {
-        workspaceId: resolvedWorkspaceId,
-        threadId: draftThreadId,
-        clientMessageId,
-        text,
-        attachments: nextAttachments,
-        acceptedAt: null,
-      };
-      writeDeliveryDraft(
-        user?.id,
-        resolvedWorkspaceId,
-        draftThreadId,
-        clientMessageId,
-        text,
-        nextAttachments,
-      );
-      skipNextEmptyDraftSaveRef.current = true;
-    },
-    [flushSave, resolvedWorkspaceId, user?.id],
-  );
-
-  const getStoredPendingDeliveryDraft = useCallback(() => {
-    const context = pendingThreadContextRef.current;
-    const workspaceId = context.workspaceId;
-    const deliveryThreadId = context.threadId ?? null;
-    if (!workspaceId) {
-      return null;
-    }
-
-    const storedDraft = loadOwnDeliveryDraft(user?.id, workspaceId, deliveryThreadId);
-    return storedDraft
-      ? pendingDeliveryDraftFromStored(
-          workspaceId,
-          deliveryThreadId,
-          storedDraft,
-        )
-      : null;
-  }, [user?.id]);
 
   const syncNormalDraftAfterSubmitted = useCallback(
-    (pendingDraft: PendingDeliveryDraft) => {
+    (pendingDraft: SubmittedDraft) => {
       const currentInput = inputRef.current;
       const currentAttachments = attachmentsRef.current;
-      const submittedDraftStillVisible = draftsMatch(
+      const submittedDraftStillVisible = !currentAttachments.some(file => file.status === "uploading") && draftsMatch(
         { text: currentInput, attachments: currentAttachments },
         pendingDraft,
       );
@@ -2251,125 +2127,45 @@ function ChatBody({
 
       replaceSubmittedDraft(
         user?.id,
-        pendingDraft.workspaceId,
-        pendingDraft.threadId,
+        resolvedWorkspaceId,
+        threadId ?? null,
         pendingDraft,
         inputRef.current,
         attachmentsRef.current,
       );
     },
-    [cancelSave, revokeAttachmentPreviewUrl, user?.id],
+    [cancelSave, resolvedWorkspaceId, revokeAttachmentPreviewUrl, threadId, user?.id],
   );
 
-  const markPendingDeliveryDraftAccepted = useCallback(
-    (clientMessageId: string) => {
-      acceptedPendingMessageIdsRef.current.add(clientMessageId);
-      const pendingDraft = pendingDeliveryDraftRef.current;
+  // Either the POST or a matching history row can confirm the same send.
+  // Clear its composer snapshot exactly once. A later turn end must never
+  // erase a new (even identical) draft.
+  const acceptDelivery = useCallback((id: string) => {
+    const accepted = queue.accept(id);
+    if (!accepted) return;
+    markDeliveryDraftAccepted(user?.id, resolvedWorkspaceId, threadId ?? null, id);
+    if (accepted.draft) syncNormalDraftAfterSubmitted(accepted.draft);
+  }, [queue, resolvedWorkspaceId, syncNormalDraftAfterSubmitted, threadId, user?.id]);
 
-      if (pendingDraft?.clientMessageId === clientMessageId) {
-        const acceptedAt = Date.now();
-        pendingDeliveryDraftRef.current = { ...pendingDraft, acceptedAt };
-        markDeliveryDraftAccepted(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, clientMessageId);
-        syncNormalDraftAfterSubmitted(pendingDraft);
-        return;
-      }
-
-      const context = pendingThreadContextRef.current;
-      const workspaceId = context.workspaceId;
-      const deliveryThreadId = context.threadId ?? null;
-      if (!workspaceId) {
-        return;
-      }
-
-      const storedDraft = markDeliveryDraftAccepted(
-        user?.id,
-        workspaceId,
-        deliveryThreadId,
-        clientMessageId,
-      );
-      if (!storedDraft) {
-        return;
-      }
-
-      syncNormalDraftAfterSubmitted(
-        pendingDeliveryDraftFromStored(
-          workspaceId,
-          deliveryThreadId,
-          storedDraft,
-        ),
-      );
-    },
-    [syncNormalDraftAfterSubmitted, user?.id],
-  );
-
-  const clearPendingDeliveryDraft = useCallback(() => {
-    const pendingDraft =
-      pendingDeliveryDraftRef.current ?? getStoredPendingDeliveryDraft();
-    if (!pendingDraft) {
-      return;
+  const retireDelivery = useCallback((id: string, discard = false) => {
+    const entry = queue.remove(id);
+    removeDeliveryDraft(user?.id, resolvedWorkspaceId, threadId ?? null, id);
+    if (discard && initialTranscript.some(message => (message.clientMessageId ?? message.id) === id)) {
+      setAbortedInitialIds(previous => new Set(previous).add(id));
     }
+    return entry;
+  }, [initialTranscript, queue, resolvedWorkspaceId, threadId, user?.id]);
 
-    if (pendingDeliveryDraftRef.current) {
-      // If multiple sends are in flight (sentDuringStreaming), only clear the
-      // draft backup once the last turn completes — otherwise an earlier result
-      // would delete the backup that a later, still-in-flight turn needs.
-      pendingDraftCountRef.current = Math.max(
-        0,
-        pendingDraftCountRef.current - 1,
-      );
-      if (pendingDraftCountRef.current > 0) {
-        return;
-      }
+  useLayoutEffect(() => {
+    if (!queue.all().length) return;
+    for (const message of piChat.messages) {
+      if (message.role !== "user") continue;
+      const id = message.clientMessageId ?? message.id;
+      if (!queue.get(id)) continue;
+      acceptDelivery(id);
+      retireDelivery(id);
     }
-
-    pendingDeliveryDraftRef.current = null;
-    syncNormalDraftAfterSubmitted(pendingDraft);
-    removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
-  }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted, user?.id]);
-
-  const restorePendingDeliveryDraft = useCallback(() => {
-    const pendingDraft =
-      pendingDeliveryDraftRef.current ?? getStoredPendingDeliveryDraft();
-    pendingDeliveryDraftRef.current = null;
-    pendingDraftCountRef.current = 0;
-
-    if (!pendingDraft) {
-      return;
-    }
-
-    // An accepted message is already part of the conversation. A later model
-    // or stream failure must not put it back into the composer and invite a
-    // duplicate send. Just retire its delivery backup.
-    if (pendingDraft.acceptedAt) {
-      syncNormalDraftAfterSubmitted(pendingDraft);
-      removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
-      return;
-    }
-
-    if (
-      !isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current) &&
-      !draftsMatch(
-        { text: inputRef.current, attachments: attachmentsRef.current },
-        pendingDraft,
-      )
-    ) {
-      removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
-      return;
-    }
-
-    inputRef.current = pendingDraft.text;
-    attachmentsRef.current = pendingDraft.attachments;
-    setInput(pendingDraft.text);
-    setAttachments(pendingDraft.attachments);
-    writeDraft(
-      user?.id,
-      pendingDraft.workspaceId,
-      pendingDraft.threadId,
-      pendingDraft.text,
-      pendingDraft.attachments,
-    );
-    removeDeliveryDraft(user?.id, pendingDraft.workspaceId, pendingDraft.threadId, pendingDraft.clientMessageId);
-  }, [getStoredPendingDeliveryDraft, syncNormalDraftAfterSubmitted, user?.id]);
+  }, [acceptDelivery, messages, piChat.messages, queue, retireDelivery]);
 
   const normalizeChatError = useCallback(
     (
@@ -2390,81 +2186,6 @@ function ChatBody({
       setError(normalizeChatError(value, context));
     },
     [normalizeChatError],
-  );
-
-  const isPendingMessageAccepted = useCallback(
-    (clientMessageId: string) => {
-      if (acceptedPendingMessageIdsRef.current.has(clientMessageId)) {
-        return true;
-      }
-
-      const pendingDraft = pendingDeliveryDraftRef.current;
-      if (
-        pendingDraft?.clientMessageId === clientMessageId &&
-        pendingDraft.acceptedAt
-      ) {
-        return true;
-      }
-
-      const storedDraft = getStoredPendingDeliveryDraft();
-      return Boolean(
-        storedDraft?.clientMessageId === clientMessageId &&
-        storedDraft.acceptedAt,
-      );
-    },
-    [getStoredPendingDeliveryDraft],
-  );
-
-  const getUnacceptedPendingUserMessages = useCallback(
-    () =>
-      pendingMessagesRef.current.filter((message) => {
-        if (message.role !== "user") return false;
-        const deliveryKey = message.clientMessageId ?? message.id;
-        return !isPendingMessageAccepted(deliveryKey);
-      }),
-    [isPendingMessageAccepted],
-  );
-
-  const failPendingMessageDelivery = useCallback(
-    (message: unknown, options?: { preserveReady?: boolean }): boolean => {
-      const failedMessages = getUnacceptedPendingUserMessages();
-      if (failedMessages.length === 0) {
-        return false;
-      }
-
-      const failedIds = new Set(failedMessages.map((msg) => msg.id));
-      const failedDeliveryKeys = new Set(
-        failedMessages.map((msg) => msg.clientMessageId ?? msg.id),
-      );
-      setMessages((prev) => prev.filter((msg) => !failedIds.has(msg.id)));
-      for (const deliveryKey of failedDeliveryKeys) {
-        acceptedPendingMessageIdsRef.current.delete(deliveryKey);
-      }
-      const remainingPendingMessages = pendingMessagesRef.current.filter(
-        (msg) => !failedIds.has(msg.id),
-      );
-      setPendingMessages(remainingPendingMessages);
-      setLoading(remainingPendingMessages.length > 0 || isStreamingRef.current);
-      if (!options?.preserveReady) {
-        setReady(false);
-      }
-      if (remainingPendingMessages.length === 0) {
-        dispatchLocalThreadStatus(
-          pendingThreadContextRef.current.threadId,
-          "idle",
-        );
-      }
-      restorePendingDeliveryDraft();
-      showChatError(message);
-      return true;
-    },
-    [
-      getUnacceptedPendingUserMessages,
-      restorePendingDeliveryDraft,
-      showChatError,
-      setMessages,
-      setPendingMessages,
-    ],
   );
 
   useEffect(() => {
@@ -2491,7 +2212,7 @@ function ChatBody({
     returnedSendTextRef.current = null;
     if (returnedText !== null && input === returnedText) {
       const stored = loadDraft(user?.id, resolvedWorkspaceId, threadId);
-      if (stored && stored.text !== returnedText) return;
+      if (stored && !draftsMatch(stored, { text: input, attachments })) return;
     }
     saveDraft(input, attachments);
   }, [attachments, input, readOnly, resolvedWorkspaceId, saveDraft, threadId, user?.id]);
@@ -2767,86 +2488,83 @@ function ChatBody({
 
 
   const [acceptedGoalThread, setAcceptedGoalThread] = useState<string | null>(null);
-  const sendPendingMessageToAgent = useCallback(
-    (message: Message, activeThreadId: string) => {
-      const agent = chatAgentRef.current;
-      const content =
-        typeof message.content === "string"
-          ? message.content
-          : JSON.stringify(message.content);
-      const clientMessageId = message.clientMessageId ?? message.id;
+  const returnDelivery = useCallback((id: string, text: string, aborted: boolean) => {
+    const entry = retireDelivery(id, true);
+    const draft = entry?.draft ?? { text, attachments: [] };
+    const notice = aborted
+      ? "Your queued message didn't run because the chat was stopped."
+      : "The earlier message wasn’t sent.";
+    if (isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current)) {
+      returnedSendTextRef.current = draft.text;
+      inputRef.current = draft.text;
+      attachmentsRef.current = draft.attachments;
+      setInput(draft.text);
+      setAttachments(draft.attachments);
+      if (aborted) toast.info(`${notice} It's back in the message box.`);
+    } else if (!draftsMatch({ text: inputRef.current, attachments: attachmentsRef.current }, draft)) {
+      toast.info(notice, {
+        action: {
+          label: "Copy",
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(text);
+              toast.success("Copied");
+            } catch {
+              toast.error("Could not copy the message.");
+            }
+          },
+        },
+      });
+    } else if (aborted) {
+      toast.info(notice);
+    }
+  }, [retireDelivery]);
 
-      if (!agent || agent.readyState !== CLIENT_OPEN) {
+  const sendPendingMessageToAgent = useCallback(
+    async (id: string, manual = false) => {
+      const agent = chatAgentRef.current;
+      if (!threadId || !agent || agent.readyState !== CLIENT_OPEN) return;
+      const entry = queue.begin(id, manual);
+      if (!entry) return;
+      const { content } = entry.message;
+      const text = typeof content === "string" ? content : JSON.stringify(content);
+      const tracker = trackChatSendDispatched({
+        threadId,
+        getReadyState: () => chatAgentRef.current?.readyState ?? null,
+      });
+      rememberDeliverySend(user?.id, id);
+      let result: SendMessageResult;
+      try {
+        result = await agent.call<SendMessageResult>("sendMessage", [text, id], { timeout: SEND_ACK_TIMEOUT_MS });
+      } catch (error) {
+        tracker.failed(error);
+        // The runtime may already have accepted this id. Only a lost
+        // acknowledgement is retryable. A reconnect cannot re-post a slow
+        // request, an echoed message or a delivery paused by Stop.
+        if (chatAgentRef.current === agent && queue.lost(id)) agent.reconnect();
+        return;
+      }
+      if (result.status === "accepted") tracker.accepted();
+      else tracker.rejected(result.status);
+      if (chatAgentRef.current !== agent) return;
+      refreshCamelCodeAllowance();
+      if (result.status === "accepted") {
+        trackNewChatStage(threadId, "first_send_accepted");
+        void trackNewCamelActivationAfterAcceptedMessage();
+        if (parseGoalCommand(text)) setAcceptedGoalThread(threadId);
+        acceptDelivery(id);
         return;
       }
 
-      const sendTracker = trackChatSendDispatched({
-        threadId: activeThreadId,
-        getReadyState: () => chatAgentRef.current?.readyState ?? null,
-      });
-      rememberDeliverySend(user?.id, clientMessageId);
-      // Stop can settle this send on the watch stream before its POST returns.
-      const stillPending = () => activeThreadId === pendingThreadContextRef.current.threadId &&
-        pendingMessagesRef.current.some(item => (item.clientMessageId ?? item.id) === clientMessageId);
-      void agent
-        .call<SendMessageResult>(
-          "sendMessage",
-          [content, clientMessageId],
-          { timeout: SEND_ACK_TIMEOUT_MS },
-        )
-        .then((result) => {
-          refreshCamelCodeAllowance();
-          if (result.status === "accepted") {
-            sendTracker.accepted();
-            trackNewChatStage(activeThreadId, "first_send_accepted");
-            void trackNewCamelActivationAfterAcceptedMessage();
-          } else {
-            sendTracker.rejected(result.status ?? "error");
-          }
-          if (!stillPending()) {
-            return;
-          }
-          if (result.status === "accepted") {
-            if (parseGoalCommand(content)) setAcceptedGoalThread(activeThreadId);
-            markPendingDeliveryDraftAccepted(clientMessageId);
-            return;
-          }
-
-          failPendingMessageDelivery(
-            result.code === "camel_code_daily_limit" ? result : result.error ||
-              (result.status === "busy"
-                ? "The agent is busy. I restored your message as a draft so you can try again."
-                : "Failed to send message"),
-            { preserveReady: agent.readyState === CLIENT_OPEN },
-          );
-        })
-        .catch((error) => {
-          sendTracker.failed(error);
-          if (!stillPending()) {
-            return;
-          }
-          // A rejected AgentClient call is a transport failure, not a server
-          // rejection (sendMessage reports those as a resolved status). The
-          // server may already have accepted the message and lost only the RPC
-          // response, so keep the same clientMessageId queued and retransmit it
-          // after reconnect. The runtime deduplicates that id.
-          //
-          // The transport can still report OPEN here (a parked stream does by
-          // design). Force a fresh stream so the normal onOpen queue flush runs
-          // instead of leaving the composer busy forever; a closed transport is
-          // reconnecting automatically. Socket errors/closes select polling;
-          // a lost send acknowledgement retains this message's deduplication
-          // id across either transport.
-          const transportOpen =
-            chatAgentRef.current?.readyState === CLIENT_OPEN;
-          setReady(false);
-          setLoading(true);
-          if (transportOpen) {
-            agent.reconnect();
-          }
-        });
+      if (queue.get(id)?.phase !== "sending") return;
+      returnDelivery(id, text, false);
+      if (!isStreamingRef.current && !queue.all().length) dispatchLocalThreadStatus(threadId, "idle");
+      showChatError(
+        result.code === "camel_code_daily_limit" ? result : result.error ||
+          (result.status === "busy" ? "The agent is busy. Try sending again in a moment." : "Failed to send message"),
+      );
     },
-    [failPendingMessageDelivery, markPendingDeliveryDraftAccepted, refreshCamelCodeAllowance, user?.id],
+    [acceptDelivery, queue, refreshCamelCodeAllowance, returnDelivery, showChatError, threadId, user?.id],
   );
 
   // Version-skew check (src/lib/version-skew.ts): a stale bundle that just
@@ -2878,9 +2596,9 @@ function ChatBody({
       safety.attachmentCount === 0 &&
       !safety.loading &&
       !isStreamingRef.current &&
-      pendingMessagesRef.current.length === 0
+      queue.all().length === 0
     );
-  }, []);
+  }, [queue]);
   useEffect(
     () => registerReloadSafetyGuard(isChatReloadSafe),
     [isChatReloadSafe],
@@ -2912,40 +2630,10 @@ function ChatBody({
     trackChatStreamOpen(id, chatAgentRef.current?.transport);
     runVersionSkewCheck("stream_open");
 
-    // History sync on (re)connect is owned by the ai-chat hook now: `resume: true`
-    // replays an in-flight turn's stream and the CHAT_MESSAGES broadcast folds in
-    // any turn that finished while we were disconnected. The loader is cold-load
-    // only — no reconnect revalidation.
-
-    const queuedMessages = pendingMessagesRef.current.filter((message) => {
-      if (message.role !== "user") return false;
-      const deliveryKey = message.clientMessageId ?? message.id;
-      return !isPendingMessageAccepted(deliveryKey);
-    });
-    if (queuedMessages.length === 0) return;
-    trackChatReconnectFlush(id, queuedMessages.length);
-
-    setLoading(true);
-    const currentMessages = messagesRef.current;
-    const existingIds = new Set(currentMessages.map((message) => message.id));
-    const missing = queuedMessages.filter(
-      (message) => !existingIds.has(message.id),
-    );
-    if (missing.length > 0) {
-      setMessages([...currentMessages, ...missing]);
-    }
-    for (const message of queuedMessages) {
-      sendPendingMessageToAgent(message, id);
-    }
-    setPendingMessages((prev) => prev);
-  }, [
-    isPendingMessageAccepted,
-    runVersionSkewCheck,
-    sendPendingMessageToAgent,
-    setMessages,
-    setPendingMessages,
-    threadId,
-  ]);
+    const queued = queue.all().filter(entry => entry.phase === "queued" || entry.phase === "retrying");
+    if (queued.length) trackChatReconnectFlush(id, queued.length);
+    for (const { message } of queued) void sendPendingMessageToAgent(message.id);
+  }, [queue, runVersionSkewCheck, sendPendingMessageToAgent, threadId]);
 
   // Apply a terminal error (delivered through Agent state, not the stream, so
   // it survives a reconnect after a disconnected/early failure).
@@ -2975,18 +2663,13 @@ function ChatBody({
       const shouldRefreshBillingAfterError =
         billingSource === "hosted" || isChatBillingOrCreditError(errorPayload);
       showChatError(errorPayload, errorContext);
-      // The stream ends on error; the hook's isStreaming clears itself. Just
-      // release the composer and pending queue here.
-      setLoading(false);
-      acceptedPendingMessageIdsRef.current.clear();
-      setPendingMessages([]);
-      if (id) dispatchLocalThreadStatus(id, "idle");
+      // The turn can fail while a follow-up is still being delivered.
+      if (id && !queue.all().some(entry => entry.phase !== "accepted")) dispatchLocalThreadStatus(id, "idle");
       if (id && shouldRefreshBillingAfterError) {
         refreshBillingCreditStatusAfterTurn(
           `${id}:billing-error:${Date.now()}`,
         );
       }
-      restorePendingDeliveryDraft();
       isAutoCompactingRef.current = false;
       compactingPriorMessageIdRef.current = null;
       setCompactingPriorMessageId(null);
@@ -2996,9 +2679,8 @@ function ChatBody({
     [
       threadId,
       showChatError,
-      setPendingMessages,
+      queue,
       refreshBillingCreditStatusAfterTurn,
-      restorePendingDeliveryDraft,
       clearManualCompactionQueue,
     ],
   );
@@ -3157,67 +2839,20 @@ function ChatBody({
     onOpen: handleAgentOpen,
     onStateUpdate: handleAgentStateUpdate,
     onPreviewOpen: openAgentPreview,
-    onSendAborted: (id, text) => {
-      const keep = (message: Message) => (message.clientMessageId ?? message.id) !== id;
-      if (parsedInitialMessages.some(message => !keep(message))) setAbortedInitialIds(previous => new Set(previous).add(id));
-      setMessages(previous => previous.filter(keep));
-      setPendingMessages(previous => previous.filter(keep));
-      setLoading(isStreamingRef.current || pendingMessagesRef.current.length > 0);
-      acceptedPendingMessageIdsRef.current.delete(id);
-      if (pendingDeliveryDraftRef.current?.clientMessageId === id) {
-        pendingDeliveryDraftRef.current = null;
-        pendingDraftCountRef.current = 0;
-      } else {
-        pendingDraftCountRef.current = Math.max(0, pendingDraftCountRef.current - 1);
-      }
-      removeDeliveryDraft(user?.id, resolvedWorkspaceId, threadId ?? null, id);
-      const notice = "Your queued message didn't run because the chat was stopped.";
-      if (isComposerVisiblyEmpty(inputRef.current, attachmentsRef.current)) {
-        returnedSendTextRef.current = text;
-        inputRef.current = text;
-        setInput(text);
-        toast.info(`${notice} It's back in the message box.`);
-      } else {
-        toast.info(notice, {
-          action: {
-            label: "Copy",
-            onClick: async () => {
-              try {
-                await navigator.clipboard.writeText(text);
-                toast.success("Copied");
-              } catch {
-                toast.error("Could not copy the message.");
-              }
-            },
-          },
-        });
-      }
-    },
+    onSendAborted: (id, text) => returnDelivery(id, text, true),
+    onSendConfirmed: acceptDelivery,
   };
 
-  // Turn lifecycle: the ai-chat stream owns streaming state, so the "turn just
-  // finished" side effects (previously the legacy `result` frame) fire when the
-  // hook transitions out of a busy window. `submitted` covers the awaiting-first-
-  // token gap; `isServerStreaming` (folded into isStreaming) spans tool rounds.
-  const isTurnBusy =
-    isStreaming ||
-    piChat.status === "submitted" ||
-    piChat.status === "streaming";
+  // Only the watcher ends a turn. Delivery is retired by its own echo or
+  // refusal, never by another turn transitioning from busy to ready.
   const wasTurnBusyRef = useRef(false);
   useEffect(() => {
     const wasBusy = wasTurnBusyRef.current;
     wasTurnBusyRef.current = isTurnBusy;
-    if (isTurnBusy) {
-      setLoading(true);
-      return;
-    }
-    if (!wasBusy) return;
-    const id = pendingThreadContextRef.current.threadId;
-    acceptedPendingMessageIdsRef.current.clear();
-    setPendingMessages([]);
-    if (id) dispatchLocalThreadStatus(id, "idle");
+    if (isTurnBusy || !wasBusy) return;
+    const id = threadId;
+    if (id && !waiting) dispatchLocalThreadStatus(id, "idle");
     completeActiveManualCompaction();
-    clearPendingDeliveryDraft();
     if (id) {
       billingRefreshSequenceRef.current += 1;
       refreshCamelCodeAllowance();
@@ -3225,18 +2860,16 @@ function ChatBody({
         `${id}:turn:${billingRefreshSequenceRef.current}`,
       );
     }
-    if (getUnacceptedPendingUserMessages().length === 0) setLoading(false);
   }, [
     isTurnBusy,
-    setPendingMessages,
+    waiting,
+    threadId,
     completeActiveManualCompaction,
-    clearPendingDeliveryDraft,
     refreshBillingCreditStatusAfterTurn,
     refreshCamelCodeAllowance,
-    getUnacceptedPendingUserMessages,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const client = runtimeThread.client;
     chatAgentRef.current = agentEnabled ? client : null;
     return () => {
@@ -3246,34 +2879,55 @@ function ChatBody({
 
   useLayoutEffect(() => {
     setReady(false);
-    // Drop the previous context's optimistic bubbles; the hook remounts with the
-    // new thread's history (Chat is keyed by threadId).
-    setMessages([]);
     compactingPriorMessageIdRef.current = null;
     setCompactingPriorMessageId(null);
-    setLoading(false);
     isAutoCompactingRef.current = false;
     syncCompactionIndicator();
   }, [
     threadId,
     resolvedWorkspaceId,
     readOnly,
-    setMessages,
     syncCompactionIndicator,
   ]);
 
-  // A new thread's first message (the new-chat action redirected before
-  // sending it): queue it as this tab's own send. The transport's open flushes
-  // it through sendPendingMessageToAgent, which retries transport failures
-  // under the same id and, on a refusal, shows the error and puts the message
-  // back in the composer to send again. Runs after the reset above.
+  // A navigation can interrupt a POST after it reached the server. Reclaim
+  // only this tab's draft, paused under its original id. A persisted echo
+  // retires it without a resend, even if it was already in the loader.
+  const checkedDeliveryRef = useRef(false);
+  useEffect(() => {
+    if (checkedDeliveryRef.current || !threadId || !resolvedWorkspaceId || !agentEnabled) return;
+    checkedDeliveryRef.current = true;
+    if (initialSend) return;
+    const draft = loadOwnDeliveryDraft(user?.id, resolvedWorkspaceId, threadId);
+    if (!draft || draft.acceptedAt) return;
+    try {
+      queue.add({
+        id: draft.clientMessageId,
+        clientMessageId: draft.clientMessageId,
+        role: "user",
+        thread_id: threadId,
+        content: buildMessageContent(draft.text.trim(), draft.attachments),
+        created_at: draft.savedAt,
+        messageSource: "web",
+      }, draft, "paused");
+    } catch (error) {
+      showChatError(error);
+    }
+  }, [agentEnabled, initialSend, queue, resolvedWorkspaceId, showChatError, threadId, user?.id]);
+
+  // A new thread's action can redirect before sending its first message.
+  // The loader and connection may finish in either order.
   const queuedInitialSendRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (!initialSend || !threadId || readOnly || !agentEnabled) return;
     const { clientMessageId, text } = initialSend;
     if (queuedInitialSendRef.current === clientMessageId) return;
     queuedInitialSendRef.current = clientMessageId;
-    if (isPendingMessageAccepted(clientMessageId)) return;
+    if (piChat.messages.some(message =>
+      message.role === "user" && (message.clientMessageId ?? message.id) === clientMessageId
+    )) return;
+    const stored = resolvedWorkspaceId && loadOwnDeliveryDraft(user?.id, resolvedWorkspaceId, threadId);
+    if (stored && stored.clientMessageId === clientMessageId && stored.acceptedAt) return;
     const authorDisplayName = resolveMessageAuthorDisplayName(
       user?.name,
       user?.email,
@@ -3288,28 +2942,7 @@ function ChatBody({
       ...(authorDisplayName ? { authorDisplayName } : {}),
       messageSource: "web",
     };
-    // Restored to the composer if the send is refused (the thread keeps its
-    // own copy until a send is accepted).
-    if (resolvedWorkspaceId) {
-      pendingDraftCountRef.current++;
-      pendingDeliveryDraftRef.current = {
-        workspaceId: resolvedWorkspaceId,
-        threadId,
-        clientMessageId,
-        text,
-        attachments: [],
-        acceptedAt: null,
-      };
-    }
-    const has = (list: Message[]) =>
-      list.some(
-        (message) =>
-          message.id === clientMessageId ||
-          message.clientMessageId === clientMessageId,
-      );
-    setMessages((prev) => (has(prev) ? prev : [...prev, userMsg]));
-    setPendingMessages((prev) => (has(prev) ? prev : [...prev, userMsg]));
-    setLoading(true);
+    queue.add(userMsg, { text, attachments: [] });
     trackNewChatStage(threadId, "thread_visible");
     const previewUserMessage = normalizeThreadPreviewUserMessage(text);
     // Running from the click that started the chat, when this tab made it.
@@ -3322,14 +2955,17 @@ function ChatBody({
       runningActivityAt: at,
       runningStartedAt: at,
     });
+    if (ready) void sendPendingMessageToAgent(clientMessageId);
   }, [
     agentEnabled,
     initialSend,
-    isPendingMessageAccepted,
+    piChat.messages,
+    queue,
     readOnly,
+    ready,
     resolvedWorkspaceId,
-    setMessages,
-    setPendingMessages,
+    sendPendingMessageToAgent,
+    user?.id,
     threadId,
     user?.email,
     user?.name,
@@ -3341,7 +2977,6 @@ function ChatBody({
         URL.revokeObjectURL(previewUrl);
       }
       attachmentPreviewUrlsRef.current.clear();
-      acceptedPendingMessageIdsRef.current.clear();
       clearAllIframeRefreshTimeouts();
     };
   }, [clearAllIframeRefreshTimeouts]);
@@ -3362,7 +2997,9 @@ function ChatBody({
   const isAwaitingAssistant = deriveIsAwaitingAssistant({
     loading,
     isStreaming,
-    isRunning: activeThreadRunningState.isRunning,
+    // A local optimistic "running" status can outlive an unconfirmed POST.
+    // Keep the real watcher's run visible, but don't claim a paused send ran.
+    isRunning: activeThreadRunningState.isRunning && !paused.length,
     lastMessage,
   });
   const hasGoalMessage = useMemo(() => goalModeEnabled && piChat.messages.some(message => {
@@ -4244,9 +3881,30 @@ function ChatBody({
     });
   }
 
-  function stopGeneration() {
-    if (chatAgentRef.current?.readyState !== CLIENT_OPEN) return;
-    void chatAgentRef.current.call("requestStop").catch(() => {});
+  const stoppingRef = useRef(false);
+  const stopWarningRef = useRef<string | number | null>(null);
+  async function stopGeneration() {
+    if (stoppingRef.current) return;
+    if (stopWarningRef.current != null) {
+      toast.dismiss(stopWarningRef.current);
+      stopWarningRef.current = null;
+    }
+    queue.pause();
+    const agent = chatAgentRef.current;
+    if (!agent || agent.readyState !== CLIENT_OPEN) {
+      stopWarningRef.current = toast.error("Couldn’t confirm that the chat stopped. Check your connection and try again.");
+      return;
+    }
+    stoppingRef.current = true;
+    try {
+      await agent.call("requestStop", [], { timeout: SEND_ACK_TIMEOUT_MS });
+    } catch {
+      if (chatAgentRef.current === agent) {
+        stopWarningRef.current = toast.error("Couldn’t confirm that the chat stopped. Try again.");
+      }
+    } finally {
+      stoppingRef.current = false;
+    }
   }
 
   const handleQuestionResponse = useCallback(
@@ -4379,12 +4037,9 @@ function ChatBody({
     // The composer stays populated until acknowledgement. Check the synchronous
     // tab-local queue before minting a new id, including attachment references.
     // Reconnect retries bypass this path and reuse the original id.
-    if (pendingMessagesRef.current.some(message =>
-      message.thread_id === threadId &&
-      message.role === "user" &&
-      message.content === finalContent &&
-      !isPendingMessageAccepted(message.clientMessageId ?? message.id)
-    )) {
+    const pending = queue.all().find(entry => entry.phase !== "accepted" && entry.message.content === finalContent);
+    if (pending) {
+      if (pending.phase === "paused") void sendPendingMessageToAgent(pending.message.id, true);
       return false;
     }
 
@@ -4392,13 +4047,13 @@ function ChatBody({
       .toString(36)
       .slice(2, 10)}`;
 
-    if (!opts?.preserveDraft && !opts?.contentOverride) {
-      preserveDraftForDelivery(
-        clientMessageId,
-        threadId,
-        currentInput,
-        currentAttachments,
-      );
+    const draft = !opts?.preserveDraft && !opts?.contentOverride
+      ? { text: currentInput, attachments: serializeAttachments(currentAttachments) }
+      : undefined;
+    if (draft) {
+      flushSave();
+      writeDeliveryDraft(user?.id, resolvedWorkspaceId, threadId, clientMessageId, draft.text, draft.attachments);
+      skipNextEmptyDraftSaveRef.current = true;
     }
 
     const shouldShowCompactingIndicator = isManualCompactCommand(finalContent);
@@ -4431,36 +4086,7 @@ function ChatBody({
     // operational and can happen while users read older messages — don't jump.
     forceScrollOnNextUpdate.current = !shouldShowCompactingIndicator;
 
-    if (wasSentDuringStreaming) {
-      // Steering: the assistant keeps streaming in the live overlay. Echo the
-      // user's message into committed history optimistically; it reconciles with
-      // the server copy by clientMessageId, and Pi's real ordering arrives via
-      // the overlay / next reload.
-      setMessages((prev) =>
-        prev.some(
-          (message) =>
-            message.id === userMsg.id ||
-            (userMsg.clientMessageId &&
-              message.clientMessageId === userMsg.clientMessageId),
-        )
-          ? prev
-          : [...prev, userMsg],
-      );
-    } else {
-      setMessages((prev) => [...prev, userMsg]);
-    }
-    setPendingMessages((prev) => {
-      if (
-        prev.some(
-          (message) =>
-            message.id === clientMessageId ||
-            message.clientMessageId === clientMessageId,
-        )
-      ) {
-        return prev;
-      }
-      return [...prev, userMsg];
-    });
+    queue.add(userMsg, draft);
 
     // If the transport is connected and ready, send immediately
     const previewUserMessage = normalizeThreadPreviewUserMessage(rawContent);
@@ -4478,9 +4104,7 @@ function ChatBody({
       runningStartedAt: userMessageAt,
     });
     if (chatAgentRef.current?.readyState === CLIENT_OPEN && ready) {
-      setLoading(true);
-      sendPendingMessageToAgent(userMsg, threadId);
-      setPendingMessages((prev) => prev);
+      void sendPendingMessageToAgent(clientMessageId);
     } else {
       // Queue the full message object for later delivery (with file refs in content).
       // The SSE client reconnects automatically; the ready handler flushes the queue.
@@ -4488,7 +4112,6 @@ function ChatBody({
         readyState: chatAgentRef.current?.readyState ?? null,
         ready,
       });
-      setLoading(true);
     }
     return true;
   }
@@ -4625,6 +4248,10 @@ function ChatBody({
     />
   );
 
+  const sendingCurrentDraft = waiting && queue.all().some(entry =>
+    entry.phase !== "paused" && entry.phase !== "accepted" && entry.draft &&
+    draftsMatch(entry.draft, { text: input, attachments })
+  );
   const chatPanelContent = (
     <>
       {readOnly && (
@@ -4718,6 +4345,9 @@ function ChatBody({
                   : "opacity-0 translate-y-2 pointer-events-none",
               )}
               onClick={() => scrollToBottom("smooth")}
+              aria-label="Scroll to latest message"
+              aria-hidden={!showScrollButton}
+              tabIndex={showScrollButton ? 0 : -1}
             >
               <ArrowDown className="h-4 w-4" />
             </Button>
@@ -4770,6 +4400,40 @@ function ChatBody({
                     {noModelsMessage}
                   </p>
                 ) : null}
+                {retrying && (
+                  <p role="status" className="mb-2 shrink-0 text-xs text-muted-foreground">
+                    Delivery unconfirmed. Retrying the same message…
+                  </p>
+                )}
+                {paused.length > 0 && (
+                  <div className="mb-2 min-h-0 rounded-lg border px-2 pt-2 pb-1 text-xs">
+                    <p role="status" className="px-1">
+                      {paused.length === 1 ? "Delivery unconfirmed." : `${paused.length} deliveries unconfirmed.`} Automatic retries paused.
+                    </p>
+                    <ul aria-label="Unconfirmed messages" className="max-h-[25dvh] overflow-y-auto">
+                      {paused.map(({ message, draft }) => (
+                        <li key={message.id} className="flex items-center gap-3 p-1">
+                          <span id={`delivery-${message.id}`} className="min-w-0 flex-1 truncate text-muted-foreground">
+                            {draft?.text.trim() || draft?.attachments[0]?.name || "Queued message"}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="shrink-0"
+                            aria-describedby={`delivery-${message.id}`}
+                            onClick={() => {
+                              void sendPendingMessageToAgent(message.id, true);
+                              composerTextareaRef.current?.focus({ preventScroll: true });
+                            }}
+                          >
+                            Retry delivery
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {runtimeThread.reconnecting ? (
                   <p
                     role="status"
@@ -4861,7 +4525,7 @@ function ChatBody({
                   onSubmit={sendMessage}
                   onStop={stopGeneration}
                   placeholder={skills.length ? "Type a message, or / for a skill..." : "Type a message..."}
-                  isLoading={isLoadingMessages}
+                  isLoading={isLoadingMessages || sendingCurrentDraft}
                   isAssistantRunning={
                     loading || isStreaming || isAwaitingAssistant
                   }

@@ -1,4 +1,5 @@
 import { getTabWorkspace } from "./tab-workspace.client";
+import { documentHoldsUnsavedInput, isReloadSafeNow } from "./reload-safety";
 type ClientErrorSource =
   | 'window_error'
   | 'unhandled_rejection'
@@ -130,22 +131,18 @@ export function initClientErrorReporting(): void {
 export function scheduleClientErrorReload(input: {
   error: unknown;
   statusCode?: number;
-  recoverableOnly?: boolean;
 }): boolean {
   if (typeof window === 'undefined') return false;
   if (input.statusCode && input.statusCode < 500) return false;
 
-  const details = errorDetails(input.error);
-  if (input.recoverableOnly !== false && !isAutoReloadRecoverable(details)) {
-    return false;
-  }
+  if (!isAutoReloadRecoverable(errorDetails(input.error))) return false;
+  const url = window.location.href;
+  const safe = () => window.location.href === url && isReloadSafeNow() && !documentHoldsUnsavedInput();
+  if (!safe()) return false;
 
-  const key = [
-    'camelai:auto-reload',
-    window.location.pathname,
-    details.name,
-    details.message,
-  ].join(':');
+  // Several broken chunks can report different errors on the same navigation.
+  // Spend one reload per path, without storing exception text in the browser.
+  const key = `camelai:auto-reload:${window.location.pathname}`;
 
   try {
     if (window.sessionStorage.getItem(key)) return false;
@@ -155,7 +152,7 @@ export function scheduleClientErrorReload(input: {
   }
 
   window.setTimeout(() => {
-    window.location.reload();
+    if (safe()) window.location.reload();
   }, AUTO_RELOAD_DELAY_MS);
   return true;
 }

@@ -1,9 +1,24 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { render, screen } from "@testing-library/react";
 import { UNSAFE_ErrorResponseImpl as ErrorResponseImpl } from "react-router";
 import { isTabUserChanged, isTabWorkspaceUnavailable } from "@/lib/tab-workspace";
 import { ErrorBoundary } from "@/root";
+
+it("keeps a route failure actionable without flashing a retry or scheduling a reload", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
+  try {
+    render(createElement(ErrorBoundary, { params: {}, error: new ErrorResponseImpl(503, "Unavailable", {}) }));
+    expect(screen.getByRole("alert")).toHaveTextContent("This page couldn’t load");
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+    expect(screen.queryByText(/retrying/i)).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
 
 describe("isTabWorkspaceUnavailable", () => {
   const body = { code: "tab_workspace_unavailable", error: "This tab's workspace is no longer available to you." };

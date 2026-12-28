@@ -14,6 +14,10 @@ export type ThreadMoveStatus =
   | { state: "blocked"; message: string };
 
 type Settled = "runtime" | "readonly";
+interface MoveView {
+  status: ThreadMoveStatus;
+  phase: "idle" | "checking" | "failed" | "opening";
+}
 
 function parseStatus(body: unknown): ThreadMoveStatus | Settled | null {
   const value = body as { state?: unknown; retryAt?: unknown; message?: unknown } | null;
@@ -56,39 +60,51 @@ export function ChatMovingNotice({
   onSettled: (state: Settled) => void;
   intervalMs?: number;
 }) {
-  const [status, setStatus] = useState<ThreadMoveStatus>(initial);
-  const [checking, setChecking] = useState(false);
+  const [view, setView] = useState<MoveView>({ status: initial, phase: "idle" });
+  const { status, phase } = view;
+  const request = useRef<AbortController | null>(null);
   const onSettledRef = useRef(onSettled);
   onSettledRef.current = onSettled;
-  const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+
+  useEffect(() => () => {
+    request.current?.abort();
+    request.current = null;
+  }, [threadId, workspaceId]);
 
   const check = useCallback(async (retry: boolean) => {
-    setChecking(true);
+    // A click and the scheduled check can land in the same tick.
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setView(previous => ({ ...previous, phase: "checking" }));
     try {
       const response = await fetch(
         `/api/threads/${encodeURIComponent(threadId)}/move?workspaceId=${encodeURIComponent(workspaceId)}${retry ? "&retry=1" : ""}`,
-        { headers: { Accept: "application/json" } },
+        {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        },
       );
-      const next = parseStatus(await response.json().catch(() => null));
-      if (!mounted.current) return;
+      const next = response.ok ? parseStatus(await response.json()) : null;
+      if (controller.signal.aborted) return;
       if (next === "runtime" || next === "readonly") {
+        setView(previous => ({ ...previous, phase: "opening" }));
         onSettledRef.current(next);
         return;
       }
-      // A poll that fails keeps the state it had, and is tried again.
-      if (next) setStatus(next);
-      else setStatus((current) => ({ ...current }));
+      setView(previous => ({ status: next ?? previous.status, phase: next ? "idle" : "failed" }));
     } catch {
-      if (mounted.current) setStatus((current) => ({ ...current }));
+      if (!controller.signal.aborted) setView(previous => ({ ...previous, phase: "failed" }));
     } finally {
-      if (mounted.current) setChecking(false);
+      if (request.current === controller) request.current = null;
     }
   }, [threadId, workspaceId]);
 
-  // The next automatic check: soon while moving, at the retry time after a failure, never while blocked.
+  // Schedule from each completed check, even if React batched a fast rejection
+  // with "checking" and the visible phase stayed "failed".
   useEffect(() => {
-    if (status.state === "blocked") return;
+    const { status, phase } = view;
+    if (status.state === "blocked" || phase === "checking" || phase === "opening") return;
     const delay = status.state === "moving"
       ? intervalMs
       : status.retryAt !== null
@@ -96,17 +112,19 @@ export function ChatMovingNotice({
         : MOVE_RETRY_FALLBACK_MS;
     const timer = setTimeout(() => void check(status.state === "retrying"), delay);
     return () => clearTimeout(timer);
-  }, [check, intervalMs, status]);
+  }, [check, intervalMs, view]);
 
-  if (status.state === "moving") {
+  if (phase === "opening" || status.state === "moving") {
     return (
       <div className="flex flex-1 items-center justify-center p-6" role="status" aria-live="polite">
         <div className="flex max-w-sm flex-col items-center gap-3 text-center">
-          <Loader2 className="size-6 animate-spin text-muted-foreground" aria-hidden />
-          <p className="text-sm font-medium">Moving this conversation…</p>
-          <p className="text-xs text-muted-foreground">
-            It is moving to camelAI's new chat engine. This takes a moment, and it opens here when it is done.
-          </p>
+          <Loader2 className="size-6 motion-safe:animate-spin text-muted-foreground" aria-hidden />
+          <p className="text-sm font-medium">{phase === "opening" ? "Opening conversation…" : "Moving this conversation…"}</p>
+          {phase !== "opening" && (
+            <p className="text-xs text-muted-foreground">
+              {phase === "failed" ? "Couldn’t check the move. We’ll check again shortly." : "This chat will open here when the move finishes."}
+            </p>
+          )}
         </div>
       </div>
     );
@@ -123,8 +141,9 @@ export function ChatMovingNotice({
         <AlertCircle className="size-6 text-muted-foreground" aria-hidden />
         <p className="text-sm font-medium">Couldn't move this conversation yet</p>
         <p className="text-xs text-muted-foreground">{detail}</p>
-        <Button type="button" variant="outline" size="sm" disabled={checking} onClick={() => void check(true)}>
-          {checking ? "Retrying…" : "Retry now"}
+        {phase === "failed" && <p className="text-xs text-muted-foreground">Couldn’t check the move. Please try again.</p>}
+        <Button type="button" variant="outline" size="sm" disabled={phase === "checking"} onClick={() => void check(true)}>
+          {phase === "checking" ? "Checking move…" : "Retry now"}
         </Button>
       </div>
     </div>

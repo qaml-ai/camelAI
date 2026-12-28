@@ -95,7 +95,7 @@ export const BYOK_PROVIDERS: Record<OnboardingByokProvider, ByokProviderMeta> =
       getKeyUrl: "https://aistudio.google.com/apikey",
       getKeyLinkLabel: "Get a key in Google AI Studio",
       requiresRegion: false,
-      description: "Use Gemini 3.8 Flash directly with your Google AI Studio API key.",
+      description: "Use Gemini 4 Neon, Carbon, Hydrogen, Gemini Helium, and Gemini 3.8 Flash with your Google AI Studio key.",
       warning: {
         title: "Google handles usage and billing",
         body: "Your Google project’s quotas and rates apply. Gemini chats with this key won’t use camelAI credits.",
@@ -113,10 +113,10 @@ export const BYOK_PROVIDERS: Record<OnboardingByokProvider, ByokProviderMeta> =
       description:
         "Bedrock runs Claude plus supported GPT models inside your own AWS account, billed through your existing AWS bill.",
       enterpriseNote:
-        "Best suited for teams already using AWS. Setting up Bedrock involves an AWS account, IAM permissions, and granting model access in the region you'll use. Claude Fable 5.1 requires Bedrock Mantle data retention mode provider_data_share at the account or project level. GPT-5.6 Terra uses Bedrock's bedrock-mantle Responses endpoint and has narrower regional availability than Claude.",
+        "Confirm model access and your organization’s data retention policy with your AWS administrator. Use Opus 5.5 for zero data retention unless AWS has confirmed Opus 5.6 eligibility for this account.",
       warning: {
-        title: "Bedrock requires model access",
-        body: "AWS will bill usage on your account automatically, but your key won't return responses until you request model access in the Bedrock console for the region you select below. Claude Fable 5.1 also requires an AWS admin to grant bedrock-mantle:PutAccountDataRetention and set Bedrock Mantle data retention to provider_data_share with PUT https://bedrock-mantle.<region>.api.aws/v1/data_retention, or on a Bedrock Mantle project with POST https://bedrock-mantle.<region>.api.aws/v1/organization/projects/{project_id}. GPT-5.6 Terra is available in us-east-1/us-east-2/us-west-2.",
+        title: "Check model access and region",
+        body: "AWS bills your account for Bedrock usage. GPT-6 models on the Mantle route require us-east-1. Some Claude models require additional approval. camelAI never changes your AWS retention settings.",
         helpUrl:
           "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html",
         helpLinkLabel: "Open AWS data retention docs",

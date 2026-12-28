@@ -224,7 +224,7 @@ describe('new chat loader sales prompt handling', () => {
     await expect(result.interactive).rejects.toBe(billingError);
   });
 
-  it('falls back to provider-visible models when picker state loading fails', async () => {
+  it('does not bypass organization or workspace policies when picker state loading fails', async () => {
     getWorkspaceModelPickerStateMock.mockRejectedValue(new Error('picker down'));
     requireAuthContextMock.mockResolvedValue({
       currentWorkspace: { id: 'ws_123' },
@@ -263,13 +263,11 @@ describe('new chat loader sales prompt handling', () => {
       context: {},
     } as never);
     const interactive = await result.interactive;
-    expect(interactive.threadModel).toBe('gpt-6-luna');
+    expect(interactive.threadModel).toBeNull();
     expect(interactive.llmProvider).toBe('openai');
-    expect(interactive.allowedThreadModels).toEqual([
-      'deepseek-v4-auto',
-      'gpt-6.1-sol',
-      'gpt-6-luna',
-    ]);
+    expect(interactive.allowCamelCode).toBe(false);
+    expect(interactive.allowedThreadModels).toEqual([]);
+    expect(interactive.modelOptions).toEqual([]);
 
     consoleError.mockRestore();
   });

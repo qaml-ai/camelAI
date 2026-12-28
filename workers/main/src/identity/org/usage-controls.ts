@@ -170,6 +170,8 @@ export interface UserLlmUsageReport {
 export interface StrictUsageCostInput {
   provider: string;
   model: string;
+  pricing_model?: string;
+  created_at_ms?: number;
   input_tokens: number;
   output_tokens: number;
   cache_creation_input_tokens: number;
@@ -355,7 +357,7 @@ export function resolveStrictUsageCost(
     (provider === "anthropic" && model.includes("claude")) ||
     (provider === "bedrock" && (model.includes("claude") || model.includes("gpt"))) ||
     ((provider === "gemini" || provider === "google" || provider === "vertex") && model.includes("gemini"));
-  const builtin = builtinProviderCompatible ? lookupPricingOrNull(input.model) : null;
+  const builtin = builtinProviderCompatible ? lookupPricingOrNull(input.pricing_model ?? input.model, input.created_at_ms) : null;
   if (builtin) {
     return { meteredCostMicrousd: costFromBuiltin(input, builtin), costSource: "builtin_pricing" };
   }

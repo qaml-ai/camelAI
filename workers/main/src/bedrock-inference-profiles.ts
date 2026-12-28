@@ -22,6 +22,9 @@ export function bedrockConverseModelId(modelId: string): string {
  * results): what a Bedrock org's runtime agents can name, by inference-profile id.
  */
 export const BEDROCK_CLAUDE_MODEL_IDS = [
+  "anthropic.claude-opus-5-6",
+  "anthropic.claude-fable-5-2",
+  "anthropic.claude-sonnet-5-6",
   "anthropic.claude-opus-5-5",
   "anthropic.claude-sonnet-5-5",
   "anthropic.claude-haiku-5-5",
@@ -41,6 +44,9 @@ export const BEDROCK_CLAUDE_MODEL_IDS = [
  * moves to them before Bedrock is checked.
  */
 const BEDROCK_GEO_PROFILES: Record<string, ReadonlySet<string>> = {
+  "anthropic.claude-opus-5-6": new Set(["us"]),
+  "anthropic.claude-fable-5-2": new Set(["us", "eu"]),
+  "anthropic.claude-sonnet-5-6": new Set(["us", "in"]),
   "anthropic.claude-opus-5-5": new Set(["us", "eu", "jp", "au"]),
   "anthropic.claude-haiku-4-5-20251001-v1:0": new Set(["us", "eu", "jp", "au"]),
   "anthropic.claude-fable-5-1": new Set(["us"]),
@@ -53,6 +59,7 @@ function govCloudRegion(region: string): boolean {
 
 function bedrockGeo(region: string): string | undefined {
   if (region.startsWith("us-")) return "us";
+  if (region === "ap-south-1" || region === "ap-south-2") return "in";
   if (region.startsWith("eu-")) return "eu";
   if (region === "ap-northeast-1" || region === "ap-northeast-3") return "jp";
   if (region === "ap-southeast-2" || region === "ap-southeast-4") return "au";
@@ -67,7 +74,7 @@ function bedrockGeo(region: string): string | undefined {
  * chiridion's own loop uses takes the bare id, and serves neither Sonnet 5.5, Haiku 5.5 nor Fable 5.1.
  */
 export function bedrockInferenceProfileId(modelId: string, region: string): string {
-  if (/^(us-gov|us|eu|apac|jp|au|global)\./.test(modelId)) return modelId;
+  if (/^(us-gov|us|eu|apac|jp|au|in|global)\./.test(modelId)) return modelId;
   const id = bedrockConverseModelId(modelId);
   // GovCloud has its own geography and no `global.` profile: Claude runs there through `us-gov.`
   // (Opus 5.5's model card lists GovCloud West and East as Geo only, on 2026-12-02). A model Bedrock

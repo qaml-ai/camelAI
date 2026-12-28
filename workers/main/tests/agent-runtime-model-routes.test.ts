@@ -11,6 +11,8 @@ import {
   v2WireKeyScope,
 } from "../src/agent-runtime/model-routes";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
+import { encryptCredentials } from "../../../src/lib/integration-crypto";
+import type { LlmModel } from "../../../src/types";
 import { PiModelMapping } from "../src/pi-model-resolution";
 import type { PiResolvedModelConfig } from "../src/chat-thread/pi-model-config";
 import { resolveThreadRuntimeRoute, runtimeAgentModel, syncV2RouteKeyScope } from "../src/agent-runtime/run-gates";
@@ -33,12 +35,106 @@ function config(overrides: { model: Record<string, unknown>; billingSource?: "ho
 const GATEWAY = "https://gateway.ai.cloudflare.com/v1/acct/gw";
 const org = { orgId: "org1" };
 
+describe("provider and organization gates before a runtime request", () => {
+  const context = { orgId: "org1", workspaceId: "ws1", threadId: "t1" } as Parameters<typeof resolveThreadRuntimeRoute>[1];
+  async function fixture(model: LlmModel, provider?: string, config: Record<string, unknown> = {}) {
+    const key = "fixture-integration-secret-for-model-routing";
+    const credentials = provider === "bedrock" ? { bearer_token: "test-bedrock" } : { api_key: "test-key" };
+    const record = provider && {
+      provider, config: JSON.stringify(config),
+      credentials_encrypted: await encryptCredentials(credentials, key),
+    };
+    const stub = {
+      getThread: async () => ({ model, workspace_id: "ws1" }),
+      getModelPickerConfig: vi.fn().mockResolvedValue({ policy: { allow_camel_code: false } }),
+      getInfo: async () => ({ billing_status: "inactive", billing_plan: "payg" }),
+      getProviderContext: async () => ({ info: await stub.getInfo(), llmProviderConfig: record ?? null }),
+      getFreshOpenAiSubscription: vi.fn().mockResolvedValue(null),
+      getCreditChargeableSpendUsd: async () => 0,
+      updateThreadModel: vi.fn(),
+    };
+    const env = {
+      DO_RPC_CAPABILITY_KEY: "test-do-rpc-capability-key-for-tests-only",
+      INTEGRATION_SECRET_KEY: key,
+      CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "token",
+      ORG: { idFromName: (id: string) => id, get: () => stub },
+    } as unknown as Parameters<typeof resolveThreadRuntimeRoute>[0];
+    return { env, stub };
+  }
+
+  it.each([CAMEL_CODE_LLM_MODEL, "sonnet"] as const)("refuses disabled camelCode for stored %s before saving any fallback", async model => {
+    const { env, stub } = await fixture(model);
+    await expect(resolveThreadRuntimeRoute(env, context)).rejects.toMatchObject({ code: "no_route" });
+    await expect(resolveThreadRuntimeRoute(env, context, { selectedModel: CAMEL_CODE_LLM_MODEL })).rejects.toMatchObject({ code: "no_route" });
+    expect(stub.updateThreadModel).not.toHaveBeenCalled();
+    stub.getModelPickerConfig.mockRejectedValue(new Error("Policy unavailable"));
+    await expect(resolveThreadRuntimeRoute(env, context)).rejects.toThrow("Policy unavailable");
+    expect(stub.updateThreadModel).not.toHaveBeenCalled();
+  });
+
+  it.each(["opus-5.6", "fable-5.2"] as const)("refuses unverified %s on a Bedrock key", async model => {
+    const { env } = await fixture(model, "bedrock", { aws_region: "us-east-1" });
+    await expect(resolveThreadRuntimeRoute(env, context)).rejects.toMatchObject({ code: "no_route" });
+  });
+
+  it.each([
+    ["opus-5.5", "us-east-1", "us.anthropic.claude-opus-5-5"],
+    ["opus-5.6", "us-east-1", "us.anthropic.claude-opus-5-6"],
+    ["sonnet-5.6", "ap-south-1", "in.anthropic.claude-sonnet-5-6"],
+    ["fable-5.2", "eu-west-1", "eu.anthropic.claude-fable-5-2"],
+  ] as const)("routes authorized %s in %s via the Bedrock Claude scope", async (model, region, profile) => {
+    const { env } = await fixture(model, "bedrock", { aws_region: region, verified_claude_models: [model] });
+    const { route, config } = await resolveThreadRuntimeRoute(env, context);
+    expect(config).toMatchObject({ usageProvider: "bedrock", billingSource: "byok", creditChargeable: false });
+    expect(v2RuntimeRouteTarget(route!, context.orgId)).toEqual({
+      model: `amazon-bedrock/${profile}`, keyScope: "org_org1.g2",
+    });
+  });
+
+  it.each([
+    ["us-west-2", 2.2, 13.2], ["us-gov-east-1", 2.7, 16.2],
+  ] as const)("preserves the legacy Terra cap and the Mantle price for %s", async (region, input, output) => {
+    const { env } = await fixture("gpt-5.6-terra-bedrock", "bedrock", { aws_region: region });
+    const { config, route } = await resolveThreadRuntimeRoute(env, context);
+    expect(config.model).toMatchObject({ contextWindow: 272_000, cost: { input, output } });
+    expect(route).toMatchObject({ model: `bedrock-openai-${region}/openai.gpt-5.6-terra` });
+  });
+
+  it.each(["gpt-6.3-astra-bedrock", "gpt-6.2-sol-bedrock", "gpt-6.1-terra-bedrock", "gpt-6-luna-bedrock"] as const)(
+    "keeps %s on the Bedrock key and refuses unsupported regions", async model => {
+      const { env, stub } = await fixture(model, "bedrock", { aws_region: "us-east-1" });
+      const { config, route } = await resolveThreadRuntimeRoute(env, context);
+      expect(stub.getFreshOpenAiSubscription).not.toHaveBeenCalled();
+      expect(config).toMatchObject({ usageProvider: "bedrock", billingSource: "byok", creditChargeable: false });
+      expect(route).toEqual({ kind: "scope", keyScope: "org_org1", model: `bedrock-openai-us-east-1/openai.${model.slice(0, -8)}` });
+      const west = await fixture(model, "bedrock", { aws_region: "us-west-2" });
+      await expect(resolveThreadRuntimeRoute(west.env, context)).rejects.toMatchObject({ code: "no_route" });
+      const wrongKey = await fixture(model, "openai");
+      await expect(resolveThreadRuntimeRoute(wrongKey.env, context)).rejects.toMatchObject({ code: "no_route" });
+    },
+  );
+
+  it.each([
+    ["gemini-4-carbon", "gemini", "gemini/gemini-4-carbon"],
+    ["gemini-4-neon", "gemini", "gemini/gemini-4-neon"],
+    ["gpt-6.3-astra", "openai", "openai/gpt-6.3-astra"],
+    ["deepseek-v4.1-flash-1214", "openrouter", "openrouter/deepseek/deepseek-v4.1-flash-1214"],
+    ["sonnet-5.6", "anthropic", "anthropic/claude-sonnet-5-6"],
+  ] as const)("keeps %s on its native %s key", async (model, provider, expected) => {
+    const { env } = await fixture(model, provider);
+    const { config, route } = await resolveThreadRuntimeRoute(env, context);
+    expect(config).toMatchObject({ usageProvider: provider, billingSource: "byok", creditChargeable: false });
+    expect(v2RuntimeRouteTarget(route!, context.orgId)).toEqual({ model: expected, keyScope: "org_org1" });
+  });
+});
+
 describe("runtimeModelRoute", () => {
   it.each([true, false])("runs camelCode on GPT-6.1 Terra on the platform's Azure deployment (free tier: %s)", async (freeTier) => {
     const orgStub = {
+      getModelPickerConfig: async () => ({}),
       getThread: async () => ({ model: "deepseek-v4-auto", workspace_id: "ws1" }),
       getInfo: async () => ({ billing_status: freeTier ? "inactive" : "active", billing_plan: "payg" }),
-      getLlmProviderConfig: async () => null,
+      getProviderContext: async () => ({ info: await orgStub.getInfo(), llmProviderConfig: null }),
     };
     const env = {
       CF_ACCOUNT_ID: "acct", CF_GATEWAY_NAME: "gw", AI_GATEWAY_AUTH_TOKEN: "token",
@@ -68,12 +164,13 @@ describe("runtimeModelRoute", () => {
     ["a hosted thread out of credits, falling back to camelCode", "sonnet", 0],
   ])("never sends %s at the in-DO route's uncapped context: every request stays within 262,144 input tokens", async (_name, storedModel, creditCents) => {
     const orgStub = {
+      getModelPickerConfig: async () => ({}),
       getThread: async () => ({ model: storedModel, workspace_id: "ws1" }),
       getInfo: async () => ({
         billing_status: creditCents ? "active" : "inactive", billing_plan: "payg",
         billing_credit_purchase_total_cents: creditCents, billing_credit_grant_total_cents: 0,
       }),
-      getLlmProviderConfig: async () => null,
+      getProviderContext: async () => ({ info: await orgStub.getInfo(), llmProviderConfig: null }),
       getCreditChargeableSpendUsd: async () => 0,
       updateThreadModel: async () => true,
     };
@@ -105,6 +202,18 @@ describe("runtimeModelRoute", () => {
   });
 
   it.each([
+    ["sonnet-5.6", "openrouter/anthropic/claude-sonnet-5.6:nitro"],
+    ["gpt-6.3-astra", "openrouter/openai/gpt-6.3-astra:nitro"],
+    ["gpt-6.2-sol", "openrouter/openai/gpt-6.2-sol:nitro"],
+    ["gpt-6.1-terra", "openrouter/openai/gpt-6.1-terra:nitro"],
+    ["gemini-4-neon", "openrouter/google/gemini-4-neon"],
+    ["gemini-4-carbon", "openrouter/google/gemini-4-carbon"],
+    ["gemini-4-hydrogen", "openrouter/google/gemini-4-hydrogen"],
+    ["gemini-helium", "openrouter/google/gemini-helium"],
+    ["deepseek-v4.1-flash-1214", "openrouter/deepseek/deepseek-v4.1-flash-1214"],
+    ["kimi-k3.1-pro", "openrouter/moonshotai/kimi-k3.1-pro:nitro"],
+    ["kimi-k3.2-flash", "openrouter/moonshotai/kimi-k3.2-flash:nitro"],
+    ["glm-5.4", "openrouter/z-ai/glm-5.4:nitro"],
     ["sonnet", "openrouter/anthropic/claude-sonnet-5.5:nitro"],
     ["opus-5.5", "openrouter/anthropic/claude-opus-5.5"],
     ["fable-5.1", "openrouter/anthropic/claude-fable-5.1:nitro"],

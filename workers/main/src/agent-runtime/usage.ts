@@ -116,6 +116,7 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
   }
   // chiridion's usage and pricing name Bedrock `bedrock`, its OpenAI models'
   // scope model providers (`bedrock-openai-<region>`) included.
+  const govCloud = /^bedrock-openai-us-gov-(east|west)-1$/.test(provider);
   if (provider === "amazon-bedrock" || provider.startsWith("bedrock-openai-")) provider = "bedrock";
   if (provider === "google" && model.startsWith("gemini-")) provider = "gemini";
   const freeTier = isCreditFreeRuntimeModel(`${provider}/${model}`);
@@ -132,6 +133,7 @@ export function usageRowFor(eventId: string, data: RuntimeUsageRecorded, org: { 
     thread_id: app ? `app:${app.appId}` : text(context.thread),
     model: model || "unknown",
     provider: provider || "unknown",
+    ...(govCloud && { bedrock_govcloud: true }),
     billing_source: hosted ? "hosted" : "byok",
     // A superseded response (blocked, and answered by the fallback's) is the platform's cost: the user pays for the answer once.
     credit_chargeable: hosted && (app !== undefined || !freeTier) && !unconfirmedOpenRouterCost &&

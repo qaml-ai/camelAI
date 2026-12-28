@@ -34,16 +34,8 @@ import type { MentionableProject } from "@/lib/mentions";
 import { getWorkerScript } from "@/lib/auth-do";
 import { listWorkspaceSkillMenuItems } from "@/lib/workspace-agent-guidance.server";
 import { loadWorkspaceMentionSources } from "@/lib/mention-sources.server";
-import {
-  getDefaultLlmModel,
-  getStoredCustomLlmProviderApi,
-  getStoredCustomLlmProviderModelId,
-  getStoredBedrockAwsRegion,
-  getVisibleLlmModelOptions,
-} from "@/lib/llm-provider-config";
 import { getEffectiveLlmProviderConfig } from "@/lib/selfhost-ai-provider";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
-import { modelCatalogEntriesForIds } from "@/lib/model-catalog";
 import * as chatDO from "@/lib/chat-do.server";
 import {
   addThreadToExistingGroup,
@@ -563,45 +555,15 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         | null);
     const allowOpenAiSubscription =
       pausedPickerState?.allowOpenAiSubscription ?? false;
-    const customApi = getStoredCustomLlmProviderApi(effectiveLlmProviderConfig);
-    const customModelId = getStoredCustomLlmProviderModelId(
-      effectiveLlmProviderConfig,
-    );
-    const awsRegion = getStoredBedrockAwsRegion(effectiveLlmProviderConfig);
-    const fallbackThreadModel = getDefaultLlmModel(
-      effectiveLlmProviderConfig?.provider,
-      {
-        customApi,
-        customModelId,
-        awsRegion,
-      },
-    );
-    const fallbackAllowedThreadModels = getVisibleLlmModelOptions(
-      fallbackThreadModel,
-      {
-        orgProvider: effectiveLlmProviderConfig?.provider,
-        customApi,
-        customModelId,
-        awsRegion,
-        allowOpenAiSubscription,
-        allowCamelCode: !isSelfhostRuntime(env),
-      },
-    ).map((option) => option.value);
-    const hasModelFallback = Boolean(workspaceId);
-    const threadModel =
-      pausedPickerState?.defaultModel ??
-      (hasModelFallback ? fallbackThreadModel : null);
+    // A failed policy read must not recreate a provider-wide picker or grant
+    // a model the organization disabled. The rest of the page can still load.
+    const threadModel = pausedPickerState?.defaultModel ?? null;
 
     return {
       threadModel,
-      modelOptions:
-        pausedPickerState?.modelOptions ??
-        modelCatalogEntriesForIds(
-          hasModelFallback ? fallbackAllowedThreadModels : [],
-        ),
-      allowedThreadModels:
-        pausedPickerState?.allowedThreadModels ??
-        (hasModelFallback ? fallbackAllowedThreadModels : []),
+      allowCamelCode: pausedPickerState?.allowCamelCode ?? false,
+      modelOptions: pausedPickerState?.modelOptions ?? [],
+      allowedThreadModels: pausedPickerState?.allowedThreadModels ?? [],
       effectivePickerDefaultModel:
         pausedPickerState?.effectivePickerDefaultModel ?? null,
       hasEffectivePickerDefault:
@@ -1073,6 +1035,7 @@ function ChatWelcomeContent({
     modelOptions,
     effectivePickerDefaultModel,
     hasEffectivePickerDefault,
+    allowCamelCode,
     billingAccessMode,
     canUnlockPremiumModels,
     hostedCreditsPaused,
@@ -1275,6 +1238,7 @@ function ChatWelcomeContent({
           modelOptions={modelOptions}
           effectivePickerDefaultModel={effectivePickerDefaultModel}
           hasEffectivePickerDefault={hasEffectivePickerDefault}
+          allowCamelCode={allowCamelCode}
           billingAccessMode={billingAccessMode}
           canUnlockPremiumModels={canUnlockPremiumModels}
           hostedCreditsPaused={hostedCreditsPaused}

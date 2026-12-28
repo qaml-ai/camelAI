@@ -12,6 +12,10 @@ import {
   CAMEL_CODE_LLM_MODEL,
   CUSTOM_LLM_MODEL,
   getStoredBedrockAwsRegion,
+  getVerifiedClaudeModels,
+  isBedrockOpenAiModel,
+  isBedrockOpenAiModelAllowedInRegion,
+  needsClaudeApproval,
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
   isCreditFreeHostedModel,
@@ -19,7 +23,8 @@ import {
 } from "../../../../src/lib/llm-provider-config";
 import { getEffectiveLlmProviderConfig, isSelfhostRuntime } from "../../../../src/lib/selfhost-ai-provider";
 import { connectionsBindingEnabled } from "../../../../src/lib/connections-binding";
-import type { LlmModel, Organization } from "../../../../src/types";
+import type { LlmModel, Organization, OrgModelPickerConfig } from "../../../../src/types";
+import { readOrgModelPickerConfig } from "../model-picker-config-reader";
 import type { ChatContextState, ChatEnv } from "../chat-thread/types";
 import type { ThreadRuntimeRecord } from "../identity/org-do";
 import {
@@ -118,9 +123,9 @@ export interface ThreadRuntimeRoute {
 }
 
 type OrgStub = {
+  getModelPickerConfig(): Promise<OrgModelPickerConfig>;
   getThread(id: string): Promise<{ model?: unknown; workspace_id?: unknown } | null>;
-  getLlmProviderConfig(capability: string): Promise<LlmProviderConfigRecord>;
-  getInfo(): Promise<Organization | null>;
+  getProviderContext(capability: string): Promise<{ info: Organization | null; llmProviderConfig: LlmProviderConfigRecord }>;
   updateThreadModel(id: string, model: LlmModel, actorId?: string, expectedModel?: LlmModel): Promise<{ model: string } | null>;
   getCreditChargeableSpendUsd(): Promise<number>;
   getUserLlmUsageLimits(userId: string): Promise<{ status: { limits?: Array<{ remaining_usd: number }> } }>;
@@ -143,12 +148,23 @@ export async function resolveThreadRuntimeRoute(
   options: { persistFallback?: boolean; allowFallback?: boolean; configuredModel?: string | null; selectedModel?: LlmModel } = {},
 ): Promise<ThreadRuntimeRoute> {
   const org = orgStub(env, context.orgId);
-  const [thread, llmProviderRecord, orgInfo] = await Promise.all([
+  // Use the capability-gated billing + provider snapshot to keep the policy
+  // check in the existing parallel round, including on automatic fallback.
+  const [thread, { info: orgInfo, llmProviderConfig: llmProviderRecord }, picker] = await Promise.all([
     options.selectedModel ? null : org.getThread(context.threadId),
-    org.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig")),
-    org.getInfo(),
+    org.getProviderContext(await mintDoRpcCapability(env, "OrgDO.getProviderContext")),
+    readOrgModelPickerConfig(org),
   ]);
+  const allowCamelCode = !!orgInfo && !isSelfhostRuntime(env) && picker.policy?.allow_camel_code !== false;
   let threadModel = options.selectedModel ?? storedThreadModel(env, { thread, workspaceId: context.workspaceId, llmProviderRecord, orgInfo });
+  const provider = getEffectiveLlmProviderConfig(env, llmProviderRecord);
+  if (needsClaudeApproval(threadModel) && !getVerifiedClaudeModels(provider).includes(threadModel)) {
+    throw new RuntimeRunRefused("This Claude model requires approval for the current provider.", "no_route");
+  }
+  if (isBedrockOpenAiModel(threadModel) && (provider?.provider !== "bedrock" ||
+    !isBedrockOpenAiModelAllowedInRegion(threadModel, getStoredBedrockAwsRegion(provider)))) {
+    throw new RuntimeRunRefused("This model is unavailable in the configured Bedrock region.", "no_route");
+  }
   let fallback: ThreadModelFallback | null = null;
   let ranOn: string | null = null;
   const modelMapping = new PiModelMapping();
@@ -157,26 +173,32 @@ export async function resolveThreadRuntimeRoute(
     {
       env,
       modelMapping,
-      resolveRequestConfig: (resolved, ctx, requestedModelId) => resolvePiRequestConfig(
-        {
-          env,
-          modelMapping,
-          getChatMetadata: () => context,
-          resolveByokCredentials: async (byokContext, options) => {
-            const credentials = await resolveCurrentByokCredentials(env, async () => llmProviderRecord, byokContext, options);
-            // A damaged Gemini record must never silently route Flash to hosted OpenRouter.
-            if (resolved.provider === "google" && llmProviderRecord?.provider === "gemini" &&
-                (typeof credentials?.apiKey !== "string" || !credentials.apiKey.trim())) {
-              throw new RuntimeRunRefused("The saved Gemini key is missing. Re-save it in Settings → AI Provider.", "no_route");
-            }
-            return credentials;
+      resolveRequestConfig: async (resolved, ctx, requestedModelId) => {
+        // Also runs for automatic credit fallback and previously saved chats.
+        if (requestedModelId === CAMEL_CODE_LLM_MODEL && !allowCamelCode) {
+          throw new RuntimeRunRefused("Your organization has disabled camelCode. Choose another model.", "no_route");
+        }
+        return resolvePiRequestConfig(
+          {
+            env,
+            modelMapping,
+            getChatMetadata: () => context,
+            resolveByokCredentials: async (byokContext, options) => {
+              const credentials = await resolveCurrentByokCredentials(env, async () => llmProviderRecord, byokContext, options);
+              // A damaged Gemini record must never silently route Flash to hosted OpenRouter.
+              if (resolved.provider === "google" && llmProviderRecord?.provider === "gemini" &&
+                  (typeof credentials?.apiKey !== "string" || !credentials.apiKey.trim())) {
+                throw new RuntimeRunRefused("The saved Gemini key is missing. Re-save it in Settings → AI Provider.", "no_route");
+              }
+              return credentials;
+            },
+            checkHostedModelAccess: (hostedContext, model) => checkHostedPiModelAccess(env, hostedContext, model),
           },
-          checkHostedModelAccess: (hostedContext, model) => checkHostedPiModelAccess(env, hostedContext, model),
-        },
-        resolved,
-        ctx,
-        requestedModelId,
-      ),
+          resolved,
+          ctx,
+          requestedModelId,
+        );
+      },
       onBillingResolved: () => {},
       onHostedModelFallback: async (requestedModel, fallbackModel, reason) => {
         if (options.allowFallback === false) {

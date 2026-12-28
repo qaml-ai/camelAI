@@ -7,7 +7,7 @@
  */
 
 import { z } from "zod";
-import { LLM_PROVIDERS } from "../../../../../src/types";
+import { LLM_MODELS, LLM_PROVIDERS } from "../../../../../src/types";
 
 // ---------------------------------------------------------------------------
 // Shared
@@ -161,23 +161,7 @@ export const UpdateUserCreditsBodySchema = z.object({
   billing_credit_usage_started_at: z.number().int().min(0).nullable().optional(),
 });
 
-export const LlmModelSchema = z.enum([
-  "sonnet",
-  "haiku-5.5",
-  "opus-5.5",
-  "fable-5.1",
-  "gpt-6.1-sol",
-  "gpt-6-luna",
-  "gpt-5.6-terra-bedrock",
-  "custom",
-  "kimi-k3",
-  "grok-4.7",
-  "glm-5.3",
-  "glm-5.3-flash",
-  "gemini-3.8-flash",
-  "deepseek-v4-auto",
-  "deepseek-v4.1-flash",
-]);
+export const LlmModelSchema = z.enum(LLM_MODELS);
 
 export const UpdateThreadBodySchema = z.object({
   title: z.string().optional(),

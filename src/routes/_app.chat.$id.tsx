@@ -36,13 +36,11 @@ import {
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
   getStoredBedrockAwsRegion,
-  getVisibleLlmModelOptions,
   isLlmModel,
   normalizeLlmModel,
 } from "@/lib/llm-provider-config";
 import { getEffectiveLlmProviderConfig } from "@/lib/selfhost-ai-provider";
 import { isSelfhostRuntime } from "@/lib/selfhost-runtime";
-import { modelCatalogEntriesForIds } from "@/lib/model-catalog";
 import { getOrg } from "@/lib/auth-do";
 import { orgSsoRequirementDenial } from "@/lib/org-entry.server";
 import { getChatDebugFlags } from "@/lib/chat-debug-flags";
@@ -546,6 +544,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       canUnlockPremiumModels: false,
       hostedCreditsPaused: null,
       modelPickerSettingsHref: "/settings/organization/models",
+      allowCamelCode: false,
       allowOpenAiSubscription: false,
       billingCreditStatus: null,
       initialChatError: null,
@@ -583,6 +582,7 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
       canUnlockPremiumModels: false,
       hostedCreditsPaused: null,
       modelPickerSettingsHref: "/settings/organization/models",
+      allowCamelCode: false,
       allowOpenAiSubscription: false,
       billingCreditStatus: null,
       initialChatError: getDevChatInitialError(url.searchParams),
@@ -721,17 +721,6 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
         },
       )
     : thread.model ?? providerDefaultModel;
-  const fallbackAllowedThreadModels = getVisibleLlmModelOptions(
-    fallbackThreadModel,
-    {
-      orgProvider: effectiveLlmProviderConfig?.provider,
-      customApi,
-      customModelId,
-      awsRegion,
-      allowCamelCode: !isSelfhostRuntime(env),
-    },
-  ).map((option) => option.value);
-
   // Seed the transcript from the warm thread record while the runtime's
   // history resolves. This applies uniformly to new, existing, API-created,
   // forked, and reloaded threads; it is paint data only, never a signal that
@@ -856,11 +845,10 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
     customApi: pausedPickerState?.customApi ?? customApi,
     customModelId: pausedPickerState?.customModelId ?? customModelId,
     awsRegion: pausedPickerState?.awsRegion ?? awsRegion,
-    modelOptions:
-      pausedPickerState?.modelOptions ??
-      modelCatalogEntriesForIds(fallbackAllowedThreadModels),
-    allowedThreadModels:
-      pausedPickerState?.allowedThreadModels ?? fallbackAllowedThreadModels,
+    // Keep the saved model readable when the policy service is unavailable.
+    allowCamelCode: pausedPickerState?.allowCamelCode ?? false,
+    modelOptions: pausedPickerState?.modelOptions ?? [],
+    allowedThreadModels: pausedPickerState?.allowedThreadModels ?? [],
     effectivePickerDefaultModel:
       pausedPickerState?.effectivePickerDefaultModel ?? null,
     hasEffectivePickerDefault:
@@ -914,6 +902,7 @@ export default function ChatPage() {
     allowedThreadModels,
     effectivePickerDefaultModel,
     hasEffectivePickerDefault,
+    allowCamelCode,
     billingAccessMode,
     canUnlockPremiumModels,
     hostedCreditsPaused,
@@ -1286,6 +1275,7 @@ export default function ChatPage() {
               modelOptions={modelOptions ?? undefined}
               effectivePickerDefaultModel={effectivePickerDefaultModel}
               hasEffectivePickerDefault={hasEffectivePickerDefault}
+              allowCamelCode={allowCamelCode}
               billingAccessMode={billingAccessMode}
               canUnlockPremiumModels={canUnlockPremiumModels}
               hostedCreditsPaused={hostedCreditsPaused}

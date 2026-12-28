@@ -81,20 +81,19 @@ describe('chat API error classification', () => {
     });
   });
 
-  it('explains Bedrock Fable 5.1 data retention requirements', () => {
+  it.each([
+    ['fable-5.1', "data retention mode 'default' is not available for this model"],
+    ['opus-5.6', "data retention mode 'none' is not supported for this model"],
+    ['fable-5.2', 'This model requires aws_review'],
+  ] as const)('keeps the retention policy intact for Bedrock %s', (threadModel, message) => {
     const presentation = getChatApiErrorPresentation(
-      '400 {"type":"error","error":{"type":"invalid_request_error","message":"data retention mode \'default\' is not available for this model"}}',
-      {
-        billingSource: 'byok',
-        llmProvider: 'bedrock',
-        threadModel: 'fable-5.1',
-      },
+      `400 ${JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } })}`,
+      { billingSource: 'byok', llmProvider: 'bedrock', threadModel },
     );
-
     expect(presentation).toEqual({
       kind: 'generic',
-      title: 'Bedrock data retention must be enabled for Fable 5.1',
-      message: expect.stringContaining('/v1/data_retention'),
+      title: 'This model is unavailable under your Bedrock retention policy',
+      message: expect.stringContaining('use Opus 5.5'),
       actionHref:
         'https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html',
       actionLabel: 'Open AWS data retention docs',

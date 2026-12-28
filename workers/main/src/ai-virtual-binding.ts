@@ -4,10 +4,19 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { OrgDO } from "./auth";
 import { decryptCredentials, IntegrationKeyUnavailableError } from "../../../src/lib/integration-crypto";
 import {
+  CAMEL_CODE_LLM_MODEL,
   DEFAULT_GEMINI_MODEL,
+  GEMINI_MODELS,
+  getVerifiedClaudeModels,
+  isBedrockOpenAiModel,
   isCreditFreeHostedModel,
+  isLlmModel,
+  needsClaudeApproval,
   parseStoredLlmProviderConfig,
+  replaceLegacyClaudeModelId,
+  type VerifiedClaudeModel,
 } from "../../../src/lib/llm-provider-config";
+import { PiModelMapping } from "./pi-model-resolution";
 import {
   DEFAULT_CLOUDFLARE_AI_GATEWAY_ORIGIN,
   resolveCloudflareGatewayOrigin,
@@ -67,7 +76,7 @@ const TIER_MODELS: Readonly<Record<ProviderKind, Readonly<Record<TierName, strin
     cheap: "gpt-6-luna",
     fast: "gpt-6-luna",
     auto: "gpt-6-luna",
-    smart: "gpt-6.1-sol",
+    smart: "gpt-6.2-sol",
   },
   anthropic: {
     cheap: "claude-sonnet-5-5",
@@ -91,7 +100,7 @@ const TIER_MODELS: Readonly<Record<ProviderKind, Readonly<Record<TierName, strin
     cheap: "openai/gpt-6-luna",
     fast: "openai/gpt-6-luna",
     auto: "openai/gpt-6-luna",
-    smart: "anthropic/claude-sonnet-5.5",
+    smart: "anthropic/claude-sonnet-5.6",
   },
 };
 
@@ -114,6 +123,7 @@ export function resolveSelfhostBedrockModel(model: string): string {
     );
   }
   if (lower.includes("claude")) {
+    if (/sonnet-5[.-]6$/.test(lower)) return "anthropic.claude-sonnet-5-6";
     if (lower.includes("fable")) return "anthropic.claude-fable-5-1";
     if (lower.includes("opus")) return "anthropic.claude-opus-5-5";
     if (lower.includes("haiku")) {
@@ -275,14 +285,27 @@ interface ResolvedRouting {
   installProvider?: true;
 }
 
+/** Recognize both the picker id and the wire spellings of gated models. */
+function bindingPickerId(raw: string, normalized: string) {
+  const requested = raw.trim();
+  if (isLlmModel(requested)) return requested;
+  const native = normalized.toLowerCase().replace(/^openrouter\//, "").replace(/:[^/]+$/, "");
+  if (isLlmModel(native)) return native;
+  const claude = replaceLegacyClaudeModelId(native.replace(/^anthropic\//, ""));
+  if (needsClaudeApproval(claude) || claude === "sonnet-5.6") return claude;
+  const google = native.replace(/^google\//, "");
+  if (isLlmModel(google) && GEMINI_MODELS.has(google)) return google;
+  return null;
+}
+
 /**
  * Resolve a model string + the org's BYOK config into a concrete provider route.
  *
  * Friendly tiers (`cheap`/`fast`/`auto`/`smart`) pick a per-provider model based
  * on the org's active BYOK key (Anthropic / OpenAI / Bedrock / Gemini / OpenRouter) —
  * orgs without BYOK get the OpenRouter mapping routed through our hosted credits.
- * Gemini keys also cover the picker's explicit Flash id. Other ids pass through to
- * the OpenRouter route (still using the org's OpenRouter BYOK if present).
+ * Explicit picker IDs use compatible organization keys or the corresponding
+ * OpenRouter route. Arbitrary provider slugs keep the existing pass-through.
  *
  * A self-hosted install whose own provider is Bedrock (SELFHOST_AI_PROVIDER)
  * serves every org with that key instead, as its chats do: see
@@ -292,35 +315,62 @@ export async function resolveRouting(
   scope: VirtualAiRunScope,
   rawModel: string,
 ): Promise<ResolvedRouting> {
+  const trimmed = normalizeLegacyModel(rawModel);
+  const pickerId = bindingPickerId(rawModel, trimmed);
+  if (isBedrockOpenAiModel(pickerId)) {
+    throw new Error("Bedrock GPT models require the chat runtime's OpenAI Responses route.");
+  }
   const installProvider = selfhostBedrockProvider(scope.env);
   if (installProvider) {
+    if (needsClaudeApproval(pickerId)) throw new Error("This Claude model requires provider approval.");
     return {
       provider: "bedrock",
       gatewayProvider: "compat",
-      model: resolveSelfhostBedrockModel(normalizeLegacyModel(rawModel)),
+      model: resolveSelfhostBedrockModel(pickerId === "sonnet-5.6" ? "claude-sonnet-5-6" : trimmed),
       byokKey: installProvider.apiKey,
       awsRegion: installProvider.awsRegion,
       installProvider: true,
     };
   }
+  if (pickerId === CAMEL_CODE_LLM_MODEL) {
+    const org = scope.env.ORG.get(scope.env.ORG.idFromName(scope.props.orgId));
+    const picker = materializeRpcResult(await awaitRpc(org.getModelPickerConfig()));
+    if (picker.policy?.allow_camel_code === false) throw new Error("Your organization has disabled camelCode.");
+  }
   const byok = await readOrgByok(scope.env, scope.props);
-  const trimmed = normalizeLegacyModel(rawModel);
-
-  // The picker alias normalizes to an OpenRouter id. Only route this
-  // specific Gemini model to Google with the org's Gemini key.
-  if (byok?.provider === "gemini" && trimmed === `google/${DEFAULT_GEMINI_MODEL}`) {
-    return {
-      provider: "gemini",
-      gatewayProvider: "compat",
-      model: formatModelForProvider("gemini", DEFAULT_GEMINI_MODEL),
-      byokKey: byok.apiKey,
-    };
+  if (needsClaudeApproval(pickerId) && !byok?.verifiedClaudeModels?.includes(pickerId)) {
+    throw new Error("This Claude model requires provider approval.");
+  }
+  if (pickerId && pickerId !== CAMEL_CODE_LLM_MODEL && pickerId !== "custom") {
+    const mapping = new PiModelMapping();
+    const reference = mapping.resolvePiModelReference(pickerId);
+    if (byok && byok.provider !== "openrouter" && (byok.provider === reference.provider ||
+      (byok.provider === "gemini" && GEMINI_MODELS.has(pickerId)) ||
+      (byok.provider === "bedrock" && reference.provider === "anthropic"))) {
+      const model = byok.provider === "bedrock"
+        ? mapping.bedrockClaudeModel(reference.modelId)
+        : formatModelForProvider(byok.provider, reference.modelId);
+      return {
+        provider: byok.provider, gatewayProvider: "compat", model,
+        byokKey: byok.apiKey, awsRegion: byok.awsRegion,
+      };
+    }
+    if (reference.hostedGatewayProvider === "openrouter" && reference.hostedModelId) {
+      return {
+        provider: "openrouter", gatewayProvider: "openrouter", model: reference.hostedModelId,
+        byokKey: byok?.provider === "openrouter" ? byok.apiKey : undefined,
+      };
+    }
   }
 
   if (TIERS.has(trimmed as TierName)) {
     const tier = trimmed as TierName;
     const provider = byok?.provider ?? "openrouter";
-    const baseModel = TIER_MODELS[provider][tier];
+    const preferNewerOpus = tier === "smart" && (provider === "anthropic" || provider === "bedrock")
+      && byok?.verifiedClaudeModels?.includes("opus-5.6");
+    const baseModel = preferNewerOpus
+      ? provider === "bedrock" ? "anthropic.claude-opus-5-6" : "claude-opus-5-6"
+      : TIER_MODELS[provider][tier];
     return {
       provider,
       gatewayProvider: provider === "openrouter" ? "openrouter" : "compat",
@@ -365,7 +415,7 @@ export async function resolveRouting(
 async function readOrgByok(
   env: AIVirtualBindingEnv,
   props: AIVirtualBindingProps,
-): Promise<{ provider: ProviderKind; apiKey: string; awsRegion?: string } | null> {
+): Promise<{ provider: ProviderKind; apiKey: string; awsRegion?: string; verifiedClaudeModels?: readonly VerifiedClaudeModel[] } | null> {
   const orgStub = env.ORG.get(env.ORG.idFromName(props.orgId));
   const record = materializeRpcResult(await awaitRpc(orgStub.getLlmProviderConfig(await mintDoRpcCapability(env, "OrgDO.getLlmProviderConfig"))));
   if (!record) return null;
@@ -403,13 +453,14 @@ async function readOrgByok(
     case "gemini":
     case "openrouter":
       if (typeof creds.api_key !== "string" || !creds.api_key.trim()) throw missingKey();
-      return { provider: record.provider, apiKey: creds.api_key };
+      return { provider: record.provider, apiKey: creds.api_key, verifiedClaudeModels: getVerifiedClaudeModels(record) };
     case "bedrock":
       if (!creds.bearer_token) throw missingKey();
       return {
         provider: "bedrock",
         apiKey: creds.bearer_token,
         awsRegion: config.aws_region ?? DEFAULT_BEDROCK_REGION,
+        verifiedClaudeModels: getVerifiedClaudeModels(record),
       };
     default:
       // Unknown provider in the record — fall through to hosted rather than
@@ -429,7 +480,8 @@ export async function executeVirtualAiRun(
   _options?: unknown,
 ): Promise<unknown> {
   const { model: inputModel, input: sanitizedInput } = extractModelFromInput(input);
-  const requestedModel = normalizeLegacyModel(pickModel(model, inputModel));
+  const pickedModel = pickModel(model, inputModel);
+  const requestedModel = normalizeLegacyModel(pickedModel);
 
   // Internal legacy escape hatch used by generate-image.ts → env.CAMELAI.generateImage.
   // Not a public model name — kept private until image generation moves to a
@@ -446,7 +498,9 @@ export async function executeVirtualAiRun(
     return runLegacyAutoImage(scope, settings, sanitizedInput);
   }
 
-  const routing = await resolveRouting(scope, requestedModel);
+  // Preserve explicit picker IDs until the provider is known. Legacy alias
+  // expansion alone would turn "opus-5.5" into an OpenRouter slug on Bedrock.
+  const routing = await resolveRouting(scope, pickedModel);
   const providerInput = routing.installProvider
     ? toSelfhostBedrockInput(requestedModel, sanitizedInput)
     : sanitizedInput;

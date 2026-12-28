@@ -570,6 +570,29 @@ describe.each([{ pinned: false, mode: "cookie only" }, { pinned: true, mode: "ma
     expect((await org.getWorkerScript("web"))?.custom_domain_hostname).toBeNull();
   });
 
+  it("sets the org model policy through Settings without accepting Claude approval in a provider form", async () => {
+    const { id, org, json, send, form, orgScope } = await fixture(pinned);
+    const cap = await mintDoRpcCapability(bindings, "OrgDO.getLlmProviderConfig");
+    const path = `/api/orgs/${id}/llm-provider`;
+    const fields = { intent: "setProvider", provider: "bedrock", aws_region: "us-east-1", bearer_token: "fixture" };
+    await json(provider, path, { ...fields, verified_claude_models: ["opus-5.6"] }, { id });
+    const stored = (await org.getLlmProviderConfig(cap))!;
+    expect(JSON.parse(stored.config)).toEqual({ aws_region: "us-east-1" });
+    const save = (patch: Record<string, string>) =>
+      form(models, orgSettings + "models?scope=org", { ...orgScope, ...patch });
+    await save({ intent: "setOrgDefault", model: "opus-5.5" });
+    await save({ intent: "setAllowCamelCode", allowCamelCode: "false" });
+    expect(await org.getModelPickerConfig()).toMatchObject({
+      use_platform_defaults: true, policy: { allow_camel_code: false, default_model: "opus-5.5" },
+    });
+    expect(await org.getLlmProviderConfig(cap)).toEqual(stored);
+    await org.setLlmProviderConfig("bedrock", stored.credentials_encrypted,
+      JSON.stringify({ aws_region: "us-east-1", verified_claude_models: ["opus-5.6"] }), stored.created_by);
+    expect(JSON.stringify(await send(readProvider, path, {}, { id }))).not.toContain("verified_claude_models");
+    await json(provider, path, { ...fields, aws_region: "us-west-2", bearer_token: undefined }, { id });
+    expect(JSON.parse((await org.getLlmProviderConfig(cap))!.config)).toEqual({ aws_region: "us-west-2" });
+  });
+
   it("rejects malformed Gemini keys before replacing an org's credentials", async () => {
     const { id, org, headers, context } = await fixture(pinned);
     for (const api_key of [null, " ", "tiny", "AIza key with spaces", "sk-or-v1-wrong-provider"]) {

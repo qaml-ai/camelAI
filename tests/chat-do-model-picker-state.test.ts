@@ -43,6 +43,110 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
     vi.restoreAllMocks();
   });
 
+  function policyFixture(args: {
+    approved?: boolean;
+    free?: boolean;
+    preferred?: string;
+    custom?: boolean;
+    workspaceDefault?: string;
+    workspaceModels?: string[];
+  } = {}) {
+    const workspaceStub = {
+      getInfo: vi.fn().mockResolvedValue({ org_id: 'org_fixture' }),
+      getModelPickerConfig: vi.fn().mockResolvedValue({
+        use_org_defaults: false, use_platform_defaults: !args.custom,
+        default_model: args.workspaceDefault ?? CAMEL_CODE_LLM_MODEL,
+        models: (args.workspaceModels ?? [CAMEL_CODE_LLM_MODEL, 'gpt-5.6-terra-bedrock', 'opus-5.5', 'opus-5.6'])
+          .map((id, added_at) => ({ id, added_at })),
+      }),
+    };
+    const orgStub = {
+      getInfo: vi.fn().mockResolvedValue({ billing_status: args.free ? 'inactive' : 'enterprise' }),
+      getThread: vi.fn().mockResolvedValue({ workspace_id: 'ws_fixture', model: 'opus-5.5' }),
+      getLlmProviderConfig: vi.fn().mockResolvedValue(args.free ? null : {
+        provider: 'bedrock',
+        config: JSON.stringify({
+          aws_region: 'us-east-1',
+          ...(args.approved ? { verified_claude_models: ['opus-5.6'] } : {}),
+        }),
+      }),
+      getModelPickerConfig: vi.fn().mockResolvedValue({
+        use_platform_defaults: true, default_model: null, models: [],
+        policy: { allow_camel_code: false, default_model: args.preferred ?? 'opus-5.5' },
+      }),
+      createThread: vi.fn().mockImplementation(async (workspace_id, title, created_by, _message, model) => ({
+        id: 'thread_fixture', workspace_id, title, created_by, model, created_at: 1, updated_at: 1,
+      })),
+      updateThreadModel: vi.fn(),
+    };
+    getEnvMock.mockReturnValue({
+      DO_RPC_CAPABILITY_KEY: 'test-do-rpc-capability-key',
+      WORKSPACE: { idFromName: (id: string) => id, get: () => workspaceStub },
+      ORG: { idFromName: (id: string) => id, get: () => orgStub },
+    });
+    return orgStub;
+  }
+
+  it.each([true, false])('uses the org default and blocks a stale camelCode choice (custom workspace %s)', async custom => {
+    const org = policyFixture({ custom });
+    const state = await getWorkspaceModelPickerState({}, 'ws_fixture');
+    expect(state).toMatchObject({
+      defaultModel: 'opus-5.5', effectivePickerDefaultModel: 'opus-5.5', hasEffectivePickerDefault: true,
+      billingAccessMode: 'enterprise', allowCamelCode: false,
+    });
+    expect(state?.modelOptions.map(({ id }) => id)).not.toContain(CAMEL_CODE_LLM_MODEL);
+    expect(state?.allowedThreadModels).not.toContain(CAMEL_CODE_LLM_MODEL);
+    expect(state?.allowedThreadModels).not.toContain('opus-5.6');
+    expect(state?.allowedThreadModels).toContain('gpt-5.6-terra-bedrock');
+    if (custom) expect(state?.allowedThreadModels).toEqual(['opus-5.5', 'gpt-5.6-terra-bedrock']);
+    for (const choice of [CAMEL_CODE_LLM_MODEL, 'opus-5.6'] as const) {
+      await expect(createThread({}, 'ws_fixture', 'New chat', 'user', undefined, choice))
+        .rejects.toThrow('Invalid thread model');
+      await expect(updateThreadModel({}, 'thread_fixture', choice, 'ws_fixture'))
+        .rejects.toThrow('Invalid thread model');
+    }
+    expect(org.createThread).not.toHaveBeenCalled();
+    expect(org.updateThreadModel).not.toHaveBeenCalled();
+    await expect(createThread({}, 'ws_fixture', 'New chat', 'user')).resolves.toMatchObject({ model: 'opus-5.5' });
+    await expect(createThread({}, 'ws_fixture', 'New chat', 'user', undefined, 'gpt-5.6-terra-bedrock'))
+      .resolves.toMatchObject({ model: 'gpt-5.6-terra-bedrock' });
+  });
+
+  it.each([
+    ['opus-5.5', true, 'opus-5.5'],
+    ['opus-5.6', false, 'opus-5.5'],
+    ['opus-5.6', true, 'opus-5.6'],
+  ] as const)('resolves %s with a key-specific approval of %s to %s', async (preferred, approved, expected) => {
+    policyFixture({ preferred, approved });
+    const state = await getWorkspaceModelPickerState({}, 'ws_fixture');
+    expect(state?.defaultModel).toBe(expected);
+    expect(state?.effectivePickerDefaultModel).toBe(expected);
+    expect(state?.allowedThreadModels.includes('opus-5.6')).toBe(approved);
+    expect(state?.allowedThreadModels).not.toContain('fable-5.2');
+    await expect(createThread({}, 'ws_fixture', 'New chat', 'user')).resolves.toMatchObject({ model: expected });
+  });
+
+  it('restores the workspace default after an approval expires when 5.5 is outside its list', async () => {
+    policyFixture({
+      preferred: 'opus-5.6', custom: true, workspaceDefault: 'sonnet',
+      workspaceModels: ['opus-5.6', 'sonnet', 'gpt-5.6-terra-bedrock'],
+    });
+    const state = await getWorkspaceModelPickerState({}, 'ws_fixture');
+    expect(state).toMatchObject({
+      defaultModel: 'sonnet', effectivePickerDefaultModel: 'sonnet',
+      allowedThreadModels: ['sonnet', 'gpt-5.6-terra-bedrock'],
+    });
+    await expect(createThread({}, 'ws_fixture', 'New chat', 'user')).resolves.toMatchObject({ model: 'sonnet' });
+  });
+
+  it('never adds camelCode back for a free org with an explicit denial', async () => {
+    policyFixture({ free: true });
+    const state = await getWorkspaceModelPickerState({}, 'ws_fixture');
+    expect(state).toMatchObject({ defaultModel: null, billingAccessMode: 'camel_free', allowedThreadModels: [] });
+    expect(state?.modelOptions.map(({ id }) => id)).not.toContain(CAMEL_CODE_LLM_MODEL);
+    await expect(createThread({}, 'ws_fixture', 'New chat', 'user')).rejects.toThrow('No models are available');
+  });
+
   it('fails when model picker config RPCs are missing', async () => {
     const error = new Error('No such RPC method getModelPickerConfig');
     const workspaceStub = {
@@ -773,7 +877,10 @@ describe('getWorkspaceModelPickerState rollout compatibility', () => {
       canUnlockPremiumModels: true,
     });
     expect(gemini?.modelOptions.filter(entry => !entry.locked).map(entry => entry.id))
-      .toEqual(['deepseek-v4-auto', 'gemini-3.8-flash']);
+      .toEqual([
+        'deepseek-v4-auto', 'gemini-4-neon', 'gemini-4-carbon',
+        'gemini-4-hydrogen', 'gemini-helium', 'gemini-3.8-flash',
+      ]);
     await expect(loadState({ provider: 'openrouter' })).resolves.toMatchObject({
       billingAccessMode: 'byok',
       canUnlockPremiumModels: false,

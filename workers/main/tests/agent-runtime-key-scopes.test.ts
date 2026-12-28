@@ -47,7 +47,7 @@ function env(kv: KVNamespace, extra: Record<string, string> = {}): KeyScopeEnv {
   };
 }
 
-const record = async (provider: string, creds: Record<string, string>, config: Record<string, string> = {}) => ({
+const record = async (provider: string, creds: Record<string, string>, config: Record<string, unknown> = {}) => ({
   provider,
   credentials_encrypted: await encryptCredentials(creds, SECRET),
   config: JSON.stringify(config),
@@ -136,7 +136,7 @@ describe("key scope providers", () => {
       baseUrl: "https://llm.acme.example/v1",
       apiKey: "sk-acme",
       headers: null,
-      models: [{ id: "acme-70b", contextWindow: 1_000_000, maxOutputTokens: 128_000, input: ["text", "image"], reasoning: true, pricing: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 } }],
+      models: [{ id: "acme-70b", contextWindow: 1_000_000, maxOutputTokens: 128_000, input: ["text", "image"], reasoning: true, pricing: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 } }],
     });
   });
 
@@ -416,6 +416,7 @@ const HAIKU_4_5 = { contextWindow: 200_000, maxTokens: 64_000, input: ["text", "
 /** Bedrock Claude's declarations on `org_<id>.g2`, by the inference-profile ids of a region. */
 const bedrockClaudeV2 = (geo: (id: string) => string) => ({
   [geo("anthropic.claude-opus-5-5")]: CLAUDE_1M,
+  [geo("anthropic.claude-sonnet-5-6")]: CLAUDE_1M,
   [geo("anthropic.claude-sonnet-5-5")]: CLAUDE_1M,
   [geo("anthropic.claude-haiku-5-5")]: CLAUDE_1M,
   [geo("anthropic.claude-haiku-4-5-20251001-v1:0")]: HAIKU_4_5,
@@ -490,6 +491,40 @@ describe("syncV2OrgKeyScope", () => {
       expect(runtime.calls.at(-1)).toMatchObject({
         method: "DELETE", path: `/v2/key-scopes/${scope}/providers/openai-codex`,
       });
+    } finally {
+      runtime.restore();
+    }
+  });
+
+  it("declares only in-region GPTs and adds and removes verified Claude models with the key", async () => {
+    const { kv } = memoryKv();
+    const runtime = fakeV2Runtime();
+    const org = "model_policy";
+    const v2Env = v2EnvOf(kv);
+    const sync = async (key: string, grants: string[]) => {
+      const config = await record("bedrock", { bearer_token: key },
+        { aws_region: "us-east-1", verified_claude_models: grants });
+      await syncV2OrgKeyScopesOnProviderChange(v2Env, org, config);
+      return runtime.scopes.get("org_model_policy.g2")!.get("amazon-bedrock")!.models;
+    };
+    try {
+      const initial = await sync("fixture", []);
+      expect(initial).toHaveProperty(["us.anthropic.claude-sonnet-5-6"]);
+      expect(initial).not.toHaveProperty(["us.anthropic.claude-opus-5-6"]);
+      expect(initial).not.toHaveProperty(["us.anthropic.claude-fable-5-2"]);
+      const mantles = runtime.scopes.get("org_model_policy")!.get("bedrock-openai-us-east-1")!;
+      expect(mantles.models).toEqual({
+        ...GPT_TERRA_V2,
+        ...Object.fromEntries(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map(id =>
+          [`openai.${id}`, { contextWindow: 1_050_000, maxTokens: 128_000, input: ["text", "image"], reasoning: true }],
+        )),
+      });
+      const approved = await sync("fixture", ["opus-5.6"]);
+      expect(approved).toHaveProperty(["us.anthropic.claude-opus-5-6"]);
+      expect(approved).not.toHaveProperty(["us.anthropic.claude-fable-5-2"]);
+      const rotated = await sync("replacement", []);
+      expect(rotated).not.toHaveProperty(["us.anthropic.claude-opus-5-6"]);
+      expect(rotated).toHaveProperty(["us.anthropic.claude-opus-5-5"]);
     } finally {
       runtime.restore();
     }

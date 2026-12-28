@@ -80,7 +80,10 @@ import type {
   ThreadCompletionSummaryStatus,
 } from "../../../../src/types";
 import {
+  CAMEL_CODE_LLM_MODEL,
   getDefaultLlmModel,
+  getVerifiedClaudeModels,
+  needsClaudeApproval,
   getStoredBedrockAwsRegion,
   getStoredCustomLlmProviderApi,
   getStoredCustomLlmProviderModelId,
@@ -888,6 +891,8 @@ export interface UsageRecordInput {
   thread_id?: string | null;
   model: string;
   provider: string;
+  /** Mantle shares model IDs across partitions, but their prices differ. */
+  bedrock_govcloud?: boolean;
   billing_source?: string | null;
   credit_chargeable?: boolean | number | null;
   input_tokens?: number | null;
@@ -4204,25 +4209,16 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
   }
 
   getModelPickerConfig(): OrgModelPickerConfig {
-    const llmProviderConfig = this.#readLlmProviderConfig();
-    const customApi = getStoredCustomLlmProviderApi(llmProviderConfig);
-    const customModelId = getStoredCustomLlmProviderModelId(llmProviderConfig);
     const rows = this.sql
       .exec<{
         value: string;
       }>("SELECT value FROM org_info WHERE key = ?", ORG_MODEL_PICKER_CONFIG_KEY)
       .toArray();
     if (rows.length === 0) {
-      return defaultOrgModelPickerConfig(llmProviderConfig?.provider, {
-        customApi,
-        customModelId,
-      });
+      return defaultOrgModelPickerConfig();
     }
 
-    return parseOrgModelPickerConfig(rows[0]!.value, llmProviderConfig?.provider, {
-      customApi,
-      customModelId,
-    });
+    return parseOrgModelPickerConfig(rows[0]!.value);
   }
 
   setModelPickerConfig(
@@ -4231,16 +4227,17 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       actorId?: string;
       action?: string;
       details?: Record<string, unknown>;
+      /** Settings edits change one field at a time. Trusted imports can replace the full record. */
+      field?: "picker" | "allow_camel_code" | "default_model";
     },
   ): OrgModelPickerConfig {
     const previous = this.getModelPickerConfig();
-    const llmProviderConfig = this.#readLlmProviderConfig();
-    const customApi = getStoredCustomLlmProviderApi(llmProviderConfig);
-    const customModelId = getStoredCustomLlmProviderModelId(llmProviderConfig);
+    // A concurrent list edit or default change must never undo a denial.
+    const field = audit?.field;
     const next = parseOrgModelPickerConfig(
-      config,
-      llmProviderConfig?.provider,
-      { customApi, customModelId },
+      field === "picker" ? { ...config, policy: previous.policy }
+        : field ? { ...previous, policy: { ...previous.policy, [field]: config.policy?.[field] } }
+        : config,
     );
 
     this.sql.exec(
@@ -4256,6 +4253,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         next_default_model: next.default_model,
         previous_model_count: previous.models.length,
         next_model_count: next.models.length,
+        previous_policy: previous.policy ?? null,
+        next_policy: next.policy ?? null,
       });
     }
 
@@ -9742,9 +9741,18 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     }>;
   }
 
-  /**
-   * Create a new thread with a server-generated UUID
-   */
+  // Check the current policy at the write boundary too. This covers direct
+  // worker callers and a policy change after the request read its picker.
+  #assertThreadModelAccess(model: LlmModel): void {
+    if (model === CAMEL_CODE_LLM_MODEL && this.getModelPickerConfig().policy?.allow_camel_code === false) {
+      throw new Error("Invalid thread model");
+    }
+    if (needsClaudeApproval(model) && !getVerifiedClaudeModels(this.#readLlmProviderConfig()).includes(model)) {
+      throw new Error("Invalid thread model");
+    }
+  }
+
+  /** Create a new thread with a server-generated UUID. */
   createThread(
     workspaceId: string,
     title: string | undefined,
@@ -9770,6 +9778,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     const lastUserMessage = normalizedUserMessage;
     const lastUserMessageAt = lastUserMessage ? now : null;
     const normalizedModel = normalizeThreadModelForStorage(model, this.#readLlmProviderConfig());
+    this.#assertThreadModelAccess(normalizedModel);
     const source = options.source?.trim() || "web";
     const channelKind = options.channelKind?.trim() || null;
     const normalizedChannelKind = normalizeChannelIndicatorKind(channelKind);
@@ -10126,6 +10135,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
       return null;
     }
     const normalizedModel = normalizeThreadModelForStorage(model, this.#readLlmProviderConfig());
+    this.#assertThreadModelAccess(normalizedModel);
     if (normalizedModel === existing.model) {
       return existing;
     }
@@ -10218,6 +10228,7 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         : normalizeThreadModelForStorage(existing.model, this.#readLlmProviderConfig());
     const shouldPersistModel =
       updates.model !== undefined || normalizedModel !== existing.model;
+    if (updates.model !== undefined) this.#assertThreadModelAccess(normalizedModel);
     const now = Date.now();
 
     const setClauses: string[] = ["updated_at = ?"];
@@ -11347,12 +11358,16 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
     const sourceId = usageText(usage.source_id);
     const usageKind = normalizeUsageKind(usage.usage_kind);
     const usageSurface = normalizeUsageSurface(usage.usage_surface);
+    // Preserve the exact model ID for receipts, usage logs and org overrides.
+    const pricingModel = provider === "bedrock" && usage.bedrock_govcloud && model.startsWith("openai.")
+      ? `us-gov.${model}` : model;
     const costUsd =
       providedCost ??
       (effectiveReportedCost !== null
         ? effectiveReportedCost
         : estimatedCost ?? calculateEffectiveUsageCostUsd({
-            model,
+            model: pricingModel,
+            createdAtMs,
             inputTokens,
             outputTokens,
             cacheCreationInputTokens: cacheCreationTokens,
@@ -11367,6 +11382,8 @@ export class OrgDO extends DurableObject<DOEnv> implements WorkspaceGuidanceOrgS
         : this.usageControls.resolveStrictCost({
           provider,
           model,
+          pricing_model: pricingModel,
+          created_at_ms: createdAtMs,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
           cache_creation_input_tokens: cacheCreationTokens,

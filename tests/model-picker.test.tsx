@@ -155,7 +155,7 @@ describe('ModelPicker metadata card state', () => {
 
     fireEvent.focus(getModelItem('DeepSeek V4.1 Flash'));
     expect(screen.getByRole('tooltip')).toHaveTextContent('DeepSeek V4.1 Flash');
-    expect(screen.getByLabelText('Cost rating: 2 out of 5')).toHaveTextContent(
+    expect(screen.getByLabelText('Cost rating: 1 out of 5')).toHaveTextContent(
       '$$$$$',
     );
 

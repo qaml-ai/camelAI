@@ -582,35 +582,63 @@ export interface WorkerScriptWithCreator extends WorkerScript {
 // LLM Provider BYOK types
 export const LLM_PROVIDERS = ["anthropic", "bedrock", "custom", "gemini", "openai", "openrouter"] as const;
 export type LlmProvider = (typeof LLM_PROVIDERS)[number];
-export type LlmModel =
-  | "sonnet"
-  | "haiku-5.5"
-  | "fable-5.1"
-  | "opus-5.5"
-  | "gpt-6.1-sol"
-  | "gpt-6-luna"
-  | "gpt-5.6-terra-bedrock"
-  | "custom"
-  | "kimi-k3"
-  | "grok-4.7"
-  | "glm-5.3"
-  | "glm-5.3-flash"
-  | "gemini-3.8-flash"
-  | "deepseek-v4-auto"
-  | "deepseek-v4.1-flash";
+export const LLM_MODELS = [
+  "opus-5.6",
+  "opus-5.5",
+  "fable-5.2",
+  "fable-5.1",
+  "sonnet-5.6",
+  "sonnet",
+  "haiku-5.5",
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-sol",
+  "gpt-6.1-terra",
+  "gpt-6-luna",
+  "gpt-6.3-astra-bedrock",
+  "gpt-6.2-sol-bedrock",
+  "gpt-6.1-terra-bedrock",
+  "gpt-6-luna-bedrock",
+  "gpt-5.6-terra-bedrock",
+  "custom",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-4-hydrogen",
+  "gemini-helium",
+  "gemini-3.8-flash",
+  "deepseek-v4-auto",
+  "deepseek-v4.1-flash-1214",
+  "deepseek-v4.1-flash",
+  "kimi-k3.1-pro",
+  "kimi-k3.2-flash",
+  "kimi-k3",
+  "grok-4.7",
+  "glm-5.4",
+  "glm-5.3",
+  "glm-5.3-flash",
+] as const;
+export type LlmModel = typeof LLM_MODELS[number];
 
 export interface ModelPickerModelConfig {
   id: LlmModel;
   added_at: number;
 }
 
+export interface OrgModelPolicy {
+  /** Applies even when a workspace maintains its own picker. */
+  allow_camel_code?: false;
+  /** Preferred for new chats only when selectable in the workspace. */
+  default_model?: LlmModel;
+}
+
 export interface OrgModelPickerConfig {
   models: ModelPickerModelConfig[];
   default_model: LlmModel | null;
   use_platform_defaults?: boolean;
+  policy?: OrgModelPolicy;
 }
 
-export interface WorkspaceModelPickerConfig extends OrgModelPickerConfig {
+export interface WorkspaceModelPickerConfig extends Omit<OrgModelPickerConfig, "policy"> {
   use_org_defaults: boolean;
 }
 

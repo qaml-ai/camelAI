@@ -26,7 +26,7 @@ it("clears the previous provider key and accepts a masked Gemini key", () => {
   }
   render(<Dialog />);
   fireEvent.click(screen.getByRole("radio", { name: "Gemini" }));
-  expect(screen.getByText(/Gemini 3.8 Flash/)).toBeInTheDocument();
+  expect(screen.getByText(/Gemini 4 Neon.*Gemini 3.8 Flash/)).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /Google AI Studio/ }))
     .toHaveAttribute("href", "https://aistudio.google.com/apikey");
   const input = screen.getByLabelText("Gemini API key");

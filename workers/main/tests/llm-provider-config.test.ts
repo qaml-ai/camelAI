@@ -7,6 +7,7 @@ import {
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_LLM_MODEL,
   getDefaultLlmModel,
+  getVerifiedClaudeModels,
   getBedrockOpenAiModelRegions,
   getLlmModelOptions,
   getVisibleLlmModelOptions,
@@ -26,51 +27,60 @@ const ALL_LLM_MODELS_FROM_OPTIONS = LLM_MODEL_OPTIONS.map((option) => option.val
 
 const CAMEL_CODE_MODEL = "deepseek-v4-auto" as const;
 
+describe("provider-scoped model approvals", () => {
+  it("accepts only explicit supported model grants on eligible providers", () => {
+    const config = JSON.stringify({ verified_claude_models: ["opus-5.6", "unrelated", true, "fable-5.2"] });
+    for (const provider of ["bedrock", "anthropic", "openrouter"]) {
+      expect(getVerifiedClaudeModels({ provider, config })).toEqual(["opus-5.6", "fable-5.2"]);
+      for (const malformed of ["{", "true", '{"verified_claude_models":"opus-5.6"}', '{"plan":"enterprise"}']) {
+        expect(getVerifiedClaudeModels({ provider, config: malformed })).toEqual([]);
+      }
+    }
+    for (const provider of ["openai", "gemini", "custom"]) {
+      expect(getVerifiedClaudeModels({ provider, config })).toEqual([]);
+    }
+    expect(getVerifiedClaudeModels(null)).toEqual([]);
+  });
+
+  it.each(["us-gov-east-1", "us-gov-west-1"])("keeps Mantle GPT inside %s", region => {
+    expect(getBedrockOpenAiModelRegions("gpt-5.6-terra-bedrock", region)).toEqual([region]);
+    expect(getBedrockOpenAiModelRegions("gpt-6.3-astra-bedrock", region)).toEqual([]);
+  });
+});
+
+const GPT_MODELS = [
+  "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
+] as const;
+
+const GEMINI_MODELS = [
+  "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash",
+] as const;
+
+const ROUTER_ONLY = [
+  "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash",
+  "kimi-k3.1-pro", "kimi-k3.2-flash", "kimi-k3",
+  "grok-4.7", "glm-5.4", "glm-5.3", "glm-5.3-flash",
+] as const;
+
 const OPENAI_COMPATIBLE_MODELS = [
-  "gpt-6.1-sol",
-  "gpt-6-luna",
-  "gemini-3.8-flash",
-  CAMEL_CODE_MODEL,
-  "deepseek-v4.1-flash",
-  "kimi-k3",
-  "grok-4.7",
-  "glm-5.3",
-  "glm-5.3-flash",
+  ...GPT_MODELS, ...GEMINI_MODELS, CAMEL_CODE_MODEL, ...ROUTER_ONLY,
 ] as const;
 
 const ANTHROPIC_MODELS = [
-  "opus-5.5",
-  "fable-5.1",
-  "sonnet",
-  "haiku-5.5",
+  "opus-5.5", "fable-5.1", "sonnet-5.6", "sonnet", "haiku-5.5",
 ] as const;
 
 const PINNED_HOSTED_MODELS = [
-  CAMEL_CODE_MODEL,
-  ...ANTHROPIC_MODELS,
-  ...OPENAI_COMPATIBLE_MODELS.filter((model) => model !== CAMEL_CODE_MODEL),
+  CAMEL_CODE_MODEL, ...ANTHROPIC_MODELS, ...GPT_MODELS, ...GEMINI_MODELS, ...ROUTER_ONLY,
 ] as const;
 
-const OPENROUTER_ROUTED_MODELS = [
-  "gemini-3.8-flash",
-  "deepseek-v4.1-flash",
-  "kimi-k3",
-  "grok-4.7",
-  "glm-5.3",
-  "glm-5.3-flash",
-] as const;
-
+const OPENROUTER_ROUTED_MODELS = [...GEMINI_MODELS, ...ROUTER_ONLY] as const;
 const OPENROUTER_OPENAI_COMPATIBLE_MODELS = OPENAI_COMPATIBLE_MODELS;
-
-const PINNED_OPENROUTER_MODELS = [
-  CAMEL_CODE_MODEL,
-  ...ANTHROPIC_MODELS,
-  ...OPENROUTER_OPENAI_COMPATIBLE_MODELS.filter((model) => model !== CAMEL_CODE_MODEL),
-] as const;
-
+const PINNED_OPENROUTER_MODELS = PINNED_HOSTED_MODELS;
 const CAMELAI_HOSTED_ONLY_MODELS = [CAMEL_CODE_MODEL] as const;
 
 const BEDROCK_OPENAI_MODELS = [
+  "gpt-6.3-astra-bedrock", "gpt-6.2-sol-bedrock", "gpt-6.1-terra-bedrock", "gpt-6-luna-bedrock",
   "gpt-5.6-terra-bedrock",
 ] as const;
 
@@ -117,9 +127,9 @@ describe("llm provider config helpers", () => {
     const flash = "gemini-3.8-flash";
     expect(normalizeLlmModel(undefined, "gemini")).toBe(flash);
     expect(normalizeLlmModel("gemini-3.5-flash", "gemini")).toBe(flash);
-    expect(getLlmModelOptions("gemini", { allowCamelCode: false }).map(m => m.value)).toEqual([flash]);
+    expect(getLlmModelOptions("gemini", { allowCamelCode: false }).map(m => m.value)).toEqual(GEMINI_MODELS);
     expect(isLlmModelAllowedForNewThread("gpt-6-luna", "gemini", { allowOpenAiSubscription: true })).toBe(true);
-    expect(ALL_LLM_MODELS.filter(model => isLlmModelCoveredByByokProvider(model, "gemini"))).toEqual([flash]);
+    expect(ALL_LLM_MODELS.filter(model => isLlmModelCoveredByByokProvider(model, "gemini"))).toEqual(GEMINI_MODELS);
     expect(isLlmModelCoveredByByokProvider(flash, "openai")).toBe(false);
     expect(isLlmModelCoveredByByokProvider(flash, "openrouter")).toBe(true);
   });
@@ -174,7 +184,7 @@ describe("llm provider config helpers", () => {
     expect(normalizeLlmModel("fable-5", "bedrock")).toBe("fable-5.1");
     expect(normalizeLlmModel("gpt-5.6-terra", "openai")).toBe("gpt-6.1-sol");
     expect(normalizeLlmModel("gpt-5.6-luna", "openai")).toBe("gpt-6-luna");
-    // Bedrock has no GPT-6 Sol or Luna; its OpenAI threads land on Terra.
+    // Existing migrations stay on their historical Terra route.
     for (const stored of [
       "gpt-5.6-sol",
       "gpt-5.6-terra",
@@ -197,8 +207,7 @@ describe("llm provider config helpers", () => {
       CAMEL_CODE_MODEL,
     ]);
     expect(getLlmModelOptions("openai").map((option) => option.value)).toEqual([
-      "gpt-6.1-sol",
-      "gpt-6-luna",
+      ...GPT_MODELS,
       CAMEL_CODE_MODEL,
     ]);
     expect(getLlmModelOptions("openrouter").map((option) => option.value)).toEqual([
@@ -214,8 +223,7 @@ describe("llm provider config helpers", () => {
         (option) => option.value,
       ),
     ).toEqual([
-      "gpt-6.1-sol",
-      "gpt-6-luna",
+      ...GPT_MODELS,
       CAMEL_CODE_MODEL,
     ]);
     expect(
@@ -257,8 +265,7 @@ describe("llm provider config helpers", () => {
       }).map((option) => option.value),
     ).toEqual([
       CAMEL_CODE_MODEL,
-      "gpt-6.1-sol",
-      "gpt-6-luna",
+      ...GPT_MODELS,
     ]);
     expect(
       getVisibleLlmModelOptions().map((option) => option.value),
@@ -290,7 +297,7 @@ describe("llm provider config helpers", () => {
     ).toEqual([
       CAMEL_CODE_MODEL,
       ...ANTHROPIC_MODELS,
-      ...BEDROCK_OPENAI_MODELS,
+      "gpt-5.6-terra-bedrock",
     ]);
     expect(
       getVisibleLlmModelOptions(null, {
@@ -300,7 +307,7 @@ describe("llm provider config helpers", () => {
     ).toEqual([
       CAMEL_CODE_MODEL,
       ...ANTHROPIC_MODELS,
-      ...BEDROCK_OPENAI_MODELS,
+      "gpt-5.6-terra-bedrock",
     ]);
     expect(
       getVisibleLlmModelOptions(null, {
@@ -348,8 +355,7 @@ describe("llm provider config helpers", () => {
       ),
     ).toEqual([
       CAMEL_CODE_MODEL,
-      "gpt-6.1-sol",
-      "gpt-6-luna",
+      ...GPT_MODELS,
     ]);
     expect(
       getVisibleLlmModelOptions(null, { orgProvider: "openrouter" }).map(

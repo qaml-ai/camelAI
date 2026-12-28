@@ -1,0 +1,28 @@
+# Chat model rollout
+
+## Apply a policy to one organization
+
+An authorized organization admin can apply this change after release. There is no tenant lookup by name, automatic migration, or change to provider settings.
+
+1. Verify the exact organization ID with its owner. Confirm that the existing provider, account, region and retention policy support **Opus 5.5**. Record the current organization controls and any affected custom lists for rollback. For organizations that require zero retention, confirm the account's eligibility for every allowed route. [Bedrock GPT-6.3 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-3-astra.html) and [GPT-6.2 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html) may retain flagged requests under the account's default policy.
+2. Open **Settings → Organization → Models** in that organization, with organization scope selected. Check any custom organization and workspace pickers. Include **Opus 5.5** in each list where it should be the default, with the owner's approval. Ensure that no workspace relies exclusively on camelCode. Keep existing custom lists intact.
+3. Choose **Opus 5.5** under **New chats across workspaces**. Turn **Allow camelCode across workspaces** off. Each edit is saved and audited separately. The resulting organization picker contains `policy: { default_model: "opus-5.5", allow_camel_code: false }`.
+4. Reopen settings in the same organization and verify both controls. Check a new, unsent chat in an inheriting workspace and an affected custom workspace. The starting choice should be Opus 5.5 and camelCode should be absent. No inference request is needed.
+
+The organization preference takes precedence over recent and workspace defaults only where the preferred model is selectable. It never expands an allowlist. Existing chats keep their stored model. An old camelCode chat needs an allowed model selected before the next turn. Disabling camelCode also prevents automatic fallback to it. Restore the recorded controls and list changes to roll back. **Use picker defaults** clears the organization preference.
+
+## Claude eligibility
+
+Keep Opus 5.5 for zero data retention unless account-specific eligibility has already been confirmed. [AWS's Opus 5.6 card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-6.html) and [Anthropic's Bedrock guidance](https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy) explain the `aws_review` requirement and approved exceptions. [Fable 5.2](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-fable-5-2.html) has a separate retention requirement. Do not enable retention or change a customer's provider to make a model appear.
+
+Opus 5.6 and Fable 5.2 require explicit verification on the active Anthropic, Bedrock or OpenRouter key. Only trusted provisioning can include `verified_claude_models` in that provider record. A model ID in this array means that the customer has authorized its use and the exact provider account, key, region and data handling are already eligible. Leave it absent if evidence is missing. Provider forms cannot grant this access. Saving a replacement key or region clears it. Losing approval blocks that model on existing threads. A new-chat preference for Opus 5.6 falls back to 5.5 when available.
+
+## Catalog references
+
+The picker uses stable chat IDs. Pi resolves the provider IDs and key scopes. Metering uses provider receipts when available and the estimates in [usage-pricing.ts](src/lib/usage-pricing.ts) otherwise. OpenRouter prices vary by upstream provider. Catalog availability is independent of a particular customer's entitlement.
+
+- [OpenAI models](https://developers.openai.com/api/docs/models) and [pricing](https://developers.openai.com/api/docs/pricing) cover direct routes. Bedrock's Mantle routes use separate IDs and prices. [Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-3-astra.html), [Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html), [Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html) and [Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html) use `us-east-1`. The [earlier Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html) keeps its existing context cap. GovCloud requests stay in their partition.
+- [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) and the [Sonnet 5.6 model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html) distinguish global and geographic inference profiles. Bedrock Claude uses the runtime endpoint.
+- [Google pricing](https://ai.google.dev/gemini-api/docs/pricing) includes the Gemini 3.8 Flash discount through December 31, 2026. The fallback estimate switches to standard rates on January 1, 2027 UTC using the usage timestamp.
+- [DeepSeek's December release](https://api-docs.deepseek.com/news/news261214/) uses the [dated OpenRouter ID](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214). It is separate from the historical `deepseek-v4-auto` ID for free camelCode.
+- [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro), [Kimi K3.2 Flash](https://openrouter.ai/moonshotai/kimi-k3.2-flash), [GLM 5.4](https://openrouter.ai/z-ai/glm-5.4) and [Grok 4.7](https://openrouter.ai/x-ai/grok-4.7) use their published OpenRouter slugs. GLM's fallback estimate uses the [Z.ai standard rate](https://docs.z.ai/guides/overview/pricing).

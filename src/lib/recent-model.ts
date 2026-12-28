@@ -33,7 +33,7 @@ export function getRecentModel(
   if (!storage) return null;
   try {
     const raw = storage.getItem(keyFor(scope));
-    return resolveStoredLlmModel(raw, options?.orgProvider);
+    return resolveStoredLlmModel(raw, options?.orgProvider ?? null);
   } catch {
     return null;
   }

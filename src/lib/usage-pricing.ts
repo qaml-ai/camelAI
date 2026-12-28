@@ -77,7 +77,9 @@ function tiered(base: ModelPricing, inputTokensAbove: number, long: ModelPricing
 const HAIKU_55 = tiered(rates(0.1, 0.5, 0.01, 0.125), 100_000, rates(0.5, 2.5, 0.05, 0.625));
 const GROK_47 = tiered(rates(2, 6, 0.5), 200_000, rates(4, 12, 1));
 const SONNET_55 = rates(2, 10, 0.1, 2.5);
-const GEMINI_FLASH_38_STANDARD = rates(1.50, 7.50, 0.15);
+// Keep the existing five-minute storage estimate for explicit Flash cache
+// creations. Google's hourly storage rate doubles when the promotion ends.
+const GEMINI_FLASH_38_STANDARD = rates(1.50, 7.50, 0.15, 1 / 12);
 const GEMINI_FLASH_38_PROMO = rates(0.75, 3.75, 0.075, 1 / 24);
 
 /** Google's published 50% discount runs through 2026-12-31. */
@@ -614,6 +616,14 @@ export function lookupPricingOrNull(model: string, atMs?: number): ModelPricing 
   const normalized = normalizePricingModel(model);
   if (normalized.includes("gemini-3.8-flash")) {
     return geminiFlash38Discounted(atMs) ? GEMINI_FLASH_38_PROMO : GEMINI_FLASH_38_STANDARD;
+  }
+  // Gemini 4 charges for cache writes from January 12. Only bill tokens
+  // reported as cache creations, never infer a write from ordinary input.
+  if (/^(?:google\/)?gemini-(?:4-(?:neon|carbon|hydrogen)|helium)$/.test(normalized)) {
+    const price = modelPricingTable[normalized.startsWith("google/") ? normalized : `google/${normalized}`];
+    return (atMs ?? Date.now()) >= Date.UTC(2027, 0, 12)
+      ? { ...price, cacheCreationPerToken: price.inputPerToken * 1.25 }
+      : price;
   }
   if (Object.hasOwn(modelPricingTable, normalized)) return modelPricingTable[normalized];
 

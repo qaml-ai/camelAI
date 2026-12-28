@@ -417,9 +417,24 @@ describe("current model list pricing", () => {
   it("keeps the rate in effect at the usage timestamp when Flash's discount ends", () => {
     const cutoff = Date.UTC(2027, 0, 1);
     for (const model of ["google/gemini-3.8-flash", "gemini/gemini-3.8-flash", "openrouter/google/gemini-3.8-flash:nitro"]) {
-      expect(perMillion(model, cutoff - 1)).toMatchObject({ input: 0.75, output: 3.75, cacheRead: 0.075 });
-      expect(perMillion(model, cutoff)).toMatchObject({ input: 1.5, output: 7.5, cacheRead: 0.15 });
+      expect(perMillion(model, cutoff - 1)).toEqual({ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0.041667 });
+      expect(perMillion(model, cutoff)).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0.083333 });
     }
+  });
+
+  it.each([
+    ["google/gemini-4-neon", 3],
+    ["gemini/gemini-4-carbon", 4],
+    ["openrouter/google/gemini-4-hydrogen", 1.5],
+    ["gemini-helium", 1.5],
+  ] as const)("prices reported cache writes on %s from the January cutoff", (model, input) => {
+    const cutoff = Date.UTC(2027, 0, 12);
+    const usage = {
+      model, inputTokens: 1_000_000, outputTokens: 0,
+      cacheReadInputTokens: 1_000_000, cacheCreationInputTokens: 1_000_000,
+    };
+    expect(calculateUsageCostUsd({ ...usage, createdAtMs: cutoff - 1 })).toBeCloseTo(input * 1.05);
+    expect(calculateUsageCostUsd({ ...usage, createdAtMs: cutoff })).toBeCloseTo(input * 2.3);
   });
 
   it("prices every spelling of each new model, not the Sonnet fallback", () => {

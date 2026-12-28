@@ -29,7 +29,8 @@ describe("Pi's catalog", () => {
     expect(native).toBeTruthy();
     // The 3.8 Flash promotion is time-limited. Pi lists the standard rates.
     if (id === "gemini-3.8-flash") return;
-    const price = lookupPricingOrNull(key)!;
+    // Compare against this Pi release's snapshot, before Gemini 4's January change.
+    const price = lookupPricingOrNull(key, Date.UTC(2026, 11, 28))!;
     expect(native).toMatchObject({ cost: {
       input: expect.closeTo(price.inputPerToken * 1e6, 7),
       output: expect.closeTo(price.outputPerToken * 1e6, 7),

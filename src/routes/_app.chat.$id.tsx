@@ -292,13 +292,6 @@ const EMPTY_CHAT_DATA: ChatData = {
   activeTabId: null,
 };
 
-/**
- * Threads this tab has loaded that run on the runtime: a thread switched to in
- * the tab bar connects at once when it is one, and otherwise waits for its
- * loader (it may still be moving there).
- */
-const runtimeThreadIds = new Set<string>();
-
 function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
   return typeof (value as Promise<T>).then === "function";
 }
@@ -937,18 +930,19 @@ export default function ChatPage() {
     runtimeThread = false,
     initialSend = null,
   } = useLoaderData<typeof loader>();
+  const { scope, getSnapshot, setSnapshot } = useChatThreadSnapshots();
+  const dataKey = JSON.stringify([scope, workspaceId, threadId, readOnly]);
   const {
     chatData: resolvedChatData,
     isLoading: isLoadingChatData,
-  } = useDeferredChatData(chatData, threadId, chatDataSeed);
+  } = useDeferredChatData(chatData, dataKey, chatDataSeed);
   const navigate = useNavigate();
   const location = useLocation();
   const locationPathname = location.pathname;
   const locationSearch = location.search;
   const revalidator = useRevalidator();
   const { groups: liveChatGroups, markThreadIdle } = useChatGroups();
-  const { getSnapshot, setSnapshot } = useChatThreadSnapshots();
-  const [clientActiveThreadId, setClientActiveThreadId] = useState(threadId);
+  const [switching, setSwitching] = useState<{ from: string; to: string } | null>(null);
   const chatDebugFlags = getChatDebugFlags();
   const markViewedEnabled = chatDebugFlags.markViewed;
   const markThreadIdleRef = useRef(markThreadIdle);
@@ -997,10 +991,12 @@ export default function ChatPage() {
   ]);
 
   useEffect(() => {
-    setClientActiveThreadId(threadId);
-  }, [threadId]);
+    setSwitching(null);
+  }, [dataKey]);
 
-  const displayThreadId = clientActiveThreadId;
+  // An optimistic tab selection is valid only while its source loader is on
+  // screen. Show the new route immediately, including on a workspace switch.
+  const displayThreadId = switching?.from === dataKey ? switching.to : threadId;
   const activeThreadSummary =
     liveActiveChatGroup?.open_threads.find(
       (thread) => thread.id === displayThreadId,
@@ -1018,18 +1014,13 @@ export default function ChatPage() {
   const displayAllowedThreadModels = allowedThreadModels;
   // A thread switched to in the tab bar before its loader answers connects
   // once it is known to run on the runtime (from an earlier load, or this one).
-  const displayBackend: "runtime" | "pending" = isDisplayingLoaderThread
-    ? runtimeThread ? "runtime" : "pending"
-    : displayThreadId && runtimeThreadIds.has(displayThreadId) ? "runtime" : "pending";
-  useEffect(() => {
-    if (threadId && runtimeThread) runtimeThreadIds.add(threadId);
-  }, [threadId, runtimeThread]);
   const cachedSnapshot = displayThreadId ? getSnapshot(displayThreadId) : null;
+  const displayBackend = (isDisplayingLoaderThread ? runtimeThread : cachedSnapshot?.runtime) ? "runtime" : "pending";
   const shouldUseCachedSnapshot = Boolean(
     cachedSnapshot && (!isDisplayingLoaderThread || isLoadingChatData),
   );
   const displayChatData = resolveDisplayChatData(
-    resolvedChatData,
+    isDisplayingLoaderThread ? resolvedChatData : EMPTY_CHAT_DATA,
     cachedSnapshot,
     shouldUseCachedSnapshot,
   );
@@ -1093,7 +1084,7 @@ export default function ChatPage() {
       markThreadIdle(displayThreadId);
     }
     if (snapshot) {
-      setClientActiveThreadId(targetThreadId);
+      setSwitching({ from: dataKey, to: targetThreadId });
     }
     navigate(chatGroupHref(targetThreadId, liveActiveChatGroup?.id ?? resolvedActiveGroupId, workspaceId), { preventScrollReset: true });
   };
@@ -1226,9 +1217,9 @@ export default function ChatPage() {
       todos: TodoItem[];
     }) => {
       if (!displayThreadId || isLoadingDisplayMessages) return;
-      setSnapshot(displayThreadId, snapshot);
+      setSnapshot(displayThreadId, { ...snapshot, runtime: displayBackend === "runtime" });
     },
-    [displayThreadId, isLoadingDisplayMessages, setSnapshot],
+    [displayBackend, displayThreadId, isLoadingDisplayMessages, setSnapshot],
   );
 
   if (!workspaceId) {
@@ -1266,7 +1257,7 @@ export default function ChatPage() {
         <div className="flex min-h-0 flex-1 flex-col">
           {isDisplayingLoaderThread && displayChatData.move && displayChatData.move.state !== "readonly" ? (
             <ChatMovingNotice
-              key={displayThreadId}
+              key={dataKey}
               threadId={displayThreadId}
               workspaceId={workspaceId}
               initial={displayChatData.move}
@@ -1292,7 +1283,7 @@ export default function ChatPage() {
               modelPickerSettingsHref={modelPickerSettingsHref}
               allowOpenAiSubscription={allowOpenAiSubscription}
               billingCreditStatus={billingCreditStatus}
-              initialError={initialChatError ?? displayChatData.messagesError}
+              initialError={isDisplayingLoaderThread ? initialChatError ?? displayChatData.messagesError : null}
               initialPreviewTabs={displayChatData.previewTabs}
               initialActiveTabId={displayChatData.activeTabId}
               hostname={hostname}

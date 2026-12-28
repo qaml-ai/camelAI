@@ -1,3 +1,5 @@
+import { resetReloadSafetyGuardsForTests } from "./reload-safety";
+export { registerReloadSafetyGuard, isReloadSafeNow } from "./reload-safety";
 import { APP_BUILD_ID } from "./app-build-id";
 import { reportClientEvent } from "./client-error-reporting";
 
@@ -33,43 +35,13 @@ const RELOAD_GUARD_KEY_PREFIX = "camelai:skew-reload:";
 let lastCheckAt = 0;
 let checkInFlight = false;
 const promptedBuildIds = new Set<string>();
-const reloadSafetyGuards = new Set<() => boolean>();
 
 /** Test hook: clear module state between test cases. */
 export function resetVersionSkewStateForTests(): void {
   lastCheckAt = 0;
   checkInFlight = false;
   promptedBuildIds.clear();
-  reloadSafetyGuards.clear();
-}
-
-/**
- * Register a predicate that must return true for a silent reload to be allowed
- * (e.g. "the composer holds no draft and no turn is streaming"). Returns the
- * unregister function; call it on unmount or a stale guard pins the tab.
- */
-export function registerReloadSafetyGuard(guard: () => boolean): () => void {
-  reloadSafetyGuards.add(guard);
-  return () => {
-    reloadSafetyGuards.delete(guard);
-  };
-}
-
-/**
- * True when every registered guard says the tab can be reloaded without losing
- * user state. With no guards registered (a route holding no user state) the
- * answer is true — that is the whole point: those tabs should self-heal.
- */
-export function isReloadSafeNow(): boolean {
-  for (const guard of reloadSafetyGuards) {
-    try {
-      if (!guard()) return false;
-    } catch {
-      // A throwing guard is not evidence of safety.
-      return false;
-    }
-  }
-  return true;
+  resetReloadSafetyGuardsForTests();
 }
 
 function reloadGuardKey(serverBuildId: string): string {

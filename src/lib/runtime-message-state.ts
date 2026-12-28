@@ -1,7 +1,9 @@
 import type { Message } from '../types';
 
 /**
- * Overlay the server's wholesale current-turn snapshot onto a base list.
+ * Merge by message identity. The runtime view can arrive before the
+ * optimistic prompt's echo. A prompt belongs above its streaming answer,
+ * while follow-ups sent during that answer belong below it.
  *
  * The server builds the active turn's messages whole and the browser replaces
  * (not accumulates) its overlay on every Agent-state update, so a streaming
@@ -13,9 +15,7 @@ import type { Message } from '../types';
  * optimistic steering echoes — the trailing run of `sentDuringStreaming` user
  * messages the browser appended while the turn was streaming. Those echoes were
  * sent to steer the in-flight assistant, so they must render below it, not
- * above. The overlay never carries user messages, so this only repositions the
- * assistant turn relative to the client-side echoes; it also keeps the turn-end
- * fold consistent (the finalized assistant lands above the echoes too).
+ * above. This also keeps the turn-end fold consistent.
  */
 export function mergeOverlay(base: Message[], overlay: Message[]): Message[] {
   if (overlay.length === 0) return base;
@@ -35,6 +35,13 @@ export function mergeOverlay(base: Message[], overlay: Message[]): Message[] {
     }
   }
   if (additions.length === 0) return next;
+
+  const tail = next.at(-1);
+  if (tail?.role === "assistant" && tail.isStreaming && additions.every(item => item.role === "user")) {
+    next.splice(next.length - 1, 0, ...additions.filter(item => !item.sentDuringStreaming));
+    next.push(...additions.filter(item => item.sentDuringStreaming));
+    return next;
+  }
 
   let insertAt = next.length;
   while (insertAt > 0 && next[insertAt - 1].sentDuringStreaming === true) {

@@ -98,6 +98,52 @@ function Transcript({ live, optimistic }: { live: { messages: Message[]; streami
 }
 
 describe("sending on a runtime thread", () => {
+  it.each([false, true])("does not reactivate a settled answer before the next prompt arrives (agent_start: %s)", async event => {
+    const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn() } };
+    const hook = renderHook(() => useRuntimeThread({ threadId: "t1", workspaceId: "w1", seed, enabled: true, callbacks }));
+    const base = history.map(entry => entry.message);
+    act(() => watchers[0].emit({ messages: base, indexes: [0, 1], running: true }, event ? { type: "agent_start" } : undefined));
+    await waitFor(() => expect(hook.result.current.chat.isStreaming).toBe(true));
+    expect(hook.result.current.chat.streamingMessageId).toBeNull();
+    expect(hook.result.current.chat.messages[1].completedAtMs).toBe(2);
+  });
+
+  it("keeps an early partial between its prompt and queued steering, without remounting it", async () => {
+    const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn() } };
+    const hook = renderHook(() => useRuntimeThread({ threadId: "t1", workspaceId: "w1", seed, enabled: true, callbacks }));
+    const prompt: Message = {
+      id: "prompt", clientMessageId: "prompt", thread_id: "t1", role: "user",
+      content: "my prompt", created_at: Date.now(),
+    };
+    const steering: Message = {
+      ...prompt, id: "follow", clientMessageId: "follow", content: "follow up", sentDuringStreaming: true,
+    };
+    const send = async (message: Message) => {
+      await act(async () => { await hook.result.current.client.call("sendMessage", [message.content, message.id]); });
+    };
+    const base = history.map(entry => entry.message);
+    const partial = { role: "assistant", content: [{ type: "text", text: "in progress" }], timestamp: Date.now() };
+    await send(prompt);
+    act(() => watchers[0].emit({ messages: base, indexes: [0, 1], running: true, partial }));
+    await waitFor(() => expect(hook.result.current.chat.streamingMessageId).toBe("rt:3"));
+    const page = render(<Transcript live={hook.result.current.chat} optimistic={[prompt]} />);
+    const visible = () => page.getAllByTestId("bubble").map(row => row.textContent);
+    expect(visible().slice(-2)).toEqual(["my prompt", "in progress"]);
+
+    await send(steering);
+    page.rerender(<Transcript live={hook.result.current.chat} optimistic={[prompt, steering]} />);
+    expect(hook.result.current.chat.streamingMessageId).toBe("rt:3");
+    expect(visible().slice(-3)).toEqual(["my prompt", "in progress", "follow up"]);
+    act(() => watchers[0].emit({
+      messages: [...base, { role: "user", content: "my prompt", requestId: "prompt" }], indexes: [0, 1, 2],
+    }));
+    await waitFor(() => expect(hook.result.current.chat.messages.some(message => message.id === "prompt")).toBe(true));
+    page.rerender(<Transcript live={hook.result.current.chat} optimistic={[steering]} />);
+    expect(visible().slice(-3)).toEqual(["my prompt", "in progress", "follow up"]);
+    expect(probe.mounts.get("in progress")).toBe(1);
+    expect(probe.mounts.get("my prompt")).toBe(1);
+  });
+
   it("keeps the sent message's row, and never makes the previous answer the streaming turn", async () => {
     const callbacks = { current: { onOpen: vi.fn(), onStateUpdate: vi.fn() } };
     const hook = renderHook(() => useRuntimeThread({ threadId: "t1", workspaceId: "w1", seed, enabled: true, callbacks }));

@@ -102,6 +102,8 @@ export interface PiRenderInput {
   indexes: readonly number[];
   /** The assistant message streaming now. */
   partial: AssistantMessage | null;
+  /** Text left onscreen after an interrupted step has no durable history entry. */
+  interrupted?: ReadonlyMap<number, AssistantMessage>;
   /** Live tool output (a running call's latest progress), by tool call id. */
   progress?: ReadonlyMap<string, unknown>;
   running: boolean;
@@ -343,10 +345,24 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
 
   type Group =
     | { kind: "user"; index: number; lastIndex: number; user: PiUser; clientMessageId: string | undefined }
-    | { kind: "turn"; index: number; lastIndex: number; assistants: AssistantMessage[]; lastUserAt: number | undefined };
+    | { kind: "turn"; index: number; lastIndex: number; assistants: AssistantMessage[]; lastUserAt: number | undefined; interrupted?: boolean };
   const groups: Group[] = [];
   let lastUserAt: number | undefined;
   let open: Extract<Group, { kind: "turn" }> | null = null;
+  function addAssistant(message: AssistantMessage, index: number, interrupted = false) {
+    if (!open) {
+      open = { kind: "turn", index, lastIndex: index, assistants: [], lastUserAt };
+      groups.push(open);
+    }
+    open.lastIndex = index;
+    open.assistants.push(message);
+    if (interrupted) {
+      open.interrupted = true;
+      open = null;
+    }
+  }
+  const beforeHistory = input.interrupted?.get(-1);
+  if (beforeHistory && (!messages.length || messages[0].role === "user")) addAssistant(beforeHistory, 0, true);
   messages.forEach((message, position) => {
     const index = indexes[position] ?? position;
     const role = (message as { role?: string }).role;
@@ -358,19 +374,17 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
         ? user.requestId
         : input.clientMessageIds?.get(index);
       groups.push({ kind: "user", index, lastIndex: index, user, clientMessageId });
-      return;
-    }
-    if (role !== "assistant") {
+    } else if (role === "assistant") {
+      addAssistant(message as unknown as AssistantMessage, index);
+    } else {
       // A tool result belongs to its turn: forking there keeps it.
       if (open) open.lastIndex = index;
-      return;
     }
-    if (!open) {
-      open = { kind: "turn", index, lastIndex: index, assistants: [], lastUserAt };
-      groups.push(open);
+    const interrupted = input.interrupted?.get(index);
+    if (interrupted) {
+      if (!continuesTurn(message)) open = null;
+      addAssistant(interrupted, index + 1, true);
     }
-    open.lastIndex = index;
-    open.assistants.push(message as unknown as AssistantMessage);
   });
 
   // The turn streaming now:
@@ -388,22 +402,28 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
   const lastGroup = groups[groups.length - 1];
   const lastIndex = indexes.length > 0 ? indexes[indexes.length - 1] : -1;
   if (input.partial) {
-    if (lastGroup?.kind === "turn" && continuesTurn(lastMessage)) {
+    if (lastGroup?.kind === "turn" && !lastGroup.interrupted && continuesTurn(lastMessage)) {
       streaming = lastGroup;
     } else {
       streaming = { kind: "turn", index: lastIndex + 1 + (input.pendingSends ?? 0), lastIndex: lastIndex + 1 + (input.pendingSends ?? 0), assistants: [], lastUserAt };
       groups.push(streaming);
     }
-  } else if (input.running && !input.pendingSends && lastGroup?.kind === "turn") {
+  } else if (input.running && !input.pendingSends && lastGroup?.kind === "turn" && !lastGroup.interrupted) {
     const runStartedAfter = input.runStartIndex !== undefined && input.runStartIndex > lastIndex;
     if (!runStartedAfter) streaming = lastGroup;
   }
 
   const view: Message[] = [];
+  let streamingMessageId: string | null = null;
   const nextMemo: PiRenderMemo = new Map();
   for (const group of groups) {
-    const id = group.kind === "user" && group.clientMessageId ? group.clientMessageId : runtimeMessageId(group.index);
+    const key = runtimeMessageId(group.index);
+    // A local partial has no history slot. A later untagged user entry
+    // may occupy its predicted index and still needs its own React key.
+    const id = group.kind === "user" && group.clientMessageId ? group.clientMessageId
+      : nextMemo.get(key)?.message.interrupted ? `${key}:next` : key;
     const isStreaming = group === streaming;
+    if (isStreaming) streamingMessageId = id;
     const sources: unknown[] = group.kind === "user"
       ? [group.user, group.clientMessageId]
       : [...group.assistants, ...group.assistants.flatMap((assistant) => toolCallResults(assistant, results))];
@@ -433,9 +453,12 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
       if (isStreaming && input.partial) blocks.push(...assistantBlocks(input.partial, results, threadId).filter((block) => block.type !== "error"));
       const firstAt = timestampOf(group.assistants[0]) ?? (isStreaming ? timestampOf(input.partial) ?? Date.now() : 0);
       built = { id, thread_id: threadId, role: "assistant", content: blocks, created_at: firstAt };
-      if (isStreaming) {
+      const reason = group.assistants.at(-1)?.stopReason;
+      if (group.interrupted) {
+        built.interrupted = true;
+      } else if (isStreaming) {
         built.isStreaming = true;
-      } else {
+      } else if (reason !== "aborted" && reason !== "error") {
         const settledAt = timestampOf(group.assistants[group.assistants.length - 1]);
         if (settledAt !== undefined) {
           built.completedAtMs = settledAt;
@@ -444,7 +467,7 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
       }
     }
     // Where a fork from this message cuts the history (routes/api/…fork.ts).
-    if (!isStreaming) built.forkEntryId = runtimeMessageId(group.lastIndex);
+    if (!isStreaming && !built.interrupted) built.forkEntryId = runtimeMessageId(group.lastIndex);
     view.push(built);
     if (!isStreaming) nextMemo.set(id, { sources, message: built });
   }
@@ -452,8 +475,6 @@ export function piRender(input: PiRenderInput, memo?: PiRenderMemo): PiRenderRes
     memo.clear();
     for (const [id, entry] of nextMemo) memo.set(id, entry);
   }
-  const streamingMessageId = streaming ? runtimeMessageId(streaming.index) : null;
-
   if (input.progress && input.progress.size > 0 && streamingMessageId) {
     const live = new Map<string, string>();
     for (const [toolCallId, update] of input.progress) {

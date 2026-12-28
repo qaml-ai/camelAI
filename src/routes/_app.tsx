@@ -287,7 +287,9 @@ export default function AppLayout() {
     <SidebarProvider defaultOpen={defaultSidebarOpen}>
       <ChatGroupsProvider disableLiveStatus={embedMode}>
         <BillingDialogPresenceProvider>
-          <ChatThreadSnapshotsProvider>
+          <ChatThreadSnapshotsProvider scope={JSON.stringify([
+            authState.user?.id, authState.currentOrg?.id, authState.currentWorkspace?.id,
+          ])}>
             <StreamPurchaseTracker />
             {embedMode ? null : (
               <AppSidebar

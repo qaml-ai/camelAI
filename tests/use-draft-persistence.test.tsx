@@ -332,7 +332,32 @@ describe('use-draft-persistence', () => {
     });
   });
 
-  it('clearDraft cancels a pending debounced save so unmount does not restore it', () => {
+  it('preserves the last edit on reload before the draft timer fires', () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useDraftPersistence('user-1', 'ws', 'thread'));
+    const file: Attachment = { id: 'a', name: 'notes.txt', path: 'uploads/notes.txt', status: 'complete' };
+    act(() => {
+      result.current.saveDraft('first', []);
+      vi.advanceTimersByTime(500);
+      result.current.saveDraft('first and last', [file]);
+    });
+    expect(loadDraft('user-1', 'ws', 'thread')?.text).toBe('first');
+    window.dispatchEvent(new Event('pagehide'));
+    const saved = loadDraft('user-1', 'ws', 'thread');
+    expect(saved).toMatchObject({ text: 'first and last', attachments: [file] });
+    vi.advanceTimersByTime(500);
+    expect(loadDraft('user-1', 'ws', 'thread')).toEqual(saved);
+  });
+
+  it('leaves a newer draft from another tab intact on reload', () => {
+    const { result } = renderHook(() => useDraftPersistence('user-1', 'ws', null));
+    act(() => result.current.saveDraft('my edit', []));
+    const peer = writeDraft('user-1', 'ws', null, 'another tab', []);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(loadDraft('user-1', 'ws', null)).toEqual(peer);
+  });
+
+  it('does not restore a submitted draft on page exit or unmount', () => {
     const { unmount } = render(
       <DraftSaveThenClear
         workspaceId="ws-1"
@@ -342,6 +367,9 @@ describe('use-draft-persistence', () => {
       />,
     );
 
+    expect(loadDraft('user-1', 'ws-1', null)).toBeNull();
+
+    window.dispatchEvent(new Event('pagehide'));
     expect(loadDraft('user-1', 'ws-1', null)).toBeNull();
 
     act(() => {

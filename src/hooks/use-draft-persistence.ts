@@ -508,7 +508,15 @@ export function useDraftPersistence(
     lastSaved.current = null;
   }, [cancelSave, userId, threadId, workspaceId]);
 
-  useEffect(() => flushSave, [userId, threadId, workspaceId, flushSave]);
+  useEffect(() => {
+    // Reloading the document can skip React cleanup during the 500ms debounce.
+    // Reuse the pending save so a newer edit from another tab still wins.
+    window.addEventListener('pagehide', flushSave);
+    return () => {
+      window.removeEventListener('pagehide', flushSave);
+      flushSave();
+    };
+  }, [userId, threadId, workspaceId, flushSave]);
 
   return { saveDraft, flushSave, cancelSave, clearDraft };
 }

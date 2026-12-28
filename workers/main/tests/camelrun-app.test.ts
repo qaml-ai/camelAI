@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import "@earendil-works/pi-ai/compat";
 import { encryptCredentials } from "../../../src/lib/integration-crypto";
 import { CAMEL_CODE_LLM_MODEL } from "../../../src/lib/llm-provider-config";
+import type { OrgModelPickerConfig } from "../../../src/types";
 import { CAMEL_CODE_RUNTIME_MODEL } from "../src/agent-runtime/model-routes";
 import { RUNTIME_FUNDING_USER_MESSAGE } from "../src/agent-runtime/runtime-funding";
 import { DynamicCamelRunService } from "../../dispatcher/src/dynamic/service-proxies";
@@ -18,13 +19,20 @@ const context = { org: "org", workspace: "ws", app: props.appId, key: "chat", bi
 const prefix = "capp.demo--acme.";
 const base = "https://run.camelai.com/v2/agents/";
 const instance = "c8e1137a-15a6-4df3-b869-6acc4fb34d3b";
-const picker = { use_platform_defaults: true, models: [], default_model: null };
+const picker: OrgModelPickerConfig = { use_platform_defaults: true, models: [], default_model: null };
 function fixture(appInstanceId?: string | null) {
+  const getInfo = vi.fn(async () => ({
+    billing_status: "active",
+    billing_plan: "starter",
+    billing_credit_grant_total_cents: 225,
+  }));
+  const getLlmProviderConfig = vi.fn(async (): Promise<unknown> => null);
   const org = {
-    getInfo: vi.fn(async () => ({
-      billing_status: "active",
-      billing_plan: "starter",
-      billing_credit_grant_total_cents: 225,
+    getInfo,
+    getLlmProviderConfig,
+    getProviderContext: vi.fn(async () => ({
+      info: await getInfo(),
+      llmProviderConfig: await getLlmProviderConfig(),
     })),
     reserveAppAgentRunSlot: vi.fn(async (): Promise<AppAgentSlotReservation> => ({ ok: true, slotId: "slot" })),
     bindAppAgentRunSlot: vi.fn(async () => {}),
@@ -32,7 +40,6 @@ function fixture(appInstanceId?: string | null) {
     getCreditChargeableSpendUsd: vi.fn(async () => 1.5),
     getOpenAiSubscription: vi.fn(async (): Promise<unknown> => null),
     getFreshOpenAiSubscription: vi.fn(async (): Promise<unknown> => null),
-    getLlmProviderConfig: vi.fn(async (): Promise<unknown> => null),
     getModelPickerConfig: vi.fn(async () => picker),
   };
   const observe = vi.fn();
@@ -66,11 +73,12 @@ function fixture(appInstanceId?: string | null) {
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
     );
-  const state = (billing: string, app = appInstanceId ? `${props.appId}@${appInstanceId}` : props.appId) =>
+  const state = (billing: string, app = appInstanceId ? `${props.appId}@${appInstanceId}` : props.appId, model?: string) =>
     upstream.mockResolvedValueOnce(
       Response.json({
         key: appAgentKeyPrefix(props.appId, appInstanceId) + "chat",
         id: "agt_real",
+        model,
         keyScope: billing === "hosted" ? null : "org_org",
         toolIdentity: { subject: "visitor", context: { ...context, app, billing } },
       }),
@@ -409,6 +417,51 @@ describe("CAMELRUN", () => {
     });
     expect(upstream).not.toHaveBeenCalled();
   });
+  it("rejects disabled camelCode and uses the org preference when an app omits its model", async () => {
+    const { call, upstream, org } = fixture();
+    org.getModelPickerConfig.mockResolvedValue({
+      ...picker, policy: { allow_camel_code: false, default_model: "opus-5.5" },
+    });
+    const denied = await call("PUT", "/v2/agents/chat", { model: CAMEL_CODE_LLM_MODEL });
+    expect(denied.status).toBe(400);
+    expect(upstream).not.toHaveBeenCalled();
+    upstream.mockResolvedValueOnce(Response.json({ key: prefix + "chat" }));
+    const response = await call("PUT", "/v2/agents/chat", {}, { "If-None-Match": "*" });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(String(upstream.mock.calls[0][1]?.body)).model).toBe("openrouter/anthropic/claude-opus-5.5");
+  });
+
+  it.each([
+    ["hosted", CAMEL_CODE_RUNTIME_MODEL],
+    ["hosted", "azure/gpt-6.2-sol"],
+    ["byok", "amazon-bedrock/us.anthropic.claude-opus-5-6"],
+    ["byok", "openrouter/anthropic/claude-fable-5.2:nitro"],
+    ["byok", "anthropic/claude-opus-5-6"],
+  ])("refuses retained %s agent runs and forks after access to %s is revoked", async (billing, model) => {
+    const { call, upstream, org, state } = fixture();
+    org.getModelPickerConfig.mockResolvedValue({ ...picker, policy: { allow_camel_code: false } });
+    for (const action of ["runs", "fork"]) {
+      state(billing, props.appId, model);
+      const response = await call("POST", "/v2/agents/chat/" + action, action === "fork" ? { key: "child" } : { prompt: "hi" });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: { code: "model_unavailable" } });
+    }
+    expect(upstream.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "GET"]);
+    expect(org.reserveAppAgentRunSlot).not.toHaveBeenCalled();
+  });
+
+  it("allows the verified Claude model only on its original app provider", async () => {
+    const { call, upstream, org, state } = fixture();
+    org.getLlmProviderConfig.mockResolvedValue({
+      provider: "anthropic", config: JSON.stringify({ verified_claude_models: ["opus-5.6"] }),
+    });
+    state("byok", props.appId, "openrouter/anthropic/claude-opus-5.6");
+    expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hi" })).status).toBe(403);
+    state("byok", props.appId, "anthropic/claude-opus-5-6");
+    upstream.mockResolvedValueOnce(Response.json({ id: "run" }));
+    expect((await call("POST", "/v2/agents/chat/runs", { prompt: "hi" })).status).toBe(200);
+  });
+
   it("forces asynchronous queued runs and limits hosted spend to the balance", async () => {
     const { call, state, upstream, org } = fixture();
     state("hosted");

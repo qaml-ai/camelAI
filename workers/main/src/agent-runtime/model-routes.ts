@@ -119,13 +119,16 @@ export function isPreviousCamelCodeRuntimeModel(model: string | null | undefined
  */
 export const CAMEL_CODE_CONTEXT_TOKENS = 262_144;
 
-/** The runtime run limits an agent on `model` gets of chiridion's own: only camelCode has any. */
-export function runtimeRunLimits(model: string | null | undefined): { contextTokens: number } | null {
+/** These Azure deployments identify camelCode unambiguously. Luna also has a paid picker ID. */
+export function isAzureCamelCodeModel(model: string | null | undefined): boolean {
   return model === CAMEL_CODE_RUNTIME_MODEL ||
     model === PREVIOUS_AZURE_SOL_CAMEL_CODE_RUNTIME_MODEL ||
-    model === PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL
-    ? { contextTokens: CAMEL_CODE_CONTEXT_TOKENS }
-    : null;
+    model === PREVIOUS_AZURE_CAMEL_CODE_RUNTIME_MODEL;
+}
+
+/** The runtime run limits an agent on `model` gets of chiridion's own: only camelCode has any. */
+export function runtimeRunLimits(model: string | null | undefined): { contextTokens: number } | null {
+  return isAzureCamelCodeModel(model) ? { contextTokens: CAMEL_CODE_CONTEXT_TOKENS } : null;
 }
 
 /**

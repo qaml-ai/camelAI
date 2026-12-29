@@ -38,7 +38,14 @@ function formatChartValue(value: number) {
 }
 
 function truncateChartLabel(label: string, maxLength = 12) {
-  return label.length > maxLength ? `${label.slice(0, maxLength - 3)}...` : label;
+  if (label.length <= maxLength) return label;
+  let end = maxLength - 3;
+  const left = label.charCodeAt(end - 1);
+  const right = label.charCodeAt(end);
+  if (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff) {
+    end -= 1;
+  }
+  return `${label.slice(0, end)}...`;
 }
 
 function getChartDomain(chart: SpreadsheetChart) {

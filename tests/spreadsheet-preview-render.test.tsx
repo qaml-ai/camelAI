@@ -371,6 +371,35 @@ describe('spreadsheet preview renderer', () => {
     expect(screen.getByRole('heading', { name: 'Cost Chart' })).toBeInTheDocument();
   });
 
+  it.each([
+    ['bar', 'abcdefgh\u{1f600}ijkl', 'abcdefgh...'],
+    ['line', 'abcdefg\u{1f600}ijkl', 'abcdefg\u{1f600}...'],
+    ['bar', '\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}', '\u{1f600}\u{1f600}\u{1f600}\u{1f600}...'],
+    ['bar', 'x'.repeat(100), 'xxxxxxxxx...'],
+    ['bar', 'abcdefghijkl', 'abcdefghijkl'],
+    ['bar', 'abcdefghijklmnop', 'abcdefghi...'],
+    ['bar', '999999.99', '999999.99'],
+    ['bar', '-123456789012345', '-12345678...'],
+    ['pie', 'abcdefghijklmnop\u{1f600}qrst', 'abcdefghijklmnop...'],
+    ['pie', 'abcdefghijklmno\u{1f600}qrst', 'abcdefghijklmno\u{1f600}...'],
+  ] as const)('truncates %s chart category %s without splitting Unicode', (kind, category, expected) => {
+    render(
+      <SpreadsheetChartGraphic
+        chart={{
+          id: 'chart-label',
+          kind,
+          title: 'Chart',
+          sheetName: 'Sheet',
+          categoryLabel: 'Category',
+          categories: [category],
+          series: [{ name: 'Value', values: [1], color: 'var(--chart-1)' }],
+          source: 'embedded',
+        }}
+      />
+    );
+    expect(screen.getByText(expected)).toBeInTheDocument();
+  });
+
   it('renders all series for embedded bar charts', () => {
     render(
       <SpreadsheetChartGraphic

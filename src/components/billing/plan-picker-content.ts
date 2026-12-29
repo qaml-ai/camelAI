@@ -106,7 +106,6 @@ export const PLAN_CONTENT: Record<BillingPlan, PlanContent> = {
       "SSO / SAML",
       "Bring your own cloud (BYOCloud)",
       "Multiple workspaces",
-      "HIPAA / SOC 2",
       "Dedicated Slack support",
     ],
   },

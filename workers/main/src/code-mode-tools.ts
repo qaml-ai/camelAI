@@ -2771,6 +2771,16 @@ class CodeModeToolsExecutor {
     return new TextEncoder().encode(value).byteLength;
   }
 
+  /** Longest UTF-8 prefix of `value` that fits in `maxBytes`. */
+  private utf8Prefix(value: string, maxBytes: number): string {
+    if (maxBytes <= 0) return "";
+    const encoded = new TextEncoder().encode(value);
+    if (encoded.byteLength <= maxBytes) return value;
+    let end = maxBytes;
+    while (end > 0 && (encoded[end] & 0xc0) === 0x80) end -= 1;
+    return new TextDecoder().decode(encoded.subarray(0, end));
+  }
+
   private truncateR2ReadHead(
     content: string,
     maxBytes: number,
@@ -2804,14 +2814,17 @@ class CodeModeToolsExecutor {
       };
     }
     if (this.textByteLength(lines[0] ?? "") > maxBytes) {
+      // Keep a prefix so a one-line object (minified JSON, no trailing newline)
+      // still returns content instead of an empty read.
+      const prefix = this.utf8Prefix(lines[0] ?? "", maxBytes);
       return {
-        content: "",
+        content: prefix,
         truncated: true,
         truncatedBy: "bytes",
         totalLines,
         totalBytes,
-        outputLines: 0,
-        outputBytes: 0,
+        outputLines: 1,
+        outputBytes: this.textByteLength(prefix),
         firstLineExceedsLimit: true,
         maxLines: PI_TOOL_RESULT_MAX_LINES,
         maxBytes,
@@ -2999,8 +3012,10 @@ class CodeModeToolsExecutor {
     let text: string;
     let nextOffset: number | null = null;
     if (truncation.firstLineExceedsLimit) {
-      text =
-        `[Line ${startLineDisplay} is ${this.textByteLength(allLines[startLine] ?? "")} bytes, exceeds ${maxBytes} byte read budget. R2 path: ${target.path}]`;
+      text = truncation.content;
+      text +=
+        `${text ? "\n\n" : ""}` +
+        `[Line ${startLineDisplay} is ${this.textByteLength(allLines[startLine] ?? "")} bytes, exceeds ${maxBytes} byte read budget. Showing the first ${truncation.outputBytes} bytes. R2 path: ${target.path}]`;
     } else if (truncation.truncated) {
       const endLineDisplay = startLine + truncation.outputLines;
       nextOffset = endLineDisplay + 1;

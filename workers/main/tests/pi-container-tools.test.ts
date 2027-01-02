@@ -151,6 +151,45 @@ describe("PiContainerTools", () => {
     expect(readFile).toHaveBeenCalledWith("/workspace/notes.txt");
   });
 
+  it("reads a short one-line file that has no trailing newline", async () => {
+    const readFile = vi.fn(async () => ({
+      success: true,
+      content: "hello world",
+      size: 11,
+      isBinary: false,
+      mimeType: "text/plain",
+    }));
+    const workspace = { readFile } as unknown as WorkspaceFilesystemLike;
+    const tools = new PiContainerTools(workspace);
+
+    const result = await tools.callTool("read", { path: "oneline.txt" });
+
+    expect(result.text).toBe("hello world");
+  });
+
+  it("returns a prefix when a one-line file exceeds the read byte budget", async () => {
+    const content = "x".repeat(60 * 1024);
+    const readFile = vi.fn(async () => ({
+      success: true,
+      content,
+      size: content.length,
+      isBinary: false,
+      mimeType: "text/plain",
+    }));
+    const workspace = { readFile } as unknown as WorkspaceFilesystemLike;
+    const tools = new PiContainerTools(workspace);
+
+    const result = await tools.callTool("read", { path: "oneline.json" });
+
+    expect(result.text.startsWith("x")).toBe(true);
+    expect(result.text).not.toContain("Showing lines 1-0 of 1");
+    expect(result.text).toMatch(/Line 1 is 61440 bytes; showing the first \d+ bytes/);
+    const shown = result.text.split("\n\n")[0];
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(content.length);
+    expect(content.startsWith(shown)).toBe(true);
+  });
+
   it("sniffs workspace binary image bytes even when mime type and extension are missing", async () => {
     const pngBytes = new Uint8Array([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,

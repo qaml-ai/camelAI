@@ -204,6 +204,16 @@ function bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+/** Longest UTF-8 prefix of `value` that fits in `maxBytes`. */
+function utf8Prefix(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const encoded = new TextEncoder().encode(value);
+  if (encoded.byteLength <= maxBytes) return value;
+  let end = maxBytes;
+  while (end > 0 && (encoded[end] & 0xc0) === 0x80) end -= 1;
+  return new TextDecoder().decode(encoded.subarray(0, end));
+}
+
 function base64ToBytes(value: string): Uint8Array {
   const binary = atob(value.replace(/\s/g, ""));
   const bytes = new Uint8Array(binary.length);
@@ -248,6 +258,14 @@ function truncateHead(text: string, maxLines = DEFAULT_MAX_LINES, maxBytes = DEF
     }
     const lineBytes = bytes(line) + (selected.length > 0 ? 1 : 0);
     if (usedBytes + lineBytes > maxBytes) {
+      // A first line over the byte budget used to be dropped entirely, so a
+      // one-line file (for example minified JSON with no trailing newline)
+      // came back empty with "Showing lines 1-0 of 1".
+      if (selected.length === 0) {
+        const prefix = utf8Prefix(line, maxBytes);
+        selected.push(prefix);
+        usedBytes = bytes(prefix);
+      }
       truncatedBy = "bytes";
       break;
     }
@@ -446,8 +464,13 @@ export class PiContainerTools {
     const { content, truncation } = truncateHead(selected);
     const notices: string[] = [];
     if (truncation) {
-      const nextOffset = start + truncation.outputLines + 1;
-      notices.push(`Showing lines ${start + 1}-${start + truncation.outputLines} of ${lines.length}. Use offset=${nextOffset} to continue.`);
+      const firstLineBytes = bytes(selected.split("\n")[0] ?? "");
+      if (truncation.truncatedBy === "bytes" && truncation.outputLines === 1 && firstLineBytes > bytes(content)) {
+        notices.push(`Line ${start + 1} is ${firstLineBytes} bytes; showing the first ${bytes(content)} bytes.`);
+      } else {
+        const nextOffset = start + truncation.outputLines + 1;
+        notices.push(`Showing lines ${start + 1}-${start + truncation.outputLines} of ${lines.length}. Use offset=${nextOffset} to continue.`);
+      }
     } else if (end < lines.length) {
       notices.push(`${lines.length - end} more lines in file. Use offset=${end + 1} to continue.`);
     }

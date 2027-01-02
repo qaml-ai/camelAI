@@ -162,6 +162,25 @@ describe("threadless code-mode tools", () => {
     expect(get).toHaveBeenCalledWith(key);
   });
 
+  it("returns a prefix when an R2 one-line file exceeds the read byte budget", async () => {
+    const stored = "x".repeat(60 * 1024);
+    const instance = binding({ threadId: "thread-1" }, {
+      env: {
+        R2_BUCKET: {
+          head: async () => ({ size: stored.length }),
+          get: async () => ({ text: async () => stored }),
+        },
+      },
+    });
+    const result = await instance.callTool("read", { location: "r2", path: "tmp/oneline.json" }) as { text: string };
+    expect(result.text.startsWith("x")).toBe(true);
+    expect(result.text).toMatch(/Line 1 is 61440 bytes, exceeds \d+ byte read budget\. Showing the first \d+ bytes/);
+    const shown = result.text.split("\n\n")[0];
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(stored.length);
+    expect(stored.startsWith(shown)).toBe(true);
+  });
+
   it.each([{}, { externalSessionId: "" }, { externalSessionId: "  " }])(
     "clearly rejects tmp paths with no session (%j)", async (props) => {
       await expect(binding(props).callTool("write", { location: "r2", path: "tmp/result.txt", content: "hello" }))
